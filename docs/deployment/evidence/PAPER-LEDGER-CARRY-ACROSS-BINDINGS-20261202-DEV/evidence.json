@@ -1,0 +1,81 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202-DEV",
+  "development_for": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2 binding replacement",
+  "base_dev": "e97d539ebce501621c89a600424446613e1ce3f8",
+  "validated_source": "236b330a895d58a7a9983ca0712940c5c8703427",
+  "delivery": {
+    "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
+    "hosted_operations": false,
+    "hosted_acceptance": "Pending original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 (synthetic/offline tests are NOT hosted acceptance evidence).",
+    "entry": "acceptance/probes/paper-ledger-carry-across-bindings --verify-replacement --before-snapshot <before.json> --before-state-root <before-state/> --after-snapshot <after.json> --after-state-root <after-state/> [--after-trading-pulse <tp.json> --after-portfolio-book <pb.json> --after-portfolio-book-holdings <pbh.json>]"
+  },
+  "handback": [
+    {
+      "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "pr": 8333,
+      "resume": "Original owner/acceptor to supply real hosted read-only before/after owner exports, paper-performance directories, and BFF trading-pulse, portfolio-book, and portfolio-book/holdings readbacks for rt-3b65a843, rt-3252fa75, and rt-ad81501b to --verify-replacement."
+    }
+  ],
+  "scope_boundaries": {
+    "single_point_mode": "Retained as scope='ledger_invariants' for release-stage read-only checks; docstring and output explicitly keep single-point invariants separate from before/after replacement continuity.",
+    "continuity_mode": "Verifies explicit tenant/runtime/pool/paper identity (no silent 'default' tenant fallback), strict prefix history, bidirectional forward lineage, before_captured_at <= retired_at <= after_captured_at alignment, retired_at replay continuity (cash, holdings, fill_count, realized_pnl, total_costs), cross-binding fills, and BFF trading-pulse/portfolio-book/portfolio-book/holdings consistency.",
+    "exit_semantics": "Exit 0 passed; exit 77 unverifiable (missing/incomplete/unaligned/unobserved/unavailable BFF surface); exit 1 failed (reset/mismatch/broken lineage/wrong attribution/mixed failed+unverifiable)."
+  },
+  "counterexample_reproduction": {
+    "test": "scripts/test_dev_acceptance_stage.py::test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample",
+    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1."
+  },
+  "runtime_budget": {
+    "cadence": "On-demand read-only CLI only; no new recurring job or deploy gate.",
+    "size_and_count_at_hosted_scale": "Three default paper accounts (rt-3b65a843, rt-3252fa75, rt-ad81501b); emits one bounded JSON report on stdout; zero persistent files written.",
+    "growth_per_day": "0 bytes",
+    "cap": "Existing MAX_INPUT_BYTES (32 MiB) per JSON read; no ledger instantiated with state_path.",
+    "cleanup": "Process exit releases in-memory structures; read-only verification leaves before/after state files byte-for-byte unchanged."
+  },
+  "validation": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "135 passed, 1 warning in 60.52s (includes 6 new replacement continuity test functions covering counterexample, 3 named accounts, flat/0-fill/non-flat/cross-binding SELL, inter-snapshot fills, resets, misattribution, lineage failures, and exit 77 vs 1)."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
+      "exit_code": 0,
+      "result": "20 passed, 184 deselected, 47 subtests passed in 4.76s."
+    },
+    {
+      "command": "timeout 60 python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "394 entries, 4 waivers, 0 failures."
+    },
+    {
+      "command": "timeout 30 .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 30 env -u PANTHEON_PERFORMANCE_STATE_ROOT -u PANTHEON_RUNTIME_MANAGER_URL -u PANTHEON_TELEMETRY_URL .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings",
+      "exit_code": 77,
+      "result": "Unverifiable (paper_account_read_only_inputs_unavailable), preserving single-point stage skip contract."
+    },
+    {
+      "command": "timeout 30 .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --verify-replacement",
+      "exit_code": 77,
+      "result": "Unverifiable (scope='replacement_continuity', code='missing_before_or_after_snapshot'), never falling back to ledger_invariants."
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "independent_review": "Codex to verify exact-head continuity audit, strict separation of single-point vs continuity scopes, exit 77 vs 1 boundaries, regression tests, and absence of out-of-scope edits.",
+  "residual_findings": [
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "Actual before/after hosted snapshots, real retired_at ledger/BFF comparison for the three named accounts, and hosted acceptance remain on the original task."
+    }
+  ]
+}
