@@ -11,11 +11,11 @@
   "changes": {
     "scripts/measure_hosted_storage.py": [
       "REMOTE_SCRIPT emits @@capacity before @@files: read-only stat / stat -f (5 s per probe, 60 s total for mounts, /data/source-ingest first) inside a container for each unique (mount_key, destination), plus host / and /var/lib/docker.",
-      "report adds filesystems (one row per st_dev, never summed) and source_capacity (path, status meets_floor|below_floor|unknown, available bytes, filesystem id, whether it shares a filesystem with host root and docker storage).",
-      "Red findings: source_disk_below_floor when available < 21474836480 (same floor and comparison as IntradayStore.check_disk_budget); source_capacity_unknown when a capture with a capacity section cannot prove the source mount's capacity.",
+      "report adds filesystems (one row per (st_dev, filesystem id), never summed; a match on only one of the two keeps separate rows and leaves sharing unknown) and source_capacity (path, status meets_floor|below_floor|unknown, available bytes, filesystem id, whether it shares a filesystem with host root and docker storage).",
+      "A probe with no blocks or more available than total blocks is unknown. Red findings: source_disk_below_floor when available < 21474836480 (same floor and comparison as IntradayStore.check_disk_budget); source_capacity_unknown when a capture with a capacity section cannot prove the source mount's capacity.",
       "Host df (headline.disk) and docker_df are retained as before and are never used as source capacity. The previous script had no automated judgement based on host df; this adds the source judgement from the source mount only. No reclaimable amount or cache attribution is derived."
     ],
-    "scripts/test_measure_hosted_storage.py": "collect (local transport + mock docker) then report: 17179348992 refused, 21474836480 and 21474840576 accepted, checked against the source guard; child mount on another device; alias views; capacity exit 124/1, malformed, missing mount; docker system df timeout; truncated capture; GNU and BusyBox stat."
+    "scripts/test_measure_hosted_storage.py": "collect (local transport + mock docker) then report: 17179348992 refused, 21474836480 and 21474840576 accepted, checked against the source guard; child mount on another device; zero available; available above total and zero total; host stat pinned by a fake stat for matching and contradicting identities; alias views; capacity exit 124/1, malformed, missing mount; docker system df timeout; truncated capture; GNU and BusyBox stat."
   },
   "source_semantics": {
     "guard": "services/source_ingestion/intraday_store.py check_disk_budget: shutil.disk_usage(INTRADAY_STORE_ROOT).free < max(10 x projected remaining bytes, 20 GiB) raises disk_budget_exhausted",
@@ -24,7 +24,7 @@
   },
   "tests": {
     "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py scripts/test_ci_test_inventory.py",
-    "result": "75 passed, 10 subtests passed",
+    "result": "77 passed, 15 subtests passed",
     "exit_status": 0,
     "guards": "scripts/ci_test_inventory.py check: ok; scripts/check_test_wall_clock.py check: ok",
     "evidence_class": "Local fixtures and mock docker only. The new probe has not run on the hosted VM."
