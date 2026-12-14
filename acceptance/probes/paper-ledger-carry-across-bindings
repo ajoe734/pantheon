@@ -2717,16 +2717,26 @@ def _verify_event_attribution(
     meta = event.get("metadata")
     if not isinstance(meta, dict):
         raise _ContinuityFailure("history_attribution_mismatch")
+    # A missing binding id is only unverifiable; every check that does not need
+    # it still runs, so an explicit contradiction on the same event stays a failure.
     raw_bid = event.get("binding_id") or event.get("runtime_binding_id")
-    if raw_bid in (None, ""):
-        raise _ContinuityUnverifiable("attribution_missing")
-    if not isinstance(raw_bid, str) or not raw_bid.strip():
-        raise _ContinuityFailure("history_attribution_mismatch")
-    bid = raw_bid.strip()
-    if event.get("binding_id", bid) != bid or event.get("runtime_binding_id", bid) != bid:
-        raise _ContinuityFailure("history_attribution_mismatch")
-    if meta.get("binding_id", bid) != bid or meta.get("runtime_binding_id", bid) != bid:
-        raise _ContinuityFailure("history_attribution_mismatch")
+    bid = None
+    if raw_bid not in (None, ""):
+        if not isinstance(raw_bid, str) or not raw_bid.strip():
+            raise _ContinuityFailure("history_attribution_mismatch")
+        bid = raw_bid.strip()
+        if event.get("binding_id", bid) != bid or event.get("runtime_binding_id", bid) != bid:
+            raise _ContinuityFailure("history_attribution_mismatch")
+        if meta.get("binding_id", bid) != bid or meta.get("runtime_binding_id", bid) != bid:
+            raise _ContinuityFailure("history_attribution_mismatch")
+    else:
+        claims = [
+            meta[key]
+            for key in ("binding_id", "runtime_binding_id")
+            if meta.get(key) not in (None, "")
+        ]
+        if any(not isinstance(value, str) for value in claims) or len(set(claims)) > 1:
+            raise _ContinuityFailure("history_attribution_mismatch")
     for key in ("tenant_id", "runtime_id", "capital_pool_id"):
         claim = event.get(key)
         if claim in (None, ""):
@@ -2825,12 +2835,16 @@ def _verify_event_attribution(
         include_target=True,
         observed_fallback=(
             observed_event_gov_by_bid.setdefault(bid, {})
-            if observed_event_gov_by_bid is not None
+            if bid is not None and observed_event_gov_by_bid is not None
             else None
         ),
         error_cls=_ContinuityFailure,
         error_code="history_attribution_mismatch",
     )
+    if bid is None:
+        if missing_attribution is None:
+            raise _ContinuityUnverifiable("attribution_missing")
+        missing_attribution.append("binding_id")
     return bid
 
 
@@ -3762,6 +3776,34 @@ def _lineage_parent_retired_map(lineage, windows):
     return parent_retired
 
 
+def _verify_forward_edge_governance(lineage, start_idx, *gov_maps):
+    """Mirror the runtime-manager forward-replace rule on every new parent/child edge.
+
+    Explicit persona capital authorization is carried unchanged along the chain,
+    and each child must deploy a different (artifact_id, artifact_version) pair.
+    Undeclared values are never guessed.
+    """
+    def declared(item, field):
+        bid = item["binding_id"]
+        return next((m[bid][field] for m in gov_maps if field in m.get(bid, {})), None)
+
+    authority = None
+    for idx in range(start_idx, len(lineage)):
+        value = declared(lineage[idx], "persona_capital_binding_id")
+        if value is not None:
+            if authority is not None and value != authority:
+                raise _ContinuityFailure("replacement_identity_mismatch")
+            authority = value
+        if idx == start_idx:
+            continue
+        parent_pair, child_pair = (
+            tuple(declared(item, field) for field in ("artifact_id", "artifact_version"))
+            for item in (lineage[idx - 1], lineage[idx])
+        )
+        if None not in parent_pair and parent_pair == child_pair:
+            raise _ContinuityFailure("replacement_identity_mismatch")
+
+
 def _verify_replacement_lineage(before_binding, before_catalog, after_binding, after_catalog, identity):
     from services.execution.lean_runtime.paper_runtime import verified_paper_account_lineage
 
@@ -3779,6 +3821,7 @@ def _verify_replacement_lineage(before_binding, before_catalog, after_binding, a
         raise _ContinuityFailure("forward_lineage_mismatch") from exc
 
     before_gov_by_bid = {}
+    after_gov_by_bid = {}
     for item in before_lineage:
         if _explicit_paper_account_identity(item) != identity:
             raise _ContinuityFailure("replacement_identity_mismatch")
@@ -3798,6 +3841,7 @@ def _verify_replacement_lineage(before_binding, before_catalog, after_binding, a
             error_code="replacement_identity_mismatch",
         )
         bid = item["binding_id"]
+        after_gov_by_bid[bid] = gov
         if bid in before_gov_by_bid:
             for gfield, gval in gov.items():
                 if gfield in before_gov_by_bid[bid] and before_gov_by_bid[bid][gfield] != gval:
@@ -3865,6 +3909,10 @@ def _verify_replacement_lineage(before_binding, before_catalog, after_binding, a
                 persona_ids.add(pid)
         if len(persona_ids) > 1:
             raise _ContinuityFailure("replacement_identity_mismatch")
+
+    _verify_forward_edge_governance(
+        after_lineage, len(before_ids) - 1, after_gov_by_bid, before_gov_by_bid,
+    )
 
     before_windows = _validate_lineage_timeline(before_lineage)
     after_windows = _validate_lineage_timeline(after_lineage)
@@ -7429,6 +7477,9 @@ def _audit_single_replacement_account(
                     if gfield in existing_gov and existing_gov[gfield] != gval:
                         raise _ContinuityFailure("replacement_identity_mismatch")
                     existing_gov[gfield] = gval
+    _verify_forward_edge_governance(
+        after_lineage, len(before_lineage) - 1, observed_gov_by_bid,
+    )
     observed_event_gov_by_bid = {}
 
     if not math.isclose(
@@ -7463,6 +7514,8 @@ def _audit_single_replacement_account(
             observed_event_gov_by_bid=observed_event_gov_by_bid,
             missing_attribution=missing_attribution,
         )
+        if ebid is None:
+            continue
         if ebid not in before_id_set:
             raise _ContinuityFailure("forward_lineage_mismatch")
         b_eff, b_ret = before_windows[ebid]
@@ -7488,6 +7541,8 @@ def _audit_single_replacement_account(
             observed_event_gov_by_bid=observed_event_gov_by_bid,
             missing_attribution=missing_attribution,
         )
+        if ebid is None:
+            continue
         if ebid in before_id_set:
             b_eff, b_ret = after_windows[ebid]
             p_ret = after_parent_retired[ebid]
@@ -7513,6 +7568,9 @@ def _audit_single_replacement_account(
             post_retirement_events.append(event)
         else:
             raise _ContinuityFailure("forward_lineage_mismatch")
+    _verify_forward_edge_governance(
+        after_lineage, len(before_ids) - 1, observed_gov_by_bid, observed_event_gov_by_bid,
+    )
     # Raised only after every event was checked, so a conflict is never masked.
     if missing_attribution:
         raise _ContinuityUnverifiable("attribution_missing")
@@ -7618,6 +7676,11 @@ def _audit_single_replacement_account(
             retired_at_dt=retired_at_dt,
             is_successor=True,
         )
+    )
+
+    # Checkpoints and pending publications may be the only source of a declaration.
+    _verify_forward_edge_governance(
+        after_lineage, len(before_ids) - 1, observed_gov_by_bid, observed_event_gov_by_bid,
     )
 
     pending_fill_unverifiable = _verify_fill_event_booked_states(

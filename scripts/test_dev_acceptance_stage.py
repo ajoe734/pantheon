@@ -9950,20 +9950,18 @@ def test_paper_ledger_replacement_continuity_verifies_persona_capital_binding_id
     assert res_ok1.returncode == 0, res_ok1.stdout + res_ok1.stderr
     assert json.loads(res_ok1.stdout)["complete_proof"] is True
 
-    # Positive control 2b: different binding_ids (rb-hy-old vs rb-hy-new) need not share authorization -> exit 0.
-    sub_ok2 = tmp_path / "r14_f2_distinct_bindings_distinct_pcb_ok"
+    # A forward replacement must carry the parent's authorization unchanged -> exit 1.
+    sub_ok2 = tmp_path / "r14_f2_forward_child_changes_pcb"
     sc_ok2 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok2))
     _populate_pcbs(
         sc_ok2,
-        overrides={
-            ("rb-hy-old", "before_snapshot"): "pcb-rt-3b65a843-v1",
-            ("rb-hy-old", "after_snapshot"): "pcb-rt-3b65a843-v1",
-            ("rb-hy-new", "after_snapshot"): "pcb-rt-3b65a843-v2",
-        },
+        overrides={("rb-hy-new", "after_snapshot"): "pcb-rt-3b65a843-v2"},
     )
     res_ok2 = _run_continuity_cli(sub_ok2, sc_ok2)
-    assert res_ok2.returncode == 0, res_ok2.stdout + res_ok2.stderr
-    assert json.loads(res_ok2.stdout)["complete_proof"] is True
+    assert res_ok2.returncode == 1, res_ok2.stdout + res_ok2.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_ok2.stdout)["accounts"]}["rt-3b65a843"]["code"] == (
+        "replacement_identity_mismatch"
+    )
 
     # Exact Codex counterexample 2a: only after.histories['rt-3b65a843'].bindings[1] changed to pcb-rt-3252fa75 -> exit 1.
     sub_f1 = tmp_path / "r14_f2_after_history_new_binding_pcb_conflict"
@@ -10325,7 +10323,7 @@ def test_paper_ledger_replacement_continuity_verifies_per_binding_event_and_chec
     """Covers PR #8916 round-15 finding (2): enforce per-binding governance/artifact identity on events & checkpoints."""
     def _gov_for_binding(binding_id: str) -> dict[str, str]:
         return {
-            "persona_capital_binding_id": f"pcb-{binding_id}",
+            "persona_capital_binding_id": f"pcb-{binding_id.rsplit('-', 1)[0]}",
             "plan_id": f"plan-{binding_id}",
             "artifact_id": f"art-{binding_id}",
             "artifact_version": "2.0.0" if binding_id.endswith("-new") else "1.0.0",
@@ -10384,7 +10382,7 @@ def test_paper_ledger_replacement_continuity_verifies_per_binding_event_and_chec
         }
         sc["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {"rb-qh-new": qh_snap}
 
-    # Positive control: distinct bindings carry distinct authorizations/plans/artifacts/versions and matching events/snapshots -> exit 0.
+    # Positive control: one authorization per forward chain, distinct plans/artifacts/versions, matching events/snapshots -> exit 0.
     sub_ok = tmp_path / "r15_f2_distinct_binding_gov_ok"
     sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
     _populate_per_binding_gov(sc_ok)
@@ -11074,3 +11072,125 @@ def test_paper_ledger_replacement_continuity_checks_redelivery_owner_and_own_env
         assert (row["status"], row["code"]) == ("unverifiable", "attribution_missing"), (key, report)
         code, report, row = _run(f"wrong_{key}", lambda _sc, ev, _t, key=key: ev.__setitem__(key, "other"))
         assert (code, report["complete_proof"]) == (1, False), (key, report)
+
+
+def _append_qh_third_binding(sc: dict) -> None:
+    """Extend rt-ad81501b's after snapshot to a two-segment forward chain (old -> new -> third)."""
+    snap = sc["after_snapshot"]
+    history = snap["histories"]["rt-ad81501b"]
+    cut = "2026-12-10T05:00:00Z"
+    third = _continuity_binding(
+        "rb-qh-third", runtime_id="rt-ad81501b", pool_id="pool-qh", persona_id="persona-qh",
+        status="active", effective_at=cut, parent_id="rb-qh-new", replacement_kind="forward",
+    )
+    for rows in (snap["bindings"], history["bindings"]):
+        for row in rows:
+            if row["binding_id"] == "rb-qh-new":
+                row.update(status="retired", retired_at=cut)
+        rows.append(dict(third))
+    history["binding_lineage"].append("rb-qh-third")
+
+    accounts = []
+    for bid, rid in (
+        ("rb-hy-new", "rt-3b65a843"), ("rb-cc-new", "rt-3252fa75"), ("rb-qh-third", "rt-ad81501b"),
+    ):
+        binding = next(b for b in snap["bindings"] if b["binding_id"] == bid)
+        ledger, _ = _write_continuity_ledger(
+            sc["after_root"], binding, snap["bindings"], snap["histories"][rid],
+        )
+        accounts.append({"binding": binding, "ledger": ledger})
+    snap.update(_build_bff_bundle(accounts, snapshot_at=sc["after_captured"]))
+
+
+def test_paper_ledger_replacement_continuity_enforces_forward_edge_governance(tmp_path):
+    """Covers PR #8916 round-19 finding (1): every new forward edge keeps authorization and changes the artifact pair."""
+    def _run(name: str, gov_by_binding: dict[str, dict], *, sources=("catalog", "history", "events"), chain=False):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        if chain:
+            _append_qh_third_binding(sc)
+        for snap_key in ("before_snapshot", "after_snapshot"):
+            snap = sc[snap_key]
+            history = snap["histories"]["rt-ad81501b"]
+            rows = []
+            if "catalog" in sources:
+                rows += snap["bindings"]
+            if "history" in sources:
+                rows += history["bindings"]
+            if "events" in sources:
+                rows += history["events"]
+            for row in rows:
+                row.update(gov_by_binding.get(row["binding_id"], {}))
+        res = _run_continuity_cli(sub, sc)
+        report = json.loads(res.stdout)
+        return res.returncode, {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"], report
+
+    def _gov(pcb: str | None, version: str | None) -> dict:
+        gov = {"artifact_id": "artifact-qh"}
+        if pcb is not None:
+            gov["persona_capital_binding_id"] = pcb
+        if version is not None:
+            gov["artifact_version"] = version
+        return gov
+
+    code, _row, report = _run("edge_ok", {"rb-qh-old": _gov("pcb-qh", "1"), "rb-qh-new": _gov("pcb-qh", "2")})
+    assert code == 0 and report["complete_proof"] is True, report
+
+    conflicts = {"pcb": _gov("pcb-cc", "2"), "artifact_pair": _gov("pcb-qh", "1")}
+    for label, child in conflicts.items():
+        for sources in (("catalog", "history", "events"), ("catalog",), ("history",), ("events",)):
+            code, row, report = _run(
+                f"edge_{label}_{'_'.join(sources)}",
+                {"rb-qh-old": _gov("pcb-qh", "1"), "rb-qh-new": child},
+                sources=sources,
+            )
+            assert code == 1 and report["complete_proof"] is False, (label, sources, report)
+            assert row["status"] == "failed" and row["code"] == "replacement_identity_mismatch", (label, sources, row)
+
+    # A -> B -> C: only direct parent/child pairs must differ, so C may redeploy A's pair.
+    good_a, good_b, good_c = _gov("pcb-qh", "1"), _gov("pcb-qh", "2"), _gov("pcb-qh", "1")
+    code, _row, report = _run(
+        "chain_ok", {"rb-qh-old": good_a, "rb-qh-new": good_b, "rb-qh-third": good_c}, chain=True,
+    )
+    assert code == 0 and report["complete_proof"] is True, report
+    chain_conflicts = {
+        "b_pcb": (_gov("pcb-cc", "2"), good_c),
+        "b_reuses_a_pair": (_gov("pcb-qh", "1"), _gov("pcb-qh", "3")),
+        "c_reuses_b_pair": (good_b, _gov("pcb-qh", "2")),
+        "c_pcb_across_undeclared_b": (_gov(None, "2"), _gov("pcb-cc", "1")),
+    }
+    for label, (gov_b, gov_c) in chain_conflicts.items():
+        code, row, report = _run(
+            f"chain_{label}", {"rb-qh-old": good_a, "rb-qh-new": gov_b, "rb-qh-third": gov_c}, chain=True,
+        )
+        assert code == 1 and row["code"] == "replacement_identity_mismatch", (label, report)
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"tenant_id": "other"},
+        {"deployment_stage": "live"},
+        {"runtime_id": "rt-other"},
+        {"capital_pool_id": "pool-other"},
+        {"execution_mode": "live"},
+        {"is_real_order": True},
+    ],
+)
+def test_paper_ledger_replacement_continuity_conflict_beats_missing_binding_id(tmp_path, conflict):
+    """Covers PR #8916 round-19 finding (2): explicit contradictions fail even when the binding id is absent."""
+    def _run(name: str, updates: dict):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        event = sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]
+        event.pop("binding_id", None)
+        event.pop("runtime_binding_id", None)
+        event.update(updates)
+        res = _run_continuity_cli(sub, sc)
+        report = json.loads(res.stdout)
+        return res.returncode, {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
+
+    code, row = _run("missing_only", {})
+    assert (code, row["status"], row["code"]) == (77, "unverifiable", "attribution_missing")
+    code, row = _run("missing_and_conflict", conflict)
+    assert code == 1 and row["status"] == "failed", row
