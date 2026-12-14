@@ -1961,6 +1961,14 @@ def _reconcile_ledger_pending_fill_publications(
         # Redelivery lets record metadata override the emitter's own declaration.
         rec_meta = rec.get("metadata") or {}
         hev = history_fills_by_id.get(eid, (None, {}))[1]
+        if ev_type == "paper_fill_simulated":
+            price_issue = _market_price_time_issue(
+                {"order_type": (hev.get("metadata") or {}).get("order_type"), **rec_meta},
+                not_after=rec.get("created_at") or hev.get("created_at") or snapshot_captured_at_dt,
+            )
+            if price_issue == "market_price_after_fill":
+                raise _ContinuityFailure(price_issue)
+            pending_unverifiable = pending_unverifiable or price_issue
         owner_bid = (
             rec_meta.get("binding_id")
             or rec_meta.get("runtime_binding_id")
@@ -2806,6 +2814,34 @@ def _verify_ledger_against_history(
         pending_unverifiable = pair_unverifiable
 
     return ledger, expected, pending_unverifiable, len(synthetic_unadmitted)
+
+
+def _market_price_time_issue(meta, *, not_after):
+    """Check an explicit market price time against the record that used it.
+
+    The runtime dates a market fill by this value, and a fill cannot use a price
+    observed after its own record. A legacy date-only value is compared by
+    Taiwan date; omitted values and limit fills are not judged.
+    """
+    raw = meta.get("market_price_as_of")
+    if raw in (None, "") or str(meta.get("order_type") or "market").lower() != "market":
+        return None
+    bound = _parse_utc_timestamp(not_after) if isinstance(not_after, str) else not_after
+    if bound is None:
+        return "market_price_time_unverifiable"
+    text = raw.strip() if isinstance(raw, str) else ""
+    if len(text) == 10:
+        try:
+            later = date.fromisoformat(text).isoformat() > _taiwan_date_str(bound)
+        except ValueError:
+            return "market_price_time_unverifiable"
+    else:
+        priced_at = _parse_utc_timestamp(text)
+        if priced_at is None:
+            return "market_price_time_unverifiable"
+        # Record times are written to whole seconds.
+        later = priced_at.replace(microsecond=0) > bound
+    return "market_price_after_fill" if later else None
 
 
 def _verify_event_attribution(
@@ -7730,7 +7766,15 @@ def _audit_single_replacement_account(
     _verify_forward_edge_governance(
         after_lineage, len(before_ids) - 1, observed_gov_by_bid, observed_event_gov_by_bid,
     )
+    price_issues = {
+        _market_price_time_issue(event["metadata"], not_after=ts)
+        for ts, _eid, event in sorted_before + sorted_after
+    }
+    if "market_price_after_fill" in price_issues:
+        raise _ContinuityFailure("market_price_after_fill")
     # Raised only after every event was checked, so a conflict is never masked.
+    if "market_price_time_unverifiable" in price_issues:
+        raise _ContinuityUnverifiable("market_price_time_unverifiable")
     if missing_attribution:
         raise _ContinuityUnverifiable("attribution_missing")
 

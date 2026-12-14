@@ -11505,3 +11505,87 @@ def test_paper_ledger_replacement_continuity_position_sessions_with_new_fill(tmp
     if expected_exit:
         account = {a["runtime_id"]: a for a in report["accounts"]}["rt-3b65a843"]
         assert account["code"] == "ledger_position_session_mismatch", report
+
+
+@pytest.mark.parametrize("priced_at,order_type,expected_exit,code", [
+    ("2026-12-09T04:00:00Z", "market", 0, None),
+    ("2026-12-09T05:00:00.500Z", "market", 0, None),
+    ("2026-12-09", "market", 0, None),
+    ("2026-12-10T01:00:00Z", "limit", 0, None),
+    ("2026-12-09T06:00:00Z", "market", 1, "market_price_after_fill"),
+    ("2026-12-09T11:00:00Z", "market", 1, "market_price_after_fill"),
+    ("2026-12-10T01:00:00Z", None, 1, "market_price_after_fill"),
+    ("2026-12-10", "market", 1, "market_price_after_fill"),
+    ("2026-12-09T04:00:00", "market", 77, "market_price_time_unverifiable"),
+])
+def test_paper_ledger_replacement_continuity_retired_fill_market_price_time(
+    tmp_path, priced_at, order_type, expected_exit, code,
+):
+    """A retired fill cannot be priced after its own record, even across sessions."""
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    after = sc["after_snapshot"]
+    fill = _continuity_fill(
+        "ev-hy-2", binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
+        symbol="0050.TWSE", quantity=10.0, price=205.0, created_at="2026-12-09T05:00:00Z",
+        ledger_fill_count=2, fee=10.0,
+        position_quantity_before=215.0, position_quantity_after=225.0, position_quantity=225.0,
+        cash_before=56938.73, cash_after=54878.73, ledger_cash=54878.73,
+    )
+    fill["metadata"]["market_price_as_of"] = priced_at
+    if order_type:
+        fill["metadata"]["order_type"] = order_type
+    after["histories"]["rt-3b65a843"]["events"].append(fill)
+    accounts = []
+    for binding in after["bindings"]:
+        if binding["status"] == "retired":
+            continue
+        ledger, _ = _write_continuity_ledger(
+            sc["after_root"], binding, after["bindings"], after["histories"][binding["runtime_id"]],
+        )
+        accounts.append({"binding": binding, "ledger": ledger})
+    after.update(_build_bff_bundle(accounts, snapshot_at=sc["after_captured"]))
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == expected_exit, report
+    if code:
+        account = {a["runtime_id"]: a for a in report["accounts"]}["rt-3b65a843"]
+        assert account["code"] == code, report
+
+
+def test_paper_ledger_replacement_continuity_closed_fill_market_price_time(tmp_path):
+    """A closing fill is checked even though no open position keeps its date."""
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    meta = sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"]
+    meta.update(order_type="market", market_price_as_of="2026-12-30T01:00:00Z")
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == 1, report
+    account = {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
+    assert account["code"] == "market_price_after_fill", report
+
+
+def test_paper_ledger_replacement_continuity_redelivery_market_price_time(tmp_path):
+    """Redelivery metadata may add a price time that history omits; it is checked too."""
+    from services.execution.lean_runtime.paper_runtime import OrderEvent, paper_account_state_filename
+
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    event = sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]
+    record = OrderEvent(
+        event_type="paper_fill_simulated", symbol=event["metadata"]["symbol"],
+        quantity=float(event["metrics"]["fill_quantity"]), fill_price=float(event["metrics"]["fill_price"]),
+        action="sell", submitted_to_broker=False,
+        metadata={**event["metadata"], "market_price_as_of": "2026-12-30T01:00:00Z"},
+        created_at=event["created_at"], event_id=event["event_id"],
+    ).to_dict()
+    path = sc["after_root"] / paper_account_state_filename(sc["after_snapshot"]["bindings"][5])
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    ledger["pending_fill_publications"] = [record]
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == 1, report
+    account = {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
+    assert account["code"] == "market_price_after_fill", report
