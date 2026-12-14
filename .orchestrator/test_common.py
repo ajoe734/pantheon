@@ -5040,3 +5040,240 @@ class CanonicalStatusPathsFenceTests(unittest.TestCase):
             rendered = common.canonical_status_paths({}, status_root, fill_defaults=True)
             self.assertEqual(rendered["state_file"], str(orch / "state.json"))
             self.assertEqual(rendered["approval_queue"], str(orch / "approval-queue.json"))
+
+
+class ActivityAuditMinimalP1OptimizationTests(unittest.TestCase):
+    def test_strict_activity_json_loads_duplicate_key_detection(self) -> None:
+        parsed = common.strict_activity_json_loads('{"a":1,"nested":{"x":2,"y":3}}')
+        self.assertEqual(parsed, {"a": 1, "nested": {"x": 2, "y": 3}})
+        with self.assertRaisesRegex(
+            common.DuplicateActivityJSONKeyError,
+            r"duplicate JSON key is forbidden: a$",
+        ):
+            common.strict_activity_json_loads('{"a":1,"b":2,"a":3,"b":4}')
+        with self.assertRaisesRegex(
+            common.DuplicateActivityJSONKeyError,
+            r"duplicate JSON key is forbidden: k$",
+        ):
+            common.strict_activity_json_loads('{"outer":{"k":1,"k":2}}')
+
+    def test_lineage_parent_cache_still_rejects_leaf_and_parent_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            cfg = {
+                "paths": {
+                    "activity_log": str(log_path),
+                    "activity_log_rotate_bytes": 1,
+                }
+            }
+            for idx in range(3):
+                common.write_activity_log(
+                    cfg,
+                    {"event_id": f"rot-{idx}", "payload": "x" * 128},
+                )
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with mock.patch.object(
+                    common,
+                    "_assert_no_symlink_components",
+                    wraps=common._assert_no_symlink_components,
+                ) as guard_spy:
+                    _raw, rows, archives = common._load_activity_rotation_lineage_unlocked(
+                        log_path,
+                        validate_archives=False,
+                    )
+            self.assertGreaterEqual(len(rows), 2)
+            # Lineage file check + unique parent dir check (not once per row).
+            self.assertLessEqual(guard_spy.call_count, 2)
+
+            leaf = archives[-1]
+            target_copy = root / "escaped.gz"
+            target_copy.write_bytes(leaf.read_bytes())
+            leaf.unlink()
+            leaf.symlink_to(target_copy)
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    common._load_activity_rotation_lineage_unlocked(
+                        log_path,
+                        validate_archives=False,
+                    )
+
+            # Parent symlink is also still rejected.
+            real_dir = root / "real_root"
+            real_dir.mkdir()
+            alias_dir = root / "alias_root"
+            alias_dir.symlink_to(real_dir, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                common._normalize_activity_lineage_archive_path(
+                    alias_dir / "ai-activity-log.jsonl",
+                    f"archive/logs/ai-activity-log.jsonl-{'a' * 64}.gz",
+                    verified_parents=set(),
+                    log_parent_abs=(alias_dir / "ai-activity-log.jsonl").parent.absolute(),
+                )
+
+    def test_validated_activity_rotation_resolution_row_has_no_undefined_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            archive_rel = f"archive/logs/ai-activity-log.jsonl-{'b' * 64}.gz"
+            superseding_rel = ".orchestrator/logs/activity-log-archive/ai-activity-log.jsonl-2026-07-16T1200Z.gz"
+            intent_seed = {
+                "schema_version": 1,
+                "log_name": log_path.name,
+                "archive_relative_path": archive_rel,
+                "archive_sha256": "b" * 64,
+                "tail_sha256": "c" * 64,
+                "source_sha256": "d" * 64,
+            }
+            intent_payload = {
+                **intent_seed,
+                "transaction_id": "activity-rotation-"
+                + common._canonical_json_sha256(intent_seed),
+            }
+            row = {
+                "record_type": common.ACTIVITY_ROTATION_RESOLUTION_RECORD_TYPE,
+                "schema_version": common.ACTIVITY_LOG_ROTATION_SCHEMA_VERSION,
+                "resolution_type": common.ACTIVITY_ROTATION_RESOLUTION_TYPE_SUPERSEDED,
+                "log_name": log_path.name,
+                "sequence": 1,
+                "resolution_id": "",
+                "previous_resolutions_sha256": "0" * 64,
+                "resolved_transaction_id": intent_payload["transaction_id"],
+                "intent_schema_version": 1,
+                "intent_sha256": common._canonical_json_sha256(intent_payload),
+                "intent_payload": intent_payload,
+                "archive_relative_path": archive_rel,
+                "archive_gzip_sha256": "1" * 64,
+                "archive_payload_sha256": "b" * 64,
+                "archive_byte_count": 10,
+                "archive_line_count": 1,
+                "stage_tail_sha256": "c" * 64,
+                "stage_tail_byte_count": 5,
+                "stage_tail_line_count": 1,
+                "source_sha256": "d" * 64,
+                "source_byte_count": 15,
+                "source_line_count": 2,
+                "superseding_relative_path": superseding_rel,
+                "superseding_gzip_sha256": "2" * 64,
+                "superseding_payload_sha256": "3" * 64,
+                "superseding_byte_count": 20,
+                "superseding_line_count": 3,
+                "post_intent_suffix_sha256": "4" * 64,
+                "post_intent_suffix_byte_count": 5,
+                "post_intent_suffix_line_count": 1,
+                "active_sha256": "5" * 64,
+                "active_byte_count": 8,
+                "active_line_count": 1,
+                "retained_overlap_sha256": "6" * 64,
+                "retained_overlap_byte_count": 3,
+                "retained_overlap_line_count": 0,
+                "post_rotation_suffix_sha256": "7" * 64,
+                "post_rotation_suffix_byte_count": 5,
+                "post_rotation_suffix_line_count": 1,
+                "inventory_sha256": "8" * 64,
+                "writer_guard_attestation": "test-guard",
+                "preserved_relative_dir": ".orchestrator/logs/preserved",
+            }
+            row["resolution_id"] = common.activity_rotation_resolution_id(row)
+            resolved_archive = common._validated_activity_rotation_resolution_row(
+                log_path,
+                row,
+                expected_sequence=1,
+                previous_resolutions_sha256="0" * 64,
+                validate_archives=False,
+            )
+            self.assertEqual(resolved_archive, root.absolute() / archive_rel)
+
+    def test_classify_source_variants(self) -> None:
+        cases = (
+            (Path("ai-activity-log.jsonl"), "active"),
+            (Path("ai-activity-log.jsonl-2026-07-16T1200Z.gz"), "legacy_ts_std"),
+            (Path("ai-activity-log.jsonl-0001.gz"), "legacy_ts_std"),
+            (Path("ai-activity-log-20260716T120000Z.jsonl.gz"), "legacy_ts_old"),
+            (Path(f"ai-activity-log.jsonl-{'e' * 64}.gz"), "content_addressed"),
+            (Path("unexpected.bin"), "unknown"),
+        )
+        for path, expected in cases:
+            with self.subTest(path=str(path)):
+                self.assertEqual(common.classify_source(path), expected)
+
+    def test_repair_activity_log_tail_unlocked_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            self.assertFalse(common.repair_activity_log_tail_unlocked(log_path))
+            log_path.write_bytes(b"")
+            self.assertFalse(common.repair_activity_log_tail_unlocked(log_path))
+            log_path.write_bytes(b'{"event_id":"e1"}\n')
+            self.assertFalse(common.repair_activity_log_tail_unlocked(log_path))
+
+            log_path.write_bytes(b'{"event_id":"e1"}\n{"event_id":"e2"}')
+            self.assertTrue(common.repair_activity_log_tail_unlocked(log_path))
+            self.assertEqual(
+                log_path.read_bytes(),
+                b'{"event_id":"e1"}\n{"event_id":"e2"}\n',
+            )
+
+            log_path.write_bytes(b'{"event_id":"e1"}\n{"event_id":')
+            self.assertTrue(common.repair_activity_log_tail_unlocked(log_path))
+            self.assertEqual(log_path.read_bytes(), b'{"event_id":"e1"}\n')
+
+            log_path.write_bytes(b'{"event_id":"e1","event_id":"e2"}')
+            with self.assertRaisesRegex(RuntimeError, "duplicate JSON key"):
+                common.repair_activity_log_tail_unlocked(log_path)
+
+    def test_recent_activity_sources_unlocked_scandir_discovery_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "ai-activity-log.jsonl"
+            archive_dir = root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "paths": {
+                    "activity_log": str(log_path),
+                    "activity_log_rotate_bytes": 1,
+                }
+            }
+            for idx in range(2):
+                common.write_activity_log(
+                    cfg,
+                    {"event_id": f"reg-{idx}", "payload": "x" * 128},
+                )
+            unreg = archive_dir / f"{log_path.name}-2026-07-16T1200Z.gz"
+            with gzip.open(unreg, "wt", encoding="utf-8") as handle:
+                handle.write('{"event_id":"legacy-1"}\n')
+            old_unreg = archive_dir / f"{log_path.name}-2026-01-01T0000Z.gz"
+            with gzip.open(old_unreg, "wt", encoding="utf-8") as handle:
+                handle.write('{"event_id":"legacy-old"}\n')
+            os.utime(old_unreg, (1000.0, 1000.0))
+            now = time.time()
+            os.utime(unreg, (now + 10.0, now + 10.0))
+
+            with common.activity_audit_lock_file(log_path, shared=False):
+                sources = common._recent_activity_sources_unlocked(log_path, now - 60.0)
+            source_paths = [p for p, _payload in sources]
+            self.assertIn(unreg, source_paths)
+            self.assertNotIn(old_unreg, source_paths)
+            self.assertIn(log_path, source_paths)
+
+            # Missing registered archive still raises exact RuntimeError.
+            _raw, _rows, registered = common._load_activity_rotation_lineage_unlocked(
+                log_path,
+                validate_archives=False,
+            )
+            registered[0].unlink()
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with self.assertRaisesRegex(RuntimeError, "activity lineage archive is missing"):
+                    common._recent_activity_sources_unlocked(log_path, now - 60.0)
+
+            # Leaf symlink on unregistered archive is still rejected.
+            target = root / "outside.gz"
+            target.write_bytes(unreg.read_bytes())
+            unreg.unlink()
+            unreg.symlink_to(target)
+            # Re-create empty placeholder for missing registered archive? Remove lineage or test symlink before unlink:
+            # Instead clear lineage so unregistered symlink is reached directly.
+            common.activity_rotation_lineage_path(log_path).unlink()
+            with common.activity_audit_lock_file(log_path, shared=False):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    common._recent_activity_sources_unlocked(log_path, now - 60.0)
