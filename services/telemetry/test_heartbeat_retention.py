@@ -2766,10 +2766,11 @@ def wide_anchors(pg_cluster: str, request: pytest.FixtureRequest) -> tuple[str, 
                 assert sync["complete"]
                 if stage == "updated":
                     assert not sync["rebuilt"] and sync["rows_scanned"] == 86
+                # Include auxiliary forks for both indexes, just as pg_indexes_size does.
                 sizes = dict(await conn.fetchrow("""
                     SELECT pg_relation_size(a) AS heap, pg_table_size(a) AS table_bytes,
-                           pg_relation_size('public.telemetry_retention_14d_anchors_pkey') AS pk,
-                           pg_relation_size('public.idx_telemetry_retention_14d_anchors_event_id') AS event_idx,
+                           pg_total_relation_size('public.telemetry_retention_14d_anchors_pkey') AS pk,
+                           pg_total_relation_size('public.idx_telemetry_retention_14d_anchors_event_id') AS event_idx,
                            pg_indexes_size(a) AS indexes, pg_total_relation_size(a) AS total
                     FROM (SELECT 'public.telemetry_retention_14d_anchors'::regclass AS a) relation
                 """))
@@ -2787,7 +2788,8 @@ def wide_anchors(pg_cluster: str, request: pytest.FixtureRequest) -> tuple[str, 
                 assert len(reference) == observations + (86 if stage == "updated" else 0)
                 stored = await conn.fetch("SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors")
                 assert {r["event_id"] for r in stored} == reference
-                print(count, stage, sizes, widths, len(reference))
+                print(json.dumps({"anchors": count, "stage": stage, "bytes": sizes,
+                                  "group_key_bytes": widths, "kept_ids": len(reference)}))
             return dsn, count, totals
         finally:
             await conn.close()
@@ -2827,6 +2829,12 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
                 FROM public.telemetry_retention_14d_anchors ORDER BY rule_name, group_key
             """
             before = await conn.fetch(winners)
+            integrity = """
+                SELECT anchor_row_count, anchor_digest_lo, anchor_digest_hi
+                FROM public.telemetry_retention_14d_state WHERE state_id = 'default'
+            """
+            state = await conn.fetchrow(integrity)
+            assert state["anchor_row_count"] == count
             await conn.execute(f"PREPARE first_page AS {_anchor_integrity_sql(first=True)}")
             await conn.execute(f"PREPARE next_page AS {_anchor_integrity_sql(first=False)}")
             for mode in ("force_generic_plan", "force_custom_plan"):
@@ -2849,6 +2857,7 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
             sync = await sync_protected_telemetry_anchors(conn, max_chunks=20)
             assert sync["complete"] and sync["rebuilt"]
             assert await conn.fetch(winners) == before
+            assert await conn.fetchrow(integrity) == state
         finally:
             await conn.close()
 
