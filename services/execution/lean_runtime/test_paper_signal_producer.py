@@ -413,6 +413,41 @@ class TestPaperSignalProducer(unittest.TestCase):
             self.assertFalse(state["live_order_submission_enabled"])
 
     @patch("urllib.request.urlopen")
+    def test_one_close_policy_without_pinned_minimum_fails_closed(self, urlopen):
+        binding = {"market_data_policy": {
+            "owner": "source-ingest", "minimum_closes": 1, "max_age_seconds": 300,
+        }}
+        with self.assertRaises(_psp.SignalDecisionUnavailable) as error:
+            _psp._market_input_for_binding(binding, {}, now_iso=_NOW)
+        self.assertEqual(error.exception.code, "market_input_policy_invalid")
+        urlopen.assert_not_called()
+
+    @patch("urllib.request.urlopen")
+    def test_pinned_lookback_and_stricter_policy_drive_source_window(self, urlopen):
+        from services.execution.lean_runtime.test_current_artifact_signal import _artifact, _binding
+
+        artifact = _artifact()
+        key = artifact["strategy_logic"]["lookback_parameter"]
+        artifact["parameters"][key] = 120
+        for control in artifact["mutation_surface"]["controls"]:
+            if control["parameter_key"] == key:
+                control["current_value"] = control["allowed_range"]["max"] = 120
+        binding = _binding(artifact, binding_id="rb-window", include_market_input=False)
+        policy = {"owner": "source-ingest", "max_age_seconds": 300}
+        binding["market_data_policy"] = policy
+        urlopen.return_value.__enter__.return_value.read.return_value = json.dumps({
+            "symbol": "AAPL.US", "closes": [100] * 60,
+        }).encode()
+        with patch.dict(os.environ, {"PANTHEON_SOURCE_INGEST_URL": "http://source-ingest:8080"}):
+            for minimum, requested in ((2, 120), (180, 180)):
+                policy["minimum_closes"] = minimum
+                with self.assertRaises(_psp.SignalDecisionUnavailable) as error:
+                    _psp.CurrentArtifactStrategy()(binding, _NOW)
+                self.assertEqual(error.exception.code, "market_input_insufficient")
+                self.assertIn(f"requires {requested} closes", str(error.exception))
+                self.assertTrue(urlopen.call_args.args[0].full_url.endswith(f"&min_closes={requested}"))
+
+    @patch("urllib.request.urlopen")
     def test_min_closes_requested_and_history_insufficient_reason(self, mock_urlopen) -> None:
         from services.execution.lean_runtime.paper_signal_producer import (
             SignalDecisionUnavailable, _market_input_for_binding,
