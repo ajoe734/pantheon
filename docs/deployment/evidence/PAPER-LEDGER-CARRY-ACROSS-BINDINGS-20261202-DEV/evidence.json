@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "validated_source": "b3a734a9c7d998f614c4eaaa54ce1cb1f5e7bb31",
+  "validated_source": "47eeba80e5ab3e299c5c2d2c13c925cce412a8e6",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -54,7 +54,8 @@
       "0d2708328fea2df01d1337000098f786879f6116",
       "dd1ccb65fe848d6513f71973a1f647185c892a2b",
       "84020db81fff5f12e21ddd73a2be6645dbd64bed",
-      "bec1e221ff6d436e06884e7cfa3e7a55f979f549"
+      "bec1e221ff6d436e06884e7cfa3e7a55f979f549",
+      "beaf2a1e65cbc3026b43d909d57413f9284d751d"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -142,9 +143,9 @@
   },
   "validation": [
     {
-      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q <node ids of scripts/test_dev_acceptance_stage.py, in bounded batches>",
+      "command": "timeout 590 python -m pytest scripts/test_dev_acceptance_stage.py -k <paper_ledger | not paper_ledger>",
       "exit_code": 0,
-      "result": "316 passed in eight batches (40, 40, 40, 40, 39, 39, 39, 39), each exit 0, run together under xargs -P 8."
+      "result": "324 tests covered: 195 paper_ledger and 127 others passed, plus the 2 fractional-second cases run after being added (-k retirement_second); each exit 0. Run with an existing local pytest venv."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -179,7 +180,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the two bec1e221ff findings (BFF and other time-aligned replays use the ledger booking time; a pending record attributed to a retired binding after its retirement fails), preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the two beaf2a1e65cb findings (a split booked in the retirement second follows explicit binding attribution or is unverifiable; a booking before the Taiwan effective trading day fails), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
@@ -196,6 +197,10 @@
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
       "finding": "The owner history export drops the corporate action booking time. Once the pending event is acked and a later mark replaces the action's mark, an action effective on or before retirement that was not already in the before export is unverifiable (77)."
+    },
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "A corporate action booked in the retirement second with no binding named on the owner row or a pending record (for example after ack) is unverifiable (77)."
     }
   ]
 }
