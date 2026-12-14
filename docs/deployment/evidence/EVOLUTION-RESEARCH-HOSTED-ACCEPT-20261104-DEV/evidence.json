@@ -1,0 +1,216 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "scope": "Isolated local test inputs and readback only. The original task retains #7888, its human decision, candidate and hosted acceptance evidence.",
+  "rejoin": "RC2 Evolution owner can rerun the qualification and approval dispatch suites before resuming the original hosted verification. Local simulations provide no hosted or natural-market acceptance.",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_sha": "4c35015f79d9811d308c6d6cb27f4aa0b69d7905",
+  "tested_source_sha": "8d6c7889a9b0dbe9e73da33acbc0ab52a68b53a7",
+  "source_blobs": {
+    "scripts/run_evolution_program_simulation.py": "1ab160a4c04346dce3ae265121b5902219d2a546",
+    "scripts/test_run_evolution_program_simulation.py": "b38dd890431d0179a2b69bb58720d70341b646eb",
+    "services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py": "8d80971e7576697972fa7115c0ae6a58d57c459b"
+  },
+  "environment": {
+    "provision": "py=\"$(python3 scripts/dev/provision_python_distribution.py --print-python)\"",
+    "isolation": "out=\"$(mktemp -d)\" with TMPDIR under \"$out\" per batch, NUMBA_CACHE_DIR=\"$out/numba\", MPLCONFIGDIR=\"$out/mpl\" and PYTHONDONTWRITEBYTECODE=1",
+    "python": "3.12.3",
+    "packages": {
+      "pytest": "9.2.0",
+      "vectorbt": "1.1.1",
+      "numpy": "2.4.6",
+      "pandas": "3.0.6",
+      "numba": "0.68.1"
+    },
+    "access": "Loopback and test transports with synthetic principals. No hosted service, real provider, broker, order, capital write or shared policy change.",
+    "shared_policy_sha256": "b3571f07f3fd05cb2515f3c33c7cf51fea36cf6bf80ba7519c6f767e482bdf5b"
+  },
+  "reproduction": {
+    "base_sha": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+    "command": "timeout 180 \"$py\" -m pytest -q --disable-warnings --tb=short scripts/test_run_evolution_program_simulation.py services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py",
+    "exit": 1,
+    "passed": 23,
+    "failed": 6,
+    "log_sha256": "2e81b2cf61cb152159152c46fed5ed61128852f2c748acc3d87f725b77c08fbf",
+    "failures": [
+      "Two empty sweep reports raised IndexError before qualification.",
+      "Four BFF cases stopped before the intended Training controls or Registry mutation. Research lacked the governed in-sample dataset."
+    ]
+  },
+  "contracts": [
+    "Evolution PoolOwner reads one active binding by tenant, bearer token and binding ID. An absent binding now reports the skipped sweep before any business result.",
+    "The simulated Registry creates a candidate StrategySpec and advances it through local Governance using the same tenant, checksum and version. ReplicationGate._check_governance_context requires a policy_id and approval_required.",
+    "The strict Training authority supplies 756 daily bars each for two synthetic TW symbols and the 0050 benchmark. Both variants use the same next-open dataset and 2 to 3 bar lookback grid. Research scores the alternative, then applies Training and the unmodified OOS gate when improved.",
+    "BFF retains its Training and Registry HTTP doubles. Real dispatch, Research, Vectorbt and the gate drive candidate_created, not_better_than_baseline and rejected control outcomes. Only the successful case calls mutate."
+  ],
+  "regressions": [
+    {
+      "command": "timeout 360 \"$py\" -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/simulation.xml\" scripts/test_run_evolution_program_simulation.py acceptance/test_mgmt_evolution_pages_readable.py",
+      "exit": 0,
+      "passed": 30,
+      "skipped": 0,
+      "seconds": 62.102,
+      "junit_sha256": "6c9826e566bd9983bc5155028bdd3ace9dad22e4ea51eddcd02048157545e020",
+      "by_module": {
+        "scripts.test_run_evolution_program_simulation": 20,
+        "acceptance.test_mgmt_evolution_pages_readable": 10
+      }
+    },
+    {
+      "command": "timeout 360 \"$py\" -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/dispatch.xml\" services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py services/evolution/test_program_qualification.py services/evolution/test_program_approval_dispatch.py services/control-plane/bff/tests/test_evolution_qualification_read.py",
+      "exit": 0,
+      "passed": 100,
+      "skipped": 0,
+      "seconds": 80.354,
+      "junit_sha256": "40ce166ed406bd47d6c1b47b4f18f165c837b020e960c26ade2490635f0df53a",
+      "by_module": {
+        "services.control-plane.bff.tests.test_evolution_program_approval_dispatch": 11,
+        "services.evolution.test_program_qualification": 50,
+        "services.evolution.test_program_approval_dispatch": 29,
+        "services.control-plane.bff.tests.test_evolution_qualification_read": 10
+      }
+    },
+    {
+      "command": "timeout 420 \"$py\" -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/research_final.xml\" services/research/tests/test_retrain_oos_gate.py services/research/tests/test_retrain_executor_real_auth.py",
+      "exit": 0,
+      "passed": 23,
+      "skipped": 0,
+      "seconds": 155.927,
+      "junit_sha256": "d02a9b23660d202c107c772ad39b2c77b8307a68e52e0c8ea0ddfd52c54cbfd3",
+      "by_module": {
+        "services.research.tests.test_retrain_oos_gate": 1,
+        "services.research.tests.test_retrain_executor_real_auth": 22
+      }
+    }
+  ],
+  "simulations": {
+    "better": {
+      "command": "timeout 215 \"$py\" scripts/run_evolution_program_simulation.py --variant better --work-dir \"$out\" > \"$out/better.json\"",
+      "exit": 0,
+      "report_sha256": "56329044ce9fcd4918aa4b1fde4f0cca3ca27ba7da71bd23bc92b5e4ac1e4098",
+      "shared_policy_rejection": "real_target",
+      "qualification": {
+        "decision_id": "evo-sweep-inc-drift-db1ab5760150",
+        "evaluated": 1,
+        "qualified": 1,
+        "drafted": 1,
+        "all_six_criteria_passed": true
+      },
+      "pre_approval_stop": true,
+      "work_during_invalid_or_pending_attempts": false,
+      "execution": {
+        "run_id": "rrun-20261214-001",
+        "run_status": "completed",
+        "outcome": "candidate_created",
+        "outcome_reason": "candidate_passed_gate_and_beat_baseline",
+        "search": {
+          "window": "in_sample",
+          "budget": 50,
+          "seed": 7175751683645572215,
+          "baseline_score": 0.502069,
+          "evaluated": 1,
+          "best": {
+            "index": 0,
+            "parameter_updates": {
+              "lookback_bars": 2
+            },
+            "score": 3.2215103333333333
+          },
+          "trials_counted": 1,
+          "family_trial_count": 1
+        },
+        "out_of_sample_gate": {
+          "child_artifact_id": "artifact-sim-isolated-20261107-v1-retrain-2ada480473",
+          "parent_registry_ids": [
+            "artifact-sim-isolated-20261107-v1"
+          ],
+          "passed": true,
+          "window": "out_of_sample",
+          "family_id": "strategy-sim-isolated-20261107",
+          "trial_count_before": 1,
+          "trial_count_after": 2,
+          "out_of_sample_sharpe_ratio": 2.104988,
+          "deflated_sharpe_threshold": 0.794353,
+          "failed_checks": [],
+          "backtest_run_id": "bt-evo-sweep-inc-drift-db1ab5760150-artifact-sim-isolated-20261107-v1-retrain-2ada480473"
+        },
+        "candidate_artifact_id": "artifact-sim-isolated-20261107-v1-retrain-c357d4eb53",
+        "candidate_artifact_version": "1.1.0",
+        "candidate_artifact_state": "candidate",
+        "candidate_source_strategy_spec_id": "spec-sim-isolated-20261107",
+        "registered_child_ids": [
+          "artifact-sim-isolated-20261107-v1-retrain-c357d4eb53"
+        ]
+      },
+      "replay": {
+        "repeat_daily_sweep_created_decisions": 0,
+        "total_decisions": 1,
+        "total_programs": 1,
+        "repeat_approve_program_http_status": 200,
+        "repeat_approve_program_same_revision": true,
+        "repeat_dispatch_poll_claimed": 0,
+        "total_research_tasks": 1,
+        "total_research_runs": 1
+      },
+      "temporary_store_removed": true
+    },
+    "worse": {
+      "command": "timeout 215 \"$py\" scripts/run_evolution_program_simulation.py --variant worse --work-dir \"$out\" > \"$out/worse.json\"",
+      "exit": 0,
+      "report_sha256": "5b0e42798717df7ab408f4ec132d56e467853cc4612996921098d546445a49de",
+      "shared_policy_rejection": "real_target",
+      "qualification": {
+        "decision_id": "evo-sweep-inc-drift-db1ab5760150",
+        "evaluated": 1,
+        "qualified": 1,
+        "drafted": 1,
+        "all_six_criteria_passed": true
+      },
+      "pre_approval_stop": true,
+      "work_during_invalid_or_pending_attempts": false,
+      "execution": {
+        "run_id": "rrun-20261214-001",
+        "run_status": "completed",
+        "outcome": "no_candidate",
+        "outcome_reason": "search_found_no_in_sample_improvement",
+        "search": {
+          "window": "in_sample",
+          "budget": 50,
+          "seed": 7175751683645572215,
+          "baseline_score": 3.2215103333333333,
+          "evaluated": 1,
+          "best": null,
+          "trials_counted": 1,
+          "family_trial_count": 1
+        },
+        "out_of_sample_gate": null,
+        "candidate_artifact_id": null,
+        "candidate_artifact_version": null,
+        "candidate_artifact_state": null,
+        "candidate_source_strategy_spec_id": null,
+        "registered_child_ids": []
+      },
+      "replay": {
+        "repeat_daily_sweep_created_decisions": 0,
+        "total_decisions": 1,
+        "total_programs": 1,
+        "repeat_approve_program_http_status": 200,
+        "repeat_approve_program_same_revision": true,
+        "repeat_dispatch_poll_claimed": 0,
+        "total_research_tasks": 1,
+        "total_research_runs": 1
+      },
+      "temporary_store_removed": true
+    }
+  },
+  "runtime_budget": "Test runs only. One temporary authority per simulation and per BFF module with 2268 synthetic rows. Trial and backtest files stay under temporary roots removed by the simulation or pytest cleanup. No new hosted writer, job or daily storage growth.",
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research",
+      "finding": "In the non-pool retrain path the evaluated child ID ends in 2ada480473 and the Registry candidate ID ends in c357d4eb53. The positive run proves a gate pass and one candidate readback. It does not establish identical artifact IDs.",
+      "source": "services/research/alpha_replication/evolution_search.py build_child_artifact hashes decision_id with kind. services/research/main.py _execute_retrain hashes decision_id alone and aligns the evaluation ID only with child_context.",
+      "disposition": "Return to the original owner for identity and proof binding review. Product code and #7888 remain untouched."
+    }
+  ]
+}
