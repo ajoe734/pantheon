@@ -1,5 +1,20 @@
 {
  "_comment": "Reviewed static evidence for the v2.3 hosted proof. Source-level only: merged and retirement facts, never hosted acceptance. Merge commits come from `gh pr view`; retirement rows were checked against pantheon dev and execute-plans dev (95a26459a635cc591d1bfb9b0dab843a249f9d2a) source at authoring time.",
+ "expected_identity": {
+  "registry_release": "widget_registry.v4",
+  "plugin_artifacts": [
+   {
+    "plugin_id": "candidate-funnel-bars",
+    "plugin_version": "1.0.0",
+    "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc"
+   },
+   {
+    "plugin_id": "candidate-funnel-bars",
+    "plugin_version": "1.1.0",
+    "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1"
+   }
+  ]
+ },
  "merged": {
   "pull_requests": [
    {"repo": "ajoe734/pantheon", "number": 8642, "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208", "merged": true, "merge_commit": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c", "merged_at": "2026-12-09T00:40:22Z"},

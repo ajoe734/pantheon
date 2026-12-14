@@ -36,6 +36,7 @@ import uuid
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -300,6 +301,70 @@ def expected_identity(ctx: Context) -> dict[str, Any]:
 
 def expected_pair(ctx: Context) -> dict[str, Any]:
     return {"frontend_sha": ctx.expected_fe_sha, "backend_sha": ctx.expected_bff_sha, **expected_identity(ctx)}
+
+
+def check_plugin_fixture(ctx: Context, observed: Mapping[str, Any], build: Mapping[str, Any]) -> None:
+    """Check the Library sample against the reviewed inventory and its own Registry release.
+
+    Inventory membership alone neither authorizes a plugin nor proves a D1 lifecycle step.
+    """
+    # Inline identity rows omit the ABI. Require the actual graph even on the inline path.
+    rows = parse_plugin_manifest(build)
+    problems = verifier.identity_problems(expected_pair(ctx), {**observed, "plugin_artifacts": rows}, lambda *_: None)
+    if problems:
+        raise ProofError("plugin-manifest.json: " + "; ".join(problems))
+
+    widget = ctx.fixtures.get("plugin_widget_payload")
+    plugin = dig(widget, "plugin")
+    pins = dig(widget, "dependencyPins")
+    if not isinstance(plugin, dict) or not isinstance(pins, dict):
+        raise ProofError("plugin and dependencyPins are required")
+    if pins.get("plugin") != {k: v for k, v in plugin.items() if k != "config"}:
+        raise ProofError("dependencyPins.plugin must match plugin")
+    version, checksum = widget.get("registryVersion"), widget.get("registryChecksum")
+    for alias, value in (("registry_version", version), ("registry_checksum", checksum), ("render_mode", "plugin"),
+                         ("dependency_pins", pins), ("runtimePins", pins), ("runtime_pins", pins)):
+        if widget.get(alias, value) != value:
+            raise ProofError(f"conflicting {alias} alias")
+    if version != expected_identity(ctx)["registry_release"] or pins.get("registry") != {
+            "version": version, "checksum": checksum}:
+        raise ProofError("registryVersion / dependencyPins.registry disagree with the pinned Registry release")
+
+    # parse_plugin_manifest imports the same BFF package for the canonical graph digest.
+    from agora import widget_registry
+
+    try:
+        entries, actual = widget_registry.resolve_registry_pin(version, checksum)
+    except widget_registry.RegistryPinError as exc:
+        raise ProofError(f"{exc.code}: {exc}") from exc
+    releases = json.loads(Path(widget_registry._RELEASE_MANIFEST_PATH).read_bytes())["releases"]
+    matches = [r for r in releases if r["registry_version"] == version]
+    if len(matches) != 1 or matches[0]["state"] != "active" or matches[0]["sha256"] != actual:
+        raise ProofError(f"missing or inconsistent active Registry release {version} {actual}")
+    if str(observed.get("registry_release_sha256")).removeprefix("sha256:") != actual.removeprefix("sha256:"):
+        raise ProofError(f"/bff/version registry_release_sha256 differs from {version} {actual}")
+    entry = entries.get(widget.get("widgetType"), {})
+    if entry.get("status") != "active" or entry.get("renderer") != "plugin" or widget.get("renderMode") != "plugin":
+        raise ProofError(f"expected active plugin widget in {version}")
+    errors = widget_registry.plugin_pin_errors(plugin, entry.get("plugin"))
+    if errors:
+        raise ProofError(f"{version}: " + "; ".join(f"{e['code']} {e['path']}" for e in errors))
+
+    key = (plugin["plugin_id"], plugin["plugin_version"])
+    selected = [(row, artifact) for row, artifact in zip(rows, build["artifacts"])
+                if (row["plugin_id"], row["plugin_version"]) == key]
+    label = f"{version} {key[0]}@{key[1]}"
+    if len(selected) != 1:
+        raise ProofError(f"{label} expected one build artifact, found {len(selected)}")
+    row, artifact = selected[0]
+    abi = plugin["host_api_version"]
+    if abi != artifact["host_api_version"] or abi != build.get("host_api_version"):
+        raise ProofError(f"{label} host_api_version {abi} differs from build ABI")
+    digest = plugin["artifact_digest"]
+    if digest != row["artifact_digest"]:
+        kind = "source_digest" if digest == artifact["source_digest"] else "artifact_digest"
+        raise ProofError(f"{label} fixture and Registry pin {kind} {digest}, "
+                         f"expected whole-graph artifact_digest {row['artifact_digest']}")
 
 
 def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
@@ -1221,11 +1286,22 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
     edge: Mapping[str, Any] = {}
     ctx.static = static or ctx.static
     try:
-        observed, problems = check_identity(ctx, fetch)
+        # Share the first manifest read with the fixture check only. Repeat reads must detect drift.
+        first_read = lru_cache(maxsize=3)(fetch)
+        observed, problems = check_identity(ctx, first_read)
     except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
         observed, problems = {}, [f"cannot observe deployment: {exc}"]
     ledger.record(("delivery_truth.checks.complete",), not problems,
                   "identity parity: " + ("exact FE/BFF/Registry/plugin identities match" if not problems else "; ".join(problems)))
+    fixture_failure = None
+    if not problems and ("plugin_widget_payload" in ctx.fixtures or "vega_widget_payload" in ctx.fixtures):
+        try:
+            check_plugin_fixture(ctx, observed, first_read(f"{ctx.fe}/plugin-manifest.json"))
+        except (ProofError, ImportError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            fixture_failure = f"fixtures.plugin_widget_payload FAILED: {exc}"
+            ledger.record(("library_experience.journeys.journey_5", "plugin_runtime.cases.pinned_artifacts"),
+                          False, fixture_failure)
+            problems.append(fixture_failure)
     if not problems:
         try:
             for name, (cid, secret) in creds.items():
@@ -1267,6 +1343,8 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                               manifest_path=manifest_path, head_sha=head_sha, expected=expected_pair(ctx))
     report = verifier.verify(evidence, observed, manifest_path=manifest_path, live=live, ancestry=ancestry) \
         if observed else {"overall_status": "failed", "problems": problems}
+    if fixture_failure:
+        report["problems"].insert(0, fixture_failure)
     return evidence, report
 
 

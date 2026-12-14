@@ -17,13 +17,34 @@ from services.research.experiment_orchestrator.authority import (
 from services.research.experiments.models import ExperimentRun, ExperimentTask
 
 from .queue import AlphaReplicationQueue
-from .revalidation_worker import (
+from services.research.alpha_replication.revalidation_worker import (
+    CARD_MARKET_READ,
+    MARKET_READ_REFUSED,
+    MARKET_READ_RETENTION_PENDING,
+    MARKET_WORK_DONE,
     AlphaRevalidationWorker,
     EvaluationDeferred,
     RevalidationAttemptError,
     SAFE_DISPATCH_MODES,
     TerminalSpecRejection,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_market_flags():
+    CARD_MARKET_READ.clear()
+    MARKET_READ_REFUSED.clear()
+    MARKET_READ_RETENTION_PENDING.clear()
+    MARKET_WORK_DONE.clear()
+    yield
+    CARD_MARKET_READ.clear()
+    MARKET_READ_REFUSED.clear()
+    MARKET_READ_RETENTION_PENDING.clear()
+    MARKET_WORK_DONE.clear()
+
+
+def _default_memory_probe() -> tuple[int, int]:
+    return (100 * 1024 * 1024, 768 * 1024 * 1024)
 
 
 def _queue_payload(
@@ -246,7 +267,13 @@ class FakeGateResponse:
         }
 
 
-def _worker(tmp_path, authority: FakeAuthority, *, mode: str = "authoritative"):
+def _worker(
+    tmp_path,
+    authority: FakeAuthority,
+    *,
+    mode: str = "authoritative",
+    memory_probe=_default_memory_probe,
+):
     queue = AlphaReplicationQueue(tmp_path)
     worker = AlphaRevalidationWorker(
         queue,
@@ -255,6 +282,7 @@ def _worker(tmp_path, authority: FakeAuthority, *, mode: str = "authoritative"):
         authority=authority,
         registry_url="http://registry.test",
         lease_seconds=300,
+        memory_probe=memory_probe,
     )
     return queue, worker
 

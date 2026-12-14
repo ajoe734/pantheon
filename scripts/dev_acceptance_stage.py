@@ -612,7 +612,12 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict,
             results.append(entry)
             continue
         started = clock()
-        code, output = runner([str(probe["path"])], probe_env, DEFAULT_TIMEOUT)
+        argv = [str(probe["path"])]
+        if probe.get("isolated_python"):
+            # These stdlib-only entry points insert their extracted root themselves. Ignore
+            # PYTHONPATH and site (including editable installs of a different checkout).
+            argv = [sys.executable, "-I", "-S", "-B", *argv]
+        code, output = runner(argv, probe_env, DEFAULT_TIMEOUT)
         output = _clip(redact(output, probe_env))
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
         results.append(_result(probe, status, exit_code=code, detail=output, seconds=clock() - started))
@@ -938,6 +943,21 @@ PROBE_CONTEXT_PATHS = ("docs/operations/storage-manifest.json",
 PROBE_SOURCE_BASE_REF = "dev"
 PROBE_SOURCE_FETCH_DEPTH = 1000
 
+# Only the runner-side imports exercised by these probes. hypothesis_card works standalone;
+# source_ingestion/__init__.py would pull in the scheduler and ingest stack. Container-side
+# imports in paper-risk-policy-binding still come from the deployed image.
+_DISCOVERY_IMPORTS = ("services/__init__.py", "services/source_ingestion/hypothesis_card.py")
+_RISK_IMPORTS = ("services/__init__.py", "services/capital/__init__.py", "services/capital/risk_policy.py",
+                 "services/governance/__init__.py", "services/governance/write_authority.py",
+                 "services/governance/paper_approval_scope.py")
+PROBE_SERVICE_IMPORTS = {
+    "persona-pool-refill": _DISCOVERY_IMPORTS,
+    "discovery-pipeline": _DISCOVERY_IMPORTS,
+    "paper-risk-journey": _RISK_IMPORTS,
+    "persona-risk-profile-change": _RISK_IMPORTS,
+}
+MAX_PROBE_SERVICE_BYTES = 512 * 1024
+
 
 class ProbeSourceUnavailable(Exception):
     """The served revision's probe source could not be read from verified repository source."""
@@ -947,6 +967,29 @@ def _git(repo: Path, argv: list[str], *, runner=_run, timeout: int = 300) -> tup
     return runner(["git", "-C", str(repo), *argv], {**{k: v for k, v in os.environ.items()
                                                        if k in ("PATH", "HOME", "LANG")},
                                                      "GIT_TERMINAL_PROMPT": "0"}, timeout)
+
+
+def _served_service_files(repo: Path, sha: str, runner) -> dict[str, int]:
+    """Check exact regular blobs before archive. Older trees need only their own probes' imports."""
+    callers = {f"acceptance/probes/{name}": paths for name, paths in PROBE_SERVICE_IMPORTS.items()}
+    candidates = sorted(set().union(*callers.values()))
+    code, listing = _git(repo, ["ls-tree", "-l", sha, "--", *callers, *candidates], runner=runner)
+    if code:
+        raise ProbeSourceUnavailable(f"could not inspect probe imports at {sha[:12]}")
+    blobs = {}
+    for line in listing.splitlines():
+        metadata, path = line.split("\t", 1)
+        mode, kind, _, size = metadata.split()
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise ProbeSourceUnavailable(f"not a regular probe source file at {sha[:12]}: {path}")
+        blobs[path] = int(size)
+    required = {path for caller, paths in callers.items() if caller in blobs for path in paths}
+    missing = required - blobs.keys()
+    if missing:
+        raise ProbeSourceUnavailable(f"missing probe imports at {sha[:12]}: {', '.join(sorted(missing))}")
+    if sum(blobs[path] for path in required) > MAX_PROBE_SERVICE_BYTES:
+        raise ProbeSourceUnavailable(f"probe imports exceed byte limit at {sha[:12]}")
+    return {path: blobs[path] for path in sorted(required)}
 
 
 def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -> dict:
@@ -991,7 +1034,8 @@ def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -
             present.append(path)
     if "acceptance" not in present:
         raise ProbeSourceUnavailable(f"served revision {sha[:12]} has no acceptance/ directory")
-    code, out = _git(repo, ["archive", "--format=tar", f"--output={archive}", sha, *present], runner=runner)
+    imports = _served_service_files(repo, sha, runner)
+    code, out = _git(repo, ["archive", "--format=tar", f"--output={archive}", sha, *present, *imports], runner=runner)
     if code != 0:
         raise ProbeSourceUnavailable(f"could not read probe source at {sha[:12]}: {out.strip()[-300:]}")
     tree = dest / "tree"
@@ -999,6 +1043,10 @@ def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -
     code, out = runner(["tar", "-x", "-f", str(archive), "-C", str(tree)], {"PATH": os.environ.get("PATH", "")}, 120)
     if code != 0:
         raise ProbeSourceUnavailable(f"could not extract probe source at {sha[:12]}: {out.strip()[-300:]}")
+    for path, size in imports.items():  # git archive can omit even a tracked file via export-ignore
+        target = tree / path
+        if target.resolve() != tree.resolve() / path or not target.is_file() or target.stat().st_size != size:
+            raise ProbeSourceUnavailable(f"invalid extracted probe import at {sha[:12]}: {path}")
     code, gitdir = _git(repo, ["rev-parse", "--absolute-git-dir"], runner=runner)
     if code == 0 and gitdir.strip():  # repository context: callers resolve ancestry with git -C <root>
         (tree / ".git").write_text(f"gitdir: {gitdir.strip()}\n", encoding="utf-8")
@@ -1014,6 +1062,10 @@ def load_served_probes(sha: str, *, repo: Path, dest: Path, runner=_run) -> tupl
             raise FileNotFoundError(f"{STATE_PROBES_PATH} absent at served revision")
         state = load_state_probes(source["state_probes"])
         probes = split_probes(discover_probes_in(source["probes_dirs"]), state)[1]
+        if source["source"] == "served-revision":
+            for probe in probes:
+                if probe["path"].parent == source["probes_dirs"][0] and probe["path"].name in PROBE_SERVICE_IMPORTS:
+                    probe["isolated_python"] = True
     except Exception as exc:
         raise ProbeSourceUnavailable(f"served revision {sha[:12]} probe manifest unreadable: {exc}") from exc
     return probes, state, {"probeRevision": sha, "probeSource": source["source"]}

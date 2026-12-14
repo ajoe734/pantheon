@@ -105,7 +105,7 @@ def _iso_day(ts: Any) -> str:
 
 def _axis_detail(axis: str, horizon: str, entry: Mapping[str, Any], observations, session: str, config) -> dict[str, Any]:
     from services.research.regime.features import BUILDERS
-    from services.research.regime.models import model_from_dict
+    from services.research.regime.models import model_from_dict, rows_to_sessions
 
     meta = entry["metadata"]
     version = meta["model_version"]
@@ -125,9 +125,13 @@ def _axis_detail(axis: str, horizon: str, entry: Mapping[str, Any], observations
         return {**base, "available": False, "reason": f"no_observation_for_session:last={last.session}",
                 "input_refs": list(inputs.input_refs)}
     row = inputs.frame.iloc[-1]
+    # Inference counts frame rows. Registry durations and the R8 window use market sessions.
+    cadence = inputs.cadence_sessions
+    durations = {state: rows_to_sessions(rows, cadence) for state, rows in last.expected_durations.items()}
+    sessions_in_state = int(rows_to_sessions(last.sessions_in_state, cadence))
     return {**base, "available": True, "state": last.state, "probabilities": last.probabilities,
-            "transition_matrix": last.transition_matrix, "expected_durations": last.expected_durations,
-            "sessions_in_state": last.sessions_in_state, "last_switch_session": last.last_switch_session,
+            "transition_matrix": last.transition_matrix, "expected_durations": durations,
+            "sessions_in_state": sessions_in_state, "last_switch_session": last.last_switch_session,
             "as_of_session": last.session, "window_start": _iso_day(inputs.frame.index[0]),
             "feature_values": {str(k): float(v) for k, v in row.items()}, "input_refs": list(inputs.input_refs)}
 

@@ -1033,10 +1033,11 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
     assert rejected.status_code == 409, rejected.text
     assert evolution_main.store.get(decision_id).to_dict() == admitted_snapshot
 
-    # Offline verification against the UNCHANGED learning_feedback_bridge:
-    # 1) Nonterminal proposed decision -> 0 memory writes
-    # 2) Nonterminal submitted execution_result -> 0 memory writes
-    # 3) Terminal succeeded execution_result -> 1 mocked memory write preserving decision_id & verified persona_id
+    # Offline verification against learning_feedback_bridge:
+    # 1) Nonterminal proposed decision -> 0 memory writes, 0 Capital GETs
+    # 2) Nonterminal submitted execution_result -> 0 memory writes, 0 Capital GETs
+    # 3) Terminal succeeded execution_result -> Capital GET verification + 1 mocked memory write preserving decision_id & verified persona_id
+    # 4) Missing Capital credential / conflicting persona claim -> 0 memory writes
     from services.persona.learning_feedback_bridge import run_learning_feedback_bridge
 
     evo_client = TestClient(evolution_main.app)
@@ -1047,8 +1048,22 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
     assert len(wire_proposed) == 1
     assert wire_proposed[0]["persona_id"] == "persona-verified-gamma"
 
+    for key in (
+        "CAPITAL_API_URL",
+        "PANTHEON_CAPITAL_API_URL",
+        "PANTHEON_CAPITAL_AUTH_TOKEN",
+        "PANTHEON_CAPITAL_AUTH_TOKEN_FILE",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN",
+        "DEPLOYMENT_CAPITAL_SERVICE_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    expected_capital_url = f"http://capital.test/api/bindings/{binding_id}"
+    bridge_capital_calls: list[dict[str, Any]] = []
+
     def _run_bridge_with_decisions(decision_rows: list[dict[str, Any]]):
         memory_posts: list[dict[str, Any]] = []
+        unexpected_calls: list[str] = []
+        bridge_capital_calls.clear()
 
         class _FakeResponse:
             def __init__(self, body: Any):
@@ -1065,14 +1080,32 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
 
         def fake_urlopen(req, timeout=5.0):
             url = req.full_url
-            if url.endswith("/api/evolution/proposals"):
+            method = req.get_method()
+            req_headers = {k.lower(): v for k, v in req.header_items()}
+            if url == "http://evolution.test/api/evolution/proposals" and method == "GET":
+                assert req_headers.get("authorization") == "Bearer pantheon-test-evo-token-2026"
+                assert req_headers.get("x-tenant-id") == "pantheon-default"
                 return _FakeResponse(decision_rows)
-            if "/api/postmortems" in url:
+            if url.startswith("http://postmortems.test/api/postmortems") and method == "GET":
                 return _FakeResponse([])
-            if url.endswith("/api/memory/writebacks/learn-feedback"):
+            if url == expected_capital_url and method == "GET":
+                assert req.data is None
+                assert req_headers.get("authorization") == "Bearer capital-reader-token-2026"
+                assert req_headers.get("x-tenant-id") == "pantheon-default"
+                status_code, body = verified_binding_owner_env["bindings"][binding_id]
+                assert status_code == 200
+                assert body["binding_id"] == binding_id
+                assert body["tenant_id"] == "pantheon-default"
+                assert body["capital_pool_id"] == pool_id
+                assert body["persona_id"] == "persona-verified-gamma"
+                bridge_capital_calls.append({"method": method, "url": url, "headers": req_headers})
+                return _FakeResponse(body)
+            if url == "http://memory.test/api/memory/writebacks/learn-feedback" and method == "POST":
+                assert req_headers.get("authorization") == "Bearer offline-memory-test-token"
                 payload = json.loads(req.data.decode("utf-8"))
                 memory_posts.append(payload)
                 return _FakeResponse({"created": True})
+            unexpected_calls.append(f"{method} {url}")
             raise AssertionError(f"Unexpected bridge HTTP call: {url}")
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
@@ -1082,12 +1115,14 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
                 memory_api_url="http://memory.test",
                 skip_openclaw_sync=True,
             )
+        assert unexpected_calls == [], f"Unexpected bridge HTTP calls: {unexpected_calls}"
         return report, memory_posts
 
     # Nonterminal 1: proposed
     report_proposed, posts_proposed = _run_bridge_with_decisions(wire_proposed)
     assert posts_proposed == []
     assert report_proposed["written_decisions"] == []
+    assert bridge_capital_calls == []
 
     # Nonterminal 2: executed with nonterminal execution_result.status == "submitted"
     nonterminal_submitted = [
@@ -1106,6 +1141,7 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
     assert posts_submitted == []
     assert report_submitted["written_decisions"] == []
     assert any("no terminal execution result" in err for err in report_submitted["errors"])
+    assert bridge_capital_calls == []
 
     # Terminal: executed with succeeded execution_result -> 1 mocked memory write preserving decision_id
     terminal_succeeded = [
@@ -1123,10 +1159,31 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
     report_terminal, posts_terminal = _run_bridge_with_decisions(terminal_succeeded)
     assert report_terminal["errors"] == []
     assert report_terminal["written_decisions"] == [decision.decision_id]
+    assert len(bridge_capital_calls) == 1
+    assert bridge_capital_calls[0]["url"] == expected_capital_url
     assert len(posts_terminal) == 1
     assert posts_terminal[0]["source_event_id"] == decision.decision_id
+    assert posts_terminal[0]["tenant_id"] == "pantheon-default"
     assert posts_terminal[0]["sponsor_persona_id"] == "persona-verified-gamma"
     assert posts_terminal[0]["contributing_persona_ids"] == ["persona-verified-gamma"]
+
+    # Negative: missing Capital reader credential -> 0 writes, 0 Capital GETs
+    with monkeypatch.context() as no_cap_cred:
+        no_cap_cred.delenv("AUTO_CONSUMER_CAPITAL_TOKEN", raising=False)
+        no_cap_cred.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+        report_no_cred, posts_no_cred = _run_bridge_with_decisions(terminal_succeeded)
+    assert posts_no_cred == []
+    assert report_no_cred["written_decisions"] == []
+    assert bridge_capital_calls == []
+    assert any("credential unavailable" in err for err in report_no_cred["errors"])
+
+    # Negative: conflicting owner claim against Capital binding -> 0 writes
+    conflicting_owner = [{**terminal_succeeded[0], "persona_id": "persona-conflicting-claim"}]
+    report_conflict, posts_conflict = _run_bridge_with_decisions(conflicting_owner)
+    assert posts_conflict == []
+    assert report_conflict["written_decisions"] == []
+    assert len(bridge_capital_calls) == 1
+    assert any("persona mismatch" in err for err in report_conflict["errors"])
 
 
 def test_never_infers_persona_from_parseable_binding_when_owner_unconfigured_or_missing(

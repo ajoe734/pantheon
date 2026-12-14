@@ -1,6 +1,7 @@
 """Mocked tests for the Agora Viz v2.3 hosted proof runner (no network, no secrets)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -608,14 +609,53 @@ class ContractBff(FakeBff):
         return None
 
 
-FULL_FX = {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]},
-           "vega_widget_payload": {"widgetType": "vega"}, "plugin_widget_payload": {"widgetType": "plugin"},
-           "workspace_ids": {"peer": "ws-peer"}}
+@pytest.fixture
+def candidate(tmp_path, monkeypatch):
+    """Isolated successor with just the selected graph approved. Keep both versions in the build."""
+    from agora import widget_registry
+
+    widget = _load("fixtures.json")["plugin_widget_payload"]
+    identity = _load("static-evidence.json")["expected_identity"]
+    manifest = _release_evidence()["build"]["plugin_manifest"]
+    graph = identity["plugin_artifacts"][1]
+    version = "widget_registry.v99"
+    entries, _ = widget_registry.load_registry(widget["registryVersion"])
+    entry = entries[widget["widgetType"]]
+    desc = entry["plugin"]
+    desc.update(graph)
+    del desc["approved_versions"]
+    path = tmp_path / f"{version}.json"
+    path.write_text(json.dumps({"registry_version": version, "entries": [entry]}))
+    monkeypatch.setitem(widget_registry.REGISTRY_RELEASE_FILES, version, str(path))
+    checksum = widget_registry.registry_file_checksum(version)
+    index = tmp_path / "widget_registry.release.json"
+    index.write_text(json.dumps({"releases": [{"registry_version": version, "file": path.name,
+                                               "sha256": checksum, "state": "active"}]}))
+    monkeypatch.setattr(widget_registry, "_RELEASE_MANIFEST_PATH", str(index))
+    widget.update(registryVersion=version, registryChecksum=checksum)
+    widget["dependencyPins"]["registry"] = {"version": version, "checksum": checksum}
+    widget["plugin"].update(graph)
+    widget["dependencyPins"]["plugin"].update(graph)
+    monkeypatch.setitem(EXPECTED_IDENTITY, "registry_release", version)
+    monkeypatch.setitem(EXPECTED_IDENTITY, "plugin_artifacts", identity["plugin_artifacts"])
+    monkeypatch.setitem(DOCS, f"{FE_URL}/deployment.json",
+                        {"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed"})
+    monkeypatch.setitem(DOCS, f"{BFF_URL}/bff/version",
+                        {"source_commit_sha": BE, "registry_release": version, "registry_release_sha256": checksum})
+    monkeypatch.setitem(DOCS, PLUGIN_MANIFEST_URL, manifest)
+    return widget
 
 
-def test_journeys_3_to_9_pass_against_strict_contract_backend():
+@pytest.fixture
+def full_fx(candidate):
+    return {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]},
+            "vega_widget_payload": {"widgetType": "vega"}, "plugin_widget_payload": candidate,
+            "workspace_ids": {"peer": "ws-peer"}}
+
+
+def test_journeys_3_to_9_pass_against_strict_contract_backend(full_fx):
     bff = ContractBff()
-    (evidence, _), _ = run_execute(bff, FULL_FX)
+    (evidence, _), _ = run_execute(bff, full_fx)
     lib, ver, res = (evidence["areas"][n] for n in ("library_experience", "version_lifecycle", "resource_operation"))
     refs = " ".join(lib["evidence_refs"] + ver["evidence_refs"] + res["evidence_refs"])
     for j in range(1, 6):
@@ -628,7 +668,7 @@ def test_journeys_3_to_9_pass_against_strict_contract_backend():
     assert bff.assets == {}
 
 
-def test_create_requests_carry_can_export_true():
+def test_create_requests_carry_can_export_true(full_fx):
     bodies = []
 
     class Spy(ContractBff):
@@ -636,27 +676,27 @@ def test_create_requests_carry_can_export_true():
             if tail == "/assets" and method == "POST":
                 bodies.append(body)
             return super()._route(method, tail, headers, body, role)
-    run_execute(Spy(), FULL_FX)
+    run_execute(Spy(), full_fx)
     authored = [b for b in bodies if b["title"].endswith(("-widget", "-template"))]
     assert len(authored) == 2 and all(b.get("canExport") is True for b in authored)
 
 
-def test_upgrade_preview_uses_target_release_id_and_rollback_uses_new_installation():
+def test_upgrade_preview_uses_target_release_id_and_rollback_uses_new_installation(full_fx):
     bff = ContractBff()
-    run_execute(bff, FULL_FX)
+    run_execute(bff, full_fx)
     ups = [p for m, p in bff.calls if p.endswith("/upgrade-preview")]
     rbs = [p for m, p in bff.calls if p.endswith("/rollback-preview")]
     assert ups and rbs
     assert rbs[0] != ups[0].replace("upgrade-preview", "rollback-preview"), "rollback must use the new installation id"
 
 
-def test_export_without_can_export_is_unproven():
+def test_export_without_can_export_is_unproven(full_fx):
     class NoExport(ContractBff):
         def _route(self, method, tail, headers, body, role):
             if tail == "/assets" and method == "POST":
                 body = {k: v for k, v in body.items() if k != "canExport"}
             return super()._route(method, tail, headers, body, role)
-    (evidence, _), _ = run_execute(NoExport(), FULL_FX)
+    (evidence, _), _ = run_execute(NoExport(), full_fx)
     assert evidence["areas"]["library_experience"]["flows"]["export_import"] is False
 
 
@@ -673,21 +713,21 @@ def _cas_ctx(codes):
 @pytest.mark.parametrize("codes,ok", [([200, 412, 412, 412], True), ([404, 404, 404, 404], False),
                                       ([412, 412, 412, 412], False), ([200, 200, 412, 412], False),
                                       ([200, 412, 412, 500], False)])
-def test_concurrent_cas_requires_exactly_one_200_and_rest_412(codes, ok):
-    (evidence, _), _ = run_execute(_cas_ctx(list(codes)), FULL_FX)
+def test_concurrent_cas_requires_exactly_one_200_and_rest_412(codes, ok, full_fx):
+    (evidence, _), _ = run_execute(_cas_ctx(list(codes)), full_fx)
     j9 = evidence["areas"]["resource_operation"]["journeys"]["journey_9"]
     assert (j9 is not False) == ok
 
 
-def test_library_cleanup_does_not_prove_plugin_cleanup():
-    (evidence, _), _ = run_execute(ContractBff(), FULL_FX)
+def test_library_cleanup_does_not_prove_plugin_cleanup(full_fx):
+    (evidence, _), _ = run_execute(ContractBff(), full_fx)
     assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
     assert evidence["areas"]["plugin_runtime"]["cases"]["cleanup"] is False
 
 
-def test_foreign_tenant_negative_control_uses_enforcing_route_and_exact_403():
+def test_foreign_tenant_negative_control_uses_enforcing_route_and_exact_403(full_fx):
     bff = ContractBff()
-    (evidence, _), ctx = run_execute(bff, FULL_FX)
+    (evidence, _), ctx = run_execute(bff, full_fx)
     assert evidence["areas"]["library_experience"]["journeys"]["journey_2"]["passed"] is True
     assert ("GET", "/bff/agora/me") in bff.calls
     assert not [c for c in ctx.client.log if "/library/" in c and "-> 403" in c and "tenant" in c]
@@ -697,22 +737,22 @@ def test_foreign_tenant_negative_control_uses_enforcing_route_and_exact_403():
             if url.endswith("/bff/agora/me"):
                 return 200, {}, {"data": {"user_id": "u-" + headers.get("Authorization", ""), "tenant_id": "tenant-dev"}}
             return super().__call__(method, url, headers, body)
-    (ev2, _), _ = run_execute(Open(), FULL_FX)
+    (ev2, _), _ = run_execute(Open(), full_fx)
     assert ev2["areas"]["library_experience"]["journeys"]["journey_2"] is False
     assert ev2["areas"]["resource_operation"]["checks"]["concurrent_tenants"] is False
 
 
-def test_revoke_is_admin_only_and_operator_is_refused():
+def test_revoke_is_admin_only_and_operator_is_refused(full_fx):
     bff = ContractBff()
-    (evidence, _), ctx = run_execute(bff, FULL_FX)
+    (evidence, _), ctx = run_execute(bff, full_fx)
     assert evidence["areas"]["version_lifecycle"]["journeys"]["journey_7"]["passed"] is True
     assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
     assert ctx.admin is not None
 
 
-def test_without_admin_session_j7_fails_closed_but_cleanup_does_not_403():
+def test_without_admin_session_j7_fails_closed_but_cleanup_does_not_403(full_fx):
     bff = ContractBff()
-    (evidence, _), _ = run_execute(bff, FULL_FX, creds=CREDS)
+    (evidence, _), _ = run_execute(bff, full_fx, creds=CREDS)
     j7 = evidence["areas"]["version_lifecycle"]["journeys"]["journey_7"]
     assert j7 is False or j7.get("passed") is not True
     assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
@@ -759,9 +799,9 @@ def _load(name):
     return json.loads((EVIDENCE_DIR / name).read_text(encoding="utf-8"))
 
 
-def test_peer_workspace_and_plugin_context_are_auto_discovered_from_live_lookup():
+def test_peer_workspace_and_plugin_context_are_auto_discovered_from_live_lookup(full_fx):
     bff = DeskBff()
-    fx = {**FULL_FX, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
+    fx = {**full_fx, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
     (evidence, _), ctx = run_execute(bff, fx)
     assert ctx.fixtures["workspace_ids"]["peer"] == "ws-pantheon-dev-operator-b-v1"
     assert ctx.fixtures["plugin_status_context"] == {
@@ -773,16 +813,16 @@ def test_peer_workspace_and_plugin_context_are_auto_discovered_from_live_lookup(
     assert not [c for c in bff.calls if c[0] == "POST" and c[1].endswith("/trading-room/workspaces")], "no fabricated create route"
 
 
-def test_absent_peer_workspace_is_discovered_but_explicit_value_is_kept():
-    fx = {k: v for k, v in FULL_FX.items() if k != "workspace_ids"}
+def test_absent_peer_workspace_is_discovered_but_explicit_value_is_kept(full_fx):
+    fx = {k: v for k, v in full_fx.items() if k != "workspace_ids"}
     _, ctx = run_execute(DeskBff(), fx)[0], run_execute(DeskBff(), fx)[1]
     assert ctx.fixtures["workspace_ids"]["peer"].startswith("ws-")
-    (_, _), kept = run_execute(DeskBff(), FULL_FX)
+    (_, _), kept = run_execute(DeskBff(), full_fx)
     assert kept.fixtures["workspace_ids"]["peer"] == "ws-peer"
 
 
-def test_failed_discovery_fails_closed_without_inventing_ids():
-    fx = {**FULL_FX, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
+def test_failed_discovery_fails_closed_without_inventing_ids(full_fx):
+    fx = {**full_fx, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
     (evidence, _), ctx = run_execute(DeskBff(lookup_status=500), fx)
     assert "peer" not in ctx.fixtures["workspace_ids"] and "plugin_status_context" not in ctx.fixtures
     assert evidence["areas"]["library_experience"]["journeys"]["journey_3"] is False
@@ -875,14 +915,15 @@ def test_committed_static_evidence_satisfies_verifier_static_checks():
     assert len(set(static["strategy_lenses"])) >= 2
 
 
-def test_committed_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed_shas(monkeypatch):
-    """Runs the committed fixtures + static evidence through ContractBff.  Source checks that need the real deployed
+def test_candidate_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed_shas(monkeypatch, candidate):
+    """Runs the committed checks and isolated plugin sample through ContractBff.  Source checks that need the real deployed
     checkouts fail closed here (the stub SHAs are not the checkouts' HEADs), so nothing is flipped without observation."""
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
     # hermetic: never reach a real browser / network even when playwright is installed
     monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: [])
     monkeypatch.setattr(runner, "playwright_browser_check", lambda url: [])
     fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    fx["plugin_widget_payload"] = candidate
     ctx = make_ctx(DeskBff(), fx)
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
     ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))
@@ -890,7 +931,7 @@ def test_committed_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
     assert evidence["merged"] == static["merged"] and evidence["retirement_ledger"] == static["retirement_ledger"]
     assert evidence["writer_budget"]["measured"].keys() == verifier.WRITER_CEILINGS.keys()
-    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"]["passed"] is True  # v4 vega + plugin
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"]["passed"] is True  # v4 Vega + isolated plugin
     assert report["overall_status"] == "failed"
     # Every key bound to a source check is failed (never unproven-by-omission, never true) without matching checkouts.
     bound = {k for c in fx["source_checks"] for k in c["keys"]}
@@ -1143,9 +1184,9 @@ def _fe_checkout():
     return None, None
 
 
-def test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(monkeypatch):
+def test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(monkeypatch, candidate):
     """Needs the real execute-plans checkout (npm ci done) from AGORA_VIZ_FE_REPO or ./.fe-repo; runs the committed
-    fixtures + static evidence through the contract BFF double with every source/pg/browser check executed for real
+    checks with the isolated plugin sample through the contract BFF double with every source/pg/browser check executed for real
     (pytest, vitest, vite build + bundle budget, plugin allowlist).  Skipped only when no FE checkout exists."""
     import os
     import subprocess
@@ -1157,11 +1198,12 @@ def test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(
     for name, val in (("VITE_GCP_IDENTITY_API_KEY", "AIza" + "a" * 35), ("VITE_GCP_IDENTITY_PROJECT_ID", "proof-build"),
                       ("VITE_GCP_IDENTITY_AUTH_DOMAIN", "proof-build.firebaseapp.com")):
         monkeypatch.setenv(name, os.environ.get(name) or val)  # build input only: chunk sizes do not depend on the key
-    docs = {f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "frontendSha": fe_sha, "bffCommit": be_sha},
-            f"{BFF_URL}/bff/version": {"source_commit_sha": be_sha}}
+    docs = {**DOCS, f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "frontendSha": fe_sha, "bffCommit": be_sha},
+            f"{BFF_URL}/bff/version": {**DOCS[f"{BFF_URL}/bff/version"], "source_commit_sha": be_sha}}
     fx, static = _load("fixtures.json"), _load("static-evidence.json")
     probed = []
     monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: probed.append(steps["path"]) or [])  # no served FE here
+    fx["plugin_widget_payload"] = candidate
     ctx = make_ctx(DeskBff(), fx)
     ctx.expected_bff_sha, ctx.expected_fe_sha, ctx.fe_repo = be_sha, fe_sha, fe_repo
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
@@ -1350,6 +1392,164 @@ def test_run_browser_checks_fails_closed_when_probe_raises_proof_error_from_play
 # --------------------------------------------------------------------------- plugin-manifest.json identity
 
 PLUGIN_MANIFEST_URL = f"{FE_URL}/plugin-manifest.json"
+
+
+def _release_evidence():
+    path = EVIDENCE_DIR.parent / "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV" / "evidence.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_committed_identity_matches_registry_and_complete_push_build():
+    proof = _release_evidence()
+    static = _load("static-evidence.json")
+    registry = proof["registry"]
+    release = registry["release"]
+    index = runner.REPO_ROOT / registry["backend_manifest"]
+    assert release in json.loads(index.read_bytes())["releases"]
+    assert release["state"] == "active"
+    data = index.with_name(release["file"]).read_bytes()
+    assert release["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest()
+
+    # The Vite emitter uses two-space JSON with a final newline for the build
+    # document. Each graph inside it uses WP7 canonical bytes for its own digest.
+    build = proof["build"]
+    manifest = build["plugin_manifest"]
+    emitted = (json.dumps(manifest, indent=2) + "\n").encode()
+    assert hashlib.sha256(emitted).hexdigest() == build["manifest_sha256"]
+    assert static["expected_identity"] == {
+        "registry_release": release["registry_version"],
+        "plugin_artifacts": verifier.parse_plugin_manifest(manifest),
+    }
+    assert sorted((a["plugin_id"], a["plugin_version"]) for a in manifest["artifacts"]) == [
+        ("candidate-funnel-bars", "1.0.0"), ("candidate-funnel-bars", "1.1.0")]
+
+
+@pytest.mark.parametrize("change", [
+    "match", "undeclared", "frontend", "backend", "registry", "missing", "extra",
+    "version", "swapped_files", "source_pin", "entry_pin", "v4_fixture",
+])
+def test_committed_identity_before_login(change):
+    """Replay the push artifact offline. Stop the matching case at the first fake login."""
+    proof = _release_evidence()
+    static = _load("static-evidence.json")
+    bff = FakeBff(break_login=True)
+    ctx = make_ctx(bff)
+    ctx.expected_fe_sha = proof["frontend_sha"]
+    ctx.expected_bff_sha = proof["backend_sha"]
+    deployment = {"frontendSha": ctx.expected_fe_sha, "bffCommit": ctx.expected_bff_sha, "deploymentState": "deployed"}
+    release = proof["registry"]["release"]
+    version = {"source_commit_sha": ctx.expected_bff_sha, "registry_release": release["registry_version"],
+               "registry_release_sha256": release["sha256"]}
+    manifest = proof["build"]["plugin_manifest"]
+    artifacts = manifest["artifacts"]
+    if change == "v4_fixture":
+        ctx.fixtures = _load("fixtures.json")
+    elif change == "undeclared":
+        del static["expected_identity"]
+    elif change == "frontend":
+        deployment["frontendSha"] = FE
+    elif change == "backend":
+        deployment["bffCommit"] = version["source_commit_sha"] = BE
+    elif change == "registry":
+        version["registry_release"] = "widget_registry.v3"
+    elif change == "missing":
+        artifacts.pop()
+    elif change == "extra":
+        artifacts.append({**artifacts[1], "plugin_version": "1.2.0"})
+    elif change == "version":
+        artifacts[1]["plugin_version"] = "1.2.0"
+    elif change == "swapped_files":
+        first, second = (a["files"][0] for a in artifacts)
+        first["sha256"], second["sha256"] = second["sha256"], first["sha256"]
+    elif change in ("source_pin", "entry_pin"):
+        pin = artifacts[0]["source_digest"] if change == "source_pin" else "sha256:" + artifacts[0]["files"][0]["sha256"]
+        static["expected_identity"]["plugin_artifacts"][0]["artifact_digest"] = pin
+
+    docs = {f"{FE_URL}/deployment.json": deployment, f"{BFF_URL}/bff/version": version, PLUGIN_MANIFEST_URL: manifest}
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=ctx.expected_bff_sha, ancestry=anc)
+    assert bff.calls == ([("POST", "/bff/auth/dev-login")] if change == "match" else [])
+    identity = evidence["areas"]["delivery_truth"]["checks"]["complete"]
+    if change in ("match", "v4_fixture"):
+        assert identity["passed"] is True
+    else:
+        assert identity is False
+    assert report["overall_status"] == "failed"
+    if change == "v4_fixture":
+        detail = report["problems"][0]
+        assert "widget_registry.v4 candidate-funnel-bars@1.1.0" in detail
+        assert "source_digest " + artifacts[1]["source_digest"] in detail
+        graph = static["expected_identity"]["plugin_artifacts"][1]["artifact_digest"]
+        assert "whole-graph artifact_digest " + graph in detail
+        assert detail in evidence["areas"]["plugin_runtime"]["evidence_refs"]
+        assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
+        assert evidence["exact_pair"]["plugin_artifacts"] == verifier.parse_plugin_manifest(manifest)
+        assert evidence["observed_identity"]["identity_conflicts"] == []
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("no_registry", "active Registry release"), ("checksum", "REGISTRY_CHECKSUM_MISMATCH"),
+    ("served_checksum", "registry_release_sha256"), ("registry_pin", "dependencyPins.registry"),
+    ("no_widget", "plugin and dependencyPins"), ("no_dependency", "dependencyPins.plugin"),
+    ("alias", "conflicting dependency_pins"), ("no_entry", "active plugin widget"),
+    ("plugin_id", "plugin.plugin_id"), ("plugin_version", "plugin.plugin_version"),
+    ("host_api_version", "plugin.host_api_version"), ("entry_digest", "PLUGIN_DIGEST_MISMATCH"),
+    ("build_abi", "build ABI"), ("missing_graph", "found 0"), ("duplicate_graph", "found 2"),
+    ("inline_substitution", "plugin-manifest.json"),
+    *[(f"dependency_{k}", "dependencyPins.plugin")
+      for k in ("plugin_id", "plugin_version", "host_api_version", "artifact_digest")],
+])
+def test_plugin_fixture_stops_before_login(full_fx, change, reason):
+    from agora import widget_registry
+
+    widget = full_fx["plugin_widget_payload"]
+    pins = widget["dependencyPins"]
+    build = DOCS[PLUGIN_MANIFEST_URL]
+    inventory = EXPECTED_IDENTITY["plugin_artifacts"]
+    if change == "no_registry":
+        Path(widget_registry._RELEASE_MANIFEST_PATH).write_text('{"releases":[]}')
+    elif change == "checksum":
+        widget["registryChecksum"] = pins["registry"]["checksum"] = "sha256:" + "0" * 64
+    elif change == "served_checksum":
+        DOCS[f"{BFF_URL}/bff/version"]["registry_release_sha256"] = "sha256:" + "0" * 64
+    elif change == "registry_pin":
+        pins["registry"]["version"] = "widget_registry.v4"
+    elif change == "no_widget":
+        del full_fx["plugin_widget_payload"]
+    elif change == "no_dependency":
+        del pins["plugin"]
+    elif change.startswith("dependency_"):
+        pins["plugin"][change.removeprefix("dependency_")] = "other"
+    elif change == "alias":
+        widget["dependency_pins"] = {"plugin": {}}
+    elif change == "no_entry":
+        widget["widgetType"] = "unknown"
+    elif change == "entry_digest":
+        digest = "sha256:" + build["artifacts"][1]["files"][0]["sha256"]
+        widget["plugin"]["artifact_digest"] = pins["plugin"]["artifact_digest"] = digest
+    elif change == "build_abi":
+        build["host_api_version"] = "2.0.0"
+    elif change == "missing_graph":
+        inventory.pop()
+        build["artifacts"].pop()
+    elif change == "duplicate_graph":
+        inventory.append(inventory[1])
+        build["artifacts"].append(build["artifacts"][1])
+    elif change == "inline_substitution":
+        DOCS[f"{FE_URL}/deployment.json"]["pluginArtifacts"] = inventory
+        build["artifacts"][1]["files"][0]["sha256"] = "1" * 64
+    else:
+        widget["plugin"][change] = pins["plugin"][change] = "1.2.0"
+
+    bff = ContractBff()
+    (evidence, report), _ = run_execute(bff, full_fx)
+    assert bff.calls == []
+    assert report["overall_status"] == "failed"
+    assert reason in report["problems"][0]
+    assert evidence["areas"]["plugin_runtime"]["cases"]["pinned_artifacts"] is False
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
+    assert evidence["exact_pair"]["plugin_artifacts"] == inventory
+    assert evidence["observed_identity"]["plugin_artifacts"] == inventory
 
 
 def _build_manifest():
