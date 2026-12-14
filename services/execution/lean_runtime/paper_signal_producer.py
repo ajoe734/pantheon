@@ -3972,6 +3972,10 @@ def _submission_no_trade_reason(event, metadata):
     return None
 
 
+class _RetirementWorkerMissing(ValueError):
+    """No rolling event window for this exact historical destination."""
+
+
 def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
     """Resolve a single running worker and check it did not change during the GET."""
     from urllib.parse import urlsplit
@@ -3992,8 +3996,10 @@ def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
             raise ValueError("paper fleet leader unavailable")
         workers = fleet["workers"]
         matches = [w for w in workers if w.get("binding_id") == binding_id]
+        if not matches:
+            raise _RetirementWorkerMissing("missing paper worker")
         if len(matches) != 1:
-            raise ValueError("missing or ambiguous paper worker")
+            raise ValueError("ambiguous paper worker")
         worker = matches[0]
         port = worker.get("port")
         if (worker.get("runtime_id") != runtime_id or worker.get("status") != "running"
@@ -4090,6 +4096,110 @@ def _retirement_history():
             if sid:
                 by_signal.setdefault(sid, []).append(event)
     return by_signal
+
+
+def _retirement_scope(binding):
+    """RuntimeBinding detail carries tenant/persona in metadata on hosted."""
+    meta = binding.get("metadata") or {}
+    scope = []
+    for field in ("tenant_id", "persona_id", "runtime_id", "capital_pool_id"):
+        value = binding.get(field) or meta.get(field)
+        if not value or any(part.get(field, value) != value for part in (binding, meta)):
+            raise ValueError("inconsistent binding scope")
+        scope.append(value)
+    if (binding.get("deployment_mode") != "paper" or binding.get("execution_mode", "paper") != "paper"
+            or not binding.get("artifact_version") or _is_trader_servant_paper_book_binding(binding)):
+        raise ValueError("invalid paper binding")
+    return scope
+
+
+def _release_destination(source, by_id, children, settled, marker, released, did):
+    """Stop at the recorded destination, even if it has since been replaced."""
+    dest_id = marker.get("released_to_binding_id")
+    snapshot = settled["release_binding"]
+    origin = marker.get("decision_origin") or {}
+    if (not dest_id or dest_id == source["binding_id"] or marker.get("decision_id") != did
+            or settled.get("decision_id", did) != did or settled.get("replacement_binding_id") != dest_id
+            or snapshot.get("binding_id") != dest_id or origin.get("replacement_binding_id", dest_id) != dest_id
+            or settled.get("target_open_before_retirement") is not True
+            or parse_ts(settled["retired_at"]) != parse_ts(source["retired_at"])
+            or any(origin.get(k, source.get(k)) != source.get(k)
+                   for k in ("binding_id", "artifact_id", "artifact_version", "retired_at"))):
+        raise ValueError("inconsistent release records")
+
+    scope = _retirement_scope(source)
+    seen = {source["binding_id"]}
+    parent = source
+    # deploy() timestamps a child just before atomic cutover(). Both the
+    # effective time and its parent's retirement must have been reached.
+    start = parse_ts(source["effective_at"]) if source.get("effective_at") else None
+    while True:
+        cutover = parse_ts(parent["retired_at"])
+        child_id = parent["replacement_binding_id"]
+        if (parent.get("status") != "retired" or child_id in seen
+                or children.get(parent["binding_id"]) != [child_id]
+                or (start and cutover <= start) or (released and cutover > released)):
+            raise ValueError("invalid forward cutover")
+        child = by_id[child_id]
+        if _retirement_scope(child) != scope or child.get("rollback_parent"):
+            raise ValueError("cross-chain release")
+        effective = parse_ts(child["effective_at"])
+        if (start and effective < start) or (released and effective > released):
+            raise ValueError("invalid effective time")
+        start = max(effective, cutover)
+        if child_id == dest_id:
+            break
+        seen.add(child_id)
+        parent = child
+
+    if child.get("status") == "retired":
+        end = parse_ts(child["retired_at"])
+        if end <= start or (released and released >= end) or child.get("replacement_binding_id") in seen:
+            raise ValueError("destination already retired")
+    elif child.get("status") not in ("active", "paused") or child.get("retired_at"):
+        raise ValueError("invalid destination interval")
+
+    # _lifecycle_binding deliberately omits status and admission history,
+    # and only preserves tenant_id when it was a top-level field.
+    expected = PaperSignalProducer._lifecycle_binding(child)
+    if (any(snapshot.get(k) != expected.get(k) for k in set(expected) | set(snapshot)
+            if k not in ("metadata", "tenant_id", "persona_id", "effective_at"))
+            or parse_ts(snapshot["effective_at"]) != effective
+            or any(snapshot.get(k, v) != v or (snapshot.get("metadata") or {}).get(k, v) != v
+                   for k, v in zip(("tenant_id", "persona_id"), scope))
+            or not (snapshot.get("persona_id") or (snapshot.get("metadata") or {}).get("persona_id"))
+            or ("tenant_id" in expected and not snapshot.get("tenant_id"))):
+        raise ValueError("release snapshot mismatch")
+    return child
+
+
+def _release_admission(destination, released):
+    """Latest transitions only. A later pause cannot describe its preceding interval."""
+    meta = destination.get("metadata") or {}
+    admission = meta.get("session_admission") or {}
+    operator = meta.get("operator_pause_window") or {}
+    # Operator resume clears session_admission.paused_at. Market pauses
+    # instead record observed_at (source_event_time is the market clock).
+    resumed = parse_ts(admission["resumed_at"]) if admission.get("resumed_at") else None
+    for window in (operator, admission):
+        if not window:
+            continue
+        since = window.get("paused_at")
+        if window is admission and window.get("reason_code") != "operator_requested_pause":
+            since = window.get("observed_at") or since
+        if not since:
+            if window is operator or window.get("reason_code"):
+                raise ValueError("missing pause start")
+            continue
+        start = parse_ts(since)
+        end = parse_ts(window["resumed_at"]) if window.get("resumed_at") else None
+        if end and end < start:
+            raise ValueError("invalid pause window")
+        if start <= released and (not end or released < end):
+            return "paused"
+    if resumed and parse_ts(destination["effective_at"]) <= resumed <= released:
+        return "resumed"
+    return "unknown"
 
 
 def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since, history=None):
