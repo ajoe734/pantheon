@@ -11419,3 +11419,89 @@ def test_paper_ledger_replacement_continuity_rejects_bff_ranking_currency_confli
     assert report["complete_proof"] is (expected_exit == 0), report
     if expected_exit:
         assert account["code"] == "bff_cash_currency_mismatch", report
+
+
+@pytest.mark.parametrize("side, dates, expected_exit", [
+    ("after", {}, 0),
+    ("after", {"opened_session": "2026-12-09", "last_fill_session": "2026-12-09"}, 1),
+    ("after", {"opened_session": "2026-12-09"}, 1),
+    ("after", {"last_fill_session": "2026-12-09"}, 1),
+    ("after", {"opened_session": "2026-12-30", "last_fill_session": "2026-12-30"}, 1),
+    ("after", {"opened_session": "not-a-date"}, 1),
+    ("after", {"opened_session": None, "last_fill_session": None}, 0),
+    ("after", {"opened_session": "2026-12-01"}, 77),
+    # Not yet adopted: the old commit-clock date is still legal before replacement.
+    ("before", {"opened_session": "2026-12-03", "last_fill_session": "2026-12-03"}, 0),
+    ("before", {"last_fill_session": "2026-12-30"}, 1),
+])
+def test_paper_ledger_replacement_continuity_verifies_position_sessions(tmp_path, side, dates, expected_exit):
+    """Covers PR #8916 round-23: rewritten trade dates change corporate-action entitlement."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    binding = next(
+        item for item in sc[f"{side}_snapshot"]["bindings"]
+        if item["runtime_id"] == "rt-3b65a843" and item["status"] != "retired"
+    )
+    path = sc[f"{side}_root"] / paper_account_state_filename(binding)
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    ledger["instrument_positions"][0].update(dates)
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == expected_exit, report
+    assert report["complete_proof"] is (expected_exit == 0), report
+    if expected_exit:
+        account = {a["runtime_id"]: a for a in report["accounts"]}["rt-3b65a843"]
+        assert account["code"] == (
+            "ledger_position_session_mismatch" if expected_exit == 1
+            else "ledger_position_session_unverifiable"
+        ), report
+
+
+@pytest.mark.parametrize("dates, expected_exit", [
+    ({}, 0),
+    ({"last_fill_session": "2026-12-02"}, 1),
+    ({"opened_session": "2026-12-10"}, 1),
+    ({"opened_session": "2026-12-01"}, 1),
+])
+def test_paper_ledger_replacement_continuity_position_sessions_with_new_fill(tmp_path, dates, expected_exit):
+    """A successor BUY keeps the opening date and advances the last fill date."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    after = sc["after_snapshot"]
+    history = after["histories"]["rt-3b65a843"]
+    history["events"][0]["metadata"]["market_price_as_of"] = "2026-12-02T01:00:00Z"
+    history["events"].append(_continuity_fill(
+        "ev-hy-2", binding_id="rb-hy-new", runtime_id="rt-3b65a843", pool_id="pool-hy",
+        symbol="0050.TWSE", quantity=5.0, price=200.0, created_at="2026-12-10T02:00:00Z",
+        ledger_fill_count=2, fee=1.43,
+        paper_account=dict(history["paper_account"]),
+        position_quantity_before=215.0, position_quantity_after=220.0, position_quantity=220.0,
+        cash_before=56938.73, cash_after=55937.3, ledger_cash=55937.3,
+    ))
+    history["events"][-1]["metadata"]["market_price_as_of"] = "2026-12-10T01:00:00Z"
+    accounts = []
+    for binding in after["bindings"]:
+        if binding["status"] == "retired":
+            continue
+        ledger, _ = _write_continuity_ledger(
+            sc["after_root"], binding, after["bindings"], after["histories"][binding["runtime_id"]],
+        )
+        accounts.append({"binding": binding, "ledger": ledger})
+    after.update(_build_bff_bundle(accounts, snapshot_at=sc["after_captured"]))
+    path = sc["after_root"] / paper_account_state_filename(accounts[0]["binding"])
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    position = ledger["instrument_positions"][0]
+    assert (position["opened_session"], position["last_fill_session"]) == ("2026-12-02", "2026-12-10")
+    position.update(dates)
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == expected_exit, report
+    if expected_exit:
+        account = {a["runtime_id"]: a for a in report["accounts"]}["rt-3b65a843"]
+        assert account["code"] == "ledger_position_session_mismatch", report
