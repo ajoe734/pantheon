@@ -11589,3 +11589,105 @@ def test_paper_ledger_replacement_continuity_redelivery_market_price_time(tmp_pa
     assert res.returncode == 1, report
     account = {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
     assert account["code"] == "market_price_after_fill", report
+
+
+@pytest.mark.parametrize("surface", ["trading-pulse", "portfolio-book", "portfolio-book-holdings"])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_paper_ledger_replacement_continuity_explicit_null_bff_override(tmp_path, side, surface):
+    """An explicit empty readback must not fall back to the embedded BFF surface."""
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    null_file = tmp_path / "null.json"
+    null_file.write_text("null", encoding="utf-8")
+
+    res = _run_continuity_cli(tmp_path, sc, extra_args=[f"--{side}-{surface}", str(null_file)])
+    report = json.loads(res.stdout)
+    assert res.returncode == 77, report
+    assert report["complete_proof"] is False
+
+
+def _market_price_redelivery_scenario(tmp_path: Path, *, history_price: str, pending_price: str):
+    """Same-ID pending redelivery of the successor sell, with chosen price times."""
+    from services.execution.lean_runtime.paper_runtime import OrderEvent, paper_account_state_filename
+
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    event = sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]
+    assert event["event_id"] == "ev-qh-2"
+    event["metadata"].update(order_type="market", market_price_as_of=history_price)
+    record = OrderEvent(
+        event_type="paper_fill_simulated", symbol=event["metadata"]["symbol"],
+        quantity=float(event["metrics"]["fill_quantity"]), fill_price=float(event["metrics"]["fill_price"]),
+        action="sell", submitted_to_broker=False,
+        metadata={**event["metadata"], "market_price_as_of": pending_price},
+        created_at=event["created_at"], event_id=event["event_id"],
+    ).to_dict()
+    path = sc["after_root"] / paper_account_state_filename(sc["after_snapshot"]["bindings"][5])
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    ledger["pending_fill_publications"] = [record]
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    return sc
+
+
+@pytest.mark.parametrize("history_price,pending_price,expected_exit,code", [
+    ("2026-12-10", "2026-12-10", 0, None),
+    ("2026-12-10", "2026-12-10T01:00:00Z", 0, None),
+    ("2026-12-10T01:00:00Z", "2026-12-10", 0, None),
+    ("2026-12-10", "2026-12-11", 1, "market_price_after_fill"),
+    ("2026-12-10", "2026-12-09", 1, "ledger_pending_fill_publication_mismatch"),
+    ("2026-12-10", "2026-12-10T01:00:00", 77, "market_price_time_unverifiable"),
+    ("2026-12-10", "bad", 77, "market_price_time_unverifiable"),
+    ("2026-12-10T01:00:00", "2026-12-10", 77, "market_price_time_unverifiable"),
+    ("bad", "bad", 77, "market_price_time_unverifiable"),
+])
+def test_paper_ledger_replacement_continuity_redelivery_price_time_precision(
+    tmp_path, history_price, pending_price, expected_exit, code,
+):
+    sc = _market_price_redelivery_scenario(tmp_path, history_price=history_price, pending_price=pending_price)
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == expected_exit, report
+    if code:
+        account = {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
+        assert account["code"] == code, report
+
+    if expected_exit == 1:
+        return
+    # Legacy date-only and unreadable values keep passing single-point invariants.
+    mod = _load_paper_ledger_probe()
+    single = mod.audit(sc["after_snapshot"], str(sc["after_root"]), ["rt-ad81501b"])
+    assert single[0]["status"] == "passed", single
+
+
+@pytest.mark.parametrize("conflict,code", [
+    ("before_cash", "ledger_cash_mismatch"),
+    ("trade_count", None),
+])
+def test_paper_ledger_replacement_continuity_unreadable_price_time_keeps_conflicts(tmp_path, conflict, code):
+    """An unverifiable price time must not hide a reset that is provable on its own."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    if conflict == "before_cash":
+        path = sc["before_root"] / paper_account_state_filename(sc["before_snapshot"]["bindings"][2])
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        assert ledger["paper_account"]["runtime_id"] == "rt-ad81501b"
+        ledger["cash"] = 0.0
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+    else:
+        rows = sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"]
+        row = next(r for r in rows if r["runtime_id"] == "rt-ad81501b")
+        row["telemetry_summary"]["executed_trade_count"] = 0
+
+    def account():
+        res = _run_continuity_cli(tmp_path, sc)
+        report = json.loads(res.stdout)
+        assert res.returncode == 1, report
+        return {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
+
+    baseline = account()
+    if code:
+        assert baseline["code"] == code, baseline
+    sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].update(
+        order_type="market", market_price_as_of="2026-12-10T01:00:00",
+    )
+    assert account() == baseline

@@ -538,9 +538,6 @@ def _validate_pending_fill_publication_record(
         if "order_type" in meta and meta["order_type"] is not None:
             if not isinstance(meta["order_type"], str) or not meta["order_type"].strip():
                 raise error_cls(error_code)
-        if "market_price_as_of" in meta and meta["market_price_as_of"] is not None:
-            if _parse_utc_timestamp(meta["market_price_as_of"]) is None:
-                raise error_cls(error_code)
         _verify_cash_share_fill_instrument_id(
             {**meta, "symbol": meta.get("symbol") or record["symbol"]},
             error_cls=error_cls,
@@ -703,11 +700,8 @@ def _check_pending_fill_matches_history_event(
     if rec_ot != hev_ot:
         raise error_cls(error_code)
 
-    if rec_meta.get("market_price_as_of") is not None and hev_meta.get("market_price_as_of") is not None:
-        rec_mp_ts = _parse_utc_timestamp(rec_meta["market_price_as_of"])
-        hev_mp_ts = _parse_utc_timestamp(hev_meta["market_price_as_of"])
-        if rec_mp_ts is None or hev_mp_ts is None or rec_mp_ts != hev_mp_ts:
-            raise error_cls(error_code)
+    if _market_price_times_conflict(rec_meta.get("market_price_as_of"), hev_meta.get("market_price_as_of")):
+        raise error_cls(error_code)
 
     for lower_key in ("kind", "instrument_kind", "asset_class"):
         if rec_meta.get(lower_key) is not None and hev_meta.get(lower_key) is not None:
@@ -2816,6 +2810,32 @@ def _verify_ledger_against_history(
     return ledger, expected, pending_unverifiable, len(synthetic_unadmitted)
 
 
+def _market_price_time_parts(raw):
+    """(Taiwan date, instant or None for date-only); None when unreadable."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if len(text) == 10:
+        try:
+            return date.fromisoformat(text).isoformat(), None
+        except ValueError:
+            return None
+    instant = _parse_utc_timestamp(text)
+    return None if instant is None else (_taiwan_date_str(instant), instant)
+
+
+def _market_price_times_conflict(left, right):
+    """Compare two price times at the coarser of their recorded precisions.
+
+    A missing or unreadable value proves no conflict; for market fills
+    _market_price_time_issue reports the unreadable one as unverifiable.
+    """
+    a, b = _market_price_time_parts(left), _market_price_time_parts(right)
+    if a is None or b is None:
+        return False
+    if a[1] is None or b[1] is None:
+        return a[0] != b[0]
+    return a[1] != b[1]
+
+
 def _market_price_time_issue(meta, *, not_after):
     """Check an explicit market price time against the record that used it.
 
@@ -2829,16 +2849,13 @@ def _market_price_time_issue(meta, *, not_after):
     bound = _parse_utc_timestamp(not_after) if isinstance(not_after, str) else not_after
     if bound is None:
         return "market_price_time_unverifiable"
-    text = raw.strip() if isinstance(raw, str) else ""
-    if len(text) == 10:
-        try:
-            later = date.fromisoformat(text).isoformat() > _taiwan_date_str(bound)
-        except ValueError:
-            return "market_price_time_unverifiable"
+    parts = _market_price_time_parts(raw)
+    if parts is None:
+        return "market_price_time_unverifiable"
+    priced_date, priced_at = parts
+    if priced_at is None:
+        later = priced_date > _taiwan_date_str(bound)
     else:
-        priced_at = _parse_utc_timestamp(text)
-        if priced_at is None:
-            return "market_price_time_unverifiable"
         # Record times are written to whole seconds.
         later = priced_at.replace(microsecond=0) > bound
     return "market_price_after_fill" if later else None
@@ -7772,9 +7789,6 @@ def _audit_single_replacement_account(
     }
     if "market_price_after_fill" in price_issues:
         raise _ContinuityFailure("market_price_after_fill")
-    # Raised only after every event was checked, so a conflict is never masked.
-    if "market_price_time_unverifiable" in price_issues:
-        raise _ContinuityUnverifiable("market_price_time_unverifiable")
     if missing_attribution:
         raise _ContinuityUnverifiable("attribution_missing")
 
@@ -8099,8 +8113,11 @@ def _audit_single_replacement_account(
         after_bff_ledger = after_ledger
         after_bff_holdings = after_holdings
 
+    # An unreadable price time is raised only after the ledger and BFF checks,
+    # so a provable conflict is never masked by it.
     pending_unverifiable = (
-        before_ledger_unverifiable
+        ("market_price_time_unverifiable" if "market_price_time_unverifiable" in price_issues else None)
+        or before_ledger_unverifiable
         or after_ledger_unverifiable
         or pending_fill_unverifiable
         or pending_pnl_snapshot_unverifiable
@@ -8634,9 +8651,13 @@ def _read_optional_json_arg(path, *, missing_code, missing_sentinel=None):
             return missing_sentinel
         raise _ContinuityUnverifiable(missing_code)
     try:
-        return read_json(p)
+        value = read_json(p)
     except (OSError, ValueError, TypeError) as exc:
         raise _ContinuityFailure("snapshot_unreadable") from exc
+    # An explicit null readback is missing; it must not fall back to embedded BFF.
+    if value is None and missing_sentinel is not None:
+        return missing_sentinel
+    return value
 
 
 def main(argv=None):
