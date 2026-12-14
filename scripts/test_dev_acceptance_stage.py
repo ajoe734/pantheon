@@ -2966,6 +2966,12 @@ def _continuity_fill(
     tenant_id: str = "tenant-dev",
     initial_cash: float = 100000.0,
     paper_account: dict | None = None,
+    position_quantity_before: float | None = None,
+    position_quantity_after: float | None = None,
+    position_quantity: float | None = None,
+    cash_before: float | None = None,
+    cash_after: float | None = None,
+    ledger_cash: float | None = None,
 ):
     meta = {
         "symbol": symbol,
@@ -2978,6 +2984,16 @@ def _continuity_fill(
     }
     if paper_account is not None:
         meta["paper_account"] = paper_account
+    for key, val in (
+        ("position_quantity_before", position_quantity_before),
+        ("position_quantity_after", position_quantity_after),
+        ("position_quantity", position_quantity),
+        ("cash_before", cash_before),
+        ("cash_after", cash_after),
+        ("ledger_cash", ledger_cash),
+    ):
+        if val is not None:
+            meta[key] = float(val)
     return {
         "event_id": event_id,
         "event_type": "paper_fill_simulated",
@@ -3077,19 +3093,27 @@ def _build_bff_bundle(
         last_fill_at = ledger.get("last_fill_at")
         if last_fill_at:
             fill_times.append(str(last_fill_at))
+        raw_positions = (
+            ledger.get("positions")
+            if "positions" in ledger
+            else (ledger.get("instrument_positions") or [])
+        )
         tp_positions = [
             {
                 "symbol": pos["symbol"],
                 "quantity": float(pos["quantity"]),
                 "average_price": float(pos.get("average_entry_price") or pos.get("price") or 100.0),
             }
-            for pos in ledger.get("positions", [])
+            for pos in raw_positions
             if abs(float(pos.get("quantity", 0.0))) > 1e-12
         ]
         holdings = {p["symbol"]: p["quantity"] for p in tp_positions}
         gross_exposure = sum(
-            abs(float(pos["quantity"]) * float(pos.get("price") or 100.0))
-            for pos in ledger.get("positions", [])
+            abs(
+                float(pos["quantity"])
+                * float(pos.get("price") or pos.get("mark_price") or pos.get("average_entry_price") or 100.0)
+            )
+            for pos in raw_positions
             if abs(float(pos.get("quantity", 0.0))) > 1e-12
         )
         tp_rows.append({
@@ -3147,8 +3171,9 @@ def _build_bff_bundle(
             "last_fill_at": last_fill_at,
             "as_of": snapshot_at,
             "valuation_status": "current",
+            "currency": "TWD",
         })
-        for pos in ledger.get("positions", []):
+        for pos in raw_positions:
             qty = float(pos.get("quantity", 0.0))
             if abs(qty) <= 1e-12:
                 continue
@@ -3159,8 +3184,17 @@ def _build_bff_bundle(
                 "capital_pool_id": pool_id,
                 "persona_id": persona_id,
                 "symbol": pos["symbol"],
+                "instrument_id": f"eq:{pos['symbol'].split('.')[0]}",
+                "instrument_kind": "cash_share",
+                "multiplier": 1.0,
+                "asset_class": "equity",
                 "quantity": qty,
                 "deployment_stage": "paper",
+                "capital_scope": {
+                    "stage": "paper",
+                    "scope_kind": "paper_ledger",
+                    "scope_id": None,
+                },
                 "positions_status": "available",
                 "source_status": "ok",
                 "telemetry_available": True,
@@ -3208,6 +3242,12 @@ def _build_bff_bundle(
         },
         "portfolio_book": {
             "data": {
+                "totalCash": round(sum(float(r["cash"]) for r in pb_rows), 6),
+                "currency": "TWD",
+                "summary": {
+                    "total_cash": round(sum(float(r["cash"]) for r in pb_rows), 6),
+                    "currency": "TWD",
+                },
                 "persona_breakdown": pb_rows,
                 "last_fill_at": max(fill_times) if fill_times else None,
                 "as_of": snapshot_at,
@@ -3252,6 +3292,8 @@ def _build_three_account_replacement_scenario(tmp_path: Path, *, zero_fill_flat:
         "ev-hy-1", binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
         symbol="0050.TWSE", quantity=215.0, price=200.0, created_at="2026-12-02T02:00:00Z",
         ledger_fill_count=1, fee=61.27,
+        position_quantity_before=0.0, position_quantity_after=215.0, position_quantity=215.0,
+        cash_before=100000.0, cash_after=56938.73, ledger_cash=56938.73,
     )
 
     # 2. rt-3252fa75 (澄川): flat book (either closed BUY+SELL or 0-fill flat).
@@ -3270,11 +3312,15 @@ def _build_three_account_replacement_scenario(tmp_path: Path, *, zero_fill_flat:
             "ev-cc-1", binding_id="rb-cc-old", runtime_id="rt-3252fa75", pool_id="pool-cc",
             symbol="2317.TWSE", quantity=45.0, price=200.0, created_at="2026-12-02T02:00:00Z",
             ledger_fill_count=1, fee=12.8,
+            position_quantity_before=0.0, position_quantity_after=45.0, position_quantity=45.0,
+            cash_before=100000.0, cash_after=90987.2, ledger_cash=90987.2,
         ),
         _continuity_fill(
             "ev-cc-2", binding_id="rb-cc-old", runtime_id="rt-3252fa75", pool_id="pool-cc",
             symbol="2317.TWSE", quantity=-45.0, price=210.0, created_at="2026-12-03T02:00:00Z",
             ledger_fill_count=2, fee=13.4, tax=28.35,
+            position_quantity_before=45.0, position_quantity_after=0.0, position_quantity=0.0,
+            cash_before=90987.2, cash_after=100395.45, ledger_cash=100395.45,
         ),
     ]
 
@@ -3293,6 +3339,8 @@ def _build_three_account_replacement_scenario(tmp_path: Path, *, zero_fill_flat:
         "ev-qh-1", binding_id="rb-qh-old", runtime_id="rt-ad81501b", pool_id="pool-qh",
         symbol="2330.TWSE", quantity=10.0, price=1000.0, created_at="2026-12-02T02:00:00Z",
         ledger_fill_count=1, fee=14.25,
+        position_quantity_before=0.0, position_quantity_after=10.0, position_quantity=10.0,
+        cash_before=100000.0, cash_after=89985.75, ledger_cash=89985.75,
     )
     f3_2 = _continuity_fill(
         "ev-qh-2", binding_id="rb-qh-new", runtime_id="rt-ad81501b", pool_id="pool-qh",
@@ -3302,6 +3350,8 @@ def _build_three_account_replacement_scenario(tmp_path: Path, *, zero_fill_flat:
             "tenant_id": "tenant-dev", "runtime_id": "rt-ad81501b",
             "capital_pool_id": "pool-qh", "deployment_mode": "paper",
         },
+        position_quantity_before=10.0, position_quantity_after=0.0, position_quantity=0.0,
+        cash_before=89985.75, cash_after=100439.29, ledger_cash=100439.29,
     )
 
     before_catalog = [b1_old, b2_old, b3_old]
@@ -3559,6 +3609,8 @@ def test_paper_ledger_replacement_continuity_handles_inter_snapshot_fills_and_ti
         "ev-hy-2", binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
         symbol="0050.TWSE", quantity=10.0, price=205.0, created_at="2026-12-09T05:00:00Z",
         ledger_fill_count=2, fee=10.0,
+        position_quantity_before=215.0, position_quantity_after=225.0, position_quantity=225.0,
+        cash_before=56938.73, cash_after=54878.73, ledger_cash=54878.73,
     )
     s1["after_snapshot"]["histories"]["rt-3b65a843"]["events"].append(extra_fill)
     after_b1 = s1["after_snapshot"]["bindings"][1]
@@ -4817,10 +4869,26 @@ def test_paper_ledger_replacement_continuity_distinguishes_missing_runtime_id_77
     )
     _run_case(
         "pb_duplicate_binding_row_without_runtime_id",
-        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"].append({
-            **dict(sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0]),
-            "runtime_id": None,
-        }),
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"].append({
+                **dict(sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0]),
+                "runtime_id": None,
+            }),
+            sc["after_snapshot"]["portfolio_book"]["data"].__setitem__(
+                "totalCash",
+                round(
+                    sum(
+                        float(r["cash"])
+                        for r in sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]
+                    ),
+                    6,
+                ),
+            ),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
+                "total_cash",
+                sc["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
+            ),
+        ),
         expected_exit=1,
         expected_code="bff_portfolio_book_row_ambiguous",
     )
@@ -5117,10 +5185,26 @@ def test_paper_ledger_replacement_continuity_verifies_bff_summary_scope_telemetr
     )
     _run_case(
         "pb_predecessor_row_without_runtime_id_coexists_with_successor",
-        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"].append({
-            **dict(sc["before_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0]),
-            "runtime_id": None,
-        }),
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"].append({
+                **dict(sc["before_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0]),
+                "runtime_id": None,
+            }),
+            sc["after_snapshot"]["portfolio_book"]["data"].__setitem__(
+                "totalCash",
+                round(
+                    sum(
+                        float(r["cash"])
+                        for r in sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]
+                    ),
+                    6,
+                ),
+            ),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__(
+                "total_cash",
+                sc["after_snapshot"]["portfolio_book"]["data"]["totalCash"],
+            ),
+        ),
         target_rt="rt-3b65a843",
         expected_exit=1,
         expected_code="bff_portfolio_book_row_ambiguous",
@@ -5202,3 +5286,373 @@ def test_paper_ledger_replacement_continuity_rejects_duplicate_runtime_ids_and_s
     )
     assert res_single_dup.returncode == 1
     assert json.loads(res_single_dup.stdout)["code"] == "paper_account_ledger_audit_failed"
+
+
+def test_paper_ledger_replacement_continuity_verifies_fill_booked_state_and_successor_cumulative_count(tmp_path):
+    """Covers PR #8916 round-4 finding (1): per-fill booked cash/position state & successor cumulative fill count."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _run_case(name: str, mutator, *, target_rt: str, expected_exit: int, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert report["status"] == expected_status, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt]["status"] == expected_status, (name, report)
+        assert by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # 1a. Exact Codex counterexample: ev-qh-2 position_quantity_before/after/position_quantity set to 0/-10/-10 -> exit 1.
+    _run_case(
+        "qh_sell_booked_position_reset",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].update({
+            "position_quantity_before": 0.0,
+            "position_quantity_after": -10.0,
+            "position_quantity": -10.0,
+        }),
+        target_rt="rt-ad81501b",
+        expected_exit=1,
+        expected_code="fill_booked_state_mismatch",
+    )
+
+    # 1b. Exact Codex counterexample: ev-qh-2 metadata.ledger_cash=0 -> exit 1.
+    _run_case(
+        "qh_sell_ledger_cash_zero",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__(
+            "ledger_cash", 0.0,
+        ),
+        target_rt="rt-ad81501b",
+        expected_exit=1,
+        expected_code="fill_booked_state_mismatch",
+    )
+
+    # 1c. ev-qh-2 cash_before or cash_after mismatch -> exit 1.
+    _run_case(
+        "qh_sell_cash_before_wrong",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__(
+            "cash_before", 100000.0,
+        ),
+        target_rt="rt-ad81501b",
+        expected_exit=1,
+        expected_code="fill_booked_state_mismatch",
+    )
+    _run_case(
+        "qh_sell_cash_after_wrong",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__(
+            "cash_after", 0.0,
+        ),
+        target_rt="rt-ad81501b",
+        expected_exit=1,
+        expected_code="fill_booked_state_mismatch",
+    )
+
+    # 1d. Exact Codex counterexample: remove ev-qh-2 metadata.paper_account and reset ledger_fill_count 2 -> 1 -> exit 1.
+    _run_case(
+        "qh_sell_removed_paper_account_and_local_count",
+        lambda sc: (
+            sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].pop("paper_account"),
+            sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__("ledger_fill_count", 1),
+        ),
+        target_rt="rt-ad81501b",
+        expected_exit=1,
+        expected_code="retired_state_carry_mismatch",
+    )
+
+    # 1e. Successor fill missing paper_account when predecessor had 0 fills (count=1 matches local & cum) -> exit 77 attribution_missing.
+    sub_e = tmp_path / "cc_succ_missing_paper_account"
+    sc_e = _build_three_account_replacement_scenario(sub_e, zero_fill_flat=True)
+    cc_succ_fill = _continuity_fill(
+        "ev-cc-succ-1", binding_id="rb-cc-new", runtime_id="rt-3252fa75", pool_id="pool-cc",
+        symbol="2317.TWSE", quantity=10.0, price=200.0, created_at="2026-12-10T02:00:00Z",
+        ledger_fill_count=1, fee=10.0,
+        position_quantity_before=0.0, position_quantity_after=10.0, position_quantity=10.0,
+        cash_before=100000.0, cash_after=97990.0, ledger_cash=97990.0,
+    )
+    sc_e["after_snapshot"]["histories"]["rt-3252fa75"]["events"].append(cc_succ_fill)
+    after_b1 = sc_e["after_snapshot"]["bindings"][1]
+    after_b2 = sc_e["after_snapshot"]["bindings"][3]
+    after_b3 = sc_e["after_snapshot"]["bindings"][5]
+    after_l2, _ = _write_continuity_ledger(
+        sc_e["after_root"], after_b2, sc_e["after_snapshot"]["bindings"],
+        sc_e["after_snapshot"]["histories"]["rt-3252fa75"],
+    )
+    after_l1 = json.loads((sc_e["after_root"] / paper_account_state_filename(after_b1)).read_text(encoding="utf-8"))
+    after_l3 = json.loads((sc_e["after_root"] / paper_account_state_filename(after_b3)).read_text(encoding="utf-8"))
+    refreshed_e = _build_bff_bundle(
+        [
+            {"binding": after_b1, "ledger": after_l1},
+            {"binding": after_b2, "ledger": after_l2},
+            {"binding": after_b3, "ledger": after_l3},
+        ],
+        snapshot_at=sc_e["after_captured"],
+    )
+    for k in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc_e["after_snapshot"][k] = refreshed_e[k]
+    res_e = _run_continuity_cli(sub_e, sc_e)
+    assert res_e.returncode == 77, res_e.stdout + res_e.stderr
+    by_rt_e = {a["runtime_id"]: a for a in json.loads(res_e.stdout)["accounts"]}
+    assert by_rt_e["rt-3252fa75"] == {"runtime_id": "rt-3252fa75", "status": "unverifiable", "code": "attribution_missing"}
+    assert by_rt_e["rt-3b65a843"]["status"] == "passed"
+    assert by_rt_e["rt-ad81501b"]["status"] == "passed"
+
+    # 1f. Successor fill missing metadata.ledger_cash -> exit 77 fill_booked_state_missing.
+    _run_case(
+        "qh_sell_missing_ledger_cash",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].pop("ledger_cash"),
+        target_rt="rt-ad81501b",
+        expected_exit=77,
+        expected_code="fill_booked_state_missing",
+    )
+
+
+def test_paper_ledger_replacement_continuity_aligns_before_bff_to_readback_time(tmp_path):
+    """Covers PR #8916 round-4 finding (2): compare each BFF readback against known history at its readback timestamp."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _build_inter_fill_scenario(sub: Path):
+        sc = _build_three_account_replacement_scenario(sub)
+        extra_fill = _continuity_fill(
+            "ev-hy-2", binding_id="rb-hy-old", runtime_id="rt-3b65a843", pool_id="pool-hy",
+            symbol="0050.TWSE", quantity=10.0, price=205.0, created_at="2026-12-09T05:00:00Z",
+            ledger_fill_count=2, fee=10.0,
+            position_quantity_before=215.0, position_quantity_after=225.0, position_quantity=225.0,
+            cash_before=56938.73, cash_after=54878.73, ledger_cash=54878.73,
+        )
+        sc["after_snapshot"]["histories"]["rt-3b65a843"]["events"].append(extra_fill)
+        after_b1 = sc["after_snapshot"]["bindings"][1]
+        after_b2 = sc["after_snapshot"]["bindings"][3]
+        after_b3 = sc["after_snapshot"]["bindings"][5]
+        after_l1, _ = _write_continuity_ledger(
+            sc["after_root"], after_b1, sc["after_snapshot"]["bindings"],
+            sc["after_snapshot"]["histories"]["rt-3b65a843"],
+        )
+        after_l2 = json.loads((sc["after_root"] / paper_account_state_filename(after_b2)).read_text(encoding="utf-8"))
+        after_l3 = json.loads((sc["after_root"] / paper_account_state_filename(after_b3)).read_text(encoding="utf-8"))
+        refreshed_after_bff = _build_bff_bundle(
+            [
+                {"binding": after_b1, "ledger": after_l1},
+                {"binding": after_b2, "ledger": after_l2},
+                {"binding": after_b3, "ledger": after_l3},
+            ],
+            snapshot_at=sc["after_captured"],
+        )
+        for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+            sc["after_snapshot"][key] = refreshed_after_bff[key]
+        return sc
+
+    def _rewrite_timestamps(obj, old_ts: str, new_ts: str):
+        if isinstance(obj, dict):
+            return {k: _rewrite_timestamps(v, old_ts, new_ts) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_rewrite_timestamps(v, old_ts, new_ts) for v in obj]
+        if obj == old_ts:
+            return new_ts
+        return obj
+
+    # 2a. Exact Codex counterexample: shift all 12/08 10:00Z timestamps in the 3 before BFF payloads to 12/09 06:00Z
+    # while keeping stale 215 shares / 1 fill (real state at 12/09 06:00Z is 225 shares / 2 fills) -> exit 1 failed.
+    sub_a = tmp_path / "late_before_bff_stale_values"
+    sc_a = _build_inter_fill_scenario(sub_a)
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc_a["before_snapshot"][key] = _rewrite_timestamps(
+            sc_a["before_snapshot"][key], "2026-12-08T10:00:00Z", "2026-12-09T06:00:00Z",
+        )
+    res_a = _run_continuity_cli(sub_a, sc_a)
+    assert res_a.returncode == 1, res_a.stdout + res_a.stderr
+    rep_a = json.loads(res_a.stdout)
+    assert rep_a["status"] == "failed"
+    by_rt_a = {a["runtime_id"]: a for a in rep_a["accounts"]}
+    assert by_rt_a["rt-3b65a843"]["status"] == "failed"
+    assert by_rt_a["rt-3252fa75"]["status"] == "passed"
+    assert by_rt_a["rt-ad81501b"]["status"] == "passed"
+
+    # 2b. Consistent before BFF at 12/09 06:00Z reflecting 225 shares, 2 fills, cash 54878.73, last_fill_at 12/09 05:00Z -> exit 0.
+    sub_b = tmp_path / "late_before_bff_consistent_values"
+    sc_b = _build_inter_fill_scenario(sub_b)
+    b1_old, b2_old, b3_old = sc_b["before_snapshot"]["bindings"]
+    tmp_state_0600 = sub_b / "tmp_state_0600"
+    l1_0600, _ = _write_continuity_ledger(
+        tmp_state_0600, b1_old, sc_b["before_snapshot"]["bindings"],
+        {
+            **sc_b["before_snapshot"]["histories"]["rt-3b65a843"],
+            "events": list(sc_b["after_snapshot"]["histories"]["rt-3b65a843"]["events"]),
+        },
+    )
+    l2_old = json.loads((sc_b["before_root"] / paper_account_state_filename(b2_old)).read_text(encoding="utf-8"))
+    l3_old = json.loads((sc_b["before_root"] / paper_account_state_filename(b3_old)).read_text(encoding="utf-8"))
+    late_before_bff = _build_bff_bundle(
+        [
+            {"binding": b1_old, "ledger": l1_0600},
+            {"binding": b2_old, "ledger": l2_old},
+            {"binding": b3_old, "ledger": l3_old},
+        ],
+        snapshot_at="2026-12-09T06:00:00Z",
+    )
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc_b["before_snapshot"][key] = late_before_bff[key]
+    res_b = _run_continuity_cli(sub_b, sc_b)
+    assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+    rep_b = json.loads(res_b.stdout)
+    assert rep_b["status"] == "passed" and rep_b["complete_proof"] is True
+
+    # 2c. Ambiguous same-second before BFF (meta.snapshot_at == ev-hy-2 created_at 12/09 05:00:00Z):
+    # matching pre-fill state exits 77 (unaligned), while contradicting BOTH candidates exits 1 (failed).
+    sub_c1 = tmp_path / "ambiguous_before_bff_77"
+    sc_c1 = _build_inter_fill_scenario(sub_c1)
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc_c1["before_snapshot"][key] = _rewrite_timestamps(
+            sc_c1["before_snapshot"][key], "2026-12-08T10:00:00Z", "2026-12-09T05:00:00Z",
+        )
+    res_c1 = _run_continuity_cli(sub_c1, sc_c1)
+    assert res_c1.returncode == 77, res_c1.stdout + res_c1.stderr
+    by_rt_c1 = {a["runtime_id"]: a for a in json.loads(res_c1.stdout)["accounts"]}
+    assert by_rt_c1["rt-3b65a843"] == {
+        "runtime_id": "rt-3b65a843", "status": "unverifiable", "code": "bff_snapshot_time_unaligned",
+    }
+    assert by_rt_c1["rt-3252fa75"]["status"] == "passed"
+    assert by_rt_c1["rt-ad81501b"]["status"] == "passed"
+
+    sub_c2 = tmp_path / "ambiguous_before_bff_contradict_both_1"
+    sc_c2 = _build_inter_fill_scenario(sub_c2)
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        sc_c2["before_snapshot"][key] = _rewrite_timestamps(
+            sc_c2["before_snapshot"][key], "2026-12-08T10:00:00Z", "2026-12-09T05:00:00Z",
+        )
+    sc_c2["before_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["cash"] = 0.0
+    res_c2 = _run_continuity_cli(sub_c2, sc_c2)
+    assert res_c2.returncode == 1, res_c2.stdout + res_c2.stderr
+    by_rt_c2 = {a["runtime_id"]: a for a in json.loads(res_c2.stdout)["accounts"]}
+    assert by_rt_c2["rt-3b65a843"]["code"] == "bff_trading_pulse_cash_mismatch"
+
+    # 2d. after_bff captured strictly after after_captured_at (12/10 11:00Z > 12/10 10:00Z) -> exit 77 unaligned.
+    sub_d = tmp_path / "after_bff_past_owner_capture"
+    sc_d = _build_three_account_replacement_scenario(sub_d)
+    sc_d["after_snapshot"]["trading_pulse"]["meta"]["snapshot_at"] = "2026-12-10T11:00:00Z"
+    res_d = _run_continuity_cli(sub_d, sc_d)
+    assert res_d.returncode == 77, res_d.stdout + res_d.stderr
+    assert all(
+        a["status"] == "unverifiable" and a["code"] == "bff_snapshot_time_unaligned"
+        for a in json.loads(res_d.stdout)["accounts"]
+    )
+
+
+def test_paper_ledger_replacement_continuity_rejects_holding_scope_instrument_and_total_cash_conflicts(tmp_path):
+    """Covers PR #8916 round-4 finding (3): capital_scope, holding instrument/kind/multiplier, and portfolio_book totalCash."""
+    # 3a. pm12/service.py L1382 shape: after holdings first row omits runtime_binding_id while carrying valid paper capital_scope & cash_share -> exit 0.
+    sub_a = tmp_path / "pm12_holding_shape_pass"
+    sc_a = _build_three_account_replacement_scenario(sub_a)
+    sc_a["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].pop("runtime_binding_id")
+    res_a = _run_continuity_cli(sub_a, sc_a)
+    assert res_a.returncode == 0, res_a.stdout + res_a.stderr
+    rep_a = json.loads(res_a.stdout)
+    assert rep_a["status"] == "passed" and rep_a["complete_proof"] is True
+
+    def _run_case(name: str, mutator, *, target_rt: str | None, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed", (name, report)
+        if target_rt is None:
+            assert all(a["status"] == "failed" and a["code"] == expected_code for a in report["accounts"]), (name, report)
+        else:
+            by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+            assert by_rt[target_rt]["status"] == "failed", (name, report)
+            assert by_rt[target_rt]["code"] == expected_code, (name, report)
+            for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+                if other_rt != target_rt:
+                    assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # 3b. Exact Codex counterexample: remove runtime_binding_id & inject live capital_scope -> exit 1 bff_attribution_mismatch.
+    _run_case(
+        "holding_live_capital_scope_conflict",
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].pop("runtime_binding_id"),
+            sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].__setitem__(
+                "capital_scope",
+                {"stage": "live", "scope_kind": "live_capital_pool", "scope_id": "pool-other"},
+            ),
+        ),
+        target_rt="rt-3b65a843",
+        expected_code="bff_attribution_mismatch",
+    )
+
+    # 3c. Exact Codex counterexample: remove runtime_binding_id & change holding to stock_future / ssf:other / multiplier=2000 -> exit 1.
+    _run_case(
+        "holding_stock_future_conflict_combined",
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].pop("runtime_binding_id"),
+            sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].update({
+                "instrument_kind": "stock_future",
+                "instrument_id": "ssf:other",
+                "multiplier": 2000,
+            }),
+        ),
+        target_rt="rt-3b65a843",
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
+    _run_case(
+        "holding_instrument_id_ssf_only",
+        lambda sc: sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].__setitem__(
+            "instrument_id", "ssf:2330:202612",
+        ),
+        target_rt="rt-3b65a843",
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
+    _run_case(
+        "holding_multiplier_2000_only",
+        lambda sc: sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"][0].__setitem__(
+            "multiplier", 2000,
+        ),
+        target_rt="rt-3b65a843",
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
+
+    # 3d. trading_pulse position instrument conflict -> exit 1 bff_trading_pulse_positions_mismatch.
+    _run_case(
+        "tp_position_stock_future_conflict",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["positions"][0].update({
+            "kind": "stock_future",
+            "multiplier": 2000,
+        }),
+        target_rt="rt-3b65a843",
+        expected_code="bff_trading_pulse_positions_mismatch",
+    )
+
+    # 3e. Exact Codex counterexample: TWD 3 rows sum to 257773.47 while data.totalCash=0 and summary.total_cash=0 -> exit 1.
+    _run_case(
+        "pb_total_cash_and_summary_both_zero",
+        lambda sc: (
+            sc["after_snapshot"]["portfolio_book"]["data"].__setitem__("totalCash", 0.0),
+            sc["after_snapshot"]["portfolio_book"]["data"]["summary"].__setitem__("total_cash", 0.0),
+        ),
+        target_rt=None,
+        expected_code="bff_portfolio_book_total_cash_mismatch",
+    )
+    _run_case(
+        "pb_total_cash_zero_only",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"].__setitem__("totalCash", 0.0),
+        target_rt=None,
+        expected_code="bff_portfolio_book_total_cash_mismatch",
+    )
+
+    # 3f. Mixed currency rows with null totalCash/summary.total_cash are not comparable and do not false-fail -> exit 0.
+    sub_f = tmp_path / "pb_mixed_currency_null_totals_ok"
+    sc_f = _build_three_account_replacement_scenario(sub_f)
+    pb_data_f = sc_f["after_snapshot"]["portfolio_book"]["data"]
+    pb_data_f["currency"] = None
+    pb_data_f["currency_status"] = "mixed"
+    pb_data_f["totalCash"] = None
+    pb_data_f["summary"] = {"total_cash": None, "currency": None}
+    pb_data_f["persona_breakdown"][1]["currency"] = "USD"
+    res_f = _run_continuity_cli(sub_f, sc_f)
+    assert res_f.returncode == 0, res_f.stdout + res_f.stderr
+    assert json.loads(res_f.stdout)["complete_proof"] is True
