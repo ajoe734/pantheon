@@ -153,6 +153,18 @@ def test_explicit_policy_below_momentum_requirement_is_not_persisted(client, ove
     assert not validation["ok"] and validation["errors"] == [detail]
 
 
+@pytest.mark.parametrize("policy", [None, []])
+def test_non_object_policy_cannot_skip_history_check(client, policy):
+    test_client, governance_dir = client
+    _inline_registry(test_client, governance_dir)
+    request = _plan_payload(plan_id="plan-invalid-policy")
+    request["metadata"] = {"market_data_policy": policy}
+    response = test_client.post("/api/deployment/plans", json=request)
+    assert response.status_code == 422, response.text
+    assert "market_data_policy must be an object" in response.json()["detail"]
+    assert test_client.get("/api/deployment/plans/plan-invalid-policy").status_code == 404
+
+
 def test_explicit_market_data_policy_skips_history_check(client):
     test_client, governance_dir = client
     _set_lookback(test_client, governance_dir, 120)
