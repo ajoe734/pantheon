@@ -1,0 +1,65 @@
+{
+  "task_id": "CI-READER-INVENTORY-REFRESH-20261214",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register_class": "RC2 build-input reader guard / RC1 WP1.4",
+  "origin_dev_sha": "79a427dad1173c6c066e3f94889df9c1f8825ae0",
+  "coordination": "Prior refresh #8821 and the inventory work from #8406 and #8333 are in dev. No inventory diff in the 19 open PRs targeting dev at audit time, including #8902.",
+  "inventory": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+  "inventory_sha256": "e5388624d8c5ef4077f1496744900ef24c66bbcca19b6025aacecfd5a695a4de",
+  "audit": "Only three sorted audited_non_reader walk rows added (358 to 361). These external inputs do not overlap repository service tests, acceptance pytest files or deployment evidence. The 18 retained reader rows including roots and filters and all 14 selector entries are unchanged. Previous fingerprints remain inert.",
+  "sites": [
+    {
+      "file": "scripts/dev_release_artifacts.py",
+      "line": 1454,
+      "scope": "_sweep_restore_stage_locked",
+      "change": "657a1b75c93",
+      "expression": "_directory(directory, private=True).iterdir()",
+      "fingerprint": "c9a98e3b303e961b544bd68b97175ab6abde3757b183e31f99ba945dddd8284c",
+      "input": "The artifact driver passes its private release-artifacts root. Cleanup lists immediate entries there and under images/ for owned .restore-* directories, and only at the root for owned .restoreenv-tmp-* regular files. The restore environment file is outside this sweep."
+    },
+    {
+      "file": "services/source_ingestion/candidate_pool_market_feed.py",
+      "line": 85,
+      "scope": "_partitions",
+      "change": "49492bfde28",
+      "expression": "base.glob('date=*/part-*.jsonl.gz')",
+      "fingerprint": "b7a8782e8f934fb8373399311a16780fe956af9f4f76fd83aec135c26e7a8749",
+      "input": "Under runtime.MARKET_DATA_STORAGE_ROOT, keyed/<slug>/date=*/part-*.jsonl.gz supplies partition signatures for suspension, holiday and market status datasets when a keyed date manifest exists."
+    },
+    {
+      "file": "services/source_ingestion/candidate_pool_market_feed.py",
+      "line": 87,
+      "scope": "_partitions",
+      "change": "49492bfde28",
+      "expression": "base.glob('date=*/*.jsonl*')",
+      "fingerprint": "f0e90188244cbf35738cf79be9d33414ae2623da064941a28c87e5385e73a419",
+      "input": "The same market store supplies bar, feature and auxiliary partition lists and signatures. normalized_dataset_base selects normalized/<slug>/date=*/*.jsonl* by default or keyed/<slug>/date=*/*.jsonl* for KEYED_DATASETS in keyed reader mode."
+    }
+  ],
+  "feed_binding": "Both glob statements now depend on slug = _slug(_storage_dataset(dataset)). Catalogue resolution keeps tw_monthly_revenue and maps tw_quarterly_statements to tw_financial_statement. Other dataset names pass through to _slug. The ingest router supplies the configured market store root.",
+  "validation": [
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+      "exit_status": 1,
+      "result": "Before refresh, coverage and scope replay failed on exactly the three listed sites. Unconditional guard placement passed."
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_auto_deploy_dev_pair.py scripts/test_ci_docs_only_change.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_component_boundary.py",
+      "exit_status": 0,
+      "result": "336 passed, 12 subtests passed in 121.91s, including all three workflow tests and the changed walk root, future candidate and fingerprint regressions."
+    },
+    {
+      "check": "In-memory _reader_sites and _reader_guard_errors on the two source files with _inventory_candidates from dev",
+      "exit_status": 0,
+      "result": "Three errors with the original inventory and zero with the refresh. Removing each new row alone produced exactly its own error. Rebinding directory or base to Path('services') before each statement independently changed its fingerprint and triggered the guard. Removing the three additions restores the original JSON."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/CI-READER-INVENTORY-REFRESH-20261214-storage.json",
+      "exit_status": 0,
+      "result": "394 entries, 4 waivers, zero failures."
+    }
+  ],
+  "scope": "Static inventory and evidence only. No changes to reader code, guard, advisory status, deploy selection or runtime writers. No hosted actions.",
+  "residual_findings": []
+}
