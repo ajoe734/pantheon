@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "validated_source": "786812dbfbfc35f8c1162cf573e81b2c0d42dbbe",
+  "validated_source": "b3a734a9c7d998f614c4eaaa54ce1cb1f5e7bb31",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -53,7 +53,8 @@
       "5202b587f174c7744fee4bcf737aa9789eb148c5",
       "0d2708328fea2df01d1337000098f786879f6116",
       "dd1ccb65fe848d6513f71973a1f647185c892a2b",
-      "84020db81fff5f12e21ddd73a2be6645dbd64bed"
+      "84020db81fff5f12e21ddd73a2be6645dbd64bed",
+      "bec1e221ff6d436e06884e7cfa3e7a55f979f549"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -124,7 +125,8 @@
       "63_r22_bff_ranking_cash_currency: Trading Pulse data.rankings rows for the account (by runtime_id, or binding id when runtime_id is omitted) and their performance_context join the same per-account currency set, claimed before any check can defer the runtime row; a contradiction before or after the rebinding is exit 1 bff_cash_currency_mismatch.",
       "64_r23_position_trade_sessions: --verify-replacement checks every open position's opened_session/last_fill_session in both ledgers against the fill replay. A date after the snapshot, an unreadable date, an after-ledger date later than the history (adoption rewrites it), or a date earlier than the history is exit 1 ledger_position_session_mismatch. An earlier date is exit 77 ledger_position_session_unverifiable when a market fill of that instrument records no market_price_as_of. Missing dates (legacy) and a not-yet-adopted before-ledger's later commit-clock date stay accepted. Single-point audit() is unchanged.",
       "65_r24_market_price_time: --verify-replacement checks every market fill's explicit market_price_as_of (history fills of both snapshots, including closed positions, and pending redeliveries) against that record's created_at. A later time, or a later Taiwan date for a date-only value, is exit 1 market_price_after_fill; an unreadable or timezone-less value is exit 77 market_price_time_unverifiable. Earlier quotes, sub-second precision within the record second, omitted values and limit fills stay accepted.",
-      "r25_null_readback_price_precision_and_precedence: an explicit BFF override file containing JSON null exits 77 instead of falling back to the embedded surface; redelivery price times are compared at the coarser recorded precision (date-only by Taiwan date) and unreadable values exit 77 while single-point keeps accepting them; market_price_time_unverifiable is raised only after ledger and BFF checks, so provable conflicts still exit 1."
+      "r25_null_readback_price_precision_and_precedence: an explicit BFF override file containing JSON null exits 77 instead of falling back to the embedded surface; redelivery price times are compared at the coarser recorded precision (date-only by Taiwan date) and unreadable values exit 77 while single-point keeps accepting them; market_price_time_unverifiable is raised only after ledger and BFF checks, so provable conflicts still exit 1.",
+      "70_r27_one_booking_window_and_pending_owner_interval: _resolve_corporate_action_booking gives each action one booking window from owner history and both persisted ledgers, shared by the BFF, checkpoint, pending performance pair and retirement replays (no booking time: between effective date and the first snapshot citing it, unalignable replays exit 77); explicitly attributed pending records must be booked inside that binding's ownership interval (exit 1)."
     ]
   },
   "counterexample_reproduction": {
@@ -142,7 +144,7 @@
     {
       "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q <node ids of scripts/test_dev_acceptance_stage.py, in bounded batches>",
       "exit_code": 0,
-      "result": "306 passed across batches of 69, 67, 30, 30, 55 and 55. A first run of the 60-test third batch hit its 190s limit (exit 124, not counted) and was rerun as two batches of 30."
+      "result": "316 passed in eight batches (40, 40, 40, 40, 39, 39, 39, 39), each exit 0, run together under xargs -P 8."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -177,7 +179,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the two 84020db81f findings (corporate actions ordered by attributable booking time, 77 when none exists; pending adjustment events compared with the owner action at booking time), preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the two bec1e221ff findings (BFF and other time-aligned replays use the ledger booking time; a pending record attributed to a retired binding after its retirement fails), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
