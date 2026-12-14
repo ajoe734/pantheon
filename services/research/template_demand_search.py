@@ -580,47 +580,48 @@ def _series_has_visible_pre_is_observation(
     effective_lag: int | None,
 ) -> bool:
     """True when ``series`` is a valid dated list with >=1 visible numeric observation at ``in_sample_cutoff``."""
-    from services.registry.factor_rule import FactorRuleValidationError, _parse_timestamp_utc
+    from services.registry.factor_rule import (
+        FactorRuleValidationError,
+        _filter_point_in_time_series,
+        _latest_visible_versions,
+        _parse_timestamp_utc,
+    )
     from services.source_ingestion.candidate_pool_market_feed import _parse_stored_available_time
 
     if effective_lag is None or not isinstance(series, list) or not series:
         return False
 
-    latest: dict[tuple[Any, datetime], tuple[tuple[datetime, str], Mapping[str, Any]]] = {}
     for obs in series:
         if not isinstance(obs, Mapping):
             return False
         event_raw = obs.get("event_time")
         avail_raw = obs.get("available_time")
-        if not event_raw or not avail_raw:
-            return False
-        avail_dt = _parse_stored_available_time(avail_raw)
-        if avail_dt is None:
+        if not event_raw or not avail_raw or _parse_stored_available_time(avail_raw) is None:
             return False
         try:
-            event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
+            _parse_timestamp_utc(event_raw, is_decision_time=False)
         except FactorRuleValidationError:
             return False
-        row_lag = obs.get("availability_lag_days")
-        lag = max(
-            effective_lag,
-            row_lag if isinstance(row_lag, int) and not isinstance(row_lag, bool) else 0,
-        )
-        lag_delta = timedelta(minutes=lag) if lag_unit == "minutes" else timedelta(days=lag)
-        if avail_dt > in_sample_cutoff or event_dt + lag_delta > in_sample_cutoff:
-            continue
-        key = (obs.get("entity"), event_dt)
-        rank = (avail_dt, str(obs.get("ingest_time") or ""))
-        if key not in latest or rank >= latest[key][0]:
-            latest[key] = (rank, obs)
 
-    if not latest:
+    visible = _latest_visible_versions(
+        series,
+        availability_lag_days=effective_lag,
+        decision_time=in_sample_cutoff,
+        lag_unit=lag_unit,
+    )
+    if not visible:
         return False
-    for _, obs in latest.values():
-        val = obs.get("value")
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-            return False
-    return True
+    try:
+        values = _filter_point_in_time_series(
+            visible,
+            input_name="coverage_probe",
+            availability_lag_days=effective_lag,
+            decision_time=in_sample_cutoff,
+            lag_unit=lag_unit,
+        )
+    except FactorRuleValidationError:
+        return False
+    return bool(values) and all(math.isfinite(val) for val in values)
 
 
 def gate_market_fundamental_coverage_gaps(
