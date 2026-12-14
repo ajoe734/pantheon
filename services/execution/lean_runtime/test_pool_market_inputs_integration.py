@@ -181,6 +181,43 @@ def test_one_close_policy_cannot_override_momentum_member(source):
     assert not source.requests
 
 
+@pytest.mark.parametrize("minimum", [True, False, 1.0, "1", None, 0, -1])
+def test_malformed_policy_rejected_even_for_one_close_factor(minimum):
+    binding = _binding_for(_one_close_factor(SYMBOLS[0]))
+    binding["market_data_policy"]["minimum_closes"] = minimum
+    with pytest.raises(SignalDecisionUnavailable) as error:
+        CurrentArtifactStrategy()(binding, NOW)
+    assert error.value.code == "market_input_policy_invalid"
+
+
+@pytest.mark.parametrize("policy,reason", [
+    ({}, "market_input_insufficient"),
+    ({"minimum_closes": 3}, "market_input_insufficient"),
+    ({"minimum_closes": 1, "owner": "provider"}, "market_input_policy_invalid"),
+    ({"minimum_closes": 1, "contract": "live"}, "market_input_policy_invalid"),
+    ({"minimum_closes": 1, "max_age_seconds": 60}, "market_input_stale_refresh"),
+])
+def test_one_close_factor_keeps_policy_and_freshness_checks(policy, reason):
+    binding = _binding_for(_one_close_factor(SYMBOLS[0]))
+    binding["market_data_policy"].pop("minimum_closes")
+    binding["market_data_policy"].update(policy)
+    binding["market_input"] = _snapshot(SYMBOLS[0], [101]).to_public_dict(requested_symbol=SYMBOLS[0])
+    with pytest.raises(SignalDecisionUnavailable) as error:
+        CurrentArtifactStrategy()(binding, NOW)
+    assert error.value.code == reason
+
+
+def test_one_close_factor_rejects_unofficial_lineage():
+    binding = _binding_for(_one_close_factor(SYMBOLS[0]))
+    binding["market_data_policy"]["minimum_closes"] = 1
+    snapshot = _snapshot(SYMBOLS[0], [101]).to_public_dict(requested_symbol=SYMBOLS[0])
+    snapshot["lineage"]["connector_ids"] = ["unofficial"]
+    binding["market_input"] = snapshot
+    with pytest.raises(SignalDecisionUnavailable) as error:
+        CurrentArtifactStrategy()(binding, NOW)
+    assert error.value.code == "market_input_non_official_lineage"
+
+
 def test_two_member_three_symbol_pool_orders_from_real_source(source, tmp_path):
     artifact = multi_envelope(weight=.8)
     artifact["expression_policy"]["parameters"]["notional_fraction_at_full_strength"] = .2

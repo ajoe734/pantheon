@@ -659,7 +659,7 @@ class CurrentArtifactStrategy:
             },
         }
 
-    def _target_portfolio(self, artifact, binding, metadata, now_iso):
+    def _target_portfolio(self, artifact, binding, metadata, now_iso, *, pinned_minimum):
         """Freeze a bar's book/budget, net every underlying, then size deltas."""
         from services.registry.candidate_pool import MARKET_FEATURE_KEY, canonical_symbol
         from services.registry.portfolio_envelope import evaluate_portfolio_bar, uses_target_positions
@@ -701,10 +701,12 @@ class CurrentArtifactStrategy:
                    for p in inputs.get("persona_book", {}).get("positions", []) if int(p.get("units") or 0) > 0])
                 if c not in snapshots]
             if extra:
-                admitted = self._obtain_pool_market_inputs(artifact, binding, metadata, now_iso, symbols=extra)
+                admitted = self._obtain_pool_market_inputs(
+                    artifact, binding, metadata, now_iso, pinned_minimum=pinned_minimum, symbols=extra)
                 snapshots = {**snapshots, **{s_: {**v, "event_time": f"{day}T00:00:00+08:00"} for s_, v in admitted.items()}}
         elif source_admitted:
-            snapshots = self._obtain_pool_market_inputs(artifact, binding, metadata, now_iso)
+            snapshots = self._obtain_pool_market_inputs(
+                artifact, binding, metadata, now_iso, pinned_minimum=pinned_minimum)
         elif screened and features.get(MARKET_FEATURE_KEY) is None:
             features[MARKET_FEATURE_KEY] = self._obtain_candidate_pool_market(artifact, _taipei_day(now_iso))
         keyed = {}
@@ -721,7 +723,8 @@ class CurrentArtifactStrategy:
                     row_binding.pop("market_data_policy", None)
                     row_metadata = {k: v for k, v in metadata.items() if k != "market_data_policy"}
                 keyed[canonical] = _market_input_for_binding(
-                    row_binding, row_metadata, strategy_artifact=artifact, now_iso=now_iso)
+                    row_binding, row_metadata, strategy_artifact=artifact,
+                    pinned_minimum=pinned_minimum, now_iso=now_iso)
             positions = inputs.get("persona_book", {}).get("positions", [])
             by_code = {normalize_underlying_code(symbol): symbol for symbol in keyed}
             held = [by_code.get(str(p["underlying"]), str(p["underlying"]) + ".TW")
@@ -785,7 +788,7 @@ class CurrentArtifactStrategy:
         return market
 
     @staticmethod
-    def _obtain_pool_market_inputs(artifact, binding, metadata, now_iso, symbols=None):
+    def _obtain_pool_market_inputs(artifact, binding, metadata, now_iso, *, pinned_minimum, symbols=None):
         """Production source of an envelope's bar: one admitted Source snapshot per symbol.
 
         Only reached when the binding carries no inline inputs. A symbol that fails
@@ -796,7 +799,7 @@ class CurrentArtifactStrategy:
             PoolMarketInputsUnavailable, envelope_symbols, obtain_envelope_market_inputs,
         )
 
-        policy = _market_input_policy(binding, metadata)
+        policy = _market_input_policy(binding, metadata, pinned_minimum=pinned_minimum)
         if policy is None:
             raise SignalDecisionUnavailable(
                 "market_input_missing",
@@ -913,6 +916,24 @@ class CurrentArtifactStrategy:
                 f"binding {binding_id} requested unsupported strategy_logic kind {logic_kind!r}",
             )
 
+        try:
+            from services.registry.strategy_artifact import (
+                StrategyArtifactValidationError,
+                evaluate_strategy_action,
+                strategy_artifact_minimum_closes,
+                validate_strategy_artifact,
+            )
+
+            # Only the identity-checked Object Store payload can authorize a one-close
+            # policy. Use the same member maximum for the pool read and each row.
+            validate_strategy_artifact(strategy_artifact)
+            pinned_minimum = strategy_artifact_minimum_closes(strategy_artifact)
+        except (StrategyArtifactValidationError, KeyError, ValueError, TypeError) as exc:
+            raise SignalDecisionUnavailable(
+                "artifact_payload_invalid",
+                f"binding {binding_id} StrategyArtifact validation failed: {exc}",
+            ) from exc
+
         screened = logic_kind == "factor_rule_v1" and "screen" in strategy_logic
         if screened and _portfolio_symbol is None:
             from services.registry.candidate_pool import (
@@ -947,20 +968,13 @@ class CurrentArtifactStrategy:
             return {"portfolio_decisions": decisions}
 
         if logic_kind == "persona_portfolio_v1":
-            from services.registry.strategy_artifact import (
-                StrategyArtifactValidationError, validate_strategy_artifact,
-            )
-
-            try:
-                validate_strategy_artifact(strategy_artifact)
-            except (StrategyArtifactValidationError, ValueError, TypeError) as exc:
-                raise SignalDecisionUnavailable("artifact_payload_invalid", str(exc)) from exc
             from services.registry.portfolio_envelope import uses_target_positions, is_screened
             if _portfolio_symbol is None and (
                 uses_target_positions(strategy_artifact)
                 or any(is_screened(m["artifact"]) for m in strategy_logic["members"])
             ):
-                return self._target_portfolio(strategy_artifact, b_dict, metadata, now_iso)
+                return self._target_portfolio(
+                    strategy_artifact, b_dict, metadata, now_iso, pinned_minimum=pinned_minimum)
             symbols = strategy_artifact["parameters"]["symbols"]
             if len(symbols) > 1 and _portfolio_symbol is None:
                 decisions = []
@@ -977,7 +991,7 @@ class CurrentArtifactStrategy:
                 return {"portfolio_decisions": decisions}
 
         market_input = _market_input_for_binding(
-            b_dict, metadata, strategy_artifact=strategy_artifact, now_iso=now_iso
+            b_dict, metadata, strategy_artifact=strategy_artifact, pinned_minimum=pinned_minimum, now_iso=now_iso
         )
         if logic_kind == "persona_portfolio_v1" and (
             not market_input.get("event_time") or not market_input.get("source_ref")
@@ -998,19 +1012,6 @@ class CurrentArtifactStrategy:
             decision_time = market_input["intraday_plan"]["decision_time"]
         holding_bars = market_input.get("holding_bars")
         current_direction = market_input.get("current_direction")
-        try:
-            from services.registry.strategy_artifact import (
-                StrategyArtifactValidationError,
-                evaluate_strategy_action,
-                validate_strategy_artifact,
-            )
-
-            validate_strategy_artifact(strategy_artifact)
-        except (StrategyArtifactValidationError, ValueError, TypeError) as exc:
-            raise SignalDecisionUnavailable(
-                "artifact_payload_invalid",
-                f"binding {binding_id} StrategyArtifact validation failed: {exc}",
-            ) from exc
         try:
             from services.registry.factor_rule import (
                 FactorRuleValidationError,
@@ -1542,6 +1543,7 @@ def _market_input_for_binding(
     metadata: Mapping[str, Any],
     *,
     strategy_artifact: Mapping[str, Any] | None = None,
+    pinned_minimum: int | None = None,
     now_iso: str,
 ) -> dict[str, Any]:
     """Resolve a paper market input without a provider or static-close fallback.
@@ -1554,7 +1556,7 @@ def _market_input_for_binding(
     """
 
     raw = binding.get("market_input") or metadata.get("market_input")
-    policy = _market_input_policy(binding, metadata)
+    policy = _market_input_policy(binding, metadata, pinned_minimum=pinned_minimum)
     declared_frequency = _declared_bar_frequency(strategy_artifact)
     intraday_frequency = declared_frequency if is_intraday_frequency(declared_frequency) else None
     if raw is None:
@@ -1861,6 +1863,8 @@ def _admit_intraday_snapshot(
 def _market_input_policy(
     binding: Mapping[str, Any],
     metadata: Mapping[str, Any],
+    *,
+    pinned_minimum: int | None,
 ) -> dict[str, int] | None:
     raw = binding.get("market_data_policy") or metadata.get("market_data_policy")
     if raw is None:
@@ -1896,15 +1900,22 @@ def _market_input_policy(
     if (
         isinstance(minimum_closes, bool)
         or not isinstance(minimum_closes, int)
-        or minimum_closes < 2
+        or minimum_closes < 1
     ):
         raise SignalDecisionUnavailable(
             "market_input_policy_invalid",
-            "RuntimeBinding market_data_policy.minimum_closes must be an integer >= 2",
+            "RuntimeBinding market_data_policy.minimum_closes must be a positive integer",
+        )
+    # A smaller explicit window must never reduce the strategy's history.
+    # Keep rejecting a one-close request unless the approved artifact proves it.
+    if minimum_closes == 1 and pinned_minimum != 1:
+        raise SignalDecisionUnavailable(
+            "market_input_policy_invalid",
+            "market_data_policy.minimum_closes=1 requires a pinned strategy needing only one close",
         )
     return {
         "max_age_seconds": max_age_seconds,
-        "minimum_closes": minimum_closes,
+        "minimum_closes": max(minimum_closes, pinned_minimum) if pinned_minimum is not None else minimum_closes,
     }
 
 
