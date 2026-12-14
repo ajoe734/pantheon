@@ -3480,6 +3480,20 @@ def _verify_holdings_coverage(
                     return False
                 return True
 
+            def _item_compatible_with_target(it):
+                it_pool = it.get("capital_pool_id").strip() if isinstance(it.get("capital_pool_id"), str) else ""
+                it_pers = it.get("persona_id").strip() if isinstance(it.get("persona_id"), str) else ""
+                if it_pool and it_pool != identity["capital_pool_id"]:
+                    return False
+                if it_pers and expected_persona and it_pers != expected_persona:
+                    return False
+                return True
+
+            has_target_unattr_without_src = any(
+                it.get("source_row_count") is None and _item_compatible_with_target(it)
+                for it in unattr_sym_items
+            )
+
             u = len(unattr_sym_items)
             if u == 1 and unattr_sym_without_src == 1:
                 compat_ks = [
@@ -3489,7 +3503,7 @@ def _verify_holdings_coverage(
                 possible = {base_sq + 1} | {base_sq + 2 * k + 1 for k in compat_ks}
                 if source_row_val not in possible:
                     raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
-                if len(possible) > 1:
+                if len(possible) > 1 and has_target_unattr_without_src:
                     source_row_count_unverified = True
             else:
                 min_expected = base_sq + unattr_sym_src_sum + unattr_sym_without_src
@@ -3503,7 +3517,7 @@ def _verify_holdings_coverage(
                 max_expected = base_sq - (compat_max_k * compat_max_k) + ((compat_max_k + u) * (compat_max_k + u))
                 if source_row_val < min_expected or source_row_val > max_expected:
                     raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
-                if items_with_src_row_count < len(pbh_data["items"]):
+                if items_with_src_row_count < len(pbh_data["items"]) and has_target_unattr_without_src:
                     source_row_count_unverified = True
 
     unavail_rt_count = summary.get("positions_unavailable_runtime_count")
