@@ -444,6 +444,7 @@ def audit(snapshot, state_root, runtime_ids):
         cleaned_rids.append(cleaned)
     results = []
     catalog = snapshot["bindings"]
+    seen_global_event_ids = set()
     for runtime_id in cleaned_rids:
         binding = select_current_paper_binding(catalog, runtime_id)
         identity = paper_account_identity(binding)
@@ -459,17 +460,76 @@ def audit(snapshot, state_root, runtime_ids):
         history = snapshot["histories"][runtime_id]
         if history.get("complete") is not True or not isinstance(history.get("events"), list):
             raise ValueError("paper_account_probe_history_incomplete")
+        if isinstance(history.get("paper_account"), dict):
+            _validate_explicit_paper_execution_mode(
+                history["paper_account"],
+                error_cls=ValueError,
+                error_code="paper_account_probe_execution_mode_mismatch",
+            )
         init_cash = history.get("initial_cash")
         if not _is_finite_number(init_cash) or float(init_cash) <= 0:
             raise ValueError("paper_account_recorded_starting_cash_invalid")
         for ev in history["events"]:
+            if isinstance(ev, dict):
+                _validate_explicit_paper_execution_mode(
+                    ev,
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_execution_mode_mismatch",
+                )
+                eid = ev.get("event_id")
+                if isinstance(eid, str) and eid.strip():
+                    cleaned_eid = eid.strip()
+                    if cleaned_eid in seen_global_event_ids:
+                        raise ValueError("paper_account_probe_event_id_conflict")
+                    seen_global_event_ids.add(cleaned_eid)
             ev_meta = ev.get("metadata") if isinstance(ev, dict) else None
-            if isinstance(ev_meta, dict) and ev_meta.get("ledger_initial_cash") is not None:
-                raw_ev_init = ev_meta["ledger_initial_cash"]
-                if not _is_finite_number(raw_ev_init) or float(raw_ev_init) <= 0 or not math.isclose(
-                    float(raw_ev_init), float(init_cash), rel_tol=1e-12, abs_tol=1e-8,
-                ):
-                    raise ValueError("paper_account_recorded_starting_cash_invalid")
+            if isinstance(ev_meta, dict):
+                _validate_explicit_paper_execution_mode(
+                    ev_meta,
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_execution_mode_mismatch",
+                )
+                if isinstance(ev_meta.get("paper_account"), dict):
+                    _validate_explicit_paper_execution_mode(
+                        ev_meta["paper_account"],
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_execution_mode_mismatch",
+                    )
+                if ev_meta.get("ledger_initial_cash") is not None:
+                    raw_ev_init = ev_meta["ledger_initial_cash"]
+                    if not _is_finite_number(raw_ev_init) or float(raw_ev_init) <= 0 or not math.isclose(
+                        float(raw_ev_init), float(init_cash), rel_tol=1e-12, abs_tol=1e-8,
+                    ):
+                        raise ValueError("paper_account_recorded_starting_cash_invalid")
+        raw_snaps = history.get("pnl_snapshots")
+        if isinstance(raw_snaps, dict):
+            for snap in raw_snaps.values():
+                if not isinstance(snap, dict):
+                    continue
+                _validate_explicit_paper_execution_mode(
+                    snap,
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_execution_mode_mismatch",
+                )
+                snap_meta = snap.get("metadata")
+                if isinstance(snap_meta, dict):
+                    _validate_explicit_paper_execution_mode(
+                        snap_meta,
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_execution_mode_mismatch",
+                    )
+                    if isinstance(snap_meta.get("paper_account"), dict):
+                        _validate_explicit_paper_execution_mode(
+                            snap_meta["paper_account"],
+                            error_cls=ValueError,
+                            error_code="paper_account_probe_execution_mode_mismatch",
+                        )
+                seid = snap.get("event_id")
+                if isinstance(seid, str) and seid.strip():
+                    cleaned_seid = seid.strip()
+                    if cleaned_seid in seen_global_event_ids:
+                        raise ValueError("paper_account_probe_event_id_conflict")
+                    seen_global_event_ids.add(cleaned_seid)
         replay = PaperExecutionAlgorithm._replay_account_fills(
             identity, ids, history["events"], history["initial_cash"],
             pnl_snapshots=history.get("pnl_snapshots"),
@@ -967,7 +1027,7 @@ def _verify_history_checkpoints_and_initial_cash(
         raise _ContinuityFailure("ledger_initial_cash_mismatch")
     expected_initial_cash = float(raw_initial_cash)
 
-    seen_event_ids = {eid for _ts, eid, _ev in sorted_events}
+    seen_event_ids = {eid.strip() for _ts, eid, _ev in sorted_events}
     recorded_cash_present = False
     for _ts, _eid, event in sorted_events:
         raw_meta_init = event["metadata"].get("ledger_initial_cash")
@@ -1016,6 +1076,11 @@ def _verify_history_checkpoints_and_initial_cash(
                     if sval is not None:
                         if not isinstance(sval, str) or (sval.strip() and sval.strip() != "paper"):
                             raise _ContinuityFailure("history_attribution_mismatch")
+                _validate_explicit_paper_execution_mode(
+                    container,
+                    error_cls=_ContinuityFailure,
+                    error_code="history_attribution_mismatch",
+                )
                 if expected_persona:
                     pval = container.get("persona_id")
                     if pval is not None:
@@ -1033,6 +1098,15 @@ def _verify_history_checkpoints_and_initial_cash(
                         pa_missing_field = True
                     elif not isinstance(pa_val, str) or pa_val.strip() != identity[field]:
                         raise _ContinuityFailure("history_attribution_mismatch")
+                pa_stage = pa.get("deployment_stage")
+                if pa_stage is not None:
+                    if not isinstance(pa_stage, str) or (pa_stage.strip() and pa_stage.strip() != "paper"):
+                        raise _ContinuityFailure("history_attribution_mismatch")
+                _validate_explicit_paper_execution_mode(
+                    pa,
+                    error_cls=_ContinuityFailure,
+                    error_code="history_attribution_mismatch",
+                )
 
             snap_eid = snap.get("event_id")
             snap_eid_missing = False
@@ -1750,9 +1824,9 @@ def _sort_events_with_timestamps(events):
         if not isinstance(event, dict):
             raise _ContinuityFailure("ledger_event_invalid")
         eid = event.get("event_id")
-        if not isinstance(eid, str) or not eid.strip() or eid in seen:
+        if not isinstance(eid, str) or not eid.strip() or eid.strip() in seen:
             raise _ContinuityFailure("ledger_event_invalid")
-        seen.add(eid)
+        seen.add(eid.strip())
         ts = _parse_utc_timestamp(event.get("created_at"))
         if ts is None:
             raise _ContinuityFailure("ledger_event_invalid")
@@ -1769,13 +1843,18 @@ def _validate_bff_meta(
     binding_effective_at_dt,
     known_captured_at_dt,
     parent_retired_at_dt=None,
+    defer_surface_unavailable=False,
 ):
     if not isinstance(payload, dict):
         raise _ContinuityUnverifiable("bff_readback_missing")
     meta = payload.get("meta")
     if not isinstance(meta, dict):
         raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
-    if meta.get("status") in {"unavailable", "degraded"} or meta.get("read_state") in {"unavailable", "degraded"}:
+    surface_unavailable = bool(
+        meta.get("status") in {"unavailable", "degraded"}
+        or meta.get("read_state") in {"unavailable", "degraded"}
+    )
+    if surface_unavailable and not defer_surface_unavailable:
         raise _ContinuityUnverifiable("bff_surface_unavailable")
     snap_at = _parse_utc_timestamp(meta.get("snapshot_at"))
     if snap_at is None:
@@ -1785,7 +1864,9 @@ def _validate_bff_meta(
         for state in surfaces.values():
             if isinstance(state, dict):
                 if state.get("status") in {"unavailable", "degraded"}:
-                    raise _ContinuityUnverifiable("bff_surface_unavailable")
+                    if not defer_surface_unavailable:
+                        raise _ContinuityUnverifiable("bff_surface_unavailable")
+                    surface_unavailable = True
                 surf_snap = state.get("snapshot_at")
                 if surf_snap not in (None, ""):
                     surf_dt = _parse_utc_timestamp(surf_snap)
@@ -1801,6 +1882,8 @@ def _validate_bff_meta(
             raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
         if parent_retired_at_dt is not None and snap_at < parent_retired_at_dt:
             raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+    if defer_surface_unavailable:
+        return snap_at, surface_unavailable
     return snap_at
 
 
@@ -2860,6 +2943,148 @@ def _split_csv_filter(value, *, lower=False):
     return {t.lower() if lower else t for t in tokens}
 
 
+def _inspect_holding_item_health(item):
+    """Validate pm12 portfolio holding source health & issue consistency (pm12/service.py:1465-1546)."""
+    if not isinstance(item, dict):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    raw_src_status = item.get("source_status")
+    source_status = None
+    if raw_src_status is not None:
+        if not isinstance(raw_src_status, str) or not raw_src_status.strip():
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        source_status = raw_src_status.strip().lower()
+        if source_status not in {"ok", "available", "degraded", "stale", "unavailable"}:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    raw_pos_status = item.get("positions_status")
+    positions_status = None
+    if raw_pos_status is not None:
+        if not isinstance(raw_pos_status, str) or not raw_pos_status.strip():
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        positions_status = raw_pos_status.strip().lower()
+
+    telemetry_available = item.get("telemetry_available")
+    if telemetry_available is not None and not isinstance(telemetry_available, bool):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    telemetry_stale = item.get("telemetry_stale")
+    if telemetry_stale is not None and not isinstance(telemetry_stale, bool):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    raw_risk_state = item.get("risk_state")
+    risk_state = None
+    if raw_risk_state is not None:
+        if not isinstance(raw_risk_state, str) or not raw_risk_state.strip():
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        risk_state = raw_risk_state.strip().lower()
+
+    raw_issues = item.get("source_issues")
+    issue_codes = None
+    if raw_issues is not None:
+        if not isinstance(raw_issues, list):
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        issue_codes = set()
+        for issue in raw_issues:
+            if not isinstance(issue, dict):
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            code = issue.get("code")
+            if not isinstance(code, str) or not code.strip():
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            issue_codes.add(code.strip())
+
+    if issue_codes is not None and source_status is not None:
+        if "STALE_TELEMETRY" in issue_codes:
+            if source_status != "stale":
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        elif issue_codes:
+            if source_status not in {"degraded", "unavailable"}:
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        elif source_status not in {"ok", "available"}:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if telemetry_stale is not None:
+        if issue_codes is not None and telemetry_stale != ("STALE_TELEMETRY" in issue_codes):
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if telemetry_stale is True and source_status is not None and source_status not in {"stale", "unavailable"}:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if telemetry_stale is False and source_status == "stale":
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if telemetry_available is False and issue_codes is not None and "MISSING_TELEMETRY" not in issue_codes:
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if telemetry_available is True and issue_codes is not None and "MISSING_TELEMETRY" in issue_codes:
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if (
+        positions_status == "unavailable"
+        and telemetry_available is not False
+        and issue_codes is not None
+        and "POSITIONS_UNAVAILABLE" not in issue_codes
+    ):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if risk_state is not None:
+        if issue_codes is not None:
+            if "MISSING_PERSONA_BINDING" in issue_codes:
+                if risk_state != "missing_binding":
+                    raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            elif "STALE_TELEMETRY" in issue_codes:
+                if risk_state != "stale_telemetry":
+                    raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            elif source_status == "degraded":
+                if risk_state != "degraded_source":
+                    raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            elif not issue_codes and source_status in (None, "ok", "available"):
+                if risk_state in {"missing_binding", "stale_telemetry", "degraded_source"}:
+                    raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        elif source_status == "stale":
+            if risk_state not in {"stale_telemetry", "missing_binding"}:
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        elif source_status == "degraded":
+            if risk_state not in {"degraded_source", "missing_binding"}:
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        elif source_status in {"ok", "available"}:
+            if risk_state in {"missing_binding", "stale_telemetry", "degraded_source"}:
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    is_stale = bool(
+        telemetry_stale is True
+        or source_status == "stale"
+        or (issue_codes is not None and "STALE_TELEMETRY" in issue_codes)
+    )
+    is_missing_binding = bool(
+        (issue_codes is not None and "MISSING_PERSONA_BINDING" in issue_codes)
+        or risk_state == "missing_binding"
+    )
+    is_degraded = bool(
+        source_status in {"degraded", "stale", "unavailable"}
+        or is_stale
+        or bool(issue_codes)
+        or telemetry_available is False
+        or positions_status == "unavailable"
+        or risk_state in {"missing_binding", "stale_telemetry", "degraded_source"}
+    )
+    raw_sym = item.get("symbol")
+    sym_empty = raw_sym is None or (isinstance(raw_sym, str) and not raw_sym.strip())
+    is_unavail_placeholder = bool(
+        positions_status == "unavailable"
+        and sym_empty
+        and not _is_finite_number(item.get("quantity"))
+    )
+    return {
+        "is_stale": is_stale,
+        "is_missing_binding": is_missing_binding,
+        "is_degraded": is_degraded,
+        "has_issues": bool(issue_codes),
+        "is_unavail_placeholder": is_unavail_placeholder,
+        "is_unresolved": is_degraded,
+        "risk_state": risk_state,
+        "telemetry_available": telemetry_available,
+        "positions_status": positions_status,
+    }
+
+
 def _verify_holdings_coverage(
     pbh,
     *,
@@ -2955,38 +3180,152 @@ def _verify_holdings_coverage(
 
     cov_rt = source_coverage.get("runtime_count")
     cov_tel = source_coverage.get("telemetry_runtime_count")
-    if (
-        isinstance(cov_rt, bool) or not isinstance(cov_rt, int) or cov_rt < 1
-        or isinstance(cov_tel, bool) or not isinstance(cov_tel, int) or cov_tel < 1
-    ):
-        raise _ContinuityUnverifiable("bff_holdings_coverage_incomplete")
+    for cnt_val in (cov_rt, cov_tel):
+        if cnt_val is not None and (isinstance(cnt_val, bool) or not isinstance(cnt_val, int) or cnt_val < 0):
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
 
     sum_rt = summary.get("runtime_count")
     sum_tel = summary.get("telemetry_runtime_count")
-    if (sum_rt is not None and (isinstance(sum_rt, bool) or sum_rt != cov_rt)) or (
-        sum_tel is not None and (isinstance(sum_tel, bool) or sum_tel != cov_tel)
+    for cnt_val in (sum_rt, sum_tel):
+        if cnt_val is not None and (isinstance(cnt_val, bool) or not isinstance(cnt_val, int) or cnt_val < 0):
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if (sum_rt is not None and cov_rt is not None and sum_rt != cov_rt) or (
+        sum_tel is not None and cov_tel is not None and sum_tel != cov_tel
     ):
         raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
 
-    has_degraded_count = False
-    for val in (source_coverage.get("degraded_source_count"), summary.get("degraded_source_count")):
-        if val is not None:
-            if isinstance(val, bool) or not isinstance(val, int) or val > 0:
-                raise _ContinuityUnverifiable("bff_surface_unavailable")
-            has_degraded_count = True
-    has_stale_count = False
-    for val in (source_coverage.get("stale_row_count"), summary.get("stale_row_count")):
-        if val is not None:
-            if isinstance(val, bool) or not isinstance(val, int) or val > 0:
-                raise _ContinuityUnverifiable("bff_surface_unavailable")
-            has_stale_count = True
+    items_degraded_count = 0
+    items_stale_count = 0
+    items_missing_binding_count = 0
+    items_with_issues_count = 0
+    items_unavail_rids = set()
+    items_tel_true_rids = set()
+    items_tel_false_rids = set()
+    for item in pbh_data["items"]:
+        health = _inspect_holding_item_health(item)
+        if health["is_degraded"]:
+            items_degraded_count += 1
+        if health["is_stale"]:
+            items_stale_count += 1
+        if health["is_missing_binding"]:
+            items_missing_binding_count += 1
+        if health["has_issues"]:
+            items_with_issues_count += 1
+        raw_item_rid = item.get("runtime_id")
+        item_rid = raw_item_rid.strip() if isinstance(raw_item_rid, str) else ""
+        if item_rid:
+            if not (item.get("symbol") or item.get("instrument_id")):
+                items_unavail_rids.add(item_rid)
+            if health["telemetry_available"] is True:
+                items_tel_true_rids.add(item_rid)
+            elif health["telemetry_available"] is False:
+                items_tel_false_rids.add(item_rid)
+    only_tel_false_rids = items_tel_false_rids - items_tel_true_rids
+
+    paired_counts = {}
+    for count_key in ("degraded_source_count", "stale_row_count", "missing_binding_count", "source_row_count"):
+        sc_val = source_coverage.get(count_key)
+        sm_val = summary.get(count_key)
+        for v in (sc_val, sm_val):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if sc_val is not None and sm_val is not None and sc_val != sm_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        paired_counts[count_key] = sc_val if sc_val is not None else sm_val
+
+    degraded_val = paired_counts["degraded_source_count"]
+    stale_val = paired_counts["stale_row_count"]
+    missing_binding_val = paired_counts["missing_binding_count"]
+
     unavail_rt_count = summary.get("positions_unavailable_runtime_count")
     if unavail_rt_count is not None and (
-        isinstance(unavail_rt_count, bool) or not isinstance(unavail_rt_count, int) or unavail_rt_count > 0
+        isinstance(unavail_rt_count, bool) or not isinstance(unavail_rt_count, int) or unavail_rt_count < 0
+    ):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    incident_count = summary.get("incident_count")
+    if incident_count is not None and (
+        isinstance(incident_count, bool) or not isinstance(incident_count, int) or incident_count < 0
+    ):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    meta_incidents = meta.get("incidents")
+    if meta_incidents is not None and not isinstance(meta_incidents, list):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if degraded_val is not None:
+        if missing_binding_val is not None and missing_binding_val > degraded_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if stale_val is not None and stale_val > degraded_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if unavail_rt_count is not None and unavail_rt_count > degraded_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if degraded_val < items_degraded_count:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if stale_val is not None and stale_val < items_stale_count:
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if missing_binding_val is not None and missing_binding_val < items_missing_binding_count:
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if unavail_rt_count is not None and unavail_rt_count < len(items_unavail_rids):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if (
+        isinstance(cov_rt, int)
+        and isinstance(cov_tel, int)
+        and only_tel_false_rids
+        and cov_tel > cov_rt - len(only_tel_false_rids)
+    ):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if incident_count is not None:
+        if incident_count < items_with_issues_count:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if missing_binding_val is not None and incident_count < missing_binding_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if stale_val is not None and incident_count < stale_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if degraded_val is not None and incident_count > degraded_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if meta_incidents is not None and incident_count != len(meta_incidents):
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+    if meta_incidents is not None:
+        if len(meta_incidents) < items_with_issues_count:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if missing_binding_val is not None and len(meta_incidents) < missing_binding_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+        if stale_val is not None and len(meta_incidents) < stale_val:
+            raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    pbh_surf = (meta.get("surfaces") or {}).get("portfolio_book_holdings") if isinstance(meta.get("surfaces"), dict) else None
+    pbh_surf_status = str(pbh_surf.get("status") or "").strip().lower() if isinstance(pbh_surf, dict) else ""
+    if pbh_surf_status == "ok" and (
+        (degraded_val is not None and degraded_val > 0)
+        or (stale_val is not None and stale_val > 0)
+        or (missing_binding_val is not None and missing_binding_val > 0)
+        or items_degraded_count > 0
+    ):
+        raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+
+    if (
+        degraded_val is None
+        or stale_val is None
+        or missing_binding_val is None
+        or unavail_rt_count is None
+    ):
+        raise _ContinuityUnverifiable("bff_holdings_coverage_unverified")
+
+    if (
+        degraded_val > 0
+        or stale_val > 0
+        or missing_binding_val > 0
+        or unavail_rt_count > 0
+        or (incident_count is not None and incident_count > 0)
+        or (meta_incidents is not None and len(meta_incidents) > 0)
+        or items_degraded_count > 0
     ):
         raise _ContinuityUnverifiable("bff_surface_unavailable")
-    if not has_degraded_count or not has_stale_count or unavail_rt_count is None:
-        raise _ContinuityUnverifiable("bff_holdings_coverage_unverified")
+
+    if not isinstance(cov_rt, int) or cov_rt < 1 or not isinstance(cov_tel, int) or cov_tel < 1:
+        raise _ContinuityUnverifiable("bff_holdings_coverage_incomplete")
 
     if cov_tel != cov_rt:
         raise _ContinuityUnverifiable("bff_holdings_coverage_incomplete")
@@ -3464,6 +3803,66 @@ def _verify_bff_readbacks(
                                 or op_rt_cnt != actual_row_count
                             ):
                                 raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                        expected_op_by_stage = {}
+                        all_row_personas = set()
+                        all_rows_have_persona = True
+                        for r in tp_data["runtime_rows"]:
+                            if not isinstance(r, dict):
+                                continue
+                            st = str(r.get("deployment_stage") or "unknown").strip() or "unknown"
+                            grp = expected_op_by_stage.setdefault(
+                                st, {"runtime_count": 0, "persona_ids": set(), "all_have_persona": True}
+                            )
+                            grp["runtime_count"] += 1
+                            raw_pid = r.get("persona_id")
+                            pid = raw_pid.strip() if isinstance(raw_pid, str) else ""
+                            if pid:
+                                grp["persona_ids"].add(pid)
+                                all_row_personas.add(pid)
+                            else:
+                                grp["all_have_persona"] = False
+                                all_rows_have_persona = False
+                        if "verified_runtime_count" in op_scope:
+                            op_ver_cnt = op_scope["verified_runtime_count"]
+                            if (
+                                isinstance(op_ver_cnt, bool)
+                                or not isinstance(op_ver_cnt, int)
+                                or op_ver_cnt != actual_row_count
+                            ):
+                                raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                        if "persona_count" in op_scope and op_scope["persona_count"] is not None:
+                            op_pc = op_scope["persona_count"]
+                            if isinstance(op_pc, bool) or not isinstance(op_pc, int):
+                                raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                            if all_rows_have_persona:
+                                if op_pc != len(all_row_personas):
+                                    raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                            elif op_pc < len(all_row_personas) or op_pc > actual_row_count:
+                                raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                        if "by_stage" in op_scope and op_scope["by_stage"] is not None:
+                            op_by_stage = op_scope["by_stage"]
+                            if not isinstance(op_by_stage, dict) or set(op_by_stage) != set(expected_op_by_stage):
+                                raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                            for st, entry in op_by_stage.items():
+                                if not isinstance(entry, dict):
+                                    raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                                exp_grp = expected_op_by_stage[st]
+                                entry_rt = entry.get("runtime_count")
+                                if (
+                                    isinstance(entry_rt, bool)
+                                    or not isinstance(entry_rt, int)
+                                    or entry_rt != exp_grp["runtime_count"]
+                                ):
+                                    raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                                if "persona_count" in entry:
+                                    entry_pc = entry["persona_count"]
+                                    if isinstance(entry_pc, bool) or not isinstance(entry_pc, int):
+                                        raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                                    if exp_grp["all_have_persona"]:
+                                        if entry_pc != len(exp_grp["persona_ids"]):
+                                            raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
+                                    elif entry_pc < len(exp_grp["persona_ids"]) or entry_pc > exp_grp["runtime_count"]:
+                                        raise _ContinuityFailure("bff_trading_pulse_scope_mismatch")
                     _validate_tp_cov_container(tp_summary)
                     tp_summary_cov = tp_summary.get("coverage")
                     if tp_summary_cov is not None and not isinstance(tp_summary_cov, dict):
@@ -3933,10 +4332,11 @@ def _verify_bff_readbacks(
     if "portfolio_book_holdings" in bff_bundle and bff_bundle["portfolio_book_holdings"] is not _MISSING_BFF_SURFACE:
         try:
             pbh = bff_bundle["portfolio_book_holdings"]
-            pbh_snap_at = _validate_bff_meta(
+            pbh_snap_at, pbh_surface_unavailable = _validate_bff_meta(
                 pbh, is_after=is_after, retired_at_dt=retired_at_dt,
                 binding_effective_at_dt=binding_effective_at_dt, known_captured_at_dt=known_captured_at_dt,
                 parent_retired_at_dt=parent_retired_at_dt,
+                defer_surface_unavailable=True,
             )
             pbh_data = pbh.get("data")
             if not isinstance(pbh_data, dict) or not isinstance(pbh_data.get("items"), list):
@@ -3978,16 +4378,14 @@ def _verify_bff_readbacks(
                 predecessor_holding_seen = False
                 successor_holding_seen = False
                 pbh_missing_scope_attr = False
+                target_item_unavailable = False
+                target_item_placeholder = False
 
                 def _collect_holding_item(item):
-                    nonlocal pbh_missing_scope_attr
-                    if (
-                        item.get("positions_status") == "unavailable"
-                        or item.get("source_status") == "unavailable"
-                        or item.get("telemetry_available") is False
-                        or item.get("telemetry_stale") is True
-                    ):
-                        raise _ContinuityUnverifiable("bff_surface_unavailable")
+                    nonlocal pbh_missing_scope_attr, target_item_unavailable, target_item_placeholder
+                    health = _inspect_holding_item_health(item)
+                    if health["risk_state"] in {"live_exposure", "canary_exposure"}:
+                        raise _ContinuityFailure("bff_attribution_mismatch")
                     _check_str_field(item, "tenant_id", identity["tenant_id"])
                     _check_str_field(item, "capital_pool_id", identity["capital_pool_id"], required=True)
                     _verify_bff_stage(item, required=True)
@@ -4007,6 +4405,11 @@ def _verify_bff_readbacks(
                     if item_bid:
                         if item_bid != expected_binding_id:
                             raise _ContinuityFailure("bff_attribution_mismatch")
+                    if health["is_unresolved"]:
+                        target_item_unavailable = True
+                    if health["is_unavail_placeholder"]:
+                        target_item_placeholder = True
+                        return
                     symbol = item.get("symbol")
                     qty = item.get("quantity")
                     if not isinstance(symbol, str) or not symbol.strip() or not _is_finite_number(qty):
@@ -4074,7 +4477,10 @@ def _verify_bff_readbacks(
                     items_runtime_ids=items_runtime_ids,
                     symbol_item_count=symbol_item_count,
                 )
-                _assert_positions_match(bff_holdings, cand_holdings, "bff_portfolio_book_holdings_mismatch")
+                if not target_item_placeholder:
+                    _assert_positions_match(bff_holdings, cand_holdings, "bff_portfolio_book_holdings_mismatch")
+                if target_item_unavailable or pbh_surface_unavailable:
+                    raise _ContinuityUnverifiable("bff_surface_unavailable")
                 return (
                     missing_runtime_id_for_target
                     or unattributed_holding_for_target
@@ -4540,6 +4946,76 @@ def _normalize_runtime_ids(runtime_ids):
     return tuple(cleaned)
 
 
+def _canonical_event_fingerprint(event):
+    return json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _verify_cross_account_event_id_uniqueness(cleaned_runtime_ids, before_snapshot, after_snapshot):
+    """Enforce globally unique immutable event_id across audited accounts and both snapshots."""
+    conflicted_rids = set()
+    global_registry = {}
+    for _snap_label, snap_obj in (("before", before_snapshot), ("after", after_snapshot)):
+        histories = snap_obj.get("histories") if isinstance(snap_obj, dict) else None
+        if not isinstance(histories, dict):
+            continue
+        seen_in_snapshot = {}
+        for runtime_id in cleaned_runtime_ids:
+            history = histories.get(runtime_id)
+            if not isinstance(history, dict):
+                continue
+            entries = []
+            raw_events = history.get("events")
+            if isinstance(raw_events, list):
+                for ev in raw_events:
+                    if not isinstance(ev, dict):
+                        continue
+                    eid = ev.get("event_id")
+                    if isinstance(eid, str) and eid.strip():
+                        kind = str(ev.get("event_type") or "paper_fill_simulated").strip() or "paper_fill_simulated"
+                        bid = str(ev.get("binding_id") or ev.get("runtime_binding_id") or "").strip()
+                        entries.append((eid.strip(), kind, bid, ev))
+            raw_snaps = history.get("pnl_snapshots")
+            if isinstance(raw_snaps, dict):
+                for map_bid, pnl_snap in raw_snaps.items():
+                    if not isinstance(pnl_snap, dict):
+                        continue
+                    eid = pnl_snap.get("event_id")
+                    if isinstance(eid, str) and eid.strip():
+                        kind = str(pnl_snap.get("event_type") or "pnl_snapshot").strip() or "pnl_snapshot"
+                        bid = map_bid.strip() if isinstance(map_bid, str) else ""
+                        entries.append((eid.strip(), kind, bid, pnl_snap))
+            raw_cas = history.get("corporate_actions")
+            if isinstance(raw_cas, list):
+                for ca_row in raw_cas:
+                    if not isinstance(ca_row, dict):
+                        continue
+                    eid = ca_row.get("event_id")
+                    if isinstance(eid, str) and eid.strip():
+                        bid = str(ca_row.get("binding_id") or ca_row.get("runtime_binding_id") or "").strip()
+                        entries.append((eid.strip(), "paper_corporate_action_adjusted", bid, ca_row))
+
+            for cleaned_eid, kind, bid, payload in entries:
+                snap_owners = seen_in_snapshot.setdefault(cleaned_eid, [])
+                if snap_owners:
+                    conflicted_rids.update(snap_owners)
+                    conflicted_rids.add(runtime_id)
+                snap_owners.append(runtime_id)
+                try:
+                    fp = _canonical_event_fingerprint(payload)
+                except (TypeError, ValueError):
+                    conflicted_rids.add(runtime_id)
+                    continue
+                record = (runtime_id, kind, bid, fp)
+                existing = global_registry.get(cleaned_eid)
+                if existing is not None:
+                    if existing != record:
+                        conflicted_rids.add(existing[0])
+                        conflicted_rids.add(runtime_id)
+                else:
+                    global_registry[cleaned_eid] = record
+    return conflicted_rids
+
+
 def audit_replacement_continuity(
     before_snapshot,
     before_state_root,
@@ -4616,6 +5092,19 @@ def audit_replacement_continuity(
         accounts.append(row)
 
     cross_account_code = None
+    event_id_conflicts = _verify_cross_account_event_id_uniqueness(
+        cleaned_runtime_ids, before_snapshot, after_snapshot,
+    )
+    if event_id_conflicts:
+        has_failed = True
+        cross_account_code = "history_event_id_conflict"
+        for idx, acc_row in enumerate(accounts):
+            if acc_row.get("runtime_id") in event_id_conflicts and acc_row.get("status") != "failed":
+                accounts[idx] = {
+                    "runtime_id": acc_row["runtime_id"],
+                    "status": "failed",
+                    "code": "history_event_id_conflict",
+                }
     for bundle, pb_lf_map, snap_at_holder in (
         (before_bff_bundle, before_pb_last_fill_out, before_pb_snap_at_out),
         (after_bff_bundle, after_pb_last_fill_out, after_pb_snap_at_out),

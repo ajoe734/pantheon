@@ -3977,13 +3977,23 @@ def test_paper_ledger_replacement_continuity_distinguishes_unverifiable_from_fai
         lambda sc: sc["after_snapshot"]["portfolio_book_holdings"]["page_info"].__setitem__("next_page_token", "page-2"),
     )
     assert p["accounts"][0]["code"] == "bff_portfolio_book_holdings_truncated"
-    p = _run_unverifiable(
-        "unavailable_placeholder_flat",
-        lambda sc: sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"].append({
+    def _mutate_unavailable_placeholder_flat(sc):
+        pbh = sc["after_snapshot"]["portfolio_book_holdings"]
+        pbh["data"]["items"].append({
             "holding_id": "rt-3252fa75:", "runtime_id": "rt-3252fa75", "capital_pool_id": "pool-cc",
             "symbol": "", "quantity": None, "deployment_stage": "paper",
             "positions_status": "unavailable", "source_status": "unavailable", "telemetry_available": False,
-        }),
+        })
+        pbh["data"]["summary"]["positions_unavailable_runtime_count"] = 1
+        pbh["data"]["summary"]["degraded_source_count"] = 1
+        pbh["data"]["summary"]["telemetry_runtime_count"] = 2
+        pbh["data"]["summary"]["source_coverage"]["degraded_source_count"] = 1
+        pbh["data"]["summary"]["source_coverage"]["telemetry_runtime_count"] = 2
+        pbh["meta"]["surfaces"]["portfolio_book_holdings"]["status"] = "degraded"
+
+    p = _run_unverifiable(
+        "unavailable_placeholder_flat",
+        _mutate_unavailable_placeholder_flat,
         runtime_id="rt-3252fa75",
     )
     assert p["accounts"][0]["code"] == "bff_surface_unavailable"
@@ -7175,3 +7185,432 @@ def test_paper_ledger_replacement_continuity_enforces_readonly_ledger_load_state
         }
         with pytest.raises(ValueError, match="paper_account_probe_load_state_mismatch"):
             mod.audit(single_snap, str(sc["after_root"]), ["rt-3b65a843"])
+
+
+def test_paper_ledger_replacement_continuity_rejects_cross_account_and_cross_snapshot_event_id_conflicts(tmp_path):
+    """Covers PR #8916 round-8 finding (1): enforce globally unique immutable event_id across accounts and snapshots."""
+    mod = _load_paper_ledger_probe()
+
+    def _hy_old_snap(*, pnl: float = -61.27):
+        return {
+            "event_id": "ev-hy-old-snap",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-hy-old",
+            "runtime_binding_id": "rb-hy-old",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3b65a843",
+            "capital_pool_id": "pool-hy",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-08T09:59:58Z",
+            "metadata": {
+                "runtime_binding_id": "rb-hy-old",
+                "paper_account": {
+                    "tenant_id": "tenant-dev",
+                    "runtime_id": "rt-3b65a843",
+                    "capital_pool_id": "pool-hy",
+                    "deployment_mode": "paper",
+                },
+            },
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 56938.73,
+                "fill_count": 1,
+                "open_position_count": 1,
+                "pnl": pnl,
+            },
+        }
+
+    # Positive control: unchanged repeated fill (ev-hy-1) and unchanged repeated pnl_snapshot (ev-hy-old-snap) pass.
+    sub_ok = tmp_path / "r8_f1_repeated_unchanged_ok"
+    sc_ok = _build_three_account_replacement_scenario(sub_ok)
+    sc_ok["before_snapshot"]["histories"]["rt-3b65a843"]["pnl_snapshots"] = {"rb-hy-old": _hy_old_snap()}
+    sc_ok["after_snapshot"]["histories"]["rt-3b65a843"]["pnl_snapshots"] = {"rb-hy-old": _hy_old_snap()}
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    rep_ok = json.loads(res_ok.stdout)
+    assert rep_ok["status"] == "passed" and rep_ok["complete_proof"] is True
+
+    def _run_conflict(name: str, mutator, *, failed_rids: set[str]):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed", (name, report)
+        assert report["complete_proof"] is False, (name, report)
+        assert report.get("code") == "history_event_id_conflict", (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        for rid, acc in by_rt.items():
+            if rid in failed_rids:
+                assert acc["status"] == "failed", (name, rid, report)
+                assert acc["code"] == "history_event_id_conflict", (name, rid, report)
+            else:
+                assert acc["status"] == "passed", (name, rid, report)
+
+    # Exact Codex counterexample 1a: after rt-ad81501b events[-1].event_id changed ev-qh-2 -> ev-hy-1.
+    _run_conflict(
+        "qh_after_fill_reuses_hy_event_id",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1].__setitem__("event_id", "ev-hy-1"),
+        failed_rids={"rt-3b65a843", "rt-ad81501b"},
+    )
+
+    # Exact Codex counterexample 1b: HY pnl_snapshot reuses ev-qh-2 used by rt-ad81501b.
+    _run_conflict(
+        "hy_after_pnl_snapshot_reuses_qh_event_id",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots",
+            {
+                "rb-hy-new": {
+                    **_hy_old_snap(),
+                    "event_id": "ev-qh-2",
+                    "binding_id": "rb-hy-new",
+                    "runtime_binding_id": "rb-hy-new",
+                    "created_at": "2026-12-10T09:00:00Z",
+                    "metadata": {
+                        "runtime_binding_id": "rb-hy-new",
+                        "paper_account": {
+                            "tenant_id": "tenant-dev",
+                            "runtime_id": "rt-3b65a843",
+                            "capital_pool_id": "pool-hy",
+                            "deployment_mode": "paper",
+                        },
+                    },
+                },
+            },
+        ),
+        failed_rids={"rt-3b65a843", "rt-ad81501b"},
+    )
+
+    # Cross-snapshot content conflict on same account's pnl_snapshot event_id.
+    _run_conflict(
+        "hy_cross_snapshot_pnl_snapshot_content_conflict",
+        lambda sc: (
+            sc["before_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+                "pnl_snapshots", {"rb-hy-old": _hy_old_snap(pnl=-61.27)},
+            ),
+            sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+                "pnl_snapshots", {"rb-hy-old": _hy_old_snap(pnl=123.45)},
+            ),
+        ),
+        failed_rids={"rt-3b65a843"},
+    )
+
+    # Cross-snapshot cross-account conflict: before HY pnl_snapshot uses ev-qh-2 (only in after QH fill).
+    _run_conflict(
+        "hy_before_pnl_snapshot_conflicts_with_qh_after_fill",
+        lambda sc: sc["before_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots",
+            {"rb-hy-old": {**_hy_old_snap(), "event_id": "ev-qh-2"}},
+        ),
+        failed_rids={"rt-3b65a843", "rt-ad81501b"},
+    )
+
+    # Single-point audit() also rejects cross-account duplicate event_id.
+    sub_single = tmp_path / "r8_f1_single_point"
+    sc_single = _build_three_account_replacement_scenario(sub_single)
+    sc_single["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["event_id"] = "ev-hy-1"
+    with pytest.raises(ValueError, match="paper_account_probe_event_id_conflict"):
+        mod.audit(
+            {
+                "bindings": sc_single["after_snapshot"]["bindings"],
+                "histories": sc_single["after_snapshot"]["histories"],
+            },
+            str(sc_single["after_root"]),
+            ["rt-3b65a843", "rt-ad81501b"],
+        )
+
+
+def test_paper_ledger_replacement_continuity_rejects_pnl_snapshot_execution_mode_conflicts(tmp_path):
+    """Covers PR #8916 round-8 finding (2): explicit paper execution_mode validation on pnl_snapshots."""
+    mod = _load_paper_ledger_probe()
+
+    def _hy_new_snap(*, snap_mode=None, meta_mode=None, pa_mode=None):
+        pa = {
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3b65a843",
+            "capital_pool_id": "pool-hy",
+            "deployment_mode": "paper",
+        }
+        if pa_mode is not None:
+            pa["execution_mode"] = pa_mode
+        meta = {"runtime_binding_id": "rb-hy-new", "paper_account": pa}
+        if meta_mode is not None:
+            meta["execution_mode"] = meta_mode
+        snap = {
+            "event_id": "ev-hy-snap-new",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-hy-new",
+            "runtime_binding_id": "rb-hy-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3b65a843",
+            "capital_pool_id": "pool-hy",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-10T09:00:00Z",
+            "metadata": meta,
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 56938.73,
+                "fill_count": 1,
+                "open_position_count": 1,
+                "pnl": 0.0,
+            },
+        }
+        if snap_mode is not None:
+            snap["execution_mode"] = snap_mode
+        return snap
+
+    # Positive controls: legacy omitted mode and explicit paper mode pass.
+    for tag, snap in (
+        ("omitted_legacy", _hy_new_snap()),
+        ("explicit_paper", _hy_new_snap(snap_mode="paper", meta_mode="paper", pa_mode="paper")),
+    ):
+        sub = tmp_path / f"r8_f2_{tag}"
+        sc = _build_three_account_replacement_scenario(sub)
+        sc["after_snapshot"]["histories"]["rt-3b65a843"]["pnl_snapshots"] = {"rb-hy-new": snap}
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 0, (tag, res.stdout, res.stderr)
+        assert json.loads(res.stdout)["complete_proof"] is True
+
+    # Exact Codex counterexamples: execution_mode="live" on snapshot, metadata, or metadata.paper_account separately.
+    for tag, snap in (
+        ("snap_live", _hy_new_snap(snap_mode="live")),
+        ("metadata_live", _hy_new_snap(meta_mode="live")),
+        ("paper_account_live", _hy_new_snap(pa_mode="live")),
+        ("snap_non_str_mode", _hy_new_snap(snap_mode=123)),
+    ):
+        sub = tmp_path / f"r8_f2_{tag}"
+        sc = _build_three_account_replacement_scenario(sub)
+        sc["after_snapshot"]["histories"]["rt-3b65a843"]["pnl_snapshots"] = {"rb-hy-new": snap}
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (tag, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["status"] == "failed", (tag, report)
+        assert by_rt["rt-3b65a843"]["code"] == "history_attribution_mismatch", (tag, report)
+        assert by_rt["rt-3252fa75"]["status"] == "passed", (tag, report)
+        assert by_rt["rt-ad81501b"]["status"] == "passed", (tag, report)
+
+        # Single-point audit() also rejects live/invalid execution_mode on pnl_snapshots.
+        with pytest.raises(ValueError, match="paper_account_probe_execution_mode_mismatch"):
+            mod.audit(
+                {
+                    "bindings": sc["after_snapshot"]["bindings"],
+                    "histories": {"rt-3b65a843": sc["after_snapshot"]["histories"]["rt-3b65a843"]},
+                },
+                str(sc["after_root"]),
+                ["rt-3b65a843"],
+            )
+
+
+def test_paper_ledger_replacement_continuity_verifies_tp_operator_scope_and_pm12_holdings_evidence(tmp_path):
+    """Covers PR #8916 round-8 finding (3): TP operator_scope.by_stage/verified_runtime_count & pm12 holding evidence."""
+    def _set_full_tp_scope(sc):
+        tp_sum = sc["after_snapshot"]["trading_pulse"]["data"]["summary"]
+        tp_sum["by_stage"] = {"paper": 3}
+        tp_sum["operator_scope"].update({
+            "persona_count": 3,
+            "runtime_count": 3,
+            "verified_runtime_count": 3,
+            "by_stage": {"paper": {"runtime_count": 3, "persona_count": 3}},
+        })
+
+    def _set_pm12_holding_shape(sc, *, item_updates: dict, summary_updates: dict | None = None, surface_status: str = "ok", incidents: list | None = None):
+        pbh = sc["after_snapshot"]["portfolio_book_holdings"]
+        item = pbh["data"]["items"][0]
+        item.pop("runtime_binding_id", None)
+        item.update(item_updates)
+        if summary_updates:
+            pbh["data"]["summary"].update(summary_updates)
+            for k in ("source_row_count", "runtime_count", "telemetry_runtime_count", "stale_row_count", "missing_binding_count", "degraded_source_count"):
+                if k in summary_updates:
+                    pbh["data"]["summary"]["source_coverage"][k] = summary_updates[k]
+        pbh["meta"]["surfaces"]["portfolio_book_holdings"]["status"] = surface_status
+        if incidents is not None:
+            pbh["meta"]["incidents"] = incidents
+
+    # Positive controls: full operator_scope + healthy pm12-shaped holding omitting runtime_binding_id -> exit 0.
+    sub_ok = tmp_path / "r8_f3_positive"
+    sc_ok = _build_three_account_replacement_scenario(sub_ok)
+    _set_full_tp_scope(sc_ok)
+    _set_pm12_holding_shape(
+        sc_ok,
+        item_updates={
+            "source_status": "ok",
+            "source_issues": [],
+            "telemetry_available": True,
+            "telemetry_stale": False,
+            "risk_state": "paper_exposure",
+        },
+        incidents=[],
+    )
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str, target_rt: str | None = None):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        _set_full_tp_scope(sc)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["complete_proof"] is False, (name, report)
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert report["status"] == expected_status, (name, report)
+        if target_rt is None:
+            assert all(a["status"] == expected_status and a["code"] == expected_code for a in report["accounts"]), (name, report)
+        else:
+            by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+            assert by_rt[target_rt]["status"] == expected_status, (name, report)
+            assert by_rt[target_rt]["code"] == expected_code, (name, report)
+
+    # 3A. Exact Codex counterexamples: TP operator_scope.by_stage={live:...} or verified_runtime_count=0 -> exit 1.
+    _run_case(
+        "tp_operator_scope_by_stage_live_conflict",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["summary"]["operator_scope"].__setitem__(
+            "by_stage", {"live": {"runtime_count": 3, "persona_count": 3}},
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_scope_mismatch",
+    )
+    _run_case(
+        "tp_operator_scope_verified_runtime_count_zero",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["summary"]["operator_scope"].__setitem__(
+            "verified_runtime_count", 0,
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_scope_mismatch",
+    )
+    _run_case(
+        "tp_operator_scope_by_stage_empty_conflict",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["summary"]["operator_scope"].__setitem__(
+            "by_stage", {},
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_scope_mismatch",
+    )
+    _run_case(
+        "tp_operator_scope_persona_count_zero",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["summary"]["operator_scope"].__setitem__(
+            "persona_count", 0,
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_scope_mismatch",
+    )
+
+    # 3B-1. Exact Codex counterexample: pm12 holding MISSING_PERSONA_BINDING with missing_binding_count=1 & degraded_source_count=0 -> exit 1.
+    _run_case(
+        "pm12_missing_binding_contradicts_zero_degraded",
+        lambda sc: _set_pm12_holding_shape(
+            sc,
+            item_updates={
+                "source_status": "degraded",
+                "source_issues": [{"source_name": "persona_bindings", "code": "MISSING_PERSONA_BINDING"}],
+                "risk_state": "missing_binding",
+            },
+            summary_updates={"missing_binding_count": 1, "degraded_source_count": 0},
+        ),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
+
+    # 3B-2. Consistent pm12 MISSING_PERSONA_BINDING -> exit 77 bff_surface_unavailable.
+    _run_case(
+        "pm12_missing_binding_consistent_77",
+        lambda sc: _set_pm12_holding_shape(
+            sc,
+            item_updates={
+                "source_status": "degraded",
+                "source_issues": [{"source_name": "persona_bindings", "code": "MISSING_PERSONA_BINDING"}],
+                "telemetry_stale": False,
+                "risk_state": "missing_binding",
+            },
+            summary_updates={
+                "missing_binding_count": 1,
+                "degraded_source_count": 1,
+                "incident_count": 1,
+            },
+            surface_status="degraded",
+            incidents=[{"id": "portfolio-risk-missing_binding-rt-3b65a843:0050.TWSE", "risk_state": "missing_binding"}],
+        ),
+        expected_exit=77,
+        expected_code="bff_surface_unavailable",
+    )
+
+    # 3B-3. Exact Codex counterexample: pm12 holding source_status=stale + STALE_TELEMETRY with zero stale/degraded counts -> exit 1.
+    _run_case(
+        "pm12_stale_telemetry_contradicts_zero_counts",
+        lambda sc: _set_pm12_holding_shape(
+            sc,
+            item_updates={
+                "source_status": "stale",
+                "source_issues": [{"source_name": "telemetry_summaries", "code": "STALE_TELEMETRY"}],
+                "telemetry_stale": True,
+                "risk_state": "stale_telemetry",
+            },
+            summary_updates={"stale_row_count": 0, "degraded_source_count": 0},
+        ),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
+
+    # 3B-4. Consistent pm12 STALE_TELEMETRY -> exit 77 bff_surface_unavailable.
+    _run_case(
+        "pm12_stale_telemetry_consistent_77",
+        lambda sc: _set_pm12_holding_shape(
+            sc,
+            item_updates={
+                "source_status": "stale",
+                "source_issues": [{"source_name": "telemetry_summaries", "code": "STALE_TELEMETRY"}],
+                "telemetry_stale": True,
+                "risk_state": "stale_telemetry",
+            },
+            summary_updates={
+                "stale_row_count": 1,
+                "degraded_source_count": 1,
+                "incident_count": 1,
+            },
+            surface_status="degraded",
+            incidents=[{"id": "portfolio-risk-stale_telemetry-rt-3b65a843:0050.TWSE", "risk_state": "stale_telemetry"}],
+        ),
+        expected_exit=77,
+        expected_code="bff_surface_unavailable",
+    )
+
+    # 3B-5. Item-internal contradiction: source_status=stale + STALE_TELEMETRY with telemetry_stale=False -> exit 1.
+    _run_case(
+        "pm12_stale_telemetry_bool_contradiction",
+        lambda sc: _set_pm12_holding_shape(
+            sc,
+            item_updates={
+                "source_status": "stale",
+                "source_issues": [{"source_name": "telemetry_summaries", "code": "STALE_TELEMETRY"}],
+                "telemetry_stale": False,
+                "risk_state": "stale_telemetry",
+            },
+            summary_updates={
+                "stale_row_count": 1,
+                "degraded_source_count": 1,
+                "incident_count": 1,
+            },
+            surface_status="degraded",
+            incidents=[{"id": "portfolio-risk-stale_telemetry-rt-3b65a843:0050.TWSE", "risk_state": "stale_telemetry"}],
+        ),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
+
+    # 3B-6. Unavailable placeholder contradicting degraded_source_count=0 and surface ok -> exit 1.
+    _run_case(
+        "pm12_unavailable_placeholder_contradicts_ok_coverage",
+        lambda sc: sc["after_snapshot"]["portfolio_book_holdings"]["data"]["items"].append({
+            "holding_id": "rt-3252fa75:", "runtime_id": "rt-3252fa75", "capital_pool_id": "pool-cc",
+            "symbol": "", "quantity": None, "deployment_stage": "paper",
+            "positions_status": "unavailable", "source_status": "unavailable", "telemetry_available": False,
+        }),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_holdings_mismatch",
+    )
