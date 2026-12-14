@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "530b5159004eeb1ea9192e04b77ab753138440a8",
-  "validated_source": "218e7cf2522d65c7b3deef73e2aa3f402e424587",
+  "validated_source": "ea14dff9aab81aef8b99b74c8f928c1c821ce834",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -45,7 +45,8 @@
       "5653ac3c9bfcfcc94f2441edba4598f72790e242",
       "ec47d8fa5e43a2769c03009eb9232c5083e87a0a",
       "0f9d5e25461b41b266c76686bbad321d1e6477ca",
-      "8061ba76b3d7d04d065be2294590a95a6dc58df6"
+      "8061ba76b3d7d04d065be2294590a95a6dc58df6",
+      "b343bf8765a927694d4d7231e81c76e189609187"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -98,17 +99,19 @@
       "48_r14_ledger_fill_replay_and_event_id_precedence: _verify_ledger_fill_replay validates persisted fill_replay (event_count, first_event_id, last_event_id, verified_closed_segments) against ordered replay event IDs per BindPerformanceAccount:7351-7359 (allowing omitted/null and valid prior prefixes), and audit_replacement_continuity preserves history_event_id_conflict precedence over derived ledger_fill_replay_mismatch.",
       "49_r14_partial_missing_currency_total_cash: _verify_portfolio_book_total_cash aligns with trading_performance.py:953-990 by rejecting numeric totalCash/summary.total_cash when row currency is partially or explicitly missing or currency_status=='unknown'/missing_currency (exit 1) while preserving legal null totals.",
       "50_r15_pending_fill_publications_crosscheck: _validate_pending_fill_publication_record, _check_pending_fill_matches_history_event, _reconcile_ledger_pending_fill_publications, _verify_cross_account_event_id_uniqueness Pass 2, and single-point audit() validate OrderEvent schema/paper_account/binding/safety/instrument attribution, reject cross-account event_id reuse and foreign or conflicting records (exit 1) while preserving ledger_load_state_mismatch on malformed _load_state entries, allow matching same-account redeliveries without double-counting (exit 0), and exit 77 (ledger_pending_fill_publications_unadmitted) on genuine unadmitted local fills.",
-      "51_r15_persona_capital_binding_id_parity: _extract_persona_capital_binding_id enforces same-binding_id persona_capital_binding_id parity/immutability across _verify_history_attribution, _verify_replacement_lineage, _audit_single_replacement_account 4-way check, and single-point audit() (exit 1 on mismatch) while allowing distinct binding_ids to carry distinct authorizations.",
+      "51_r15_persona_capital_binding_id_parity: _extract_persona_capital_binding_id enforces same-binding_id persona_capital_binding_id parity/immutability across _verify_history_attribution, _verify_replacement_lineage, _audit_single_replacement_account 4-way check, and single-point audit() (exit 1 on mismatch) while bindings that are not forward parent/child may carry distinct authorizations (forward edges: see fix 59).",
       "52_r15_portfolio_book_formal_aggregation: _normalize_iso_currency and _verify_portfolio_book_totals align portfolio-book currency resolution (rejecting placeholders like UNKNOWN and omitted row currencies when numeric totals are served) and formal row-sum/ratio checks for totalCash, totalNav, grossExposure, unrealizedPnl, pnlToday, total_pnl, and leverage with trading_performance.py:85-93,953-1006 while preserving legal null totals.",
       "50_r15_top_level_pnl_as_of: _verify_history_checkpoints_and_initial_cash reads the formal top-level pnl_as_of, rejects conflicts with metrics.pnl_as_of or metadata.valuation_as_of, and replays at that time while keeping carried flat valuations.",
-      "51_r15_per_binding_governance_identity: fills and checkpoints are compared with each binding's declared persona_capital_binding_id, plan_id, artifact_id and artifact_version (ingest_svc RuntimeBinding identity fields); distinct bindings may differ.",
+      "51_r15_per_binding_governance_identity: fills and checkpoints are compared with each binding's declared persona_capital_binding_id, plan_id, artifact_id and artifact_version (ingest_svc RuntimeBinding identity fields); distinct bindings may differ in plan and artifact identity (forward edges keep authorization: see fix 59).",
       "52_r15_pending_fill_redelivery_metadata: same-event_id pending redeliveries are compared on replay-affecting metadata (symbol, fee, tax, order type, instrument identity and kind, counts and account); identical redeliveries are not counted twice and pending stock-future records remain loadable.",
       "53_r15_pending_performance_pair_facts: _verify_ledger_pending_performance_pair checks both legs' attribution, governance identity, event_id uniqueness and time-aligned cash, fill count and position facts without writing the ledger.",
       "54_r16_committed_fill_lower_bound: _fills_required_by_valuation requires every fill created before a pnl_snapshot checkpoint or staged pending_performance_pair and timestamped at or before its valuation time; only a same-second fill that may postdate the record remains ambiguous.",
       "55_r16_owner_tenant_stamped_redelivery: _tenant_bound_fingerprint compares outbox payloads and admitted snapshots on the verified account tenant (telemetry bind_event_tenant semantics) in the pair check, single-point audit() and cross-account uniqueness; foreign tenants and changed facts still conflict.",
       "56_r16_formal_source_contradictions: _verify_formal_source_claims rejects conflicting correlation_envelope tenant/environment, non-paper environment, contradicting authority_refs and top-level vs metadata symbol on fills, checkpoints and pending pair legs.",
       "57_r16_trading_pulse_governance_refs: _verify_bff_governance_refs compares row plan_ref and artifact_ref with the binding's declared plan_id, artifact_id and artifact_version.",
-      "58_r17_redelivery_owner_own_envelope_and_missing_attribution: pending fill redeliveries are checked with _verify_formal_source_claims; a top-level correlation_envelope must match its own event_id and UTC created_at (the upstream envelope in metadata is not compared); a fill missing tenant_id/runtime_id/capital_pool_id/deployment_stage/binding id is attribution_missing (exit 77) while a contradicting value stays exit 1."
+      "58_r17_redelivery_owner_own_envelope_and_missing_attribution: pending fill redeliveries are checked with _verify_formal_source_claims; a top-level correlation_envelope must match its own event_id and UTC created_at (the upstream envelope in metadata is not compared); a fill missing tenant_id/runtime_id/capital_pool_id/deployment_stage/binding id is attribution_missing (exit 77) while a contradicting value stays exit 1.",
+      "59_r19_forward_edge_governance: every new forward parent/child edge keeps the declared persona_capital_binding_id (also across an undeclared intermediate) and changes the declared (artifact_id, artifact_version) pair, matching runtime_manager forward replace; declarations from catalog, owner history bindings, events and checkpoints are checked, a conflict is exit 1 replacement_identity_mismatch, and undeclared values are not guessed.",
+      "60_r19_conflict_before_missing_binding: an event without binding_id/runtime_binding_id is still checked for tenant, runtime, pool, stage, mode, safety-flag and source-claim contradictions (exit 1); a purely missing id stays exit 77 attribution_missing and does not stop later events from being checked."
     ]
   },
   "counterexample_reproduction": {
@@ -126,7 +129,7 @@
     {
       "command": "timeout 580 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "200 passed, 1 warning in 367.76s; the new round-17 test fails against the previous head's probe."
+      "result": "207 passed, 1 warning in 357.33s."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
