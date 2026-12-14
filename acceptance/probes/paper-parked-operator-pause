@@ -10,6 +10,8 @@ Reads at most 45 day indexes and 2000 decisions per binding; excess fails.
 Exit 77 until an operator-window or paused-successor parked decision exists.
 Retains the R2 resume/replacement checks and checks standalone deadline closes
 using their frozen operator window, settlement, journey and accepted event receipt.
+Check release and expiry against half-open operator and market pauses on the
+binding in effect at the event. Bar availability never dates a queue admission.
 Scope rules: (1) on an operator-window chain (when not a paused successor),
 decisions whose decision_out timestamp is at or after the window's resumed_at
 are ordinary post-resume trading and are skipped; (2) pre-R2 retired-binding
@@ -98,24 +100,32 @@ def _pause_intervals(binding, now):
     return intervals
 
 
-def _destination_at(source, by_id, at, settled, marker, pending):
+def _destination_at(source, by_id, terminal, released, settled, marker, pending):
     """Follow the already validated shared chain only as far as the event clock."""
     destination = source
-    while destination.get("status") == "retired" and at >= parse_ts(destination["retired_at"]):
+    while destination.get("status") == "retired":
+        cutover = parse_ts(destination["retired_at"])
+        if terminal < cutover:
+            if released and released >= cutover:
+                raise ValueError("release after retirement")
+            break
         destination = by_id[destination["replacement_binding_id"]]
-        if parse_ts(destination["effective_at"]) > at:
+        if parse_ts(destination["effective_at"]) > terminal:
             raise ValueError("destination not yet effective")
     bid = source["binding_id"]
     dest_id = destination["binding_id"]
-    if destination.get("effective_at") and parse_ts(destination["effective_at"]) > at:
+    if destination.get("effective_at") and parse_ts(destination["effective_at"]) > terminal:
         raise ValueError("event before binding")
     if (settled.get("binding_id") != bid or settled.get("decision_id") != pending["decision_id"]
             or settled.get("replacement_binding_id", bid) != dest_id):
         raise ValueError("inconsistent settlement identity")
     if dest_id != bid:
+        snapshot = dict(settled["release_binding"])
+        expected = PaperSignalProducer._lifecycle_binding(destination)
         if (settled.get("retired_binding_id") != bid or settled.get("target_open_before_retirement") is not True
                 or parse_ts(settled["retired_at"]) != parse_ts(source["retired_at"])
-                or settled.get("release_binding") != PaperSignalProducer._lifecycle_binding(destination)):
+                or parse_ts(snapshot.pop("effective_at")) != parse_ts(expected.pop("effective_at"))
+                or snapshot != expected):
             raise ValueError("inconsistent replacement")
     elif settled.get("retired_binding_id") or settled.get("release_binding"):
         raise ValueError("unexpected replacement")
@@ -125,6 +135,7 @@ def _destination_at(source, by_id, at, settled, marker, pending):
         origin = marker.get("decision_origin")
         if dest_id != bid or origin:
             if (not origin or origin.get("binding_id") != bid or origin.get("replacement_binding_id") != dest_id
+                    or (dest_id != bid and parse_ts(origin["retired_at"]) != parse_ts(source["retired_at"]))
                     or parse_ts(origin["decision_time"]) != parse_ts(pending["decision_out"]["timestamp"])):
                 raise ValueError("inconsistent decision origin")
     return destination
@@ -133,16 +144,17 @@ def _destination_at(source, by_id, at, settled, marker, pending):
 def _outcome_times(settled, marker, target, now):
     """A fill has no independent write clock in R2. Its release proves completion by then."""
     if settled["status"] == "settled":
-        released = parse_ts(marker["released_at"])
+        released = parse_ts(marker["released_at"]) if marker is not None else None
         observed = parse_ts(settled["fill"]["price_observed_at"])
         terminal = parse_ts(settled["settled_at"]) if "settled_at" in settled else released
-        if settled.get("expired_at") or not target <= observed <= terminal <= released <= now:
+        if (settled.get("expired_at") or not target <= observed <= terminal <= now
+                or (released and not terminal <= released <= now)):
             raise ValueError("inconsistent release clocks")
         return terminal, released
     if settled["status"] != "expired_no_price" or marker is not None or settled.get("fill") is not None:
         raise ValueError("invalid expiry")
     expired = parse_ts(settled["expired_at"])
-    if not target <= expired <= now:
+    if settled.get("settled_at") or not target <= expired <= now:
         raise ValueError("inconsistent expiry clock")
     return expired, None
 
@@ -183,12 +195,14 @@ def check(bindings, store_for, *, now):
                          "successor_status": destination.get("status"), "operator_window_covers_target": covered,
                          "reason": (settled or {}).get("reason")})
             held_expiry = (settled or {}).get("reason") == "held_past_discovery_window"
-            if held_expiry and (not retired or not settled.get("expired_at") or
-                    not PaperSignalProducer._hold_deadline_reached(binding, pending, parse_ts(settled["expired_at"]))
-                    or marker is not None or settled.get("fill") is not None):
-                failures.append("invalid_hold_expiry:" + did)
-            if pre and paused_successor and settled and settled.get("reason") == "superseded_by_publication":
-                failures.append("pre_retirement_superseded:" + did)
+            if held_expiry:
+                closed_at = parse_ts(settled["expired_at"]) if settled.get("expired_at") else None
+                if (not retired or closed_at is None or closed_at > now
+                        or not PaperSignalProducer._hold_deadline_reached(binding, pending, closed_at)
+                        or settled.get("status") != "expired_no_price" or marker is not None
+                        or settled.get("fill") is not None or settled.get("hold_reason") == "operator_paused_hold"):
+                    failures.append("invalid_hold_expiry:" + did)
+                continue
             if (settled or {}).get("hold_reason") == "operator_paused_hold":
                 frozen_window = settled.get("operator_pause_window") or {}
                 held_source = {**binding, "status": "paused", "metadata": {
@@ -199,7 +213,8 @@ def check(bindings, store_for, *, now):
                 expected_reason = "operator_paused" if covered_at_close else "held_past_retention"
                 journey = store.get_decision_record(did + "#journey") or {}
                 terminal_event = store.get_decision_record(did + "#lifecycle-sent:expired_no_price") or {}
-                if (retired or closed_at is None or not PaperSignalProducer._hold_deadline_reached(held_source, pending, closed_at)
+                if (retired or closed_at is None or closed_at > now
+                        or not PaperSignalProducer._hold_deadline_reached(held_source, pending, closed_at)
                         or frozen_window.get("resumed_at") or not frozen_window.get("paused_at")
                         or closed_at < parse_ts(frozen_window["paused_at"])
                         or settled.get("status") != "expired_no_price" or settled.get("reason") != expected_reason
@@ -212,6 +227,11 @@ def check(bindings, store_for, *, now):
                 elif (terminal_event.get("reason_code") != expected_reason
                         or terminal_event.get("target_day") != pending["plan"]["target_day"]):
                     failures.append("operator_hold_expiry_event:" + did)
+                continue
+            try:
+                intervals = _pause_intervals(destination, now)
+            except (KeyError, TypeError, ValueError):
+                failures.append("invalid_pause_interval:" + did)
                 continue
             if settled is None:
                 if marker is not None:
@@ -229,34 +249,51 @@ def check(bindings, store_for, *, now):
                         or parse_ts(settled["expired_at"]) != parse_ts(binding["retired_at"])):
                     failures.append("post_retirement_not_superseded:" + did)
                 continue
-            if held_expiry:
-                if marker is not None or settled.get("fill") is not None:
-                    failures.append("held_expiry_enqueued:" + did)
-                continue
             if settled.get("reason") == "superseded_by_publication":
-                if not paused_successor and not covered and _is_legacy_pre_r2_superseded(binding, settled, marker):
+                if paused_successor:
+                    failures.append("pre_retirement_superseded:" + did)
+                elif not covered and _is_legacy_pre_r2_superseded(binding, settled, marker):
                     rows.pop()
                     legacy.append("pre_r2_superseded:" + did)
-                elif not paused_successor:
+                else:
                     failures.append("eligible_open_expired:" + did)
                 continue
-            if settled.get("status") == "settled" and marker is None:
-                waiting.append("release_pending:" + did)
-                continue
+            if settled.get("status") == "settled":
+                if covered:
+                    failures.append("operator_expiry:" + did)
+                    continue
+                if marker is None:
+                    waiting.append("release_pending:" + did)
+                    if "settled_at" not in settled:
+                        continue
             try:
                 terminal, released = _outcome_times(settled, marker, target, now)
-                historical = _destination_at(binding, by_id, released or terminal, settled, marker, pending)
-                intervals = _pause_intervals(destination, now)
+                if pending["decision_id"] != did or pending["binding_id"] != bid or parse_ts(decided_at) > terminal:
+                    raise ValueError("inconsistent pending decision")
+                historical = _destination_at(binding, by_id, terminal, released, settled, marker, pending)
                 if historical is not destination:
                     intervals.extend(_pause_intervals(historical, now))
+                if settled.get("reason") == "operator_paused":
+                    frozen = settled["operator_pause_window"]
+                    frozen_interval = (parse_ts(frozen["paused_at"]), parse_ts(frozen["resumed_at"]))
+                    if (not operator_pause_covers_target(pending, frozen) or frozen_interval not in intervals):
+                        raise ValueError("inconsistent operator expiry")
+                    covered = rows[-1]["operator_window_covers_target"] = True
                 if released and any(start <= released and (not end or released < end) for start, end in intervals):
                     failures.append("paused_enqueued:" + did)
-                elif any(start <= terminal and (not end or terminal < end) for start, end in intervals):
-                    failures.append("settled_while_paused:" + did)
-                elif released and operator_window and released < parse_ts(window["paused_at"]):
-                    # Only a verified earlier release can exclude a fill from the sample.
-                    rows.pop()
                     continue
+                if any(start <= terminal and (not end or terminal < end) for start, end in intervals):
+                    failures.append("settled_while_paused:" + did)
+                    continue
+                if settled["status"] == "settled":
+                    fill = settled["fill"]
+                    if (parse_ts(fill["bar_start"]) != target
+                            or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])):
+                        failures.append("official_open:" + did)
+                    elif released and operator_window and released < parse_ts(window["paused_at"]):
+                        # Only a verified earlier release can exclude a fill from the sample.
+                        rows.pop()
+                        continue
             except (KeyError, TypeError, ValueError):
                 failures.append("invalid_outcome_evidence:" + did)
                 continue
@@ -273,16 +310,10 @@ def check(bindings, store_for, *, now):
                     waiting.append("expiry_event_pending:" + did)
                 elif terminal_event.get("reason_code") != "operator_paused" or terminal_event.get("target_day") != pending["plan"]["target_day"]:
                     failures.append("operator_expiry_event:" + did)
-            elif settled.get("reason") == "operator_paused":
-                failures.append("eligible_open_expired:" + did)
             elif settled.get("status") == "settled":
-                fill = settled.get("fill") or {}
-                if (not fill or parse_ts(fill["bar_start"]) != target
-                        or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])):
-                    failures.append("official_open:" + did)
-                if window and window.get("resumed_at") and target < parse_ts(window["paused_at"]):
+                if released and operator_window and window.get("resumed_at") and target < parse_ts(window["paused_at"]):
                     origin = marker.get("decision_origin") or {}
-                    if (not marker.get("released_at") or parse_ts(marker["released_at"]) < parse_ts(window["resumed_at"])
+                    if (released < parse_ts(window["resumed_at"])
                             or origin.get("decision_time") != pending["decision_out"]["timestamp"]):
                         failures.append("resume_release_clock:" + did)
             elif settled.get("reason") != "target_session_not_reconciled_by_expiry":

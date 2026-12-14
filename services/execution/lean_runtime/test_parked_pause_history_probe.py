@@ -41,6 +41,17 @@ def replay(start, *, replacement=True):
     return check, bindings, records, pending["decision_id"]
 
 
+def replace_destination(bindings):
+    previous = bindings[-1]
+    latest = deepcopy(previous)
+    latest.update(binding_id="rb-next", effective_at="2026-12-03T02:30:00Z")
+    latest["metadata"]["replacement_parent_binding_id"] = previous["binding_id"]
+    previous.update(status="retired", retired_at=latest["effective_at"], replacement_binding_id="rb-next")
+    previous["metadata"].pop("session_admission")
+    bindings.append(latest)
+    return previous
+
+
 @pytest.mark.parametrize("start", [COVERED, BEFORE])
 @pytest.mark.parametrize("clock", ["paused_at", "observed_at"])
 def test_later_market_pause_preserves_resumed_outcome(start, clock):
@@ -87,13 +98,8 @@ def test_early_price_is_not_proof_of_early_release():
 @pytest.mark.parametrize("start", [COVERED, BEFORE])
 def test_historical_destination_survives_another_cutover(start):
     check, bindings, records, did = replay(start)
-    previous = bindings[-1]
-    latest = deepcopy(previous)
-    latest.update(binding_id="rb-next", effective_at="2026-12-03T02:30:00Z")
-    latest["metadata"]["replacement_parent_binding_id"] = previous["binding_id"]
-    previous.update(status="retired", retired_at=latest["effective_at"], replacement_binding_id="rb-next")
-    previous["metadata"].pop("session_admission")
-    bindings.append(latest)
+    replace_destination(bindings)
+    latest = bindings[-1]
     assert check()["exit_code"] == 0
     if start == BEFORE:
         records[did + "#intraday-enqueued"]["released_to_binding_id"] = latest["binding_id"]
@@ -144,4 +150,52 @@ def test_later_pause_preserves_operator_expiry_receipt_checks():
     receipt = records.pop(did + "#lifecycle-sent:expired_no_price")
     assert check()["exit_code"] == 77
     records[did + "#lifecycle-sent:expired_no_price"] = dict(receipt, reason_code="wrong")
+    assert check()["exit_code"] == 1
+
+
+@pytest.mark.parametrize("start", [COVERED, BEFORE])
+def test_standalone_outcome_before_later_market_pause(start):
+    check, _, _, _ = replay(start, replacement=False)
+    assert check()["exit_code"] == 0
+
+
+@pytest.mark.parametrize("marker_present", [False, True])
+def test_independent_settlement_in_pause_fails_even_without_enqueue(marker_present):
+    check, _, records, did = replay(BEFORE)
+    if not marker_present:
+        del records[did + "#intraday-enqueued"]
+    records[did + "#intraday-settlement"]["settled_at"] = "2026-12-03T01:59:59Z"
+    report = check()
+    assert report["exit_code"] == 1
+    assert "settled_while_paused:" + did in report["failures"]
+
+
+def test_historical_market_interval_still_applies_after_resume():
+    check, bindings, records, did = replay(BEFORE)
+    destination = bindings[-1]
+    destination["status"] = "active"
+    destination["metadata"]["session_admission"]["resumed_at"] = "2026-12-03T03:30:00Z"
+    marker = records[did + "#intraday-enqueued"]
+    marker["released_at"] = MARKET
+    assert "paused_enqueued:" + did in check()["failures"]
+    marker["released_at"] = "2026-12-03T03:30:00Z"
+    assert check()["exit_code"] == 0
+
+
+def test_missing_settlement_never_proves_a_valid_hold():
+    check, _, records, did = replay(BEFORE)
+    del records[did + "#intraday-settlement"]
+    assert check()["exit_code"] == 1
+
+
+def test_historical_destination_pause_cannot_be_hidden_by_new_binding():
+    check, bindings, _, did = replay(BEFORE)
+    previous = replace_destination(bindings)
+    previous["metadata"]["session_admission"] = {"reason_code": "market_input_stale", "observed_at": NOW}
+    assert "paused_enqueued:" + did in check()["failures"]
+
+
+def test_operator_expiry_needs_consistent_frozen_window():
+    check, _, records, did = replay(COVERED)
+    records[did + "#intraday-settlement"]["operator_pause_window"]["resumed_at"] = MARKET
     assert check()["exit_code"] == 1
