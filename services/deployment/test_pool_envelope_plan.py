@@ -187,15 +187,25 @@ def test_source_url_missing_and_malformed_reply_refuse(client, monkeypatch):
     assert r.status_code == 422 and "reported no history" in r.json()["detail"]
 
 
-def test_explicit_market_data_policy_keeps_existing_behaviour(client, monkeypatch):
+@pytest.mark.parametrize("minimum", [5, 12, 20])
+def test_explicit_policy_uses_member_maximum_without_source(client, monkeypatch, minimum):
     test_client, governance_dir = client
     monkeypatch.setenv("DEPLOYMENT_HISTORY_FROM_DAILY_BARS", "true")
     _planner().history_reader = lambda names: (_ for _ in ()).throw(AssertionError("Source must not be asked"))
-    _install_envelope(test_client, governance_dir, [(["2330.TW"], 5, 1)])
+    _install_envelope(test_client, governance_dir, [(["2330.TW"], 5, 0.5), (["2317.TW"], 12, 0.5)])
     payload = _plan_payload(plan_id="plan-av-explicit")
-    payload["metadata"] = {"market_data_policy": {"owner": "source-ingest", "contract": "latest_stored_normalized",
-                                                  "minimum_closes": 5, "max_age_seconds": 86400}}
-    assert test_client.post("/api/deployment/plans", json=payload).status_code == 201
+    policy = {"owner": "source-ingest", "contract": "latest_stored_normalized",
+              "minimum_closes": minimum, "max_age_seconds": 86400}
+    payload["metadata"] = {"market_data_policy": policy}
+    response = test_client.post("/api/deployment/plans", json=payload)
+    if minimum < 12:
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert "market_data_policy.minimum_closes" in detail and "12" in detail
+        assert test_client.get("/api/deployment/plans/plan-av-explicit").status_code == 404
+    else:
+        assert response.status_code == 201, response.text
+        assert response.json()["metadata"]["market_data_policy"] == policy
 
 
 def test_fifty_symbol_pool_refused_when_one_is_short_and_accepted_otherwise(client, monkeypatch):
