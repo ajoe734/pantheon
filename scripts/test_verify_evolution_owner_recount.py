@@ -1055,11 +1055,15 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
     for prog in snap["owner_programs"]:
         if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
             prog["qualification"]["evaluated_at"] = live_eval
+            if prog.get("created_at") == EVAL_AT_STR:
+                prog["created_at"] = live_eval
     for page in snap["bff_programs_pages"]:
         page["meta"]["snapshot_at"] = live_now
         for prog in page.get("items") or []:
             if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
                 prog["qualification"]["evaluated_at"] = live_eval
+                if prog.get("created_at") == EVAL_AT_STR:
+                    prog["created_at"] = live_eval
     for page in snap["postmortem_drafts_pages"]:
         page["meta"]["snapshot_at"] = live_now
     seen_requests: List[Tuple[str, str]] = []
@@ -1686,6 +1690,8 @@ def test_round3_finding1_unverified_terminal_page_and_http_request_provenance(tm
         for prog in p.get("items") or []:
             if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
                 prog["qualification"]["evaluated_at"] = live_eval
+                if prog.get("created_at") == EVAL_AT_STR:
+                    prog["created_at"] = live_eval
 
     def _requester(kind: str, path: str) -> Any:
         assert kind == "bff"
@@ -1903,6 +1909,8 @@ def _make_live_http_requester(
             and prog["qualification"].get("evaluated_at") == orig_eval_at
         ):
             prog["qualification"]["evaluated_at"] = live_eval
+            if prog.get("created_at") == orig_eval_at:
+                prog["created_at"] = live_eval
     for page in live_snap["bff_programs_pages"]:
         page["meta"]["snapshot_at"] = live_now
         for prog in page.get("items") or []:
@@ -1913,6 +1921,8 @@ def _make_live_http_requester(
                 and prog["qualification"].get("evaluated_at") == orig_eval_at
             ):
                 prog["qualification"]["evaluated_at"] = live_eval
+                if prog.get("created_at") == orig_eval_at:
+                    prog["created_at"] = live_eval
     for page in live_snap["postmortem_drafts_pages"]:
         page["meta"]["snapshot_at"] = live_now
 
@@ -2959,11 +2969,15 @@ def test_round7_finding1_rejects_duplicate_program_id_across_pages_and_preserves
     for prog in http_snap.get("owner_programs") or []:
         if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
             prog["qualification"]["evaluated_at"] = live_eval
+            if prog.get("created_at") == EVAL_AT_STR:
+                prog["created_at"] = live_eval
     for p in http_snap["bff_programs_pages"]:
         p["meta"]["snapshot_at"] = live_now
         for prog in p.get("items") or []:
             if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
                 prog["qualification"]["evaluated_at"] = live_eval
+                if prog.get("created_at") == EVAL_AT_STR:
+                    prog["created_at"] = live_eval
     for p in http_snap["postmortem_drafts_pages"]:
         p["meta"]["snapshot_at"] = live_now
 
@@ -7868,3 +7882,325 @@ def test_round17_finding3_journal_summary_decision_count(tmp_path: Path) -> None
         assert http_3e["passed"] is True, (evo_url, http_3e["failures"])
         assert http_3e["journal_recount"]["recounted"]["total"] == 7
         assert http_3e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 24. Review-round-18 regression checks (Findings 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_round18_finding1_auto_qualified_created_at_lower_bound(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _base_r18_f1(
+        *,
+        prog_created_at: str,
+        row_drafted: bool = True,
+        dec_created_at: str = DEC_CREATED_STR,
+        qual_evaluated_at: str = EVAL_AT_STR,
+        qual_policy_version: str = "2026-11-05.1",
+    ) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        snap["owner_decisions"][0]["created_at"] = dec_created_at
+        snap["owner_decisions"][0]["updated_at"] = dec_created_at
+        snap["bff_decisions_pages"][0]["items"][0]["created_at"] = dec_created_at
+        snap["bff_decisions_pages"][0]["items"][0]["updated_at"] = dec_created_at
+
+        snap["owner_qualification_pages"][0]["items"][0]["drafted"] = row_drafted
+        snap["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = row_drafted
+        drafted_count = 1 if row_drafted else 0
+        for qp in snap["owner_qualification_pages"]:
+            qp["drafted"] = drafted_count
+        for qp in snap["bff_qualification_pages"]:
+            qp["data"]["drafted"] = drafted_count
+
+        for prog in (snap["owner_programs"][0], snap["bff_programs_pages"][0]["items"][0]):
+            prog["created_at"] = prog_created_at
+            prog["qualification"] = {
+                "decision_id": "dec-qual-1",
+                "policy_version": qual_policy_version,
+                "evaluated_at": qual_evaluated_at,
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": _criteria(failing=None),
+            }
+        return snap
+
+    def _assert_fail_all(label: str, snap: Dict[str, Any], expected_substr: str) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_substr in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            res_http = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert res_http["passed"] is False, (label, evo_url)
+            assert any(expected_substr in f for f in res_http["failures"]), (label, evo_url, res_http["failures"])
+            _assert_links_unverifiable(res_http)
+
+    # 1a: Exact Codex repro - prog-auto-1.created_at=2025-12-14T01:59:00Z (before 2026 dec & eval)
+    snap_1a = _base_r18_f1(prog_created_at="2025-12-14T01:59:00Z")
+    _assert_fail_all("r18_f1_pre_dec_2025", snap_1a, "created_at_before_decision_created")
+    _assert_fail_all("r18_f1_pre_eval_2025", snap_1a, "created_at_before_qualification_evaluated_at")
+
+    # 1b: Exact Codex repro - prog-auto-1.created_at=2026-12-14T01:57:00Z (after 01:55 dec, before 01:59 eval)
+    _assert_fail_all(
+        "r18_f1_between_dec_and_eval",
+        _base_r18_f1(prog_created_at="2026-12-14T01:57:00Z"),
+        "created_at_before_qualification_evaluated_at",
+    )
+
+    # 1c: Historical replay with created_at before its own qualification.evaluated_at must still fail
+    _assert_fail_all(
+        "r18_f1_replay_created_before_eval",
+        _base_r18_f1(
+            row_drafted=False,
+            dec_created_at="2025-12-14T01:55:00Z",
+            qual_evaluated_at="2025-12-14T01:59:00Z",
+            qual_policy_version="2025-11-01.0",
+            prog_created_at="2025-12-14T01:57:00Z",
+        ),
+        "created_at_before_qualification_evaluated_at",
+    )
+
+    # 1d: Positive companion - legal historical replay (dec <= eval <= created < latest sweep)
+    snap_1d = _base_r18_f1(
+        row_drafted=False,
+        dec_created_at="2025-12-14T01:55:00Z",
+        qual_evaluated_at="2025-12-14T01:59:00Z",
+        qual_policy_version="2025-11-01.0",
+        prog_created_at="2025-12-14T01:59:00Z",
+    )
+    rc_1d, out_1d = _run_cli_snapshot(tmp_path, "r18_f1_pos_replay", snap_1d)
+    assert rc_1d == 0, out_1d["failures"]
+    assert out_1d["passed"] is True
+    assert out_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    for evo_url, pm_url in (
+        ("http://evolution.local", "http://postmortems.local"),
+        (None, None),
+    ):
+        http_1d = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_1d),
+            clock=fixed_clock,
+        )
+        assert http_1d["passed"] is True, (evo_url, http_1d["failures"])
+        assert http_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round18_finding2_rts_empty_snapshots_and_null_breached(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _assert_fail_all(label: str, snap: Dict[str, Any], expected_substr: str) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_substr in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            res_http = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert res_http["passed"] is False, (label, evo_url)
+            assert any(expected_substr in f for f in res_http["failures"]), (label, evo_url, res_http["failures"])
+            _assert_links_unverifiable(res_http)
+
+    # 2a: Exact Codex repro - dec-qual-1 threshold_snapshots=[] with top-level metric_name & signal_type
+    snap_2a = _positive_snapshot()
+    for dec in (snap_2a["owner_decisions"][0], snap_2a["bff_decisions_pages"][0]["items"][0]):
+        dec["threshold_snapshots"] = []
+        dec["metric_name"] = "rolling_drawdown_multiple"
+        dec["signal_type"] = "performance_degradation"
+    _assert_fail_all(
+        "r18_f2_empty_snaps_top_level_fallback",
+        snap_2a,
+        "real_threshold_signal_passed_without_threshold_snapshots",
+    )
+
+    # 2b: Exact Codex repro - dec-qual-1 snapshot.breached=None (and omitted breached key)
+    snap_2b_null = _positive_snapshot()
+    for dec in (snap_2b_null["owner_decisions"][0], snap_2b_null["bff_decisions_pages"][0]["items"][0]):
+        dec["threshold_snapshots"][0]["breached"] = None
+    _assert_fail_all(
+        "r18_f2_snapshot_breached_null",
+        snap_2b_null,
+        "real_threshold_signal_not_breached",
+    )
+
+    snap_2b_omitted = _positive_snapshot()
+    for dec in (snap_2b_omitted["owner_decisions"][0], snap_2b_omitted["bff_decisions_pages"][0]["items"][0]):
+        dec["threshold_snapshots"][0].pop("breached", None)
+    _assert_fail_all(
+        "r18_f2_snapshot_breached_omitted",
+        snap_2b_omitted,
+        "real_threshold_signal_not_breached",
+    )
+
+    # 2c: Positive companion - legal failed empty-array (dec-other-5) preserves Journal fallback
+    snap_2c = _positive_snapshot()
+    for dec in (snap_2c["owner_decisions"][4], snap_2c["bff_decisions_pages"][1]["items"][0]):
+        dec["threshold_snapshots"] = []
+        dec["metric_name"] = "custom_metric_x"
+        dec["signal_type"] = "custom_unclassified"
+    for q_row in (
+        snap_2c["owner_qualification_pages"][1]["items"][1],
+        snap_2c["bff_qualification_pages"][1]["data"]["items"][1],
+    ):
+        q_row["metric_name"] = None
+        q_row["criteria"][0]["observed"] = None
+        q_row["criteria"][0]["threshold"] = None
+    rc_2c, out_2c = _run_cli_snapshot(tmp_path, "r18_f2_pos_failed_empty", snap_2c)
+    assert rc_2c == 0, out_2c["failures"]
+    assert out_2c["passed"] is True
+    assert out_2c["journal_recount"]["recounted"]["other"] == 1
+    assert out_2c["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    for evo_url, pm_url in (
+        ("http://evolution.local", "http://postmortems.local"),
+        (None, None),
+    ):
+        http_2c = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_2c),
+            clock=fixed_clock,
+        )
+        assert http_2c["passed"] is True, (evo_url, http_2c["failures"])
+        assert http_2c["journal_recount"]["recounted"]["other"] == 1
+        assert http_2c["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round18_finding3_duplicate_auto_qualified_program_per_decision(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _assert_fail_all(label: str, snap: Dict[str, Any], expected_substr: str) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_substr in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            res_http = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert res_http["passed"] is False, (label, evo_url)
+            assert any(expected_substr in f for f in res_http["failures"]), (label, evo_url, res_http["failures"])
+            _assert_links_unverifiable(res_http)
+
+    # 3a: Exact Codex repro - owner_programs[1] and bff_programs_pages[1].items[0] replaced with prog-auto-3
+    snap_3a = _positive_snapshot()
+    dup_auto_owner = copy.deepcopy(snap_3a["owner_programs"][0])
+    dup_auto_owner["program_id"] = "prog-auto-3"
+    dup_auto_bff = copy.deepcopy(snap_3a["bff_programs_pages"][0]["items"][0])
+    dup_auto_bff["program_id"] = "prog-auto-3"
+    snap_3a["owner_programs"][1] = dup_auto_owner
+    snap_3a["bff_programs_pages"][1]["items"][0] = dup_auto_bff
+    _assert_fail_all(
+        "r18_f3_cross_page_dup_auto",
+        snap_3a,
+        "duplicate_auto_qualified_program",
+    )
+
+    # 3b: Historical replay with cross-page duplicate auto_qualified program_id=prog-auto-3 must also fail
+    snap_3b = copy.deepcopy(snap_3a)
+    snap_3b["owner_qualification_pages"][0]["items"][0]["drafted"] = False
+    snap_3b["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = False
+    for qp in snap_3b["owner_qualification_pages"]:
+        qp["drafted"] = 0
+    for qp in snap_3b["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 0
+    _assert_fail_all(
+        "r18_f3_replay_cross_page_dup_auto",
+        snap_3b,
+        "duplicate_auto_qualified_program",
+    )
+
+    # 3c: Positive companions - baseline owner+BFF same program_id, legal historical replay, and manual co-link
+    snap_replay_ok = _positive_snapshot()
+    snap_replay_ok["owner_decisions"][0]["created_at"] = "2025-12-14T01:55:00Z"
+    snap_replay_ok["owner_decisions"][0]["updated_at"] = "2025-12-14T01:55:00Z"
+    snap_replay_ok["bff_decisions_pages"][0]["items"][0]["created_at"] = "2025-12-14T01:55:00Z"
+    snap_replay_ok["bff_decisions_pages"][0]["items"][0]["updated_at"] = "2025-12-14T01:55:00Z"
+    snap_replay_ok["owner_qualification_pages"][0]["items"][0]["drafted"] = False
+    snap_replay_ok["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = False
+    for qp in snap_replay_ok["owner_qualification_pages"]:
+        qp["drafted"] = 0
+    for qp in snap_replay_ok["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 0
+    for prog in (snap_replay_ok["owner_programs"][0], snap_replay_ok["bff_programs_pages"][0]["items"][0]):
+        prog["created_at"] = "2025-12-14T01:59:00Z"
+        prog["qualification"]["evaluated_at"] = "2025-12-14T01:59:00Z"
+        prog["qualification"]["policy_version"] = "2025-11-01.0"
+
+    snap_manual_ok = _positive_snapshot()
+    snap_manual_ok["owner_programs"][1]["source_decision_ids"].append("dec-qual-1")
+    snap_manual_ok["bff_programs_pages"][1]["items"][0]["source_decision_ids"].append("dec-qual-1")
+
+    for label, snap_case in (
+        ("r18_f3_pos_baseline", _positive_snapshot()),
+        ("r18_f3_pos_replay", snap_replay_ok),
+        ("r18_f3_pos_manual_colink", snap_manual_ok),
+    ):
+        rc_ok, out_ok = _run_cli_snapshot(tmp_path, label, snap_case)
+        assert rc_ok == 0, (label, out_ok["failures"])
+        assert out_ok["passed"] is True
+        assert out_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            http_ok = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap_case),
+                clock=fixed_clock,
+            )
+            assert http_ok["passed"] is True, (label, evo_url, http_ok["failures"])
+            assert http_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
