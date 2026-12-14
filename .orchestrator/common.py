@@ -5650,6 +5650,232 @@ def _exact_positive_int(value: Any) -> int | None:
     return value if value >= 1 else None
 
 
+UNLAUNCHED_RETRY_QUEUE_STATUSES = frozenset({"queued", "pending", "retry_backoff"})
+_DISPATCH_SLOT_ID_RE = re.compile(r"codex([12])_[1-4]")
+
+
+def normalized_logical_actor(
+    config: Mapping[str, Any] | None,
+    raw_actor: Any,
+) -> str:
+    """Resolve an agent display name, logical id, or dispatch slot to one logical id."""
+    if not isinstance(raw_actor, str):
+        return ""
+    trimmed = raw_actor.strip()
+    if not trimmed:
+        return ""
+    slot_id = trimmed.lower().replace("-", "_")
+    slot_match = _DISPATCH_SLOT_ID_RE.fullmatch(slot_id)
+    if isinstance(config, Mapping):
+        agents = config.get("agents")
+        norm_id = normalize_agent_id(trimmed)
+        if isinstance(agents, Mapping) and norm_id in agents:
+            agent_cfg = agents.get(norm_id)
+            if isinstance(agent_cfg, Mapping):
+                slot_parent = normalize_agent_id(
+                    str(agent_cfg.get("dispatch_slot_for") or "")
+                )
+                if slot_parent:
+                    parent_display = display_name_for(dict(config), slot_parent)
+                    return normalize_agent_id(parent_display or slot_parent)
+                disp = display_name_for(dict(config), norm_id)
+                if disp:
+                    disp_norm = normalize_agent_id(disp)
+                    if not _DISPATCH_SLOT_ID_RE.fullmatch(disp_norm):
+                        return disp_norm
+        if slot_match:
+            return "codex" if slot_match.group(1) == "1" else "codex2"
+        if isinstance(agents, Mapping):
+            trimmed_cf = trimmed.casefold()
+            for cfg_id, cfg_agent in agents.items():
+                if not isinstance(cfg_agent, Mapping):
+                    continue
+                if str(cfg_agent.get("dispatch_slot_for") or "").strip():
+                    continue
+                disp = str(
+                    cfg_agent.get("display_name") or cfg_agent.get("name") or cfg_id
+                ).strip()
+                if not disp or "legacy alias" in disp.lower():
+                    continue
+                if disp.casefold() == trimmed_cf:
+                    disp_norm = normalize_agent_id(disp)
+                    canon_slot = _DISPATCH_SLOT_ID_RE.fullmatch(disp_norm)
+                    if canon_slot:
+                        return "codex" if canon_slot.group(1) == "1" else "codex2"
+                    return disp_norm
+    if slot_match:
+        return "codex" if slot_match.group(1) == "1" else "codex2"
+    return normalize_agent_id(trimmed)
+
+
+def dispatch_reason_role(reason: Any) -> str:
+    """Return 'owner' or 'reviewer' for canonical execution dispatch reasons."""
+    if not isinstance(reason, str):
+        return ""
+    norm = reason.strip()
+    if norm == "review_ready_dispatch":
+        return "reviewer"
+    if norm in {
+        "owned_ready_dispatch",
+        "owned_in_progress_dispatch",
+        "owned_finalize_dispatch",
+    }:
+        return "owner"
+    return ""
+
+
+def validated_worker_logical_actor(
+    config: Mapping[str, Any] | None,
+    worker: Mapping[str, Any] | None,
+    *,
+    require_actor: bool = False,
+) -> tuple[bool, str]:
+    """Validate logical actor agreement across worker record, request_snapshot, and metadata."""
+    if not isinstance(worker, Mapping):
+        return (False, "") if require_actor else (True, "")
+    raw_snap = worker.get("request_snapshot")
+    if raw_snap is not None and not isinstance(raw_snap, Mapping):
+        return False, ""
+    req_snap = raw_snap if isinstance(raw_snap, Mapping) else {}
+    raw_snap_meta = req_snap.get("metadata")
+    if raw_snap_meta is not None and not isinstance(raw_snap_meta, Mapping):
+        return False, ""
+    snap_meta = raw_snap_meta if isinstance(raw_snap_meta, Mapping) else {}
+    raw_worker_meta = worker.get("metadata")
+    if raw_worker_meta is not None and not isinstance(raw_worker_meta, Mapping):
+        return False, ""
+    worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
+
+    actors: set[str] = set()
+    for key in ("logical_agent_id", "agent_id", "dispatch_slot_id", "target_agent"):
+        if key in worker and worker.get(key) is not None:
+            norm = normalized_logical_actor(config, worker.get(key))
+            if not norm:
+                return False, ""
+            actors.add(norm)
+    if "agent_id" in req_snap and req_snap.get("agent_id") is not None:
+        norm = normalized_logical_actor(config, req_snap.get("agent_id"))
+        if not norm:
+            return False, ""
+        actors.add(norm)
+    for meta_map in (snap_meta, worker_meta):
+        for key in ("logical_agent_id", "dispatch_slot_id", "target_display_name"):
+            if key in meta_map and meta_map.get(key) is not None:
+                norm = normalized_logical_actor(config, meta_map.get(key))
+                if not norm:
+                    return False, ""
+                actors.add(norm)
+    if not actors and "provider" in worker and worker.get("provider") is not None:
+        norm = normalized_logical_actor(config, worker.get("provider"))
+        if not norm:
+            return False, ""
+        actors.add(norm)
+    if len(actors) > 1:
+        return False, ""
+    if not actors:
+        return (False, "") if require_actor else (True, "")
+    return True, next(iter(actors))
+
+
+def _expected_actor_and_role_from_queue_intent(
+    config: Mapping[str, Any] | None,
+    queue_record: Mapping[str, Any] | None,
+) -> tuple[bool, str, str]:
+    if not isinstance(queue_record, Mapping):
+        return True, "", ""
+    intent = queue_record.get("intent")
+    if not isinstance(intent, Mapping):
+        return True, "", ""
+    role = dispatch_reason_role(intent.get("reason"))
+    actors: set[str] = set()
+    for source in (queue_record, intent):
+        for key in ("target_agent", "target_display_name"):
+            if key in source and source.get(key) is not None:
+                norm = normalized_logical_actor(config, source.get(key))
+                if not norm:
+                    return False, "", ""
+                actors.add(norm)
+    raw_meta = intent.get("metadata")
+    if isinstance(raw_meta, Mapping):
+        for key in ("logical_agent_id", "target_display_name", "dispatch_slot_id"):
+            if key in raw_meta and raw_meta.get(key) is not None:
+                norm = normalized_logical_actor(config, raw_meta.get(key))
+                if not norm:
+                    return False, "", ""
+                actors.add(norm)
+    if len(actors) > 1:
+        return False, "", ""
+    return True, (next(iter(actors)) if actors else ""), role
+
+
+def validated_retained_retry_ancestry(
+    config: Mapping[str, Any] | None,
+    workers: Mapping[str, Any] | None,
+    *,
+    start_parent_run_id: str,
+    expected_actor_norm: str = "",
+    expected_role: str = "",
+    expected_reason: str = "",
+    forbidden_run_id: str = "",
+    require_actor: bool = False,
+) -> bool:
+    """Validate retained retry-parent worker rows for cycles, actor, and role consistency."""
+    cur_id = str(start_parent_run_id or "").strip()
+    if not cur_id:
+        return True
+    if not isinstance(workers, Mapping):
+        return True
+    norm_forbidden = str(forbidden_run_id or "").strip()
+    norm_actor = (
+        normalized_logical_actor(config, expected_actor_norm)
+        if expected_actor_norm
+        else ""
+    )
+    norm_role = str(expected_role or "").strip()
+    norm_reason = str(expected_reason or "").strip()
+    visited: set[str] = set()
+    while cur_id:
+        if cur_id in visited or (norm_forbidden and cur_id == norm_forbidden):
+            return False
+        visited.add(cur_id)
+        anc = workers.get(cur_id)
+        if anc is None:
+            break
+        if not isinstance(anc, Mapping):
+            return False
+        anc_run_id = str(anc.get("run_id") or "").strip()
+        if anc_run_id and anc_run_id != cur_id:
+            return False
+        anc_actor_ok, anc_actor_norm = validated_worker_logical_actor(
+            config,
+            anc,
+            require_actor=require_actor,
+        )
+        if not anc_actor_ok:
+            return False
+        if norm_actor and anc_actor_norm and anc_actor_norm != norm_actor:
+            return False
+        anc_snap = anc.get("request_snapshot")
+        if anc_snap is not None and not isinstance(anc_snap, Mapping):
+            return False
+        anc_reason = (
+            str(anc_snap.get("reason") or "").strip()
+            if isinstance(anc_snap, Mapping)
+            else ""
+        )
+        if norm_reason and anc_reason and anc_reason != norm_reason:
+            return False
+        if norm_role:
+            anc_role = dispatch_reason_role(anc_reason)
+            if anc_role and anc_role != norm_role:
+                return False
+        raw_next_parent = anc.get("parent_run_id")
+        if raw_next_parent is not None and not isinstance(raw_next_parent, str):
+            return False
+        cur_id = str(raw_next_parent or "").strip()
+    return True
+
+
 def validated_queue_intent_binding(
     queue_record: Mapping[str, Any],
     *,
@@ -5699,6 +5925,56 @@ def validated_queue_intent_binding(
         and _exact_positive_int(intent_meta.get("task_generation")) != norm_gen
     ):
         return False, ""
+
+    raw_rec_run_id = queue_record.get("run_id")
+    raw_rec_alt_run_id = queue_record.get("worker_run_id")
+    if (raw_rec_run_id is not None and not isinstance(raw_rec_run_id, str)) or (
+        raw_rec_alt_run_id is not None and not isinstance(raw_rec_alt_run_id, str)
+    ):
+        return False, ""
+    rec_run_id = str(raw_rec_run_id or "").strip()
+    rec_alt_run_id = str(raw_rec_alt_run_id or "").strip()
+    if rec_alt_run_id and (not rec_run_id or rec_alt_run_id != rec_run_id):
+        return False, ""
+
+    raw_rec_retry_parent = queue_record.get("retry_parent_run_id")
+    raw_rec_approval_parent = queue_record.get("approval_parent_run_id")
+    raw_rec_parent = queue_record.get("parent_run_id")
+    if (
+        (raw_rec_retry_parent is not None and not isinstance(raw_rec_retry_parent, str))
+        or (
+            raw_rec_approval_parent is not None
+            and not isinstance(raw_rec_approval_parent, str)
+        )
+        or (raw_rec_parent is not None and not isinstance(raw_rec_parent, str))
+    ):
+        return False, ""
+    rec_retry_parent = str(raw_rec_retry_parent or "").strip()
+    rec_approval_parent = str(raw_rec_approval_parent or "").strip()
+    if rec_retry_parent and rec_approval_parent and rec_retry_parent != rec_approval_parent:
+        return False, ""
+    queue_parent = rec_retry_parent or rec_approval_parent
+    rec_top_parent = str(raw_rec_parent or "").strip()
+    if rec_top_parent and (not queue_parent or rec_top_parent != queue_parent):
+        return False, ""
+
+    for m in (intent, intent_meta):
+        for rk in ("run_id", "worker_run_id"):
+            raw_nested_run = m.get(rk)
+            if raw_nested_run is not None:
+                if not isinstance(raw_nested_run, str):
+                    return False, ""
+                nested_run = raw_nested_run.strip()
+                if nested_run and (not rec_run_id or nested_run != rec_run_id):
+                    return False, ""
+        for pk in ("parent_run_id", "retry_parent_run_id", "approval_parent_run_id"):
+            raw_nested_parent = m.get(pk)
+            if raw_nested_parent is not None:
+                if not isinstance(raw_nested_parent, str):
+                    return False, ""
+                nested_parent = raw_nested_parent.strip()
+                if nested_parent and (not queue_parent or nested_parent != queue_parent):
+                    return False, ""
 
     top_receipt = str(intent.get("recovery_receipt_id") or "").strip()
     meta_receipt = str(intent_meta.get("recovery_receipt_id") or "").strip()
@@ -5811,6 +6087,9 @@ def _worker_matches_retry_ancestor(
     task_generation: int,
     queue_event_id: str,
     require_empty_parent: bool = False,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     if not isinstance(worker, Mapping):
         return False
@@ -5831,7 +6110,28 @@ def _worker_matches_retry_ancestor(
         task_id=task_id,
         task_generation=task_generation,
     )
-    return parent_nested_ok
+    if not parent_nested_ok:
+        return False
+    actor_ok, actor_norm = validated_worker_logical_actor(
+        config,
+        worker,
+        require_actor=False,
+    )
+    if not actor_ok:
+        return False
+    norm_expected_actor = (
+        normalized_logical_actor(config, expected_actor) if expected_actor else ""
+    )
+    if norm_expected_actor and actor_norm and actor_norm != norm_expected_actor:
+        return False
+    norm_expected_role = str(expected_role or "").strip()
+    if norm_expected_role:
+        req_snap = worker.get("request_snapshot")
+        if isinstance(req_snap, Mapping):
+            snap_role = dispatch_reason_role(req_snap.get("reason"))
+            if snap_role and snap_role != norm_expected_role:
+                return False
+    return True
 
 
 def validated_recovery_retry_lineage(
@@ -5972,10 +6272,14 @@ def _trace_unrecorded_recovery_chain_to_root(
     task_generation: int,
     queue_event_id: str,
     expected_reason: str,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> tuple[str, int] | None:
     visited: set[str] = set()
     cur_id = str(start_run_id or "").strip()
     hops = 0
+    eff_role = str(expected_role or "").strip() or dispatch_reason_role(expected_reason)
     while cur_id:
         if cur_id in visited:
             return None
@@ -5990,6 +6294,9 @@ def _trace_unrecorded_recovery_chain_to_root(
             task_id=task_id,
             task_generation=task_generation,
             queue_event_id=queue_event_id,
+            config=config,
+            expected_actor=expected_actor,
+            expected_role=eff_role,
         ):
             return None
         anc_snap = anc.get("request_snapshot")
@@ -6009,6 +6316,10 @@ def record_recovery_retry_lineage_start(
     runtime_state: Mapping[str, Any] | None,
     queue_record: dict[str, Any],
     worker: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Record bounded O(1) recovery retry lineage on initial or retry worker start."""
     if not isinstance(queue_record, dict) or not isinstance(worker, Mapping):
@@ -6042,6 +6353,31 @@ def record_recovery_retry_lineage_start(
     worker_reason = _validated_recovery_worker_reason(queue_record, worker)
     if not worker_reason:
         return False
+
+    intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+        config, queue_record
+    )
+    if not intent_actor_ok:
+        return False
+    w_actor_ok, w_actor = validated_worker_logical_actor(
+        config, worker, require_actor=False
+    )
+    if not w_actor_ok:
+        return False
+    eff_actor = (
+        normalized_logical_actor(config, expected_actor)
+        if expected_actor
+        else (intent_actor or w_actor)
+    )
+    if eff_actor and w_actor and w_actor != eff_actor:
+        return False
+    if eff_actor and intent_actor and intent_actor != eff_actor:
+        return False
+    eff_role = (
+        str(expected_role or "").strip()
+        or intent_role
+        or dispatch_reason_role(worker_reason)
+    )
 
     retry_parent = str(queue_record.get("retry_parent_run_id") or "").strip()
     approval_parent = str(queue_record.get("approval_parent_run_id") or "").strip()
@@ -6092,6 +6428,17 @@ def record_recovery_retry_lineage_start(
         if isinstance(runtime_state, Mapping) and isinstance(runtime_state.get("workers"), Mapping)
         else {}
     )
+    if not validated_retained_retry_ancestry(
+        config,
+        workers,
+        start_parent_run_id=parent_run_id,
+        expected_actor_norm=eff_actor,
+        expected_role=eff_role,
+        expected_reason=worker_reason,
+        forbidden_run_id=run_id,
+        require_actor=False,
+    ):
+        return False
     existing_raw = queue_record.get(RECOVERY_RETRY_LINEAGE_KEY)
     if existing_raw is not None:
         if not isinstance(existing_raw, Mapping):
@@ -6130,6 +6477,9 @@ def record_recovery_retry_lineage_start(
                 task_generation=task_gen,
                 queue_event_id=queue_event_id,
                 require_empty_parent=(parent_run_id == root_run_id),
+                config=config,
+                expected_actor=eff_actor,
+                expected_role=eff_role,
             ):
                 return False
             if str(pw.get("parent_run_id") or "").strip() != parsed["latest_parent_run_id"]:
@@ -6157,6 +6507,9 @@ def record_recovery_retry_lineage_start(
         task_generation=task_gen,
         queue_event_id=queue_event_id,
         expected_reason=worker_reason,
+        config=config,
+        expected_actor=eff_actor,
+        expected_role=eff_role,
     )
     if traced is None:
         return False
@@ -6183,6 +6536,10 @@ def record_recovery_retry_lineage_requeue(
     runtime_state: Mapping[str, Any] | None,
     queue_record: dict[str, Any],
     worker: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Update or initialize bounded recovery retry lineage when a worker enters retry_queued."""
     if not isinstance(queue_record, dict) or not isinstance(worker, Mapping):
@@ -6224,6 +6581,31 @@ def record_recovery_retry_lineage_requeue(
     if not worker_reason:
         return False
 
+    intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+        config, queue_record
+    )
+    if not intent_actor_ok:
+        return False
+    w_actor_ok, w_actor = validated_worker_logical_actor(
+        config, worker, require_actor=False
+    )
+    if not w_actor_ok:
+        return False
+    eff_actor = (
+        normalized_logical_actor(config, expected_actor)
+        if expected_actor
+        else (intent_actor or w_actor)
+    )
+    if eff_actor and w_actor and w_actor != eff_actor:
+        return False
+    if eff_actor and intent_actor and intent_actor != eff_actor:
+        return False
+    eff_role = (
+        str(expected_role or "").strip()
+        or intent_role
+        or dispatch_reason_role(worker_reason)
+    )
+
     existing_raw = queue_record.get(RECOVERY_RETRY_LINEAGE_KEY)
     if existing_raw is not None:
         if not isinstance(existing_raw, Mapping):
@@ -6243,6 +6625,23 @@ def record_recovery_retry_lineage_requeue(
             parsed["latest_run_id"] != run_id
             or parsed["latest_parent_run_id"] != parent_run_id
             or parsed["root_reason"] != worker_reason
+        ):
+            return False
+        workers = (
+            runtime_state.get("workers")
+            if isinstance(runtime_state, Mapping)
+            and isinstance(runtime_state.get("workers"), Mapping)
+            else {}
+        )
+        if parent_run_id and not validated_retained_retry_ancestry(
+            config,
+            workers,
+            start_parent_run_id=parent_run_id,
+            expected_actor_norm=eff_actor,
+            expected_role=eff_role,
+            expected_reason=worker_reason,
+            forbidden_run_id=run_id,
+            require_actor=False,
         ):
             return False
         queue_record[RECOVERY_RETRY_LINEAGE_KEY] = {
@@ -6274,6 +6673,9 @@ def record_recovery_retry_lineage_requeue(
         task_generation=task_gen,
         queue_event_id=queue_event_id,
         expected_reason=worker_reason,
+        config=config,
+        expected_actor=eff_actor,
+        expected_role=eff_role,
     )
     if traced is None:
         return False
@@ -6299,6 +6701,9 @@ def mark_recovery_retry_lineage_requeued_from_started(
     queue_record: dict[str, Any],
     *,
     run_id: str,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Advance recovery_retry_lineage from started to retry_queued when an evicted/present worker requeues."""
     norm_run_id = str(run_id or "").strip()
@@ -6330,6 +6735,21 @@ def mark_recovery_retry_lineage_requeued_from_started(
         return False
     if parsed["latest_status"] != "started" or parsed["latest_run_id"] != norm_run_id:
         return False
+    intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+        config, queue_record
+    )
+    if not intent_actor_ok:
+        return False
+    eff_actor = (
+        normalized_logical_actor(config, expected_actor)
+        if expected_actor
+        else intent_actor
+    )
+    eff_role = (
+        str(expected_role or "").strip()
+        or intent_role
+        or dispatch_reason_role(parsed["root_reason"])
+    )
     latest_parent = parsed["latest_parent_run_id"]
     workers = (
         runtime_state.get("workers")
@@ -6346,6 +6766,9 @@ def mark_recovery_retry_lineage_requeued_from_started(
             task_generation=task_gen,
             queue_event_id=queue_event_id,
             require_empty_parent=(norm_run_id == root_run_id),
+            config=config,
+            expected_actor=eff_actor,
+            expected_role=eff_role,
         ):
             return False
         if str(cur_worker.get("parent_run_id") or "").strip() != latest_parent:
@@ -6361,6 +6784,9 @@ def mark_recovery_retry_lineage_requeued_from_started(
                 task_generation=task_gen,
                 queue_event_id=queue_event_id,
                 require_empty_parent=True,
+                config=config,
+                expected_actor=eff_actor,
+                expected_role=eff_role,
             ):
                 return False
         if latest_parent:
@@ -6373,8 +6799,22 @@ def mark_recovery_retry_lineage_requeued_from_started(
                 task_generation=task_gen,
                 queue_event_id=queue_event_id,
                 require_empty_parent=(latest_parent == root_run_id),
+                config=config,
+                expected_actor=eff_actor,
+                expected_role=eff_role,
             ):
                 return False
+    if latest_parent and not validated_retained_retry_ancestry(
+        config,
+        workers,
+        start_parent_run_id=latest_parent,
+        expected_actor_norm=eff_actor,
+        expected_role=eff_role,
+        expected_reason=parsed["root_reason"],
+        forbidden_run_id=norm_run_id,
+        require_actor=False,
+    ):
+        return False
     queue_record[RECOVERY_RETRY_LINEAGE_KEY] = {
         "schema_version": 1,
         "receipt_id": receipt_id,
@@ -6401,6 +6841,9 @@ def _worker_parent_chain_reaches_replacement(
     replacement_run_id: str,
     start_parent_run_id: str,
     initial_visited: set[str] | None = None,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Walk retry_queued ancestor workers from start_parent_run_id to replacement_run_id."""
     visited = set(initial_visited or ())
@@ -6419,6 +6862,9 @@ def _worker_parent_chain_reaches_replacement(
             task_id=task_id,
             task_generation=task_generation,
             queue_event_id=queue_event_id,
+            config=config,
+            expected_actor=expected_actor,
+            expected_role=expected_role,
         ):
             return False
         if parent_id == replacement_run_id:
@@ -6439,6 +6885,9 @@ def _worker_parent_chain_reaches_replacement_with_lineage(
     lineage: Mapping[str, Any],
     start_step: int,
     initial_visited: set[str] | None = None,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Walk retry_queued ancestors with bounded rollover fallback via validated lineage."""
     visited = set(initial_visited or ())
@@ -6446,6 +6895,9 @@ def _worker_parent_chain_reaches_replacement_with_lineage(
     steps = int(start_step)
     max_steps = int(lineage["retry_hop_count"])
     latest_parent = str(lineage.get("latest_parent_run_id") or "").strip()
+    eff_role = str(expected_role or "").strip() or dispatch_reason_role(
+        lineage.get("root_reason")
+    )
 
     while cur_id:
         if cur_id in visited:
@@ -6461,6 +6913,9 @@ def _worker_parent_chain_reaches_replacement_with_lineage(
                 task_generation=task_generation,
                 queue_event_id=queue_event_id,
                 require_empty_parent=(cur_id == replacement_run_id),
+                config=config,
+                expected_actor=expected_actor,
+                expected_role=eff_role,
             ):
                 return False
             if steps == 0 and str(w.get("parent_run_id") or "").strip() != latest_parent:
@@ -6492,6 +6947,9 @@ def _worker_parent_chain_reaches_replacement_with_lineage(
                 task_generation=task_generation,
                 queue_event_id=queue_event_id,
                 require_empty_parent=True,
+                config=config,
+                expected_actor=expected_actor,
+                expected_role=eff_role,
             ):
                 return False
             return True
@@ -6507,6 +6965,9 @@ def worker_retry_parent_matches_recovery_replacement(
     queue_event_id: str,
     replacement_run_id: str,
     parent_run_id: str,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Verify pre-spawn retry_parent_run_id traces via retry_queued ancestors to replacement_run_id."""
     norm_receipt = str(receipt_id or "").strip()
@@ -6535,6 +6996,22 @@ def worker_retry_parent_matches_recovery_replacement(
         if isinstance(queue_events, Mapping)
         else None
     )
+    intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+        config, queue_record
+    )
+    if not intent_actor_ok:
+        return False
+    eff_actor = (
+        normalized_logical_actor(config, expected_actor)
+        if expected_actor
+        else intent_actor
+    )
+    eff_role = str(expected_role or "").strip() or intent_role
+    if eff_actor and intent_actor and intent_actor != eff_actor:
+        return False
+    if eff_role and intent_role and intent_role != eff_role:
+        return False
+
     lineage_ok, lineage = (
         validated_recovery_retry_lineage(
             queue_record,
@@ -6558,6 +7035,9 @@ def worker_retry_parent_matches_recovery_replacement(
             queue_event_id=norm_queue,
             replacement_run_id=norm_replacement,
             start_parent_run_id=norm_parent,
+            config=config,
+            expected_actor=eff_actor,
+            expected_role=eff_role,
         )
 
     retry_parent = str(queue_record.get("retry_parent_run_id") or "").strip()
@@ -6571,6 +7051,16 @@ def worker_retry_parent_matches_recovery_replacement(
         or lineage["latest_run_id"] != norm_parent
     ):
         return False
+    if not validated_retained_retry_ancestry(
+        config,
+        workers,
+        start_parent_run_id=norm_parent,
+        expected_actor_norm=eff_actor,
+        expected_role=eff_role or dispatch_reason_role(lineage.get("root_reason")),
+        expected_reason=str(lineage.get("root_reason") or "").strip(),
+        require_actor=False,
+    ):
+        return False
     return _worker_parent_chain_reaches_replacement_with_lineage(
         workers,
         receipt_id=norm_receipt,
@@ -6581,6 +7071,9 @@ def worker_retry_parent_matches_recovery_replacement(
         start_parent_run_id=norm_parent,
         lineage=lineage,
         start_step=0,
+        config=config,
+        expected_actor=eff_actor,
+        expected_role=eff_role,
     )
 
 
@@ -6593,6 +7086,9 @@ def worker_run_matches_recovery_replacement(
     queue_event_id: str,
     replacement_run_id: str,
     candidate_run_id: str,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> bool:
     """Verify candidate_run_id matches replacement_run_id directly or via proven retry lineage."""
     norm_receipt = str(receipt_id or "").strip()
@@ -6612,6 +7108,29 @@ def worker_run_matches_recovery_replacement(
     if norm_candidate == norm_replacement:
         if isinstance(runtime_state, Mapping):
             workers = runtime_state.get("workers")
+            queue_obj = runtime_state.get("queue")
+            queue_events = queue_obj.get("events") if isinstance(queue_obj, Mapping) else None
+            qrec = (
+                queue_events.get(norm_queue)
+                if isinstance(queue_events, Mapping)
+                and isinstance(queue_events.get(norm_queue), Mapping)
+                else None
+            )
+            intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+                config, qrec
+            )
+            if not intent_actor_ok:
+                return False
+            eff_actor = (
+                normalized_logical_actor(config, expected_actor)
+                if expected_actor
+                else intent_actor
+            )
+            eff_role = str(expected_role or "").strip() or intent_role
+            if eff_actor and intent_actor and intent_actor != eff_actor:
+                return False
+            if eff_role and intent_role and intent_role != eff_role:
+                return False
             if isinstance(workers, Mapping) and isinstance(workers.get(norm_candidate), Mapping):
                 cand = workers[norm_candidate]
                 if str(cand.get("parent_run_id") or "").strip():
@@ -6623,10 +7142,27 @@ def worker_run_matches_recovery_replacement(
                     task_generation=task_generation,
                 )[0]:
                     return False
-            queue_obj = runtime_state.get("queue")
-            queue_events = queue_obj.get("events") if isinstance(queue_obj, Mapping) else None
-            if isinstance(queue_events, Mapping) and isinstance(queue_events.get(norm_queue), Mapping):
-                qrec = queue_events[norm_queue]
+                cand_actor_ok, cand_actor = validated_worker_logical_actor(
+                    config, cand, require_actor=False
+                )
+                if not cand_actor_ok:
+                    return False
+                if eff_actor and cand_actor and cand_actor != eff_actor:
+                    return False
+                if eff_role and isinstance(cand.get("request_snapshot"), Mapping):
+                    cand_role = dispatch_reason_role(cand["request_snapshot"].get("reason"))
+                    if cand_role and cand_role != eff_role:
+                        return False
+            if isinstance(qrec, Mapping):
+                if isinstance(qrec.get("intent"), Mapping):
+                    q_ok, q_rcpt = validated_queue_intent_binding(
+                        qrec,
+                        event_id=norm_queue,
+                        task_id=norm_task,
+                        task_generation=task_generation,
+                    )
+                    if not q_ok or q_rcpt != norm_receipt:
+                        return False
                 if (
                     str(qrec.get("retry_parent_run_id") or "").strip()
                     or str(qrec.get("approval_parent_run_id") or "").strip()
@@ -6701,6 +7237,37 @@ def worker_run_matches_recovery_replacement(
     if not candidate_nested_ok:
         return False
 
+    intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+        config, queue_record
+    )
+    if not intent_actor_ok:
+        return False
+    cand_actor_ok, cand_actor = validated_worker_logical_actor(
+        config, candidate, require_actor=False
+    )
+    if not cand_actor_ok:
+        return False
+    eff_actor = (
+        normalized_logical_actor(config, expected_actor)
+        if expected_actor
+        else (intent_actor or cand_actor)
+    )
+    if eff_actor and intent_actor and intent_actor != eff_actor:
+        return False
+    if eff_actor and cand_actor and cand_actor != eff_actor:
+        return False
+    cand_snap = candidate.get("request_snapshot")
+    cand_role = (
+        dispatch_reason_role(cand_snap.get("reason"))
+        if isinstance(cand_snap, Mapping)
+        else ""
+    )
+    eff_role = str(expected_role or "").strip() or intent_role or cand_role
+    if eff_role and intent_role and intent_role != eff_role:
+        return False
+    if eff_role and cand_role and cand_role != eff_role:
+        return False
+
     retry_parent = str(queue_record.get("retry_parent_run_id") or "").strip()
     approval_parent = str(queue_record.get("approval_parent_run_id") or "").strip()
     if retry_parent and approval_parent and retry_parent != approval_parent:
@@ -6710,6 +7277,16 @@ def worker_run_matches_recovery_replacement(
         return False
     worker_parent = str(candidate.get("parent_run_id") or "").strip()
     if worker_parent != queue_parent:
+        return False
+    if not validated_retained_retry_ancestry(
+        config,
+        workers,
+        start_parent_run_id=queue_parent,
+        expected_actor_norm=eff_actor,
+        expected_role=eff_role,
+        forbidden_run_id=norm_candidate,
+        require_actor=False,
+    ):
         return False
 
     lineage_ok, lineage = validated_recovery_retry_lineage(
@@ -6732,6 +7309,9 @@ def worker_run_matches_recovery_replacement(
             replacement_run_id=norm_replacement,
             start_parent_run_id=queue_parent,
             initial_visited={norm_candidate},
+            config=config,
+            expected_actor=eff_actor,
+            expected_role=eff_role,
         )
 
     if (
@@ -6752,6 +7332,9 @@ def worker_run_matches_recovery_replacement(
         lineage=lineage,
         start_step=1,
         initial_visited={norm_candidate},
+        config=config,
+        expected_actor=eff_actor,
+        expected_role=eff_role,
     )
 
 
@@ -6764,6 +7347,9 @@ def resolved_recovery_replacement_root_run_id(
     task_generation: int,
     queue_event_id: str,
     worker: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    expected_actor: str = "",
+    expected_role: str = "",
 ) -> str | None:
     """Resolve the single proven recovery replacement root run_id across active or queued retries."""
     norm_receipt = str(receipt_id or "").strip()
@@ -6790,6 +7376,22 @@ def resolved_recovery_replacement_root_run_id(
         return None
     record_receipt = str(queue_record.get("recovery_receipt_id") or "").strip()
     if record_receipt and record_receipt != norm_receipt:
+        return None
+
+    intent_actor_ok, intent_actor, intent_role = _expected_actor_and_role_from_queue_intent(
+        config, queue_record
+    )
+    if not intent_actor_ok:
+        return None
+    eff_actor = (
+        normalized_logical_actor(config, expected_actor)
+        if expected_actor
+        else intent_actor
+    )
+    eff_role = str(expected_role or "").strip() or intent_role
+    if eff_actor and intent_actor and intent_actor != eff_actor:
+        return None
+    if eff_role and intent_role and intent_role != eff_role:
         return None
 
     raw_retry_parent = queue_record.get("retry_parent_run_id")
@@ -6828,6 +7430,15 @@ def resolved_recovery_replacement_root_run_id(
         )
         if not nested_ok or (nested_rcpt and nested_rcpt != norm_receipt):
             return None
+        w_actor_ok, w_actor = validated_worker_logical_actor(
+            config, worker, require_actor=False
+        )
+        if not w_actor_ok:
+            return None
+        if eff_actor and w_actor and w_actor != eff_actor:
+            return None
+        if not eff_actor:
+            eff_actor = w_actor
         raw_worker_parent = worker.get("parent_run_id")
         if raw_worker_parent is not None and not isinstance(raw_worker_parent, str):
             return None
@@ -6865,6 +7476,24 @@ def resolved_recovery_replacement_root_run_id(
         worker_reason = _validated_recovery_worker_reason(queue_record, worker)
         if not worker_reason:
             return None
+        if eff_role and dispatch_reason_role(worker_reason) and dispatch_reason_role(worker_reason) != eff_role:
+            return None
+        if not eff_role:
+            eff_role = dispatch_reason_role(worker_reason)
+        if isinstance(runtime_state, Mapping) and isinstance(
+            runtime_state.get("workers"), Mapping
+        ):
+            if not validated_retained_retry_ancestry(
+                config,
+                runtime_state["workers"],
+                start_parent_run_id=queue_parent,
+                expected_actor_norm=eff_actor,
+                expected_role=eff_role,
+                expected_reason=worker_reason,
+                forbidden_run_id=worker_run_id,
+                require_actor=False,
+            ):
+                return None
 
         if raw_lineage is not None:
             root_run_id = str(raw_lineage.get("root_run_id") or "").strip()
@@ -6880,6 +7509,9 @@ def resolved_recovery_replacement_root_run_id(
                 queue_event_id=norm_queue,
                 replacement_run_id=root_run_id,
                 candidate_run_id=worker_run_id,
+                config=config,
+                expected_actor=eff_actor,
+                expected_role=eff_role,
             ):
                 return None
             return root_run_id
@@ -6896,6 +7528,9 @@ def resolved_recovery_replacement_root_run_id(
             task_generation=norm_gen,
             queue_event_id=norm_queue,
             expected_reason=worker_reason,
+            config=config,
+            expected_actor=eff_actor,
+            expected_role=eff_role,
         )
         if traced is None:
             return None
@@ -6910,13 +7545,16 @@ def resolved_recovery_replacement_root_run_id(
             queue_event_id=norm_queue,
             replacement_run_id=found_root,
             candidate_run_id=worker_run_id,
+            config=config,
+            expected_actor=eff_actor,
+            expected_role=eff_role,
         ):
             return None
         return found_root
 
-    # Queued pre-materialization retry record (worker is None).
+    # Queued / pending / retry_backoff pre-materialization retry record (worker is None).
     if (
-        str(queue_record.get("status") or "").strip() != "queued"
+        str(queue_record.get("status") or "").strip() not in UNLAUNCHED_RETRY_QUEUE_STATUSES
         or str(queue_record.get("run_id") or "").strip()
         or str(queue_record.get("lease_owner") or "").strip()
         or str(queue_record.get("skip_reason") or "").strip()
@@ -6933,6 +7571,25 @@ def resolved_recovery_replacement_root_run_id(
             ):
                 return None
 
+    q_intent = queue_record.get("intent")
+    intent_reason = str(q_intent.get("reason") or "").strip() if isinstance(q_intent, Mapping) else ""
+    if not eff_role and intent_role:
+        eff_role = intent_role
+
+    if isinstance(runtime_state, Mapping) and isinstance(
+        runtime_state.get("workers"), Mapping
+    ):
+        if not validated_retained_retry_ancestry(
+            config,
+            runtime_state["workers"],
+            start_parent_run_id=queue_parent,
+            expected_actor_norm=eff_actor,
+            expected_role=eff_role,
+            expected_reason=intent_reason,
+            require_actor=False,
+        ):
+            return None
+
     if raw_lineage is not None:
         root_run_id = str(raw_lineage.get("root_run_id") or "").strip()
         if not root_run_id:
@@ -6945,6 +7602,9 @@ def resolved_recovery_replacement_root_run_id(
             queue_event_id=norm_queue,
             replacement_run_id=root_run_id,
             parent_run_id=queue_parent,
+            config=config,
+            expected_actor=eff_actor,
+            expected_role=eff_role,
         ):
             return None
         return root_run_id
@@ -6953,8 +7613,6 @@ def resolved_recovery_replacement_root_run_id(
         runtime_state.get("workers"), Mapping
     ):
         return None
-    q_intent = queue_record.get("intent")
-    intent_reason = str(q_intent.get("reason") or "").strip() if isinstance(q_intent, Mapping) else ""
     if not intent_reason:
         return None
     traced = _trace_unrecorded_recovery_chain_to_root(
@@ -6965,6 +7623,9 @@ def resolved_recovery_replacement_root_run_id(
         task_generation=norm_gen,
         queue_event_id=norm_queue,
         expected_reason=intent_reason,
+        config=config,
+        expected_actor=eff_actor,
+        expected_role=eff_role,
     )
     if traced is None:
         return None
@@ -6977,6 +7638,9 @@ def resolved_recovery_replacement_root_run_id(
         queue_event_id=norm_queue,
         replacement_run_id=found_root,
         parent_run_id=queue_parent,
+        config=config,
+        expected_actor=eff_actor,
+        expected_role=eff_role,
     ):
         return None
     return found_root
@@ -7029,6 +7693,9 @@ def _worker_matches_non_recovery_retry_ancestor(
         task_generation=task_generation,
     )
     if not nested_ok or nested_rcpt != "":
+        return False
+    actor_ok, _ = validated_worker_logical_actor(None, worker, require_actor=False)
+    if not actor_ok:
         return False
     if expected_reason:
         req_snap = worker.get("request_snapshot")

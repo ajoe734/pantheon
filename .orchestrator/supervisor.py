@@ -70,6 +70,7 @@ from common import (
     config_path,
     cmdline_is_worker_runner,
     current_pid_namespace,
+    dispatch_reason_role,
     display_name_for,
     load_config,
     load_json,
@@ -80,6 +81,7 @@ from common import (
     first_symlink_component,
     has_unresolved_launch_reservation_for_candidate,
     normalize_agent_id,
+    normalized_logical_actor,
     normalize_github_repo_slug,
     record_dispatch_retry_lineage_requeue,
     record_dispatch_retry_lineage_start,
@@ -94,10 +96,13 @@ from common import (
     status_command_runtime_env,
     task_state_store_runtime_env,
     summarize_failure_reason,
+    UNLAUNCHED_RETRY_QUEUE_STATUSES,
     utc_now,
     validated_dispatch_retry_lineage,
     validated_queue_intent_binding,
     validated_recovery_retry_lineage,
+    validated_retained_retry_ancestry,
+    validated_worker_logical_actor,
     validated_worker_nested_bindings,
     WORKER_PROCESS_GENERATION_SCHEMA_VERSION,
     worker_process_generation_id,
@@ -4966,53 +4971,11 @@ def _normalized_logical_actor(
 ) -> str:
     """Resolve an agent display name, logical id, or dispatch slot to one logical id."""
 
-    if not isinstance(raw_actor, str):
-        return ""
-    trimmed = raw_actor.strip()
-    if not trimmed:
-        return ""
-    slot_id = trimmed.lower().replace("-", "_")
-    slot_match = re.fullmatch(r"codex([12])_[1-4]", slot_id)
-    if isinstance(config, Mapping):
-        agents = config.get("agents")
-        norm_id = normalize_agent_id(trimmed)
-        if isinstance(agents, Mapping) and norm_id in agents:
-            agent_cfg = agents.get(norm_id)
-            if isinstance(agent_cfg, Mapping):
-                slot_parent = normalize_agent_id(
-                    str(agent_cfg.get("dispatch_slot_for") or "")
-                )
-                if slot_parent:
-                    parent_display = display_name_for(dict(config), slot_parent)
-                    return normalize_agent_id(parent_display or slot_parent)
-                disp = display_name_for(dict(config), norm_id)
-                if disp:
-                    disp_norm = normalize_agent_id(disp)
-                    if not re.fullmatch(r"codex([12])_[1-4]", disp_norm):
-                        return disp_norm
-        if slot_match:
-            return "codex" if slot_match.group(1) == "1" else "codex2"
-        canon = canonical_agent_name(dict(config), trimmed)
-        if canon:
-            canon_norm = normalize_agent_id(canon)
-            canon_slot = re.fullmatch(r"codex([12])_[1-4]", canon_norm)
-            if canon_slot:
-                return "codex" if canon_slot.group(1) == "1" else "codex2"
-            return canon_norm
-    if slot_match:
-        return "codex" if slot_match.group(1) == "1" else "codex2"
-    return normalize_agent_id(trimmed)
+    return normalized_logical_actor(config, raw_actor)
 
 
 def _dispatch_reason_role(reason: Any) -> str:
-    if not isinstance(reason, str):
-        return ""
-    norm = reason.strip()
-    if norm == REASON_REVIEW_READY:
-        return "reviewer"
-    if norm in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS, REASON_OWNED_FINALIZE}:
-        return "owner"
-    return ""
+    return dispatch_reason_role(reason)
 
 
 _KNOWN_LOGICAL_ACTORS = frozenset(
@@ -5127,50 +5090,9 @@ def _validated_worker_logical_actor(
 ) -> tuple[bool, str]:
     """Validate logical actor agreement across worker record, request_snapshot, and metadata."""
 
-    if not isinstance(worker, Mapping):
-        return (False, "") if require_actor else (True, "")
-    raw_snap = worker.get("request_snapshot")
-    if raw_snap is not None and not isinstance(raw_snap, Mapping):
-        return False, ""
-    req_snap = raw_snap if isinstance(raw_snap, Mapping) else {}
-    raw_snap_meta = req_snap.get("metadata")
-    if raw_snap_meta is not None and not isinstance(raw_snap_meta, Mapping):
-        return False, ""
-    snap_meta = raw_snap_meta if isinstance(raw_snap_meta, Mapping) else {}
-    raw_worker_meta = worker.get("metadata")
-    if raw_worker_meta is not None and not isinstance(raw_worker_meta, Mapping):
-        return False, ""
-    worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
-
-    actors: set[str] = set()
-    for key in ("logical_agent_id", "agent_id", "dispatch_slot_id", "target_agent"):
-        if key in worker and worker.get(key) is not None:
-            norm = _normalized_logical_actor(config, worker.get(key))
-            if not norm:
-                return False, ""
-            actors.add(norm)
-    if "agent_id" in req_snap and req_snap.get("agent_id") is not None:
-        norm = _normalized_logical_actor(config, req_snap.get("agent_id"))
-        if not norm:
-            return False, ""
-        actors.add(norm)
-    for meta_map in (snap_meta, worker_meta):
-        for key in ("logical_agent_id", "dispatch_slot_id", "target_display_name"):
-            if key in meta_map and meta_map.get(key) is not None:
-                norm = _normalized_logical_actor(config, meta_map.get(key))
-                if not norm:
-                    return False, ""
-                actors.add(norm)
-    if not actors and "provider" in worker and worker.get("provider") is not None:
-        norm = _normalized_logical_actor(config, worker.get("provider"))
-        if not norm:
-            return False, ""
-        actors.add(norm)
-    if len(actors) > 1:
-        return False, ""
-    if not actors:
-        return (False, "") if require_actor else (True, "")
-    return True, next(iter(actors))
+    return validated_worker_logical_actor(
+        config, worker, require_actor=require_actor
+    )
 
 
 def _validated_recovery_replacement_actor_and_role(
@@ -5499,6 +5421,7 @@ def _validate_queue_launch_binding(
                         ):
                             return False, ""
                         if queue_parent or record_map.get(RECOVERY_RETRY_LINEAGE_KEY) is not None:
+                            ev_role = _dispatch_reason_role(event.get("reason"))
                             proven_root = resolved_recovery_replacement_root_run_id(
                                 runtime_state,
                                 queue_record=record_map,
@@ -5507,6 +5430,9 @@ def _validate_queue_launch_binding(
                                 task_generation=expected_gen,
                                 queue_event_id=norm_event_id,
                                 worker=None,
+                                config=config,
+                                expected_actor=ev_actor_norm,
+                                expected_role=ev_role,
                             )
                             if not proven_root:
                                 return False, ""
@@ -5516,32 +5442,15 @@ def _validate_queue_launch_binding(
                                 and isinstance(runtime_state.get("workers"), Mapping)
                                 else {}
                             )
-                            ev_role = _dispatch_reason_role(event.get("reason"))
-                            visited_anc: set[str] = set()
-                            cur_anc_id = queue_parent
-                            while cur_anc_id:
-                                if cur_anc_id in visited_anc:
-                                    return False, ""
-                                visited_anc.add(cur_anc_id)
-                                anc = workers_map.get(cur_anc_id)
-                                if not isinstance(anc, Mapping):
-                                    break
-                                anc_actor_ok, anc_actor_norm = _validated_worker_logical_actor(
-                                    config,
-                                    anc,
-                                    require_actor=False,
-                                )
-                                if not anc_actor_ok or (
-                                    ev_actor_norm and anc_actor_norm and anc_actor_norm != ev_actor_norm
-                                ):
-                                    return False, ""
-                                anc_snap = anc.get("request_snapshot")
-                                anc_role = _dispatch_reason_role(
-                                    anc_snap.get("reason") if isinstance(anc_snap, Mapping) else None
-                                )
-                                if ev_role and anc_role and anc_role != ev_role:
-                                    return False, ""
-                                cur_anc_id = str(anc.get("parent_run_id") or "").strip()
+                            if queue_parent and not validated_retained_retry_ancestry(
+                                config,
+                                workers_map,
+                                start_parent_run_id=queue_parent,
+                                expected_actor_norm=ev_actor_norm,
+                                expected_role=ev_role,
+                                require_actor=False,
+                            ):
+                                return False, ""
                         rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
                             config,
                             task=task,
@@ -5569,17 +5478,32 @@ def _validate_queue_launch_binding(
                                 or rep_queue_id != norm_event_id
                             ):
                                 return False, ""
-                            rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
-                                config,
-                                task=task,
-                                canonical_receipt=canonical_receipt,
-                                replacement=replacement,
-                                event=event,
-                                record=record_map,
+                            rep_actor_ok, rep_role, rep_actor_norm = (
+                                _validated_recovery_replacement_actor_and_role(
+                                    config,
+                                    task=task,
+                                    canonical_receipt=canonical_receipt,
+                                    replacement=replacement,
+                                    event=event,
+                                    record=record_map,
+                                )
                             )
                             if not rep_actor_ok:
                                 return False, ""
-                            if not queue_parent or not worker_retry_parent_matches_recovery_replacement(
+                            workers_map = (
+                                runtime_state.get("workers")
+                                if isinstance(runtime_state, Mapping)
+                                and isinstance(runtime_state.get("workers"), Mapping)
+                                else {}
+                            )
+                            if not queue_parent or not validated_retained_retry_ancestry(
+                                config,
+                                workers_map,
+                                start_parent_run_id=queue_parent,
+                                expected_actor_norm=rep_actor_norm,
+                                expected_role=rep_role,
+                                require_actor=False,
+                            ) or not worker_retry_parent_matches_recovery_replacement(
                                 runtime_state,
                                 receipt_id=receipt_id,
                                 task_id=norm_task_id,
@@ -5587,6 +5511,9 @@ def _validate_queue_launch_binding(
                                 queue_event_id=norm_event_id,
                                 replacement_run_id=rep_run_id,
                                 parent_run_id=queue_parent,
+                                config=config,
+                                expected_actor=rep_actor_norm,
+                                expected_role=rep_role,
                             ):
                                 return False, ""
                         elif not _materialized_recovery_allows_successor_dispatch(
@@ -6887,6 +6814,16 @@ def start_worker_for_request(
             )
             if not ev_actor_ok or ev_actor_norm != req_actor_norm:
                 return False, INCONSISTENT_LAUNCH_BINDING_ERROR, None
+            if _has_unresolved_launch_reservation_for_candidate(
+                state,
+                event_id=norm_qid,
+                task_id=expected_task_id,
+                run_id="",
+                receipt_id=req_receipt or validated_receipt,
+                task_generation=expected_gen,
+                same_run_only=False,
+            ):
+                return False, INCONSISTENT_LAUNCH_BINDING_ERROR, None
 
     agent = agent_config_for(config, request.agent_id)
     adapter_name = delivery_mode_override or str(agent.get("adapter") or "")
@@ -7129,7 +7066,14 @@ def start_worker_for_request(
         q_record.pop("requeued_at", None)
         if recovery_receipt_id:
             q_record["recovery_receipt_id"] = recovery_receipt_id
-            record_recovery_retry_lineage_start(state, q_record, worker_record)
+            record_recovery_retry_lineage_start(
+                state,
+                q_record,
+                worker_record,
+                config=config,
+                expected_actor=req_actor_norm,
+                expected_role=_dispatch_reason_role(request.reason),
+            )
             if expected_gen is not None:
                 proven_root_run_id = resolved_recovery_replacement_root_run_id(
                     state,
@@ -7139,6 +7083,9 @@ def start_worker_for_request(
                     task_generation=expected_gen,
                     queue_event_id=str(queue_event_id),
                     worker=worker_record,
+                    config=config,
+                    expected_actor=req_actor_norm,
+                    expected_role=_dispatch_reason_role(request.reason),
                 )
         elif parent_run_id or DISPATCH_RETRY_LINEAGE_KEY in q_record:
             record_dispatch_retry_lineage_start(state, q_record, worker_record)
@@ -7448,6 +7395,16 @@ def _active_worker_for_queue_reattach(
         config, task.get(resolved_reattach_role)
     ):
         return None
+    if w_parent and not validated_retained_retry_ancestry(
+        config,
+        state.get("workers") if isinstance(state, Mapping) else None,
+        start_parent_run_id=w_parent,
+        expected_actor_norm=ev_actor_norm,
+        expected_role=resolved_reattach_role,
+        forbidden_run_id=active_run_id,
+        require_actor=False,
+    ):
+        return None
     if not _worker_process_identity_fields_valid(active_worker)[0]:
         return None
     raw_worktrees = state.get("worker_worktrees")
@@ -7508,7 +7465,7 @@ def _active_worker_for_queue_reattach(
                 return None
             if rep_run_id and rep_run_id != active_run_id:
                 return None
-            rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+            rep_actor_ok, rep_role, rep_actor_norm = _validated_recovery_replacement_actor_and_role(
                 config,
                 task=task,
                 canonical_receipt=canonical_receipt,
@@ -7527,6 +7484,9 @@ def _active_worker_for_queue_reattach(
                 task_generation=event_gen,
                 queue_event_id=event_id,
                 worker=active_worker,
+                config=config,
+                expected_actor=rep_actor_norm,
+                expected_role=rep_role,
             )
             if not root_run_id or (rep_run_id and rep_run_id != root_run_id):
                 return None
@@ -7551,7 +7511,7 @@ def _active_worker_for_queue_reattach(
                 if intent_receipt_id or event_id == rep_queue_id:
                     if intent_receipt_id != receipt_id or rep_queue_id != event_id:
                         return None
-                    rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                    rep_actor_ok, rep_role, rep_actor_norm = _validated_recovery_replacement_actor_and_role(
                         config,
                         task=task,
                         canonical_receipt=canonical_receipt,
@@ -7570,6 +7530,9 @@ def _active_worker_for_queue_reattach(
                         queue_event_id=event_id,
                         replacement_run_id=rep_run_id,
                         candidate_run_id=active_run_id,
+                        config=config,
+                        expected_actor=rep_actor_norm,
+                        expected_role=rep_role,
                     ):
                         return None
         else:
@@ -7637,6 +7600,23 @@ def process_queue(
             next_retry_at = _parse_iso_utc(str(record.get("next_retry_at") or ""))
             if next_retry_at is not None and next_retry_at > datetime.now(timezone.utc):
                 continue
+        raw_ev_meta = event.get("metadata")
+        ev_meta = raw_ev_meta if isinstance(raw_ev_meta, Mapping) else {}
+        ev_receipt_id = (
+            str(record.get("recovery_receipt_id") or "").strip()
+            or str(event.get("recovery_receipt_id") or "").strip()
+            or str(ev_meta.get("recovery_receipt_id") or "").strip()
+        )
+        if _has_unresolved_launch_reservation_for_candidate(
+            state,
+            event_id=str(event_id),
+            task_id=str(event.get("task_id") or "").strip(),
+            run_id=str(record.get("run_id") or "").strip(),
+            receipt_id=ev_receipt_id,
+            task_generation=event.get("task_generation"),
+            same_run_only=False,
+        ):
+            continue
         if not is_execution_dispatch_reason(str(event.get("reason") or "")):
             record["status"] = "completed"
             record["processed_at"] = utc_now()
@@ -10731,6 +10711,34 @@ def prepare_dispatched_task_status_mutation(
         w_parent = str(raw_w_parent or "").strip()
         if w_parent and lease_run_id and w_parent == lease_run_id:
             return None
+        for container, key in (
+            (event, "run_id"),
+            (event, "worker_run_id"),
+            (event_meta, "run_id"),
+            (event_meta, "worker_run_id"),
+        ):
+            raw_ev_run = container.get(key)
+            if raw_ev_run is not None:
+                if not isinstance(raw_ev_run, str):
+                    return None
+                ev_run = raw_ev_run.strip()
+                if ev_run and lease_run_id and ev_run != lease_run_id:
+                    return None
+        for container, key in (
+            (event, "parent_run_id"),
+            (event, "retry_parent_run_id"),
+            (event, "approval_parent_run_id"),
+            (event_meta, "parent_run_id"),
+            (event_meta, "retry_parent_run_id"),
+            (event_meta, "approval_parent_run_id"),
+        ):
+            raw_ev_parent = container.get(key)
+            if raw_ev_parent is not None:
+                if not isinstance(raw_ev_parent, str):
+                    return None
+                ev_parent = raw_ev_parent.strip()
+                if ev_parent and ev_parent != w_parent:
+                    return None
         if queue_event_id:
             if not validated_worker_nested_bindings(
                 lease_worker,
@@ -10743,6 +10751,25 @@ def prepare_dispatched_task_status_mutation(
             q_events = q_obj.get("events") if isinstance(q_obj, Mapping) else None
             q_rec = q_events.get(queue_event_id) if isinstance(q_events, Mapping) else None
             if isinstance(q_rec, Mapping):
+                q_ok, q_rcpt = validated_queue_intent_binding(
+                    q_rec,
+                    event_id=queue_event_id,
+                    task_id=task_id,
+                    task_generation=current_generation,
+                )
+                if not q_ok:
+                    return None
+                if recovery_receipt_id and q_rcpt and q_rcpt != recovery_receipt_id:
+                    return None
+                if "intent" in q_rec:
+                    ev_q_ok, ev_q_rcpt = validated_queue_intent_binding(
+                        {**dict(q_rec), "intent": event},
+                        event_id=queue_event_id,
+                        task_id=task_id,
+                        task_generation=current_generation,
+                    )
+                    if not ev_q_ok or ev_q_rcpt != q_rcpt:
+                        return None
                 raw_q_retry = q_rec.get("retry_parent_run_id")
                 raw_q_approval = q_rec.get("approval_parent_run_id")
                 if (raw_q_retry is not None and not isinstance(raw_q_retry, str)) or (
@@ -10756,6 +10783,16 @@ def prepare_dispatched_task_status_mutation(
                 q_parent = q_retry or q_approval
                 if w_parent != q_parent:
                     return None
+        if w_parent and not validated_retained_retry_ancestry(
+            config,
+            runtime_state.get("workers"),
+            start_parent_run_id=w_parent,
+            expected_actor_norm=owner_norm,
+            expected_role="owner",
+            forbidden_run_id=lease_run_id,
+            require_actor=False,
+        ):
+            return None
     if (
         lease_run_id
         and isinstance(runtime_state, Mapping)
@@ -10849,6 +10886,9 @@ def prepare_dispatched_task_status_mutation(
                                 queue_event_id=queue_event_id,
                                 replacement_run_id=replacement_run_id,
                                 candidate_run_id=lease_run_id,
+                                config=config,
+                                expected_actor=owner_norm,
+                                expected_role="owner",
                             ):
                                 return None
                         elif queue_event_id and lineage_runtime is not None:
@@ -10860,6 +10900,9 @@ def prepare_dispatched_task_status_mutation(
                                 queue_event_id=queue_event_id,
                                 replacement_run_id=replacement_run_id,
                                 candidate_run_id=lease_run_id,
+                                config=config,
+                                expected_actor=owner_norm,
+                                expected_role="owner",
                             ):
                                 return None
             else:
@@ -13018,7 +13061,8 @@ def _recover_runtime_phase_reservation(
             return None
         reservation_snapshot = deepcopy(reservation)
         intent = reservation_snapshot.get("launch_intent")
-        if not isinstance(intent, Mapping):
+        snapshot_receipt = reservation_snapshot.get("launch_receipt")
+        if intent is None and snapshot_receipt is None:
             # Older/non-launch reservations have no external side effect to
             # adopt. A singleton restart may safely discard that stale token.
             reservations.pop(phase_name, None)
@@ -13026,8 +13070,9 @@ def _recover_runtime_phase_reservation(
                 current["supervisor"].pop("runtime_phase_reservations", None)
             save_runtime_state(config, current)
             cleared_legacy = True
+        elif not isinstance(intent, Mapping) or not intent:
+            return False
         else:
-            snapshot_receipt = reservation_snapshot.get("launch_receipt")
             if snapshot_receipt is not None:
                 snapshot_receipt_worker = (
                     snapshot_receipt.get("worker")
@@ -13390,7 +13435,7 @@ def _recover_runtime_phase_reservation(
             expected_attempt_binding: Mapping[str, Any] | None = None,
             live_attempt_binding: Mapping[str, Any] | None = None,
         ) -> str | None:
-            if q_status != "queued" or q_run_id or q_lease_owner:
+            if q_status not in UNLAUNCHED_RETRY_QUEUE_STATUSES or q_run_id or q_lease_owner:
                 return None
             if (
                 not isinstance(queue_record.get("intent"), Mapping)
@@ -13516,6 +13561,9 @@ def _recover_runtime_phase_reservation(
                     queue_event_id=event_id,
                     replacement_run_id=rep_run_id,
                     parent_run_id=winner_parent_run_id,
+                    config=config,
+                    expected_actor=expected_actor_norm,
+                    expected_role=expected_role,
                 ):
                     return None
                 raw_rec_lineage = queue_record.get(RECOVERY_RETRY_LINEAGE_KEY)
@@ -13569,35 +13617,17 @@ def _recover_runtime_phase_reservation(
                 ):
                     return None
 
-            visited_anc: set[str] = set()
-            cur_anc_id = winner_parent_run_id
-            while cur_anc_id:
-                if cur_anc_id in visited_anc or cur_anc_id == run_id:
-                    return None
-                visited_anc.add(cur_anc_id)
-                anc_worker = workers_map.get(cur_anc_id)
-                if anc_worker is None:
-                    break
-                if not isinstance(anc_worker, Mapping):
-                    return None
-                anc_actor_ok, anc_actor_norm = _validated_worker_logical_actor(
-                    config,
-                    anc_worker,
-                    require_actor=bool(expected_actor_norm),
-                )
-                if not anc_actor_ok or (
-                    expected_actor_norm and anc_actor_norm != expected_actor_norm
-                ):
-                    return None
-                anc_snap = anc_worker.get("request_snapshot")
-                anc_reason = (
-                    str(anc_snap.get("reason") or "").strip()
-                    if isinstance(anc_snap, Mapping)
-                    else ""
-                )
-                if expected_reason and anc_reason and anc_reason != expected_reason:
-                    return None
-                cur_anc_id = str(anc_worker.get("parent_run_id") or "").strip()
+            if not validated_retained_retry_ancestry(
+                config,
+                workers_map,
+                start_parent_run_id=winner_parent_run_id,
+                expected_actor_norm=expected_actor_norm,
+                expected_role=expected_role,
+                expected_reason=expected_reason or "",
+                forbidden_run_id=run_id,
+                require_actor=False,
+            ):
+                return None
 
             return winner_parent_run_id
 
@@ -13624,7 +13654,7 @@ def _recover_runtime_phase_reservation(
                         return False
                 elif live_attempt_binding != dict(expected_attempt_binding):
                     redispatch_revoked = (
-                        q_status == "queued"
+                        q_status in UNLAUNCHED_RETRY_QUEUE_STATUSES
                         and not q_run_id
                         and not q_lease_owner
                         and (
@@ -13664,7 +13694,7 @@ def _recover_runtime_phase_reservation(
                         obsolete_reason = "superseded_by_competing_queue_retry"
                         winning_run_id = proven_retry_winner
             elif (
-                q_status == "queued"
+                q_status in UNLAUNCHED_RETRY_QUEUE_STATUSES
                 and not q_run_id
                 and not q_lease_owner
             ):
@@ -13946,6 +13976,18 @@ def _recover_runtime_phase_reservation(
                         event_id=event_id,
                     ):
                         return False
+            adopted_parent = str(adopted_worker.get("parent_run_id") or "").strip()
+            if adopted_parent and not validated_retained_retry_ancestry(
+                config,
+                workers_map,
+                start_parent_run_id=adopted_parent,
+                expected_actor_norm=expected_actor_norm,
+                expected_role=expected_role,
+                expected_reason=expected_reason,
+                forbidden_run_id=run_id,
+                require_actor=False,
+            ):
+                return False
             allow_post_adoption_sync = (
                 not binding["identity_conflict"]
                 and not binding["receipt_conflict"]
@@ -13978,7 +14020,12 @@ def _recover_runtime_phase_reservation(
             if verified_receipt_id:
                 queue_record["recovery_receipt_id"] = verified_receipt_id
                 lineage_ok = record_recovery_retry_lineage_start(
-                    current, queue_record, persisted_worker
+                    current,
+                    queue_record,
+                    persisted_worker,
+                    config=config,
+                    expected_actor=expected_actor_norm,
+                    expected_role=expected_role,
                 )
                 if not lineage_ok and (
                     expected_reason
@@ -14139,6 +14186,79 @@ def record_reserved_phase_outcome(phase_name: str, *, committed: bool) -> int:
     return streak
 
 
+def _matching_phase_reservation_keys(
+    reservations: Mapping[str, Any] | None,
+    phase_name: str,
+) -> list[str]:
+    if not isinstance(reservations, Mapping):
+        return []
+    prefix = f"{phase_name}:isolated:"
+    keys = [
+        str(k)
+        for k in reservations.keys()
+        if str(k) == phase_name or str(k).startswith(prefix)
+    ]
+    keys.sort(key=lambda k: (0 if k == phase_name else 1, k))
+    return keys
+
+
+def _has_unfenced_runnable_queue_event(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+) -> bool:
+    if not bool(ready_dispatch_settings(config).get("enabled", False)):
+        return False
+    if command_runtime_dispatch_block_reason(state):
+        return False
+    queue_events_map = (
+        (state.get("queue") or {}).get("events")
+        if isinstance(state.get("queue"), Mapping)
+        else None
+    )
+    if not isinstance(queue_events_map, Mapping):
+        return False
+    now = datetime.now(timezone.utc)
+    for event in queue_events(dict(state)):
+        event_id = str(event.get("event_id") or "").strip()
+        if not event_id:
+            continue
+        record = queue_events_map.get(event_id)
+        if not isinstance(record, Mapping):
+            continue
+        rec_status = str(record.get("status") or "").strip()
+        if rec_status in {"completed", "failed"}:
+            continue
+        if (
+            rec_status in {"started", "waiting_approval"}
+            and record.get("lease_owner")
+            and record.get("run_id")
+        ):
+            continue
+        if rec_status == "retry_backoff":
+            next_retry_at = _parse_iso_utc(str(record.get("next_retry_at") or ""))
+            if next_retry_at is not None and next_retry_at > now:
+                continue
+        raw_meta = event.get("metadata")
+        event_meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        receipt_id = (
+            str(record.get("recovery_receipt_id") or "").strip()
+            or str(event.get("recovery_receipt_id") or "").strip()
+            or str(event_meta.get("recovery_receipt_id") or "").strip()
+        )
+        if _has_unresolved_launch_reservation_for_candidate(
+            state,
+            event_id=event_id,
+            task_id=str(event.get("task_id") or "").strip(),
+            run_id=str(record.get("run_id") or "").strip(),
+            receipt_id=receipt_id,
+            task_generation=event.get("task_generation"),
+            same_run_only=False,
+        ):
+            continue
+        return True
+    return False
+
+
 def _run_reserved_runtime_phase(
     config: dict[str, Any],
     phase_name: str,
@@ -14155,38 +14275,95 @@ def _run_reserved_runtime_phase(
     """
 
     reservation_token = new_runtime_id(f"phase-{phase_name}")
-    existing_reservation = False
+    reservation_key = phase_name
+    matching_keys: list[str] = []
     with _measured_runtime_state_lock(config):
         baseline = load_runtime_state(config)
         reservations = baseline.setdefault("supervisor", {}).setdefault(
             "runtime_phase_reservations",
             {},
         )
-        existing_reservation = isinstance(reservations.get(phase_name), dict)
-        if not existing_reservation:
+        matching_keys = _matching_phase_reservation_keys(reservations, phase_name)
+        if not matching_keys:
             reserved = deepcopy(baseline)
             reserved_reservations = reserved.setdefault("supervisor", {}).setdefault(
                 "runtime_phase_reservations",
                 {},
             )
-            reserved_reservations[phase_name] = {
+            reserved_reservations[reservation_key] = {
                 "token": reservation_token,
                 "reserved_at": utc_now(),
             }
             save_runtime_state(config, reserved)
-    if existing_reservation:
-        recovery_result = _recover_runtime_phase_reservation(config, phase_name)
-        if recovery_result is not None:
-            return recovery_result
-        # Recovery proved that the previous token had no external launch to
-        # adopt. Reserve and run a fresh phase now so quota/auth fallback or
-        # reassignment is not delayed for another supervisor cadence.
-        return _run_reserved_runtime_phase(config, phase_name, operation)
+    if matching_keys:
+        for res_key in matching_keys:
+            recovery_result = _recover_runtime_phase_reservation(config, res_key)
+            if recovery_result is True:
+                return True
+        max_isolated = max(
+            4,
+            int(ready_dispatch_settings(config).get("max_dispatches_per_tick", 4) or 4)
+            * 2,
+        )
+        isolated_reserved = False
+        with _measured_runtime_state_lock(config):
+            baseline = load_runtime_state(config)
+            reservations = baseline.setdefault("supervisor", {}).setdefault(
+                "runtime_phase_reservations",
+                {},
+            )
+            remaining_keys = _matching_phase_reservation_keys(
+                reservations, phase_name
+            )
+            if not remaining_keys:
+                reservation_key = phase_name
+                isolated_reserved = True
+            elif (
+                phase_name == "process_queue"
+                and len(remaining_keys) < max_isolated
+                and all(
+                    isinstance(reservations.get(k), Mapping)
+                    and (
+                        reservations[k].get("launch_intent") is None
+                        or isinstance(reservations[k].get("launch_intent"), Mapping)
+                    )
+                    and (
+                        reservations[k].get("launch_receipt") is None
+                        or isinstance(reservations[k].get("launch_receipt"), Mapping)
+                    )
+                    and (
+                        bool(
+                            isinstance(reservations[k].get("launch_intent"), Mapping)
+                            and reservations[k].get("launch_intent")
+                        )
+                        or bool(
+                            isinstance(reservations[k].get("launch_receipt"), Mapping)
+                            and reservations[k].get("launch_receipt")
+                        )
+                    )
+                    for k in remaining_keys
+                )
+                and _has_unfenced_runnable_queue_event(config, baseline)
+            ):
+                reservation_key = f"{phase_name}:isolated:{reservation_token}"
+                isolated_reserved = True
+            if isolated_reserved:
+                reserved = deepcopy(baseline)
+                reserved_reservations = reserved.setdefault(
+                    "supervisor", {}
+                ).setdefault("runtime_phase_reservations", {})
+                reserved_reservations[reservation_key] = {
+                    "token": reservation_token,
+                    "reserved_at": utc_now(),
+                }
+                save_runtime_state(config, reserved)
+        if not isolated_reserved:
+            return False
 
     reserved_digest = _runtime_state_cas_digest(reserved)
     scratch = deepcopy(reserved)
     phase_context = {
-        "phase_name": phase_name,
+        "phase_name": reservation_key,
         "reservation_token": reservation_token,
         "expected_digest": reserved_digest,
     }
@@ -14227,7 +14404,7 @@ def _run_reserved_runtime_phase(
         current = load_runtime_state(config)
         current_reservation = (
             ((current.get("supervisor") or {}).get("runtime_phase_reservations") or {})
-            .get(phase_name, {})
+            .get(reservation_key, {})
         )
         cas_matches = (
             isinstance(current_reservation, Mapping)
@@ -14477,7 +14654,7 @@ def _run_reserved_runtime_phase(
                         scratch.setdefault("supervisor", {})
                         .setdefault("runtime_phase_reservations", {})
                     )
-                    phase_reservations.pop(phase_name, None)
+                    phase_reservations.pop(reservation_key, None)
                     if not phase_reservations:
                         scratch["supervisor"].pop("runtime_phase_reservations", None)
                     save_runtime_state(config, scratch)
@@ -14496,7 +14673,7 @@ def _run_reserved_runtime_phase(
                     current.setdefault("supervisor", {})
                     .setdefault("runtime_phase_reservations", {})
                 )
-                reservations.pop(phase_name, None)
+                reservations.pop(reservation_key, None)
                 if not reservations:
                     current["supervisor"].pop("runtime_phase_reservations", None)
                 save_runtime_state(config, current)
@@ -21744,37 +21921,18 @@ def _match_worker_recovery_backfill_candidate(
                 )
                 return nested_ok
 
-            def _ancestors_match_actor_role_and_process(start_parent_run_id: str) -> bool:
-                visited_anc: set[str] = set()
-                cur_anc_id = str(start_parent_run_id or "").strip()
-                while cur_anc_id:
-                    if cur_anc_id in visited_anc:
-                        return False
-                    visited_anc.add(cur_anc_id)
-                    anc = workers_map.get(cur_anc_id)
-                    if not isinstance(anc, Mapping):
-                        break
-                    anc_actor_ok, anc_actor_norm = _validated_worker_logical_actor(
-                        config,
-                        anc,
-                        require_actor=bool(norm_expected_actor),
-                    )
-                    if not anc_actor_ok:
-                        return False
-                    if norm_expected_actor and anc_actor_norm and anc_actor_norm != norm_expected_actor:
-                        return False
-                    if ev_actor_norm and anc_actor_norm and anc_actor_norm != ev_actor_norm:
-                        return False
-                    anc_snap = anc.get("request_snapshot")
-                    anc_role = _dispatch_reason_role(
-                        anc_snap.get("reason") if isinstance(anc_snap, Mapping) else None
-                    )
-                    if norm_expected_role and anc_role and anc_role != norm_expected_role:
-                        return False
-                    if effective_q_role and anc_role and anc_role != effective_q_role:
-                        return False
-                    cur_anc_id = str(anc.get("parent_run_id") or "").strip()
-                return True
+            def _ancestors_match_actor_role_and_process(
+                start_parent_run_id: str, *, forbidden_run_id: str = ""
+            ) -> bool:
+                return validated_retained_retry_ancestry(
+                    config,
+                    workers_map,
+                    start_parent_run_id=start_parent_run_id,
+                    expected_actor_norm=norm_expected_actor or ev_actor_norm,
+                    expected_role=norm_expected_role or effective_q_role,
+                    forbidden_run_id=forbidden_run_id,
+                    require_actor=False,
+                )
 
             queue_status = str(queue_record.get("status") or "").strip()
             queue_run_id = str(queue_record.get("run_id") or "").strip()
@@ -21806,12 +21964,16 @@ def _match_worker_recovery_backfill_candidate(
                     task_generation=generation,
                     queue_event_id=event_id,
                     worker=worker,
+                    config=config,
+                    expected_actor=norm_expected_actor or ev_actor_norm,
+                    expected_role=norm_expected_role or effective_q_role,
                 )
                 if not root_run_id:
                     continue
                 if root_run_id != queue_run_id:
                     if not _ancestors_match_actor_role_and_process(
-                        str(worker.get("parent_run_id") or "").strip()
+                        str(worker.get("parent_run_id") or "").strip(),
+                        forbidden_run_id=queue_run_id,
                     ):
                         continue
                     if _has_unresolved_launch_reservation_for_candidate(
@@ -21858,6 +22020,9 @@ def _match_worker_recovery_backfill_candidate(
                         task_generation=generation,
                         queue_event_id=event_id,
                         worker=worker,
+                        config=config,
+                        expected_actor=norm_expected_actor or ev_actor_norm,
+                        expected_role=norm_expected_role or effective_q_role,
                     )
                     != raw_run_id
                 ):
@@ -21865,7 +22030,7 @@ def _match_worker_recovery_backfill_candidate(
                 queued_active_matches.append((event_id, raw_run_id))
             elif (
                 allow_queued_adoption
-                and queue_status == "queued"
+                and queue_status in UNLAUNCHED_RETRY_QUEUE_STATUSES
                 and not queue_run_id
                 and not lease_owner
                 and not str(queue_record.get("skip_reason") or "").strip()
@@ -21885,6 +22050,9 @@ def _match_worker_recovery_backfill_candidate(
                     task_generation=generation,
                     queue_event_id=event_id,
                     worker=None,
+                    config=config,
+                    expected_actor=norm_expected_actor or ev_actor_norm,
+                    expected_role=norm_expected_role or effective_q_role,
                 )
                 if not root_run_id:
                     continue
@@ -22408,6 +22576,16 @@ def _collect_pending_dispatched_task_starts(
         w_parent = str(raw_w_parent or "").strip()
         if w_parent != q_parent or (w_parent and w_parent == run_id):
             continue
+        if w_parent and not validated_retained_retry_ancestry(
+            config,
+            workers,
+            start_parent_run_id=w_parent,
+            expected_actor_norm=expected_owner_norm,
+            expected_role="owner",
+            forbidden_run_id=run_id,
+            require_actor=False,
+        ):
+            continue
         req_snap = worker.get("request_snapshot")
         req_snap_map = req_snap if isinstance(req_snap, Mapping) else {}
         req_meta = req_snap_map.get("metadata") if isinstance(req_snap_map.get("metadata"), Mapping) else {}
@@ -22515,6 +22693,9 @@ def _collect_pending_dispatched_task_starts(
                         queue_event_id=event_id,
                         replacement_run_id=replacement_run_id,
                         candidate_run_id=run_id,
+                        config=config,
+                        expected_actor=expected_owner_norm,
+                        expected_role="owner",
                     ):
                         continue
             else:

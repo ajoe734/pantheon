@@ -5488,6 +5488,126 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     ),
                     "run-old",
                 )
+        for transient_status in ("pending", "retry_backoff"):
+            with self.subTest(transient_queued_status=transient_status):
+                rt_tr = copy.deepcopy(rt0)
+                q_tr = rt_tr["queue"]["events"]["evt-1"]
+                rt_tr["workers"]["run-old"]["status"] = "retry_queued"
+                self.assertTrue(
+                    common.record_recovery_retry_lineage_requeue(
+                        rt_tr, q_tr, rt_tr["workers"]["run-old"]
+                    )
+                )
+                q_tr["status"] = transient_status
+                q_tr.pop("run_id", None)
+                q_tr.pop("lease_owner", None)
+                q_tr["retry_parent_run_id"] = "run-old"
+                self.assertEqual(
+                    common.resolved_recovery_replacement_root_run_id(
+                        rt_tr,
+                        queue_record=q_tr,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        worker=None,
+                    ),
+                    "run-old",
+                )
+                rt_tr["workers"].pop("run-old")
+                self.assertEqual(
+                    common.resolved_recovery_replacement_root_run_id(
+                        rt_tr,
+                        queue_record=q_tr,
+                        receipt_id="rcpt-1",
+                        task_id="TASK-1",
+                        task_generation=1,
+                        queue_event_id="evt-1",
+                        worker=None,
+                    ),
+                    "run-old",
+                )
+        # Retained ancestor actor/role mismatch fails closed across root resolver and retry checks.
+        rt_actor = self._base_runtime()
+        rt_actor["queue"]["events"]["evt-1"]["intent"]["reason"] = "owned_ready_dispatch"
+        rt_actor["queue"]["events"]["evt-1"]["intent"]["target_agent"] = "Codex"
+        rt_actor["queue"]["events"]["evt-1"]["intent"]["target_display_name"] = "Codex"
+        for wid in ("run-old", "run-retry-1", "run-retry-2"):
+            rt_actor["workers"][wid]["agent_id"] = "codex1_1"
+            rt_actor["workers"][wid]["logical_agent_id"] = "codex"
+            rt_actor["workers"][wid]["request_snapshot"] = {"reason": "owned_ready_dispatch"}
+        self.assertTrue(
+            common.validated_retained_retry_ancestry(
+                None,
+                rt_actor["workers"],
+                start_parent_run_id="run-retry-1",
+                expected_actor_norm="codex",
+                expected_role="owner",
+                require_actor=True,
+            )
+        )
+        self.assertEqual(
+            common.resolved_recovery_replacement_root_run_id(
+                rt_actor,
+                queue_record=rt_actor["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=rt_actor["workers"]["run-retry-2"],
+            ),
+            "run-old",
+        )
+        rt_bad_actor = copy.deepcopy(rt_actor)
+        rt_bad_actor["workers"]["run-old"]["logical_agent_id"] = "codex2"
+        self.assertFalse(
+            common.validated_retained_retry_ancestry(
+                None,
+                rt_bad_actor["workers"],
+                start_parent_run_id="run-retry-1",
+                expected_actor_norm="codex",
+                expected_role="owner",
+            )
+        )
+        self.assertIsNone(
+            common.resolved_recovery_replacement_root_run_id(
+                rt_bad_actor,
+                queue_record=rt_bad_actor["queue"]["events"]["evt-1"],
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                worker=rt_bad_actor["workers"]["run-retry-2"],
+            )
+        )
+        self.assertFalse(
+            common.worker_run_matches_recovery_replacement(
+                rt_bad_actor,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                candidate_run_id="run-retry-2",
+            )
+        )
+        rt_bad_parent_actor = copy.deepcopy(rt_bad_actor)
+        rt_bad_parent_actor["workers"].pop("run-retry-2")
+        rt_bad_parent_actor["queue"]["events"]["evt-1"]["status"] = "queued"
+        rt_bad_parent_actor["queue"]["events"]["evt-1"].pop("run_id", None)
+        rt_bad_parent_actor["queue"]["events"]["evt-1"].pop("lease_owner", None)
+        rt_bad_parent_actor["queue"]["events"]["evt-1"]["retry_parent_run_id"] = "run-retry-1"
+        self.assertFalse(
+            common.worker_retry_parent_matches_recovery_replacement(
+                rt_bad_parent_actor,
+                receipt_id="rcpt-1",
+                task_id="TASK-1",
+                task_generation=1,
+                queue_event_id="evt-1",
+                replacement_run_id="run-old",
+                parent_run_id="run-retry-1",
+            )
+        )
 
         # Active 1-hop and 2-hop retries (recorded and unrecorded) resolve to run-old.
         rt_2h = self._base_runtime()
@@ -5653,6 +5773,11 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
             ("task_id", "TASK-OTHER"),
             ("queue_event_id", "evt-other"),
             ("recovery_receipt_id", "rcpt-other"),
+            ("run_id", "run-other"),
+            ("worker_run_id", "run-other"),
+            ("parent_run_id", "unrelated-parent"),
+            ("retry_parent_run_id", "unrelated-parent"),
+            ("approval_parent_run_id", "unrelated-parent"),
         ):
             with self.subTest(queue_meta_conflict=key):
                 bad = copy.deepcopy(base_record)
@@ -5663,6 +5788,61 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     ),
                     (False, ""),
                 )
+        for top_key, bad_val in (
+            ("run_id", "run-other"),
+            ("worker_run_id", "run-other"),
+            ("parent_run_id", "unrelated-parent"),
+        ):
+            with self.subTest(queue_intent_top_conflict=top_key):
+                bad = copy.deepcopy(base_record)
+                bad["intent"][top_key] = bad_val
+                self.assertEqual(
+                    common.validated_queue_intent_binding(
+                        bad, event_id="evt-1", task_id="TASK-1", task_generation=1
+                    ),
+                    (False, ""),
+                )
+        # Matching run/parent copies and unlaunched pending/retry_backoff records validate cleanly.
+        matched_record = copy.deepcopy(base_record)
+        matched_record["retry_parent_run_id"] = "run-old"
+        matched_record["intent"]["run_id"] = "run-retry-2"
+        matched_record["intent"]["parent_run_id"] = "run-old"
+        matched_record["intent"]["metadata"]["run_id"] = "run-retry-2"
+        matched_record["intent"]["metadata"]["parent_run_id"] = "run-old"
+        self.assertEqual(
+            common.validated_queue_intent_binding(
+                matched_record, event_id="evt-1", task_id="TASK-1", task_generation=1
+            ),
+            (True, "rcpt-1"),
+        )
+        unlaunched_record = {
+            "status": "pending",
+            "recovery_receipt_id": "rcpt-1",
+            "retry_parent_run_id": "run-old",
+            "intent": copy.deepcopy(base_record["intent"]),
+        }
+        self.assertEqual(
+            common.validated_queue_intent_binding(
+                unlaunched_record, event_id="evt-1", task_id="TASK-1", task_generation=1
+            ),
+            (True, "rcpt-1"),
+        )
+        unlaunched_bad_run = copy.deepcopy(unlaunched_record)
+        unlaunched_bad_run["intent"]["metadata"]["run_id"] = "run-other"
+        self.assertEqual(
+            common.validated_queue_intent_binding(
+                unlaunched_bad_run, event_id="evt-1", task_id="TASK-1", task_generation=1
+            ),
+            (False, ""),
+        )
+        unlaunched_bad_parent = copy.deepcopy(unlaunched_record)
+        unlaunched_bad_parent["intent"]["metadata"]["parent_run_id"] = "unrelated-parent"
+        self.assertEqual(
+            common.validated_queue_intent_binding(
+                unlaunched_bad_parent, event_id="evt-1", task_id="TASK-1", task_generation=1
+            ),
+            (False, ""),
+        )
         with self.subTest(queue_record_receipt_without_intent_receipt=True):
             bad_record_receipt = copy.deepcopy(base_record)
             bad_record_receipt["recovery_receipt_id"] = "rcpt-other"

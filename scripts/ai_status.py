@@ -223,6 +223,7 @@ from common import (
     validate_status_command_runtime,
     validated_activity_event_digests_unlocked,
     validated_queue_intent_binding,
+    validated_retained_retry_ancestry,
     validated_worker_nested_bindings,
     worker_process_generation_id,
     worker_run_matches_recovery_replacement,
@@ -11903,6 +11904,19 @@ def _validate_supervisor_dispatch_batch_authority(
                 f"Supervisor dispatch batch parent binding mismatch for {task_id}: "
                 f"{w_parent!r} != {q_parent!r}"
             )
+        if w_parent and not validated_retained_retry_ancestry(
+            config,
+            workers,
+            start_parent_run_id=w_parent,
+            expected_actor_norm=actor_norm,
+            expected_role="owner",
+            forbidden_run_id=expected_run_id,
+            require_actor=False,
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch invalid retained retry ancestry for {task_id}: "
+                f"{w_parent!r}"
+            )
 
         intent = queue_record.get("intent")
         if not isinstance(intent, Mapping):
@@ -12152,6 +12166,9 @@ def _validate_supervisor_dispatch_batch_authority(
                             queue_event_id=queue_event_id,
                             replacement_run_id=replacement_run_id,
                             candidate_run_id=expected_run_id,
+                            config=config,
+                            expected_actor=actor_norm,
+                            expected_role="owner",
                         )
                     ):
                         raise RuntimeError(
@@ -12166,6 +12183,9 @@ def _validate_supervisor_dispatch_batch_authority(
                     queue_event_id=queue_event_id,
                     replacement_run_id=replacement_run_id,
                     candidate_run_id=expected_run_id,
+                    config=config,
+                    expected_actor=actor_norm,
+                    expected_role="owner",
                 ):
                     raise RuntimeError(
                         f"Supervisor dispatch batch invalid recovery root state for {task_id}: "

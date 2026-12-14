@@ -3349,6 +3349,12 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
         def _mut_worker_snap_meta_receipt(rt):
             rt["workers"]["run-one"]["request_snapshot"]["metadata"]["recovery_receipt_id"] = "rcpt-other"
 
+        def _mut_intent_meta_run_id(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["metadata"]["run_id"] = "run-other"
+
+        def _mut_intent_parent_run_id(rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["parent_run_id"] = "unrelated-parent"
+
         for label, mutator in (
             ("intent_meta_task_generation", _mut_intent_meta_gen),
             ("intent_meta_task_id", _mut_intent_meta_task),
@@ -3357,6 +3363,8 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
             ("intent_queue_event_id", _mut_intent_queue_event_id),
             ("worker_snapshot_meta_generation", _mut_worker_snap_meta_gen),
             ("worker_snapshot_meta_receipt", _mut_worker_snap_meta_receipt),
+            ("intent_meta_run_id", _mut_intent_meta_run_id),
+            ("intent_parent_run_id", _mut_intent_parent_run_id),
         ):
             with self.subTest(conflict=label):
                 st, mutation, rt = _base_fixture()
@@ -3369,6 +3377,82 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                     ai_status.run_supervisor_dispatch_batch(
                         st, [mutation], commands=commands, runtime_snapshot=rt, config={}
                     )
+
+        # Retained retry ancestor actor mismatch rejects BATCH-ONE while preserving BATCH-TWO,
+        # and repairing restores BATCH-ONE commit.
+        st_anc, mut_one, rt_anc = _base_fixture()
+        rt_anc["workers"]["run-old"] = {
+            "run_id": "run-old",
+            "task_id": "BATCH-ONE",
+            "task_generation": 1,
+            "agent_id": "codex",
+            "logical_agent_id": "codex2",
+            "queue_event_id": "evt-one",
+            "status": "retry_queued",
+            "recovery_receipt_id": "rcpt-one",
+            "request_snapshot": {"reason": "owned_ready_dispatch"},
+        }
+        rt_anc["workers"]["run-r1"] = {
+            "run_id": "run-r1",
+            "task_id": "BATCH-ONE",
+            "task_generation": 1,
+            "agent_id": "codex",
+            "logical_agent_id": "codex",
+            "queue_event_id": "evt-one",
+            "status": "running",
+            "lease_expires_at": future_iso,
+            "recovery_receipt_id": "rcpt-one",
+            "parent_run_id": "run-old",
+            "request_snapshot": {"reason": "owned_ready_dispatch"},
+        }
+        rt_anc["workers"]["run-two"] = {
+            "run_id": "run-two",
+            "task_id": "BATCH-TWO",
+            "task_generation": 1,
+            "agent_id": "codex2",
+            "logical_agent_id": "codex2",
+            "queue_event_id": "evt-two",
+            "status": "running",
+            "lease_expires_at": future_iso,
+        }
+        rt_anc["queue"]["events"]["evt-one"]["run_id"] = "run-r1"
+        rt_anc["queue"]["events"]["evt-one"]["lease_owner"] = "run-r1"
+        rt_anc["queue"]["events"]["evt-one"]["retry_parent_run_id"] = "run-old"
+        rt_anc["queue"]["events"]["evt-two"] = {
+            "status": "started",
+            "run_id": "run-two",
+            "lease_owner": "run-two",
+            "lease_expires_at": future_iso,
+            "intent": {
+                "event_id": "evt-two",
+                "queue_event_id": "evt-two",
+                "task_id": "BATCH-TWO",
+                "task_generation": 1,
+                "target_agent": "Codex2",
+                "target_display_name": "Codex2",
+            },
+        }
+        st_anc[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["worker_run_id"] = "run-old"
+        mut_one_retry = {**mut_one, "run_id": "run-r1"}
+        mut_two = {**self.mutations[1], "queue_event_id": "evt-two", "task_generation": 1}
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            with self.assertRaises(RuntimeError):
+                ai_status.run_supervisor_dispatch_batch(
+                    st_anc, [mut_one_retry], commands=commands, runtime_snapshot=rt_anc, config={}
+                )
+            ai_status.run_supervisor_dispatch_batch(
+                st_anc, [mut_two], commands=commands, runtime_snapshot=rt_anc, config={}
+            )
+            self.assertEqual(ai_status.get_task(st_anc, "BATCH-ONE")["status"], "todo")
+            self.assertEqual(ai_status.get_task(st_anc, "BATCH-TWO")["status"], "in_progress")
+            rt_anc["workers"]["run-old"]["logical_agent_id"] = "codex"
+            ai_status.run_supervisor_dispatch_batch(
+                st_anc, [mut_one_retry], commands=commands, runtime_snapshot=rt_anc, config={}
+            )
+            self.assertEqual(ai_status.get_task(st_anc, "BATCH-ONE")["status"], "in_progress")
 
         # Valid metadata-only intent recovery receipt is accepted.
         st_ok, mutation_ok, rt_ok = _base_fixture()
