@@ -7290,15 +7290,35 @@ def _active_worker_for_queue_reattach(
     if not ev_actor_ok or not w_actor_ok or ev_actor_norm != w_actor_norm:
         return None
     ev_role = _dispatch_reason_role(event.get("reason"))
+    rec_role = _dispatch_reason_role(record.get("reason"))
+    if ev_role and rec_role and ev_role != rec_role:
+        return None
     w_req_snap = active_worker.get("request_snapshot")
     w_reason = w_req_snap.get("reason") if isinstance(w_req_snap, Mapping) else None
     w_role = _dispatch_reason_role(w_reason)
     if ev_role and w_role and ev_role != w_role:
         return None
-    resolved_reattach_role = ev_role or w_role
+    if rec_role and w_role and rec_role != w_role:
+        return None
+    resolved_reattach_role = ev_role or rec_role or w_role
     if resolved_reattach_role and ev_actor_norm != _normalized_logical_actor(
         config, task.get(resolved_reattach_role)
     ):
+        return None
+    if not _worker_process_identity_fields_valid(active_worker)[0]:
+        return None
+    raw_worktrees = state.get("worker_worktrees")
+    live_leases = (
+        raw_worktrees.get("leases")
+        if isinstance(raw_worktrees, Mapping)
+        and isinstance(raw_worktrees.get("leases"), Mapping)
+        else None
+    )
+    if not _validated_worker_workspace_consistency(
+        active_worker,
+        live_leases=live_leases,
+        task_id=event_task_id,
+    )[0]:
         return None
     if task.get("review_decision_intent") not in (None, {}, []):
         target_agent = str(
@@ -10973,24 +10993,45 @@ def _validated_prepared_workspace_lease(
         return None
 
     raw_snapshot = worker_or_meta.get("request_snapshot")
-    snapshot_meta = (
+    if raw_snapshot is not None and not isinstance(raw_snapshot, Mapping):
+        return None
+    raw_snapshot_meta = (
         raw_snapshot.get("metadata")
         if isinstance(raw_snapshot, Mapping)
-        and isinstance(raw_snapshot.get("metadata"), Mapping)
-        else {}
+        else None
     )
+    if raw_snapshot_meta is not None and not isinstance(raw_snapshot_meta, Mapping):
+        return None
+    snapshot_meta = raw_snapshot_meta if isinstance(raw_snapshot_meta, Mapping) else {}
     raw_worker_meta = worker_or_meta.get("metadata")
+    if raw_worker_meta is not None and not isinstance(raw_worker_meta, Mapping):
+        return None
     worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
     intent_map = intent_meta if isinstance(intent_meta, Mapping) else {}
+    containers = (worker_or_meta, worker_meta, snapshot_meta, intent_map)
 
-    def _meta_val(key: str) -> Any:
-        for container in (worker_or_meta, worker_meta, snapshot_meta, intent_map):
-            val = container.get(key)
-            if val not in (None, ""):
-                return val
+    def _collect_str_values(key: str, *, allow_blank: bool = True) -> tuple[bool, list[str]]:
+        values: list[str] = []
+        for container in containers:
+            if key not in container:
+                continue
+            raw_val = container.get(key)
+            if raw_val is None:
+                continue
+            if not isinstance(raw_val, str):
+                return False, []
+            stripped = raw_val.strip()
+            if not stripped:
+                if not allow_blank:
+                    return False, []
+                continue
+            values.append(stripped)
+        return True, values
+
+    ws_tid_ok, ws_tid_vals = _collect_str_values("workspace_task_id")
+    if not ws_tid_ok or len(set(ws_tid_vals)) > 1:
         return None
-
-    expected_lease_key = str(_meta_val("workspace_task_id") or norm_task_id).strip()
+    expected_lease_key = ws_tid_vals[0] if ws_tid_vals else norm_task_id
     norm_key = str(lease_key or "").strip()
     if not norm_key or norm_key != expected_lease_key:
         return None
@@ -11008,34 +11049,19 @@ def _validated_prepared_workspace_lease(
         expected_status_root = config_path(dict(config), "status_file").parent.resolve()
         if lease_status_root != expected_status_root:
             return None
-    raw_worker_status_root = _meta_val("status_root")
-    if raw_worker_status_root not in (None, ""):
-        worker_status_root = _strict_workspace_lease_path(raw_worker_status_root)
-        if worker_status_root is None or worker_status_root != lease_status_root:
-            return None
-    raw_intent_status_root = intent_map.get("status_root")
-    if raw_intent_status_root not in (None, ""):
-        intent_status_root = _strict_workspace_lease_path(raw_intent_status_root)
-        if intent_status_root is None or intent_status_root != lease_status_root:
+    sr_ok, sr_vals = _collect_str_values("status_root", allow_blank=False)
+    if not sr_ok:
+        return None
+    for raw_sr in sr_vals:
+        resolved_sr = _strict_workspace_lease_path(raw_sr)
+        if resolved_sr is None or resolved_sr != lease_status_root:
             return None
 
     lease_repo_id = str(lease.get("repository_id") or "").strip()
-    worker_repo_id = str(
-        next(
-            (
-                c.get("workspace_repository_id")
-                for c in (worker_or_meta, worker_meta, snapshot_meta)
-                if c.get("workspace_repository_id") not in (None, "")
-            ),
-            "",
-        )
-    ).strip()
-    intent_repo_id = str(intent_map.get("workspace_repository_id") or "").strip()
-    if not lease_repo_id or not (worker_repo_id or intent_repo_id):
+    repo_ok, repo_vals = _collect_str_values("workspace_repository_id")
+    if not repo_ok or not lease_repo_id or not repo_vals or len(set(repo_vals)) > 1:
         return None
-    if worker_repo_id and lease_repo_id != worker_repo_id:
-        return None
-    if intent_repo_id and lease_repo_id != intent_repo_id:
+    if repo_vals[0] != lease_repo_id:
         return None
 
     lease_path = _strict_workspace_lease_path(lease.get("path"))
@@ -11043,20 +11069,19 @@ def _validated_prepared_workspace_lease(
         return None
     if require_dir_exists and not lease_path.is_dir():
         return None
-    raw_worker_path = _meta_val("workspace_path")
-    if raw_worker_path not in (None, ""):
-        worker_path = _strict_workspace_lease_path(raw_worker_path)
-        if worker_path is None or worker_path != lease_path:
-            return None
-    raw_intent_path = intent_map.get("workspace_path")
-    if raw_intent_path not in (None, ""):
-        intent_path = _strict_workspace_lease_path(raw_intent_path)
-        if intent_path is None or intent_path != lease_path:
+    path_ok, path_vals = _collect_str_values("workspace_path", allow_blank=False)
+    if not path_ok:
+        return None
+    for raw_p in path_vals:
+        resolved_p = _strict_workspace_lease_path(raw_p)
+        if resolved_p is None or resolved_p != lease_path:
             return None
 
     lease_branch = str(lease.get("branch") or "").strip()
-    worker_branch = str(_meta_val("workspace_branch") or "").strip()
-    if lease_branch and worker_branch and lease_branch != worker_branch:
+    branch_ok, branch_vals = _collect_str_values("workspace_branch")
+    if not branch_ok or len(set(branch_vals)) > 1:
+        return None
+    if lease_branch and branch_vals and branch_vals[0] != lease_branch:
         return None
 
     raw_lease_source = lease.get("source_root")
@@ -11067,19 +11092,28 @@ def _validated_prepared_workspace_lease(
     )
     if raw_lease_source not in (None, "") and lease_source_root is None:
         return None
-    raw_worker_source = _meta_val("workspace_source_root")
-    if raw_worker_source not in (None, ""):
-        worker_source_root = _strict_workspace_lease_path(raw_worker_source)
-        if worker_source_root is None or (
-            lease_source_root is not None and worker_source_root != lease_source_root
-        ):
+    src_ok, src_vals = _collect_str_values("workspace_source_root")
+    if not src_ok:
+        return None
+    resolved_srcs: set[Path] = set()
+    for raw_src in src_vals:
+        resolved_src = _strict_workspace_lease_path(raw_src)
+        if resolved_src is None:
             return None
+        if lease_source_root is not None and resolved_src != lease_source_root:
+            return None
+        resolved_srcs.add(resolved_src)
+    if len(resolved_srcs) > 1:
+        return None
 
     lease_qid = str(lease.get("last_queue_event_id") or "").strip()
     if lease_qid and norm_event_id and lease_qid != norm_event_id:
         return None
 
-    workspace_mode = str(_meta_val("workspace_mode") or "").strip()
+    mode_ok, mode_vals = _collect_str_values("workspace_mode")
+    if not mode_ok or len(set(mode_vals)) > 1:
+        return None
+    workspace_mode = mode_vals[0] if mode_vals else ""
     if workspace_mode == "isolated_worktree":
         if lease_path == lease_status_root:
             return None
@@ -12274,6 +12308,425 @@ def _launch_binding_matches_identity(
     return True
 
 
+def _worker_process_identity_fields_valid(
+    worker: Mapping[str, Any],
+) -> tuple[bool, int | None, int | None, str]:
+    """Validate process identity fields on a worker record without rejecting omitted generation."""
+
+    raw_pid = worker.get("pid")
+    pid: int | None = None
+    if raw_pid is not None:
+        pid = _strict_positive_int(raw_pid)
+        if pid is None:
+            return False, None, None, ""
+
+    raw_ticks = worker.get("pid_start_ticks")
+    ticks: int | None = None
+    if raw_ticks is not None:
+        ticks = _strict_positive_int(raw_ticks)
+        if ticks is None or pid is None:
+            return False, None, None, ""
+
+    raw_gen = worker.get("process_generation")
+    proc_gen = ""
+    if raw_gen is not None:
+        if not isinstance(raw_gen, str):
+            return False, None, None, ""
+        proc_gen = raw_gen.strip()
+        if proc_gen and worker_process_identity(worker) is None:
+            return False, None, None, ""
+
+    return True, pid, ticks, proc_gen
+
+
+def _validated_worker_workspace_consistency(
+    worker: Mapping[str, Any],
+    *,
+    live_leases: Mapping[str, Any] | None = None,
+    task_id: str = "",
+) -> tuple[bool, Path | None]:
+    """Verify cross-copy workspace_path agreement on a worker and against any active lease."""
+
+    raw_meta = worker.get("metadata")
+    if raw_meta is not None and not isinstance(raw_meta, Mapping):
+        return False, None
+    worker_meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+    raw_snap = worker.get("request_snapshot")
+    if raw_snap is not None and not isinstance(raw_snap, Mapping):
+        return False, None
+    raw_snap_meta = raw_snap.get("metadata") if isinstance(raw_snap, Mapping) else None
+    if raw_snap_meta is not None and not isinstance(raw_snap_meta, Mapping):
+        return False, None
+    snap_meta = raw_snap_meta if isinstance(raw_snap_meta, Mapping) else {}
+
+    paths: set[Path] = set()
+    ws_task_ids: set[str] = set()
+    for container in (worker, worker_meta, snap_meta):
+        if "workspace_path" in container and container.get("workspace_path") is not None:
+            raw_ws = container.get("workspace_path")
+            if not isinstance(raw_ws, str) or not raw_ws.strip():
+                return False, None
+            resolved = _strict_workspace_lease_path(raw_ws)
+            if resolved is None:
+                return False, None
+            paths.add(resolved)
+        if "workspace_task_id" in container and container.get("workspace_task_id") is not None:
+            raw_ws_tid = container.get("workspace_task_id")
+            if not isinstance(raw_ws_tid, str):
+                return False, None
+            stripped_tid = raw_ws_tid.strip()
+            if stripped_tid:
+                ws_task_ids.add(stripped_tid)
+    if len(paths) > 1 or len(ws_task_ids) > 1:
+        return False, None
+    resolved_path = next(iter(paths)) if paths else None
+    if resolved_path is not None and isinstance(live_leases, Mapping):
+        ws_key = next(iter(ws_task_ids), "") or str(task_id or worker.get("task_id") or "").strip()
+        if ws_key and ws_key in live_leases:
+            lease_entry = live_leases.get(ws_key)
+            if not isinstance(lease_entry, Mapping):
+                return False, None
+            lease_path = _strict_workspace_lease_path(lease_entry.get("path"))
+            if lease_path is None or lease_path != resolved_path:
+                return False, None
+    return True, resolved_path
+
+
+def _validated_launch_recovery_actor_and_role(
+    config: Mapping[str, Any],
+    *,
+    intent: Mapping[str, Any],
+    adopted_worker: Mapping[str, Any],
+    queue_record: Mapping[str, Any],
+) -> tuple[bool, str, str, str]:
+    """Validate actor and reason/role consistency across queue, launch intent, and adopted worker."""
+
+    q_intent = queue_record.get("intent")
+    if q_intent is not None and not isinstance(q_intent, Mapping):
+        return False, "", "", ""
+    intent_event = intent.get("event")
+    if intent_event is not None and not isinstance(intent_event, Mapping):
+        return False, "", "", ""
+    intent_snap = intent.get("request_snapshot")
+    if intent_snap is not None and not isinstance(intent_snap, Mapping):
+        return False, "", "", ""
+    worker_snap = adopted_worker.get("request_snapshot")
+    if worker_snap is not None and not isinstance(worker_snap, Mapping):
+        return False, "", "", ""
+
+    q_actor_ok, q_actor_norm = _validated_event_logical_actor(
+        config,
+        q_intent if isinstance(q_intent, Mapping) else None,
+        record=queue_record,
+        require_actor=False,
+    )
+    i_actor_ok, i_actor_norm = _validated_worker_logical_actor(
+        config,
+        intent,
+        require_actor=False,
+    )
+    ie_actor_ok, ie_actor_norm = _validated_event_logical_actor(
+        config,
+        intent_event if isinstance(intent_event, Mapping) else None,
+        require_actor=False,
+    )
+    w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+        config,
+        adopted_worker,
+        require_actor=False,
+    )
+    if not (q_actor_ok and i_actor_ok and ie_actor_ok and w_actor_ok):
+        return False, "", "", ""
+    actors = {a for a in (q_actor_norm, i_actor_norm, ie_actor_norm, w_actor_norm) if a}
+    if len(actors) > 1:
+        return False, "", "", ""
+    expected_actor_norm = next(iter(actors), "")
+
+    reason_sources = (
+        queue_record.get("reason"),
+        q_intent.get("reason") if isinstance(q_intent, Mapping) else None,
+        intent_event.get("reason") if isinstance(intent_event, Mapping) else None,
+        intent_snap.get("reason") if isinstance(intent_snap, Mapping) else None,
+        worker_snap.get("reason") if isinstance(worker_snap, Mapping) else None,
+    )
+    reasons: set[str] = set()
+    roles: set[str] = set()
+    for raw_reason in reason_sources:
+        if raw_reason is None:
+            continue
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            return False, "", "", ""
+        norm_reason = raw_reason.strip()
+        reasons.add(norm_reason)
+        role = _dispatch_reason_role(norm_reason)
+        if role:
+            roles.add(role)
+        elif is_execution_dispatch_reason(norm_reason):
+            return False, "", "", ""
+    if len(reasons) > 1 or len(roles) > 1:
+        return False, "", "", ""
+    return (
+        True,
+        expected_actor_norm,
+        next(iter(roles), ""),
+        next(iter(reasons), ""),
+    )
+
+
+def _retained_worker_matches_launch_proof(
+    config: Mapping[str, Any],
+    *,
+    existing_self: Mapping[str, Any],
+    adopted_worker: Mapping[str, Any],
+    adopted_marker: Mapping[str, Any] | None,
+    adopted_from_marker: bool,
+    expected_actor_norm: str,
+    expected_role: str,
+    expected_reason: str,
+) -> bool:
+    """Validate an already-persisted workers[run_id] row before retention during adoption."""
+
+    adopted_id_ok, proof_pid, proof_ticks, proof_proc_gen = _worker_process_identity_fields_valid(
+        adopted_worker
+    )
+    existing_id_ok, existing_pid, existing_ticks, existing_proc_gen = (
+        _worker_process_identity_fields_valid(existing_self)
+    )
+    if not adopted_id_ok or not existing_id_ok:
+        return False
+    if (
+        adopted_from_marker
+        and proof_pid is None
+        and isinstance(adopted_marker, Mapping)
+        and adopted_marker.get("pid") is not None
+    ):
+        proof_pid = _strict_positive_int(adopted_marker.get("pid"))
+        if proof_ticks is None and adopted_marker.get("pid_start_ticks") is not None:
+            proof_ticks = _strict_positive_int(adopted_marker.get("pid_start_ticks"))
+    if existing_pid != proof_pid or existing_ticks != proof_ticks:
+        return False
+    if existing_proc_gen != proof_proc_gen:
+        return False
+
+    ex_actor_ok, ex_actor_norm = _validated_worker_logical_actor(
+        config,
+        existing_self,
+        require_actor=bool(expected_actor_norm),
+    )
+    if not ex_actor_ok:
+        return False
+    if expected_actor_norm and ex_actor_norm != expected_actor_norm:
+        return False
+
+    raw_snap = existing_self.get("request_snapshot")
+    if raw_snap is not None and not isinstance(raw_snap, Mapping):
+        return False
+    raw_reason = raw_snap.get("reason") if isinstance(raw_snap, Mapping) else None
+    ex_reason = ""
+    ex_role = ""
+    if raw_reason is not None:
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            return False
+        ex_reason = raw_reason.strip()
+        ex_role = _dispatch_reason_role(ex_reason)
+        if not ex_role and is_execution_dispatch_reason(ex_reason):
+            return False
+    if expected_reason and ex_reason != expected_reason:
+        return False
+    if expected_role and ex_role != expected_role:
+        return False
+
+    if not _validated_worker_workspace_consistency(adopted_worker)[0]:
+        return False
+    if not _validated_worker_workspace_consistency(existing_self)[0]:
+        return False
+
+    def _worker_containers(w: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
+        w_meta = w.get("metadata") if isinstance(w.get("metadata"), Mapping) else {}
+        w_snap = w.get("request_snapshot") if isinstance(w.get("request_snapshot"), Mapping) else {}
+        w_snap_meta = (
+            w_snap.get("metadata") if isinstance(w_snap.get("metadata"), Mapping) else {}
+        )
+        return w, w_meta, w_snap_meta
+
+    adopted_containers = _worker_containers(adopted_worker)
+    existing_containers = _worker_containers(existing_self)
+
+    for path_key in ("workspace_path", "status_root", "workspace_source_root"):
+        adopted_paths: set[Path] = set()
+        for container in adopted_containers:
+            raw_val = container.get(path_key)
+            if raw_val not in (None, ""):
+                resolved = _strict_workspace_lease_path(raw_val)
+                if resolved is None:
+                    return False
+                adopted_paths.add(resolved)
+        if len(adopted_paths) > 1:
+            return False
+        existing_paths: set[Path] = set()
+        for container in existing_containers:
+            if path_key in container and container.get(path_key) is not None:
+                raw_val = container.get(path_key)
+                if not isinstance(raw_val, str) or (
+                    not raw_val.strip() and path_key == "workspace_path"
+                ):
+                    return False
+                if raw_val.strip():
+                    resolved = _strict_workspace_lease_path(raw_val)
+                    if resolved is None:
+                        return False
+                    existing_paths.add(resolved)
+        if len(existing_paths) > 1:
+            return False
+        if adopted_paths:
+            if existing_paths and existing_paths != adopted_paths:
+                return False
+            if adopted_worker.get(path_key) not in (None, ""):
+                top_ex = existing_self.get(path_key)
+                if not isinstance(top_ex, str) or not top_ex.strip():
+                    return False
+                if _strict_workspace_lease_path(top_ex) != next(iter(adopted_paths)):
+                    return False
+
+    for str_key in (
+        "workspace_mode",
+        "workspace_branch",
+        "workspace_repository_id",
+        "workspace_base_ref",
+        "workspace_task_id",
+    ):
+        adopted_vals: set[str] = set()
+        for container in adopted_containers:
+            raw_val = container.get(str_key)
+            if raw_val not in (None, ""):
+                if not isinstance(raw_val, str):
+                    return False
+                adopted_vals.add(raw_val.strip())
+        if len(adopted_vals) > 1:
+            return False
+        existing_vals: set[str] = set()
+        for container in existing_containers:
+            if str_key in container and container.get(str_key) is not None:
+                raw_val = container.get(str_key)
+                if not isinstance(raw_val, str):
+                    return False
+                if raw_val.strip():
+                    existing_vals.add(raw_val.strip())
+        if len(existing_vals) > 1:
+            return False
+        if adopted_vals and existing_vals and existing_vals != adopted_vals:
+            return False
+        if adopted_worker.get(str_key) not in (None, ""):
+            top_ex = existing_self.get(str_key)
+            if not isinstance(top_ex, str) or top_ex.strip() != str(adopted_worker.get(str_key)).strip():
+                return False
+
+    if (
+        str(existing_self.get("parent_run_id") or "").strip()
+        != str(adopted_worker.get("parent_run_id") or "").strip()
+    ):
+        return False
+    return True
+
+
+def _has_unresolved_launch_reservation_for_candidate(
+    state: Mapping[str, Any],
+    *,
+    event_id: str,
+    task_id: str,
+    run_id: str,
+    receipt_id: str,
+) -> bool:
+    """Return True when an unresolved launch reservation covers or conflicts with this candidate."""
+
+    raw_sup = state.get("supervisor")
+    if raw_sup is not None and not isinstance(raw_sup, Mapping):
+        return True
+    if not isinstance(raw_sup, Mapping):
+        return False
+    raw_reservations = raw_sup.get("runtime_phase_reservations")
+    if raw_reservations is not None and not isinstance(raw_reservations, Mapping):
+        return True
+    if not isinstance(raw_reservations, Mapping):
+        return False
+
+    for reservation in raw_reservations.values():
+        if not isinstance(reservation, Mapping):
+            return True
+        launch_intent = reservation.get("launch_intent")
+        launch_receipt = reservation.get("launch_receipt")
+        if launch_intent is None and launch_receipt is None:
+            continue
+        if launch_intent is not None and not isinstance(launch_intent, Mapping):
+            return True
+        if launch_receipt is not None and not isinstance(launch_receipt, Mapping):
+            return True
+
+        task_ids: set[str] = set()
+        event_ids: set[str] = set()
+        run_ids: set[str] = set()
+        receipt_ids: set[str] = set()
+
+        def _collect_ids(mapping: Mapping[str, Any]) -> None:
+            tid = str(mapping.get("task_id") or "").strip()
+            if tid:
+                task_ids.add(tid)
+            for qk in ("queue_event_id", "event_id"):
+                qid = str(mapping.get(qk) or "").strip()
+                if qid:
+                    event_ids.add(qid)
+            rid = str(mapping.get("run_id") or "").strip()
+            if rid:
+                run_ids.add(rid)
+            rcpt = str(mapping.get("recovery_receipt_id") or "").strip()
+            if rcpt:
+                receipt_ids.add(rcpt)
+
+        if isinstance(launch_intent, Mapping):
+            _collect_ids(launch_intent)
+            for sub_key in ("event", "request_snapshot"):
+                sub = launch_intent.get(sub_key)
+                if sub is not None and not isinstance(sub, Mapping):
+                    return True
+                if isinstance(sub, Mapping):
+                    _collect_ids(sub)
+                    sub_meta = sub.get("metadata")
+                    if sub_meta is not None and not isinstance(sub_meta, Mapping):
+                        return True
+                    if isinstance(sub_meta, Mapping):
+                        _collect_ids(sub_meta)
+
+        if isinstance(launch_receipt, Mapping):
+            rec_worker = launch_receipt.get("worker")
+            if rec_worker is not None and not isinstance(rec_worker, Mapping):
+                return True
+            if isinstance(rec_worker, Mapping):
+                _collect_ids(rec_worker)
+                for sub_key in ("metadata", "request_snapshot"):
+                    sub = rec_worker.get(sub_key)
+                    if sub is not None and not isinstance(sub, Mapping):
+                        return True
+                    if isinstance(sub, Mapping):
+                        _collect_ids(sub)
+                        if sub_key == "request_snapshot":
+                            sub_meta = sub.get("metadata")
+                            if sub_meta is not None and not isinstance(sub_meta, Mapping):
+                                return True
+                            if isinstance(sub_meta, Mapping):
+                                _collect_ids(sub_meta)
+
+        if not (task_ids or event_ids or run_ids or receipt_ids):
+            return True
+        if (
+            (event_id and event_id in event_ids)
+            or (task_id and task_id in task_ids)
+            or (run_id and run_id in run_ids)
+            or (receipt_id and receipt_id in receipt_ids)
+        ):
+            return True
+    return False
+
+
 def _recover_runtime_phase_reservation(
     config: dict[str, Any],
     phase_name: str,
@@ -12508,23 +12961,16 @@ def _recover_runtime_phase_reservation(
             )
             if not q_ok:
                 return False
-            ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+        actor_role_ok, expected_actor_norm, expected_role, expected_reason = (
+            _validated_launch_recovery_actor_and_role(
                 config,
-                queue_record["intent"],
-                record=queue_record,
-                require_actor=False,
+                intent=intent,
+                adopted_worker=adopted_worker,
+                queue_record=queue_record,
             )
-            w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
-                config,
-                adopted_worker,
-                require_actor=False,
-            )
-            if (
-                not ev_actor_ok
-                or not w_actor_ok
-                or (ev_actor_norm and w_actor_norm and ev_actor_norm != w_actor_norm)
-            ):
-                return False
+        )
+        if not actor_role_ok:
+            return False
         active_statuses = normalized_status_set(
             ready_dispatch_settings(config).get("active_worker_statuses"),
             ["running", "waiting_approval"],
@@ -12687,6 +13133,8 @@ def _recover_runtime_phase_reservation(
                 ),
             }
         else:
+            if not _worker_process_identity_fields_valid(adopted_worker)[0]:
+                return False
             if q_status in {"started", "waiting_approval"}:
                 if q_run_id != run_id or q_lease_owner != run_id:
                     return False
@@ -12720,6 +13168,17 @@ def _recover_runtime_phase_reservation(
                     or persisted_binding["queue_event_id"] != binding["queue_event_id"]
                     or persisted_binding["task_generation"] != binding["task_generation"]
                     or persisted_binding["receipt_conflict"]
+                ):
+                    return False
+                if not _retained_worker_matches_launch_proof(
+                    config,
+                    existing_self=existing_self,
+                    adopted_worker=adopted_worker,
+                    adopted_marker=adopted_marker,
+                    adopted_from_marker=adopted_from_marker,
+                    expected_actor_norm=expected_actor_norm,
+                    expected_role=expected_role,
+                    expected_reason=expected_reason,
                 ):
                     return False
             for existing_run_id, existing_worker in workers_map.items():
@@ -12797,6 +13256,22 @@ def _recover_runtime_phase_reservation(
                 )
                 if validated_ws is None:
                     return False
+                if run_id in workers_map:
+                    validated_existing_ws = _validated_prepared_workspace_lease(
+                        config,
+                        lease_key=raw_ws_entry.get("key"),
+                        lease=raw_ws_entry.get("lease"),
+                        worker_or_meta=existing_self,
+                        task_id=binding["task_id"],
+                        event_id=event_id,
+                        intent_meta=intent_snapshot_meta,
+                        require_dir_exists=True,
+                    )
+                    if (
+                        validated_existing_ws is None
+                        or validated_existing_ws[:3] != validated_ws[:3]
+                    ):
+                        return False
                 ws_key, prepared_lease, ws_path, ws_mode = validated_ws
                 raw_worktrees = current.get("worker_worktrees")
                 if raw_worktrees is not None and not isinstance(raw_worktrees, Mapping):
@@ -20487,6 +20962,13 @@ def _match_worker_recovery_backfill_candidate(
     workers_map = (
         state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
     )
+    raw_worktrees = state.get("worker_worktrees")
+    live_leases = (
+        raw_worktrees.get("leases")
+        if isinstance(raw_worktrees, Mapping)
+        and isinstance(raw_worktrees.get("leases"), Mapping)
+        else None
+    )
     queue_events_map = (
         (state.get("queue") or {}).get("events")
         if isinstance(state.get("queue"), Mapping)
@@ -20530,10 +21012,14 @@ def _match_worker_recovery_backfill_candidate(
                 continue
             if norm_expected_actor and ev_actor_norm != norm_expected_actor:
                 continue
+            top_q_role = _dispatch_reason_role(queue_record.get("reason"))
             q_reason_role = _dispatch_reason_role(
                 q_intent.get("reason") if isinstance(q_intent, Mapping) else None
             )
-            if norm_expected_role and q_reason_role and q_reason_role != norm_expected_role:
+            if top_q_role and q_reason_role and top_q_role != q_reason_role:
+                continue
+            effective_q_role = q_reason_role or top_q_role
+            if norm_expected_role and effective_q_role and effective_q_role != norm_expected_role:
                 continue
 
             def _worker_matches(expected_run_id: str, candidate: Mapping[str, Any]) -> bool:
@@ -20545,6 +21031,14 @@ def _match_worker_recovery_backfill_candidate(
                     or str(candidate.get("task_id") or "").strip() != task_id
                     or _strict_positive_int(candidate.get("task_generation")) != generation
                 ):
+                    return False
+                if not _worker_process_identity_fields_valid(candidate)[0]:
+                    return False
+                if not _validated_worker_workspace_consistency(
+                    candidate,
+                    live_leases=live_leases,
+                    task_id=task_id,
+                )[0]:
                     return False
                 w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
                     config,
@@ -20563,7 +21057,7 @@ def _match_worker_recovery_backfill_candidate(
                 )
                 if norm_expected_role and cand_reason_role and cand_reason_role != norm_expected_role:
                     return False
-                if q_reason_role and cand_reason_role and q_reason_role != cand_reason_role:
+                if effective_q_role and cand_reason_role and effective_q_role != cand_reason_role:
                     return False
                 if "lease_expires_at" in candidate and candidate.get("lease_expires_at") is not None:
                     w_exp = _parse_iso_utc(str(candidate.get("lease_expires_at") or ""))
@@ -20610,6 +21104,14 @@ def _match_worker_recovery_backfill_candidate(
                     continue
                 raw_run_id, worker = event_workers[0]
                 if not raw_run_id or not _worker_matches(raw_run_id, worker):
+                    continue
+                if _has_unresolved_launch_reservation_for_candidate(
+                    state,
+                    event_id=event_id,
+                    task_id=task_id,
+                    run_id=raw_run_id,
+                    receipt_id=receipt_id,
+                ):
                     continue
                 queued_active_matches.append((event_id, raw_run_id))
     if started_matches:
@@ -22441,6 +22943,13 @@ def reconcile_queue_intents(config: dict[str, Any], state: dict[str, Any]) -> bo
             skip_message
             and not has_active_worker
             and record_status not in {"completed", "done"}
+            and not _has_unresolved_launch_reservation_for_candidate(
+                state,
+                event_id=event_id,
+                task_id=str(event.get("task_id") or "").strip(),
+                run_id=str(record.get("run_id") or "").strip(),
+                receipt_id=str(record.get("recovery_receipt_id") or "").strip(),
+            )
         ):
             completed = queue_status(state, event_id)
             if (
