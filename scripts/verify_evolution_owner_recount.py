@@ -45,6 +45,18 @@ CRITERIA: Tuple[str, ...] = (
     "no_open_duplicate",
 )
 ALLOWED_CRITERION_RESULTS: frozenset[str] = frozenset({"passed", "failed", "not_evaluated"})
+ALLOWED_DECISION_STATES: frozenset[str] = frozenset(
+    {
+        "proposed",
+        "reviewed",
+        "approved",
+        "executed",
+        "rejected",
+        "canceled",
+        "superseded",
+    }
+)
+METRIC_FIELD_ALIASES: Tuple[str, ...] = ("metric_name", "metricName", "metric")
 
 AUTO_PROPOSAL_PARTS: Tuple[str, ...] = (
     "threshold",
@@ -143,13 +155,27 @@ def _strict_json_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
+def _sanitize_status_token(
+    value: str,
+    *,
+    allowed_values: Optional[frozenset[str]] = None,
+) -> str:
+    if allowed_values is not None:
+        return value if value in allowed_values else "<invalid>"
+    if value.isascii() and value.replace("_", "").replace("-", "").isalnum() and len(value) <= 32:
+        return value
+    return "<invalid>"
+
+
 def _extract_explicit_statuses(
     obj: Mapping[str, Any],
     *,
     fields: Sequence[str],
     prefix: str,
+    allowed_values: Optional[frozenset[str]] = None,
+    require_non_empty: bool = False,
 ) -> Tuple[List[Tuple[str, str]], List[str]]:
-    """Extract all explicit status fields and reject type/value conflicts."""
+    """Extract all explicit status fields and reject blank, invalid, or conflicting values."""
     found: List[Tuple[str, str]] = []
     errs: List[str] = []
     for field in fields:
@@ -160,11 +186,48 @@ def _extract_explicit_statuses(
             errs.append(f"malformed_status:{prefix}.{field}:not_string")
             continue
         stripped = val.strip().lower()
-        if stripped:
-            found.append((field, stripped))
+        if not stripped:
+            errs.append(f"malformed_status:{prefix}.{field}:blank_status")
+            continue
+        found.append((field, stripped))
     if len({v for _, v in found}) > 1:
-        detail = ",".join(f"{f}={v}" for f, v in found)
+        detail = ",".join(
+            f"{f}={_sanitize_status_token(v, allowed_values=allowed_values)}"
+            for f, v in found
+        )
         errs.append(f"conflicting_status:{prefix}:{detail}")
+    if require_non_empty and not found and not errs:
+        errs.append(f"malformed_status:{prefix}:missing_status")
+    if allowed_values is not None and found:
+        if any(v == "unknown" for _, v in found):
+            errs.append(f"malformed_status:{prefix}:unknown_status")
+        elif any(v not in allowed_values for _, v in found):
+            errs.append(f"malformed_status:{prefix}:invalid_status")
+    return found, errs
+
+
+def _extract_explicit_metrics(
+    obj: Mapping[str, Any],
+    *,
+    prefix: str,
+) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Extract all supported metric alias fields and reject non-string, blank, or conflicting values."""
+    found: List[Tuple[str, str]] = []
+    errs: List[str] = []
+    for mk in METRIC_FIELD_ALIASES:
+        if mk not in obj or obj.get(mk) is None:
+            continue
+        val = obj.get(mk)
+        if not isinstance(val, str):
+            errs.append(f"malformed_metric:{prefix}:invalid_{mk}")
+            continue
+        stripped = val.strip().lower()
+        if not stripped:
+            errs.append(f"malformed_metric:{prefix}:blank_{mk}")
+            continue
+        found.append((mk, stripped))
+    if len({v for _, v in found}) > 1:
+        errs.append(f"conflicting_metric:{prefix}")
     return found, errs
 
 
@@ -288,20 +351,32 @@ def _meta_dict(record: Mapping[str, Any]) -> Dict[str, Any]:
     return dict(meta) if isinstance(meta, Mapping) else {}
 
 
-def _decision_status(decision: Mapping[str, Any]) -> str:
-    return (
-        str(
-            _first_non_empty(
-                decision.get("status"),
-                decision.get("decision_state"),
-                decision.get("state"),
-                "unknown",
-            )
-            or "unknown"
-        )
-        .strip()
-        .lower()
+def _resolve_decision_status(
+    decision: Mapping[str, Any],
+    *,
+    prefix: str = "decision",
+) -> Tuple[str, List[Tuple[str, str]], List[str]]:
+    """Return (normalized_status, explicit_fields, errors) using one unified path."""
+    found, errs = _extract_explicit_statuses(
+        decision,
+        fields=("status", "decision_state", "state"),
+        prefix=prefix,
+        allowed_values=ALLOWED_DECISION_STATES,
+        require_non_empty=True,
     )
+    uniq = sorted({v for _, v in found})
+    if len(uniq) == 1:
+        norm = uniq[0]
+    elif len(uniq) > 1:
+        norm = "conflict"
+    else:
+        norm = "unknown"
+    return norm, found, errs
+
+
+def _decision_status(decision: Mapping[str, Any]) -> str:
+    norm, _, _ = _resolve_decision_status(decision)
+    return norm
 
 
 def _extract_explicit_tenants(
@@ -401,11 +476,13 @@ def _postmortem_tenant(pm: Mapping[str, Any]) -> str:
 
 
 def _postmortem_status(pm: Mapping[str, Any]) -> str:
-    return (
-        str(_first_non_empty(pm.get("status"), pm.get("state"), "unknown") or "unknown")
-        .strip()
-        .lower()
-    )
+    found, _ = _extract_explicit_statuses(pm, fields=("status", "state"), prefix="postmortem")
+    uniq = sorted({v for _, v in found})
+    if len(uniq) == 1:
+        return uniq[0]
+    if len(uniq) > 1:
+        return "conflict"
+    return "unknown"
 
 
 def _decision_metrics(decision: Mapping[str, Any]) -> Set[str]:
@@ -414,12 +491,14 @@ def _decision_metrics(decision: Mapping[str, Any]) -> Set[str]:
     if isinstance(raw_snapshots, list):
         for snap in raw_snapshots:
             if isinstance(snap, Mapping):
-                metric = str(snap.get("metric_name") or snap.get("metric") or "").strip().lower()
-                if metric:
-                    metrics.add(metric)
-    top_metric = str(decision.get("metric_name") or decision.get("metric") or "").strip().lower()
-    if top_metric:
-        metrics.add(top_metric)
+                for mk in METRIC_FIELD_ALIASES:
+                    val = snap.get(mk)
+                    if isinstance(val, str) and val.strip():
+                        metrics.add(val.strip().lower())
+    for mk in METRIC_FIELD_ALIASES:
+        val = decision.get(mk)
+        if isinstance(val, str) and val.strip():
+            metrics.add(val.strip().lower())
     return metrics
 
 
@@ -444,9 +523,10 @@ def _decision_evidence_class(decision: Mapping[str, Any]) -> str:
 
     metrics: Set[str] = set()
     for snap in snapshots:
-        metric = str(snap.get("metric_name") or snap.get("metric") or "").strip().lower()
-        if metric:
-            metrics.add(metric)
+        for mk in METRIC_FIELD_ALIASES:
+            val = snap.get(mk)
+            if isinstance(val, str) and val.strip():
+                metrics.add(val.strip().lower())
 
     if not snapshots:
         top_breached_raw = decision.get("breached")
@@ -454,9 +534,10 @@ def _decision_evidence_class(decision: Mapping[str, Any]) -> str:
         top_sig = str(decision.get("signal_type") or decision.get("signal") or "").strip().lower()
         if top_breached and top_sig in THRESHOLD_SIGNAL_TYPES:
             return "threshold_signal"
-        top_metric = str(decision.get("metric_name") or decision.get("metric") or "").strip().lower()
-        if top_metric:
-            metrics.add(top_metric)
+        for mk in METRIC_FIELD_ALIASES:
+            val = decision.get(mk)
+            if isinstance(val, str) and val.strip():
+                metrics.add(val.strip().lower())
 
     if metrics == {"incident_followup_required"}:
         return "incident_followup"
@@ -618,23 +699,27 @@ def _decision_equivalence_key(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
     if isinstance(snaps, list):
         for s in snaps:
             if isinstance(s, Mapping):
+                found_m, m_errs = _extract_explicit_metrics(s, prefix="snap_eq")
                 norm_snaps.append(
                     (
                         str(s.get("signal_type") or s.get("signal") or "").strip().lower(),
-                        str(s.get("metric_name") or s.get("metric") or "").strip().lower(),
+                        tuple(sorted({v for _, v in found_m})),
+                        bool(m_errs),
                         True if s.get("breached") is None else bool(s.get("breached")),
                     )
                 )
     explicit_tenants, _ = _extract_explicit_tenants(
         decision, prefix="decision_eq", include_meta=True, include_metadata=True
     )
-    explicit_statuses, status_errs = _extract_explicit_statuses(
-        decision, fields=("status", "decision_state", "state"), prefix="decision_eq"
+    norm_status, explicit_statuses, status_errs = _resolve_decision_status(
+        decision, prefix="decision_eq"
     )
     status_sig = (
+        norm_status,
         tuple(sorted({v for _, v in explicit_statuses})) or ("unknown",),
         bool(status_errs),
     )
+    _, top_m_errs = _extract_explicit_metrics(decision, prefix="dec_eq")
     return (
         _decision_tenant(decision),
         tuple(explicit_tenants),
@@ -642,6 +727,7 @@ def _decision_equivalence_key(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
         _decision_evidence_class(decision),
         tuple(norm_snaps),
         tuple(sorted(_decision_metrics(decision))),
+        bool(top_m_errs),
         str(meta.get("runtime_binding_id") or decision.get("runtime_binding_id") or "").strip(),
         _incident_ref(decision),
         _decision_program_ref(decision),
@@ -1137,15 +1223,29 @@ def _collect_token_pages(
         if not isinstance(raw_items, list):
             failures.append(f"malformed_source:{source_name}:page_{idx}_items_not_list")
             return []
-        for item in raw_items:
+        for item_idx, item in enumerate(raw_items):
             if not isinstance(item, Mapping):
                 failures.append(f"malformed_source:{source_name}:page_{idx}_item_not_object")
             else:
-                collected.append(dict(item))
+                item_dict = dict(item)
+                item_ts_start = len(snapshot_timestamps)
+                _collect_meta_observation_timestamps(
+                    item_dict,
+                    ts_prefix=f"{source_name}[{idx}].items[{item_idx}]",
+                    unavailable_prefix=source_name,
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                )
+                item_snap_dt = _min_valid_rfc3339(snapshot_timestamps[item_ts_start:])
+                eff_snap_dt = min(
+                    [dt for dt in (page_snap_dt, item_snap_dt) if dt is not None],
+                    default=None,
+                )
+                collected.append(item_dict)
                 if item_page_tenants is not None:
                     item_page_tenants.append(page_tenant)
                 if item_page_snapshots is not None:
-                    item_page_snapshots.append((f"{source_name}[{idx}]", page_snap_dt))
+                    item_page_snapshots.append((f"{source_name}[{idx}]", eff_snap_dt))
 
         page_info = page.get("page_info")
         if page_info is None:
@@ -1360,8 +1460,6 @@ def _collect_qualification_pages(
                     page_tenants.append((f"{source_name}[{idx}].data.{field}", val))
             if outer_found and inner_found and {v for _, v in outer_found} != {v for _, v in inner_found}:
                 failures.append(f"tenant_mismatch:{source_name}[{idx}]:envelope_data_conflict")
-        if page_snapshots is not None:
-            page_snapshots.append((f"{source_name}[{idx}]", _min_valid_rfc3339(snapshot_timestamps[ts_start:])))
 
         signal_containers: List[Mapping[str, Any]] = [raw_page]
         holder_pairs: List[Tuple[str, Mapping[str, Any]]] = [("envelope", raw_page)]
@@ -1388,8 +1486,12 @@ def _collect_qualification_pages(
                 elif t_flag is True:
                     failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
 
-        if report.get("failure_reason"):
-            failures.append(f"qualification_report_failed:{source_name}:{report.get('failure_reason')}")
+        raw_failure_reason = report.get("failure_reason")
+        if raw_failure_reason is not None:
+            if not isinstance(raw_failure_reason, str):
+                failures.append(f"qualification_report_failed:{source_name}:malformed_failure_reason")
+            elif raw_failure_reason != "":
+                failures.append(f"qualification_report_failed:{source_name}:failure_reason_present")
 
         raw_items = report.get("items")
         if not isinstance(raw_items, list):
@@ -1585,6 +1687,13 @@ def _collect_qualification_pages(
             if not isinstance(item, Mapping):
                 failures.append(f"malformed_source:{source_name}:page_{idx}_row_not_object")
             else:
+                _collect_meta_observation_timestamps(
+                    item,
+                    ts_prefix=f"{source_name}[{idx}].items[{row_idx}]",
+                    unavailable_prefix=source_name,
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                )
                 row_id = str(item.get("decision_id") or f"page_{idx}_idx_{row_idx}").strip()
                 if "qualified" not in item or not isinstance(item.get("qualified"), bool):
                     failures.append(
@@ -1595,6 +1704,8 @@ def _collect_qualification_pages(
                         f"malformed_qualification_row:{source_name}:{row_id}:missing_or_invalid_drafted_flag"
                     )
                 merged_items.append(dict(item))
+        if page_snapshots is not None:
+            page_snapshots.append((f"{source_name}[{idx}]", _min_valid_rfc3339(snapshot_timestamps[ts_start:])))
 
         _, observed_request_page_size = _validate_page_request_meta(
             raw_page,
@@ -1674,7 +1785,8 @@ def _recount_postmortem_rows(
         dedup[pid] = row_dict
         eq_keys[pid] = key
         if status != "draft":
-            failures.append(f"non_draft_postmortem_in_draft_source:{source_name}:{pid}:{status}")
+            safe_pm_status = _sanitize_status_token(status)
+            failures.append(f"non_draft_postmortem_in_draft_source:{source_name}:{pid}:{safe_pm_status}")
 
     draft_ids = {pid for pid, row_dict in dedup.items() if _postmortem_status(row_dict) == "draft"}
     recounted_count = len(draft_ids)
@@ -1713,8 +1825,19 @@ def _collect_postmortem_drafts(
             and not (isinstance(item.get("data"), list) or isinstance(item.get("items"), list))
             for item in source
         ):
-            if item_page_snapshots is not None:
-                item_page_snapshots.extend([(f"{source_name}[unpaged]", None)] * len(source))
+            for item_idx, item in enumerate(source):
+                item_ts_start = len(snapshot_timestamps)
+                _collect_meta_observation_timestamps(
+                    item,
+                    ts_prefix=f"{source_name}[{item_idx}]",
+                    unavailable_prefix=source_name,
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                )
+                if item_page_snapshots is not None:
+                    item_page_snapshots.append(
+                        (f"{source_name}[unpaged]", _min_valid_rfc3339(snapshot_timestamps[item_ts_start:]))
+                    )
             return _recount_postmortem_rows(
                 source,
                 source_name=source_name,
@@ -1784,13 +1907,27 @@ def _collect_postmortem_drafts(
         if raw_items is None:
             failures.append(f"malformed_source:{source_name}:page_{idx}_missing_items")
             return None, set(), collected_items
-        for item in raw_items:
+        for item_idx, item in enumerate(raw_items):
             if not isinstance(item, Mapping):
                 failures.append(f"malformed_source:{source_name}:page_{idx}_item_not_object")
                 return None, set(), collected_items
-            collected_items.append(dict(item))
+            item_dict = dict(item)
+            item_ts_start = len(snapshot_timestamps)
+            _collect_meta_observation_timestamps(
+                item_dict,
+                ts_prefix=f"{source_name}[{idx}].items[{item_idx}]",
+                unavailable_prefix=source_name,
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+            )
+            item_snap_dt = _min_valid_rfc3339(snapshot_timestamps[item_ts_start:])
+            eff_snap_dt = min(
+                [dt for dt in (page_snap_dt, item_snap_dt) if dt is not None],
+                default=None,
+            )
+            collected_items.append(item_dict)
             if item_page_snapshots is not None:
-                item_page_snapshots.append((f"{source_name}[{idx}]", page_snap_dt))
+                item_page_snapshots.append((f"{source_name}[{idx}]", eff_snap_dt))
 
         page_info = page.get("page_info")
         if page_info is None:
@@ -2025,6 +2162,10 @@ def _collect_lookup_records(
             snapshot_timestamps=snapshot_timestamps,
             failures=failures,
         )
+        if "meta" in raw and raw.get("meta") is not None and not isinstance(raw.get("meta"), Mapping):
+            failures.append(f"malformed_source:{source_name}:meta_not_object")
+        if "page_info" in raw and raw.get("page_info") is not None and not isinstance(raw.get("page_info"), Mapping):
+            failures.append(f"malformed_source:{source_name}:page_info_not_object")
         raw_meta = raw.get("meta") if isinstance(raw.get("meta"), Mapping) else {}
         raw_pinfo = raw.get("page_info") if isinstance(raw.get("page_info"), Mapping) else {}
         for container in (raw, raw_meta, raw_pinfo):
@@ -2033,6 +2174,13 @@ def _collect_lookup_records(
                     failures.append(f"malformed_source:{source_name}:invalid_truncated")
                 elif container.get("truncated") is True:
                     failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
+            for hm_k in ("has_more", "hasMore"):
+                if hm_k in container and container.get(hm_k) is not None:
+                    hm_v = container.get(hm_k)
+                    if not isinstance(hm_v, bool):
+                        failures.append(f"malformed_source:{source_name}:invalid_{hm_k}")
+                    elif hm_v is True:
+                        failures.append(f"pagination_incomplete:{source_name}:has_more_true")
             for tok_k in ("next_page_token", "nextPageToken"):
                 if tok_k in container and container.get(tok_k) is not None:
                     tok_v = container.get(tok_k)
@@ -2040,19 +2188,39 @@ def _collect_lookup_records(
                         failures.append(f"malformed_source:{source_name}:invalid_{tok_k}")
                     elif tok_v.strip():
                         failures.append(f"pagination_incomplete:{source_name}:next_page_token_unfetched")
+            for no_k in ("next_offset", "nextOffset"):
+                if no_k in container and container.get(no_k) is not None:
+                    no_v = container.get(no_k)
+                    if not _is_int(no_v) or no_v < 0:
+                        failures.append(f"malformed_source:{source_name}:invalid_{no_k}")
+                    else:
+                        failures.append(f"pagination_incomplete:{source_name}:next_offset_unfetched")
+            if "offset" in container and container.get("offset") is not None:
+                off_v = container.get("offset")
+                if not _is_int(off_v) or off_v < 0:
+                    failures.append(f"malformed_source:{source_name}:invalid_offset")
+                elif off_v > 0:
+                    failures.append(f"pagination_incomplete:{source_name}:nonzero_offset")
         if not isinstance(raw.get("data"), list):
             failures.append(f"malformed_source:{source_name}:data_not_list")
             return records_by_id, raw_records
         list_items = raw["data"]
+        explicit_totals: List[int] = []
+        total_invalid = False
         for container in (raw, raw_meta, raw_pinfo):
             if "total" in container and container.get("total") is not None:
                 t_val = container.get("total")
                 if not _is_int(t_val) or t_val < 0:
                     failures.append(f"malformed_source:{source_name}:invalid_total")
-                elif t_val != len(list_items):
-                    failures.append(
-                        f"pagination_incomplete:{source_name}:total_mismatch:{len(list_items)}!={t_val}"
-                    )
+                    total_invalid = True
+                else:
+                    explicit_totals.append(int(t_val))
+        if len(set(explicit_totals)) > 1:
+            failures.append(f"malformed_source:{source_name}:inconsistent_total")
+        elif explicit_totals and not total_invalid and explicit_totals[0] != len(list_items):
+            failures.append(
+                f"pagination_incomplete:{source_name}:total_mismatch:{len(list_items)}!={explicit_totals[0]}"
+            )
     elif allow_data_list_envelope and isinstance(raw, Mapping) and "data" not in raw and ("meta" in raw or "page_info" in raw):
         outer_found, outer_errs = _extract_explicit_tenants(
             raw,
@@ -2167,7 +2335,24 @@ def verify_snapshot(
                 if any(not isinstance(x, Mapping) for x in raw_od):
                     failures.append("malformed_source:owner_decisions:item_not_object")
                 else:
-                    owner_decisions_raw = [dict(x) for x in raw_od]
+                    owner_decisions_raw = []
+                    for item_idx, item in enumerate(raw_od):
+                        item_dict = dict(item)
+                        item_ts_start = len(snapshot_timestamps)
+                        _collect_meta_observation_timestamps(
+                            item_dict,
+                            ts_prefix=f"owner_decisions[{item_idx}]",
+                            unavailable_prefix="owner_decisions",
+                            snapshot_timestamps=snapshot_timestamps,
+                            failures=failures,
+                        )
+                        owner_decisions_raw.append(item_dict)
+                        owner_dec_page_snapshots.append(
+                            (
+                                f"owner_decisions[{item_idx}]",
+                                _min_valid_rfc3339(snapshot_timestamps[item_ts_start:]),
+                            )
+                        )
                     owner_decisions_complete = len(failures) == pre_od_failures
             elif isinstance(raw_od, Mapping):
                 owner_decisions_raw = _collect_token_pages(
@@ -2220,7 +2405,25 @@ def verify_snapshot(
         raw_bd = snapshot["bff_decisions"]
         if isinstance(raw_bd, list):
             failures.append("pagination_incomplete:bff_decisions:missing_pagination_envelope")
-            bff_decisions_raw = [dict(x) for x in raw_bd if isinstance(x, Mapping)]
+            bff_decisions_raw = []
+            for item_idx, item in enumerate(raw_bd):
+                if isinstance(item, Mapping):
+                    item_dict = dict(item)
+                    item_ts_start = len(snapshot_timestamps)
+                    _collect_meta_observation_timestamps(
+                        item_dict,
+                        ts_prefix=f"bff_decisions[{item_idx}]",
+                        unavailable_prefix="bff_decisions",
+                        snapshot_timestamps=snapshot_timestamps,
+                        failures=failures,
+                    )
+                    bff_decisions_raw.append(item_dict)
+                    bff_dec_page_snapshots.append(
+                        (
+                            f"bff_decisions[{item_idx}]",
+                            _min_valid_rfc3339(snapshot_timestamps[item_ts_start:]),
+                        )
+                    )
         elif isinstance(raw_bd, Mapping):
             pre_bd_failures = len(failures)
             bff_decisions_raw = _collect_token_pages(
@@ -2263,16 +2466,11 @@ def verify_snapshot(
                 continue
             if require_tenant_field and not _decision_tenant(rec):
                 failures.append(f"tenant_missing:{source_label}:decision:{dec_id}")
-            explicit_statuses, st_errs = _extract_explicit_statuses(
+            _, _, st_errs = _resolve_decision_status(
                 rec,
-                fields=("status", "decision_state", "state"),
                 prefix=f"{source_label}_decision:{dec_id}",
             )
             failures.extend(st_errs)
-            if not explicit_statuses and not st_errs:
-                failures.append(f"malformed_status:{source_label}_decision:{dec_id}:missing_status")
-            elif any(st_val == "unknown" for _, st_val in explicit_statuses):
-                failures.append(f"malformed_status:{source_label}_decision:{dec_id}:unknown_status")
             key = _decision_equivalence_key(rec)
             if dec_id in dedup:
                 if not _strict_json_equal(eq_keys[dec_id], key):
@@ -2580,7 +2778,24 @@ def verify_snapshot(
                 if any(not isinstance(x, Mapping) for x in raw_op):
                     failures.append("malformed_source:owner_programs:item_not_object")
                 else:
-                    owner_programs_raw = [dict(x) for x in raw_op]
+                    owner_programs_raw = []
+                    for item_idx, item in enumerate(raw_op):
+                        item_dict = dict(item)
+                        item_ts_start = len(snapshot_timestamps)
+                        _collect_meta_observation_timestamps(
+                            item_dict,
+                            ts_prefix=f"owner_programs[{item_idx}]",
+                            unavailable_prefix="owner_programs",
+                            snapshot_timestamps=snapshot_timestamps,
+                            failures=failures,
+                        )
+                        owner_programs_raw.append(item_dict)
+                        owner_prog_page_snapshots.append(
+                            (
+                                f"owner_programs[{item_idx}]",
+                                _min_valid_rfc3339(snapshot_timestamps[item_ts_start:]),
+                            )
+                        )
                     owner_programs_complete = len(failures) == pre_op_failures
             elif isinstance(raw_op, Mapping):
                 owner_programs_raw = _collect_token_pages(
@@ -2633,7 +2848,25 @@ def verify_snapshot(
         raw_bp = snapshot["bff_programs"]
         if isinstance(raw_bp, list):
             failures.append("pagination_incomplete:bff_programs:missing_pagination_envelope")
-            bff_programs_raw = [dict(x) for x in raw_bp if isinstance(x, Mapping)]
+            bff_programs_raw = []
+            for item_idx, item in enumerate(raw_bp):
+                if isinstance(item, Mapping):
+                    item_dict = dict(item)
+                    item_ts_start = len(snapshot_timestamps)
+                    _collect_meta_observation_timestamps(
+                        item_dict,
+                        ts_prefix=f"bff_programs[{item_idx}]",
+                        unavailable_prefix="bff_programs",
+                        snapshot_timestamps=snapshot_timestamps,
+                        failures=failures,
+                    )
+                    bff_programs_raw.append(item_dict)
+                    bff_prog_page_snapshots.append(
+                        (
+                            f"bff_programs[{item_idx}]",
+                            _min_valid_rfc3339(snapshot_timestamps[item_ts_start:]),
+                        )
+                    )
         elif isinstance(raw_bp, Mapping):
             pre_bp_failures = len(failures)
             bff_programs_raw = _collect_token_pages(
@@ -3011,7 +3244,17 @@ def verify_snapshot(
                                     rec_id=ji_id,
                                     expected=expected_tenant,
                                 )
-    # Collect explicit observation timestamps from program.qualification blocks before Section 6.
+    # Collect explicit observation timestamps from bff_journal.data.items and program.qualification blocks before Section 6.
+    if isinstance(journal_data.get("items"), list):
+        for j_idx, j_item in enumerate(journal_data["items"]):
+            if isinstance(j_item, Mapping):
+                _collect_meta_observation_timestamps(
+                    j_item,
+                    ts_prefix=f"bff_journal.data.items[{j_idx}]",
+                    unavailable_prefix="bff_journal",
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                )
     for src_label, raw_prog_list in (
         ("owner", owner_programs_raw),
         ("bff", bff_programs_raw),
@@ -3352,10 +3595,14 @@ def verify_snapshot(
             elif pid:
                 drafted_program_refs.append((dec_id, pid))
 
-        row_metric = str(row.get("metric_name") or "").strip().lower()
-        if row_metric == "incident_followup_required":
+        row_metrics = {
+            str(row.get(mk)).strip().lower()
+            for mk in METRIC_FIELD_ALIASES
+            if isinstance(row.get(mk), str) and str(row.get(mk)).strip()
+        }
+        if "incident_followup_required" in row_metrics:
             qual_metric_followup_ids.add(dec_id)
-        elif row_metric == "severity1_incident_count":
+        if "severity1_incident_count" in row_metrics:
             qual_metric_severity_ids.add(dec_id)
 
         recounted_qual_rows.append(
@@ -3421,8 +3668,10 @@ def verify_snapshot(
                 failures.append(f"window_drift:qualification_row_missing_from_decisions:{dec_id}")
                 has_unverifiable_qual_row = True
             elif decisions_by_id and _decision_status(decisions_by_id[dec_id]) != "proposed":
+                dec_st = _decision_status(decisions_by_id[dec_id])
+                safe_dec_st = _sanitize_status_token(dec_st, allowed_values=ALLOWED_DECISION_STATES)
                 failures.append(
-                    f"window_drift:qualification_row_decision_not_proposed:{dec_id}:{_decision_status(decisions_by_id[dec_id])}"
+                    f"window_drift:qualification_row_decision_not_proposed:{dec_id}:{safe_dec_st}"
                 )
 
         rep_excl = qual_report.get("excluded_infrastructure")
@@ -3469,10 +3718,14 @@ def verify_snapshot(
                     all_qual_rows.append(q_row)
                     q_did = str(q_row.get("decision_id") or "").strip()
                     if q_did:
-                        q_metric = str(q_row.get("metric_name") or "").strip().lower()
-                        if q_metric == "incident_followup_required":
+                        q_metrics = {
+                            str(q_row.get(mk)).strip().lower()
+                            for mk in METRIC_FIELD_ALIASES
+                            if isinstance(q_row.get(mk), str) and str(q_row.get(mk)).strip()
+                        }
+                        if "incident_followup_required" in q_metrics:
                             incident_followup_ids.add(q_did)
-                        elif q_metric == "severity1_incident_count":
+                        if "severity1_incident_count" in q_metrics:
                             incident_severity_ids.add(q_did)
                         q_criteria = q_row.get("criteria")
                         if isinstance(q_criteria, list) and any(
@@ -3649,7 +3902,7 @@ def verify_snapshot(
                                     if q_metric not in DENIED_INCIDENT_METRICS:
                                         has_nonforbidden_metric_mismatch = True
 
-                    if "criteria" in qual_block and qual_block["criteria"] is not None:
+                    if "criteria" in qual_block:
                         q_crit = qual_block["criteria"]
                         if not isinstance(q_crit, list) or not all(isinstance(c, Mapping) for c in q_crit):
                             failures.append(
@@ -3665,15 +3918,21 @@ def verify_snapshot(
                                 f"malformed_program_link:{src_label}:{pid}:invalid_qualification_criteria_result"
                             )
                             has_malformed_program_link = True
-                        elif any(c.get("result").strip().lower() != "passed" for c in q_crit):
-                            for q_did in qual_metric_targets:
-                                _record_forbidden_link(
-                                    unqualified_links,
-                                    unqualified_seen,
-                                    pid,
-                                    q_did,
-                                    "program_qualification_criteria",
+                        else:
+                            if any(c.get("result").strip().lower() != "passed" for c in q_crit):
+                                for q_did in qual_metric_targets:
+                                    _record_forbidden_link(
+                                        unqualified_links,
+                                        unqualified_seen,
+                                        pid,
+                                        q_did,
+                                        "program_qualification_criteria",
+                                    )
+                            if [c.get("criterion") for c in q_crit] != list(CRITERIA):
+                                failures.append(
+                                    f"malformed_program_link:{src_label}:{pid}:incomplete_qualification_criteria"
                                 )
+                                has_malformed_program_link = True
 
             if norm_origin == "auto_qualified":
                 if not source_dec_ids:
@@ -3686,11 +3945,19 @@ def verify_snapshot(
                         f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_qualification"
                     )
                     has_untraceable_auto_program = True
-                elif isinstance(prog.get("qualification"), Mapping) and not qual_dec_ids:
-                    failures.append(
-                        f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_qualification_decision_id"
-                    )
-                    has_untraceable_auto_program = True
+                elif isinstance(prog.get("qualification"), Mapping):
+                    if not qual_dec_ids:
+                        failures.append(
+                            f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_qualification_decision_id"
+                        )
+                        has_untraceable_auto_program = True
+                    elif "criteria" not in prog["qualification"] and any(
+                        q_did not in qual_rows_by_id for q_did in qual_dec_ids
+                    ):
+                        failures.append(
+                            f"untraceable_auto_qualified_program:{src_label}:{pid}:missing_qualification_criteria"
+                        )
+                        has_untraceable_auto_program = True
 
             for did in sorted(linked_ids):
                 if did not in src_decisions_by_id or did not in decisions_by_id:
@@ -3720,20 +3987,22 @@ def verify_snapshot(
                 if not isinstance(snaps, list):
                     failures.append(f"malformed_decision:{src_label}:{dec_id}:threshold_snapshots_not_list")
                 else:
-                    for snap_item in snaps:
+                    for snap_idx, snap_item in enumerate(snaps):
                         if not isinstance(snap_item, Mapping):
                             failures.append(
                                 f"malformed_decision:{src_label}:{dec_id}:threshold_snapshot_not_object"
                             )
                         else:
-                            for mk in ("metric_name", "metric"):
-                                if mk in snap_item and snap_item[mk] is not None and not isinstance(snap_item[mk], str):
-                                    failures.append(
-                                        f"malformed_decision:{src_label}:{dec_id}:invalid_snapshot_{mk}"
-                                    )
-            for mk in ("metric_name", "metric"):
-                if mk in dec and dec[mk] is not None and not isinstance(dec[mk], str):
-                    failures.append(f"malformed_decision:{src_label}:{dec_id}:invalid_{mk}")
+                            _, snap_m_errs = _extract_explicit_metrics(
+                                snap_item,
+                                prefix=f"{src_label}_decision:{dec_id}:threshold_snapshots[{snap_idx}]",
+                            )
+                            failures.extend(snap_m_errs)
+            _, top_m_errs = _extract_explicit_metrics(
+                dec,
+                prefix=f"{src_label}_decision:{dec_id}",
+            )
+            failures.extend(top_m_errs)
 
             rev_candidates: List[Tuple[str, Any]] = [
                 ("program_id", dec.get("program_id")),
@@ -3776,14 +4045,11 @@ def verify_snapshot(
                 continue
             dec_id = str(q_row.get("decision_id") or "").strip()
             row_label_id = dec_id or f"idx_{q_idx}"
-            if (
-                "metric_name" in q_row
-                and q_row["metric_name"] is not None
-                and not isinstance(q_row["metric_name"], str)
-            ):
-                failures.append(
-                    f"malformed_qualification_row:{src_label}:{row_label_id}:invalid_metric_name"
-                )
+            _, q_m_errs = _extract_explicit_metrics(
+                q_row,
+                prefix=f"{src_label}:{row_label_id}",
+            )
+            failures.extend(q_m_errs)
             q_pids: List[str] = []
             for pk in ("program_id", "programId"):
                 if pk in q_row and q_row[pk] is not None:

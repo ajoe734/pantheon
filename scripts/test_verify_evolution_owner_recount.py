@@ -3257,3 +3257,383 @@ def test_round7_finding5_never_echoes_extra_or_sensitive_fields_from_counts(
     )
     assert http_bad["passed"] is False
     assert "SYNTHETIC_MARKER" not in json.dumps(http_bad)
+
+
+# ---------------------------------------------------------------------------
+# 15. Review-round-8 regression checks (Findings 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_round8_finding1_failure_reason_never_echoes_arbitrary_content(tmp_path: Path) -> None:
+    # 1a: Synthetic Bearer token string in failure_reason -> fixed code, zero token echo in CLI & HTTP
+    snap_str = _positive_snapshot()
+    snap_str["bff_qualification_pages"][0]["data"]["failure_reason"] = "Bearer SYNTHETIC_MARKER_R8"
+
+    snap_str_file = tmp_path / "r8_f1_str.json"
+    snap_str_file.write_text(json.dumps(snap_str), encoding="utf-8")
+    proc_str = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_str_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_str.returncode == 1
+    assert "SYNTHETIC_MARKER_R8" not in proc_str.stdout
+    assert "SYNTHETIC_MARKER_R8" not in proc_str.stderr
+    assert "Bearer" not in proc_str.stdout
+    out_str = json.loads(proc_str.stdout)
+    assert out_str["passed"] is False
+    assert "qualification_report_failed:bff_qualification:failure_reason_present" in out_str["failures"]
+    _assert_links_unverifiable(out_str)
+
+    http_str = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_str),
+    )
+    assert http_str["passed"] is False
+    assert "qualification_report_failed:bff_qualification:failure_reason_present" in http_str["failures"]
+    assert "SYNTHETIC_MARKER_R8" not in json.dumps(http_str)
+    assert "Bearer" not in json.dumps(http_str)
+    _assert_links_unverifiable(http_str)
+
+    # 1b: Object {"authorization": ...} in failure_reason -> fixed malformed_failure_reason code, zero echo
+    snap_obj = _positive_snapshot()
+    snap_obj["bff_qualification_pages"][0]["data"]["failure_reason"] = {
+        "authorization": "Bearer SYNTHETIC_MARKER_R8"
+    }
+
+    snap_obj_file = tmp_path / "r8_f1_obj.json"
+    snap_obj_file.write_text(json.dumps(snap_obj), encoding="utf-8")
+    proc_obj = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_obj_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_obj.returncode == 1
+    assert "SYNTHETIC_MARKER_R8" not in proc_obj.stdout
+    assert "SYNTHETIC_MARKER_R8" not in proc_obj.stderr
+    assert "authorization" not in proc_obj.stdout
+    out_obj = json.loads(proc_obj.stdout)
+    assert out_obj["passed"] is False
+    assert "qualification_report_failed:bff_qualification:malformed_failure_reason" in out_obj["failures"]
+    _assert_links_unverifiable(out_obj)
+
+    http_obj = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_obj),
+    )
+    assert http_obj["passed"] is False
+    assert "qualification_report_failed:bff_qualification:malformed_failure_reason" in http_obj["failures"]
+    assert "SYNTHETIC_MARKER_R8" not in json.dumps(http_obj)
+    assert "authorization" not in json.dumps(http_obj)
+    _assert_links_unverifiable(http_obj)
+
+
+def test_round8_finding2_unified_decision_status_rejects_blank_and_invalid_states(
+    tmp_path: Path,
+) -> None:
+    # 2a: dec-approved-8 has status="  " and decision_state="proposed" (both owner+BFF and BFF-only)
+    snap_blank = _positive_snapshot()
+    for dec in (snap_blank["owner_decisions"][-1], snap_blank["bff_decisions_pages"][1]["items"][-1]):
+        dec["status"] = "  "
+        dec["decision_state"] = "proposed"
+
+    rc_b, out_b = _run_cli_snapshot(tmp_path, "r8_f2_blank_status", snap_blank)
+    assert rc_b == 1
+    assert out_b["passed"] is False
+    assert out_b["decisions"]["proposed_count"] == 8
+    assert "malformed_status:owner_decision:dec-approved-8.status:blank_status" in out_b["failures"]
+    assert "malformed_status:bff_decision:dec-approved-8.status:blank_status" in out_b["failures"]
+    assert "window_drift:proposed_decision_missing_from_qualification_report:dec-approved-8" in out_b["failures"]
+    _assert_links_unverifiable(out_b)
+
+    http_b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_blank),
+    )
+    assert http_b["passed"] is False
+    assert http_b["decisions"]["proposed_count"] == 8
+    assert "malformed_status:owner_decision:dec-approved-8.status:blank_status" in http_b["failures"]
+    _assert_links_unverifiable(http_b)
+
+    snap_blank_bff = _make_bff_only_request_snapshot(snap_blank)
+    rc_bb, out_bb = _run_cli_snapshot(tmp_path, "r8_f2_blank_status_bff_only", snap_blank_bff)
+    assert rc_bb == 1
+    assert out_bb["passed"] is False
+    assert out_bb["decisions"]["proposed_count"] == 8
+    assert "malformed_status:bff_decision:dec-approved-8.status:blank_status" in out_bb["failures"]
+    _assert_links_unverifiable(out_bb)
+
+    # 2b: dec-approved-8 with only decision_state="proposd" (status removed) -> rejected by EvolutionDecisionState
+    snap_typo = _positive_snapshot()
+    for dec in (snap_typo["owner_decisions"][-1], snap_typo["bff_decisions_pages"][1]["items"][-1]):
+        dec.pop("status", None)
+        dec["decision_state"] = "proposd"
+
+    rc_t, out_t = _run_cli_snapshot(tmp_path, "r8_f2_typo_state", snap_typo)
+    assert rc_t == 1
+    assert out_t["passed"] is False
+    assert "malformed_status:owner_decision:dec-approved-8:invalid_status" in out_t["failures"]
+    assert "malformed_status:bff_decision:dec-approved-8:invalid_status" in out_t["failures"]
+    assert "proposd" not in json.dumps(out_t)
+    _assert_links_unverifiable(out_t)
+
+    http_t = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_typo),
+    )
+    assert http_t["passed"] is False
+    assert "malformed_status:owner_decision:dec-approved-8:invalid_status" in http_t["failures"]
+    _assert_links_unverifiable(http_t)
+
+    snap_typo_bff = _make_bff_only_request_snapshot(snap_typo)
+    rc_tb, out_tb = _run_cli_snapshot(tmp_path, "r8_f2_typo_state_bff_only", snap_typo_bff)
+    assert rc_tb == 1
+    assert out_tb["passed"] is False
+    assert "malformed_status:bff_decision:dec-approved-8:invalid_status" in out_tb["failures"]
+    _assert_links_unverifiable(out_tb)
+
+
+def test_round8_finding3_row_level_observation_timestamps_detected_while_preserving_legal_rows(
+    tmp_path: Path,
+) -> None:
+    def _mutate_prog_row(s: Dict[str, Any]) -> None:
+        s["bff_programs_pages"][1]["items"][0]["meta"] = {"snapshot_at": "2025-12-01T01:00:00Z"}
+
+    def _mutate_dec_row(s: Dict[str, Any]) -> None:
+        s["bff_decisions_pages"][1]["items"][0]["meta"] = {"snapshot_at": "2025-12-01T01:00:00Z"}
+
+    def _mutate_qual_row(s: Dict[str, Any]) -> None:
+        s["owner_qualification_pages"][0]["items"][0]["meta"] = {"snapshot_at": "2025-12-01T01:00:00Z"}
+        s["bff_qualification_pages"][0]["data"]["items"][0]["meta"] = {
+            "snapshot_at": "2025-12-01T01:00:00Z"
+        }
+
+    for label, mutator in (
+        ("prog_row_meta", _mutate_prog_row),
+        ("dec_row_meta", _mutate_dec_row),
+        ("qual_row_meta", _mutate_qual_row),
+    ):
+        snap = _positive_snapshot()
+        mutator(snap)
+
+        rc, out = _run_cli_snapshot(tmp_path, f"r8_f3_{label}", snap)
+        assert rc == 1
+        assert out["passed"] is False
+        assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out["failures"]), out["failures"]
+        _assert_links_unverifiable(out)
+
+        http_res = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(snap),
+        )
+        assert http_res["passed"] is False
+        assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_res["failures"]), (
+            http_res["failures"]
+        )
+        _assert_links_unverifiable(http_res)
+
+    # Legal baseline without per-row timestamps continues to pass
+    snap_ok = _positive_snapshot()
+    rc_ok, out_ok = _run_cli_snapshot(tmp_path, "r8_f3_legal_no_row_ts", snap_ok)
+    assert rc_ok == 0, out_ok["failures"]
+    assert out_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round8_finding4_metric_alias_conflicts_never_shadow_forbidden_links(
+    tmp_path: Path,
+) -> None:
+    # 4a: dec-approved-8 linked to prog-manual-2 has metric_name=rolling_drawdown_multiple and metric=severity1_incident_count
+    snap_forb = _positive_snapshot()
+    for dec in (snap_forb["owner_decisions"][-1], snap_forb["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"][0]["metric"] = "severity1_incident_count"
+
+    rc_f, out_f = _run_cli_snapshot(tmp_path, "r8_f4_forbidden_alias_shadow", snap_forb)
+    assert rc_f == 1
+    assert out_f["passed"] is False
+    assert "forbidden_program_link:severity1_incident_count:1" in out_f["failures"]
+    assert (
+        "conflicting_metric:owner_decision:dec-approved-8:threshold_snapshots[0]"
+        in out_f["failures"]
+    )
+    assert (
+        "conflicting_metric:bff_decision:dec-approved-8:threshold_snapshots[0]"
+        in out_f["failures"]
+    )
+    _assert_links_unverifiable(out_f)
+
+    http_f = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_forb),
+    )
+    assert http_f["passed"] is False
+    assert "forbidden_program_link:severity1_incident_count:1" in http_f["failures"]
+    assert (
+        "conflicting_metric:owner_decision:dec-approved-8:threshold_snapshots[0]"
+        in http_f["failures"]
+    )
+    _assert_links_unverifiable(http_f)
+
+    # 4b: Non-forbidden metric alias conflict still fails closed and marks links unverifiable
+    snap_conf = _positive_snapshot()
+    for dec in (snap_conf["owner_decisions"][-1], snap_conf["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"][0]["metric"] = "rolling_sharpe_ratio"
+    res_conf = verifier.verify_snapshot(snap_conf)
+    assert res_conf["passed"] is False
+    assert "conflicting_metric:owner_decision:dec-approved-8:threshold_snapshots[0]" in res_conf["failures"]
+    _assert_links_unverifiable(res_conf)
+
+    # 4c: Identical metric alias pair (metric_name == metric) remains valid
+    snap_same = _positive_snapshot()
+    for dec in (snap_same["owner_decisions"][-1], snap_same["bff_decisions_pages"][1]["items"][-1]):
+        dec["threshold_snapshots"][0]["metric"] = "rolling_drawdown_multiple"
+    res_same = verifier.verify_snapshot(snap_same)
+    assert res_same["passed"] is True, res_same["failures"]
+
+
+def test_round8_finding5_personas_incomplete_pagination_and_incomplete_program_criteria(
+    tmp_path: Path,
+) -> None:
+    # 5a: dec-infra-inc-7 needs persona classification; personas page_info.has_more=True -> MUST FAIL
+    snap_p = _positive_snapshot()
+    for dec in (snap_p["owner_decisions"][6], snap_p["bff_decisions_pages"][1]["items"][2]):
+        dec["persona_id"] = "p"
+    snap_p["personas"] = {"data": [], "page_info": {"has_more": True}}
+
+    rc_p, out_p = _run_cli_snapshot(tmp_path, "r8_f5_personas_has_more", snap_p)
+    assert rc_p == 1
+    assert out_p["passed"] is False
+    assert "pagination_incomplete:personas:has_more_true" in out_p["failures"]
+    assert "unresolved_persona_classification:p" in out_p["failures"]
+
+    http_p = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            snap_p,
+            overrides={"/api/v1/personas": {"data": [], "page_info": {"has_more": True}}},
+        ),
+    )
+    assert http_p["passed"] is False
+    assert "pagination_incomplete:personas:has_more_true" in http_p["failures"]
+    assert "unresolved_persona_classification:p" in http_p["failures"]
+
+    # Companion 5a: complete terminal personas response (has_more=False) passes
+    snap_p_ok = copy.deepcopy(snap_p)
+    snap_p_ok["personas"] = {"data": [], "page_info": {"has_more": False}}
+    res_p_ok = verifier.verify_snapshot(snap_p_ok)
+    assert res_p_ok["passed"] is True, res_p_ok["failures"]
+
+    # 5b: prog-manual-2 changed to origin=auto_qualified with historical dec-approved-8 and empty criteria=[]
+    snap_empty_c = _positive_snapshot()
+    for prog in (snap_empty_c["owner_programs"][1], snap_empty_c["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["qualification"] = {
+            "decision_id": "dec-approved-8",
+            "criteria": [],
+            "policy_version": "2026-11-05.1",
+        }
+
+    rc_ec, out_ec = _run_cli_snapshot(tmp_path, "r8_f5_empty_prog_criteria", snap_empty_c)
+    assert rc_ec == 1
+    assert out_ec["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:incomplete_qualification_criteria" in out_ec["failures"]
+    assert "malformed_program_link:bff:prog-manual-2:incomplete_qualification_criteria" in out_ec["failures"]
+    _assert_links_unverifiable(out_ec)
+
+    http_ec = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_empty_c),
+    )
+    assert http_ec["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:incomplete_qualification_criteria" in http_ec["failures"]
+    _assert_links_unverifiable(http_ec)
+
+    # Companion 5b-partial: 1-item criteria also fails as incomplete
+    snap_part_c = _positive_snapshot()
+    for prog in (snap_part_c["owner_programs"][1], snap_part_c["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["qualification"] = {
+            "decision_id": "dec-approved-8",
+            "criteria": [{"criterion": "real_threshold_signal", "result": "passed"}],
+            "policy_version": "2026-11-05.1",
+        }
+    res_part = verifier.verify_snapshot(snap_part_c)
+    assert res_part["passed"] is False
+    assert "malformed_program_link:owner:prog-manual-2:incomplete_qualification_criteria" in res_part["failures"]
+    _assert_links_unverifiable(res_part)
+
+    # Companion 5b-missing: historical auto_qualified decision not in report and lacking criteria fails
+    snap_miss_c = _positive_snapshot()
+    for prog in (snap_miss_c["owner_programs"][1], snap_miss_c["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["qualification"] = {
+            "decision_id": "dec-approved-8",
+            "policy_version": "2026-11-05.1",
+        }
+    res_miss = verifier.verify_snapshot(snap_miss_c)
+    assert res_miss["passed"] is False
+    assert (
+        "untraceable_auto_qualified_program:owner:prog-manual-2:missing_qualification_criteria"
+        in res_miss["failures"]
+    )
+    _assert_links_unverifiable(res_miss)
+
+    # Companion 5b-valid: historical auto_qualified decision with full 6 passed criteria passes
+    snap_full_c = _positive_snapshot()
+    for prog in (snap_full_c["owner_programs"][1], snap_full_c["bff_programs_pages"][1]["items"][0]):
+        prog["origin"] = "auto_qualified"
+        prog["qualification"] = {
+            "decision_id": "dec-approved-8",
+            "criteria": _criteria(failing=None),
+            "policy_version": "2026-11-05.1",
+        }
+    res_full = verifier.verify_snapshot(snap_full_c)
+    assert res_full["passed"] is True, res_full["failures"]
+    assert res_full["forbidden_program_links"]["zero_forbidden_links_verified"] is True
