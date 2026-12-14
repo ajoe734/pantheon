@@ -6149,3 +6149,641 @@ def test_round14_finding2_management_evolution_journal_unavailable_fails_closed(
         assert http_2d["forbidden_program_links"]["unqualified_linked_count"] == 0
         assert http_2d["forbidden_program_links"]["incident_followup_linked_count"] == 0
         assert http_2d["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+
+def test_round15_program_lifecycle_links_consistency_and_timestamps(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _set_prog2(snap: Dict[str, Any], owner_patch: Mapping[str, Any], bff_patch: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        out = copy.deepcopy(snap)
+        out["owner_programs"][1].update(copy.deepcopy(dict(owner_patch)))
+        out["bff_programs_pages"][1]["items"][0].update(
+            copy.deepcopy(dict(owner_patch if bff_patch is None else bff_patch))
+        )
+        return out
+
+    def _assert_cli_and_http_fail(
+        case_name: str,
+        snap: Dict[str, Any],
+        expected_substr: str,
+        *,
+        check_bff_only_http: bool = True,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        rc, out_cli = _run_cli_snapshot(tmp_path, case_name, snap)
+        assert rc == 1, case_name
+        assert out_cli["passed"] is False, case_name
+        assert any(expected_substr in f for f in out_cli["failures"]), (case_name, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        http_both = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap),
+            clock=fixed_clock,
+        )
+        assert http_both["passed"] is False, case_name
+        assert any(expected_substr in f for f in http_both["failures"]), (case_name, http_both["failures"])
+        _assert_links_unverifiable(http_both)
+
+        if check_bff_only_http:
+            http_bff = verifier.verify_http(
+                bff_url="http://bff.local",
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert http_bff["passed"] is False, case_name
+            assert any(expected_substr in f for f in http_bff["failures"]), (case_name, http_bff["failures"])
+            _assert_links_unverifiable(http_bff)
+        return out_cli, http_both
+
+    # 1. Positive companions:
+    # 1a: Legal defaults (explicit empty lists / null optional lifecycle blocks on owner, omitted on BFF)
+    snap_defaults = _set_prog2(
+        _positive_snapshot(),
+        {
+            "run_ids": [],
+            "run_links": [],
+            "action_receipts": [],
+            "review": None,
+            "approval": None,
+            "rejection": None,
+        },
+        {},
+    )
+    rc_def, out_def = _run_cli_snapshot(tmp_path, "r15_pos_defaults", snap_defaults)
+    assert rc_def == 0, out_def["failures"]
+    assert out_def["passed"] is True
+    assert out_def["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert out_def["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert out_def["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert out_def["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    # 1b: Consistent active program with run_ids, run_links, review, approval.decisions, action_receipts
+    #     plus a consistent retired/rejected companion program on page 2
+    active_patch = {
+        "status": "active",
+        "run_ids": ["run-1"],
+        "run_links": [
+            {
+                "run_id": "run-1",
+                "decision_id": "dec-approved-8",
+                "downstream_kind": "research",
+                "linked_at": EVAL_AT_STR,
+            }
+        ],
+        "review": {
+            "approval_id": "appr-r15-1",
+            "approval_revision": 2,
+            "submitted_by": "op-1",
+            "submitted_at": DEC_CREATED_STR,
+        },
+        "approval": {
+            "approval_id": "appr-r15-1",
+            "approved_by": "human-1",
+            "activated_by": "op-1",
+            "activated_at": EVAL_AT_STR,
+            "decisions": [
+                {
+                    "decision_id": "dec-approved-8",
+                    "decision_state": "approved",
+                    "approval_decision_id": "appr-r15-1",
+                    "outbox_id": "outbox-r15-1",
+                }
+            ],
+        },
+        "action_receipts": [
+            {
+                "receipt_id": "rcpt-1",
+                "program_id": "prog-manual-2",
+                "action_id": "submit_evolution_review",
+                "status": "under_review",
+                "executed_at": DEC_CREATED_STR,
+                "prior_status": "draft",
+                "new_status": "under_review",
+                "revision": 2,
+                "details": {
+                    "approval_id": "appr-r15-1",
+                    "source_decision_ids": ["dec-approved-8"],
+                },
+            },
+            {
+                "receipt_id": "rcpt-2",
+                "program_id": "prog-manual-2",
+                "action_id": "approve_program",
+                "status": "active",
+                "executed_at": EVAL_AT_STR,
+                "prior_status": "under_review",
+                "new_status": "active",
+                "revision": 3,
+                "details": {
+                    "approval_id": "appr-r15-1",
+                    "decisions": [
+                        {
+                            "decision_id": "dec-approved-8",
+                            "decision_state": "approved",
+                            "approval_decision_id": "appr-r15-1",
+                            "outbox_id": "outbox-r15-1",
+                        }
+                    ],
+                },
+            },
+        ],
+    }
+    rejected_patch = {
+        "status": "retired",
+        "rejection": {
+            "reason": "operator rejected",
+            "rejected_by": "human-2",
+            "rejected_at": EVAL_AT_STR,
+            "decisions": [
+                {
+                    "decision_id": "dec-approved-8",
+                    "decision_state": "rejected",
+                    "approval_decision_id": "program-reject:dec-approved-8",
+                    "outbox_id": None,
+                }
+            ],
+        },
+        "action_receipts": [
+            {
+                "receipt_id": "rcpt-rej-1",
+                "program_id": "prog-manual-2",
+                "action_id": "reject_program",
+                "status": "retired",
+                "executed_at": EVAL_AT_STR,
+                "prior_status": "under_review",
+                "new_status": "retired",
+                "revision": 3,
+                "details": {
+                    "reason": "operator rejected",
+                    "rejected_decisions": [
+                        {
+                            "decision_id": "dec-approved-8",
+                            "decision_state": "rejected",
+                            "approval_decision_id": "program-reject:dec-approved-8",
+                            "outbox_id": None,
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+    snap_consistent = _set_prog2(_positive_snapshot(), active_patch)
+    snap_rejected = _set_prog2(_positive_snapshot(), rejected_patch)
+
+    for pos_label, pos_snap in (
+        ("r15_pos_consistent", snap_consistent),
+        ("r15_pos_rejected", snap_rejected),
+    ):
+        for cli_name, cli_snap in (
+            (f"{pos_label}_full", pos_snap),
+            (f"{pos_label}_bff", _make_bff_only_request_snapshot(pos_snap)),
+        ):
+            rc_ok, out_ok = _run_cli_snapshot(tmp_path, cli_name, cli_snap)
+            assert rc_ok == 0, (cli_name, out_ok["failures"])
+            assert out_ok["passed"] is True
+            assert out_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+            assert out_ok["forbidden_program_links"]["unqualified_linked_count"] == 0
+            assert out_ok["forbidden_program_links"]["incident_followup_linked_count"] == 0
+            assert out_ok["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+        for evo_url, pm_url, expected_mode in (
+            (None, None, "bff_http"),
+            ("http://evolution.local", "http://postmortems.local", "owner_and_bff_http"),
+        ):
+            http_ok = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(pos_snap),
+                clock=fixed_clock,
+            )
+            assert http_ok["passed"] is True, (pos_label, expected_mode, http_ok["failures"])
+            assert http_ok["source_mode"] == expected_mode
+            assert http_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+            assert http_ok["forbidden_program_links"]["unqualified_linked_count"] == 0
+            assert http_ok["forbidden_program_links"]["incident_followup_linked_count"] == 0
+            assert http_ok["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    # 2. R15 Repro 1: page-2 prog-manual-2 active with run_links -> dec-followup-3
+    snap_r15_1 = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "active",
+            "run_ids": ["run-1"],
+            "run_links": [
+                {
+                    "run_id": "run-1",
+                    "decision_id": "dec-followup-3",
+                    "downstream_kind": "research",
+                    "linked_at": EVAL_AT_STR,
+                }
+            ],
+        },
+    )
+    out_r15_1_cli, out_r15_1_http = _assert_cli_and_http_fail(
+        "r15_repro1_run_links_followup",
+        snap_r15_1,
+        "forbidden_program_link:incident_followup_required:",
+    )
+    for res in (out_r15_1_cli, out_r15_1_http):
+        assert {
+            "program_id": "prog-manual-2",
+            "decision_id": "dec-followup-3",
+            "via": "program_run_link",
+        } in res["forbidden_program_links"]["incident_followup_links"]
+        assert any("run_link_decision_not_in_source_decision_ids" in f for f in res["failures"])
+
+    # 3. R15 Repro 2: page-2 prog-manual-2 under_review with submit_evolution_review receipt
+    #    details.source_decision_ids -> dec-severity-4
+    snap_r15_2 = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "under_review",
+            "action_receipts": [
+                {
+                    "receipt_id": "rcpt-sub-1",
+                    "program_id": "prog-manual-2",
+                    "action_id": "submit_evolution_review",
+                    "status": "under_review",
+                    "executed_at": EVAL_AT_STR,
+                    "details": {"source_decision_ids": ["dec-severity-4"]},
+                }
+            ],
+        },
+    )
+    out_r15_2_cli, out_r15_2_http = _assert_cli_and_http_fail(
+        "r15_repro2_receipt_severity",
+        snap_r15_2,
+        "forbidden_program_link:severity1_incident_count:",
+    )
+    for res in (out_r15_2_cli, out_r15_2_http):
+        assert {
+            "program_id": "prog-manual-2",
+            "decision_id": "dec-severity-4",
+            "via": "program_receipt_source_decision",
+        } in res["forbidden_program_links"]["incident_severity_links"]
+        assert any("receipt_source_decision_ids_mismatch" in f for f in res["failures"])
+
+    # 4. Single-side conflicts (owner vs BFF) must fail closed
+    snap_single_owner = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "active",
+            "run_ids": ["run-1"],
+            "run_links": [
+                {
+                    "run_id": "run-1",
+                    "decision_id": "dec-approved-8",
+                    "downstream_kind": "research",
+                    "linked_at": EVAL_AT_STR,
+                }
+            ],
+        },
+        {"status": "active"},
+    )
+    _assert_cli_and_http_fail(
+        "r15_single_side_owner_only_run_links",
+        snap_single_owner,
+        "owner_bff_mismatch:programs:field_differs:prog-manual-2",
+        check_bff_only_http=False,
+    )
+
+    snap_single_bff = _set_prog2(
+        _positive_snapshot(),
+        {"status": "under_review"},
+        {
+            "status": "under_review",
+            "action_receipts": [
+                {
+                    "receipt_id": "rcpt-sub-bff",
+                    "program_id": "prog-manual-2",
+                    "action_id": "submit_evolution_review",
+                    "status": "under_review",
+                    "executed_at": EVAL_AT_STR,
+                    "details": {"source_decision_ids": ["dec-approved-8"]},
+                }
+            ],
+        },
+    )
+    _assert_cli_and_http_fail(
+        "r15_single_side_bff_only_receipt",
+        snap_single_bff,
+        "owner_bff_mismatch:programs:field_differs:prog-manual-2",
+        check_bff_only_http=False,
+    )
+
+    # 5. Unknown / untraceable decision ID across run_links, approval.decisions, and receipts
+    for unk_name, unk_patch in (
+        (
+            "r15_unknown_run_link",
+            {
+                "status": "active",
+                "run_ids": ["run-1"],
+                "run_links": [
+                    {
+                        "run_id": "run-1",
+                        "decision_id": "dec-unknown-999",
+                        "downstream_kind": "research",
+                        "linked_at": EVAL_AT_STR,
+                    }
+                ],
+            },
+        ),
+        (
+            "r15_unknown_approval_dec",
+            {
+                "status": "active",
+                "approval": {
+                    "approval_id": "appr-unk",
+                    "activated_at": EVAL_AT_STR,
+                    "decisions": [{"decision_id": "dec-unknown-999", "decision_state": "approved"}],
+                },
+            },
+        ),
+        (
+            "r15_unknown_receipt_dec",
+            {
+                "status": "under_review",
+                "action_receipts": [
+                    {
+                        "receipt_id": "rcpt-unk",
+                        "program_id": "prog-manual-2",
+                        "action_id": "submit_evolution_review",
+                        "status": "under_review",
+                        "executed_at": EVAL_AT_STR,
+                        "details": {"source_decision_ids": ["dec-unknown-999"]},
+                    }
+                ],
+            },
+        ),
+    ):
+        _assert_cli_and_http_fail(
+            unk_name,
+            _set_prog2(_positive_snapshot(), unk_patch),
+            "untraceable_program_decision_link:",
+        )
+
+    # 6. approval.decisions, rejection.decisions, and receipt details.decisions/rejected_decisions
+    for blk_name, blk_patch, expected_code in (
+        (
+            "r15_approval_forbidden_followup",
+            {
+                "status": "active",
+                "approval": {
+                    "approval_id": "appr-bad-1",
+                    "activated_at": EVAL_AT_STR,
+                    "decisions": [{"decision_id": "dec-followup-3", "decision_state": "approved"}],
+                },
+            },
+            "forbidden_program_link:incident_followup_required:",
+        ),
+        (
+            "r15_rejection_forbidden_severity",
+            {
+                "status": "retired",
+                "rejection": {
+                    "reason": "no",
+                    "rejected_at": EVAL_AT_STR,
+                    "decisions": [{"decision_id": "dec-severity-4", "decision_state": "rejected"}],
+                },
+            },
+            "forbidden_program_link:severity1_incident_count:",
+        ),
+        (
+            "r15_approve_receipt_contradicts_source",
+            {
+                "status": "active",
+                "approval": {
+                    "approval_id": "appr-ok-1",
+                    "activated_at": EVAL_AT_STR,
+                    "decisions": [{"decision_id": "dec-approved-8", "decision_state": "approved"}],
+                },
+                "action_receipts": [
+                    {
+                        "receipt_id": "rcpt-app-bad",
+                        "program_id": "prog-manual-2",
+                        "action_id": "approve_program",
+                        "status": "active",
+                        "executed_at": EVAL_AT_STR,
+                        "details": {
+                            "decisions": [{"decision_id": "dec-qual-1", "decision_state": "approved"}]
+                        },
+                    }
+                ],
+            },
+            "receipt_decisions_mismatch",
+        ),
+        (
+            "r15_reject_receipt_contradicts_source",
+            {
+                "status": "retired",
+                "rejection": {
+                    "reason": "no",
+                    "rejected_at": EVAL_AT_STR,
+                    "decisions": [{"decision_id": "dec-approved-8", "decision_state": "rejected"}],
+                },
+                "action_receipts": [
+                    {
+                        "receipt_id": "rcpt-rej-bad",
+                        "program_id": "prog-manual-2",
+                        "action_id": "reject_program",
+                        "status": "retired",
+                        "executed_at": EVAL_AT_STR,
+                        "details": {
+                            "rejected_decisions": [{"decision_id": "dec-qual-1", "decision_state": "rejected"}]
+                        },
+                    }
+                ],
+            },
+            "receipt_rejected_decisions_mismatch",
+        ),
+    ):
+        _assert_cli_and_http_fail(blk_name, _set_prog2(_positive_snapshot(), blk_patch), expected_code)
+
+    # 7. Event timestamps: future linked_at=2027-01-01T00:00:00Z, invalid/blank linked_at,
+    #    future activated_at, rejected_at, executed_at
+    for ts_name, ts_patch, expected_ts_err in (
+        (
+            "r15_future_linked_at",
+            {
+                "status": "active",
+                "run_ids": ["run-1"],
+                "run_links": [
+                    {
+                        "run_id": "run-1",
+                        "decision_id": "dec-approved-8",
+                        "downstream_kind": "research",
+                        "linked_at": "2027-01-01T00:00:00Z",
+                    }
+                ],
+            },
+            "after_observation_window",
+        ),
+        (
+            "r15_blank_linked_at",
+            {
+                "status": "active",
+                "run_ids": ["run-1"],
+                "run_links": [
+                    {
+                        "run_id": "run-1",
+                        "decision_id": "dec-approved-8",
+                        "downstream_kind": "research",
+                        "linked_at": "",
+                    }
+                ],
+            },
+            "invalid_linked_at",
+        ),
+        (
+            "r15_future_activated_at",
+            {
+                "status": "active",
+                "approval": {
+                    "approval_id": "appr-fut",
+                    "activated_at": "2027-01-01T00:00:00Z",
+                    "decisions": [{"decision_id": "dec-approved-8", "decision_state": "approved"}],
+                },
+            },
+            "after_observation_window",
+        ),
+        (
+            "r15_future_rejected_at",
+            {
+                "status": "retired",
+                "rejection": {
+                    "reason": "late",
+                    "rejected_at": "2027-01-01T00:00:00Z",
+                    "decisions": [{"decision_id": "dec-approved-8", "decision_state": "rejected"}],
+                },
+            },
+            "after_observation_window",
+        ),
+        (
+            "r15_future_receipt_executed_at",
+            {
+                "status": "under_review",
+                "action_receipts": [
+                    {
+                        "receipt_id": "rcpt-fut",
+                        "program_id": "prog-manual-2",
+                        "action_id": "submit_evolution_review",
+                        "status": "under_review",
+                        "executed_at": "2027-01-01T00:00:00Z",
+                        "details": {"source_decision_ids": ["dec-approved-8"]},
+                    }
+                ],
+            },
+            "after_observation_window",
+        ),
+    ):
+        _assert_cli_and_http_fail(ts_name, _set_prog2(_positive_snapshot(), ts_patch), expected_ts_err)
+
+    # 8. run_id missing from run_ids, non-forbidden source mismatch, malformed types,
+    #    nested foreign tenant, and Bearer sanitization
+    snap_missing_run_id = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "active",
+            "run_ids": ["run-other"],
+            "run_links": [
+                {
+                    "run_id": "run-1",
+                    "decision_id": "dec-approved-8",
+                    "downstream_kind": "research",
+                    "linked_at": EVAL_AT_STR,
+                }
+            ],
+        },
+    )
+    _assert_cli_and_http_fail(
+        "r15_run_id_missing_from_run_ids",
+        snap_missing_run_id,
+        "run_link_run_id_not_in_run_ids",
+    )
+
+    snap_nonforbidden_mismatch = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "active",
+            "run_ids": ["run-1"],
+            "run_links": [
+                {
+                    "run_id": "run-1",
+                    "decision_id": "dec-qual-1",
+                    "downstream_kind": "research",
+                    "linked_at": EVAL_AT_STR,
+                }
+            ],
+        },
+    )
+    _assert_cli_and_http_fail(
+        "r15_run_link_nonforbidden_mismatch",
+        snap_nonforbidden_mismatch,
+        "run_link_decision_not_in_source_decision_ids",
+    )
+
+    snap_foreign_nested_tenant = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "active",
+            "run_ids": ["run-1"],
+            "run_links": [
+                {
+                    "run_id": "run-1",
+                    "decision_id": "dec-approved-8",
+                    "tenant_id": "tenant-foreign-z",
+                    "linked_at": EVAL_AT_STR,
+                }
+            ],
+        },
+    )
+    _assert_cli_and_http_fail(
+        "r15_run_link_foreign_tenant",
+        snap_foreign_nested_tenant,
+        "tenant_mismatch:",
+    )
+
+    fake_secret = "Bearer secret-r15-token-999"
+    snap_secret_id = _set_prog2(
+        _positive_snapshot(),
+        {
+            "status": "active",
+            "run_ids": ["run-1"],
+            "run_links": [
+                {
+                    "run_id": "run-1",
+                    "decision_id": fake_secret,
+                    "linked_at": EVAL_AT_STR,
+                }
+            ],
+        },
+    )
+    out_sec_cli, out_sec_http = _assert_cli_and_http_fail(
+        "r15_secret_sanitized",
+        snap_secret_id,
+        "untraceable_program_decision_link:",
+    )
+    assert "secret-r15-token-999" not in json.dumps(out_sec_cli)
+    assert "secret-r15-token-999" not in json.dumps(out_sec_http)
+
+    for mal_name, mal_patch in (
+        ("r15_malformed_run_links_str", {"status": "active", "run_links": "run-1"}),
+        ("r15_malformed_run_links_item", {"status": "active", "run_links": ["dec-approved-8"]}),
+        ("r15_malformed_approval_list", {"status": "active", "approval": ["dec-approved-8"]}),
+        ("r15_malformed_receipts_str", {"status": "under_review", "action_receipts": "rcpt-1"}),
+    ):
+        _assert_cli_and_http_fail(
+            mal_name,
+            _set_prog2(_positive_snapshot(), mal_patch),
+            "malformed_program_link:",
+        )

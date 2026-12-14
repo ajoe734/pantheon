@@ -146,6 +146,22 @@ HAPPENED_EVENT_TIMESTAMP_FIELDS: Tuple[str, ...] = (
     "initiatedAt",
     "triggered_at",
     "triggeredAt",
+    "linked_at",
+    "linkedAt",
+    "submitted_at",
+    "submittedAt",
+    "activated_at",
+    "activatedAt",
+    "rejected_at",
+    "rejectedAt",
+    "approved_at",
+    "approvedAt",
+    "frozen_at",
+    "frozenAt",
+    "unfrozen_at",
+    "unfrozenAt",
+    "promoted_at",
+    "promotedAt",
 )
 
 
@@ -1125,10 +1141,316 @@ def _decision_equivalence_key(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
     )
 
 
+def _extract_string_alias_field(
+    obj: Mapping[str, Any],
+    keys: Tuple[str, ...],
+    *,
+    prefix: str,
+) -> Tuple[Optional[str], List[str], bool]:
+    """Extract an optional string field across aliases, rejecting non-string, blank, or conflict."""
+    vals: List[str] = []
+    errs: List[str] = []
+    saw_present = False
+    for k in keys:
+        if k in obj and obj.get(k) is not None:
+            saw_present = True
+            raw_v = obj.get(k)
+            if not isinstance(raw_v, str) or not raw_v.strip():
+                errs.append(f"malformed_program_link:{prefix}:invalid_{k}")
+            else:
+                vals.append(raw_v.strip())
+    if len(set(vals)) > 1:
+        errs.append(f"malformed_program_link:{prefix}:conflicting_{keys[0]}")
+    val = vals[0] if vals and not errs else None
+    return val, errs, saw_present
+
+
+def _extract_string_list_aliases(
+    obj: Mapping[str, Any],
+    keys: Tuple[str, ...],
+    *,
+    prefix: str,
+    allow_null_or_absent: bool,
+) -> Tuple[Optional[List[str]], Tuple[Any, ...], List[str]]:
+    """Extract and validate a string list across alias keys."""
+    if allow_null_or_absent:
+        present = [k for k in keys if k in obj and obj.get(k) is not None]
+        if not present:
+            return None, (), []
+    else:
+        present = [k for k in keys if k in obj]
+        if not present:
+            return None, ("ABSENT",), []
+
+    errs: List[str] = []
+    all_vals: List[str] = []
+    key_sets: List[Tuple[str, ...]] = []
+    for k in present:
+        raw_val = obj.get(k)
+        if raw_val is None:
+            errs.append(f"malformed_program_link:{prefix}:{k}_null")
+            return None, ("NULL", k), errs
+        if not isinstance(raw_val, list):
+            errs.append(f"malformed_program_link:{prefix}:{k}_not_list")
+            return None, ("INVALID", k, type(raw_val).__name__), errs
+        items: List[str] = []
+        for idx, elem in enumerate(raw_val):
+            if not isinstance(elem, str) or not elem.strip():
+                errs.append(f"malformed_program_link:{prefix}:invalid_{k}[{idx}]")
+            else:
+                stripped = elem.strip()
+                items.append(stripped)
+                all_vals.append(stripped)
+        key_sets.append(tuple(sorted(set(items))))
+    if len(set(key_sets)) > 1:
+        errs.append(f"malformed_program_link:{prefix}:conflicting_{keys[0]}")
+        return list(dict.fromkeys(all_vals)), ("CONFLICT", tuple(key_sets)), errs
+    if errs:
+        return list(dict.fromkeys(all_vals)), ("INVALID_ITEMS", key_sets[0] if key_sets else (), len(errs)), errs
+    return list(dict.fromkeys(all_vals)), key_sets[0], []
+
+
+def _extract_decision_summary_entries(
+    raw_entries: Any,
+    *,
+    prefix: str,
+) -> Tuple[List[str], Tuple[Any, ...], List[str]]:
+    """Validate formal decision summary list entries (approval.decisions, rejection.decisions, receipt details)."""
+    if raw_entries is None:
+        return [], ("NULL",), [f"malformed_program_link:{prefix}_null"]
+    if not isinstance(raw_entries, list):
+        return [], ("INVALID", type(raw_entries).__name__), [f"malformed_program_link:{prefix}_not_list"]
+
+    dec_ids: List[str] = []
+    sig_entries: List[Tuple[Any, ...]] = []
+    errs: List[str] = []
+    allowed_hist_states = ALLOWED_DECISION_STATES | {"executing"}
+
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, Mapping):
+            errs.append(f"malformed_program_link:{prefix}[{idx}]:item_not_object")
+            if isinstance(item, str) and item.strip():
+                dec_ids.append(item.strip())
+                sig_entries.append(("NON_OBJECT_STR", item.strip()))
+            else:
+                sig_entries.append(("INVALID_ITEM", type(item).__name__))
+            continue
+
+        d_vals: List[str] = []
+        d_err = False
+        for dk in ("decision_id", "decisionId"):
+            if dk in item and item.get(dk) is not None:
+                raw_d = item.get(dk)
+                if not isinstance(raw_d, str) or not raw_d.strip():
+                    errs.append(f"malformed_program_link:{prefix}[{idx}]:invalid_{dk}")
+                    d_err = True
+                else:
+                    d_vals.append(raw_d.strip())
+        if not d_vals and not d_err:
+            errs.append(f"malformed_program_link:{prefix}[{idx}]:missing_decision_id")
+            d_err = True
+        elif len(set(d_vals)) > 1:
+            errs.append(f"malformed_program_link:{prefix}[{idx}]:conflicting_decision_id")
+            d_err = True
+        for dv in dict.fromkeys(d_vals):
+            dec_ids.append(dv)
+
+        st_found, st_errs = _extract_explicit_statuses(
+            item,
+            fields=("decision_state", "status", "state"),
+            prefix=f"{prefix}[{idx}]",
+            allowed_values=allowed_hist_states,
+            require_non_empty=False,
+        )
+        errs.extend(st_errs)
+        norm_st = st_found[0][1] if st_found and not st_errs else ("ERR" if st_errs else "")
+
+        app_dec = _first_non_empty(item.get("approval_decision_id"), item.get("approvalDecisionId"))
+        outbox = _first_non_empty(item.get("outbox_id"), item.get("outboxId"))
+        sig_entries.append(
+            (
+                tuple(sorted(set(d_vals))) if d_vals else ("MISSING",),
+                norm_st,
+                str(app_dec).strip() if isinstance(app_dec, str) else (None if app_dec is None else repr(app_dec)),
+                str(outbox).strip() if isinstance(outbox, str) else (None if outbox is None else repr(outbox)),
+                bool(d_err or st_errs),
+            )
+        )
+
+    return dec_ids, tuple(sig_entries), errs
+
+
+def _normalize_program_lifecycle_sigs(program: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """Return canonical equivalence signatures for formal program lifecycle fields."""
+    _, run_ids_sig, _ = _extract_string_list_aliases(
+        program,
+        ("run_ids", "runIds"),
+        prefix="program_eq",
+        allow_null_or_absent=True,
+    )
+
+    def _norm_run_links(raw_links: Any) -> Tuple[Any, ...]:
+        if raw_links is None:
+            return ()
+        if not isinstance(raw_links, list):
+            return ("INVALID", type(raw_links).__name__)
+        entries: List[Tuple[Any, ...]] = []
+        for item in raw_links:
+            if not isinstance(item, Mapping):
+                entries.append(("INVALID_ITEM", type(item).__name__, repr(item) if isinstance(item, str) else ""))
+                continue
+            r_id, r_errs, _ = _extract_string_alias_field(item, ("run_id", "runId"), prefix="program_eq.rl")
+            d_id, d_errs, _ = _extract_string_alias_field(item, ("decision_id", "decisionId"), prefix="program_eq.rl")
+            k_id, k_errs, _ = _extract_string_alias_field(item, ("downstream_kind", "downstreamKind"), prefix="program_eq.rl")
+            raw_lat = item.get("linked_at") if "linked_at" in item else item.get("linkedAt")
+            entries.append(
+                (
+                    r_id or ("ERR" if r_errs else ""),
+                    d_id or ("ERR" if d_errs else ""),
+                    k_id or ("ERR" if k_errs else ""),
+                    _normalize_timestamp_key(raw_lat),
+                    bool(r_errs or d_errs or k_errs),
+                )
+            )
+        return tuple(sorted(entries, key=repr))
+
+    present_rl = [k for k in ("run_links", "runLinks") if k in program and program.get(k) is not None]
+    if not present_rl:
+        run_links_sig: Any = ()
+    else:
+        rl_sigs = [_norm_run_links(program.get(k)) for k in present_rl]
+        run_links_sig = ("CONFLICT", tuple(rl_sigs)) if len(set(rl_sigs)) > 1 else rl_sigs[0]
+
+    raw_review = program.get("review")
+    if raw_review is None:
+        review_sig: Any = None
+    elif not isinstance(raw_review, Mapping):
+        review_sig = ("INVALID", type(raw_review).__name__)
+    else:
+        rev_aid = _first_non_empty(raw_review.get("approval_id"), raw_review.get("approvalId"))
+        rev_arevision = _first_non_empty(raw_review.get("approval_revision"), raw_review.get("approvalRevision"))
+        rev_sub_by = _first_non_empty(raw_review.get("submitted_by"), raw_review.get("submittedBy"))
+        rev_sub_at = raw_review.get("submitted_at") if "submitted_at" in raw_review else raw_review.get("submittedAt")
+        review_sig = (
+            str(rev_aid).strip() if isinstance(rev_aid, str) else rev_aid,
+            rev_arevision if _is_int(rev_arevision) else repr(rev_arevision),
+            str(rev_sub_by).strip() if isinstance(rev_sub_by, str) else rev_sub_by,
+            _normalize_timestamp_key(rev_sub_at),
+        )
+
+    def _norm_decision_block(block: Any, ts_keys: Tuple[str, str], extra_keys: Tuple[str, ...]) -> Any:
+        if block is None:
+            return None
+        if not isinstance(block, Mapping):
+            return ("INVALID", type(block).__name__)
+        if "decisions" in block:
+            _, decs_sig, _ = _extract_decision_summary_entries(block.get("decisions"), prefix="program_eq")
+        else:
+            decs_sig = ("ABSENT",)
+        raw_ts = block.get(ts_keys[0]) if ts_keys[0] in block else block.get(ts_keys[1])
+        extras = tuple(
+            str(block.get(ek)).strip() if isinstance(block.get(ek), str) else block.get(ek)
+            for ek in extra_keys
+        )
+        return (extras, _normalize_timestamp_key(raw_ts), decs_sig)
+
+    approval_sig = _norm_decision_block(
+        program.get("approval"),
+        ("activated_at", "activatedAt"),
+        ("approval_id", "approved_by", "activated_by"),
+    )
+    rejection_sig = _norm_decision_block(
+        program.get("rejection"),
+        ("rejected_at", "rejectedAt"),
+        ("reason", "rejected_by"),
+    )
+
+    def _norm_receipts(raw_rcpts: Any) -> Tuple[Any, ...]:
+        if raw_rcpts is None:
+            return ()
+        if not isinstance(raw_rcpts, list):
+            return ("INVALID", type(raw_rcpts).__name__)
+        r_sigs: List[Tuple[Any, ...]] = []
+        for r in raw_rcpts:
+            if not isinstance(r, Mapping):
+                r_sigs.append(("INVALID_ITEM", type(r).__name__))
+                continue
+            r_id, r_id_errs, _ = _extract_string_alias_field(r, ("receipt_id", "receiptId"), prefix="program_eq.rcpt")
+            p_id, p_id_errs, _ = _extract_string_alias_field(r, ("program_id", "programId"), prefix="program_eq.rcpt")
+            a_id, a_id_errs, _ = _extract_string_alias_field(r, ("action_id", "actionId"), prefix="program_eq.rcpt")
+            raw_ex = r.get("executed_at") if "executed_at" in r else r.get("executedAt")
+            raw_det = r.get("details")
+            if raw_det is None:
+                det_sig: Any = None
+            elif not isinstance(raw_det, Mapping):
+                det_sig = ("INVALID", type(raw_det).__name__)
+            else:
+                _, d_src_sig, _ = _extract_string_list_aliases(
+                    raw_det, ("source_decision_ids", "sourceDecisionIds"), prefix="program_eq.det", allow_null_or_absent=False
+                )
+                if "decisions" in raw_det:
+                    _, d_dec_sig, _ = _extract_decision_summary_entries(raw_det.get("decisions"), prefix="program_eq.det")
+                else:
+                    d_dec_sig = ("ABSENT",)
+                present_rej = [k for k in ("rejected_decisions", "rejectedDecisions") if k in raw_det]
+                if not present_rej:
+                    d_rej_sig: Any = ("ABSENT",)
+                else:
+                    rej_sigs = [
+                        _extract_decision_summary_entries(raw_det.get(rk), prefix="program_eq.det")[1]
+                        for rk in present_rej
+                    ]
+                    d_rej_sig = ("CONFLICT", tuple(rej_sigs)) if len(set(rej_sigs)) > 1 else rej_sigs[0]
+                d_ts_sig = tuple(
+                    (ts_f, _normalize_timestamp_key(raw_det.get(ts_f)))
+                    for ts_f in HAPPENED_EVENT_TIMESTAMP_FIELDS
+                    if ts_f in raw_det and raw_det.get(ts_f) is not None
+                )
+                det_sig = (
+                    d_src_sig,
+                    d_dec_sig,
+                    d_rej_sig,
+                    d_ts_sig,
+                    str(raw_det.get("approval_id") or "").strip(),
+                    str(raw_det.get("reason") or "").strip(),
+                )
+            r_sigs.append(
+                (
+                    r_id or ("ERR" if r_id_errs else ""),
+                    p_id or ("ERR" if p_id_errs else ""),
+                    (a_id or "").lower(),
+                    str(r.get("status") or "").strip().lower(),
+                    str(_first_non_empty(r.get("prior_status"), r.get("priorStatus")) or "").strip().lower(),
+                    str(_first_non_empty(r.get("new_status"), r.get("newStatus")) or "").strip().lower(),
+                    r.get("revision") if _is_int(r.get("revision")) else repr(r.get("revision")),
+                    _normalize_timestamp_key(raw_ex),
+                    det_sig,
+                    bool(r_id_errs or p_id_errs or a_id_errs),
+                )
+            )
+        return tuple(r_sigs)
+
+    present_rcpts = [k for k in ("action_receipts", "actionReceipts") if k in program and program.get(k) is not None]
+    if not present_rcpts:
+        receipts_sig: Any = ()
+    else:
+        rcpt_sigs = [_norm_receipts(program.get(k)) for k in present_rcpts]
+        receipts_sig = ("CONFLICT", tuple(rcpt_sigs)) if len(set(rcpt_sigs)) > 1 else rcpt_sigs[0]
+
+    return (
+        run_ids_sig,
+        run_links_sig,
+        review_sig,
+        approval_sig,
+        rejection_sig,
+        receipts_sig,
+    )
+
+
 def _extract_program_link_sets(
     program: Mapping[str, Any],
-) -> Tuple[Set[str], Set[str], Set[str]]:
-    """Return (source_decision_ids, qualification_decision_ids, top_decision_ids) for a program."""
+) -> Tuple[Set[str], Set[str], Set[str], Set[str]]:
+    """Return (source_decision_ids, qualification_decision_ids, top_decision_ids, lifecycle_decision_ids) for a program."""
     source_ids: Set[str] = set()
     for src_key in ("source_decision_ids", "sourceDecisionIds"):
         raw_src = program.get(src_key)
@@ -1151,7 +1473,46 @@ def _extract_program_link_sets(
         if isinstance(d_val, str) and d_val.strip():
             top_ids.add(d_val.strip())
 
-    return source_ids, qual_ids, top_ids
+    lifecycle_ids: Set[str] = set()
+    for rl_key in ("run_links", "runLinks"):
+        raw_rl = program.get(rl_key)
+        if isinstance(raw_rl, list):
+            for item in raw_rl:
+                if isinstance(item, Mapping):
+                    for dk in ("decision_id", "decisionId"):
+                        d_val = item.get(dk)
+                        if isinstance(d_val, str) and d_val.strip():
+                            lifecycle_ids.add(d_val.strip())
+                elif isinstance(item, str) and item.strip():
+                    lifecycle_ids.add(item.strip())
+
+    for blk_key in ("approval", "rejection"):
+        blk = program.get(blk_key)
+        if isinstance(blk, Mapping) and "decisions" in blk:
+            d_ids, _, _ = _extract_decision_summary_entries(blk.get("decisions"), prefix="link_set")
+            lifecycle_ids.update(d_ids)
+
+    for rcpt_key in ("action_receipts", "actionReceipts"):
+        raw_rcpts = program.get(rcpt_key)
+        if isinstance(raw_rcpts, list):
+            for rcpt in raw_rcpts:
+                if not isinstance(rcpt, Mapping):
+                    continue
+                det = rcpt.get("details")
+                if not isinstance(det, Mapping):
+                    continue
+                for src_k in ("source_decision_ids", "sourceDecisionIds"):
+                    raw_ds = det.get(src_k)
+                    if isinstance(raw_ds, list):
+                        for sid in raw_ds:
+                            if isinstance(sid, str) and sid.strip():
+                                lifecycle_ids.add(sid.strip())
+                for dec_k in ("decisions", "rejected_decisions", "rejectedDecisions"):
+                    if dec_k in det:
+                        d_ids, _, _ = _extract_decision_summary_entries(det.get(dec_k), prefix="link_set")
+                        lifecycle_ids.update(d_ids)
+
+    return source_ids, qual_ids, top_ids, lifecycle_ids
 
 
 def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
@@ -1273,6 +1634,7 @@ def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
         top_dec,
         _normalize_timestamp_key(program.get("created_at")),
         _normalize_timestamp_key(program.get("updated_at")),
+        _normalize_program_lifecycle_sigs(program),
     )
 
 
@@ -4334,6 +4696,67 @@ def verify_snapshot(
                                     rec_id=f"{pid}[{c_idx}]",
                                     expected=expected_tenant,
                                 )
+            for rl_key in ("run_links", "runLinks"):
+                raw_rl = prog.get(rl_key)
+                if isinstance(raw_rl, list):
+                    for rl_idx, rl in enumerate(raw_rl):
+                        if isinstance(rl, Mapping):
+                            _check_record_tenants(
+                                rl,
+                                label=f"{prefix}.{rl_key}",
+                                rec_id=f"{pid}[{rl_idx}]",
+                                expected=expected_tenant,
+                            )
+            for blk_key in ("review", "approval", "rejection"):
+                blk = prog.get(blk_key)
+                if isinstance(blk, Mapping):
+                    _check_record_tenants(
+                        blk,
+                        label=f"{prefix}.{blk_key}",
+                        rec_id=pid,
+                        expected=expected_tenant,
+                    )
+                    decs_list = blk.get("decisions")
+                    if isinstance(decs_list, list):
+                        for d_idx, d_item in enumerate(decs_list):
+                            if isinstance(d_item, Mapping):
+                                _check_record_tenants(
+                                    d_item,
+                                    label=f"{prefix}.{blk_key}.decisions",
+                                    rec_id=f"{pid}[{d_idx}]",
+                                    expected=expected_tenant,
+                                )
+            for rcpt_key in ("action_receipts", "actionReceipts"):
+                raw_rcpts = prog.get(rcpt_key)
+                if isinstance(raw_rcpts, list):
+                    for r_idx, rcpt in enumerate(raw_rcpts):
+                        if not isinstance(rcpt, Mapping):
+                            continue
+                        _check_record_tenants(
+                            rcpt,
+                            label=f"{prefix}.{rcpt_key}",
+                            rec_id=f"{pid}[{r_idx}]",
+                            expected=expected_tenant,
+                        )
+                        det = rcpt.get("details")
+                        if isinstance(det, Mapping):
+                            _check_record_tenants(
+                                det,
+                                label=f"{prefix}.{rcpt_key}.details",
+                                rec_id=f"{pid}[{r_idx}]",
+                                expected=expected_tenant,
+                            )
+                            for dk in ("decisions", "rejected_decisions", "rejectedDecisions"):
+                                d_list = det.get(dk)
+                                if isinstance(d_list, list):
+                                    for d_idx, d_item in enumerate(d_list):
+                                        if isinstance(d_item, Mapping):
+                                            _check_record_tenants(
+                                                d_item,
+                                                label=f"{prefix}.{rcpt_key}.details.{dk}",
+                                                rec_id=f"{pid}[{r_idx}][{d_idx}]",
+                                                expected=expected_tenant,
+                                            )
 
         for prog in owner_programs_raw or []:
             pid = _program_id(prog) or "<missing>"
@@ -4578,14 +5001,16 @@ def verify_snapshot(
         page_label: str,
         page_snap_dt: Optional[datetime],
         skip_fields: Tuple[str, ...] = (),
+        reject_blank: bool = False,
     ) -> None:
         # Check only happened-event timestamps; never check scheduled window end times
         # (cooldown_ends_at, observation_window_ends_at, expires_at, scheduled_at).
         for ts_field in HAPPENED_EVENT_TIMESTAMP_FIELDS:
             if ts_field in skip_fields:
                 continue
-            if ts_field in obj and obj.get(ts_field) not in (None, ""):
-                nested_dt = _parse_rfc3339(obj.get(ts_field))
+            raw_ts = obj.get(ts_field)
+            if ts_field in obj and (raw_ts is not None if reject_blank else raw_ts not in (None, "")):
+                nested_dt = _parse_rfc3339(raw_ts)
                 if nested_dt is None:
                     failures.append(f"window_drift:{label_prefix}_invalid_{ts_field}")
                 else:
@@ -4929,6 +5354,73 @@ def verify_snapshot(
                                 page_label=page_label,
                                 page_snap_dt=page_snap_dt,
                             )
+            for rl_key in ("run_links", "runLinks"):
+                raw_rl = prog.get(rl_key)
+                if isinstance(raw_rl, list):
+                    for rl_idx, rl in enumerate(raw_rl):
+                        if isinstance(rl, Mapping):
+                            _check_nested_timestamps(
+                                rl,
+                                label_prefix=f"{src_label}_program_{pid}_{rl_key}_{rl_idx}",
+                                page_label=page_label,
+                                page_snap_dt=page_snap_dt,
+                                reject_blank=True,
+                            )
+            for blk_key in ("review", "approval", "rejection"):
+                blk = prog.get(blk_key)
+                if isinstance(blk, Mapping):
+                    _check_nested_timestamps(
+                        blk,
+                        label_prefix=f"{src_label}_program_{pid}_{blk_key}",
+                        page_label=page_label,
+                        page_snap_dt=page_snap_dt,
+                        reject_blank=True,
+                    )
+                    decs_list = blk.get("decisions")
+                    if isinstance(decs_list, list):
+                        for d_idx, d_item in enumerate(decs_list):
+                            if isinstance(d_item, Mapping):
+                                _check_nested_timestamps(
+                                    d_item,
+                                    label_prefix=f"{src_label}_program_{pid}_{blk_key}_decisions_{d_idx}",
+                                    page_label=page_label,
+                                    page_snap_dt=page_snap_dt,
+                                    reject_blank=True,
+                                )
+            for rcpt_key in ("action_receipts", "actionReceipts"):
+                raw_rcpts = prog.get(rcpt_key)
+                if isinstance(raw_rcpts, list):
+                    for r_idx, rcpt in enumerate(raw_rcpts):
+                        if not isinstance(rcpt, Mapping):
+                            continue
+                        _check_nested_timestamps(
+                            rcpt,
+                            label_prefix=f"{src_label}_program_{pid}_{rcpt_key}_{r_idx}",
+                            page_label=page_label,
+                            page_snap_dt=page_snap_dt,
+                            reject_blank=True,
+                        )
+                        det = rcpt.get("details")
+                        if isinstance(det, Mapping):
+                            _check_nested_timestamps(
+                                det,
+                                label_prefix=f"{src_label}_program_{pid}_{rcpt_key}_{r_idx}_details",
+                                page_label=page_label,
+                                page_snap_dt=page_snap_dt,
+                                reject_blank=True,
+                            )
+                            for dk in ("decisions", "rejected_decisions", "rejectedDecisions"):
+                                d_list = det.get(dk)
+                                if isinstance(d_list, list):
+                                    for d_idx, d_item in enumerate(d_list):
+                                        if isinstance(d_item, Mapping):
+                                            _check_nested_timestamps(
+                                                d_item,
+                                                label_prefix=f"{src_label}_program_{pid}_{rcpt_key}_{r_idx}_details_{dk}_{d_idx}",
+                                                page_label=page_label,
+                                                page_snap_dt=page_snap_dt,
+                                                reject_blank=True,
+                                            )
 
     for page_label, summary_map, summary_snap_dt in journal_summaries:
         _check_nested_timestamps(
@@ -5837,6 +6329,264 @@ def verify_snapshot(
                         )
                         has_program_link_contradiction = True
 
+            lifecycle_link_refs: List[Tuple[str, str]] = []
+            prog_run_ids_list, _, run_id_errs = _extract_string_list_aliases(
+                prog,
+                ("run_ids", "runIds"),
+                prefix=f"{src_label}:{s_pid}:run_ids",
+                allow_null_or_absent=True,
+            )
+            if run_id_errs:
+                failures.extend(run_id_errs)
+                has_malformed_program_link = True
+            has_explicit_run_ids_list = prog_run_ids_list is not None
+            prog_run_ids: Set[str] = set(prog_run_ids_list or ())
+
+            present_rl_keys = [k for k in ("run_links", "runLinks") if k in prog and prog[k] is not None]
+            if len(present_rl_keys) > 1:
+                rl_norm_sigs = [
+                    _normalize_program_lifecycle_sigs({present_rl_keys[0]: prog[present_rl_keys[0]]})[1],
+                    _normalize_program_lifecycle_sigs({present_rl_keys[0]: prog[present_rl_keys[1]]})[1],
+                ]
+                if not _strict_json_equal(rl_norm_sigs[0], rl_norm_sigs[1]):
+                    failures.append(f"malformed_program_link:{src_label}:{s_pid}:conflicting_run_links")
+                    has_malformed_program_link = True
+            for rl_key in present_rl_keys:
+                raw_rl = prog[rl_key]
+                if not isinstance(raw_rl, list):
+                    failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rl_key}_not_list")
+                    has_malformed_program_link = True
+                    continue
+                for rl_idx, rl in enumerate(raw_rl):
+                    if not isinstance(rl, Mapping):
+                        failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rl_key}[{rl_idx}]_not_object")
+                        has_malformed_program_link = True
+                        if isinstance(rl, str) and rl.strip():
+                            lifecycle_link_refs.append((rl.strip(), "program_run_link"))
+                        continue
+                    rl_run_id, rl_run_errs, rl_run_present = _extract_string_alias_field(
+                        rl, ("run_id", "runId"), prefix=f"{src_label}:{s_pid}:{rl_key}[{rl_idx}]"
+                    )
+                    if rl_run_errs:
+                        failures.extend(rl_run_errs)
+                        has_malformed_program_link = True
+                    elif not rl_run_present:
+                        failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rl_key}[{rl_idx}]:missing_run_id")
+                        has_malformed_program_link = True
+
+                    rl_dec_vals: List[str] = []
+                    rl_dec_err = False
+                    for dk in ("decision_id", "decisionId"):
+                        if dk in rl and rl.get(dk) is not None:
+                            raw_d = rl.get(dk)
+                            if not isinstance(raw_d, str) or not raw_d.strip():
+                                failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rl_key}[{rl_idx}]:invalid_{dk}")
+                                has_malformed_program_link = True
+                                rl_dec_err = True
+                            else:
+                                rl_dec_vals.append(raw_d.strip())
+                    if not rl_dec_vals and not rl_dec_err:
+                        failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rl_key}[{rl_idx}]:missing_decision_id")
+                        has_malformed_program_link = True
+                    elif len(set(rl_dec_vals)) > 1:
+                        failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rl_key}[{rl_idx}]:conflicting_decision_id")
+                        has_malformed_program_link = True
+                    for rl_did in dict.fromkeys(rl_dec_vals):
+                        lifecycle_link_refs.append((rl_did, "program_run_link"))
+                        if rl_did not in source_dec_ids:
+                            failures.append(
+                                f"program_link_mismatch:{src_label}:{s_pid}:{_sanitize_identifier(rl_did)}:run_link_decision_not_in_source_decision_ids"
+                            )
+                            has_program_link_contradiction = True
+
+                    _, rl_kind_errs, _ = _extract_string_alias_field(
+                        rl, ("downstream_kind", "downstreamKind"), prefix=f"{src_label}:{s_pid}:{rl_key}[{rl_idx}]"
+                    )
+                    if rl_kind_errs:
+                        failures.extend(rl_kind_errs)
+                        has_malformed_program_link = True
+
+                    if rl_run_id and has_explicit_run_ids_list and rl_run_id not in prog_run_ids:
+                        failures.append(
+                            f"program_link_mismatch:{src_label}:{s_pid}:{_sanitize_identifier(rl_run_id)}:run_link_run_id_not_in_run_ids"
+                        )
+                        has_program_link_contradiction = True
+
+            if "review" in prog and prog["review"] is not None and not isinstance(prog["review"], Mapping):
+                failures.append(f"malformed_program_link:{src_label}:{s_pid}:review_not_object")
+                has_malformed_program_link = True
+
+            approval_dec_ids: Optional[Set[str]] = None
+            rejection_dec_ids: Optional[Set[str]] = None
+            for block_name in ("approval", "rejection"):
+                if block_name in prog and prog[block_name] is not None:
+                    block_val = prog[block_name]
+                    if not isinstance(block_val, Mapping):
+                        failures.append(f"malformed_program_link:{src_label}:{s_pid}:{block_name}_not_object")
+                        has_malformed_program_link = True
+                    elif "decisions" in block_val:
+                        blk_d_ids, _, blk_d_errs = _extract_decision_summary_entries(
+                            block_val["decisions"],
+                            prefix=f"{src_label}:{s_pid}:{block_name}.decisions",
+                        )
+                        if blk_d_errs:
+                            failures.extend(blk_d_errs)
+                            has_malformed_program_link = True
+                        for blk_did in blk_d_ids:
+                            lifecycle_link_refs.append((blk_did, f"program_{block_name}_decision"))
+                        blk_d_set = set(blk_d_ids)
+                        if blk_d_set != source_dec_ids:
+                            failures.append(
+                                f"program_link_mismatch:{src_label}:{s_pid}:{block_name}_decisions_mismatch"
+                            )
+                            has_program_link_contradiction = True
+                        if block_name == "approval":
+                            approval_dec_ids = blk_d_set
+                        else:
+                            rejection_dec_ids = blk_d_set
+                    elif source_dec_ids:
+                        failures.append(
+                            f"program_link_mismatch:{src_label}:{s_pid}:{block_name}_missing_decisions"
+                        )
+                        has_program_link_contradiction = True
+
+            present_rcpt_keys = [k for k in ("action_receipts", "actionReceipts") if k in prog and prog[k] is not None]
+            if len(present_rcpt_keys) > 1:
+                rcpt_norm_sigs = [
+                    _normalize_program_lifecycle_sigs({present_rcpt_keys[0]: prog[present_rcpt_keys[0]]})[5],
+                    _normalize_program_lifecycle_sigs({present_rcpt_keys[0]: prog[present_rcpt_keys[1]]})[5],
+                ]
+                if not _strict_json_equal(rcpt_norm_sigs[0], rcpt_norm_sigs[1]):
+                    failures.append(f"malformed_program_link:{src_label}:{s_pid}:conflicting_action_receipts")
+                    has_malformed_program_link = True
+            for rcpt_key in present_rcpt_keys:
+                raw_rcpts = prog[rcpt_key]
+                if not isinstance(raw_rcpts, list):
+                    failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rcpt_key}_not_list")
+                    has_malformed_program_link = True
+                    continue
+                for r_idx, rcpt in enumerate(raw_rcpts):
+                    if not isinstance(rcpt, Mapping):
+                        failures.append(f"malformed_program_link:{src_label}:{s_pid}:{rcpt_key}[{r_idx}]_not_object")
+                        has_malformed_program_link = True
+                        continue
+                    r_pid, r_pid_errs, _ = _extract_string_alias_field(
+                        rcpt, ("program_id", "programId"), prefix=f"{src_label}:{s_pid}:{rcpt_key}[{r_idx}]"
+                    )
+                    if r_pid_errs:
+                        failures.extend(r_pid_errs)
+                        has_malformed_program_link = True
+                    elif r_pid is not None and r_pid != pid:
+                        failures.append(
+                            f"program_link_mismatch:{src_label}:{s_pid}:{rcpt_key}[{r_idx}]:receipt_program_id_mismatch"
+                        )
+                        has_program_link_contradiction = True
+
+                    r_act, r_act_errs, _ = _extract_string_alias_field(
+                        rcpt, ("action_id", "actionId"), prefix=f"{src_label}:{s_pid}:{rcpt_key}[{r_idx}]"
+                    )
+                    if r_act_errs:
+                        failures.extend(r_act_errs)
+                        has_malformed_program_link = True
+                    norm_action = r_act.lower() if r_act else ""
+
+                    if "details" in rcpt and rcpt["details"] is not None:
+                        det = rcpt["details"]
+                        if not isinstance(det, Mapping):
+                            failures.append(
+                                f"malformed_program_link:{src_label}:{s_pid}:{rcpt_key}[{r_idx}]:details_not_object"
+                            )
+                            has_malformed_program_link = True
+                            continue
+                        present_d_src = [k for k in ("source_decision_ids", "sourceDecisionIds") if k in det]
+                        if present_d_src:
+                            d_src_list, _, d_src_errs = _extract_string_list_aliases(
+                                det,
+                                ("source_decision_ids", "sourceDecisionIds"),
+                                prefix=f"{src_label}:{s_pid}:{rcpt_key}[{r_idx}].details",
+                                allow_null_or_absent=False,
+                            )
+                            if d_src_errs:
+                                failures.extend(d_src_errs)
+                                has_malformed_program_link = True
+                            for d_sid in d_src_list or ():
+                                lifecycle_link_refs.append((d_sid, "program_receipt_source_decision"))
+                            if set(d_src_list or ()) != source_dec_ids:
+                                failures.append(
+                                    f"program_link_mismatch:{src_label}:{s_pid}:receipt_source_decision_ids_mismatch"
+                                )
+                                has_program_link_contradiction = True
+                        if "decisions" in det:
+                            d_decs, _, d_decs_errs = _extract_decision_summary_entries(
+                                det["decisions"],
+                                prefix=f"{src_label}:{s_pid}:{rcpt_key}[{r_idx}].details.decisions",
+                            )
+                            if d_decs_errs:
+                                failures.extend(d_decs_errs)
+                                has_malformed_program_link = True
+                            for d_did in d_decs:
+                                lifecycle_link_refs.append((d_did, "program_receipt_decision"))
+                            d_decs_set = set(d_decs)
+                            if d_decs_set != source_dec_ids or (
+                                approval_dec_ids is not None and d_decs_set != approval_dec_ids
+                            ):
+                                failures.append(
+                                    f"program_link_mismatch:{src_label}:{s_pid}:receipt_decisions_mismatch"
+                                )
+                                has_program_link_contradiction = True
+                        present_rej = [k for k in ("rejected_decisions", "rejectedDecisions") if k in det]
+                        if present_rej:
+                            rej_sets: List[Set[str]] = []
+                            for rej_k in present_rej:
+                                r_decs, _, r_decs_errs = _extract_decision_summary_entries(
+                                    det[rej_k],
+                                    prefix=f"{src_label}:{s_pid}:{rcpt_key}[{r_idx}].details.{rej_k}",
+                                )
+                                if r_decs_errs:
+                                    failures.extend(r_decs_errs)
+                                    has_malformed_program_link = True
+                                for r_did in r_decs:
+                                    lifecycle_link_refs.append((r_did, "program_receipt_rejected_decision"))
+                                rej_sets.append(set(r_decs))
+                            if len(rej_sets) > 1 and rej_sets[0] != rej_sets[1]:
+                                failures.append(
+                                    f"malformed_program_link:{src_label}:{s_pid}:conflicting_receipt_rejected_decisions"
+                                )
+                                has_malformed_program_link = True
+                            all_rej = set().union(*rej_sets) if rej_sets else set()
+                            if any(rs != source_dec_ids for rs in rej_sets) or (
+                                rejection_dec_ids is not None and all_rej != rejection_dec_ids
+                            ):
+                                failures.append(
+                                    f"program_link_mismatch:{src_label}:{s_pid}:receipt_rejected_decisions_mismatch"
+                                )
+                                has_program_link_contradiction = True
+                        if source_dec_ids:
+                            if norm_action == "submit_evolution_review" and not present_d_src:
+                                failures.append(
+                                    f"program_link_mismatch:{src_label}:{s_pid}:submit_review_receipt_missing_source_decision_ids"
+                                )
+                                has_program_link_contradiction = True
+                            elif norm_action == "approve_program" and "decisions" not in det:
+                                failures.append(
+                                    f"program_link_mismatch:{src_label}:{s_pid}:approve_receipt_missing_decisions"
+                                )
+                                has_program_link_contradiction = True
+                            elif norm_action == "reject_program" and not present_rej:
+                                failures.append(
+                                    f"program_link_mismatch:{src_label}:{s_pid}:reject_receipt_missing_rejected_decisions"
+                                )
+                                has_program_link_contradiction = True
+                    elif source_dec_ids and norm_action in {
+                        "submit_evolution_review",
+                        "approve_program",
+                        "reject_program",
+                    }:
+                        failures.append(
+                            f"program_link_mismatch:{src_label}:{s_pid}:{norm_action}_receipt_missing_details"
+                        )
+                        has_program_link_contradiction = True
+
             for did in sorted(linked_ids):
                 if did not in src_decisions_by_id or did not in decisions_by_id:
                     _record_forbidden_link(untraceable_links, untraceable_seen, pid, did, f"{src_label}_program")
@@ -5849,6 +6599,21 @@ def verify_snapshot(
                     _record_forbidden_link(followup_links, followup_seen, pid, did, "program")
                 if did in incident_severity_ids:
                     _record_forbidden_link(severity_links, severity_seen, pid, did, "program")
+
+            for did, via_label in sorted(set(lifecycle_link_refs)):
+                if did not in src_decisions_by_id or did not in decisions_by_id:
+                    _record_forbidden_link(
+                        untraceable_links, untraceable_seen, pid, did, f"{src_label}_{via_label}"
+                    )
+                    failures.append(
+                        f"untraceable_program_decision_link:{src_label}:{s_pid}:{_sanitize_identifier(did)}:{via_label}"
+                    )
+                if did in unqualified_decision_ids:
+                    _record_forbidden_link(unqualified_links, unqualified_seen, pid, did, via_label)
+                if did in incident_followup_ids:
+                    _record_forbidden_link(followup_links, followup_seen, pid, did, via_label)
+                if did in incident_severity_ids:
+                    _record_forbidden_link(severity_links, severity_seen, pid, did, via_label)
 
     pre_rev_link_failures = len(failures)
 
@@ -5949,7 +6714,7 @@ def verify_snapshot(
                 has_program_link_contradiction = True
                 continue
             prog = src_progs_by_id[pid]
-            p_src_ids, p_qual_ids, p_top_ids = _extract_program_link_sets(prog)
+            p_src_ids, p_qual_ids, p_top_ids, _ = _extract_program_link_sets(prog)
             if dec_id not in (p_src_ids | p_qual_ids | p_top_ids):
                 failures.append(
                     f"program_link_mismatch:{src_label}:{s_dec_id}:{s_pid}:program_does_not_reference_decision"
