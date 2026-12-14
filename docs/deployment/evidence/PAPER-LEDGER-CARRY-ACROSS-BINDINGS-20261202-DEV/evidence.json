@@ -5,8 +5,8 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
-  "base_dev": "59424fd73ce7de6419367575a0c16e3d6bf1d10e",
-  "validated_source": "ebdab130a57910f442c4a73ceebd86513092ea0f",
+  "base_dev": "bd5fd95725f10b81d3c47c248a47133d083740db",
+  "validated_source": "5562d393e102baf7bf0ca6dab9574eb97b1f2148",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -34,7 +34,8 @@
       "adb795403be9316883c9208a80f645f910830e2e",
       "3a0663a7265588c0121068e074284f06ca4af834",
       "4789e54777f1e6d5f99b3df4b66e5c19fcd63532",
-      "bde47761ceffbf7f82193a35d38f24a55ce24147"
+      "bde47761ceffbf7f82193a35d38f24a55ce24147",
+      "1d78f84d904e0b169d5791fa14c3206d1698f150"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -58,12 +59,15 @@
       "19_r7_multihop_direct_parent_retirement_boundary: _lineage_parent_retired_map, _audit_single_replacement_account, _verify_history_checkpoints_and_initial_cash, and _validate_bff_meta enforce each binding's direct parent retired_at on multi-hop lineages (A->B->C) across fills, pnl_snapshots, and BFF readbacks while preserving legal effective_at overlap without premature fills/checkpoints.",
       "20_r7_local_predecessor_pnl_snapshot_verification: _verify_history_checkpoints_and_initial_cash removes the map_idx>0 skip gate so predecessor pnl_snapshots lacking metadata.paper_account still verify cash/positions against local/global replay (exit 1 on contradiction, exit 0 when ancestors have 0 fills and local state aligns, exit 77 attribution_missing when ancestors carry fills).",
       "21_r7_ledger_execution_prices_load_contract: _compare_ledger_to_replay enforces read-only PaperExecutionAlgorithm._load_state holdings and execution_prices contract (dict/positive-finite prices, instrument_positions mark_price fallback, missing execution_prices on non-flat holdings exits 1 ledger_execution_prices_mismatch, and open position count <= fill_count).",
-      "22_r7_portfolio_book_summary_scope_as_of_and_coverage: _verify_portfolio_book_summary validates portfolio_book.data.summary totals, unavailable_reasons, summary.as_of/latest_telemetry_at, and runtime/paper/live/active/paused/telemetry/persona/pool coverage counts per pm12/service.py:2260-2321 (contradictions exit 1 ahead of missing/incomplete coverage exit 77)."
+      "22_r7_portfolio_book_summary_scope_as_of_and_coverage: _verify_portfolio_book_summary validates portfolio_book.data.summary totals, unavailable_reasons, summary.as_of/latest_telemetry_at, and runtime/paper/live/active/paused/telemetry/persona/pool coverage counts per pm12/service.py:2260-2321 (contradictions exit 1 ahead of missing/incomplete coverage exit 77).",
+      "23_r8_execution_mode_conflict_chain: _validate_explicit_paper_execution_mode enforces explicit paper execution_mode consistency across before/after catalogs, lineage, history.bindings, history.paper_account, fill events, BFF payloads, and single-point audit() per services/runtime_manager/runtime_binding.py:214-226 while preserving legacy omitted compatibility.",
+      "24_r8_tp_telemetry_coverage_pb_total_trades_and_rankings: _verify_bff_readbacks and _verify_trading_pulse_rankings verify trading_pulse summary/summary.coverage/meta.coverage telemetry counts and missing_telemetry_runtime_ids (missing telemetry exits 77 bff_trading_pulse_telemetry_missing; contradictions exit 1) and data.rankings parity; _verify_portfolio_book_summary and audit_replacement_continuity enforce portfolio_book.data.summary.total_trades against persona_breakdown and comparable trading_pulse totals.",
+      "25_r8_readonly_ledger_load_state_contract: _validate_ledger_load_contract enforces read-only PaperExecutionAlgorithm._load_state invariants (ledger_revision, pending_performance_pair, pending_fill_publications, drawdown_ladder, turnover_by_session, performance_window, etc.) without instantiating any stateful ledger."
     ]
   },
   "counterexample_reproduction": {
     "test": "scripts/test_dev_acceptance_stage.py::test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample",
-    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Twenty-three additional CLI regression tests across 32 replacement continuity test functions reproduce and reject round-1 through round-6 PR #8916 review counterexamples via the 3-account CLI."
+    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Additional three-account CLI regression tests across 35 replacement continuity test functions reproduce and reject round-1 through round-7 PR #8916 review counterexamples via the 3-account CLI."
   },
   "runtime_budget": {
     "cadence": "On-demand read-only CLI only; no new recurring job or deploy gate.",
@@ -76,12 +80,12 @@
     {
       "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "161 passed, 1 warning in 160.24s (includes 32 replacement continuity test functions including the 5 new round-7 tests covering carried flat valuation_as_of/pnl_as_of separation, multi-hop direct parent retirement boundary, map_idx>0 local predecessor pnl_snapshot verification, execution_prices load contract, portfolio_book.data.summary scope/as_of/coverage, plus prior counterexample, attribution, corporate_actions, timeline, BFF parity, and exit 77 vs 1 contracts)."
+      "result": "164 passed, 1 warning in 176.73s (includes 35 replacement continuity test functions including the 3 new round-8 tests covering explicit execution_mode conflicts across catalog/history, trading_pulse telemetry coverage & data.rankings & portfolio_book summary.total_trades, and read-only PaperExecutionAlgorithm._load_state contract, plus prior counterexample, attribution, corporate_actions, timeline, BFF parity, and exit 77 vs 1 contracts)."
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
       "exit_code": 0,
-      "result": "20 passed, 184 deselected, 47 subtests passed in 3.93s."
+      "result": "20 passed, 184 deselected, 47 subtests passed in 4.03s."
     },
     {
       "command": "timeout 60 python3 scripts/check_storage_manifest.py",
@@ -111,7 +115,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head continuity audit round-7 remediation (round-6 findings 1-5), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head continuity audit round-8 remediation (round-7 findings 1-3), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
