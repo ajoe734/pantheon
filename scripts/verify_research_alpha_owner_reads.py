@@ -50,11 +50,15 @@ def same(a, b):
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
-def index_by(records, key, where):
+def index_by(records, key, where, *, owner_ids=False):
     result = {}
     for i, row in enumerate(rows(records, where)):
         loc = f"{where}[{i}].{key}"
+        if owner_ids and key not in row:
+            row = {**row, key: row.get("id")}
         value = identifier(row.get(key), loc)
+        if owner_ids and "id" in row:
+            require(row["id"] == value, loc + ".conflicting_id")
         require(value not in result, loc + ".duplicate")
         result[value] = row
     return result
@@ -78,13 +82,13 @@ def hidden(task, runs, personas):
     latest = runs[-1] if runs else {}
     scopes = (task.get("data_scope"), task["constraints"].get("data_scope"),
               latest.get("data_scope"), (latest.get("parameters") or {}).get("data_scope"))
-    if (task["title"] or "").strip().upper().startswith("ACCEPTANCE TEST") or any(
+    if (task.get("title") or "").strip().upper().startswith("ACCEPTANCE TEST") or any(
         (s or "").strip().lower() in ("test", "acceptance", "synthetic") for s in scopes
     ):
         return True
     if any((latest.get(k) or "").strip().lower() in ("manual", "stub") for k in ("adapter", "dispatch_mode")):
         return True
-    if task["task_type"] == "rapid_eval":
+    if task.get("task_type") == "rapid_eval":
         ids = lineage_ids(task, latest)
         require(all(pid in personas for pid in ids), "personas.missing_lineage")
         return bool(ids) and all(personas[pid] for pid in ids)
@@ -93,10 +97,10 @@ def hidden(task, runs, personas):
 
 class Check:
     def __init__(self, tenant):
-        self.tenant = identifier(tenant, "tenant_id")
+        self.tenant = tenant
         self.counts = {}
         self.failures = []
-        self.times = []
+        self.earliest = self.latest = None
 
     def compare(self, actual, expected, where):
         if not same(actual, expected):
@@ -112,22 +116,31 @@ class Check:
                     require(child == self.tenant, where + ".tenant_id")
                 elif key in ("snapshot_at", "snapshotAt", "captured_at", "last_known_at"):
                     if key != "last_known_at" or child is not None:
-                        self.times.append(timestamp(child, where + "." + key))
+                        at = timestamp(child, where + "." + key)
+                        self.earliest = min(self.earliest or at, at)
+                        self.latest = max(self.latest or at, at)
                 elif isinstance(child, (list, dict)):
                     self.scope(child, where)
 
     def read(self, capture, where, request, *surfaces):
-        require(isinstance(capture, dict) and capture.get("tenant_id") == self.tenant
-                and capture.get("http_status") == 200 and "captured_at" in capture
+        fields = {"tenant_id", "captured_at", "request", "http_status", "body"}
+        if not surfaces:
+            fields.add("total")
+        if where == "tasks":
+            fields.add("excluded_unscoped_count")
+        require(isinstance(capture, dict) and set(capture) == fields and capture["tenant_id"] == self.tenant
+                and same(capture["http_status"], 200)
                 and same(capture.get("request"), request), where + ".capture")
         self.scope(capture, where)
-        require(max(self.times) - min(self.times) <= timedelta(seconds=300), where + ".window")
+        require(self.latest - self.earliest <= timedelta(seconds=300), where + ".window")
         body = capture["body"]
         if not surfaces:
             require(number(capture["total"], where) == len(rows(body, where)), where + ".total")
             return body
         meta = body["meta"]
         require("snapshot_at" in meta and meta.get("status", "ok") == "ok", where + ".meta")
+        if "research_tasks" in surfaces:
+            require(meta["status"] == "ok", where + ".status")
         for key in surfaces:
             source = meta["surfaces"][key]
             require(source["status"] == "ok" and source["source"] == "research_orchestrator",
@@ -139,7 +152,7 @@ class Check:
         excluded = number(snapshot["tasks"]["excluded_unscoped_count"], "tasks.excluded_unscoped_count")
         collectors = 0
         for tid, task in tasks.items():
-            if task["task_type"] == "collector_query_plan":
+            if task.get("task_type") == "collector_query_plan":
                 collectors += 1
             elif not hidden(task, grouped[tid], personas):
                 visible[tid] = task
@@ -148,7 +161,8 @@ class Check:
         total_runs = sum(len(grouped[tid]) for tid in visible)
         pages = rows(snapshot["research_pages"], "research_pages")
         details = rows(snapshot["details"], "details")
-        self.counts.update(collector_checks=collectors, hidden=hidden_count, visible_tasks=len(visible),
+        self.counts.update(excluded_unscoped=excluded, collector_checks=collectors,
+                           hidden=hidden_count, visible_tasks=len(visible),
                            visible_runs=total_runs, research_pages=len(pages), details=len(details))
         require(pages, "research_pages.empty")
         if not visible or not total_runs:
@@ -191,6 +205,7 @@ class Check:
                          detail, loc + ".root")
             self.compare(detail["task_id"], tid, loc + ".task_id")
             opened[tid] = detail
+        self.counts["detail_runs"] = sum(len(rows(d["runs"], "detail.runs")) for d in opened.values())
         for label, actual in (("listed", listing), ("details", opened)):
             for i, tid in enumerate(ordered):
                 if tid not in actual:
@@ -203,7 +218,7 @@ class Check:
 
     def task(self, item, task, runs, loc, detail):
         for key in ("task_id", "status", "task_type", "created_at"):
-            self.compare(item[key], task[key], loc + "." + key)
+            self.compare(item[key], task.get(key), loc + "." + key)
         self.compare(item["id"], task.get("id") or task["task_id"], loc + ".id")
         self.compare(item["is_non_real"], False, loc + ".is_non_real")
         self.compare(item["non_real_reason"], None, loc + ".non_real_reason")
@@ -244,7 +259,9 @@ class Check:
                     require(isinstance(ids, list) and len({identifier(r, loc) for r in ids}) == len(ids),
                             loc + ".run_ids")
             status = entry["admission_status"]
-            require(entry["status"] == identifier(status, loc + ".status"), loc + ".status")
+            require(entry["status"] == status == "admitted", loc + ".status")
+            if entry["queue_status"] is not None:
+                identifier(entry["queue_status"], loc + ".queue_status")
             lane = "scaffolded"
             if (entry["queue_status"] or "").strip().lower() == "completed":
                 # No inferred links via strategy, spec text or authority_run_ids.
@@ -331,7 +348,9 @@ class Check:
                 self.failures.append(f"entries[{i}].missing_card")
 
     def verify(self, snapshot):
-        tasks = index_by(self.read(snapshot["tasks"], "tasks", {}), "task_id", "tasks")
+        sources = {"tasks", "runs", "entries", "research_pages", "details", "alpha_pages"}
+        require(isinstance(snapshot, dict) and sources <= set(snapshot) <= sources | {"personas"}, "sources")
+        tasks = index_by(self.read(snapshot["tasks"], "tasks", {}), "task_id", "tasks", owner_ids=True)
         self.counts["owner_tasks"] = len(tasks)
         for i, task in enumerate(tasks.values()):
             require(isinstance(task["constraints"], dict) and
@@ -339,8 +358,7 @@ class Check:
                     f"tasks[{i}].tenant")
             identifier(task["status"], f"tasks[{i}].status")
             timestamp(task["created_at"], f"tasks[{i}].created_at")
-        runs = self.read(snapshot["runs"], "runs", {})
-        index_by(runs, "run_id", "runs")
+        runs = index_by(self.read(snapshot["runs"], "runs", {}), "run_id", "runs", owner_ids=True).values()
         self.counts["owner_runs"] = len(runs)
         grouped = defaultdict(list)
         for i, run in enumerate(runs):
@@ -372,6 +390,7 @@ def gate_passed(record):
 def verify_snapshot(snapshot, tenant_id):
     check = Check(tenant_id)
     try:
+        identifier(tenant_id, "tenant_id")
         check.verify(snapshot)
     except Invalid as exc:
         check.failures.append(str(exc))
@@ -386,6 +405,10 @@ def unique_object(pairs):
     return result
 
 
+def invalid_constant(_):
+    raise Invalid("non_finite_number")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
@@ -393,7 +416,7 @@ def main():
     args = parser.parse_args()
     try:
         with args.snapshot.open(encoding="utf-8") as stream:
-            snapshot = json.load(stream, object_pairs_hook=unique_object, parse_constant=lambda _: float("nan"))
+            snapshot = json.load(stream, object_pairs_hook=unique_object, parse_constant=invalid_constant)
         report = verify_snapshot(snapshot, args.tenant_id)
     except (OSError, ValueError, RecursionError):
         report = {"passed": False, "counts": {}, "failures": ["invalid_snapshot"]}

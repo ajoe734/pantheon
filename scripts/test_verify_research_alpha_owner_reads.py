@@ -95,8 +95,10 @@ def sample():
     ("tasks.body.4.data_scope", "regular"),
     ("tasks.body.2.title", None),
     ("tasks.body.1.task_id", "a"),
+    ("tasks.body.1.id", "unrelated"),
     ("tasks.total", 6),
     ("runs.body.0.run_id", "run-z"),
+    ("runs.next_cursor", "unfinished"),
     ("runs.body.0.task_id", "a"),
     ("runs.body.0.tenant_id", "other"),
     ("runs.body.0.metadata.replication_gate.passed", 1),
@@ -129,6 +131,7 @@ def sample():
     ("alpha_pages.0.body.meta.filters.lane", "replicated"),
     ("entries.body.0.experiment_run_ids", ["other"]),
     ("entries.body.0.queue_status", "pending"),
+    ("entries.body.0.queue_status", False),
     ("entries.body.0.strategy_id", None),
     ("entries.body.1.strategy_spec_id", "spec:x:y"),
     ("entries.body.1.admission_id", "adm"),
@@ -189,9 +192,47 @@ def test_real_projection_with_hidden_and_zero_run_tasks():
     report = verify_snapshot(sample(), TENANT)
     assert report["passed"], report
     assert report["counts"] == dict(owner_tasks=7, owner_runs=3, visible_tasks=2, visible_runs=2,
+                                    excluded_unscoped=1, detail_runs=2,
                                     hidden=4, collector_checks=1, research_pages=2, listed=2, details=2,
                                     entries=3, admission_cards=3, alpha_runs_used=1, expected_replicated=1,
                                     replicated=1, replicated_lane=1, alpha_pages=2)
+
+
+def test_legacy_id_and_optional_task_fields():
+    data = sample()
+    task = data["tasks"]["body"][0]
+    task["id"] = task.pop("task_id")
+    del task["task_type"], task["title"]
+    run = data["runs"]["body"][0]
+    run["id"] = run.pop("run_id")
+    page = data["research_pages"][1]["body"]
+    for key in ("tasks", "items", "data"):
+        page[key][0]["task_type"] = None
+    detail = data["details"][1]["body"]
+    for row in (detail, detail["data"], detail["task"]):
+        row["task_type"] = None
+    assert verify_snapshot(data, TENANT)["passed"]
+
+
+def test_no_positive_research_sample_even_when_every_owner_task_is_filtered():
+    data = sample()
+    for task in data["tasks"]["body"][:2]:
+        task["constraints"]["data_scope"] = "test"
+    data["details"] = []
+    data["research_pages"].pop()
+    page = data["research_pages"][0]["body"]
+    page.update(items=[], data=[], tasks=[], next_page_token=None)
+    page["page_info"].update(total=0, next_page_token=None)
+    for meta in (page["meta"], page["meta"]["surfaces"]["research_tasks"]):
+        meta["hidden_non_real_count"] = 6
+    assert verify_snapshot(data, TENANT)["failures"] == ["research.empty_sample"]
+
+
+def test_owner_gate_does_not_follow_authority_run_ids():
+    data = sample()
+    entry = data["entries"]["body"][0]
+    entry.update(experiment_run_ids=["other"], authority_run_ids=["run-b"])
+    assert "alpha.replicated[0].classification" in verify_snapshot(data, TENANT)["failures"]
 
 
 def test_gate_outside_newest_200_is_ignored_but_embedded_gate_counts():
