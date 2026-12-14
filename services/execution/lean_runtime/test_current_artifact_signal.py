@@ -280,6 +280,44 @@ def _identity(binding: dict[str, Any]) -> RuntimeIdentity:
 
 
 class CurrentArtifactSignalTest(unittest.TestCase):
+    @patch("urllib.request.urlopen")
+    def test_one_close_policy_requires_verified_matching_projection(self, urlopen) -> None:
+        from services.registry.test_factor_rule import _sample_factor_rule_artifact
+
+        factor = _sample_factor_rule_artifact()
+        factor["strategy_logic"]["signal"] = {"ref": "rev_yoy"}
+        invalid = copy.deepcopy(factor)
+        del invalid["mutation_surface"]
+        for case, artifact, code in (
+            ("missing", factor, "artifact_store_missing"),
+            ("draft", factor, "artifact_unavailable"),
+            ("checksum", factor, "artifact_unavailable"),
+            ("mismatch", factor, "artifact_identity_mismatch"),
+            ("invalid", invalid, "artifact_payload_invalid"),
+            ("momentum", _artifact(), "market_input_policy_invalid"),
+        ):
+            with self.subTest(case=case):
+                binding = _binding(artifact, binding_id="rb-" + case, include_market_input=False)
+                binding["market_data_policy"] = {
+                    "owner": "source-ingest", "minimum_closes": 1, "max_age_seconds": 300,
+                }
+                # Neither metadata nor static prices are evidence for the pinned strategy.
+                binding["metadata"] = {"strategy_artifact": factor, "recent_closes": [100]}
+                projection = ArtifactLoader.build_projection(artifact["strategy_id"], artifact["version"])
+                metadata = binding["object_store"][projection.metadata_key]
+                if case == "missing":
+                    del binding["object_store"]
+                elif case == "draft":
+                    metadata["artifact_state"] = "draft"
+                elif case == "checksum":
+                    binding["artifact_checksum"] = "sha256:" + "0" * 64
+                elif case == "mismatch":
+                    metadata["registry_id"] = binding["artifact_id"] = "different-registry-id"
+                with self.assertRaises(SignalDecisionUnavailable) as error:
+                    CurrentArtifactStrategy()(binding, _NOW)
+                self.assertEqual(error.exception.code, code)
+        urlopen.assert_not_called()
+
     def test_missing_artifact_checksum_enqueues_zero_and_reports_degraded(self) -> None:
         binding = _binding(
             _artifact(),
