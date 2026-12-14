@@ -10990,3 +10990,87 @@ def test_paper_ledger_replacement_continuity_checks_trading_pulse_governance_ref
     for borrow in ("plan_ref", "artifact_ref"):
         _sc, res = _r17_run(tmp_path / borrow, mutate=_declare(borrow))
         _r17_assert_fail(res, "bff_attribution_mismatch")
+
+
+def test_paper_ledger_replacement_continuity_checks_redelivery_owner_and_own_envelope(tmp_path):
+    """Covers PR #8916 round-17: redelivery ownership, this-event envelope, missing vs. conflict."""
+    from services.execution.lean_runtime.paper_runtime import OrderEvent, paper_account_state_filename
+    import copy
+
+    from services.trade_journey.correlation_envelope import SCHEMA_VERSION, propagate_envelope
+
+    def _run(name, mutate):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        history = sc["after_snapshot"]["histories"]["rt-ad81501b"]
+        mutate(sc, history["events"][1], history["paper_account"]["tenant_id"])
+        res = _run_continuity_cli(sub, sc)
+        report = json.loads(res.stdout)
+        return res.returncode, report, {a["runtime_id"]: a for a in report["accounts"]}["rt-ad81501b"]
+
+    def _upstream(tenant_id):
+        return {
+            "schema_version": SCHEMA_VERSION, "tenant_id": tenant_id, "environment": "paper",
+            "journey_id": "journey-1", "correlation_id": "corr-1", "trace_id": "trace-1",
+            "event_id": "ev-upstream", "causation_event_id": "ev-root", "producer": "signal",
+            "event_time": "2026-12-01T02:00:00Z", "received_at": "2026-12-01T02:00:00Z",
+            "producer_revision": 1,
+        }
+
+    def _redeliver(edit):
+        def mutate(sc, ev, tenant_id):
+            ev["metadata"].update(
+                run_id="run-1", signal_id="sig-1", correlation_envelope=_upstream(tenant_id),
+            )
+            meta = copy.deepcopy(ev["metadata"])
+            edit(meta)
+            record = OrderEvent(
+                event_type="paper_fill_simulated", symbol=meta["symbol"],
+                quantity=float(ev["metrics"]["fill_quantity"]),
+                fill_price=float(ev["metrics"]["fill_price"]), action="sell",
+                submitted_to_broker=False, metadata=meta,
+                created_at=ev["created_at"], event_id=ev["event_id"],
+            ).to_dict()
+            binding = sc["after_snapshot"]["bindings"][5]
+            path = sc["after_root"] / paper_account_state_filename(binding)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["pending_fill_publications"] = [record]
+            path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        return mutate
+
+    code, report, row = _run("redeliver_ok", _redeliver(lambda meta: None))
+    assert (code, report["complete_proof"], row["after_fill_count"]) == (0, True, 2), report
+    for name, edit in (
+        ("envelope_tenant", lambda m: m["correlation_envelope"].__setitem__("tenant_id", "tenant-other")),
+        ("envelope_live", lambda m: m["correlation_envelope"].__setitem__("environment", "live")),
+        ("meta_live", lambda m: m.__setitem__("environment", "live")),
+    ):
+        code, report, row = _run(name, _redeliver(edit))
+        assert (code, report["complete_proof"]) == (1, False), (name, report)
+        assert row["code"] == "ledger_pending_fill_publication_mismatch", (name, report)
+
+    def _own_envelope(**overrides):
+        def mutate(_sc, ev, tenant_id):
+            envelope = propagate_envelope(
+                _upstream(tenant_id), producer="execution.paper_runtime",
+                event_id=ev["event_id"], event_time=ev["created_at"],
+            )
+            ev["correlation_envelope"] = {**envelope, **overrides}
+        return mutate
+
+    code, report, _row = _run("own_ok", _own_envelope())
+    assert (code, report["complete_proof"]) == (0, True), report
+    for name, overrides in (
+        ("own_event_id", {"event_id": "ev-cc-1"}),
+        ("own_event_time", {"event_time": "2026-12-02T02:00:00Z"}),
+    ):
+        code, report, row = _run(name, _own_envelope(**overrides))
+        assert (code, report["complete_proof"]) == (1, False), (name, report)
+        assert row["code"] == "history_attribution_mismatch", (name, report)
+
+    for key in ("tenant_id", "runtime_id", "capital_pool_id"):
+        code, report, row = _run(f"missing_{key}", lambda _sc, ev, _t, key=key: ev.pop(key))
+        assert (code, report["complete_proof"]) == (77, False), (key, report)
+        assert (row["status"], row["code"]) == ("unverifiable", "attribution_missing"), (key, report)
+        code, report, row = _run(f"wrong_{key}", lambda _sc, ev, _t, key=key: ev.__setitem__(key, "other"))
+        assert (code, report["complete_proof"]) == (1, False), (key, report)

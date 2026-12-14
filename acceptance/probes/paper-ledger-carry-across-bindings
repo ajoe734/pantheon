@@ -213,6 +213,18 @@ def _verify_formal_source_claims(obj, identity, *, expected_persona, error_cls, 
                     raise error_cls(error_code)
             if refs.get("runtime_mode") in ("broker_sandbox", "canary", "live"):
                 raise error_cls(error_code)
+    # The producer stamps the top-level envelope with this event's own ID and time;
+    # metadata keeps the upstream envelope, which legitimately differs.
+    own = obj.get("correlation_envelope")
+    if own is not None:
+        if own.get("event_id") not in (None, "") and obj.get("event_id") not in (None, ""):
+            if own["event_id"] != obj["event_id"]:
+                raise error_cls(error_code)
+        if own.get("event_time") not in (None, ""):
+            event_time = _parse_utc_timestamp(own["event_time"])
+            created_at = _parse_utc_timestamp(obj.get("created_at"))
+            if event_time is None or (created_at is not None and event_time != created_at):
+                raise error_cls(error_code)
     symbols = {
         value.strip()
         for value in (obj.get("symbol"), meta.get("symbol"))
@@ -407,6 +419,13 @@ def _validate_pending_fill_publication_record(
     if raw_meta is not None and not isinstance(raw_meta, dict):
         raise error_cls(error_code)
     meta = raw_meta or {}
+    _verify_formal_source_claims(
+        record,
+        identity,
+        expected_persona=expected_persona,
+        error_cls=error_cls,
+        error_code=error_code,
+    )
 
     if meta.get("paper_account") is not None:
         pa = meta.get("paper_account")
@@ -2689,6 +2708,7 @@ def _verify_event_attribution(
     expected_persona=None,
     expected_gov_by_bid=None,
     observed_event_gov_by_bid=None,
+    missing_attribution=None,
 ):
     if not isinstance(event, dict):
         raise _ContinuityFailure("history_attribution_mismatch")
@@ -2698,6 +2718,8 @@ def _verify_event_attribution(
     if not isinstance(meta, dict):
         raise _ContinuityFailure("history_attribution_mismatch")
     raw_bid = event.get("binding_id") or event.get("runtime_binding_id")
+    if raw_bid in (None, ""):
+        raise _ContinuityUnverifiable("attribution_missing")
     if not isinstance(raw_bid, str) or not raw_bid.strip():
         raise _ContinuityFailure("history_attribution_mismatch")
     bid = raw_bid.strip()
@@ -2706,10 +2728,18 @@ def _verify_event_attribution(
     if meta.get("binding_id", bid) != bid or meta.get("runtime_binding_id", bid) != bid:
         raise _ContinuityFailure("history_attribution_mismatch")
     for key in ("tenant_id", "runtime_id", "capital_pool_id"):
-        if event.get(key) != identity[key] or meta.get(key, identity[key]) != identity[key]:
+        claim = event.get(key)
+        if claim in (None, ""):
+            if missing_attribution is not None:
+                missing_attribution.append(key)
+        elif claim != identity[key]:
             raise _ContinuityFailure("history_attribution_mismatch")
+        if meta.get(key, identity[key]) != identity[key]:
+            raise _ContinuityFailure("history_attribution_mismatch")
+    if event.get("deployment_stage") in (None, "") and missing_attribution is not None:
+        missing_attribution.append("deployment_stage")
     if (
-        event.get("deployment_stage") != "paper"
+        event.get("deployment_stage") not in (None, "", "paper")
         or event.get("deployment_mode", "paper") != "paper"
         or meta.get("deployment_stage", "paper") != "paper"
         or meta.get("deployment_mode", "paper") != "paper"
@@ -7423,6 +7453,7 @@ def _audit_single_replacement_account(
     before_parent_retired = _lineage_parent_retired_map(before_lineage, before_windows)
     after_parent_retired = _lineage_parent_retired_map(after_lineage, after_windows)
 
+    missing_attribution = []
     for ts, _eid, event in sorted_before:
         ebid = _verify_event_attribution(
             event,
@@ -7430,6 +7461,7 @@ def _audit_single_replacement_account(
             expected_persona=expected_persona,
             expected_gov_by_bid=observed_gov_by_bid,
             observed_event_gov_by_bid=observed_event_gov_by_bid,
+            missing_attribution=missing_attribution,
         )
         if ebid not in before_id_set:
             raise _ContinuityFailure("forward_lineage_mismatch")
@@ -7454,6 +7486,7 @@ def _audit_single_replacement_account(
             expected_persona=expected_persona,
             expected_gov_by_bid=observed_gov_by_bid,
             observed_event_gov_by_bid=observed_event_gov_by_bid,
+            missing_attribution=missing_attribution,
         )
         if ebid in before_id_set:
             b_eff, b_ret = after_windows[ebid]
@@ -7480,6 +7513,9 @@ def _audit_single_replacement_account(
             post_retirement_events.append(event)
         else:
             raise _ContinuityFailure("forward_lineage_mismatch")
+    # Raised only after every event was checked, so a conflict is never masked.
+    if missing_attribution:
+        raise _ContinuityUnverifiable("attribution_missing")
 
     before_ca_by_id, before_ca_list = _parse_history_corporate_actions(before_history)
     after_ca_by_id, after_ca_list = _parse_history_corporate_actions(after_history)
