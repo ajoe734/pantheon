@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "530b5159004eeb1ea9192e04b77ab753138440a8",
-  "validated_source": "354b259435cd0d06c6adee29818c9da532f7e936",
+  "validated_source": "1606691a6ebda0bd4ad04200a7d02800c2971adc",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -47,7 +47,8 @@
       "0f9d5e25461b41b266c76686bbad321d1e6477ca",
       "8061ba76b3d7d04d065be2294590a95a6dc58df6",
       "b343bf8765a927694d4d7231e81c76e189609187",
-      "b73a95fc131cff22a4b433b07d565c311e7a2188"
+      "b73a95fc131cff22a4b433b07d565c311e7a2188",
+      "23f4ebefb0ceb8e14af9c5ca33fe1dc464036bcf"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -113,7 +114,8 @@
       "58_r17_redelivery_owner_own_envelope_and_missing_attribution: pending fill redeliveries are checked with _verify_formal_source_claims; a top-level correlation_envelope must match its own event_id and UTC created_at (the upstream envelope in metadata is not compared); a fill missing tenant_id/runtime_id/capital_pool_id/deployment_stage/binding id is attribution_missing (exit 77) while a contradicting value stays exit 1.",
       "59_r19_forward_edge_governance: every new forward parent/child edge keeps the declared persona_capital_binding_id (also across an undeclared intermediate) and changes the declared (artifact_id, artifact_version) pair, matching runtime_manager forward replace; declarations from catalog, owner history bindings, events and checkpoints are checked, a conflict is exit 1 replacement_identity_mismatch, and undeclared values are not guessed.",
       "60_r19_conflict_before_missing_binding: an event without binding_id/runtime_binding_id is still checked for tenant, runtime, pool, stage, mode, safety-flag and source-claim contradictions (exit 1); a purely missing id stays exit 77 attribution_missing and does not stop later events from being checked.",
-      "61_r20_declared_binding_effective_at: _binding_effective_at_aligned compares every declared effective time read by telemetry/runtime_summary._binding_effective_boundary with the owning binding's window and the event created_at on fills, pnl_snapshots, pending fill redeliveries and pending pair legs; a contradiction is exit 1 binding_effective_at_mismatch, an unreadable value is exit 77 attribution_missing, omitted values and equivalent offsets pass."
+      "61_r20_declared_binding_effective_at: _binding_effective_at_aligned compares every declared effective time read by telemetry/runtime_summary._binding_effective_boundary with the owning binding's window and the event created_at on fills, pnl_snapshots, pending fill redeliveries and pending pair legs; a contradiction is exit 1 binding_effective_at_mismatch, an unreadable value is exit 77 attribution_missing, omitted values and equivalent offsets pass.",
+      "62_r21_bff_cash_currency: _claim_bff_cash_currency requires every currency declared on one paper account's Trading Pulse and Portfolio Book rows, before and after the rebinding, to agree; a contradiction is exit 1 bff_cash_currency_mismatch. Undeclared values are not guessed and different accounts may use different currencies (totals stay null)."
     ]
   },
   "counterexample_reproduction": {
@@ -131,7 +133,7 @@
     {
       "command": "timeout 580 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "227 passed, 1 warning in 395.85s."
+      "result": "235 passed, 1 warning in 384.41s."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -166,7 +168,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the round-20 finding (declared binding effective time), preserved single-point behaviour, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the round-21 finding (BFF cash currency), preserved single-point behaviour, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
