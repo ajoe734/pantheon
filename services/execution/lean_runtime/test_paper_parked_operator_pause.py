@@ -849,3 +849,102 @@ def test_probe_predecessor_non_legacy_rows_and_contract_headers():
     assert bad_report["exit_code"] == 1
     assert bad_report["failures"] == ["eligible_open_expired:" + did_bad_active]
     assert bad_report["legacy"] == ["pre_r2_superseded:" + ctx["did_legacy"]]
+
+
+def _legacy_only_chain():
+    ctx = _hosted_20261208_pause_chain()
+    source, _, current = ctx["bindings"]
+    stores = ctx["stores"]
+    stores[current["binding_id"]] = InMemoryPendingSignalStore()
+    store = stores[source["binding_id"]]
+    did = ctx["did_legacy"]
+    store.put_decision_record(index_slot_id(source["binding_id"], "2026-11-17", 0), {"decision_id": did})
+    store.put_decision_record(did + "#intraday-pending", ctx["pending_legacy"])
+    store.put_decision_record(did + "#intraday-settlement", deepcopy(ctx["legacy_settlement"]))
+    return ctx, store._decision_records, did
+
+
+def _check_before_and_during_later_market_pause(ctx):
+    probe = load_probe("paper-parked-operator-pause")
+    stores = ctx["stores"]
+    before = {bid: deepcopy(store._decision_records) for bid, store in stores.items()}
+    current = ctx["active"]
+    for status in ("active", "paused"):
+        if status == "paused":
+            current["status"] = status
+            current["metadata"]["session_admission"] = {
+                "reason_code": "market_input_stale", "observed_at": "2026-12-08T08:00:00Z",
+            }
+        report = probe.check(ctx["bindings"], stores.__getitem__, now=ctx["now"])
+        assert {bid: store._decision_records for bid, store in stores.items()} == before
+        yield report
+
+
+def test_probe_legacy_supersession_survives_later_market_pause():
+    ctx, _, did = _legacy_only_chain()
+    for report in _check_before_and_during_later_market_pause(ctx):
+        assert report == {
+            "exit_code": 77, "decisions": [], "waiting": [], "failures": [],
+            "legacy": ["pre_r2_superseded:" + did],
+        }
+
+
+@pytest.mark.parametrize("field,value", [
+    ("decision_id", "other"),
+    ("binding_id", None),
+    ("retired_binding_id", "other"),
+    ("replacement_binding_id", None),
+    ("replacement_binding_id", "latest"),
+    ("retired_at", "2026-11-18T07:00:03Z"),
+    ("expired_at", None),
+    ("expired_at", "2026-11-18T07:00:02"),
+    ("expired_at", "2026-11-18T07:00:03Z"),
+    ("settled_at", "2026-11-18T07:00:02Z"),
+    ("target_day", "2026-11-19"),
+    ("target_open_before_retirement", True),
+    ("target_open_before_retirement", False),
+    ("target_open_before_retirement", None),
+    ("fill", {"price": 220}),
+])
+def test_probe_unproven_supersession_fails_in_both_states(field, value):
+    ctx, records, did = _legacy_only_chain()
+    if value == "latest":
+        value = ctx["active"]["binding_id"]  # Must identify the immediate replacement.
+    records[did + "#intraday-settlement"][field] = value
+    for report in _check_before_and_during_later_market_pause(ctx):
+        assert report["exit_code"] == 1
+        assert report["failures"] and not report["legacy"]
+
+
+@pytest.mark.parametrize("conflict", ["marker", "index", "origin", "decision_clock", "cutover", "parent"])
+def test_probe_legacy_requires_consistent_source_and_cutover(conflict):
+    ctx, records, did = _legacy_only_chain()
+    middle = ctx["bindings"][1]
+    pending = records[did + "#intraday-pending"]
+    if conflict == "marker":
+        records[did + "#intraday-enqueued"] = {}
+    elif conflict == "index":
+        pending["decision_id"] = "other"
+    elif conflict == "origin":
+        pending["decision_out"]["binding_id"] = "other"
+    elif conflict == "decision_clock":
+        pending["decision_out"]["timestamp"] = "2026-11-18T07:00:03Z"
+    elif conflict == "cutover":
+        middle["effective_at"] = "2026-11-18T07:00:03Z"
+    elif conflict == "parent":
+        middle["metadata"]["replacement_parent_binding_id"] = "other"
+    for report in _check_before_and_during_later_market_pause(ctx):
+        assert report["exit_code"] == 1
+        assert report["failures"] and not report["legacy"]
+
+
+@pytest.mark.parametrize("cutover", ["2026-11-30T23:40:48+08:00", "2026-12-02T10:00:00Z"])
+def test_probe_missing_flag_at_or_after_r2_is_not_legacy(cutover):
+    ctx, records, did = _legacy_only_chain()
+    source, middle, current = ctx["bindings"]
+    source["retired_at"] = middle["effective_at"] = cutover
+    middle["retired_at"] = current["effective_at"] = "2026-12-03T10:00:00Z"
+    records[did + "#intraday-settlement"].update(retired_at=cutover, expired_at=cutover)
+    for report in _check_before_and_during_later_market_pause(ctx):
+        assert report["exit_code"] == 1
+        assert report["failures"] and not report["legacy"]
