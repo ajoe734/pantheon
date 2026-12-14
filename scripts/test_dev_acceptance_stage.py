@@ -10134,3 +10134,612 @@ def test_paper_ledger_replacement_continuity_enforces_portfolio_book_formal_aggr
     res_ok_num = _run_continuity_cli(sub_ok_num, sc_ok_num)
     assert res_ok_num.returncode == 0, res_ok_num.stdout + res_ok_num.stderr
     assert json.loads(res_ok_num.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_enforces_top_level_pnl_as_of(tmp_path):
+    """Covers PR #8916 round-15 finding (1): read formal top-level pnl_as_of and reject cross-source time conflicts."""
+    from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+    def _qh_top_level_pnl_snap(
+        *,
+        top_pnl_as_of: str | None = None,
+        metrics_pnl_as_of: str | None = None,
+        valuation_as_of: str | None = None,
+        created_at: str = "2026-12-10T04:00:00Z",
+        fill_count: int = 2,
+        cash: float = 100439.29,
+        open_position_count: int = 0,
+        pnl: float = 439.29,
+    ) -> dict:
+        meta = {
+            "runtime_binding_id": "rb-qh-new",
+            "paper_account": {
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-ad81501b",
+                "capital_pool_id": "pool-qh",
+                "deployment_mode": "paper",
+            },
+        }
+        if valuation_as_of is not None:
+            meta["valuation_as_of"] = valuation_as_of
+        metrics = {
+            "initial_cash": 100000.0,
+            "cash": cash,
+            "fill_count": fill_count,
+            "open_position_count": open_position_count,
+            "pnl": pnl,
+        }
+        if metrics_pnl_as_of is not None:
+            metrics["pnl_as_of"] = metrics_pnl_as_of
+        snap = {
+            "event_id": "ev-qh-snap-top",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-qh-new",
+            "runtime_binding_id": "rb-qh-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-qh",
+            "deployment_stage": "paper",
+            "created_at": created_at,
+            "metadata": meta,
+            "metrics": metrics,
+        }
+        if top_pnl_as_of is not None:
+            snap["pnl_as_of"] = top_pnl_as_of
+        return snap
+
+    def _run_qh_fail(name: str, snap_obj: dict, *, via_reader: bool = False, expected_code: str):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        qh_hist = sc["after_snapshot"]["histories"]["rt-ad81501b"]
+        if via_reader:
+            raw_events = [*qh_hist["events"], snap_obj]
+
+            class _Source:
+                def paper_account_snapshot(self, binding_ids, tenant_id):
+                    return {"complete": True, "events": [dict(e) for e in raw_events]}
+
+            rebuilt = CanonicalFillHistoryReader(None, _Source()).complete_paper_account_history(
+                qh_hist["bindings"][-1], sc["after_snapshot"]["bindings"],
+            )
+            assert rebuilt["complete"] is True
+            assert "pnl_as_of" in rebuilt["pnl_snapshots"]["rb-qh-new"]
+            sc["after_snapshot"]["histories"]["rt-ad81501b"] = rebuilt
+        else:
+            qh_hist["pnl_snapshots"] = {"rb-qh-new": snap_obj}
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-ad81501b"] == {
+            "runtime_id": "rt-ad81501b",
+            "status": "failed",
+            "code": expected_code,
+        }, (name, report)
+        assert by_rt["rt-3b65a843"]["status"] == "passed"
+        assert by_rt["rt-3252fa75"]["status"] == "passed"
+
+    # Exact Codex counterexample 1a (direct & via CanonicalFillHistoryReader):
+    # top-level pnl_as_of=01:00Z, no metrics.pnl_as_of, no metadata.valuation_as_of, borrows 02:00Z sell -> exit 1.
+    for via_reader in (False, True):
+        _run_qh_fail(
+            f"r15_f1_top_pnl_as_of_01z_borrows_02z_reader_{via_reader}",
+            _qh_top_level_pnl_snap(top_pnl_as_of="2026-12-10T01:00:00Z"),
+            via_reader=via_reader,
+            expected_code="committed_fill_history_gap",
+        )
+
+    # Counterexample 1b: top-level pnl_as_of conflicts with metadata.valuation_as_of or metrics.pnl_as_of -> exit 1.
+    _run_qh_fail(
+        "r15_f1_top_vs_meta_valuation_conflict",
+        _qh_top_level_pnl_snap(
+            top_pnl_as_of="2026-12-10T01:00:00Z",
+            valuation_as_of="2026-12-10T02:00:00Z",
+        ),
+        expected_code="history_checkpoint_mismatch",
+    )
+    _run_qh_fail(
+        "r15_f1_top_vs_metrics_pnl_as_of_conflict",
+        _qh_top_level_pnl_snap(
+            top_pnl_as_of="2026-12-10T01:00:00Z",
+            metrics_pnl_as_of="2026-12-10T02:00:00Z",
+        ),
+        expected_code="history_checkpoint_mismatch",
+    )
+
+    # Counterexample 1c: top-level pnl_as_of=01:00Z with 01:00Z state but created_at=04:00Z after 02:00Z fill -> exit 1.
+    _run_qh_fail(
+        "r15_f1_stale_top_pnl_as_of_after_02z_fill",
+        _qh_top_level_pnl_snap(
+            top_pnl_as_of="2026-12-10T01:00:00Z",
+            created_at="2026-12-10T04:00:00Z",
+            fill_count=1,
+            cash=89985.75,
+            open_position_count=1,
+            pnl=-14.25,
+        ),
+        expected_code="history_checkpoint_time_mismatch",
+    )
+
+    # Unverifiable exit 77: top-level pnl_as_of and created_at both 11:00Z (> after_captured_at 10:00Z) -> exit 77.
+    sub_77 = tmp_path / "r15_f1_top_pnl_as_of_unaligned_77"
+    sc_77 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_77))
+    sc_77["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {
+        "rb-qh-new": _qh_top_level_pnl_snap(
+            top_pnl_as_of="2026-12-10T11:00:00Z",
+            created_at="2026-12-10T11:00:00Z",
+        ),
+    }
+    res_77 = _run_continuity_cli(sub_77, sc_77)
+    assert res_77.returncode == 77, res_77.stdout + res_77.stderr
+    rep_77 = json.loads(res_77.stdout)
+    assert {a["runtime_id"]: a for a in rep_77["accounts"]}["rt-ad81501b"] == {
+        "runtime_id": "rt-ad81501b",
+        "status": "unverifiable",
+        "code": "snapshot_time_unaligned",
+    }
+
+    # Positive control: formal top-level pnl_as_of (no metadata.valuation_as_of) on rb-qh-new (02Z) and carried flat rb-cc-new (12/03 02Z) -> exit 0.
+    sub_ok = tmp_path / "r15_f1_top_pnl_as_of_carried_flat_ok"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    sc_ok["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {
+        "rb-qh-new": _qh_top_level_pnl_snap(top_pnl_as_of="2026-12-10T02:00:00Z"),
+    }
+    sc_ok["after_snapshot"]["histories"]["rt-3252fa75"]["pnl_snapshots"] = {
+        "rb-cc-new": {
+            "event_id": "ev-cc-snap-top",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-cc-new",
+            "runtime_binding_id": "rb-cc-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3252fa75",
+            "capital_pool_id": "pool-cc",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-10T04:00:00Z",
+            "pnl_as_of": "2026-12-03T02:00:00Z",
+            "metadata": {
+                "runtime_binding_id": "rb-cc-new",
+                "paper_account": {
+                    "tenant_id": "tenant-dev",
+                    "runtime_id": "rt-3252fa75",
+                    "capital_pool_id": "pool-cc",
+                    "deployment_mode": "paper",
+                },
+            },
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 100395.45,
+                "fill_count": 2,
+                "open_position_count": 0,
+                "pnl": 395.45,
+            },
+        },
+    }
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_verifies_per_binding_event_and_checkpoint_identity(tmp_path):
+    """Covers PR #8916 round-15 finding (2): enforce per-binding governance/artifact identity on events & checkpoints."""
+    def _gov_for_binding(binding_id: str) -> dict[str, str]:
+        return {
+            "persona_capital_binding_id": f"pcb-{binding_id}",
+            "plan_id": f"plan-{binding_id}",
+            "artifact_id": f"art-{binding_id}",
+            "artifact_version": "2.0.0" if binding_id.endswith("-new") else "1.0.0",
+        }
+
+    def _populate_per_binding_gov(sc: dict) -> None:
+        for snap_key in ("before_snapshot", "after_snapshot"):
+            snap = sc[snap_key]
+            for b in snap["bindings"]:
+                b.update(_gov_for_binding(b["binding_id"]))
+            for hist in snap["histories"].values():
+                for hb in hist["bindings"]:
+                    hb.update(_gov_for_binding(hb["binding_id"]))
+                for ev in hist["events"]:
+                    bid = ev["binding_id"]
+                    gov = _gov_for_binding(bid)
+                    ev.update(gov)
+                    ev["target"] = {
+                        "registry_id": gov["artifact_id"],
+                        "artifact_version": gov["artifact_version"],
+                        "promotion_state": "paper",
+                    }
+        qh_snap = {
+            "event_id": "ev-qh-snap-gov",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-qh-new",
+            "runtime_binding_id": "rb-qh-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-qh",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-10T04:00:00Z",
+            "pnl_as_of": "2026-12-10T02:00:00Z",
+            **_gov_for_binding("rb-qh-new"),
+            "target": {
+                "registry_id": "art-rb-qh-new",
+                "artifact_version": "2.0.0",
+                "promotion_state": "paper",
+            },
+            "metadata": {
+                "runtime_binding_id": "rb-qh-new",
+                "paper_account": {
+                    "tenant_id": "tenant-dev",
+                    "runtime_id": "rt-ad81501b",
+                    "capital_pool_id": "pool-qh",
+                    "deployment_mode": "paper",
+                },
+            },
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 100439.29,
+                "fill_count": 2,
+                "open_position_count": 0,
+                "pnl": 439.29,
+            },
+        }
+        sc["after_snapshot"]["histories"]["rt-ad81501b"]["pnl_snapshots"] = {"rb-qh-new": qh_snap}
+
+    # Positive control: distinct bindings carry distinct authorizations/plans/artifacts/versions and matching events/snapshots -> exit 0.
+    sub_ok = tmp_path / "r15_f2_distinct_binding_gov_ok"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    _populate_per_binding_gov(sc_ok)
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+
+    # Exact Codex counterexamples: mutate one governance field at a time on ev-qh-2 or rb-qh-new pnl_snapshot
+    # while leaving both catalog and history.bindings untouched -> exit 1 history_attribution_mismatch.
+    mutations = [
+        ("ev_pcb", lambda qh: qh["events"][1].__setitem__("persona_capital_binding_id", "pcb-rb-cc-new")),
+        ("ev_plan", lambda qh: qh["events"][1].__setitem__("plan_id", "plan-rb-cc-new")),
+        ("ev_artifact_id", lambda qh: qh["events"][1].__setitem__("artifact_id", "art-rb-cc-new")),
+        ("ev_artifact_version", lambda qh: qh["events"][1].__setitem__("artifact_version", "9.9.9")),
+        ("ev_target_registry_id", lambda qh: qh["events"][1]["target"].__setitem__("registry_id", "art-rb-cc-new")),
+        ("snap_pcb", lambda qh: qh["pnl_snapshots"]["rb-qh-new"].__setitem__("persona_capital_binding_id", "pcb-rb-cc-new")),
+        ("snap_plan", lambda qh: qh["pnl_snapshots"]["rb-qh-new"].__setitem__("plan_id", "plan-rb-cc-new")),
+        ("snap_artifact_id", lambda qh: qh["pnl_snapshots"]["rb-qh-new"].__setitem__("artifact_id", "art-rb-cc-new")),
+        ("snap_artifact_version", lambda qh: qh["pnl_snapshots"]["rb-qh-new"].__setitem__("artifact_version", "9.9.9")),
+    ]
+    for name, mutator in mutations:
+        sub = tmp_path / f"r15_f2_{name}"
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        _populate_per_binding_gov(sc)
+        mutator(sc["after_snapshot"]["histories"]["rt-ad81501b"])
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-ad81501b"] == {
+            "runtime_id": "rt-ad81501b",
+            "status": "failed",
+            "code": "history_attribution_mismatch",
+        }, (name, report)
+        assert by_rt["rt-3b65a843"]["status"] == "passed"
+        assert by_rt["rt-3252fa75"]["status"] == "passed"
+
+
+def test_paper_ledger_replacement_continuity_verifies_pending_fill_redelivery_metadata(tmp_path):
+    """Covers PR #8916 round-15 finding (3): inspect replay-affecting metadata on same-ID pending fill redeliveries."""
+    from services.execution.lean_runtime.paper_runtime import OrderEvent, paper_account_state_filename
+
+    def _qh_ev2_order_dict(ev_qh2: dict) -> dict:
+        ev_meta = dict(ev_qh2["metadata"])
+        qty = float(ev_qh2["metrics"]["fill_quantity"])
+        px = float(ev_qh2["metrics"]["fill_price"])
+        return OrderEvent(
+            event_type="paper_fill_simulated",
+            symbol=str(ev_meta["symbol"]),
+            quantity=qty,
+            fill_price=px,
+            action="sell",
+            submitted_to_broker=False,
+            metadata=ev_meta,
+            created_at=ev_qh2["created_at"],
+            event_id=ev_qh2["event_id"],
+        ).to_dict()
+
+    def _write_qh_pending(sc: dict, rec: dict) -> tuple[Path, bytes]:
+        qh_binding = sc["after_snapshot"]["bindings"][5]
+        assert qh_binding["binding_id"] == "rb-qh-new"
+        qh_path = sc["after_root"] / paper_account_state_filename(qh_binding)
+        payload = json.loads(qh_path.read_text(encoding="utf-8"))
+        payload["pending_fill_publications"] = [rec]
+        raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+        qh_path.write_bytes(raw)
+        return qh_path, raw
+
+    # Positive control: exact same-account redelivery of ev-qh-2 -> exit 0, after_fill_count == 2, file untouched.
+    sub_ok = tmp_path / "r15_f3_exact_redelivery_ok"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    ev_qh2_ok = sc_ok["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]
+    qh_path_ok, written_ok = _write_qh_pending(sc_ok, _qh_ev2_order_dict(ev_qh2_ok))
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    rep_ok = json.loads(res_ok.stdout)
+    assert rep_ok["status"] == "passed" and rep_ok["complete_proof"] is True
+    assert {a["runtime_id"]: a for a in rep_ok["accounts"]}["rt-ad81501b"]["after_fill_count"] == 2
+    assert qh_path_ok.read_bytes() == written_ok
+
+    # Exact Codex counterexamples + additional replay-affecting metadata mutations -> exit 1.
+    mutations = [
+        ("meta_symbol_0050", lambda rec: rec["metadata"].__setitem__("symbol", "0050.TWSE")),
+        ("meta_fee_9999", lambda rec: rec["metadata"].__setitem__("fee", 9999.0)),
+        ("meta_tax_9999", lambda rec: rec["metadata"].__setitem__("tax", 9999.0)),
+        ("meta_fee_omitted", lambda rec: rec["metadata"].pop("fee", None)),
+        ("meta_order_type_limit", lambda rec: rec["metadata"].__setitem__("order_type", "limit")),
+        ("meta_paper_account_stripped", lambda rec: rec["metadata"].pop("paper_account", None)),
+        ("meta_ledger_fill_count_stripped", lambda rec: rec["metadata"].pop("ledger_fill_count", None)),
+    ]
+    for name, mutator in mutations:
+        sub = tmp_path / f"r15_f3_{name}"
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        ev_qh2 = sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]
+        rec = _qh_ev2_order_dict(ev_qh2)
+        mutator(rec)
+        qh_path, written = _write_qh_pending(sc, rec)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-ad81501b"] == {
+            "runtime_id": "rt-ad81501b",
+            "status": "failed",
+            "code": "ledger_pending_fill_publication_mismatch",
+        }, (name, report)
+        assert by_rt["rt-3b65a843"]["status"] == "passed"
+        assert by_rt["rt-3252fa75"]["status"] == "passed"
+        assert qh_path.read_bytes() == written
+
+
+def test_paper_ledger_replacement_continuity_verifies_pending_performance_pair_facts(tmp_path):
+    """Covers PR #8916 round-15 finding (4): verify pending_performance_pair attribution and time-aligned ledger facts."""
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm, paper_account_state_filename
+
+    def _build_valid_qh_pair(*, valuation_as_of: str = "2026-12-10T03:00:00Z", staged_at: str = "2026-12-10T03:00:00Z") -> dict:
+        pair_id = "11111111-1111-4111-8111-111111111111"
+        base_meta = {
+            "runtime_package": "paper_execution_runtime",
+            "runtime_binding_id": "rb-qh-new",
+            "is_real_order": False,
+            "is_real_capital": False,
+            "capital_scale_pct": 0,
+            "valuation_as_of": valuation_as_of,
+            "position_facts": [],
+            "paper_account": {
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-ad81501b",
+                "capital_pool_id": "pool-qh",
+                "deployment_mode": "paper",
+            },
+            "performance_pair_id": pair_id,
+        }
+        common_metrics = {
+            "initial_cash": 100000.0,
+            "cash": 100439.29,
+            "portfolio_value": 100439.29,
+            "fill_count": 2,
+            "open_position_count": 0,
+            "valuation_mark_count": 0,
+        }
+        pnl_payload = {
+            "event_id": "22222222-2222-4222-8222-222222222222",
+            "event_type": "pnl_snapshot",
+            "created_at": staged_at,
+            "execution_mode": "paper",
+            "environment": "paper",
+            "deployment_stage": "paper",
+            "binding_id": "rb-qh-new",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-qh",
+            "pnl_as_of": valuation_as_of,
+            "metrics": {"pnl": 439.29, **common_metrics},
+            "metadata": {**base_meta, "performance_pair_leg": "pnl_snapshot"},
+        }
+        dd_payload = {
+            "event_id": "33333333-3333-4333-8333-333333333333",
+            "event_type": "drawdown_snapshot",
+            "created_at": staged_at,
+            "execution_mode": "paper",
+            "environment": "paper",
+            "deployment_stage": "paper",
+            "binding_id": "rb-qh-new",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-qh",
+            "drawdown_as_of": valuation_as_of,
+            "metrics": {"drawdown_pct": 0.0, **common_metrics},
+            "metadata": {**base_meta, "performance_pair_leg": "drawdown_snapshot"},
+        }
+        pair = {
+            "schema_version": "paper_performance_pair.v1",
+            "pair_id": pair_id,
+            "binding_id": "rb-qh-new",
+            "valuation_as_of": valuation_as_of,
+            "staged_at": staged_at,
+            "next_window": {
+                "schema_version": "rolling_drawdown.v1",
+                "values": [{"as_of": valuation_as_of, "portfolio_value": 100439.29}],
+                "latest_as_of": valuation_as_of,
+            },
+            "events": {
+                "pnl_snapshot": {"payload": pnl_payload, "acked": False},
+                "drawdown_snapshot": {"payload": dd_payload, "acked": False},
+            },
+        }
+        PaperExecutionAlgorithm._validated_performance_pair(pair, binding_id="rb-qh-new")
+        return pair
+
+    def _write_qh_pair(sc: dict, pair: dict) -> tuple[Path, bytes]:
+        qh_binding = sc["after_snapshot"]["bindings"][5]
+        qh_path = sc["after_root"] / paper_account_state_filename(qh_binding)
+        payload = json.loads(qh_path.read_text(encoding="utf-8"))
+        payload["pending_performance_pair"] = pair
+        raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+        qh_path.write_bytes(raw)
+        return qh_path, raw
+
+    # Positive control: valid 03:00Z pending_performance_pair (matching PaperExecutionRuntime shape) -> exit 0.
+    sub_ok = tmp_path / "r15_f4_valid_pair_ok"
+    sc_ok = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok))
+    qh_path_ok, written_ok = _write_qh_pair(sc_ok, _build_valid_qh_pair())
+    res_ok = _run_continuity_cli(sub_ok, sc_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert json.loads(res_ok.stdout)["complete_proof"] is True
+    assert qh_path_ok.read_bytes() == written_ok
+
+    # Exact Codex counterexamples -> exit 1 ledger_pending_performance_pair_mismatch, ledger file untouched.
+    def _set_cc_top(leg_name: str):
+        def _mut(pair: dict) -> None:
+            pair["events"][leg_name]["payload"].update({
+                "runtime_id": "rt-3252fa75",
+                "capital_pool_id": "pool-cc",
+            })
+        return _mut
+
+    def _set_cc_pa(leg_name: str):
+        def _mut(pair: dict) -> None:
+            pair["events"][leg_name]["payload"]["metadata"]["paper_account"].update({
+                "runtime_id": "rt-3252fa75",
+                "capital_pool_id": "pool-cc",
+            })
+        return _mut
+
+    def _set_reset_metrics(leg_name: str):
+        def _mut(pair: dict) -> None:
+            m = pair["events"][leg_name]["payload"]["metrics"]
+            m.update({"fill_count": 0, "cash": 100000.0, "portfolio_value": 100000.0})
+            if leg_name == "pnl_snapshot":
+                m["pnl"] = 0.0
+        return _mut
+
+    mutations = [
+        ("pnl_leg_wrong_runtime_pool", _set_cc_top("pnl_snapshot")),
+        ("dd_leg_wrong_runtime_pool", _set_cc_top("drawdown_snapshot")),
+        ("pnl_leg_wrong_paper_account", _set_cc_pa("pnl_snapshot")),
+        ("dd_leg_wrong_paper_account", _set_cc_pa("drawdown_snapshot")),
+        ("pnl_leg_reset_cash_fill_count", _set_reset_metrics("pnl_snapshot")),
+        ("dd_leg_reset_cash_fill_count", _set_reset_metrics("drawdown_snapshot")),
+        (
+            "cross_leg_cash_discrepancy",
+            lambda pair: pair["events"]["drawdown_snapshot"]["payload"]["metrics"].__setitem__("cash", 100000.0),
+        ),
+    ]
+    for name, mutator in mutations:
+        sub = tmp_path / f"r15_f4_{name}"
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        pair = _build_valid_qh_pair()
+        mutator(pair)
+        PaperExecutionAlgorithm._validated_performance_pair(pair, binding_id="rb-qh-new")
+        qh_path, written = _write_qh_pair(sc, pair)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-ad81501b"] == {
+            "runtime_id": "rt-ad81501b",
+            "status": "failed",
+            "code": "ledger_pending_performance_pair_mismatch",
+        }, (name, report)
+        assert by_rt["rt-3b65a843"]["status"] == "passed"
+        assert by_rt["rt-3252fa75"]["status"] == "passed"
+        assert qh_path.read_bytes() == written
+
+    # Cross-account event_id collision inside pending_performance_pair (valid UUID colliding with rb-cc-new pnl_snapshot) -> exit 1 history_event_id_conflict.
+    sub_eid = tmp_path / "r15_f4_pair_event_id_collision"
+    sc_eid = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_eid))
+    shared_uuid = "44444444-4444-4444-8444-444444444444"
+    sc_eid["after_snapshot"]["histories"]["rt-3252fa75"]["pnl_snapshots"] = {
+        "rb-cc-new": {
+            "event_id": shared_uuid,
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-cc-new",
+            "runtime_binding_id": "rb-cc-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3252fa75",
+            "capital_pool_id": "pool-cc",
+            "deployment_stage": "paper",
+            "created_at": "2026-12-10T04:00:00Z",
+            "pnl_as_of": "2026-12-03T02:00:00Z",
+            "metadata": {
+                "runtime_binding_id": "rb-cc-new",
+                "paper_account": {
+                    "tenant_id": "tenant-dev",
+                    "runtime_id": "rt-3252fa75",
+                    "capital_pool_id": "pool-cc",
+                    "deployment_mode": "paper",
+                },
+            },
+            "metrics": {
+                "initial_cash": 100000.0,
+                "cash": 100395.45,
+                "fill_count": 2,
+                "open_position_count": 0,
+                "pnl": 395.45,
+            },
+        },
+    }
+    pair_eid = _build_valid_qh_pair()
+    pair_eid["events"]["pnl_snapshot"]["payload"]["event_id"] = shared_uuid
+    PaperExecutionAlgorithm._validated_performance_pair(pair_eid, binding_id="rb-qh-new")
+    _write_qh_pair(sc_eid, pair_eid)
+    res_eid = _run_continuity_cli(sub_eid, sc_eid)
+    assert res_eid.returncode == 1, res_eid.stdout + res_eid.stderr
+    rep_eid = json.loads(res_eid.stdout)
+    assert rep_eid["complete_proof"] is False
+    assert rep_eid.get("code") == "history_event_id_conflict"
+    by_rt_eid = {a["runtime_id"]: a for a in rep_eid["accounts"]}
+    assert by_rt_eid["rt-ad81501b"] == {
+        "runtime_id": "rt-ad81501b",
+        "status": "failed",
+        "code": "history_event_id_conflict",
+    }
+    assert by_rt_eid["rt-3252fa75"] == {
+        "runtime_id": "rt-3252fa75",
+        "status": "failed",
+        "code": "history_event_id_conflict",
+    }
+    assert by_rt_eid["rt-3b65a843"]["status"] == "passed"
+
+    # Unverifiable exit 77a: valid pair dated 11:00Z (> after_captured_at 10:00Z) -> exit 77 snapshot_time_unaligned.
+    sub_77a = tmp_path / "r15_f4_pair_time_unaligned_77"
+    sc_77a = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_77a))
+    _write_qh_pair(
+        sc_77a,
+        _build_valid_qh_pair(valuation_as_of="2026-12-10T11:00:00Z", staged_at="2026-12-10T11:00:00Z"),
+    )
+    res_77a = _run_continuity_cli(sub_77a, sc_77a)
+    assert res_77a.returncode == 77, res_77a.stdout + res_77a.stderr
+    assert {a["runtime_id"]: a for a in json.loads(res_77a.stdout)["accounts"]}["rt-ad81501b"] == {
+        "runtime_id": "rt-ad81501b",
+        "status": "unverifiable",
+        "code": "snapshot_time_unaligned",
+    }
+
+    # Unverifiable exit 77b: valid 03:00Z pair on successor rb-qh-new with incomplete paper_account (or omitted paper_account & fill_count) -> exit 77 attribution_missing.
+    for tag, omit_all_pa in (("partial_pa", False), ("omitted_pa_and_fill_count", True)):
+        sub_77b = tmp_path / f"r15_f4_pair_missing_pa_77_{tag}"
+        sc_77b = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_77b))
+        pair_77b = _build_valid_qh_pair()
+        for leg_name in ("pnl_snapshot", "drawdown_snapshot"):
+            leg_p = pair_77b["events"][leg_name]["payload"]
+            leg_p["tenant_id"] = "tenant-dev"
+            if omit_all_pa:
+                leg_p["metadata"].pop("paper_account", None)
+                leg_p["metrics"].pop("fill_count", None)
+            else:
+                leg_p["metadata"]["paper_account"].pop("tenant_id", None)
+        _write_qh_pair(sc_77b, pair_77b)
+        res_77b = _run_continuity_cli(sub_77b, sc_77b)
+        assert res_77b.returncode == 77, (tag, res_77b.stdout + res_77b.stderr)
+        assert {a["runtime_id"]: a for a in json.loads(res_77b.stdout)["accounts"]}["rt-ad81501b"] == {
+            "runtime_id": "rt-ad81501b",
+            "status": "unverifiable",
+            "code": "attribution_missing",
+        }
