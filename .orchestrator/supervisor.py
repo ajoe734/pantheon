@@ -5079,6 +5079,11 @@ def _validate_queue_launch_binding(
                             return False, ""
                         if rep_queue_id and rep_queue_id != norm_event_id:
                             return False, ""
+                        raw_rep_run_id = replacement.get("worker_run_id")
+                        if raw_rep_run_id not in (None, "") or str(
+                            raw_rep_run_id or ""
+                        ).strip():
+                            return False, ""
                     else:
                         rep_run_id = str(
                             replacement.get("worker_run_id") or ""
@@ -10376,6 +10381,242 @@ def _runtime_phase_reservation_record(
     return reservation
 
 
+def _runtime_launch_queue_attempt_binding(
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Capture the exact queue attempt state bound to a reserved-phase launch."""
+
+    raw_attempt = record.get("attempt_count", 0)
+    attempt_count = (
+        raw_attempt
+        if isinstance(raw_attempt, int)
+        and not isinstance(raw_attempt, bool)
+        and raw_attempt >= 0
+        else 0
+    )
+    raw_redispatch_gen = record.get("redispatch_generation", 0)
+    redispatch_gen = (
+        raw_redispatch_gen
+        if isinstance(raw_redispatch_gen, int)
+        and not isinstance(raw_redispatch_gen, bool)
+        and raw_redispatch_gen >= 0
+        else 0
+    )
+    return {
+        "status": str(record.get("status") or "").strip(),
+        "attempt_count": attempt_count,
+        "redispatch_generation": redispatch_gen,
+        "requeued_at": str(record.get("requeued_at") or "").strip() or None,
+        "requeue_reason": str(record.get("requeue_reason") or "").strip() or None,
+        "retry_parent_run_id": str(record.get("retry_parent_run_id") or "").strip() or None,
+        "approval_parent_run_id": str(record.get("approval_parent_run_id") or "").strip() or None,
+        "run_id": str(record.get("run_id") or "").strip() or None,
+        "lease_owner": str(record.get("lease_owner") or "").strip() or None,
+        "skip_reason": str(record.get("skip_reason") or "").strip() or None,
+    }
+
+
+def _strict_workspace_lease_path(raw: Any) -> Path | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    path = Path(os.path.expanduser(text))
+    if not path.is_absolute():
+        return None
+    if first_symlink_component(path) is not None:
+        return None
+    return path.resolve()
+
+
+def _validated_prepared_workspace_lease(
+    config: Mapping[str, Any],
+    *,
+    lease_key: Any,
+    lease: Any,
+    worker_or_meta: Mapping[str, Any],
+    task_id: str,
+    event_id: str,
+    intent_meta: Mapping[str, Any] | None = None,
+    require_dir_exists: bool = True,
+) -> tuple[str, dict[str, Any], Path, str] | None:
+    """Validate a prepared worktree lease against worker/request and config identity."""
+
+    if not isinstance(lease, Mapping):
+        return None
+    norm_task_id = str(task_id or "").strip()
+    norm_event_id = str(event_id or "").strip()
+    if not norm_task_id or str(lease.get("task_id") or "").strip() != norm_task_id:
+        return None
+
+    raw_snapshot = worker_or_meta.get("request_snapshot")
+    snapshot_meta = (
+        raw_snapshot.get("metadata")
+        if isinstance(raw_snapshot, Mapping)
+        and isinstance(raw_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    raw_worker_meta = worker_or_meta.get("metadata")
+    worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
+    intent_map = intent_meta if isinstance(intent_meta, Mapping) else {}
+
+    def _meta_val(key: str) -> Any:
+        for container in (worker_or_meta, worker_meta, snapshot_meta, intent_map):
+            val = container.get(key)
+            if val not in (None, ""):
+                return val
+        return None
+
+    expected_lease_key = str(_meta_val("workspace_task_id") or norm_task_id).strip()
+    norm_key = str(lease_key or "").strip()
+    if not norm_key or norm_key != expected_lease_key:
+        return None
+    if (
+        lease.get("workspace_task_id") not in (None, "")
+        and str(lease.get("workspace_task_id") or "").strip() != norm_key
+    ):
+        return None
+
+    lease_status_root = _strict_workspace_lease_path(lease.get("status_root"))
+    if lease_status_root is None:
+        return None
+    paths_cfg = config.get("paths")
+    if isinstance(paths_cfg, Mapping) and paths_cfg.get("status_file"):
+        expected_status_root = config_path(dict(config), "status_file").parent.resolve()
+        if lease_status_root != expected_status_root:
+            return None
+    raw_worker_status_root = _meta_val("status_root")
+    if raw_worker_status_root not in (None, ""):
+        worker_status_root = _strict_workspace_lease_path(raw_worker_status_root)
+        if worker_status_root is None or worker_status_root != lease_status_root:
+            return None
+    raw_intent_status_root = intent_map.get("status_root")
+    if raw_intent_status_root not in (None, ""):
+        intent_status_root = _strict_workspace_lease_path(raw_intent_status_root)
+        if intent_status_root is None or intent_status_root != lease_status_root:
+            return None
+
+    lease_repo_id = str(lease.get("repository_id") or "").strip()
+    worker_repo_id = str(
+        next(
+            (
+                c.get("workspace_repository_id")
+                for c in (worker_or_meta, worker_meta, snapshot_meta)
+                if c.get("workspace_repository_id") not in (None, "")
+            ),
+            "",
+        )
+    ).strip()
+    intent_repo_id = str(intent_map.get("workspace_repository_id") or "").strip()
+    if not lease_repo_id or not (worker_repo_id or intent_repo_id):
+        return None
+    if worker_repo_id and lease_repo_id != worker_repo_id:
+        return None
+    if intent_repo_id and lease_repo_id != intent_repo_id:
+        return None
+
+    lease_path = _strict_workspace_lease_path(lease.get("path"))
+    if lease_path is None:
+        return None
+    if require_dir_exists and not lease_path.is_dir():
+        return None
+    raw_worker_path = _meta_val("workspace_path")
+    if raw_worker_path not in (None, ""):
+        worker_path = _strict_workspace_lease_path(raw_worker_path)
+        if worker_path is None or worker_path != lease_path:
+            return None
+    raw_intent_path = intent_map.get("workspace_path")
+    if raw_intent_path not in (None, ""):
+        intent_path = _strict_workspace_lease_path(raw_intent_path)
+        if intent_path is None or intent_path != lease_path:
+            return None
+
+    lease_branch = str(lease.get("branch") or "").strip()
+    worker_branch = str(_meta_val("workspace_branch") or "").strip()
+    if lease_branch and worker_branch and lease_branch != worker_branch:
+        return None
+
+    raw_lease_source = lease.get("source_root")
+    lease_source_root = (
+        _strict_workspace_lease_path(raw_lease_source)
+        if raw_lease_source not in (None, "")
+        else None
+    )
+    if raw_lease_source not in (None, "") and lease_source_root is None:
+        return None
+    raw_worker_source = _meta_val("workspace_source_root")
+    if raw_worker_source not in (None, ""):
+        worker_source_root = _strict_workspace_lease_path(raw_worker_source)
+        if worker_source_root is None or (
+            lease_source_root is not None and worker_source_root != lease_source_root
+        ):
+            return None
+
+    lease_qid = str(lease.get("last_queue_event_id") or "").strip()
+    if lease_qid and norm_event_id and lease_qid != norm_event_id:
+        return None
+
+    workspace_mode = str(_meta_val("workspace_mode") or "").strip()
+    if workspace_mode == "isolated_worktree":
+        if lease_path == lease_status_root:
+            return None
+        if lease_source_root is not None and lease_path == lease_source_root:
+            return None
+
+    return norm_key, deepcopy(dict(lease)), lease_path, workspace_mode
+
+
+def _existing_workspace_lease_matches_prepared(
+    existing: Mapping[str, Any],
+    prepared: Mapping[str, Any],
+    *,
+    event_id: str,
+) -> bool:
+    """Return True only when an existing worktree lease matches the prepared lease."""
+
+    if str(existing.get("task_id") or "").strip() != str(prepared.get("task_id") or "").strip():
+        return False
+    expected_ws_task = str(
+        prepared.get("workspace_task_id") or prepared.get("task_id") or ""
+    ).strip()
+    if (
+        existing.get("workspace_task_id") not in (None, "")
+        and str(existing.get("workspace_task_id") or "").strip() != expected_ws_task
+    ):
+        return False
+    existing_status_root = _strict_workspace_lease_path(existing.get("status_root"))
+    prepared_status_root = _strict_workspace_lease_path(prepared.get("status_root"))
+    if (
+        existing_status_root is None
+        or prepared_status_root is None
+        or existing_status_root != prepared_status_root
+    ):
+        return False
+    existing_repo = str(existing.get("repository_id") or "").strip()
+    prepared_repo = str(prepared.get("repository_id") or "").strip()
+    if not existing_repo or existing_repo != prepared_repo:
+        return False
+    existing_path = _strict_workspace_lease_path(existing.get("path"))
+    prepared_path = _strict_workspace_lease_path(prepared.get("path"))
+    if existing_path is None or prepared_path is None or existing_path != prepared_path:
+        return False
+    existing_branch = str(existing.get("branch") or "").strip()
+    prepared_branch = str(prepared.get("branch") or "").strip()
+    if existing_branch and existing_branch != prepared_branch:
+        return False
+    if existing.get("source_root") not in (None, ""):
+        existing_src = _strict_workspace_lease_path(existing.get("source_root"))
+        prepared_src = _strict_workspace_lease_path(prepared.get("source_root"))
+        if existing_src is None or (
+            prepared_src is not None and existing_src != prepared_src
+        ):
+            return False
+    existing_qid = str(existing.get("last_queue_event_id") or "").strip()
+    norm_event_id = str(event_id or "").strip()
+    if existing_qid and norm_event_id and existing_qid != norm_event_id:
+        return False
+    return True
+
+
 def _persist_runtime_phase_launch_intent(
     config: dict[str, Any],
     scratch: dict[str, Any],
@@ -10454,6 +10695,63 @@ def _persist_runtime_phase_launch_intent(
             raise RuntimeError(
                 "runtime phase changed before durable worker launch intent"
             )
+        if queue_event_id:
+            queue_events_map = (
+                (current.get("queue") or {}).get("events")
+                if isinstance(current.get("queue"), Mapping)
+                else None
+            )
+            current_queue_record = (
+                queue_events_map.get(queue_event_id)
+                if isinstance(queue_events_map, Mapping)
+                else None
+            )
+            if isinstance(current_queue_record, Mapping):
+                intent["queue_attempt_binding"] = _runtime_launch_queue_attempt_binding(
+                    current_queue_record
+                )
+        scratch_leases = (
+            (scratch.get("worker_worktrees") or {}).get("leases")
+            if isinstance(scratch.get("worker_worktrees"), Mapping)
+            else None
+        )
+        workspace_task_id = str(
+            request.metadata.get("workspace_task_id") or request.task_id or ""
+        ).strip()
+        if (
+            isinstance(scratch_leases, Mapping)
+            and workspace_task_id
+            and isinstance(scratch_leases.get(workspace_task_id), Mapping)
+        ):
+            validated_ws = _validated_prepared_workspace_lease(
+                config,
+                lease_key=workspace_task_id,
+                lease=scratch_leases[workspace_task_id],
+                worker_or_meta=request.metadata,
+                task_id=str(request.task_id or ""),
+                event_id=str(queue_event_id or ""),
+                require_dir_exists=True,
+            )
+            if validated_ws is not None:
+                ws_key, validated_lease, _ws_path, _ws_mode = validated_ws
+                current_leases = (
+                    (current.get("worker_worktrees") or {}).get("leases")
+                    if isinstance(current.get("worker_worktrees"), Mapping)
+                    else None
+                )
+                prior_lease = (
+                    deepcopy(dict(current_leases[ws_key]))
+                    if isinstance(current_leases, Mapping)
+                    and isinstance(current_leases.get(ws_key), Mapping)
+                    else None
+                )
+                intent["workspace_lease"] = {
+                    "key": ws_key,
+                    "lease": validated_lease,
+                    "existed_before_launch": isinstance(current_leases, Mapping)
+                    and ws_key in current_leases,
+                    "prior_lease": prior_lease,
+                }
         reservation["launch_intent"] = deepcopy(intent)
         save_runtime_state(config, current)
         context["expected_digest"] = _runtime_state_cas_digest(current)
@@ -11739,6 +12037,82 @@ def _recover_runtime_phase_reservation(
             else:
                 return False
 
+        if not obsolete_reason:
+            if "queue_attempt_binding" in intent:
+                expected_attempt_binding = intent.get("queue_attempt_binding")
+                if not isinstance(expected_attempt_binding, Mapping):
+                    return False
+                live_attempt_binding = _runtime_launch_queue_attempt_binding(queue_record)
+                expected_redispatch_gen = expected_attempt_binding.get(
+                    "redispatch_generation", 0
+                )
+                if q_status in {"started", "waiting_approval"}:
+                    if (
+                        live_attempt_binding["redispatch_generation"]
+                        != expected_redispatch_gen
+                        or live_attempt_binding["requeued_at"] is not None
+                        or live_attempt_binding["requeue_reason"] is not None
+                        or live_attempt_binding["retry_parent_run_id"]
+                        != expected_attempt_binding.get("retry_parent_run_id")
+                        or live_attempt_binding["approval_parent_run_id"]
+                        != expected_attempt_binding.get("approval_parent_run_id")
+                    ):
+                        return False
+                elif live_attempt_binding != dict(expected_attempt_binding):
+                    redispatch_revoked = (
+                        q_status == "queued"
+                        and not q_run_id
+                        and not q_lease_owner
+                        and (
+                            (
+                                isinstance(expected_redispatch_gen, int)
+                                and not isinstance(expected_redispatch_gen, bool)
+                                and live_attempt_binding["redispatch_generation"]
+                                > expected_redispatch_gen
+                            )
+                            or (
+                                live_attempt_binding["requeued_at"] is not None
+                                and live_attempt_binding["requeue_reason"] is not None
+                                and (
+                                    live_attempt_binding["requeued_at"]
+                                    != expected_attempt_binding.get("requeued_at")
+                                    or live_attempt_binding["requeue_reason"]
+                                    != expected_attempt_binding.get("requeue_reason")
+                                )
+                            )
+                        )
+                    )
+                    if redispatch_revoked:
+                        if (
+                            not isinstance(queue_record.get("intent"), Mapping)
+                            or binding["task_generation"] is None
+                            or binding["receipt_conflict"]
+                        ):
+                            return False
+                        obsolete_reason = "queue_revoked_for_redispatch"
+                    else:
+                        return False
+            elif (
+                q_status == "queued"
+                and not q_run_id
+                and not q_lease_owner
+                and (queue_record.get("requeued_at") or queue_record.get("requeue_reason"))
+            ):
+                requeued_dt = _parse_iso_utc(str(queue_record.get("requeued_at") or ""))
+                prepared_dt = _parse_iso_utc(str(intent.get("prepared_at") or ""))
+                if (
+                    requeued_dt is not None
+                    and prepared_dt is not None
+                    and requeued_dt >= prepared_dt
+                ):
+                    if (
+                        not isinstance(queue_record.get("intent"), Mapping)
+                        or binding["task_generation"] is None
+                        or binding["receipt_conflict"]
+                    ):
+                        return False
+                    obsolete_reason = "queue_revoked_for_redispatch"
+
         if obsolete_reason:
             if (
                 self_active
@@ -11858,6 +12232,70 @@ def _recover_runtime_phase_reservation(
                 if persisted_verified_receipt_id != verified_receipt_id:
                     return False
             adopted_worker["recovery_receipt_id"] = verified_receipt_id
+            workspace_lease_to_write: tuple[str, dict[str, Any]] | None = None
+            if "workspace_lease" in intent:
+                raw_ws_entry = intent.get("workspace_lease")
+                if not isinstance(raw_ws_entry, Mapping):
+                    return False
+                intent_snapshot = intent.get("request_snapshot")
+                intent_snapshot_meta = (
+                    intent_snapshot.get("metadata")
+                    if isinstance(intent_snapshot, Mapping)
+                    and isinstance(intent_snapshot.get("metadata"), Mapping)
+                    else {}
+                )
+                validated_ws = _validated_prepared_workspace_lease(
+                    config,
+                    lease_key=raw_ws_entry.get("key"),
+                    lease=raw_ws_entry.get("lease"),
+                    worker_or_meta=adopted_worker,
+                    task_id=binding["task_id"],
+                    event_id=event_id,
+                    intent_meta=intent_snapshot_meta,
+                    require_dir_exists=True,
+                )
+                if validated_ws is None:
+                    return False
+                ws_key, prepared_lease, ws_path, ws_mode = validated_ws
+                raw_worktrees = current.get("worker_worktrees")
+                if raw_worktrees is not None and not isinstance(raw_worktrees, Mapping):
+                    return False
+                raw_live_leases = (
+                    raw_worktrees.get("leases")
+                    if isinstance(raw_worktrees, Mapping)
+                    else {}
+                )
+                if raw_live_leases is not None and not isinstance(raw_live_leases, Mapping):
+                    return False
+                live_leases = raw_live_leases if isinstance(raw_live_leases, Mapping) else {}
+                if ws_mode == "isolated_worktree":
+                    for other_key, other_lease in live_leases.items():
+                        if str(other_key or "").strip() == ws_key:
+                            continue
+                        if not isinstance(other_lease, Mapping):
+                            continue
+                        other_path = _strict_workspace_lease_path(other_lease.get("path"))
+                        if other_path is not None and other_path == ws_path:
+                            return False
+                existing_lease = live_leases.get(ws_key)
+                if existing_lease is None:
+                    workspace_lease_to_write = (ws_key, prepared_lease)
+                else:
+                    if not isinstance(existing_lease, Mapping):
+                        return False
+                    prior_lease = raw_ws_entry.get("prior_lease")
+                    if (
+                        raw_ws_entry.get("existed_before_launch") is True
+                        and isinstance(prior_lease, Mapping)
+                        and dict(existing_lease) == dict(prior_lease)
+                    ):
+                        workspace_lease_to_write = (ws_key, prepared_lease)
+                    elif not _existing_workspace_lease_matches_prepared(
+                        existing_lease,
+                        prepared_lease,
+                        event_id=event_id,
+                    ):
+                        return False
             allow_post_adoption_sync = (
                 not binding["identity_conflict"]
                 and not binding["receipt_conflict"]
@@ -11920,6 +12358,11 @@ def _recover_runtime_phase_reservation(
             reservations.pop(phase_name, None)
             if not reservations:
                 current["supervisor"].pop("runtime_phase_reservations", None)
+            if workspace_lease_to_write is not None:
+                ws_key, ws_lease = workspace_lease_to_write
+                current.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                    ws_key
+                ] = deepcopy(ws_lease)
             adopted_worker_snapshot = deepcopy(persisted_worker)
             save_runtime_state(config, current)
             adopted = True
@@ -18327,6 +18770,15 @@ def _reset_queue_record_for_redispatch(record: dict[str, Any], *, reason: str) -
     record["status"] = "queued"
     record["requeued_at"] = utc_now()
     record["requeue_reason"] = reason
+    raw_redispatch_gen = record.get("redispatch_generation", 0)
+    prior_redispatch_gen = (
+        raw_redispatch_gen
+        if isinstance(raw_redispatch_gen, int)
+        and not isinstance(raw_redispatch_gen, bool)
+        and raw_redispatch_gen >= 0
+        else 0
+    )
+    record["redispatch_generation"] = prior_redispatch_gen + 1
     for key in (
         "processed_at",
         "error",

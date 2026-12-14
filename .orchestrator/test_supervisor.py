@@ -27791,6 +27791,8 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         bad_intent["queue_event_id"] = "evt-restore-1"
         bad_intent["event_id_for_log"] = "evt-restore-1"
         bad_intent.pop("parent_run_id", None)
+        bad_intent.pop("queue_attempt_binding", None)
+        bad_intent.pop("workspace_lease", None)
         if isinstance(bad_intent.get("event"), dict):
             bad_intent["event"]["event_id"] = "evt-restore-1"
         bad_intent["request_snapshot"]["metadata"]["recovery_receipt_id"] = "rcpt-FORGED"
@@ -37214,6 +37216,807 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             [e.get("task_id") for e in events if e.get("type") == "start"],
             ["TASK-B", "TASK-A"],
         )
+
+    def test_p1_reservation_adoption_rejects_intervening_queue_reset_and_preserves_retries(self) -> None:
+        live_pid = os.getpid()
+        live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+        self.assertIsNotNone(live_ticks)
+
+        class _SpyAdapter:
+            def __init__(self, inner, deliver_calls):
+                self._inner = inner
+                self._deliver_calls = deliver_calls
+
+            def deliver(self, req):
+                self._deliver_calls.append(str(req.task_id))
+                return self._inner.deliver(req)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def _make_cycle_runner(*, run_id_factory=None):
+            def _run_cycle() -> list[str]:
+                deliver_calls: list[str] = []
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=run_id_factory)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    orig_build_adapter = supervisor.build_adapter
+
+                    def _spy_build_adapter(*args, **kwargs):
+                        return _SpyAdapter(orig_build_adapter(*args, **kwargs), deliver_calls)
+
+                    with (
+                        mock.patch.object(supervisor, "build_adapter", side_effect=_spy_build_adapter),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+                return deliver_calls
+
+            return _run_cycle
+
+        # Subtests (a) and (b): crash immediately before or after durable launch_receipt,
+        # with matching worktree lease, then reset A under runtime lock before restart.
+        for crash_mode in ("before_launch_receipt", "after_launch_receipt"):
+            with self.subTest(crash_mode=crash_mode):
+                self.setUp()
+                ev_a, ev_b = self._seed_gen3_todo_recovery_board()
+                rt_seed = runtime_state.load_runtime_state(self.config)
+                for tid, t_root in (("TASK-A", self.root), ("TASK-B", self.root)):
+                    rt_seed.setdefault("worker_worktrees", {}).setdefault("leases", {})[tid] = {
+                        "task_id": tid,
+                        "status_root": str(t_root),
+                        "repository_id": "pantheon",
+                        "path": str(t_root),
+                    }
+                saved_ev_a = copy.deepcopy(rt_seed["queue"]["events"].pop(ev_a))
+                runtime_state.save_runtime_state(self.config, rt_seed)
+                st_pre = supervisor.load_status(self.config)
+                for t in st_pre["tasks"]:
+                    if t["id"] == "TASK-A":
+                        t["waiting_for"] = "TestHold"
+                self._seed_canonical(st_pre)
+
+                # Launch B first so B makes independent progress even while A's reservation is held.
+                delivered_b_first = _make_cycle_runner(
+                    run_id_factory=lambda req: f"run-{req.task_id}-b1",
+                )()
+                self.assertEqual(delivered_b_first, ["TASK-B"])
+
+                # Now restore A to queued and crash A immediately before or after launch_receipt.
+                st_unhold = supervisor.load_status(self.config)
+                for t in st_unhold["tasks"]:
+                    if t["id"] == "TASK-A":
+                        t.pop("waiting_for", None)
+                self._seed_canonical(st_unhold)
+                rt_for_a = runtime_state.load_runtime_state(self.config)
+                rt_for_a["queue"]["events"][ev_a] = saved_ev_a
+                runtime_state.save_runtime_state(self.config, rt_for_a)
+
+                real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+                def _crash_hook(cfg, state, worker_record):
+                    if crash_mode == "after_launch_receipt":
+                        real_persist_receipt(cfg, state, worker_record)
+                    raise RuntimeError(f"simulated crash {crash_mode}")
+
+                stack_crash, _dc, _bc = self._run_cycle_patches(
+                    run_id_factory=lambda req: f"old-{req.task_id}",
+                )
+                with stack_crash, self._real_ai_status_bridge() as real_drain_crash:
+                    with (
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_crash),
+                        mock.patch.object(
+                            supervisor,
+                            "_persist_runtime_phase_launch_receipt",
+                            side_effect=_crash_hook,
+                        ),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, f"simulated crash {crash_mode}"):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                lambda state: supervisor.process_queue(self.config, state),
+                            )
+
+                # Reset A under runtime lock before supervisor restart.
+                with supervisor.runtime_state_lock(self.config, shared=False, nonblocking=False):
+                    rt_reset = runtime_state.load_runtime_state(self.config)
+                    supervisor._reset_queue_record_for_redispatch(
+                        rt_reset["queue"]["events"][ev_a],
+                        reason="operator revoked crashed A before adoption",
+                    )
+                    runtime_state.save_runtime_state(self.config, rt_reset)
+
+                rt_mid = runtime_state.load_runtime_state(self.config)
+                expected_requeued_at = rt_mid["queue"]["events"][ev_a]["requeued_at"]
+                expected_redispatch_gen = rt_mid["queue"]["events"][ev_a]["redispatch_generation"]
+                self.assertGreaterEqual(expected_redispatch_gen, 1)
+
+                status_path_a = supervisor.worker_runtime_paths(self.config, "old-TASK-A")["status_path"]
+                live_marker_a = {
+                    "run_id": "old-TASK-A",
+                    "task_id": "TASK-A",
+                    "status": "running",
+                    "pid": live_pid,
+                    "pid_start_ticks": live_ticks,
+                    "started_at": supervisor.utc_now(),
+                }
+                dead_marker_a = {
+                    "run_id": "old-TASK-A",
+                    "task_id": "TASK-A",
+                    "status": "failed",
+                    "pid": None,
+                    "started_at": live_marker_a["started_at"],
+                }
+
+                # Across 2 restart cycles while old-TASK-A is still live, adoption MUST reject:
+                # reset metadata stays intact, old-TASK-A is not in workers or lease_owner,
+                # rcpt-TASK-A stays reassigned, TASK-A stays todo, while B finishes starting.
+                for _ in range(2):
+                    if crash_mode == "before_launch_receipt":
+                        with (
+                            mock.patch.object(supervisor, "_runtime_launch_marker_candidates", return_value=[]),
+                            mock.patch.object(
+                                supervisor,
+                                "_runtime_launch_process_candidates",
+                                return_value=([(live_marker_a, status_path_a)], True),
+                            ),
+                        ):
+                            delivered_hold = _make_cycle_runner(
+                                run_id_factory=lambda req: f"new-{req.task_id}-should-not-run",
+                            )()
+                    else:
+                        delivered_hold = _make_cycle_runner(
+                            run_id_factory=lambda req: f"new-{req.task_id}-should-not-run",
+                        )()
+                    self.assertEqual(delivered_hold, [])
+
+                    rt_hold = runtime_state.load_runtime_state(self.config)
+                    self.assertNotIn("old-TASK-A", rt_hold["workers"])
+                    q_a_hold = rt_hold["queue"]["events"][ev_a]
+                    self.assertEqual(q_a_hold["status"], "queued")
+                    self.assertNotIn("lease_owner", q_a_hold)
+                    self.assertNotIn("run_id", q_a_hold)
+                    self.assertEqual(q_a_hold.get("requeue_reason"), "operator revoked crashed A before adoption")
+                    self.assertEqual(q_a_hold.get("requeued_at"), expected_requeued_at)
+                    self.assertEqual(q_a_hold.get("redispatch_generation"), expected_redispatch_gen)
+                    st_hold = supervisor.load_status(self.config)
+                    self.assertEqual(
+                        {t["id"]: t["status"] for t in st_hold["tasks"]},
+                        {"TASK-A": "todo", "TASK-B": "in_progress"},
+                    )
+                    self.assertEqual(st_hold[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "reassigned")
+                    self.assertEqual(st_hold[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "materialized")
+
+                # Once old-TASK-A conclusively exits, run_once reconciles the obsolete reservation,
+                # launches new TASK-A (clearing requeue_reason/requeued_at), and settles exactly-once.
+                if crash_mode == "after_launch_receipt":
+                    rt_exit = runtime_state.load_runtime_state(self.config)
+                    self._mark_worker_exited(
+                        rt_exit["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]
+                    )
+                    runtime_state.save_runtime_state(self.config, rt_exit)
+                    delivered_new = _make_cycle_runner(
+                        run_id_factory=lambda req: f"new-{req.task_id}",
+                    )()
+                else:
+                    with (
+                        mock.patch.object(
+                            supervisor,
+                            "_runtime_launch_marker_candidates",
+                            return_value=[(dead_marker_a, status_path_a)],
+                        ),
+                        mock.patch.object(
+                            supervisor,
+                            "_runtime_launch_process_candidates",
+                            return_value=([], True),
+                        ),
+                    ):
+                        delivered_new = _make_cycle_runner(
+                            run_id_factory=lambda req: f"new-{req.task_id}",
+                        )()
+                self.assertEqual(delivered_new, ["TASK-A"])
+
+                # Replay cycles: 0 deliveries and exactly-once start/materialized/reconciled.
+                for _ in range(2):
+                    self.assertEqual(
+                        _make_cycle_runner(run_id_factory=lambda req: f"replay-{req.task_id}")(),
+                        [],
+                    )
+
+                rt_final = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_final)
+                self.assertEqual((rt_final.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+                q_a_final = rt_final["queue"]["events"][ev_a]
+                self.assertEqual(q_a_final["status"], "started")
+                self.assertEqual(q_a_final["run_id"], "new-TASK-A")
+                self.assertEqual(q_a_final["lease_owner"], "new-TASK-A")
+                self.assertNotIn("requeue_reason", q_a_final)
+                self.assertNotIn("requeued_at", q_a_final)
+                st_final = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_final["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                )
+                rcpt_a_final = st_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]
+                self.assertEqual(rcpt_a_final["status"], "materialized")
+                self.assertEqual(rcpt_a_final["replacement"]["worker_run_id"], "new-TASK-A")
+                events = [
+                    json.loads(line)
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(
+                    [e.get("task_id") for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"],
+                    ["TASK-B", "TASK-A"],
+                )
+                self.assertEqual(
+                    [e.get("task_id") for e in events if e.get("type") == "start"],
+                    ["TASK-B", "TASK-A"],
+                )
+                reconciled_events = [
+                    e for e in events if e.get("type") == "runtime_phase_launch_reservation_reconciled"
+                ]
+                self.assertEqual(len(reconciled_events), 1)
+                self.assertEqual(reconciled_events[0]["reason"], "queue_revoked_for_redispatch")
+                self.assertEqual(reconciled_events[0]["worker_run_id"], "old-TASK-A")
+
+        # Subtest (c): Genuine pre-launch retry adoption without intervening reset succeeds,
+        # while a same-second double reset with identical reason advances redispatch_generation and is rejected.
+        with self.subTest(mode="genuine_retry_preserved_and_same_second_double_reset_rejected"):
+            self.setUp()
+            ev_a, ev_b = self._seed_gen3_todo_recovery_board()
+            rt_seed = runtime_state.load_runtime_state(self.config)
+            supervisor._reset_queue_record_for_redispatch(
+                rt_seed["queue"]["events"][ev_a],
+                reason="pre-launch reset",
+            )
+            rt_seed.setdefault("worker_worktrees", {}).setdefault("leases", {})["TASK-A"] = {
+                "task_id": "TASK-A",
+                "status_root": str(self.root),
+                "repository_id": "pantheon",
+                "path": str(self.root),
+            }
+            runtime_state.save_runtime_state(self.config, rt_seed)
+
+            real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+            def _persist_then_crash(cfg, state, worker_record):
+                real_persist_receipt(cfg, state, worker_record)
+                raise RuntimeError("simulated crash after durable launch_receipt")
+
+            stack_c, _dc, _bc = self._run_cycle_patches(run_id_factory=lambda req: f"old-{req.task_id}")
+            with stack_c, self._real_ai_status_bridge() as real_drain_c:
+                with (
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_c),
+                    mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated crash after durable launch_receipt"):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda state: supervisor.process_queue(self.config, state),
+                        )
+
+            # No intervening reset -> Cycle 1 adopts old-TASK-A (0 deliveries),
+            # Cycle 2 launches TASK-B, Cycle 3 replays with 0 deliveries.
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}")(), [])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}")(), ["TASK-B"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"replay-{req.task_id}")(), [])
+            st_ok = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_ok["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_ok[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                "old-TASK-A",
+            )
+
+            # Same-second double reset with identical reason after crash -> rejected while live, reconciled on exit.
+            self.setUp()
+            ev_a2, _ev_b2 = self._seed_gen3_todo_recovery_board()
+            fixed_now = "2026-12-14T00:10:00Z"
+            with mock.patch.object(supervisor, "utc_now", return_value=fixed_now):
+                rt_d = runtime_state.load_runtime_state(self.config)
+                supervisor._reset_queue_record_for_redispatch(
+                    rt_d["queue"]["events"][ev_a2],
+                    reason="same reset reason",
+                )
+                rt_d.setdefault("worker_worktrees", {}).setdefault("leases", {})["TASK-A"] = {
+                    "task_id": "TASK-A",
+                    "status_root": str(self.root),
+                    "repository_id": "pantheon",
+                    "path": str(self.root),
+                }
+                runtime_state.save_runtime_state(self.config, rt_d)
+
+                stack_d, _dd, _bd = self._run_cycle_patches(run_id_factory=lambda req: f"old-{req.task_id}")
+                with stack_d, self._real_ai_status_bridge() as real_drain_d:
+                    with (
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_d),
+                        mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "simulated crash after durable launch_receipt"):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                lambda state: supervisor.process_queue(self.config, state),
+                            )
+
+                with supervisor.runtime_state_lock(self.config, shared=False, nonblocking=False):
+                    rt_d2 = runtime_state.load_runtime_state(self.config)
+                    supervisor._reset_queue_record_for_redispatch(
+                        rt_d2["queue"]["events"][ev_a2],
+                        reason="same reset reason",
+                    )
+                    self.assertEqual(rt_d2["queue"]["events"][ev_a2]["redispatch_generation"], 2)
+                    runtime_state.save_runtime_state(self.config, rt_d2)
+
+            self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+            rt_d_live = runtime_state.load_runtime_state(self.config)
+            self.assertNotIn("old-TASK-A", rt_d_live["workers"])
+            self.assertEqual(rt_d_live["queue"]["events"][ev_a2]["redispatch_generation"], 2)
+
+            self._mark_worker_exited(
+                rt_d_live["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"]
+            )
+            runtime_state.save_runtime_state(self.config, rt_d_live)
+            delivered_d_new = _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}")()
+            self.assertEqual(set(delivered_d_new), {"TASK-A", "TASK-B"})
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"replay-{req.task_id}")(), [])
+            st_d_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_d_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_d_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                "new-TASK-A",
+            )
+
+    def test_p1_reservation_adoption_restores_and_revalidates_prepared_workspace_lease(self) -> None:
+        live_pid = os.getpid()
+        live_ticks = supervisor.worker_pid_start_ticks(live_pid)
+        self.assertIsNotNone(live_ticks)
+
+        class _SpyAdapter:
+            def __init__(self, inner, deliver_calls):
+                self._inner = inner
+                self._deliver_calls = deliver_calls
+
+            def deliver(self, req):
+                self._deliver_calls.append(str(req.task_id))
+                return self._inner.deliver(req)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def _make_cycle_runner(*, run_id_factory=None):
+            def _run_cycle() -> list[str]:
+                deliver_calls: list[str] = []
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=run_id_factory)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    orig_build_adapter = supervisor.build_adapter
+
+                    def _spy_build_adapter(*args, **kwargs):
+                        return _SpyAdapter(orig_build_adapter(*args, **kwargs), deliver_calls)
+
+                    with (
+                        mock.patch.object(supervisor, "build_adapter", side_effect=_spy_build_adapter),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+                return deliver_calls
+
+            return _run_cycle
+
+        # Subtests (a) and (b): crash immediately after or before durable launch_receipt with NO pre-existing worktree lease.
+        for crash_mode in ("after_launch_receipt", "before_launch_receipt"):
+            with self.subTest(crash_mode=crash_mode):
+                self.setUp()
+                ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+                rt_init = runtime_state.load_runtime_state(self.config)
+                self.assertEqual((rt_init.get("worker_worktrees") or {}).get("leases") or {}, {})
+
+                real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+                def _crash_hook(cfg, state, worker_record):
+                    if crash_mode == "after_launch_receipt":
+                        real_persist_receipt(cfg, state, worker_record)
+                    raise RuntimeError(f"simulated crash {crash_mode}")
+
+                stack_crash, _dc, _bc = self._run_cycle_patches(
+                    run_id_factory=lambda req: f"old-{req.task_id}",
+                )
+                with stack_crash, self._real_ai_status_bridge() as real_drain_crash:
+                    with (
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_crash),
+                        mock.patch.object(
+                            supervisor,
+                            "_persist_runtime_phase_launch_receipt",
+                            side_effect=_crash_hook,
+                        ),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, f"simulated crash {crash_mode}"):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                lambda state: supervisor.process_queue(self.config, state),
+                            )
+
+                rt_after_crash = runtime_state.load_runtime_state(self.config)
+                self.assertEqual((rt_after_crash.get("worker_worktrees") or {}).get("leases") or {}, {})
+                res = rt_after_crash["supervisor"]["runtime_phase_reservations"]["process_queue"]
+                self.assertEqual(res["launch_intent"]["workspace_lease"]["key"], "TASK-A")
+                self.assertFalse(res["launch_intent"]["workspace_lease"]["existed_before_launch"])
+
+                status_path_a = supervisor.worker_runtime_paths(self.config, "old-TASK-A")["status_path"]
+                live_marker_a = {
+                    "run_id": "old-TASK-A",
+                    "task_id": "TASK-A",
+                    "status": "running",
+                    "pid": live_pid,
+                    "pid_start_ticks": live_ticks,
+                    "started_at": supervisor.utc_now(),
+                }
+                if crash_mode == "before_launch_receipt":
+                    with (
+                        mock.patch.object(supervisor, "_runtime_launch_marker_candidates", return_value=[]),
+                        mock.patch.object(
+                            supervisor,
+                            "_runtime_launch_process_candidates",
+                            return_value=([(live_marker_a, status_path_a)], True),
+                        ),
+                    ):
+                        delivered_adopt = _make_cycle_runner(
+                            run_id_factory=lambda req: f"new-{req.task_id}",
+                        )()
+                else:
+                    delivered_adopt = _make_cycle_runner(
+                        run_id_factory=lambda req: f"new-{req.task_id}",
+                    )()
+                self.assertEqual(delivered_adopt, [])
+                self.assertEqual(
+                    _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}")(),
+                    ["TASK-B"],
+                )
+
+                # Run follow-on replay cycles and verify zero "active worktree lease not found" errors.
+                for _ in range(2):
+                    self.assertEqual(
+                        _make_cycle_runner(run_id_factory=lambda req: f"replay-{req.task_id}")(),
+                        [],
+                    )
+
+                rt_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_end)
+                self.assertEqual((rt_end.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+                self.assertIn("TASK-A", (rt_end.get("worker_worktrees") or {}).get("leases") or {})
+                self.assertEqual(
+                    Path(rt_end["worker_worktrees"]["leases"]["TASK-A"]["path"]).resolve(),
+                    self.root.resolve(),
+                )
+                st_end = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_end["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "materialized",
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                    "old-TASK-A",
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"],
+                    "materialized",
+                )
+                events = [
+                    json.loads(line)
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(
+                    {e.get("task_id") for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"},
+                    {"TASK-A", "TASK-B"},
+                )
+                self.assertEqual(
+                    len([e for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"]),
+                    2,
+                )
+                self.assertEqual(
+                    {e.get("task_id") for e in events if e.get("type") == "start"},
+                    {"TASK-A", "TASK-B"},
+                )
+                self.assertEqual(
+                    len([e for e in events if e.get("type") == "start"]),
+                    2,
+                )
+                self.assertNotIn("active worktree lease not found", self.log_path.read_text(encoding="utf-8"))
+
+        # Subtest (c): competing lease on disk is NOT overwritten and fails closed until cleared.
+        with self.subTest(mode="competing_lease_not_overwritten"):
+            self.setUp()
+            ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+            competing_dir = self.root / "competing-wt"
+            competing_dir.mkdir()
+            real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+            def _persist_then_crash(cfg, state, worker_record):
+                real_persist_receipt(cfg, state, worker_record)
+                raise RuntimeError("simulated crash after launch_receipt")
+
+            stack_c, _dc, _bc = self._run_cycle_patches(run_id_factory=lambda req: f"old-{req.task_id}")
+            with stack_c, self._real_ai_status_bridge() as real_drain_c:
+                with (
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_c),
+                    mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated crash after launch_receipt"):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda state: supervisor.process_queue(self.config, state),
+                        )
+
+            competing_lease = {
+                "task_id": "TASK-A",
+                "status_root": str(self.root),
+                "repository_id": "pantheon",
+                "path": str(competing_dir),
+                "last_queue_event_id": "evt-competing",
+            }
+            rt_comp = runtime_state.load_runtime_state(self.config)
+            rt_comp.setdefault("worker_worktrees", {}).setdefault("leases", {})["TASK-A"] = copy.deepcopy(competing_lease)
+            runtime_state.save_runtime_state(self.config, rt_comp)
+
+            self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+            rt_after_comp = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(rt_after_comp["worker_worktrees"]["leases"]["TASK-A"], competing_lease)
+            self.assertNotIn("old-TASK-A", rt_after_comp["workers"])
+
+            # Once competing lease is cleared, Cycle 1 adopts old-TASK-A, Cycle 2 launches TASK-B,
+            # Cycle 3 replays with 0 deliveries.
+            rt_after_comp["worker_worktrees"]["leases"].pop("TASK-A", None)
+            runtime_state.save_runtime_state(self.config, rt_after_comp)
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}")(), [])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}")(), ["TASK-B"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"replay-{req.task_id}")(), [])
+            st_rep = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_rep["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+
+        # Subtest (d): tampered/invalid intent workspace_lease fails closed without writing a lease.
+        tamper_cases = (
+            ("wrong_repo", lambda ws: ws["lease"].__setitem__("repository_id", "other-repo")),
+            ("wrong_path", lambda ws: ws["lease"].__setitem__("path", str(self.root / "other-dir"))),
+            ("missing_dir", lambda ws: (
+                ws["lease"].__setitem__("path", str(self.root / "missing-dir"))
+            )),
+            ("symlink_path", lambda ws: None),
+        )
+        for label, mutator in tamper_cases:
+            with self.subTest(tamper_case=label):
+                self.setUp()
+                self._seed_gen3_todo_recovery_board()
+                real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+                def _persist_then_crash_t(cfg, state, worker_record):
+                    real_persist_receipt(cfg, state, worker_record)
+                    raise RuntimeError("simulated crash after launch_receipt")
+
+                stack_t, _dt, _bt = self._run_cycle_patches(run_id_factory=lambda req: f"old-{req.task_id}")
+                with stack_t, self._real_ai_status_bridge() as real_drain_t:
+                    with (
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_t),
+                        mock.patch.object(supervisor, "_persist_runtime_phase_launch_receipt", side_effect=_persist_then_crash_t),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "simulated crash after launch_receipt"):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                lambda state: supervisor.process_queue(self.config, state),
+                            )
+
+                rt_t = runtime_state.load_runtime_state(self.config)
+                res_t = rt_t["supervisor"]["runtime_phase_reservations"]["process_queue"]
+                ws_t = res_t["launch_intent"]["workspace_lease"]
+                if label == "symlink_path":
+                    sym_path = self.root / "sym-wt"
+                    sym_path.symlink_to(self.root)
+                    ws_t["lease"]["path"] = str(sym_path)
+                    res_t["launch_intent"]["request_snapshot"]["metadata"]["workspace_path"] = str(sym_path)
+                    res_t["launch_receipt"]["worker"]["workspace_path"] = str(sym_path)
+                    res_t["launch_receipt"]["worker"]["request_snapshot"]["metadata"]["workspace_path"] = str(sym_path)
+                else:
+                    mutator(ws_t)
+                runtime_state.save_runtime_state(self.config, rt_t)
+
+                self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+                rt_t_after = runtime_state.load_runtime_state(self.config)
+                self.assertEqual((rt_t_after.get("worker_worktrees") or {}).get("leases") or {}, {})
+                self.assertNotIn("old-TASK-A", rt_t_after["workers"])
+
+    def test_p1_reassigned_conflicting_prebound_worker_run_id_rejected_before_deliver(self) -> None:
+        class _SpyAdapter:
+            def __init__(self, inner, deliver_calls):
+                self._inner = inner
+                self._deliver_calls = deliver_calls
+
+            def deliver(self, req):
+                self._deliver_calls.append(str(req.task_id))
+                return self._inner.deliver(req)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def _make_cycle_runner(*, run_id_factory=None):
+            def _run_cycle() -> list[str]:
+                deliver_calls: list[str] = []
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=run_id_factory)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    orig_build_adapter = supervisor.build_adapter
+
+                    def _spy_build_adapter(*args, **kwargs):
+                        return _SpyAdapter(orig_build_adapter(*args, **kwargs), deliver_calls)
+
+                    with (
+                        mock.patch.object(supervisor, "build_adapter", side_effect=_spy_build_adapter),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+                return deliver_calls
+
+            return _run_cycle
+
+        # Subtest (a): pre-existing conflicting replacement.queue_event_id == ev_a and worker_run_id == "run-other".
+        with self.subTest(mode="pre_existing_conflicting_prebound_run"):
+            self.setUp()
+            ev_a, ev_b = self._seed_gen3_todo_recovery_board()
+            st_bad = supervisor.load_status(self.config)
+            st_bad[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["queue_event_id"] = ev_a
+            st_bad[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"] = "run-other"
+            self._seed_canonical(st_bad)
+
+            delivered_c1 = _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-c1")()
+            self.assertEqual(delivered_c1, ["TASK-B"])
+            delivered_c2 = _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-c2")()
+            self.assertEqual(delivered_c2, [])
+
+            rt_hold = runtime_state.load_runtime_state(self.config)
+            self._assert_no_poll_errors(rt_hold)
+            self.assertEqual((rt_hold.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+            self.assertEqual([w for w in rt_hold["workers"].values() if w.get("task_id") == "TASK-A"], [])
+            q_a_hold = rt_hold["queue"]["events"][ev_a]
+            self.assertEqual(q_a_hold["status"], "queued")
+            self.assertNotIn("lease_owner", q_a_hold)
+            st_hold = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_hold["tasks"]},
+                {"TASK-A": "todo", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(st_hold[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "reassigned")
+            self.assertEqual(st_hold[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "materialized")
+            direct_pq_rt = copy.deepcopy(rt_hold)
+            stack_pq, _dpq, _bpq = self._run_cycle_patches(run_id_factory=lambda req: f"new-{req.task_id}-pq")
+            with stack_pq:
+                supervisor.process_queue(self.config, direct_pq_rt)
+            self.assertEqual(
+                direct_pq_rt["queue"]["events"][ev_a].get("last_wait_reason"),
+                "inconsistent_queue_intent_binding",
+            )
+
+            # Repair: clear conflicting replacement.worker_run_id -> A launches once, materializes once, starts once.
+            st_rep = supervisor.load_status(self.config)
+            st_rep[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"].pop("worker_run_id", None)
+            self._seed_canonical(st_rep)
+
+            delivered_c3 = _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-c3")()
+            self.assertEqual(delivered_c3, ["TASK-A"])
+            delivered_c4 = _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-c4")()
+            self.assertEqual(delivered_c4, [])
+
+            st_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "materialized")
+            self.assertEqual(
+                st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                "new-TASK-A-c3",
+            )
+            events = [
+                json.loads(line)
+                for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"],
+                ["TASK-B", "TASK-A"],
+            )
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "start"],
+                ["TASK-B", "TASK-A"],
+            )
+
+        # Subtest (b): race injecting conflicting replacement.worker_run_id into canonical status
+        # right before start_worker_for_request's final canonical_task_state_lock_file reread.
+        with self.subTest(mode="raced_before_final_locked_reread"):
+            self.setUp()
+            ev_a, ev_b = self._seed_gen3_todo_recovery_board()
+            race_injected = {"done": False}
+            real_persist_intent = supervisor._persist_runtime_phase_launch_intent
+
+            def _inject_conflict_after_intent(config, scratch, **kwargs):
+                real_persist_intent(config, scratch, **kwargs)
+                req = kwargs.get("request")
+                if not race_injected["done"] and req is not None and req.task_id == "TASK-A":
+                    race_injected["done"] = True
+                    st_race = supervisor.load_status(config)
+                    st_race[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["queue_event_id"] = ev_a
+                    st_race[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"] = "run-other"
+                    self._seed_canonical(st_race)
+
+            with mock.patch.object(
+                supervisor,
+                "_persist_runtime_phase_launch_intent",
+                side_effect=_inject_conflict_after_intent,
+            ):
+                delivered_r1 = _make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-r1")()
+
+            self.assertTrue(race_injected["done"])
+            # TASK-A must NOT be passed to adapter.deliver; TASK-B independently launches.
+            self.assertEqual(delivered_r1, ["TASK-B"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-r2")(), [])
+
+            rt_hold = runtime_state.load_runtime_state(self.config)
+            self._assert_no_poll_errors(rt_hold)
+            self.assertEqual((rt_hold.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+            self.assertEqual([w for w in rt_hold["workers"].values() if w.get("task_id") == "TASK-A"], [])
+            q_a_hold = rt_hold["queue"]["events"][ev_a]
+            self.assertEqual(q_a_hold["status"], "queued")
+            self.assertNotIn("lease_owner", q_a_hold)
+            st_hold = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_hold["tasks"]},
+                {"TASK-A": "todo", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(st_hold[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "reassigned")
+
+            # Repair and replay -> A launches once, materializes once, starts once.
+            st_rep = supervisor.load_status(self.config)
+            st_rep[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"].pop("worker_run_id", None)
+            self._seed_canonical(st_rep)
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-r3")(), ["TASK-A"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"new-{req.task_id}-r4")(), [])
+            st_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "materialized")
+            self.assertEqual(
+                st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                "new-TASK-A-r3",
+            )
+            events = [
+                json.loads(line)
+                for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"],
+                ["TASK-B", "TASK-A"],
+            )
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "start"],
+                ["TASK-B", "TASK-A"],
+            )
 
 
 if __name__ == "__main__":
