@@ -7446,6 +7446,7 @@ def has_unresolved_launch_reservation_for_candidate(
     task_id: str,
     run_id: str,
     receipt_id: str,
+    task_generation: int | None = None,
     same_run_only: bool = False,
 ) -> bool:
     """Return True when an unresolved launch reservation covers or conflicts with this candidate."""
@@ -7465,6 +7466,12 @@ def has_unresolved_launch_reservation_for_candidate(
     norm_task_id = str(task_id or "").strip()
     norm_run_id = str(run_id or "").strip()
     norm_receipt_id = str(receipt_id or "").strip()
+    norm_task_generation = (
+        _exact_positive_int(task_generation) if task_generation is not None else None
+    )
+    invalid_candidate_generation = (
+        task_generation is not None and norm_task_generation is None
+    )
 
     for reservation in raw_reservations.values():
         if not isinstance(reservation, Mapping):
@@ -7473,6 +7480,8 @@ def has_unresolved_launch_reservation_for_candidate(
         launch_receipt = reservation.get("launch_receipt")
         if launch_intent is None and launch_receipt is None:
             continue
+        if invalid_candidate_generation:
+            return True
         if launch_intent is not None and not isinstance(launch_intent, Mapping):
             return True
         if launch_receipt is not None and not isinstance(launch_receipt, Mapping):
@@ -7483,10 +7492,19 @@ def has_unresolved_launch_reservation_for_candidate(
 
         task_ids: set[str] = set()
         event_ids: set[str] = set()
-        run_ids: set[str] = set()
+        intent_run_ids: set[str] = set()
+        receipt_run_ids: set[str] = set()
+        receipt_worker_run_id = ""
         receipt_ids: set[str] = set()
+        base_task_generations: set[int] = set()
+        generation_malformed = False
 
-        def _collect_ids(mapping: Mapping[str, Any]) -> None:
+        def _collect_ids(
+            mapping: Mapping[str, Any],
+            *,
+            run_target: set[str],
+        ) -> None:
+            nonlocal generation_malformed
             tid = str(mapping.get("task_id") or "").strip()
             if tid:
                 task_ids.add(tid)
@@ -7497,52 +7515,75 @@ def has_unresolved_launch_reservation_for_candidate(
             for rk in ("run_id", "worker_run_id"):
                 rid = str(mapping.get(rk) or "").strip()
                 if rid:
-                    run_ids.add(rid)
+                    run_target.add(rid)
             rcpt = str(mapping.get("recovery_receipt_id") or "").strip()
             if rcpt:
                 receipt_ids.add(rcpt)
+            if "task_generation" in mapping and mapping.get("task_generation") is not None:
+                parsed_gen = _exact_positive_int(mapping.get("task_generation"))
+                if parsed_gen is None:
+                    generation_malformed = True
+                else:
+                    base_task_generations.add(parsed_gen)
 
-        def _collect_nested_sub(parent: Mapping[str, Any], sub_key: str) -> bool:
+        def _collect_nested_sub(
+            parent: Mapping[str, Any],
+            sub_key: str,
+            *,
+            run_target: set[str],
+        ) -> bool:
             sub = parent.get(sub_key)
             if sub is not None and not isinstance(sub, Mapping):
                 return False
             if isinstance(sub, Mapping):
-                _collect_ids(sub)
+                _collect_ids(sub, run_target=run_target)
                 sub_meta = sub.get("metadata")
                 if sub_meta is not None and not isinstance(sub_meta, Mapping):
                     return False
                 if isinstance(sub_meta, Mapping):
-                    _collect_ids(sub_meta)
+                    _collect_ids(sub_meta, run_target=run_target)
             return True
 
         if isinstance(launch_intent, Mapping):
-            _collect_ids(launch_intent)
+            _collect_ids(launch_intent, run_target=intent_run_ids)
             for sub_key in ("event", "request_snapshot"):
-                if not _collect_nested_sub(launch_intent, sub_key):
+                if not _collect_nested_sub(
+                    launch_intent, sub_key, run_target=intent_run_ids
+                ):
                     return True
 
         if isinstance(launch_receipt, Mapping):
-            _collect_ids(launch_receipt)
+            _collect_ids(launch_receipt, run_target=receipt_run_ids)
             rec_worker = launch_receipt.get("worker")
             if rec_worker is not None and not isinstance(rec_worker, Mapping):
                 return True
             if isinstance(rec_worker, Mapping):
-                _collect_ids(rec_worker)
+                receipt_worker_run_id = str(rec_worker.get("run_id") or "").strip()
+                _collect_ids(rec_worker, run_target=receipt_run_ids)
                 w_meta = rec_worker.get("metadata")
                 if w_meta is not None and not isinstance(w_meta, Mapping):
                     return True
                 if isinstance(w_meta, Mapping):
-                    _collect_ids(w_meta)
-                if not _collect_nested_sub(rec_worker, "request_snapshot"):
+                    _collect_ids(w_meta, run_target=receipt_run_ids)
+                if not _collect_nested_sub(
+                    rec_worker, "request_snapshot", run_target=receipt_run_ids
+                ):
                     return True
 
+        run_ids = set(intent_run_ids) | set(receipt_run_ids)
         if not (task_ids or event_ids or run_ids or receipt_ids):
             return True
 
         base_task_ids = set(task_ids)
         base_event_ids = set(event_ids)
-        base_run_ids = set(run_ids)
         base_receipt_ids = set(receipt_ids)
+        has_authoritative_receipt_run = bool(
+            launch_receipt is not None
+            and receipt_worker_run_id
+            and receipt_run_ids == {receipt_worker_run_id}
+            and (not intent_run_ids or intent_run_ids == {receipt_worker_run_id})
+            and not generation_malformed
+        )
 
         proof_valid = False
         proof_worker_run_id = ""
@@ -7550,12 +7591,14 @@ def has_unresolved_launch_reservation_for_candidate(
         proof_task_id = ""
         proof_event_id = ""
         proof_receipt_id = ""
+        proof_task_generation: int | None = None
         if isinstance(superseded_proof, Mapping):
             proof_worker_run_id = str(superseded_proof.get("worker_run_id") or "").strip()
             proof_winning_run_id = str(superseded_proof.get("winning_run_id") or "").strip()
             proof_task_id = str(superseded_proof.get("task_id") or "").strip()
             proof_event_id = str(superseded_proof.get("queue_event_id") or "").strip()
             proof_receipt_id = str(superseded_proof.get("recovery_receipt_id") or "").strip()
+            proof_task_generation = _exact_positive_int(superseded_proof.get("task_generation"))
             if proof_worker_run_id:
                 run_ids.add(proof_worker_run_id)
             if proof_task_id:
@@ -7570,11 +7613,16 @@ def has_unresolved_launch_reservation_for_candidate(
                 and proof_worker_run_id != proof_winning_run_id
                 and proof_task_id
                 and proof_event_id
+                and proof_task_generation is not None
+                and not generation_malformed
+                and base_task_generations == {proof_task_generation}
                 and (not base_task_ids or base_task_ids == {proof_task_id})
                 and (not base_event_ids or base_event_ids == {proof_event_id})
-                and (not base_receipt_ids or base_receipt_ids == {proof_receipt_id})
-                and (not base_run_ids or proof_worker_run_id in base_run_ids)
-                and proof_winning_run_id not in base_run_ids
+                and base_receipt_ids == ({proof_receipt_id} if proof_receipt_id else set())
+                and (not intent_run_ids or intent_run_ids == {proof_worker_run_id})
+                and (not receipt_run_ids or receipt_run_ids == {proof_worker_run_id})
+                and proof_winning_run_id not in intent_run_ids
+                and proof_winning_run_id not in receipt_run_ids
             )
 
         candidate_matches_scope = bool(
@@ -7595,20 +7643,19 @@ def has_unresolved_launch_reservation_for_candidate(
         if not norm_run_id:
             return True
         if launch_receipt is not None:
-            if not base_run_ids:
+            if not has_authoritative_receipt_run:
                 return True
-            continue
-        if base_run_ids:
             continue
         if (
             proof_valid
             and norm_run_id == proof_winning_run_id
+            and norm_task_generation is not None
+            and norm_task_generation == proof_task_generation
             and (not norm_event_id or norm_event_id == proof_event_id)
             and (not norm_task_id or norm_task_id == proof_task_id)
             and (
-                not norm_receipt_id
-                or not proof_receipt_id
-                or norm_receipt_id == proof_receipt_id
+                (not proof_receipt_id and not norm_receipt_id)
+                or (proof_receipt_id and norm_receipt_id == proof_receipt_id)
             )
         ):
             continue

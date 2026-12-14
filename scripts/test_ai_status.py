@@ -4202,6 +4202,7 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                     "winning_run_id": "run-winner",
                     "task_id": "BATCH-ONE",
                     "queue_event_id": "evt-one",
+                    "task_generation": 3,
                     "recovery_receipt_id": "rcpt-one",
                 }
                 with (
@@ -4225,11 +4226,45 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                             "winning_run_id": "run-winner",
                             "task_id": "BATCH-ONE",
                             "queue_event_id": "evt-one",
+                            "task_generation": 3,
                             "recovery_receipt_id": "rcpt-one",
                         },
                     ),
                     (
                         "run-other",
+                        {
+                            "worker_run_id": "run-old",
+                            "winning_run_id": "run-winner",
+                            "task_id": "BATCH-ONE",
+                            "queue_event_id": "evt-one",
+                            "task_generation": 3,
+                            "recovery_receipt_id": "rcpt-one",
+                        },
+                    ),
+                    (
+                        "run-winner",
+                        {
+                            "worker_run_id": "run-old",
+                            "winning_run_id": "run-winner",
+                            "task_id": "BATCH-ONE",
+                            "queue_event_id": "evt-wrong",
+                            "task_generation": 3,
+                            "recovery_receipt_id": "rcpt-one",
+                        },
+                    ),
+                    (
+                        "run-winner",
+                        {
+                            "worker_run_id": "run-old",
+                            "winning_run_id": "run-winner",
+                            "task_id": "BATCH-ONE",
+                            "queue_event_id": "evt-one",
+                            "task_generation": 2,
+                            "recovery_receipt_id": "rcpt-one",
+                        },
+                    ),
+                    (
+                        "run-winner",
                         {
                             "worker_run_id": "run-old",
                             "winning_run_id": "run-winner",
@@ -4244,7 +4279,30 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                             "worker_run_id": "run-old",
                             "winning_run_id": "run-winner",
                             "task_id": "BATCH-ONE",
-                            "queue_event_id": "evt-wrong",
+                            "queue_event_id": "evt-one",
+                            "task_generation": 0,
+                            "recovery_receipt_id": "rcpt-one",
+                        },
+                    ),
+                    (
+                        "run-winner",
+                        {
+                            "worker_run_id": "run-old",
+                            "winning_run_id": "run-winner",
+                            "task_id": "BATCH-ONE",
+                            "queue_event_id": "evt-one",
+                            "task_generation": "3",
+                            "recovery_receipt_id": "rcpt-one",
+                        },
+                    ),
+                    (
+                        "run-winner",
+                        {
+                            "worker_run_id": "run-old",
+                            "winning_run_id": "run-winner",
+                            "task_id": "BATCH-ONE",
+                            "queue_event_id": "evt-one",
+                            "task_generation": True,
                             "recovery_receipt_id": "rcpt-one",
                         },
                     ),
@@ -4269,6 +4327,126 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                             config={},
                         )
                     self.assertEqual(ai_status.get_task(st_b, "BATCH-ONE")["status"], "todo")
+
+                # Intent generation mismatch (with proof gen 3 or gen 2) and nested intent generation conflict
+                # block BATCH-ONE while leaving unrelated BATCH-TWO unblocked.
+                for intent_gen_case, proof_gen in (
+                    ("intent_gen_2_proof_3", 3),
+                    ("intent_gen_2_proof_2", 2),
+                    ("nested_event_gen_2", 3),
+                ):
+                    st_ig, mut_ig, mut_ig_two, rt_ig = _build_intent_only_state(
+                        q_status=q_status,
+                        active_run_id="run-winner",
+                    )
+                    li = rt_ig["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
+                    if intent_gen_case in {"intent_gen_2_proof_3", "intent_gen_2_proof_2"}:
+                        li["task_generation"] = 2
+                    else:
+                        li["event"] = {
+                            "event_id": "evt-one",
+                            "task_id": "BATCH-ONE",
+                            "task_generation": 2,
+                        }
+                    rt_ig["supervisor"]["runtime_phase_reservations"]["process_queue"][
+                        "superseded_launch_proof"
+                    ] = {
+                        "worker_run_id": "run-old",
+                        "winning_run_id": "run-winner",
+                        "task_id": "BATCH-ONE",
+                        "queue_event_id": "evt-one",
+                        "task_generation": proof_gen,
+                        "recovery_receipt_id": "rcpt-one",
+                    }
+                    with (
+                        mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                        mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                        self.assertRaisesRegex(RuntimeError, "unresolved launch reservation"),
+                    ):
+                        ai_status.run_supervisor_dispatch_batch(
+                            st_ig,
+                            [mut_ig],
+                            commands=commands,
+                            runtime_snapshot=rt_ig,
+                            config={},
+                        )
+                    with (
+                        mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                        mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    ):
+                        ai_status.run_supervisor_dispatch_batch(
+                            st_ig,
+                            [mut_ig_two],
+                            commands=commands,
+                            runtime_snapshot=rt_ig,
+                            config={},
+                        )
+                    self.assertEqual(ai_status.get_task(st_ig, "BATCH-ONE")["status"], "todo")
+                    self.assertEqual(ai_status.get_task(st_ig, "BATCH-TWO")["status"], "in_progress")
+
+                # Lone request_snapshot.metadata.run_id=prior-run without proof and run-id-less launch_receipt
+                # with nested run_id block BATCH-ONE while leaving BATCH-TWO unblocked.
+                st_lr, mut_lr, mut_lr_two, rt_lr = _build_intent_only_state(
+                    q_status=q_status,
+                    active_run_id="run-winner",
+                )
+                rt_lr["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"][
+                    "request_snapshot"
+                ] = {"metadata": {"run_id": "prior-run", "task_generation": 3}}
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaisesRegex(RuntimeError, "unresolved launch reservation"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st_lr,
+                        [mut_lr],
+                        commands=commands,
+                        runtime_snapshot=rt_lr,
+                        config={},
+                    )
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st_lr,
+                        [mut_lr_two],
+                        commands=commands,
+                        runtime_snapshot=rt_lr,
+                        config={},
+                    )
+                self.assertEqual(ai_status.get_task(st_lr, "BATCH-ONE")["status"], "todo")
+                self.assertEqual(ai_status.get_task(st_lr, "BATCH-TWO")["status"], "in_progress")
+
+                st_rl, mut_rl, _m2_rl, rt_rl = _build_intent_only_state(
+                    q_status=q_status,
+                    active_run_id="run-winner",
+                )
+                rt_rl["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"] = {
+                    "worker": {
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 3,
+                        "queue_event_id": "evt-one",
+                        "recovery_receipt_id": "rcpt-one",
+                        "request_snapshot": {
+                            "metadata": {"run_id": "prior-run", "task_generation": 3}
+                        },
+                    }
+                }
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaisesRegex(RuntimeError, "unresolved launch reservation"),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st_rl,
+                        [mut_rl],
+                        commands=commands,
+                        runtime_snapshot=rt_rl,
+                        config={},
+                    )
+                self.assertEqual(ai_status.get_task(st_rl, "BATCH-ONE")["status"], "todo")
 
 
 class TerminalFactRepairTests(unittest.TestCase):

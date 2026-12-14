@@ -6196,18 +6196,25 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                         "token": "pq-1",
                         "launch_intent": {
                             "task_id": "TASK-A",
+                            "task_generation": 3,
                             "queue_event_id": "evt-a",
                             "recovery_receipt_id": "rcpt-a",
-                            "event": {"event_id": "evt-a", "task_id": "TASK-A"},
+                            "event": {"event_id": "evt-a", "task_id": "TASK-A", "task_generation": 3},
                             "request_snapshot": {
                                 "task_id": "TASK-A",
-                                "metadata": {"queue_event_id": "evt-a", "recovery_receipt_id": "rcpt-a"},
+                                "task_generation": 3,
+                                "metadata": {
+                                    "task_generation": 3,
+                                    "queue_event_id": "evt-a",
+                                    "recovery_receipt_id": "rcpt-a",
+                                },
                             },
                         },
                         "launch_receipt": {
                             "worker": {
                                 "run_id": "old-run",
                                 "task_id": "TASK-A",
+                                "task_generation": 3,
                                 "queue_event_id": "evt-a",
                                 "recovery_receipt_id": "rcpt-a",
                                 "parent_run_id": "unrelated-parent",
@@ -6233,6 +6240,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="old-run",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=False,
             )
         )
@@ -6243,6 +6251,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="old-run",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6256,6 +6265,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     task_id="TASK-B",
                     run_id="run-b",
                     receipt_id="rcpt-b",
+                    task_generation=1,
                     same_run_only=same_run_only,
                 )
             )
@@ -6269,6 +6279,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     task_id="TASK-A",
                     run_id="old-run",
                     receipt_id="rcpt-a",
+                    task_generation=3,
                     same_run_only=same_run_only,
                 )
             )
@@ -6282,6 +6293,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=False,
             )
         )
@@ -6292,6 +6304,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6303,6 +6316,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="unrelated-parent",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6317,6 +6331,80 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
+                same_run_only=True,
+            )
+        )
+        # Run-id-less launch_receipt with nested request_snapshot.metadata.run_id or intent run_id still fails closed.
+        runless_nested = copy.deepcopy(runless_receipt_state)
+        runless_nested["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"][
+            "request_snapshot"
+        ] = {"metadata": {"run_id": "prior-run", "task_generation": 3}}
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                runless_nested,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                task_generation=3,
+                same_run_only=True,
+            )
+        )
+        runless_intent_nested = copy.deepcopy(runless_receipt_state)
+        runless_intent_nested["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"][
+            "request_snapshot"
+        ]["metadata"]["run_id"] = "prior-run"
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                runless_intent_nested,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                task_generation=3,
+                same_run_only=True,
+            )
+        )
+        # Conflicting run_id or malformed task_generation on launch_receipt fails closed while leaving TASK-B unblocked.
+        conflicting_receipt_run = copy.deepcopy(base_state)
+        conflicting_receipt_run["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"][
+            "worker"
+        ]["request_snapshot"] = {"metadata": {"run_id": "prior-run", "task_generation": 3}}
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                conflicting_receipt_run,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                task_generation=3,
+                same_run_only=True,
+            )
+        )
+        self.assertFalse(
+            common.has_unresolved_launch_reservation_for_candidate(
+                conflicting_receipt_run,
+                event_id="evt-b",
+                task_id="TASK-B",
+                run_id="run-b",
+                receipt_id="rcpt-b",
+                task_generation=1,
+                same_run_only=True,
+            )
+        )
+        malformed_receipt_gen = copy.deepcopy(base_state)
+        malformed_receipt_gen["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"][
+            "worker"
+        ]["task_generation"] = "bad"
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                malformed_receipt_gen,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6327,6 +6415,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-B",
                 run_id="run-b",
                 receipt_id="rcpt-b",
+                task_generation=1,
                 same_run_only=True,
             )
         )
@@ -6339,6 +6428,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6357,6 +6447,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                         task_id="TASK-A",
                         run_id=cand_run,
                         receipt_id="rcpt-a",
+                        task_generation=3,
                         same_run_only=same_run_only,
                     )
                 )
@@ -6367,13 +6458,48 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     task_id="TASK-B",
                     run_id="run-b",
                     receipt_id="rcpt-b",
+                    task_generation=1,
                     same_run_only=same_run_only,
                 )
             )
 
+        # Lone run_id on launch_intent (request_snapshot.metadata.run_id or top-level run_id)
+        # without launch_receipt or proof never bypasses the intent-only guard.
+        for run_injector in (
+            lambda li: li["request_snapshot"]["metadata"].__setitem__("run_id", "prior-run"),
+            lambda li: li.__setitem__("run_id", "prior-run"),
+        ):
+            lone_run_intent_state = copy.deepcopy(intent_only_state)
+            run_injector(
+                lone_run_intent_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
+            )
+            for cand_run in ("run-winner", "old-run", "prior-run"):
+                self.assertTrue(
+                    common.has_unresolved_launch_reservation_for_candidate(
+                        lone_run_intent_state,
+                        event_id="evt-a",
+                        task_id="TASK-A",
+                        run_id=cand_run,
+                        receipt_id="rcpt-a",
+                        task_generation=3,
+                        same_run_only=True,
+                    )
+                )
+            self.assertFalse(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    lone_run_intent_state,
+                    event_id="evt-b",
+                    task_id="TASK-B",
+                    run_id="run-b",
+                    receipt_id="rcpt-b",
+                    task_generation=1,
+                    same_run_only=True,
+                )
+            )
+
         # Valid superseded_launch_proof allows ONLY the exact proven competing winner
-        # under same_run_only=True, while still blocking old-run, third runs, empty run_id,
-        # mismatched receipt/event, and same_run_only=False.
+        # under same_run_only=True and matching task_generation, while still blocking old-run,
+        # third runs, empty run_id, mismatched receipt/event/generation, and same_run_only=False.
         proven_winner_state = copy.deepcopy(intent_only_state)
         proven_winner_state["supervisor"]["runtime_phase_reservations"]["process_queue"][
             "superseded_launch_proof"
@@ -6382,6 +6508,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
             "winning_run_id": "run-winner",
             "task_id": "TASK-A",
             "queue_event_id": "evt-a",
+            "task_generation": 3,
             "recovery_receipt_id": "rcpt-a",
         }
         self.assertFalse(
@@ -6391,6 +6518,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6401,6 +6529,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=False,
             )
         )
@@ -6412,6 +6541,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     task_id="TASK-A",
                     run_id=blocked_run,
                     receipt_id="rcpt-a",
+                    task_generation=3,
                     same_run_only=True,
                 )
             )
@@ -6422,6 +6552,82 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-other",
+                task_generation=3,
+                same_run_only=True,
+            )
+        )
+        # Missing, mismatched, or malformed candidate task_generation fails closed against valid proof.
+        for bad_cand_gen in (None, 2, 0, "3", True):
+            self.assertTrue(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    proven_winner_state,
+                    event_id="evt-a",
+                    task_id="TASK-A",
+                    run_id="run-winner",
+                    receipt_id="rcpt-a",
+                    task_generation=bad_cand_gen,
+                    same_run_only=True,
+                )
+            )
+
+        # Conflicting launch_intent.request_snapshot.metadata.run_id fails closed even with proof.
+        conflicting_intent_run = copy.deepcopy(proven_winner_state)
+        conflicting_intent_run["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"][
+            "request_snapshot"
+        ]["metadata"]["run_id"] = "prior-run"
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                conflicting_intent_run,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                task_generation=3,
+                same_run_only=True,
+            )
+        )
+
+        # Mismatched, missing, or malformed task_generation in superseded_launch_proof or launch_intent fails closed.
+        for intent_gen_mutator in (
+            lambda li: li.__setitem__("task_generation", 2),
+            lambda li: (li.__setitem__("task_generation", 2), li["event"].__setitem__("task_generation", 2), li["request_snapshot"].__setitem__("task_generation", 2), li["request_snapshot"]["metadata"].__setitem__("task_generation", 2)),
+            lambda li: (li.pop("task_generation", None), li["event"].pop("task_generation", None), li["request_snapshot"].pop("task_generation", None), li["request_snapshot"]["metadata"].pop("task_generation", None)),
+            lambda li: li.__setitem__("task_generation", "3"),
+            lambda li: li["event"].__setitem__("task_generation", 2),
+        ):
+            bad_intent_state = copy.deepcopy(proven_winner_state)
+            intent_gen_mutator(
+                bad_intent_state["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
+            )
+            self.assertTrue(
+                common.has_unresolved_launch_reservation_for_candidate(
+                    bad_intent_state,
+                    event_id="evt-a",
+                    task_id="TASK-A",
+                    run_id="run-winner",
+                    receipt_id="rcpt-a",
+                    task_generation=3,
+                    same_run_only=True,
+                )
+            )
+        # Even if both launch_intent and proof say generation 2, candidate generation 3 is blocked.
+        both_gen2 = copy.deepcopy(proven_winner_state)
+        li2 = both_gen2["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"]
+        li2["task_generation"] = 2
+        li2["event"]["task_generation"] = 2
+        li2["request_snapshot"]["task_generation"] = 2
+        li2["request_snapshot"]["metadata"]["task_generation"] = 2
+        both_gen2["supervisor"]["runtime_phase_reservations"]["process_queue"]["superseded_launch_proof"][
+            "task_generation"
+        ] = 2
+        self.assertTrue(
+            common.has_unresolved_launch_reservation_for_candidate(
+                both_gen2,
+                event_id="evt-a",
+                task_id="TASK-A",
+                run_id="run-winner",
+                receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )
@@ -6434,6 +6640,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 "winning_run_id": "run-winner",
                 "task_id": "TASK-A",
                 "queue_event_id": "evt-a",
+                "task_generation": 3,
                 "recovery_receipt_id": "rcpt-a",
             },
             {
@@ -6441,6 +6648,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 "winning_run_id": "run-winner",
                 "task_id": "TASK-OTHER",
                 "queue_event_id": "evt-a",
+                "task_generation": 3,
                 "recovery_receipt_id": "rcpt-a",
             },
             {
@@ -6448,6 +6656,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 "winning_run_id": "run-winner",
                 "task_id": "TASK-A",
                 "queue_event_id": "evt-other",
+                "task_generation": 3,
                 "recovery_receipt_id": "rcpt-a",
             },
             {
@@ -6455,7 +6664,47 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 "winning_run_id": "run-winner",
                 "task_id": "TASK-A",
                 "queue_event_id": "evt-a",
+                "task_generation": 3,
                 "recovery_receipt_id": "rcpt-other",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "task_generation": 2,
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "task_generation": 0,
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "task_generation": "3",
+                "recovery_receipt_id": "rcpt-a",
+            },
+            {
+                "worker_run_id": "old-run",
+                "winning_run_id": "run-winner",
+                "task_id": "TASK-A",
+                "queue_event_id": "evt-a",
+                "task_generation": True,
+                "recovery_receipt_id": "rcpt-a",
             },
         ):
             bad_proof_state = copy.deepcopy(intent_only_state)
@@ -6469,6 +6718,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     task_id="TASK-A",
                     run_id="run-winner",
                     receipt_id="rcpt-a",
+                    task_generation=3,
                     same_run_only=True,
                 )
             )
@@ -6488,6 +6738,7 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 task_id="TASK-A",
                 run_id="run-winner",
                 receipt_id="rcpt-a",
+                task_generation=3,
                 same_run_only=True,
             )
         )

@@ -11967,6 +11967,7 @@ def _validate_supervisor_dispatch_batch_authority(
             or nested_worker_receipt_id
             or record_receipt_id
         ),
+        task_generation=current_generation,
         same_run_only=True,
     ):
         raise RuntimeError(
