@@ -11916,3 +11916,127 @@ def test_paper_ledger_replacement_continuity_pending_split_redelivery_facts(tmp_
     else:
         assert account["retired_holdings"] == {"0050.TWSE": 215.0}, account
         assert account["after_holdings"] == {"0050.TWSE": 430.0}, account
+
+
+def _successor_ledger_path(sc: dict) -> Path:
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    return sc["after_root"] / paper_account_state_filename(sc["after_snapshot"]["bindings"][1])
+
+
+@pytest.mark.parametrize("changes, expected_exit", [
+    ({}, 0),
+    (None, 0),  # History truncated to no retained unit.
+    ({"quantity_factor_numerator": 4, "price_factor": 0.25}, 1),
+    ({"quantity_factor_numerator": 4}, 1),
+    ({"price_factor": 0.25}, 1),
+    ({"effective_date": "2026-12-09"}, 1),
+    ({"symbol": "0056"}, 1),
+    ({"quantity_factor_denominator": 0}, 1),
+    ({"action_id": "ca-unknown"}, 1),
+])
+def test_paper_ledger_replacement_continuity_stored_split_unit(tmp_path, changes, expected_exit):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T09:00:00Z", ack=True,
+    )
+    path = _successor_ledger_path(sc)
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    if changes is None:
+        ledger["applied_corporate_action_units"] = []
+    else:
+        ledger["applied_corporate_action_units"][0].update(changes)
+    path.write_text(json.dumps(ledger, sort_keys=True), encoding="utf-8")
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit:
+        assert account["code"] == "ledger_corporate_actions_mismatch", account
+
+
+@pytest.mark.parametrize("booked_at, claim, expected_exit", [
+    ("2026-12-10T09:00:00Z", "rb-hy-new", 0),
+    ("2026-12-10T09:00:00Z", "rb-hy-old", 1),
+    ("2026-12-10T09:00:00Z", "rb-unrelated", 1),
+    ("2026-12-09T09:30:00Z", "rb-hy-old", 0),
+    ("2026-12-09T09:30:00Z", "rb-hy-new", 1),
+])
+def test_paper_ledger_replacement_continuity_history_split_claim_interval(
+    tmp_path, booked_at, claim, expected_exit,
+):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at=booked_at, ack=True,
+    )
+    row = sc["after_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"][0]
+    row.update({"binding_id": claim, "runtime_binding_id": claim})
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit:
+        assert account["code"] == "corporate_action_conflict", account
+
+
+def test_paper_ledger_replacement_continuity_history_split_claim_disagrees_with_pending(tmp_path):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-09T10:00:00Z",
+        pending_meta={"binding_id": "rb-hy-old", "runtime_binding_id": "rb-hy-old"},
+    )
+    row = sc["after_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"][0]
+    row.update({"binding_id": "rb-hy-new", "runtime_binding_id": "rb-hy-new"})
+    account = _split_account(tmp_path, sc, 1)
+    assert account["code"] == "corporate_action_conflict", account
+
+
+@pytest.mark.parametrize("trade_count, expected_exit", [(1, 77), (0, 1)])
+def test_paper_ledger_replacement_continuity_unordered_split_keeps_independent_conflicts(
+    tmp_path, trade_count, expected_exit,
+):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-09T10:00:00Z", ack=True,
+    )
+    row = sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]
+    assert row["executed_trade_count"] == 1
+    row["executed_trade_count"] = trade_count
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit == 77:
+        assert account["code"] == "corporate_action_time_ambiguous", account
+
+
+def test_paper_ledger_replacement_continuity_split_in_before_capture_second(tmp_path):
+    """A truncated booking second shared with the before capture is not a prefix conflict."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-09T10:00:00Z",
+        pending_meta={"binding_id": "rb-hy-new", "runtime_binding_id": "rb-hy-new"},
+    )
+    for snapshot in (sc["before_snapshot"], sc["after_snapshot"]):
+        catalogs = [snapshot["bindings"], *(h.get("bindings") or [] for h in snapshot["histories"].values())]
+        for binding in [b for rows in catalogs for b in rows]:
+            if binding["binding_id"] == "rb-hy-old" and binding.get("retired_at"):
+                binding["retired_at"] = "2026-12-09T10:00:00.500000Z"
+    before = sc["before_snapshot"]
+    captured = "2026-12-09T10:00:00.100000Z"
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        before[key] = json.loads(json.dumps(before[key]).replace(before["captured_at"], captured))
+    before["captured_at"] = captured
+    # The other two accounts retired at 10:00:00 exactly, before this capture; only rt-3b65a843 applies.
+    report = json.loads(_run_continuity_cli(tmp_path, sc).stdout)
+    account = {a["runtime_id"]: a for a in report["accounts"]}["rt-3b65a843"]
+    assert account["status"] == "passed", account
+    assert account["retired_holdings"] == {"0050.TWSE": 215.0}, account
+
+
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("readback_at, expected_exit", [
+    ("2026-12-10T09:00:00.100000Z", 77),
+    ("2026-12-10T09:00:01Z", None),
+])
+def test_paper_ledger_replacement_continuity_bff_readback_in_booking_second(
+    tmp_path, stale, readback_at, expected_exit,
+):
+    """430 and 215 shares are both possible inside the booking second, not after it."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T09:00:00Z", ack=True,
+    )
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        surface = sc["after_bff"][key] if stale else sc["after_snapshot"][key]
+        sc["after_snapshot"][key] = json.loads(
+            json.dumps(surface).replace(sc["after_captured"], readback_at)
+        )
+    if expected_exit is None:
+        expected_exit = 1 if stale else 0
+    _split_account(tmp_path, sc, expected_exit)

@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
+import itertools
 import json
 import math
 import os
@@ -1946,7 +1948,10 @@ def _resolve_corporate_action_booking(
                 raise _ContinuityFailure("corporate_action_booked_before_effective")
             if booked > cited_at:
                 raise _ContinuityUnverifiable("snapshot_time_unaligned")
-            if not in_before and booked < before_captured_at_dt:
+            if (
+                not in_before and booked < before_captured_at_dt
+                and not _corporate_action_shares_second(booked, before_captured_at_dt)
+            ):
                 raise _ContinuityFailure("corporate_action_prefix_mismatch")
             window = (booked, booked)
         else:
@@ -1960,6 +1965,8 @@ def _resolve_corporate_action_booking(
 def _corporate_action_booked_by(window, at):
     """True/False when the action was/was not booked at ``at``; None when unalignable."""
     earliest, latest = window
+    if earliest == latest and _corporate_action_shares_second(latest, at):
+        return None
     if at >= latest:
         return True
     return False if at < earliest else None
@@ -1985,6 +1992,31 @@ def _corporate_action_claimed_bindings(action_id, history, ledgers):
         for key in ("binding_id", "runtime_binding_id")
         if isinstance(row.get(key), str) and row[key].strip()
     }
+
+
+def _verify_corporate_action_history_claims(histories, ledgers, *, actions_by_id, lineage_ids, windows):
+    """Owner rows that name a binding must name the one that could have booked the action."""
+    for aid, (_action, (earliest, latest)) in actions_by_id.items():
+        claimed = set()
+        for history in histories:
+            claimed |= _corporate_action_claimed_bindings(aid, history, [])
+        if not claimed:
+            continue
+        for history in histories:
+            claimed |= _corporate_action_claimed_bindings(aid, history, ledgers)
+        bid = next(iter(claimed))
+        if len(claimed) != 1 or bid not in lineage_ids:
+            raise _ContinuityFailure("corporate_action_conflict")
+        index = lineage_ids.index(bid)
+        starts = [windows[bid][0]]
+        if index:
+            starts.append(windows[lineage_ids[index - 1]][1])
+        retired = windows[bid][1]
+        if any(
+            latest < start and not (earliest == latest and _corporate_action_shares_second(latest, start))
+            for start in starts
+        ) or (retired is not None and earliest > retired):
+            raise _ContinuityFailure("corporate_action_conflict")
 
 
 def _verify_pending_corporate_action_record(
@@ -2052,6 +2084,46 @@ def _verify_pending_corporate_action_record(
     ):
         raise _ContinuityFailure(mismatch)
     return None
+
+
+def _verify_applied_corporate_action_units(ledger, applied_ids, corporate_actions_by_id):
+    """A stored unit may be truncated away, but never disagree with its owner action.
+
+    The runtime reads these units to convert late fills, so they are ledger state.
+    """
+    units = ledger.get("applied_corporate_action_units", [])
+    mismatch = _ContinuityFailure("ledger_corporate_actions_mismatch")
+    if not isinstance(units, list):
+        raise mismatch
+    seen = set()
+    for unit in units:
+        aid = unit.get("action_id") if isinstance(unit, dict) else None
+        if not isinstance(aid, str) or aid not in applied_ids or aid in seen:
+            raise mismatch
+        seen.add(aid)
+        if aid not in corporate_actions_by_id:
+            continue  # Reported as missing owner evidence.
+        action = corporate_actions_by_id[aid][0]
+        try:
+            same = (
+                all(unit.get(key) == action.get(key) for key in ("symbol", "venue", "effective_date"))
+                and Fraction(
+                    int(unit["quantity_factor_numerator"]), int(unit["quantity_factor_denominator"]),
+                ) == Fraction(
+                    int(action["quantity_factor_numerator"]), int(action["quantity_factor_denominator"]),
+                )
+                and all(
+                    math.isclose(
+                        float(unit.get(key) or 0.0), float(action.get(key) or 0.0),
+                        rel_tol=1e-9, abs_tol=1e-9,
+                    )
+                    for key in ("price_factor", "reference_price", "capital_return")
+                )
+            )
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            raise mismatch
+        if not same:
+            raise mismatch
 
 
 def _reconcile_ledger_pending_fill_publications(
@@ -2859,6 +2931,8 @@ def _verify_ledger_against_history(
             windows=windows,
         )
     )
+
+    _verify_applied_corporate_action_units(ledger, ledger_applied_ids, corporate_actions_by_id)
 
     for aid in ledger_applied_ids:
         if aid not in corporate_actions_by_id:
@@ -5434,8 +5508,8 @@ def _resolve_bff_expected_candidates(
     for ca in known_ca_list:
         aid = ca["action_id"]
         window = known_ca_by_id[aid][1]
-        # A readback stamped exactly at the booking instant may precede it.
-        booked = None if window == (snap_at, snap_at) else _corporate_action_booked_by(window, snap_at)
+        # A readback stamped within the booking second may precede it.
+        booked = _corporate_action_booked_by(window, snap_at)
         if booked:
             definite_cas.append(ca)
         elif booked is None:
@@ -7806,7 +7880,9 @@ def _audit_single_replacement_account(
     before_pb_snap_at_out=None,
     after_pb_last_fill_out=None,
     after_pb_snap_at_out=None,
+    retirement_sides=None,
 ):
+    """``retirement_sides`` assumes, per action id, whether retirement had already booked it."""
     from services.execution.lean_runtime.paper_runtime import (
         PaperExecutionAlgorithm, paper_account_state_filename,
     )
@@ -8012,6 +8088,11 @@ def _audit_single_replacement_account(
         before_ca_by_id, after_ca_by_id, ledgers,
         before_captured_at_dt=before_captured_at_dt, after_captured_at_dt=after_captured_at_dt,
     )
+    _verify_corporate_action_history_claims(
+        (before_history, after_history), ledgers,
+        actions_by_id=after_ca_by_id,
+        lineage_ids=after_ids, windows=after_windows,
+    )
 
     _verify_history_checkpoints_and_initial_cash(
         before_history,
@@ -8117,6 +8198,7 @@ def _audit_single_replacement_account(
 
     retired_corporate_actions = []
     post_retirement_corporate_actions = []
+    unordered_ids = []
     for a_ca in after_ca_list:
         aid = a_ca["action_id"]
         earliest, latest = after_ca_by_id[aid][1]
@@ -8126,20 +8208,53 @@ def _audit_single_replacement_account(
             # The time cannot say which side of retirement booked it; only attribution can.
             claims = _corporate_action_claimed_bindings(aid, after_history, ledgers)
             if claims and claims <= before_id_set:
-                retired_corporate_actions.append(a_ca)
+                retired = True
             elif claims and claims <= successor_id_set:
-                post_retirement_corporate_actions.append(a_ca)
+                retired = False
             elif claims & before_id_set and claims & successor_id_set:
                 raise _ContinuityFailure("corporate_action_conflict")
             else:
-                raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
+                retired = None
         elif aid in before_ca_by_id or (earliest == latest and latest <= retired_at_dt):
-            retired_corporate_actions.append(a_ca)
+            retired = True
         elif earliest > retired_at_dt:
-            post_retirement_corporate_actions.append(a_ca)
+            retired = False
         else:
             # An effective date on or before retirement does not say when it was booked.
-            raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
+            retired = None
+        if retired is None:
+            if retirement_sides is None:
+                unordered_ids.append(aid)
+                continue
+            retired = retirement_sides[aid]
+        (retired_corporate_actions if retired else post_retirement_corporate_actions).append(a_ca)
+
+    if unordered_ids:
+        # Only a contradiction that holds on every side is proven; anything else stays unordered.
+        failures = []
+        for sides in itertools.product((True, False), repeat=len(unordered_ids)):
+            try:
+                _audit_single_replacement_account(
+                    runtime_id=runtime_id,
+                    before_snapshot=before_snapshot,
+                    before_state_root=before_state_root,
+                    before_bff=before_bff,
+                    before_captured_at_dt=before_captured_at_dt,
+                    after_snapshot=after_snapshot,
+                    after_state_root=after_state_root,
+                    after_bff=after_bff,
+                    after_captured_at_dt=after_captured_at_dt,
+                    retirement_sides=dict(zip(unordered_ids, sides)),
+                )
+            except _ContinuityFailure as exc:
+                failures.append(exc)
+            except _ContinuityUnverifiable:
+                break
+            else:
+                break
+        else:
+            raise failures[0]
+        raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
 
     pending_pnl_snapshot_unverifiable = None
     retired_pnl_snapshots = None
