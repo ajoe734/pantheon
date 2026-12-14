@@ -4103,11 +4103,14 @@ def _retirement_scope(binding):
     meta = binding.get("metadata") or {}
     scope = []
     for field in ("tenant_id", "persona_id", "runtime_id", "capital_pool_id"):
-        value = binding.get(field) or meta.get(field)
+        value = binding.get(field)
+        if field in ("tenant_id", "persona_id"):
+            value = value or meta.get(field)
         if not value or any(part.get(field, value) != value for part in (binding, meta)):
             raise ValueError("inconsistent binding scope")
         scope.append(value)
     if (binding.get("deployment_mode") != "paper" or binding.get("execution_mode", "paper") != "paper"
+            or binding.get("deployment_stage", "paper") != "paper" or meta.get("deployment_mode", "paper") != "paper"
             or not binding.get("artifact_version") or _is_trader_servant_paper_book_binding(binding)):
         raise ValueError("invalid paper binding")
     return scope
@@ -4132,19 +4135,19 @@ def _release_destination(source, by_id, children, settled, marker, released, did
     parent = source
     # deploy() timestamps a child just before atomic cutover(). Both the
     # effective time and its parent's retirement must have been reached.
-    start = parse_ts(source["effective_at"]) if source.get("effective_at") else None
+    start = parse_ts(source["effective_at"])
     while True:
         cutover = parse_ts(parent["retired_at"])
         child_id = parent["replacement_binding_id"]
         if (parent.get("status") != "retired" or child_id in seen
                 or children.get(parent["binding_id"]) != [child_id]
-                or (start and cutover <= start) or (released and cutover > released)):
+                or cutover <= start or (released and cutover > released)):
             raise ValueError("invalid forward cutover")
         child = by_id[child_id]
         if _retirement_scope(child) != scope or child.get("rollback_parent"):
             raise ValueError("cross-chain release")
         effective = parse_ts(child["effective_at"])
-        if (start and effective < start) or (released and effective > released):
+        if effective < start or (released and effective > released):
             raise ValueError("invalid effective time")
         start = max(effective, cutover)
         if child_id == dest_id:
@@ -4258,6 +4261,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
         if meta.get("replacement_kind") == "forward":
             children.setdefault(meta.get("replacement_parent_binding_id"), []).append(child["binding_id"])
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
+    successors = {}
     rows, failures, waiting = [], [], []
     runtime_cache = {}
     retained = None
@@ -4296,7 +4300,9 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     failures.append("unexpected_release:" + did)
                     continue
                 if marker is None:
-                    successor = PaperSignalProducer._shared_successor(binding, by_id)
+                    if bid not in successors:
+                        successors[bid] = PaperSignalProducer._shared_successor(binding, by_id)
+                    successor = successors[bid]
                 if not settled:
                     waiting.append(("successor_paused:" if successor and successor.get("status") == "paused"
                                     else "settlement_pending:") + did)
@@ -4385,35 +4391,43 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 qty = event.get("quantity")
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
                 fill = settled["fill"]
+                tenant, persona, _, pool = _retirement_scope(destination)
+                expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
+                            "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
+                            "execution_mode": "paper", "capital_pool_id": pool}
                 if historical:
-                    tenant = destination.get("tenant_id") or (destination.get("metadata") or {}).get("tenant_id")
-                    expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
-                                "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
-                                "execution_mode": "paper", "capital_pool_id": destination["capital_pool_id"]}
                     original = historical[0]
-                    if (not tenant or not original.get("event_id")
-                            or any(original.get(k) != v or event.get(k, v) != v for k, v in expected.items())):
+                    if (not original.get("event_id") or any(original.get(k) != v for k, v in expected.items())
+                            or original.get("artifact_version", destination["artifact_version"]) != destination["artifact_version"]
+                            or (original.get("authority_refs") or {}).get("persona_id", persona) != persona):
                         failures.append("telemetry_identity:" + did)
                         continue
                     if qty is None:
                         qty = original.get("quantity")
+                # Recent OrderEvent identity lives mainly in metadata. A valid
+                # worker or telemetry envelope cannot override a conflicting ID.
+                expected["persona_id"] = persona
+                if any(part.get(k, v) != v for outcome in recent + historical
+                       for part in (outcome, outcome.get("metadata") or {}) for k, v in expected.items()):
+                    failures.append("runtime_outcome:" + did)
+                    continue
                 if (not sid or not event.get("event_id") or not journey.get("journey_id")
                         or settled.get("retired_binding_id") != bid
                         or not binding.get("artifact_version")
                         or (journey.get("binding") or {}).get("binding_id") != bid
                         or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
-                        or event.get("runtime_id", runtime_id) != runtime_id or event.get("binding_id", dest_id) != dest_id
-                        or event.get("signal_id", sid) != sid or metadata.get("signal_id") != sid
+                        or (settled.get("decision_out") or {}).get("signal_id", sid) != sid
+                        or metadata.get("signal_id") != sid
                         or metadata.get("decision_id") != did
-                        or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
-                        or not _release_clocks_valid(pending, fill, released, destination, event, now)):
+                        or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")):
                     failures.append("runtime_outcome:" + did)
                     continue
                 row.update(event_type=event["event_type"], event_id=event["event_id"],
                            event_reason=metadata.get("noop_reason") or metadata.get("reason_code"))
                 if qty is None:
                     waiting.append("runtime_quantity_not_retained:" + did)
-                if metadata.get("noop_reason") == "hold_signal":
+                if (metadata.get("noop_reason") == "hold_signal"
+                        or not _release_clocks_valid(pending, fill, released, destination, event, now)):
                     failures.append("runtime_outcome:" + did)
                     continue
                 if qty is None:

@@ -708,6 +708,7 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     monkeypatch.setattr(pub_test, "NOW", "2026-12-02T23:37:01Z")
     events, [payload], _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
     published = events[0].to_dict()
+    published["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe")
     published["metadata"]["signal_id"] = "sig-retired-sell-2330"
     published["metadata"]["decision_id"] = "dec-retired-sell-2330"
     published["metadata"]["journey_id"] = "tj_retired_1"
@@ -717,7 +718,9 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     assert report["decisions"][0]["quantity"] == 0.0
 
     # The real lifecycle emitter enriches metadata and moves several fields.
-    payload.update(binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe")
+    payload.update(binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe", artifact_version="v2")
+    payload["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe", persona_id="persona-qinghe")
+    payload["authority_refs"]["persona_id"] = "persona-qinghe"
     for field in ("signal_id", "decision_id", "journey_id"):
         payload[field] = payload["metadata"][field] = published["metadata"][field]
     overlap = _retirement_report_world(events=[published], history=lambda: {payload["signal_id"]: [payload]})
@@ -725,6 +728,7 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
 
     at_target_events, _, _, _ = pub_test.produce_case("already_at_target", tmp_path / "at-target", monkeypatch)
     at_target = at_target_events[0].to_dict()
+    at_target["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe")
     at_target["metadata"]["signal_id"] = "sig-retired-sell-2330"
     at_target["metadata"]["decision_id"] = "dec-retired-sell-2330"
     at_target["metadata"]["journey_id"] = "tj_retired_1"

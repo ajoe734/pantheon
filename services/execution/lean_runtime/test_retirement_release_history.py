@@ -249,3 +249,37 @@ def test_cli_five_superseded_four_settled_with_only_the_latest_worker(monkeypatc
         + [f"runtime_quantity_not_retained:decision-{n}" for n in range(4)])
     assert requests.count("http://fleet:8042/api/runtime/state") == 1
     assert requests.count("http://fleet/api/fleet/state") == 3
+
+
+@pytest.mark.parametrize("clock", [None, "2026-12-02T23:36:59Z", "2026-12-15T00:00:00Z"])
+def test_event_requires_execution_clock_in_release_interval(clock):
+    report, _, _, event, _ = _case()
+    event["created_at"] = clock
+    assert report()["failures"] == ["runtime_outcome:" + DID]
+
+
+@pytest.mark.parametrize("conflict", [
+    {"metadata": {"binding_id": "tail"}}, {"authority_refs": {"persona_id": "other"}},
+    {"artifact_version": "other"}, {"metadata": {"tenant_id": "other"}},
+])
+def test_retained_envelope_cannot_mask_other_binding_or_persona(conflict):
+    report, _, _, event, _ = _case()
+    for key, value in conflict.items():
+        if key == "metadata":
+            event[key].update(value)
+        else:
+            event[key] = value
+    assert report()["exit_code"] == 1
+
+
+def test_hosted_metadata_identity_is_checked_even_when_snapshot_omits_tenant():
+    report, (dest, source), records, _, _ = _case()
+    for binding in (source, dest):
+        for field in ("persona_id", "tenant_id"):
+            binding.setdefault("metadata", {})[field] = binding.pop(field)
+    snapshot = psp.PaperSignalProducer._lifecycle_binding(dest)
+    assert "tenant_id" not in snapshot["metadata"]
+    records[DID + psp.SETTLEMENT_RECORD_SUFFIX]["release_binding"] = snapshot
+    assert report()["exit_code"] == 0
+    dest["metadata"]["tenant_id"] = "other"
+    assert report()["failures"] == ["release_lineage:" + DID]
