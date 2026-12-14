@@ -9,10 +9,10 @@
   "rejoin": "Parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 can run scripts/verify_evolution_owner_recount.py (read-only GET mode or captured snapshot mode) alongside acceptance/probes/mgmt-evolution-pages-readable and scripts/run_evolution_program_simulation.py when executing hosted acceptance.",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "base_sha": "c4a24512fde57b9518bb05be71162309e9db6987",
+  "base_sha": "e97d539ebce501621c89a600424446613e1ce3f8",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "b7aa827473905337f3b9396704aa7129e70d46eb",
-    "scripts/test_verify_evolution_owner_recount.py": "27db5f9d4cd60a0ca75f1833fe1ecd149f52becd"
+    "scripts/verify_evolution_owner_recount.py": "11dcde70db86ea08573b6501900280329075cbf3",
+    "scripts/test_verify_evolution_owner_recount.py": "7497008b8a647f418dc893290b2959a7b9a201ec"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -39,7 +39,8 @@
     "Round 10 Findings 1-4: Validate Journal data.summary.total_items/totalItems and returned_items/returnedItems against rows, page_info.total, and termination signals (without requiring them when absent or conflating displayed history totals with global auto_proposal_counts); require explicit metric_name on raw ThresholdSnapshot and real_threshold_signal.observed dicts while preserving legitimate absent snapshots on failed signals, and reject missing/contradictory outer/observed/decision metrics while invalidating zero_forbidden_links_verified; validate explicit tenants and observation-window timestamps on nested linkage evidence (criteria, criteria.observed/threshold, threshold_snapshots, risk_assessment.threshold_triggers, evidence_refs, review_chain, execution_result); enforce central output sanitization across report IDs, tenant values, unresolved_incident_refs, forbidden_program_links details, and diagnostic failures so synthetic Bearer markers are never echoed.",
     "Round 11 Findings 1-3: Validate happened-event timestamps on formal ReviewStep.timestamp and ExecutionResult.executed_at (plus cooldown_started_at/observation_window_started_at and nested decision evidence) against page/observation cutoffs while preserving earlier historical events and excluding scheduled window end times (cooldown_ends_at, observation_window_ends_at); apply shared nested evidence validation (tenants, observation timestamps, event timestamps, explicit metrics, reverse links) to Journal embedded decision/record objects and cross-check them against raw owner/BFF decisions without double-counting, invalidating zero_forbidden_links_verified and setting linked counts to null on contradiction; require formal page_info/next_page_token/termination proof on single-page BFF Evolution Journal responses and unify explicit offset/page_size/limit validation across page, page_info, meta, and extra containers so program pagination mismatches (including bff_programs_pages[1].meta.offset) fail closed with zero_forbidden_links_verified=false and null linked counts.",
     "Round 12 Findings 1-3: Validate happened-event timestamps across qualification criteria (fresh_evidence.observed.latest_evaluated_at on both reports and program.qualification.criteria using per-row page cutoffs while permitting evidence legally read after sweep start), incidents/personas records, and Journal data.summary.latest_at (plus non-decision sub-objects) so future/invalid timestamps fail closed and invalidate zero_forbidden_links_verified; record HTTP capture_completed_at and per-read capture_timestamps in verify_http with an injectable clock (without allowing snapshot.* timestamps to satisfy surface snapshot_at) so slow owner or final reads exceeding max_window_skew_seconds fail closed; detect cross-page and same-page duplicate Journal items by journal_id/id and (entry_type, source_id) alongside unique_items_lt_total while preserving legal raw decision deduplication and Journal history vs global auto_proposal_counts separation.",
-    "Round 13 Findings 1-2: Reject missing or explicit null threshold_snapshots on raw owner, BFF, and Journal-embedded decisions (in _decision_threshold_snapshot_sig and _validate_decision_metrics_and_rev_links) and reject missing, explicit null, or conflicting source_decision_ids/sourceDecisionIds on raw owner and BFF programs (in _program_equivalence_key and raw program linkage validation) before normalizing, setting zero_forbidden_links_verified=false and all three linked counts null while preserving legal explicit [] across CLI and HTTP (owner+BFF and BFF-only)."
+    "Round 13 Findings 1-2: Reject missing or explicit null threshold_snapshots on raw owner, BFF, and Journal-embedded decisions (in _decision_threshold_snapshot_sig and _validate_decision_metrics_and_rev_links) and reject missing, explicit null, or conflicting source_decision_ids/sourceDecisionIds on raw owner and BFF programs (in _program_equivalence_key and raw program linkage validation) before normalizing, setting zero_forbidden_links_verified=false and all three linked counts null while preserving legal explicit [] across CLI and HTTP (owner+BFF and BFF-only).",
+    "Round 14 Findings 1-2: Validate explicit meta.staleness.last_known_at/lastKnownAt and relevant meta.surfaces.*.staleness.last_known_at/lastKnownAt (failing closed on non-Mapping staleness, malformed/blank timestamps, and out-of-window timestamps while preserving null staleness and in-window values) in _collect_meta_observation_timestamps; include management_evolution_journal in _collect_journal_pages unavailable_surfaces so an explicit unavailable aggregate fails closed even when child surfaces are omitted or ok, invalidating zero_forbidden_links_verified and setting all three linked counts to null (while preserving legal degraded aggregates)."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -50,13 +51,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 63,
+      "passed": 65,
       "failed": 0,
       "skipped": 0,
-      "seconds": 33.15,
-      "junit_sha256": "00081b44978a909d72fc6188f6a52339c728fc7315c8a47079cb3612ccc423c0",
+      "seconds": 36.77,
+      "junit_sha256": "2a46e7290b8f8e104046a3208f96c353bab4eb886821cda088ae307be8d73356",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 63
+        "scripts.test_verify_evolution_owner_recount": 65
       }
     },
     {
@@ -65,8 +66,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 69.19,
-      "junit_sha256": "30ae4dbc7664c17431dc138b2c863d7864aef8c0d0d8b1afe2e71485a62b55e7",
+      "seconds": 59.48,
+      "junit_sha256": "b67216c5a95e0403b8bdcc36121ba1fecbc7cf5dba8ed366a1c9e40929bcd472",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -74,16 +75,18 @@
       }
     },
     {
-      "command": "CLI check against isolated positive snapshot, round-13 tampered snapshots (missing/null threshold_snapshots and null/missing source_decision_ids), and legal explicit [] companion (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); all round-13 HTTP owner+BFF and BFF-only cases covered by pytest",
+      "command": "CLI check against isolated positive baseline, null/in-window staleness + degraded journal aggregate companions, and round-14 negative snapshots (stale/future real create_postmortem_router meta.staleness.last_known_at, degraded local_snapshot evolution_programs staleness.last_known_at, invalid staleness timestamp, and unavailable management_evolution_journal with omitted/conflicting children) via python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a; all round-14 HTTP owner+BFF and BFF-only cases covered by pytest",
       "positive_exit": 0,
       "positive_passed": true,
-      "legal_explicit_empty_lists_exit": 0,
-      "legal_explicit_empty_lists_passed": true,
+      "positive_pm_null_staleness_exit": 0,
+      "positive_in_window_staleness_and_degraded_journal_exit": 0,
       "negative_cases_exit_1": [
-        "r13_f1_removed_threshold_snapshots: malformed_decision:owner:dec-approved-8:missing_threshold_snapshots & malformed_decision:bff:dec-approved-8:missing_threshold_snapshots, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
-        "r13_f1_null_threshold_snapshots: malformed_decision:owner:dec-approved-8:threshold_snapshots_null & malformed_decision:bff:dec-approved-8:threshold_snapshots_null, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
-        "r13_f2_null_source_decision_ids: malformed_program_link:owner:prog-manual-2:source_decision_ids_null & malformed_program_link:bff:prog-manual-2:source_decision_ids_null, zero_forbidden_links_verified=False, linked_counts=(None, None, None)",
-        "r13_f2_missing_source_decision_ids: malformed_program_link:owner:prog-manual-2:missing_source_decision_ids & malformed_program_link:bff:prog-manual-2:missing_source_decision_ids, zero_forbidden_links_verified=False, linked_counts=(None, None, None)"
+        "r14_f1_pm_stale_past: window_drift:snapshot_skew_exceeded:9165600.0s>300s & window_drift:qualification_evaluated_at_after_observation_window, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "r14_f1_pm_future: window_drift:snapshot_skew_exceeded:1548000.0s>300s, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "r14_f1_prog_surface_stale: window_drift:snapshot_skew_exceeded:9165600.0s>300s, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "r14_f1_prog_surface_invalid_ts: window_drift:invalid_timestamp:bff_programs[1].meta.surfaces.evolution_programs.staleness.last_known_at, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "r14_f2_journal_agg_unavail_omitted_children: source_unavailable:bff_journal:management_evolution_journal, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "r14_f2_journal_agg_unavail_conflicting_children: source_unavailable:bff_journal:management_evolution_journal, zero_forbidden_links_verified=False, linked_counts=[null, null, null]"
       ]
     }
   ],
