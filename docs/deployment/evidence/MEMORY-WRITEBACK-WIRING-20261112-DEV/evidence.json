@@ -1,0 +1,60 @@
+{
+  "task_id": "MEMORY-WRITEBACK-WIRING-20261112-DEV",
+  "development_for": "MEMORY-WRITEBACK-WIRING-20261112",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "review_decision": "pending",
+  "integration_base": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+  "prior_merge": "a01956fe2dabc8bbcc35b6a6ed8798aac6e610ca",
+  "hosted_status": "pending_external_collection",
+  "return_to": "Original collector for MEMORY-WRITEBACK-WIRING-20261112, AC1 (pending_deployed_authorized_and_isolated_retrieval) in docs/deployment/evidence/MEMORY-WRITEBACK-WIRING-20261112/evidence.json. No change to the parent task, its candidate or prior evidence.",
+  "contract": {
+    "owner_route": "services/memory/main.py retrieve_memory and _authorize_memory_read, GET /api/memory/retrieve with scope=persona",
+    "caller_sources": [
+      "services/control-plane/bff/agora/memory_review/client.py MemoryReviewClient.review forwards the established operator identity and can defer roles to Memory.",
+      "services/consultation/meetings.py uses memory_read_identity and the meeting context. services/knowledge/case_file.py _memory_hits supplies the retrieval fields."
+    ],
+    "matrix": "services/research/tests/test_memory_writeback_wiring.py test_retrieval_uses_existing_strict_jwt_and_real_governance",
+    "read_only_boundary": "Observe existing retrievals only. A successful GET persists reuse_count via PersonaMemoryStore.mark_reused, including the PostgreSQL implementation. Replaying GETs would change product data. This probe makes zero requests and never creates sessions, credentials or samples."
+  },
+  "collector_integration": {
+    "command": "ACCEPTANCE_BACKEND_SHA=\"$EXPECTED_BACKEND_SHA\" python3 acceptance/memory_writeback_readback.py",
+    "input": "Pipe one UTF-8 JSON object directly to stdin (up to 2 MiB), or call acceptance.memory_writeback_readback.check_readback(batch, expected_sha) in memory. Use the separately verified full backend commit for the accepted deployment. Do not derive the expected SHA from the observations.",
+    "batch": "Supply natural_source_event_ids from original writeback receipts and the three named observations operator, committee and cross_persona. Use one batch_id, tenant, target Persona, query, filters and limit. See acceptance/test_memory_writeback_readback.py batch for the isolated shape only.",
+    "observation": "Each observation contains batch_id, backend_sha from the served release, verified_caller, method, path, params (decoded query fields), status (HTTP integer) and body (decoded Memory response). Keep scope, count, authz and hits with type and entry fields memory_id, source_event_id, tenant_id, persona_id and relevance_scope. Preserve the denial body. Exclude headers, credentials and memory content.",
+    "identity": "Only the trusted collector can establish provenance. Project tenant_id, actor_id, actor_roles (list), session_id and committee session_persona_id from the already verified request context independently of params. Never infer identity from the target or edit a session to manufacture the negative case.",
+    "checks": [
+      "Operator sees both private and committee-shareable natural entries for the target Persona.",
+      "The matching consultation_session returns a nonempty subset of operator-observed shared IDs with matching source events, including a natural shared sample. A private hit, relabelled private ID or foreign entry fails.",
+      "A distinct existing consultation_session bound to another Persona targets the same sample and receives HTTP 403 memory_retrieve_unauthorized with persona_scope_mismatch. A generic 403 or Governance outage cannot pass."
+    ],
+    "result": "Keep aggregate stdout only. Exit 0 means the supplied matrix passed, 77 means pending evidence, 1 means failure. Offline output does not establish hosted acceptance.",
+    "outstanding": "Original collector must supply the verified hosted SHA and service image evidence, natural event linkage, legal caller contexts and three comparable observations. Leave AC1 pending if any are unavailable. Other hosted obligations and historical reconciliation remain with the parent."
+  },
+  "runtime_budget": "On demand only, one bounded stdin batch, three observations of at most 100 hits per successful response, one aggregate stdout verdict. No schedule, service, persistent output, retention or cleanup. Added storage growth 0 bytes/day. No deploy gate.",
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings acceptance/test_memory_writeback_readback.py services/research/tests/test_memory_writeback_wiring.py services/memory/test_memory_authz_persona_read.py services/memory/test_main.py",
+      "exit_status": 0,
+      "result": "142 passed, 15 warnings, 2 subtests passed, including 45 isolated probe tests"
+    },
+    {
+      "command": "acceptance/memory_writeback_readback.py </dev/null",
+      "exit_status": 77,
+      "result": "pending missing_observations"
+    },
+    {
+      "command": "timeout 30 .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit_status": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+      "exit_status": 0,
+      "result": "test wall-clock check ok. Earlier 30s attempt exited 124 and was excluded."
+    }
+  ],
+  "residual_findings": [
+    "The official retrieval increments a durable counter and the ordinary shared case-file caller binds session_persona_id to the target. No independent cross-Persona denial observation is guaranteed. The original collector must report missing evidence if no such legitimate observation exists. No VM or hosted system was accessed."
+  ]
+}
