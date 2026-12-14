@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -1014,6 +1015,183 @@ def _decision_subject_class(
     return "strategy", None
 
 
+_THRESHOLD_COMPARATORS: Dict[str, Callable[[float, float], bool]] = {
+    "gt": lambda a, b: a > b,
+    "gte": lambda a, b: a >= b,
+    "lt": lambda a, b: a < b,
+    "lte": lambda a, b: a <= b,
+    "eq": lambda a, b: a == b,
+    "neq": lambda a, b: a != b,
+}
+
+
+def _norm_threshold_scalar(val: Any) -> Tuple[Any, ...]:
+    """Normalize a threshold/observed value without confusing bools for numbers."""
+    if val is None:
+        return ("NULL",)
+    if isinstance(val, bool):
+        return ("BOOL", val)
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if not math.isfinite(fval):
+            return ("NONFINITE", str(val))
+        return ("NUM", fval)
+    if isinstance(val, str):
+        return ("STR", val.strip())
+    return ("OTHER", type(val).__name__, repr(val))
+
+
+def _extract_snap_scalar_alias(obj: Mapping[str, Any], keys: Tuple[str, ...]) -> Tuple[Any, ...]:
+    """Extract normalized scalar across snake/camelCase aliases, detecting conflicts."""
+    vals: List[Tuple[Any, ...]] = []
+    for k in keys:
+        if k in obj:
+            vals.append(_norm_threshold_scalar(obj.get(k)))
+    if not vals:
+        return ("ABSENT",)
+    if len(set(vals)) > 1:
+        return ("CONFLICT", tuple(vals))
+    return vals[0]
+
+
+def _extract_snap_comparator(obj: Mapping[str, Any]) -> Tuple[Any, ...]:
+    if "comparator" not in obj:
+        return ("ABSENT",)
+    raw = obj.get("comparator")
+    if raw is None:
+        return ("NULL",)
+    if not isinstance(raw, str) or not raw.strip():
+        return ("INVALID", type(raw).__name__, repr(raw))
+    return ("STR", raw.strip().lower())
+
+
+def _extract_snap_signal_type(obj: Mapping[str, Any]) -> Tuple[Any, ...]:
+    vals: List[Tuple[Any, ...]] = []
+    for k in ("signal_type", "signal"):
+        if k in obj and obj.get(k) is not None:
+            raw = obj.get(k)
+            if not isinstance(raw, str) or not raw.strip():
+                vals.append(("INVALID", k, type(raw).__name__, repr(raw)))
+            else:
+                vals.append(("STR", raw.strip().lower()))
+    if not vals:
+        return ("ABSENT",)
+    if len(set(vals)) > 1:
+        return ("CONFLICT", tuple(vals))
+    return vals[0]
+
+
+def _extract_snap_breached(obj: Mapping[str, Any]) -> Tuple[Any, ...]:
+    if "breached" not in obj:
+        return ("ABSENT",)
+    raw = obj.get("breached")
+    if raw is None:
+        return ("NULL",)
+    if isinstance(raw, bool):
+        return ("BOOL", raw)
+    return ("INVALID", type(raw).__name__, repr(raw))
+
+
+def _snapshot_numeric_value(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _snapshot_breaches_threshold(snap: Mapping[str, Any]) -> bool:
+    """Return True iff snapshot records breached=True and comparator(observed, threshold) holds."""
+    if snap.get("breached") is False:
+        return False
+    if "breached" in snap and snap.get("breached") is not None and not isinstance(snap.get("breached"), bool):
+        return False
+    comp_sig = _extract_snap_comparator(snap)
+    if comp_sig[0] != "STR":
+        return False
+    compare = _THRESHOLD_COMPARATORS.get(comp_sig[1])
+    if compare is None:
+        return False
+    obs_sig = _extract_snap_scalar_alias(snap, ("observed_value", "observedValue"))
+    thr_sig = _extract_snap_scalar_alias(snap, ("threshold_value", "thresholdValue"))
+    if obs_sig[0] != "NUM" or thr_sig[0] != "NUM":
+        return False
+    return compare(obs_sig[1], thr_sig[1])
+
+
+def _check_rts_against_decision_snapshots(
+    criteria: Any,
+    dec_obj: Mapping[str, Any],
+    *,
+    mismatch_prefix: str,
+) -> List[str]:
+    """Verify real_threshold_signal observed/threshold evidence and breach against decision.threshold_snapshots."""
+    if not isinstance(criteria, list):
+        return []
+    raw_snaps = dec_obj.get("threshold_snapshots")
+    if not isinstance(raw_snaps, list) or not raw_snaps:
+        return []
+    snap_maps = [s for s in raw_snaps if isinstance(s, Mapping)]
+    if not snap_maps:
+        return []
+
+    errs: List[str] = []
+    for entry in criteria:
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("criterion") or "").strip() != "real_threshold_signal":
+            continue
+        raw_res = entry.get("result")
+        is_passed = isinstance(raw_res, str) and raw_res.strip().lower() == "passed"
+        obs = entry.get("observed") if isinstance(entry.get("observed"), Mapping) else {}
+        thr = entry.get("threshold") if isinstance(entry.get("threshold"), Mapping) else {}
+
+        has_expected_fields = False
+        exp_signal: Optional[str] = None
+        if isinstance(obs.get("signal_type"), str) and obs.get("signal_type").strip():
+            exp_signal = obs.get("signal_type").strip().lower()
+            has_expected_fields = True
+        obs_metrics, obs_m_errs = _extract_explicit_metrics(obs, prefix=f"{mismatch_prefix}:rts_obs")
+        exp_metric = obs_metrics[0][1] if obs_metrics and not obs_m_errs else None
+        if exp_metric is not None:
+            has_expected_fields = True
+        exp_obs_val: Optional[Tuple[Any, ...]] = None
+        if any(k in obs for k in ("observed_value", "observedValue")):
+            exp_obs_val = _extract_snap_scalar_alias(obs, ("observed_value", "observedValue"))
+            has_expected_fields = True
+        exp_comp: Optional[Tuple[Any, ...]] = None
+        if "comparator" in thr and thr.get("comparator") is not None:
+            exp_comp = _extract_snap_comparator(thr)
+            has_expected_fields = True
+        exp_thr_val: Optional[Tuple[Any, ...]] = None
+        if any(k in thr for k in ("threshold_value", "thresholdValue")):
+            exp_thr_val = _extract_snap_scalar_alias(thr, ("threshold_value", "thresholdValue"))
+            has_expected_fields = True
+
+        matched_snaps: List[Mapping[str, Any]] = []
+        for snap in snap_maps:
+            if exp_signal is not None and _extract_snap_signal_type(snap) != ("STR", exp_signal):
+                continue
+            if exp_metric is not None:
+                s_metrics, s_m_errs = _extract_explicit_metrics(snap, prefix="rts_snap")
+                if s_m_errs or exp_metric not in {m for _, m in s_metrics}:
+                    continue
+            if exp_obs_val is not None and _extract_snap_scalar_alias(snap, ("observed_value", "observedValue")) != exp_obs_val:
+                continue
+            if exp_comp is not None and _extract_snap_comparator(snap) != exp_comp:
+                continue
+            if exp_thr_val is not None and _extract_snap_scalar_alias(snap, ("threshold_value", "thresholdValue")) != exp_thr_val:
+                continue
+            matched_snaps.append(snap)
+
+        if has_expected_fields and not matched_snaps:
+            errs.append(f"{mismatch_prefix}:real_threshold_signal_snapshot_mismatch")
+        elif is_passed:
+            candidates = matched_snaps if has_expected_fields else snap_maps
+            if not any(_snapshot_breaches_threshold(s) for s in candidates):
+                errs.append(f"{mismatch_prefix}:real_threshold_signal_not_breached")
+    return errs
+
+
 def _decision_threshold_snapshot_sig(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
     """Return canonical normalized threshold_snapshots signature for decision comparison."""
     if "threshold_snapshots" not in decision:
@@ -1029,10 +1207,13 @@ def _decision_threshold_snapshot_sig(decision: Mapping[str, Any]) -> Tuple[Any, 
             found_m, m_errs = _extract_explicit_metrics(s, prefix="snap_eq")
             norm_snaps.append(
                 (
-                    str(s.get("signal_type") or s.get("signal") or "").strip().lower(),
+                    _extract_snap_signal_type(s),
                     tuple(sorted({v for _, v in found_m})),
                     bool(m_errs),
-                    True if s.get("breached") is None else bool(s.get("breached")),
+                    _extract_snap_breached(s),
+                    _extract_snap_comparator(s),
+                    _extract_snap_scalar_alias(s, ("observed_value", "observedValue")),
+                    _extract_snap_scalar_alias(s, ("threshold_value", "thresholdValue")),
                 )
             )
         else:
@@ -3093,6 +3274,10 @@ def _collect_journal_pages(
     summary_reported_total: Optional[int] = None
     summary_total_seen_pages = 0
     summary_total_missing_pages = 0
+    summary_reported_decision_count: Optional[int] = None
+    summary_decision_count_seen_pages = 0
+    summary_decision_count_missing_pages = 0
+    summary_reported_by_type_decision_count: Optional[int] = None
     all_pages_have_total = True
     all_pages_have_position_proof = True
     expected_offset = 0
@@ -3100,6 +3285,7 @@ def _collect_journal_pages(
     observed_request_page_size: Optional[int] = None
     expected_request_token: Optional[str] = None
     total_raw_items = 0
+    total_decision_items = 0
     single_page = len(pages) == 1
     seen_journal_ids: Dict[str, int] = {}
     seen_entry_source_keys: Dict[Tuple[str, str], int] = {}
@@ -3311,6 +3497,79 @@ def _collect_journal_pages(
             elif page_summary_returned_vals and not summary_returned_invalid:
                 page_summary_returned = page_summary_returned_vals[0]
 
+            page_summary_decision_count: Optional[int] = None
+            page_summary_decision_vals: List[int] = []
+            summary_decision_invalid = False
+            for sdc_key in ("decision_count", "decisionCount"):
+                if sdc_key in summary_map:
+                    sdc_val = summary_map.get(sdc_key)
+                    if sdc_val is None or not _is_int(sdc_val) or sdc_val < 0:
+                        failures.append(
+                            f"malformed_source:bff_journal:page_{idx}_invalid_summary_decision_count"
+                        )
+                        summary_decision_invalid = True
+                    else:
+                        page_summary_decision_vals.append(int(sdc_val))
+            if len(set(page_summary_decision_vals)) > 1:
+                failures.append(
+                    f"malformed_source:bff_journal:page_{idx}_inconsistent_summary_decision_count"
+                )
+                summary_decision_invalid = True
+            elif page_summary_decision_vals and not summary_decision_invalid:
+                page_summary_decision_count = page_summary_decision_vals[0]
+                summary_decision_count_seen_pages += 1
+                if summary_reported_decision_count is None:
+                    summary_reported_decision_count = page_summary_decision_count
+                elif summary_reported_decision_count != page_summary_decision_count:
+                    failures.append(
+                        "window_drift:bff_journal:summary_decision_count_changed_across_pages"
+                    )
+                if page_summary_total is not None and page_summary_decision_count > page_summary_total:
+                    failures.append(
+                        f"malformed_source:bff_journal:page_{idx}_summary_decision_count_gt_total:"
+                        f"{page_summary_decision_count}>{page_summary_total}"
+                    )
+            elif not summary_decision_invalid:
+                summary_decision_count_missing_pages += 1
+
+            page_by_type_decision_vals: List[int] = []
+            by_type_decision_invalid = False
+            for bt_key in ("by_type", "byType"):
+                if bt_key in summary_map and summary_map.get(bt_key) is not None:
+                    bt_map = summary_map.get(bt_key)
+                    if not isinstance(bt_map, Mapping):
+                        failures.append(
+                            f"malformed_source:bff_journal:page_{idx}_summary_{bt_key}_not_object"
+                        )
+                        by_type_decision_invalid = True
+                    elif "evolution_decision" in bt_map:
+                        btd_val = bt_map.get("evolution_decision")
+                        if btd_val is None or not _is_int(btd_val) or btd_val < 0:
+                            failures.append(
+                                f"malformed_source:bff_journal:page_{idx}_invalid_summary_by_type_decision_count"
+                            )
+                            by_type_decision_invalid = True
+                        else:
+                            page_by_type_decision_vals.append(int(btd_val))
+            if len(set(page_by_type_decision_vals)) > 1:
+                failures.append(
+                    f"malformed_source:bff_journal:page_{idx}_inconsistent_summary_by_type_decision_count"
+                )
+                by_type_decision_invalid = True
+            elif page_by_type_decision_vals and not by_type_decision_invalid:
+                page_bt_dec = page_by_type_decision_vals[0]
+                if page_summary_decision_count is not None and page_bt_dec != page_summary_decision_count:
+                    failures.append(
+                        f"malformed_source:bff_journal:page_{idx}_summary_by_type_decision_count_mismatch:"
+                        f"{page_bt_dec}!={page_summary_decision_count}"
+                    )
+                if summary_reported_by_type_decision_count is None:
+                    summary_reported_by_type_decision_count = page_bt_dec
+                elif summary_reported_by_type_decision_count != page_bt_dec:
+                    failures.append(
+                        "window_drift:bff_journal:summary_by_type_decision_count_changed_across_pages"
+                    )
+
         raw_counts = raw_jdata.get("auto_proposal_counts")
         if isinstance(raw_counts, Mapping):
             jac_found, jac_errs = _extract_explicit_tenants(
@@ -3449,6 +3708,8 @@ def _collect_journal_pages(
                         sid_invalid = True
 
                     entry_type_str = et_vals[0] if et_vals and not et_invalid else ""
+                    if entry_type_str == "evolution_decision":
+                        total_decision_items += 1
                     source_id_str = sid_vals[0] if sid_vals and not sid_invalid else ""
                     canonical_journal_id = (
                         jid_vals[0]
@@ -3610,6 +3871,21 @@ def _collect_journal_pages(
 
     if summary_total_seen_pages > 0 and summary_total_missing_pages > 0:
         failures.append("window_drift:bff_journal:summary_total_items_inconsistent_across_pages")
+    if summary_decision_count_seen_pages > 0 and summary_decision_count_missing_pages > 0:
+        failures.append("window_drift:bff_journal:summary_decision_count_inconsistent_across_pages")
+    if summary_reported_decision_count is not None and total_decision_items != summary_reported_decision_count:
+        failures.append(
+            f"malformed_source:bff_journal:summary_decision_count_mismatch:"
+            f"{total_decision_items}!={summary_reported_decision_count}"
+        )
+    if (
+        summary_reported_by_type_decision_count is not None
+        and total_decision_items != summary_reported_by_type_decision_count
+    ):
+        failures.append(
+            f"malformed_source:bff_journal:summary_by_type_decision_count_mismatch:"
+            f"{total_decision_items}!={summary_reported_by_type_decision_count}"
+        )
     if summary_reported_total is not None:
         if total_raw_items > summary_reported_total:
             failures.append(
@@ -5456,6 +5732,19 @@ def verify_snapshot(
                     failures.append(
                         f"window_drift:{src_label}_program_qualification_conflicting_evaluated_at:{s_pid_win}"
                     )
+                if pq_eval_dts:
+                    p_src_ids, p_qual_ids, _, _ = _extract_program_link_sets(prog)
+                    src_dec_lookup = owner_decisions_by_id if src_label == "owner" else bff_decisions_by_id
+                    for ref_did in sorted(p_qual_ids | p_src_ids):
+                        ref_dec = src_dec_lookup.get(ref_did) or decisions_by_id.get(ref_did)
+                        if not isinstance(ref_dec, Mapping):
+                            continue
+                        dec_created_dt = _parse_rfc3339(ref_dec.get("created_at"))
+                        if dec_created_dt is not None and any(dt < dec_created_dt for dt in pq_eval_dts):
+                            failures.append(
+                                f"window_drift:{src_label}_program_qualification_evaluated_at_before_decision_created:{s_pid_win}"
+                            )
+                            break
 
     for src_label, q_rep, q_row_snaps in (
         ("owner_qualification", owner_qual, owner_qual_row_snapshots),
@@ -5709,7 +5998,7 @@ def verify_snapshot(
     unqualified_decision_ids: Set[str] = set()
     qual_metric_followup_ids: Set[str] = set()
     qual_metric_severity_ids: Set[str] = set()
-    drafted_program_refs: List[Tuple[str, str]] = []
+    drafted_program_refs: List[Tuple[str, str, bool]] = []
     has_unverifiable_qual_row = False
 
     for idx, row in enumerate(qual_rows):
@@ -5776,7 +6065,7 @@ def verify_snapshot(
                 failures.append(f"malformed_qualification_row:{dec_id}:drafted_without_program_id")
                 has_unverifiable_qual_row = True
             elif pid:
-                drafted_program_refs.append((dec_id, pid))
+                drafted_program_refs.append((dec_id, pid, row.get("drafted") is True))
 
         row_metrics = {
             str(row.get(mk)).strip().lower()
@@ -5954,6 +6243,14 @@ def verify_snapshot(
                                     f"qualification_row_mismatch:{src_label}:{s_row_label_id}:real_threshold_signal_passed_without_decision_metric"
                                 )
                                 has_unverifiable_qual_row = True
+                            rts_snap_errs = _check_rts_against_decision_snapshots(
+                                q_row.get("criteria"),
+                                dec_obj,
+                                mismatch_prefix=f"qualification_row_mismatch:{src_label}:{s_row_label_id}",
+                            )
+                            if rts_snap_errs:
+                                failures.extend(rts_snap_errs)
+                                has_unverifiable_qual_row = True
                         if q_rts_passed and (all_row_metrics & DENIED_INCIDENT_METRICS):
                             failures.append(
                                 f"qualification_row_mismatch:{src_label}:{s_row_label_id}:denied_metric_passed_threshold_signal"
@@ -6088,6 +6385,21 @@ def verify_snapshot(
                         if not snap_metrics and not snap_m_errs:
                             failures.append(
                                 f"malformed_metric:{metric_prefix}:threshold_snapshots[{snap_idx}]:missing_metric_name"
+                            )
+                        obs_sig = _extract_snap_scalar_alias(snap_item, ("observed_value", "observedValue"))
+                        if obs_sig[0] == "CONFLICT":
+                            failures.append(
+                                f"malformed_decision:{src_label}:{s_dec_id}:threshold_snapshots[{snap_idx}]:conflicting_observed_value"
+                            )
+                        thr_sig = _extract_snap_scalar_alias(snap_item, ("threshold_value", "thresholdValue"))
+                        if thr_sig[0] == "CONFLICT":
+                            failures.append(
+                                f"malformed_decision:{src_label}:{s_dec_id}:threshold_snapshots[{snap_idx}]:conflicting_threshold_value"
+                            )
+                        comp_sig = _extract_snap_comparator(snap_item)
+                        if comp_sig[0] == "INVALID":
+                            failures.append(
+                                f"malformed_decision:{src_label}:{s_dec_id}:threshold_snapshots[{snap_idx}]:invalid_comparator"
                             )
         _, top_m_errs = _extract_explicit_metrics(
             dec,
@@ -6803,6 +7115,17 @@ def verify_snapshot(
                                             f"program_qualification_mismatch:{src_label}:{_sanitize_identifier(pid)}:{_sanitize_identifier(q_did)}:real_threshold_signal_passed_without_decision_metric"
                                         )
                                         has_program_link_contradiction = True
+                            for q_did in sorted(qual_dec_ids or linked_ids):
+                                dec_obj = src_decisions_by_id.get(q_did) or decisions_by_id.get(q_did)
+                                if dec_obj is not None:
+                                    p_rts_errs = _check_rts_against_decision_snapshots(
+                                        q_crit,
+                                        dec_obj,
+                                        mismatch_prefix=f"program_qualification_mismatch:{src_label}:{_sanitize_identifier(pid)}:{_sanitize_identifier(q_did)}",
+                                    )
+                                    if p_rts_errs:
+                                        failures.extend(p_rts_errs)
+                                        has_program_link_contradiction = True
 
             if norm_origin == "auto_qualified":
                 s_pid = _sanitize_identifier(pid)
@@ -7209,7 +7532,7 @@ def verify_snapshot(
     if bff_programs_raw is not None:
         present_program_maps.append(("bff", bff_programs_by_id))
 
-    for dec_id, pid in drafted_program_refs:
+    for dec_id, pid, row_drafted in drafted_program_refs:
         s_dec_id = _sanitize_identifier(dec_id)
         s_pid = _sanitize_identifier(pid)
         if pid not in programs_by_id:
@@ -7233,7 +7556,22 @@ def verify_snapshot(
                     f"program_link_mismatch:{src_label}:{s_dec_id}:{s_pid}:missing_from_source_decision_ids"
                 )
                 has_program_link_contradiction = True
-            if isinstance(prog.get("qualification"), Mapping):
+
+            raw_origin = prog.get("origin")
+            norm_origin_ref = raw_origin.strip().lower() if isinstance(raw_origin, str) else ""
+            if norm_origin_ref != "auto_qualified":
+                failures.append(
+                    f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:not_auto_qualified"
+                )
+                has_program_link_contradiction = True
+
+            p_qual_obj = prog.get("qualification")
+            if not isinstance(p_qual_obj, Mapping):
+                failures.append(
+                    f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:missing_qualification"
+                )
+                has_program_link_contradiction = True
+            else:
                 if p_qual_ids and p_qual_ids != {dec_id}:
                     sanitized_qids = ",".join(_sanitize_identifier(x) for x in sorted(p_qual_ids))
                     failures.append(
@@ -7245,6 +7583,70 @@ def verify_snapshot(
                         f"program_link_mismatch:{src_label}:{s_dec_id}:{s_pid}:missing_qualification_decision_id"
                     )
                     has_program_link_contradiction = True
+
+                src_qual_rep = (owner_qual if src_label == "owner" else bff_qual) or qual_report
+                rep_eval_dt = (
+                    _parse_rfc3339(str(src_qual_rep.get("evaluated_at") or "").strip())
+                    if isinstance(src_qual_rep, Mapping)
+                    else None
+                )
+                rep_policy_ver = (
+                    str(src_qual_rep.get("policy_version") or "").strip()
+                    if isinstance(src_qual_rep, Mapping)
+                    else ""
+                )
+                src_dec_lookup = owner_decisions_by_id if src_label == "owner" else bff_decisions_by_id
+                dec_obj = src_dec_lookup.get(dec_id) or decisions_by_id.get(dec_id)
+                dec_created_dt = (
+                    _parse_rfc3339(dec_obj.get("created_at"))
+                    if isinstance(dec_obj, Mapping)
+                    else None
+                )
+                pq_eval_present = any(k in p_qual_obj for k in ("evaluated_at", "evaluatedAt"))
+                pq_eval_dts: List[datetime] = []
+                for ev_key in ("evaluated_at", "evaluatedAt"):
+                    raw_ev = p_qual_obj.get(ev_key)
+                    if isinstance(raw_ev, str) and raw_ev.strip():
+                        parsed_ev = _parse_rfc3339(raw_ev)
+                        if parsed_ev is not None:
+                            pq_eval_dts.append(parsed_ev)
+                pq_policy_ver, _, pq_pol_present = _extract_string_alias_field(
+                    p_qual_obj,
+                    ("policy_version", "policyVersion"),
+                    prefix=f"{src_label}:{s_pid}:qualification",
+                )
+                if pq_eval_dts:
+                    if dec_created_dt is not None and any(dt < dec_created_dt for dt in pq_eval_dts):
+                        failures.append(
+                            f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:evaluated_at_before_decision_created"
+                        )
+                        has_program_link_contradiction = True
+                    if rep_eval_dt is not None and any(dt > rep_eval_dt for dt in pq_eval_dts):
+                        failures.append(
+                            f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:evaluated_at_after_report"
+                        )
+                        has_program_link_contradiction = True
+                if row_drafted:
+                    if not pq_eval_present:
+                        failures.append(
+                            f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:drafted_missing_evaluated_at"
+                        )
+                        has_program_link_contradiction = True
+                    elif pq_eval_dts and rep_eval_dt is not None and any(dt != rep_eval_dt for dt in pq_eval_dts):
+                        failures.append(
+                            f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:drafted_evaluated_at_mismatch"
+                        )
+                        has_program_link_contradiction = True
+                    if not pq_pol_present:
+                        failures.append(
+                            f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:drafted_missing_policy_version"
+                        )
+                        has_program_link_contradiction = True
+                    elif pq_policy_ver is not None and rep_policy_ver and pq_policy_ver != rep_policy_ver:
+                        failures.append(
+                            f"program_qualification_mismatch:{src_label}:{s_dec_id}:{s_pid}:drafted_policy_version_mismatch"
+                        )
+                        has_program_link_contradiction = True
 
     if unqualified_links:
         failures.append(f"forbidden_program_link:unqualified:{len(unqualified_links)}")

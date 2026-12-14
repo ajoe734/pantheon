@@ -246,7 +246,11 @@ def _positive_snapshot() -> Dict[str, Any]:
         "origin": "auto_qualified",
         "created_at": EVAL_AT_STR,
         "source_decision_ids": ["dec-qual-1"],
-        "qualification": {"decision_id": "dec-qual-1"},
+        "qualification": {
+            "decision_id": "dec-qual-1",
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+        },
     }
     p2 = {
         "program_id": "prog-manual-2",
@@ -348,7 +352,7 @@ def _positive_snapshot() -> Dict[str, Any]:
                 "summary": {
                     "total_items": 0,
                     "returned_items": 0,
-                    "decision_count": 8,
+                    "decision_count": 0,
                 },
                 "auto_proposal_counts": {
                     "threshold": 2,
@@ -1048,8 +1052,14 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
         page["data"]["evaluated_at"] = live_eval
     for page in snap["owner_qualification_pages"]:
         page["evaluated_at"] = live_eval
+    for prog in snap["owner_programs"]:
+        if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
+            prog["qualification"]["evaluated_at"] = live_eval
     for page in snap["bff_programs_pages"]:
         page["meta"]["snapshot_at"] = live_now
+        for prog in page.get("items") or []:
+            if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
+                prog["qualification"]["evaluated_at"] = live_eval
     for page in snap["postmortem_drafts_pages"]:
         page["meta"]["snapshot_at"] = live_now
     seen_requests: List[Tuple[str, str]] = []
@@ -1224,7 +1234,11 @@ def _build_4page_programs_via_router_slice() -> List[Dict[str, Any]]:
             "origin": "auto_qualified",
             "created_at": EVAL_AT_STR,
             "source_decision_ids": ["dec-qual-1"],
-            "qualification": {"decision_id": "dec-qual-1"},
+            "qualification": {
+                "decision_id": "dec-qual-1",
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": EVAL_AT_STR,
+            },
         },
         {
             "program_id": "prog-bad-2",
@@ -1583,7 +1597,11 @@ def test_round3_finding1_unverified_terminal_page_and_http_request_provenance(tm
             "origin": "auto_qualified",
             "created_at": EVAL_AT_STR,
             "source_decision_ids": ["dec-qual-1"],
-            "qualification": {"decision_id": "dec-qual-1"},
+            "qualification": {
+                "decision_id": "dec-qual-1",
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": EVAL_AT_STR,
+            },
         },
         *[
             {
@@ -1665,6 +1683,9 @@ def test_round3_finding1_unverified_terminal_page_and_http_request_provenance(tm
     clean_4_http_live = copy.deepcopy(clean_4_pages)
     for p in clean_4_http_live:
         p["meta"]["snapshot_at"] = live_now
+        for prog in p.get("items") or []:
+            if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
+                prog["qualification"]["evaluated_at"] = live_eval
 
     def _requester(kind: str, path: str) -> Any:
         assert kind == "bff"
@@ -1860,6 +1881,11 @@ def _make_live_http_requester(
     live_eval = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
 
     live_snap = copy.deepcopy(dict(snap))
+    orig_eval_at = None
+    if live_snap.get("owner_qualification_pages"):
+        orig_eval_at = live_snap["owner_qualification_pages"][0].get("evaluated_at")
+    elif live_snap.get("bff_qualification_pages"):
+        orig_eval_at = (live_snap["bff_qualification_pages"][0].get("data") or {}).get("evaluated_at")
     live_snap["captured_at"] = live_now
     live_snap["bff_journal"]["meta"]["snapshot_at"] = live_now
     for page in live_snap["bff_decisions_pages"]:
@@ -1869,8 +1895,24 @@ def _make_live_http_requester(
         page["data"]["evaluated_at"] = live_eval
     for page in live_snap["owner_qualification_pages"]:
         page["evaluated_at"] = live_eval
+    for prog in live_snap.get("owner_programs") or []:
+        if (
+            orig_eval_at
+            and isinstance(prog, dict)
+            and isinstance(prog.get("qualification"), dict)
+            and prog["qualification"].get("evaluated_at") == orig_eval_at
+        ):
+            prog["qualification"]["evaluated_at"] = live_eval
     for page in live_snap["bff_programs_pages"]:
         page["meta"]["snapshot_at"] = live_now
+        for prog in page.get("items") or []:
+            if (
+                orig_eval_at
+                and isinstance(prog, dict)
+                and isinstance(prog.get("qualification"), dict)
+                and prog["qualification"].get("evaluated_at") == orig_eval_at
+            ):
+                prog["qualification"]["evaluated_at"] = live_eval
     for page in live_snap["postmortem_drafts_pages"]:
         page["meta"]["snapshot_at"] = live_now
 
@@ -2553,6 +2595,7 @@ def test_round6_finding1_journal_embedded_sources_tenant_mismatch(tmp_path: Path
     snap_same_dec["bff_journal"]["data"]["items"] = [same_item]
     snap_same_dec["bff_journal"]["data"]["summary"]["total_items"] = 1
     snap_same_dec["bff_journal"]["data"]["summary"]["returned_items"] = 1
+    snap_same_dec["bff_journal"]["data"]["summary"]["decision_count"] = 1
     snap_same_dec["bff_journal"]["page_info"]["total"] = 1
     rc_sd, out_sd = _run_cli_snapshot(tmp_path, "r6_f1_same_journal_dec", snap_same_dec)
     assert rc_sd == 0, out_sd["failures"]
@@ -2913,8 +2956,14 @@ def test_round7_finding1_rejects_duplicate_program_id_across_pages_and_preserves
     for p in http_snap["bff_qualification_pages"]:
         p["meta"]["snapshot_at"] = live_now
         p["data"]["evaluated_at"] = live_eval
+    for prog in http_snap.get("owner_programs") or []:
+        if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
+            prog["qualification"]["evaluated_at"] = live_eval
     for p in http_snap["bff_programs_pages"]:
         p["meta"]["snapshot_at"] = live_now
+        for prog in p.get("items") or []:
+            if isinstance(prog.get("qualification"), dict) and prog["qualification"].get("evaluated_at") == EVAL_AT_STR:
+                prog["qualification"]["evaluated_at"] = live_eval
     for p in http_snap["postmortem_drafts_pages"]:
         p["meta"]["snapshot_at"] = live_now
 
@@ -3951,7 +4000,7 @@ def test_round9_finding3_journal_pagination_completeness_and_embedded_timestamps
             "data": {
                 "id": "management_evolution_journal",
                 "items": copy.deepcopy(j_items[:4]),
-                "summary": {"decision_count": 8},
+                "summary": {"decision_count": 5},
                 "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
             },
             "page_info": {"next_page_token": "4", "total": 5, "page_size": 4},
@@ -3961,7 +4010,7 @@ def test_round9_finding3_journal_pagination_completeness_and_embedded_timestamps
             "data": {
                 "id": "management_evolution_journal",
                 "items": copy.deepcopy(j_items[4:]),
-                "summary": {"decision_count": 8},
+                "summary": {"decision_count": 5},
                 "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
             },
             "page_info": {"next_page_token": None, "total": 5, "page_size": 4},
@@ -4153,7 +4202,7 @@ def test_round10_finding1_journal_summary_totals_and_returned_items(tmp_path: Pa
             "data": {
                 "id": "management_evolution_journal",
                 "items": copy.deepcopy(j_items[:4]),
-                "summary": {"total_items": 5, "returned_items": 4, "decision_count": 8},
+                "summary": {"total_items": 5, "returned_items": 4, "decision_count": 5},
                 "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
             },
             "page_info": {"next_page_token": "4", "total": 5, "page_size": 4},
@@ -4163,7 +4212,7 @@ def test_round10_finding1_journal_summary_totals_and_returned_items(tmp_path: Pa
             "data": {
                 "id": "management_evolution_journal",
                 "items": copy.deepcopy(j_items[4:]),
-                "summary": {"total_items": 5, "returned_items": 1, "decision_count": 8},
+                "summary": {"total_items": 5, "returned_items": 1, "decision_count": 5},
                 "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
             },
             "page_info": {"next_page_token": None, "total": 5, "page_size": 4},
@@ -4673,7 +4722,7 @@ def test_round11_finding2_journal_embedded_decision_evidence_and_cross_check(tmp
         snap["bff_journal"]["data"]["summary"] = {
             "total_items": 1,
             "returned_items": 1,
-            "decision_count": 8,
+            "decision_count": 1,
         }
         snap["bff_journal"]["page_info"] = {
             "total": 1,
@@ -4804,7 +4853,7 @@ def test_round11_finding3_journal_termination_proof_and_meta_offset_checks(tmp_p
         assert it is not None
         j_items_4.append(_management_prune_camel_aliases(it))
     snap_3a["bff_journal"]["data"]["items"] = copy.deepcopy(j_items_4)
-    snap_3a["bff_journal"]["data"]["summary"] = {"returned_items": 4, "decision_count": 8}
+    snap_3a["bff_journal"]["data"]["summary"] = {"returned_items": 4, "decision_count": 4}
     snap_3a["bff_journal"].pop("page_info", None)
 
     rc_3a, out_3a = _run_cli_snapshot(tmp_path, "r11_f3_journal_no_termination_proof", snap_3a)
@@ -4857,7 +4906,7 @@ def test_round11_finding3_journal_termination_proof_and_meta_offset_checks(tmp_p
     snap_3c["bff_journal"]["data"]["summary"] = {
         "total_items": 4,
         "returned_items": 4,
-        "decision_count": 8,
+        "decision_count": 4,
     }
     snap_3c["bff_journal"]["page_info"] = {
         "total": 4,
@@ -4876,7 +4925,7 @@ def test_round11_finding3_journal_termination_proof_and_meta_offset_checks(tmp_p
     snap_3c_http["bff_journal"]["data"]["summary"] = {
         "total_items": 4,
         "returned_items": 4,
-        "decision_count": 8,
+        "decision_count": 4,
     }
     snap_3c_http["bff_journal"]["page_info"] = {
         "total": 4,
@@ -5075,7 +5124,7 @@ def test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestam
     ok_crit_http = _criteria(failing=None)
     ok_crit_http[3]["observed"] = dict(live_fresh_obs)
     for prog in (snap_1e_http["owner_programs"][0], snap_1e_http["bff_programs_pages"][0]["items"][0]):
-        prog["qualification"]["evaluated_at"] = live_eval_str
+        prog["qualification"]["evaluated_at"] = EVAL_AT_STR
         prog["qualification"]["criteria"] = copy.deepcopy(ok_crit_http)
 
     http_1e = verifier.verify_http(
@@ -5470,7 +5519,7 @@ def test_round13_finding1_missing_or_null_threshold_snapshots_fail_closed(tmp_pa
     snap_1c_iii["bff_journal"]["data"]["summary"] = {
         "total_items": 1,
         "returned_items": 1,
-        "decision_count": 8,
+        "decision_count": 1,
     }
     snap_1c_iii["bff_journal"]["page_info"] = {
         "total": 1,
@@ -6912,15 +6961,26 @@ def test_round16_finding1_program_revision_and_qualification_provenance(tmp_path
     _assert_pass("r16_f1_pos_aligned", _with_prog1())
 
     # 1b: Positive historical replay: older sweep evaluated_at + policy_version on BOTH owner & BFF
-    # must pass (not forced equal to latest sweep report).
-    replay_qual = _formal_qual(
-        evaluated_at="2025-12-14T01:59:00Z",
-        policy_version="2025-11-01.0",
+    # must pass when row drafted=False, pages drafted=0, and evaluated_at >= dec-qual-1.created_at.
+    replay_snap = _with_prog1(
+        owner_rev=2,
+        owner_qual=_formal_qual(evaluated_at="2025-12-14T01:59:00Z", policy_version="2025-11-01.0"),
+        bff_rev=2,
+        bff_qual=_formal_qual(evaluated_at="2025-12-14T01:59:00Z", policy_version="2025-11-01.0"),
     )
-    _assert_pass(
-        "r16_f1_pos_historical_replay",
-        _with_prog1(owner_rev=2, owner_qual=replay_qual, bff_rev=2, bff_qual=replay_qual),
-    )
+    replay_snap["owner_decisions"][0]["created_at"] = "2025-12-14T01:55:00Z"
+    replay_snap["owner_decisions"][0]["updated_at"] = "2025-12-14T01:55:00Z"
+    replay_snap["bff_decisions_pages"][0]["items"][0]["created_at"] = "2025-12-14T01:55:00Z"
+    replay_snap["bff_decisions_pages"][0]["items"][0]["updated_at"] = "2025-12-14T01:55:00Z"
+    replay_snap["owner_programs"][0]["created_at"] = "2025-12-14T01:59:00Z"
+    replay_snap["bff_programs_pages"][0]["items"][0]["created_at"] = "2025-12-14T01:59:00Z"
+    replay_snap["owner_qualification_pages"][0]["items"][0]["drafted"] = False
+    replay_snap["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = False
+    for qp in replay_snap["owner_qualification_pages"]:
+        qp["drafted"] = 0
+    for qp in replay_snap["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 0
+    _assert_pass("r16_f1_pos_historical_replay", replay_snap)
 
     # 1c: Exact Codex repros: single-side BFF tampering on evaluated_at, revision, policy_version, target_id
     _assert_fail(
@@ -7078,7 +7138,7 @@ def test_round16_finding3_journal_display_fields_and_counts_tenant(tmp_path: Pat
         snap["bff_journal"]["data"]["summary"] = {
             "total_items": 1,
             "returned_items": 1,
-            "decision_count": 8,
+            "decision_count": 1,
         }
         snap["bff_journal"]["page_info"] = {
             "total": 1,
@@ -7197,3 +7257,614 @@ def test_round16_finding3_journal_display_fields_and_counts_tenant(tmp_path: Pat
     )
     assert http_sec["passed"] is False
     assert "secret-r16-journal" not in json.dumps(http_sec)
+
+
+# ---------------------------------------------------------------------------
+# 23. Review-round-17 regression checks (Findings 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_round17_finding1_drafted_program_provenance_and_historical_replay(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import (
+        evolution_journal_decision_item,
+        evolution_journal_summary,
+    )
+
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _base_r17_f1(
+        *,
+        row_drafted: bool = True,
+        prog_origin: str = "auto_qualified",
+        prog_qual: Optional[Dict[str, Any]] = None,
+        include_qual: bool = True,
+        dec_created_at: str = DEC_CREATED_STR,
+        prog_created_at: str = EVAL_AT_STR,
+    ) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        snap["owner_decisions"][0]["created_at"] = dec_created_at
+        snap["owner_decisions"][0]["updated_at"] = dec_created_at
+        snap["bff_decisions_pages"][0]["items"][0]["created_at"] = dec_created_at
+        snap["bff_decisions_pages"][0]["items"][0]["updated_at"] = dec_created_at
+
+        j_item = evolution_journal_decision_item(copy.deepcopy(snap["owner_decisions"][-1]))
+        assert j_item is not None
+        j_item["subject_class"] = "strategy"
+        snap["bff_journal"]["data"]["items"] = [j_item]
+        j_sum = evolution_journal_summary([j_item], 1)
+        snap["bff_journal"]["data"]["summary"] = {
+            "total_items": j_sum["total_items"],
+            "returned_items": j_sum["returned_items"],
+            "decision_count": j_sum["decision_count"],
+            "by_type": j_sum["by_type"],
+        }
+        snap["bff_journal"]["page_info"] = {
+            "total": 1,
+            "page_size": 4,
+            "next_page_token": None,
+        }
+
+        snap["owner_qualification_pages"][0]["items"][0]["drafted"] = row_drafted
+        snap["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = row_drafted
+        drafted_count = 1 if row_drafted else 0
+        for qp in snap["owner_qualification_pages"]:
+            qp["drafted"] = drafted_count
+        for qp in snap["bff_qualification_pages"]:
+            qp["data"]["drafted"] = drafted_count
+
+        formal_qual = (
+            dict(prog_qual)
+            if prog_qual is not None
+            else {
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": EVAL_AT_STR,
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": _criteria(failing=None),
+            }
+        )
+        for prog in (snap["owner_programs"][0], snap["bff_programs_pages"][0]["items"][0]):
+            prog["origin"] = prog_origin
+            prog["created_at"] = prog_created_at
+            if include_qual:
+                prog["qualification"] = copy.deepcopy(formal_qual)
+            else:
+                prog.pop("qualification", None)
+        return snap
+
+    def _assert_fail_all(label: str, snap: Dict[str, Any], expected_substr: str) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_substr in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            res_http = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert res_http["passed"] is False, (label, evo_url)
+            assert any(expected_substr in f for f in res_http["failures"]), (label, evo_url, res_http["failures"])
+            _assert_links_unverifiable(res_http)
+
+    # 1a: Exact Codex repro - drafted=True, evaluated_at=2025-12-14T01:59:00Z (before dec created_at & != sweep)
+    _assert_fail_all(
+        "r17_f1_drafted_pre_decision_eval_at",
+        _base_r17_f1(
+            row_drafted=True,
+            prog_qual={
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": "2025-12-14T01:59:00Z",
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": _criteria(failing=None),
+            },
+        ),
+        "drafted_evaluated_at_mismatch",
+    )
+
+    # 1b: drafted=True, evaluated_at after decision created_at but != current report evaluated_at
+    _assert_fail_all(
+        "r17_f1_drafted_stale_post_decision_eval_at",
+        _base_r17_f1(
+            row_drafted=True,
+            prog_qual={
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": "2026-12-14T01:57:00Z",
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": _criteria(failing=None),
+            },
+        ),
+        "drafted_evaluated_at_mismatch",
+    )
+
+    # 1c: Exact Codex repro - drafted=True, policy_version=2025-11-01.0 (!= report policy_version)
+    _assert_fail_all(
+        "r17_f1_drafted_wrong_policy_version",
+        _base_r17_f1(
+            row_drafted=True,
+            prog_qual={
+                "policy_version": "2025-11-01.0",
+                "evaluated_at": EVAL_AT_STR,
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": _criteria(failing=None),
+            },
+        ),
+        "drafted_policy_version_mismatch",
+    )
+
+    # 1d: Exact Codex repro - drafted=True, origin=manual with qualification deleted
+    _assert_fail_all(
+        "r17_f1_drafted_manual_no_qual",
+        _base_r17_f1(row_drafted=True, prog_origin="manual", include_qual=False),
+        "not_auto_qualified",
+    )
+
+    # 1e: Replayed row (drafted=False) with origin=manual or evaluated_at < decision.created_at must still fail
+    _assert_fail_all(
+        "r17_f1_replay_manual_no_qual",
+        _base_r17_f1(row_drafted=False, prog_origin="manual", include_qual=False),
+        "not_auto_qualified",
+    )
+    _assert_fail_all(
+        "r17_f1_replay_eval_before_dec_created",
+        _base_r17_f1(
+            row_drafted=False,
+            dec_created_at="2026-12-14T01:55:00Z",
+            prog_qual={
+                "policy_version": "2025-11-01.0",
+                "evaluated_at": "2025-12-14T01:59:00Z",
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": _criteria(failing=None),
+            },
+        ),
+        "evaluated_at_before_decision_created",
+    )
+
+    # 1f: Positive historical replay companion (drafted=False, pages drafted=0, dec created before replay)
+    snap_replay_pos = _base_r17_f1(
+        row_drafted=False,
+        dec_created_at="2025-12-14T01:55:00Z",
+        prog_created_at="2025-12-14T01:59:00Z",
+        prog_qual={
+            "policy_version": "2025-11-01.0",
+            "evaluated_at": "2025-12-14T01:59:00Z",
+            "decision_id": "dec-qual-1",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "criteria": _criteria(failing=None),
+        },
+    )
+    rc_rp, out_rp = _run_cli_snapshot(tmp_path, "r17_f1_pos_replay", snap_replay_pos)
+    assert rc_rp == 0, out_rp["failures"]
+    assert out_rp["passed"] is True
+    assert out_rp["qualification_recount"]["drafted"] == 0
+    assert out_rp["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    for evo_url, pm_url in (
+        ("http://evolution.local", "http://postmortems.local"),
+        (None, None),
+    ):
+        http_rp = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_replay_pos),
+            clock=fixed_clock,
+        )
+        assert http_rp["passed"] is True, (evo_url, http_rp["failures"])
+        assert http_rp["qualification_recount"]["drafted"] == 0
+        assert http_rp["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round17_finding2_threshold_snapshot_values_and_comparator(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import (
+        evolution_journal_decision_item,
+        evolution_journal_summary,
+    )
+
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _base_r17_f2(*, include_rts_evidence: bool = True) -> Dict[str, Any]:
+        snap = _positive_snapshot()
+        if include_rts_evidence:
+            obs = {
+                "signal_type": "performance_degradation",
+                "metric_name": "rolling_drawdown_multiple",
+                "observed_value": 1.5,
+            }
+            thr = {"comparator": "gte", "threshold_value": 1.0}
+            snap["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = dict(obs)
+            snap["owner_qualification_pages"][0]["items"][0]["criteria"][0]["threshold"] = dict(thr)
+            snap["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = dict(obs)
+            snap["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["threshold"] = dict(thr)
+            prog_crit = _criteria(failing=None)
+            prog_crit[0]["observed"] = dict(obs)
+            prog_crit[0]["threshold"] = dict(thr)
+        else:
+            prog_crit = _criteria(failing=None)
+        for prog in (snap["owner_programs"][0], snap["bff_programs_pages"][0]["items"][0]):
+            prog["qualification"] = {
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": EVAL_AT_STR,
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": copy.deepcopy(prog_crit),
+            }
+        j_item = evolution_journal_decision_item(copy.deepcopy(snap["owner_decisions"][-1]))
+        assert j_item is not None
+        j_item["subject_class"] = "strategy"
+        snap["bff_journal"]["data"]["items"] = [j_item]
+        j_sum = evolution_journal_summary([j_item], 1)
+        snap["bff_journal"]["data"]["summary"] = {
+            "total_items": j_sum["total_items"],
+            "returned_items": j_sum["returned_items"],
+            "decision_count": j_sum["decision_count"],
+        }
+        snap["bff_journal"]["page_info"] = {"total": 1, "page_size": 4, "next_page_token": None}
+        return snap
+
+    def _assert_fail(
+        label: str,
+        snap: Dict[str, Any],
+        expected_cli: str,
+        expected_bff_only: Optional[str] = None,
+    ) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_cli in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        http_both = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap),
+            clock=fixed_clock,
+        )
+        assert http_both["passed"] is False, label
+        assert any(expected_cli in f for f in http_both["failures"]), (label, http_both["failures"])
+        _assert_links_unverifiable(http_both)
+
+        if expected_bff_only is not None:
+            http_bff = verifier.verify_http(
+                bff_url="http://bff.local",
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert http_bff["passed"] is False, label
+            assert any(expected_bff_only in f for f in http_bff["failures"]), (label, http_bff["failures"])
+            _assert_links_unverifiable(http_bff)
+
+    # 2a: Exact Codex repro - BFF-only observed_value=0.01 (gte 1.0) while owner & report observed=1.5
+    snap_2a = _base_r17_f2(include_rts_evidence=True)
+    snap_2a["bff_decisions_pages"][0]["items"][0]["threshold_snapshots"][0]["observed_value"] = 0.01
+    _assert_fail(
+        "r17_f2_bff_observed_001_with_report_obs",
+        snap_2a,
+        "owner_bff_mismatch:decisions:field_differs:dec-qual-1",
+        expected_bff_only="real_threshold_signal_snapshot_mismatch",
+    )
+
+    # Also fail BFF-only HTTP when report criteria[0] omits observed/threshold (non-breaching 0.01 >= 1.0)
+    snap_2a_no_obs = _base_r17_f2(include_rts_evidence=False)
+    snap_2a_no_obs["bff_decisions_pages"][0]["items"][0]["threshold_snapshots"][0]["observed_value"] = 0.01
+    _assert_fail(
+        "r17_f2_bff_observed_001_no_report_obs",
+        snap_2a_no_obs,
+        "owner_bff_mismatch:decisions:field_differs:dec-qual-1",
+        expected_bff_only="real_threshold_signal_not_breached",
+    )
+
+    # 2b: BFF-only threshold_value=2.0 and BFF-only comparator=lte
+    snap_2b_thr = _base_r17_f2(include_rts_evidence=True)
+    snap_2b_thr["bff_decisions_pages"][0]["items"][0]["threshold_snapshots"][0]["threshold_value"] = 2.0
+    _assert_fail(
+        "r17_f2_bff_threshold_value_2",
+        snap_2b_thr,
+        "owner_bff_mismatch:decisions:field_differs:dec-qual-1",
+        expected_bff_only="real_threshold_signal_snapshot_mismatch",
+    )
+    snap_2b_cmp = _base_r17_f2(include_rts_evidence=True)
+    snap_2b_cmp["bff_decisions_pages"][0]["items"][0]["threshold_snapshots"][0]["comparator"] = "lte"
+    _assert_fail(
+        "r17_f2_bff_comparator_lte",
+        snap_2b_cmp,
+        "owner_bff_mismatch:decisions:field_differs:dec-qual-1",
+        expected_bff_only="real_threshold_signal_snapshot_mismatch",
+    )
+
+    # 2c: Exact Codex repro - owner appends same-ID decision with different observed_value=0.01
+    snap_2c = _base_r17_f2(include_rts_evidence=True)
+    dup_bad = copy.deepcopy(snap_2c["owner_decisions"][0])
+    dup_bad["threshold_snapshots"][0]["observed_value"] = 0.01
+    snap_2c["owner_decisions"].append(dup_bad)
+    _assert_fail(
+        "r17_f2_owner_conflicting_dup_observed",
+        snap_2c,
+        "conflicting_duplicate_decision:owner:dec-qual-1",
+    )
+
+    # 2d: Journal embedded decision mutating observed_value / threshold_value / comparator
+    for field, bad_val in (
+        ("observed_value", 0.01),
+        ("threshold_value", 2.0),
+        ("comparator", "lte"),
+    ):
+        snap_2d = _base_r17_f2(include_rts_evidence=True)
+        snap_2d["bff_journal"]["data"]["items"][0]["decision"]["threshold_snapshots"][0][field] = bad_val
+        _assert_fail(
+            f"r17_f2_journal_{field}",
+            snap_2d,
+            "journal_decision_mismatch:owner:decision:dec-approved-8:threshold_snapshots_differ",
+            expected_bff_only="journal_decision_mismatch:bff:decision:dec-approved-8:threshold_snapshots_differ",
+        )
+
+    # 2e: Positive companion - identical duplicate dec-qual-1 deduplicates cleanly
+    snap_2e = _base_r17_f2(include_rts_evidence=True)
+    snap_2e["owner_decisions"].append(copy.deepcopy(snap_2e["owner_decisions"][0]))
+    rc_pos, out_pos = _run_cli_snapshot(tmp_path, "r17_f2_pos_identical_dup", snap_2e)
+    assert rc_pos == 0, out_pos["failures"]
+    assert out_pos["passed"] is True
+    assert out_pos["decisions"]["duplicates_removed"] == 1
+    assert out_pos["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    http_pos = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_fixed_clock_snapshot_requester(snap_2e),
+        clock=fixed_clock,
+    )
+    assert http_pos["passed"] is True, http_pos["failures"]
+    assert http_pos["decisions"]["duplicates_removed"] == 1
+    assert http_pos["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round17_finding3_journal_summary_decision_count(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import (
+        evolution_journal_decision_item,
+        evolution_journal_summary,
+    )
+
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    def _assert_fail_all(label: str, snap: Dict[str, Any], expected_substr: str) -> None:
+        rc, out_cli = _run_cli_snapshot(tmp_path, label, snap)
+        assert rc == 1, label
+        assert out_cli["passed"] is False, label
+        assert any(expected_substr in f for f in out_cli["failures"]), (label, out_cli["failures"])
+        _assert_links_unverifiable(out_cli)
+
+        for evo_url, pm_url in (
+            ("http://evolution.local", "http://postmortems.local"),
+            (None, None),
+        ):
+            res_http = verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url=evo_url,
+                postmortems_url=pm_url,
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap),
+                clock=fixed_clock,
+            )
+            assert res_http["passed"] is False, (label, evo_url)
+            assert any(expected_substr in f for f in res_http["failures"]), (label, evo_url, res_http["failures"])
+            _assert_links_unverifiable(res_http)
+
+    # 3a: Exact Codex repro - 1 history decision item yet summary.decision_count=8
+    snap_3a = _positive_snapshot()
+    j_item_8 = evolution_journal_decision_item(copy.deepcopy(snap_3a["owner_decisions"][-1]))
+    assert j_item_8 is not None
+    j_item_8["subject_class"] = "strategy"
+    snap_3a["bff_journal"]["data"]["items"] = [j_item_8]
+    snap_3a["bff_journal"]["data"]["summary"] = {
+        "total_items": 1,
+        "returned_items": 1,
+        "decision_count": 8,
+    }
+    snap_3a["bff_journal"]["page_info"] = {"total": 1, "page_size": 4, "next_page_token": None}
+    _assert_fail_all(
+        "r17_f3_one_item_decision_count_8",
+        snap_3a,
+        "malformed_source:bff_journal:summary_decision_count_mismatch:1!=8",
+    )
+
+    # 3b: Exact Codex repro - empty Journal page reporting decision_count=1
+    snap_3b = _positive_snapshot()
+    snap_3b["bff_journal"]["data"]["summary"] = {
+        "total_items": 0,
+        "returned_items": 0,
+        "decision_count": 1,
+    }
+    _assert_fail_all(
+        "r17_f3_empty_page_decision_count_1",
+        snap_3b,
+        "summary_decision_count_gt_total:1>0",
+    )
+
+    # 3c: Multi-page Journal cross-page decision_count drift (5 vs 4)
+    base_snap = _positive_snapshot()
+    j_items_5 = []
+    for d in base_snap["owner_decisions"][:5]:
+        it = evolution_journal_decision_item(copy.deepcopy(d))
+        assert it is not None
+        j_items_5.append(it)
+    snap_3c = copy.deepcopy(base_snap)
+    snap_3c.pop("bff_journal", None)
+    snap_3c["bff_journal_pages"] = [
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(j_items_5[:4]),
+                "summary": {"total_items": 5, "returned_items": 4, "decision_count": 5},
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": "4", "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(j_items_5[4:]),
+                "summary": {"total_items": 5, "returned_items": 1, "decision_count": 4},
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": None, "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+    ]
+
+    def _page_req(pages: List[Dict[str, Any]]) -> Any:
+        base_req = _make_fixed_clock_snapshot_requester(base_snap)
+
+        def _req(kind: str, path: str) -> Any:
+            parsed = urlparse(path)
+            if kind == "bff" and parsed.path == "/bff/management/evolution-journal":
+                qs = parse_qs(parsed.query)
+                idx = 1 if qs.get("page_token", [None])[0] in ("2", "4") else 0
+                return copy.deepcopy(pages[idx])
+            return base_req(kind, path)
+
+        return _req
+
+    rc_3c, out_3c = _run_cli_snapshot(tmp_path, "r17_f3_cross_page_drift", snap_3c)
+    assert rc_3c == 1
+    assert out_3c["passed"] is False
+    assert "window_drift:bff_journal:summary_decision_count_changed_across_pages" in out_3c["failures"]
+    _assert_links_unverifiable(out_3c)
+
+    http_3c = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_page_req(snap_3c["bff_journal_pages"]),
+        clock=fixed_clock,
+    )
+    assert http_3c["passed"] is False
+    assert "window_drift:bff_journal:summary_decision_count_changed_across_pages" in http_3c["failures"]
+    _assert_links_unverifiable(http_3c)
+
+    # 3d: Invalid summary.decision_count (bool True, negative -1, and conflicting by_type)
+    for label, bad_summary, expected in (
+        ("bool_true", {"total_items": 1, "returned_items": 1, "decision_count": True}, "invalid_summary_decision_count"),
+        ("negative", {"total_items": 1, "returned_items": 1, "decision_count": -1}, "invalid_summary_decision_count"),
+        (
+            "by_type_mismatch",
+            {"total_items": 1, "returned_items": 1, "decision_count": 1, "by_type": {"evolution_decision": 2}},
+            "summary_by_type_decision_count_mismatch",
+        ),
+    ):
+        snap_3d = copy.deepcopy(snap_3a)
+        snap_3d["bff_journal"]["data"]["summary"] = bad_summary
+        _assert_fail_all(f"r17_f3_{label}", snap_3d, expected)
+
+    # 3e: Positive multi-page mixed Journal (4 evolution_decision + 1 postmortem across 2 pages;
+    # summary.total_items=5, decision_count=4, independent of global auto_proposal_counts.total=7)
+    j_decs_4 = []
+    for d in base_snap["owner_decisions"][:4]:
+        jd = evolution_journal_decision_item(copy.deepcopy(d))
+        assert jd is not None
+        j_decs_4.append(jd)
+    j_pm = {
+        "journal_id": "postmortem:pm-pub-r17",
+        "entry_type": "postmortem",
+        "source_id": "pm-pub-r17",
+        "status": "published",
+        "occurred_at": DEC_CREATED_STR,
+        "postmortem": {"postmortem_id": "pm-pub-r17", "tenant_id": TENANT, "status": "published"},
+    }
+    mixed_all = [*j_decs_4, j_pm]
+    mixed_sum = evolution_journal_summary(mixed_all, len(mixed_all))
+    assert mixed_sum["total_items"] == 5
+    assert mixed_sum["decision_count"] == 4
+    mixed_pages = [
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(mixed_all[:4]),
+                "summary": {
+                    "total_items": mixed_sum["total_items"],
+                    "returned_items": 4,
+                    "decision_count": mixed_sum["decision_count"],
+                    "by_type": mixed_sum["by_type"],
+                },
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": "4", "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(mixed_all[4:]),
+                "summary": {
+                    "total_items": mixed_sum["total_items"],
+                    "returned_items": 1,
+                    "decision_count": mixed_sum["decision_count"],
+                    "by_type": mixed_sum["by_type"],
+                },
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": None, "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+    ]
+    snap_3e = copy.deepcopy(base_snap)
+    snap_3e.pop("bff_journal", None)
+    snap_3e["bff_journal_pages"] = copy.deepcopy(mixed_pages)
+    rc_3e, out_3e = _run_cli_snapshot(tmp_path, "r17_f3_pos_mixed_multipage", snap_3e)
+    assert rc_3e == 0, out_3e["failures"]
+    assert out_3e["passed"] is True
+    assert out_3e["journal_recount"]["recounted"]["total"] == 7
+    assert out_3e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    for evo_url, pm_url in (
+        ("http://evolution.local", "http://postmortems.local"),
+        (None, None),
+    ):
+        http_3e = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_page_req(mixed_pages),
+            clock=fixed_clock,
+        )
+        assert http_3e["passed"] is True, (evo_url, http_3e["failures"])
+        assert http_3e["journal_recount"]["recounted"]["total"] == 7
+        assert http_3e["forbidden_program_links"]["zero_forbidden_links_verified"] is True

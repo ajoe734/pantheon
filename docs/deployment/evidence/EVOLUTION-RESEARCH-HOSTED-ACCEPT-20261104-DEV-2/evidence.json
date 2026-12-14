@@ -11,8 +11,8 @@
   "reviewer": "Codex",
   "base_sha": "e97d539ebce501621c89a600424446613e1ce3f8",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "0c9359fb1bac8afa1701717a1a5be5cb5099236b",
-    "scripts/test_verify_evolution_owner_recount.py": "bb83b2fd86e16872146ee3e54261e87a6262efea"
+    "scripts/verify_evolution_owner_recount.py": "8138b4731bd5d7c123ea9e87960d2e627027447c",
+    "scripts/test_verify_evolution_owner_recount.py": "fa04983fdc19442eb63acaaa77f49c5c373eedda"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -42,7 +42,8 @@
     "Round 13 Findings 1-2: Reject missing or explicit null threshold_snapshots on raw owner, BFF, and Journal-embedded decisions (in _decision_threshold_snapshot_sig and _validate_decision_metrics_and_rev_links) and reject missing, explicit null, or conflicting source_decision_ids/sourceDecisionIds on raw owner and BFF programs (in _program_equivalence_key and raw program linkage validation) before normalizing, setting zero_forbidden_links_verified=false and all three linked counts null while preserving legal explicit [] across CLI and HTTP (owner+BFF and BFF-only).",
     "Round 14 Findings 1-2: Validate explicit meta.staleness.last_known_at/lastKnownAt and relevant meta.surfaces.*.staleness.last_known_at/lastKnownAt (failing closed on non-Mapping staleness, malformed/blank timestamps, and out-of-window timestamps while preserving null staleness and in-window values) in _collect_meta_observation_timestamps; include management_evolution_journal in _collect_journal_pages unavailable_surfaces so an explicit unavailable aggregate fails closed even when child surfaces are omitted or ok, invalidating zero_forbidden_links_verified and setting all three linked counts to null (while preserving legal degraded aggregates).",
     "Round 15 Findings: Validate formal program lifecycle links and provenance per page (run_ids, run_links, review, approval.decisions, rejection.decisions, and action_receipts[].details source_decision_ids/decisions/rejected_decisions per services/evolution/program_service.py:650-668,951-992,1225-1304 and main.py:535-542) across _extract_program_link_sets, _program_equivalence_key (detecting single-side owner/BFF conflicts while keeping legal omitted/empty defaults equivalent), _check_program_nested_tenants, _check_nested_timestamps (including linked_at/submitted_at/activated_at/rejected_at/executed_at), and per-page raw program validation; fail closed on forbidden links, unknown/untraceable decision IDs, source_decision_ids or run_ids contradictions, malformed fields, and future/invalid event timestamps while setting zero_forbidden_links_verified=false and all three linked counts to null.",
-    "Round 16 Findings 1-3: (1) Include program revision and qualification (evaluated_at/evaluatedAt, policy_version/policyVersion, target_id/targetId) in _program_equivalence_key, validate evaluated_at/evaluatedAt window bounds, and validate single-side policy_version/target_id provenance while preserving historical replay programs (without forcing older programs equal to latest sweep). (2) Cross-check qualification report row target_id/targetId and action_type/actionType against the raw decision (aligned with program_qualification.py:517-526,862-871) and fix fixture action_type/target_id alignment, invalidating zero_forbidden_links_verified and nulling linked counts on mismatch. (3) Validate bff_journal.data.auto_proposal_counts explicit tenant/timestamps and Journal decision item outer display fields (status, evidence_class, action_type, target.id, subject_class) plus embedded decision target_id/action_type, failing closed with zero_forbidden_links_verified=false and null linked counts on contradiction."
+    "Round 16 Findings 1-3: (1) Include program revision and qualification (evaluated_at/evaluatedAt, policy_version/policyVersion, target_id/targetId) in _program_equivalence_key, validate evaluated_at/evaluatedAt window bounds, and validate single-side policy_version/target_id provenance while preserving historical replay programs (without forcing older programs equal to latest sweep). (2) Cross-check qualification report row target_id/targetId and action_type/actionType against the raw decision (aligned with program_qualification.py:517-526,862-871) and fix fixture action_type/target_id alignment, invalidating zero_forbidden_links_verified and nulling linked counts on mismatch. (3) Validate bff_journal.data.auto_proposal_counts explicit tenant/timestamps and Journal decision item outer display fields (status, evidence_class, action_type, target.id, subject_class) plus embedded decision target_id/action_type, failing closed with zero_forbidden_links_verified=false and null linked counts on contradiction.",
+    "Round 17 Findings 1-3: (1) Verify drafted vs replayed program qualification provenance in drafted_program_refs and Section 6 (requiring origin=auto_qualified, qualification object, dec.created_at <= evaluated_at <= report.evaluated_at, and exact sweep evaluated_at + policy_version match when row drafted=true while preserving legal historical replays with drafted=false and page drafted=0). (2) Normalize and cross-check threshold_snapshots observed_value, threshold_value, and comparator across owner/BFF/duplicate/Journal decisions and real_threshold_signal criteria against decision snapshots (preserving identical duplicate deduplication). (3) Recount evolution_decision items across all Journal pages and verify summary.decision_count and summary.by_type.evolution_decision (including empty pages, cross-page drift, and invalid values), failing closed with zero_forbidden_links_verified=false and null linked counts on contradiction."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -53,13 +54,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 69,
+      "passed": 72,
       "failed": 0,
       "skipped": 0,
-      "seconds": 49.96,
-      "junit_sha256": "25ed131472f4cf89260cc613a8e3233072e5e76e3417b8b21cf21339cb706252",
+      "seconds": 57.33,
+      "junit_sha256": "c210cd54d1c7f7782be8c8d586e544314ec0a7e679c225eb9ca65a33a8826891",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 69
+        "scripts.test_verify_evolution_owner_recount": 72
       }
     },
     {
@@ -68,8 +69,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 61.27,
-      "junit_sha256": "7607b12e232849e47b968addf545cbb5bd4778428bc12ec4484f9f35a4e0b4be",
+      "seconds": 62.83,
+      "junit_sha256": "51eebc3b4a0d8732ef9622c37c777c975e1be53987382a475c73a332289e9d11",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -77,20 +78,20 @@
       }
     },
     {
-      "command": "CLI check against isolated positive baseline, historical replay companion, and round-16 negative snapshots (BFF stale evaluated_at, BFF revision=1, BFF policy_version mismatch, BFF target_id mismatch, qualification row action_type=freeze, journal outer status=rejected, journal outer evidence_class=incident_followup, and data.auto_proposal_counts.tenant_id foreign) via python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a; all round-16 owner+BFF/BFF-only HTTP cases covered by pytest",
+      "command": "CLI check against isolated positive baseline, historical replay (drafted=false, drafted=0), and round-17 negative snapshots (drafted pre-decision evaluated_at, drafted stale policy_version, drafted origin=manual without qualification, BFF observed_value=0.01, owner conflicting duplicate observed_value=0.01, journal embedded observed_value=0.01, journal 1-item decision_count=8, journal empty-page decision_count=1) via python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a; all round-17 owner+BFF/BFF-only HTTP cases covered by pytest",
       "positive_exit": 0,
       "positive_passed": true,
       "historical_replay_exit": 0,
       "historical_replay_passed": true,
       "negative_cases_exit_1": [
-        "neg_r16_bff_eval_at: owner_bff_mismatch:programs:field_differs:prog-auto-1, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_bff_revision: owner_bff_mismatch:programs:field_differs:prog-auto-1, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_bff_policy: owner_bff_mismatch:programs:field_differs:prog-auto-1, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_bff_target: owner_bff_mismatch:programs:field_differs:prog-auto-1 & program_qualification_mismatch:target_id, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_qual_action_freeze: qualification_row_mismatch:action_type_mismatch, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_journal_status_rejected: journal_decision_mismatch:outer_status_differ, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_journal_ev_followup: journal_decision_mismatch:outer_evidence_class_differ, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
-        "neg_r16_counts_tenant: tenant_mismatch:bff_journal.data.auto_proposal_counts.tenant_id, zero_forbidden_links_verified=False, linked_counts=[null, null, null]"
+        "neg_r17_drafted_pre_dec_eval_at: window_drift:owner_program_qualification_evaluated_at_before_decision_created:prog-auto-1, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_drafted_policy_mismatch: program_qualification_mismatch:owner:dec-qual-1:prog-auto-1:drafted_policy_version_mismatch, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_drafted_manual_no_qual: program_qualification_mismatch:owner:dec-qual-1:prog-auto-1:not_auto_qualified & missing_qualification, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_bff_observed_001: owner_bff_mismatch:decisions:field_differs:dec-qual-1 & qualification_row_mismatch:bff_qualification:dec-qual-1:real_threshold_signal_not_breached, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_owner_dup_observed_001: conflicting_duplicate_decision:owner:dec-qual-1, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_journal_observed_001: journal_decision_mismatch:owner:decision:dec-approved-8:threshold_snapshots_differ, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_journal_decision_count_8: malformed_source:bff_journal:summary_decision_count_mismatch:1!=8, zero_forbidden_links_verified=False, linked_counts=[null, null, null]",
+        "neg_r17_journal_empty_decision_count_1: malformed_source:bff_journal:summary_decision_count_mismatch:0!=1, zero_forbidden_links_verified=False, linked_counts=[null, null, null]"
       ]
     }
   ],
