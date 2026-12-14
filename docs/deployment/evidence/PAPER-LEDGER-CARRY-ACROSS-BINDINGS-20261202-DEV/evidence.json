@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
-  "validated_source": "df210ef4f72fe97dedc6503704718a16811ca5e3",
+  "validated_source": "df5ac244c1989fff3ed3eec65b0543353f700ae6",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -22,7 +22,7 @@
   ],
   "scope_boundaries": {
     "single_point_mode": "Retained as scope='ledger_invariants' for release-stage read-only checks; docstring and output explicitly keep single-point invariants separate from before/after replacement continuity.",
-    "continuity_mode": "Verifies explicit tenant/runtime/pool/paper identity (no silent 'default' tenant fallback), owner history paper_account/binding_lineage/bindings and ingest-aligned per-event/metadata attribution, strict prefix history and corporate_actions immutability/ex-date carry, bidirectional forward lineage with per-segment effective_at/retired_at timeline, explicit owner captured_at (never borrowed from BFF), persisted ledger ledger_started_at/first_fill_at/last_fill_at alignment, retired_at replay continuity (cash, holdings, fill_count, realized_pnl, total_costs, applied_corporate_action_ids), cross-binding fills, and BFF trading-pulse (nested telemetry_summary/performance_context/monitoring/last_fill identity, cash, initial_cash, fill_count, positions, position_count, last_fill_at, as_of), portfolio-book, and portfolio-book/holdings (strict runtime_id attribution, meta.filters, source_coverage, pagination) consistency.",
+    "continuity_mode": "Verifies explicit tenant/runtime/pool/paper identity (no silent 'default' tenant fallback), owner history paper_account/binding_lineage/bindings and ingest-aligned per-event/metadata attribution, time-aligned pnl_snapshots (event_id, global/local fill_count bounds without borrowing future fills, replay-checked cash and open_position_count), strict prefix history and corporate_actions immutability/ex-date carry, bidirectional forward lineage with per-segment effective_at/retired_at timeline, explicit owner captured_at (never borrowed from BFF), persisted ledger ledger_started_at/first_fill_at/last_fill_at alignment, retired_at replay continuity, cross-binding fills, BFF trading-pulse (summary.operator_scope, summary.snapshot_at, required row.tenant_id, telemetry timestamps vs effective_at/retired_at while keeping predecessor last_fill_at, nested source identity, cash, initial_cash, fill_count, positions, position_count, as_of), portfolio-book, and portfolio-book/holdings (strict runtime_id attribution, predecessor conflict checks, meta.filters, source_coverage, pagination) consistency, plus duplicate --runtime-id rejection and replacement_continuity_subset (exit 77) vs full 3-account replacement_continuity (exit 0).",
     "exit_semantics": "Exit 0 passed; exit 77 unverifiable (missing/incomplete/unaligned/unobserved/unavailable/unverified BFF filter coverage); exit 1 failed (reset/mismatch/broken lineage/wrong attribution/stale BFF last_fill_at/pre-effective fill/mixed failed+unverifiable)."
   },
   "review_remediation": {
@@ -30,7 +30,8 @@
     "reopened_heads": [
       "15ad01e2c83b182108088e017f39cf431139f028",
       "4acf79aba427db825902ea11997bbc7f76a9f4e7",
-      "82359f7e7ef3cf44292d2428e34e238ec35c49f3"
+      "82359f7e7ef3cf44292d2428e34e238ec35c49f3",
+      "adb795403be9316883c9208a80f645f910830e2e"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -40,12 +41,15 @@
       "5_r3_instrument_positions_and_int_fill_count: _compare_ledger_to_replay and _audit_single_replacement_account validate persisted instrument_positions (persona_binding_id, unique keys, non-bool quantity, status consistency) and match ledger_book_from_state() against replay/retired rows, plus non-bool integer fill_count and finite holdings.",
       "6_r3_pnl_snapshots_and_recorded_initial_cash: _verify_history_checkpoints_and_initial_cash and single-point audit() align pnl_snapshots and metadata.ledger_initial_cash with ingest_svc.py:1486-1589 (attribution, event_id uniqueness, global via paper_account vs per-binding fill_count, segment window, recorded initial cash; missing 77 vs contradiction 1).",
       "7_r3_bff_nested_timestamps_and_trade_count: _verify_bff_readbacks validates performance_context.snapshot_at, pnl_at, latest_report_at, telemetry_summary.{collected_at,last_event_at,projection_updated_at}, portfolio_book.data.as_of, and telemetry_summary.{executed_trade_count,fill_count,total_trades}.",
-      "8_r3_missing_runtime_id_77_vs_ambiguous_1: _verify_bff_readbacks separates unique expected_binding_id match lacking runtime_id (validating row values first before exiting 77 attribution_missing) from true duplicates/conflicts (exit 1 bff_*_row_ambiguous)."
+      "8_r3_missing_runtime_id_77_vs_ambiguous_1: _verify_bff_readbacks separates unique expected_binding_id match lacking runtime_id (validating row values first before exiting 77 attribution_missing) from true duplicates/conflicts (exit 1 bff_*_row_ambiguous).",
+      "9_r4_pnl_snapshots_event_id_and_time_aligned_replay: _verify_history_checkpoints_and_initial_cash enforces required event_id (exit 77 if missing/empty, exit 1 if duplicate/non-string), bounds global/local fill_count to events <= created_at (never borrowing future fills) and >= strictly-before count, and replays state at created_at to verify cash and open_position_count (marking successor pnl_snapshots without metadata.paper_account as attribution_missing).",
+      "10_r4_bff_summary_tenant_telemetry_times_and_predecessor_conflicts: _validate_bff_meta checks per-surface snapshot_at; _verify_bff_readbacks validates trading_pulse.data.summary.{operator_scope,snapshot_at}, requires row.tenant_id, rejects pre-effective_at collected_at/last_event_at/projection_updated_at/latest_report_at (exit 1 bff_telemetry_time_mismatch) and pre-retired_at timestamps (exit 77) while keeping valid predecessor last_fill_at, and fails closed when predecessor_binding_only rows coexist with successor rows in TP, PB, or holdings.",
+      "11_r4_duplicate_runtime_id_and_subset_vs_full_scope: _normalize_runtime_ids and audit() reject duplicate or empty --runtime-id inputs (exit 1 duplicate_runtime_id/invalid_runtime_id), and audit_replacement_continuity separates subset diagnostics (scope='replacement_continuity_subset', complete_proof=false, exit 77 incomplete_designated_runtime_sample) from full 3-account proof (scope='replacement_continuity', complete_proof=true)."
     ]
   },
   "counterexample_reproduction": {
     "test": "scripts/test_dev_acceptance_stage.py::test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample",
-    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Twelve additional CLI regression tests reproduce and reject all round-1, round-2, and round-3 PR #8916 review counterexamples via the 3-account CLI."
+    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Fifteen additional CLI regression tests reproduce and reject all round-1, round-2, round-3, and round-4 PR #8916 review counterexamples via the 3-account CLI."
   },
   "runtime_budget": {
     "cadence": "On-demand read-only CLI only; no new recurring job or deploy gate.",
@@ -58,12 +62,12 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "147 passed, 1 warning in 100.16s (includes 18 replacement continuity test functions covering single-point reset counterexample, 3 named accounts, corporate_actions carry/timing, event metadata & BFF source identity, persisted ledger timestamps, unattributed holdings 77-vs-1, instrument_positions/ledger_book_from_state & non-bool fill_count, pnl_snapshots & recorded ledger_initial_cash, BFF nested snapshot_at & telemetry_summary.executed_trade_count, missing runtime_id 77-vs-1, history attribution/lineage, trading-pulse parity, holdings filters/source_coverage, segment/BFF timestamps, resets, and exit 77 vs 1)."
+      "result": "150 passed, 1 warning in 121.26s (includes 21 replacement continuity test functions covering single-point reset counterexample, 3 named accounts, corporate_actions carry/timing, event metadata & BFF source identity, persisted ledger timestamps, unattributed holdings 77-vs-1, instrument_positions/ledger_book_from_state & non-bool fill_count, pnl_snapshots event_id & time-aligned global/local replay & recorded ledger_initial_cash, BFF summary.operator_scope/snapshot_at & required row.tenant_id & telemetry timestamps vs effective_at/retired_at & predecessor_binding_only conflict, duplicate --runtime-id rejection & subset-vs-3-account scope split, history attribution/lineage, trading-pulse parity, holdings filters/source_coverage, resets, and exit 77 vs 1)."
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
       "exit_code": 0,
-      "result": "20 passed, 184 deselected, 47 subtests passed in 4.09s."
+      "result": "20 passed, 184 deselected, 47 subtests passed in 4.40s."
     },
     {
       "command": "timeout 60 python3 scripts/check_storage_manifest.py",
@@ -89,7 +93,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head continuity audit round-3 remediation (findings 1-4), strict separation of single-point vs continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head continuity audit round-4 remediation (findings 1-3), strict separation of single-point vs subset vs 3-account continuity scopes, exit 77 vs 1 boundaries, CLI regression tests, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
