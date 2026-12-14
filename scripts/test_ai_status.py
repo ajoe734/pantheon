@@ -15547,13 +15547,18 @@ class ArchiveWorkflowTests(unittest.TestCase):
         }
         logs = [{"event_id": "pending-event"}]
 
+        def _replay_activity(state: dict[str, Any]) -> bool:
+            state.pop(ai_status.STATUS_ACTIVITY_OUTBOX_KEY, None)
+            ai_status.STATUS_FILE.write_text(json.dumps(state), encoding="utf-8")
+            return True
+
         with (
             mock.patch.object(ai_status, "validate_status_root_binding"),
             mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
             mock.patch.object(ai_status, "canonical_task_state_lock", return_value=NullLock()) as lock_mock,
             mock.patch.object(ai_status, "load_state", return_value=pending_state),
             mock.patch.object(ai_status, "recover_status_archive_outbox", return_value=False) as archive_recovery,
-            mock.patch.object(ai_status, "recover_status_activity_outbox", return_value=True) as activity_recovery,
+            mock.patch.object(ai_status, "recover_status_activity_outbox", side_effect=_replay_activity) as activity_recovery,
             mock.patch.object(ai_status, "load_logs", return_value=logs),
             mock.patch.object(ai_status, "write_current_work") as current_work,
             mock.patch.object(ai_status, "write_dashboard_bundle") as dashboard,
@@ -21072,3 +21077,466 @@ class TaskBriefLifecycleAndRecoveryTests(unittest.TestCase):
             ai_status.load_snapshot(self._journal)["event_count"],
             after_apply_snapshot["event_count"],
         )
+
+
+class RecoverAndDerivedViewCacheTests(unittest.TestCase):
+    def test_recover_releases_locks_before_refresh_and_handles_refresh_invariant(self) -> None:
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def _rt_lock(*_args, **_kwargs):
+            events.append("rt_enter")
+            try:
+                yield
+            finally:
+                events.append("rt_exit")
+
+        @contextlib.contextmanager
+        def _task_lock(*_args, **_kwargs):
+            events.append("task_enter")
+            try:
+                yield
+            finally:
+                events.append("task_exit")
+
+        state = ai_status.default_state()
+        with (
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "load_config", return_value={}),
+            mock.patch.object(ai_status, "runtime_state_lock", side_effect=_rt_lock),
+            mock.patch.object(ai_status, "canonical_task_state_lock", side_effect=_task_lock),
+            mock.patch.object(ai_status, "authoritative_task_state_transaction", return_value=contextlib.nullcontext()),
+            mock.patch.object(ai_status, "load_state", return_value=deepcopy(state)),
+            mock.patch.object(ai_status, "recover_status_archive_outbox", return_value=False),
+            mock.patch.object(ai_status, "recover_status_activity_outbox", return_value=True),
+            mock.patch.object(
+                ai_status,
+                "refresh_derived_status_views_if_current",
+                side_effect=lambda _s: events.append("refresh") or True,
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            rc = ai_status.main(["ai_status.py", "recover"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "recovered")
+        self.assertEqual(events, ["rt_enter", "task_enter", "task_exit", "rt_exit", "refresh"])
+
+        # Empty outbox never invokes refresh_derived_status_views_if_current.
+        events.clear()
+        with (
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "load_config", return_value={}),
+            mock.patch.object(ai_status, "runtime_state_lock", side_effect=_rt_lock),
+            mock.patch.object(ai_status, "canonical_task_state_lock", side_effect=_task_lock),
+            mock.patch.object(ai_status, "authoritative_task_state_transaction", return_value=contextlib.nullcontext()),
+            mock.patch.object(ai_status, "load_state", return_value=deepcopy(state)),
+            mock.patch.object(ai_status, "recover_status_archive_outbox", return_value=False),
+            mock.patch.object(ai_status, "recover_status_activity_outbox", return_value=False),
+            mock.patch.object(ai_status, "refresh_derived_status_views_if_current") as refresh_mock,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            rc_noop = ai_status.main(["ai_status.py", "recover"])
+        self.assertEqual(rc_noop, 0)
+        refresh_mock.assert_not_called()
+
+        # ActivityAuditInvariantError during post-lock refresh fails closed with exit 2.
+        with (
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "load_config", return_value={}),
+            mock.patch.object(ai_status, "runtime_state_lock", side_effect=_rt_lock),
+            mock.patch.object(ai_status, "canonical_task_state_lock", side_effect=_task_lock),
+            mock.patch.object(ai_status, "authoritative_task_state_transaction", return_value=contextlib.nullcontext()),
+            mock.patch.object(ai_status, "load_state", return_value=deepcopy(state)),
+            mock.patch.object(ai_status, "recover_status_archive_outbox", return_value=True),
+            mock.patch.object(ai_status, "recover_status_activity_outbox", return_value=False),
+            mock.patch.object(
+                ai_status,
+                "refresh_derived_status_views_if_current",
+                side_effect=ai_status.ActivityAuditInvariantError(
+                    "broken log",
+                    invariant="activity_test",
+                    evidence={},
+                ),
+            ),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            rc_err = ai_status.main(["ai_status.py", "recover"])
+        self.assertEqual(rc_err, 2)
+        self.assertEqual(json.loads(stderr.getvalue())["diagnostic"]["invariant"], "activity_test")
+
+    def test_refresh_derived_status_views_runtime_snapshot_cache_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state_file = root / "state.json"
+            state_file.write_text('{"version":2,"step":1}\n', encoding="utf-8")
+            config = {"paths": {"state_file": str(state_file)}}
+            canonical_state = ai_status.default_state()
+            snapshot_calls: list[int] = []
+
+            def _read_snapshot(cfg):
+                payload = json.loads(Path(cfg["paths"]["state_file"]).read_text(encoding="utf-8"))
+                snapshot_calls.append(payload["step"])
+                return payload
+
+            observed_steps: list[int] = []
+
+            def _fake_dashboard(_state):
+                observed_steps.append(ai_status.load_runtime_state(config)["step"])
+
+            def _fake_docs(_state):
+                observed_steps.append(ai_status.load_runtime_state(config)["step"])
+
+            with (
+                mock.patch.object(ai_status, "load_logs", return_value=[]),
+                mock.patch.object(ai_status, "write_current_work"),
+                mock.patch.object(ai_status, "write_dashboard_bundle", side_effect=_fake_dashboard),
+                mock.patch.object(ai_status, "sync_docs_site", side_effect=_fake_docs),
+                mock.patch.object(ai_status, "load_runtime_state_snapshot", side_effect=_read_snapshot),
+            ):
+                # 1. Unchanged file: 2 readers inside one refresh call -> 1 snapshot read.
+                ai_status.refresh_derived_status_views(canonical_state)
+                self.assertEqual(snapshot_calls, [1])
+                self.assertEqual(observed_steps, [1, 1])
+
+                # 2. Exiting refresh clears the cache, so a second refresh reloads fresh.
+                snapshot_calls.clear()
+                observed_steps.clear()
+                ai_status.refresh_derived_status_views(canonical_state)
+                self.assertEqual(snapshot_calls, [1])
+                self.assertEqual(observed_steps, [1, 1])
+
+            # 3. Modifying state.json between write_dashboard_bundle and sync_docs_site invalidates cache.
+            snapshot_calls.clear()
+            observed_steps.clear()
+
+            def _mutating_dashboard(_state):
+                observed_steps.append(ai_status.load_runtime_state(config)["step"])
+                state_file.write_text('{"version":2,"step":2,"extra":true}\n', encoding="utf-8")
+
+            with (
+                mock.patch.object(ai_status, "load_logs", return_value=[]),
+                mock.patch.object(ai_status, "write_current_work"),
+                mock.patch.object(ai_status, "write_dashboard_bundle", side_effect=_mutating_dashboard),
+                mock.patch.object(ai_status, "sync_docs_site", side_effect=_fake_docs),
+                mock.patch.object(ai_status, "load_runtime_state_snapshot", side_effect=_read_snapshot),
+            ):
+                ai_status.refresh_derived_status_views(canonical_state)
+            self.assertEqual(snapshot_calls, [1, 2])
+            self.assertEqual(observed_steps, [1, 2])
+
+            # 4. Missing or symlinked state_file never caches.
+            snapshot_calls.clear()
+            target_file = root / "target-state.json"
+            target_file.write_text('{"version":2,"step":3}\n', encoding="utf-8")
+            state_file.unlink()
+            state_file.symlink_to(target_file)
+            with (
+                mock.patch.object(ai_status, "load_logs", return_value=[]),
+                mock.patch.object(ai_status, "write_current_work"),
+                mock.patch.object(ai_status, "write_dashboard_bundle", side_effect=_fake_dashboard),
+                mock.patch.object(ai_status, "sync_docs_site", side_effect=_fake_docs),
+                mock.patch.object(ai_status, "load_runtime_state_snapshot", side_effect=_read_snapshot),
+            ):
+                ai_status.refresh_derived_status_views(canonical_state)
+                self.assertEqual(snapshot_calls, [3, 3])
+                snapshot_calls.clear()
+                ai_status.refresh_derived_status_views({"tasks": []})
+            # Also missing file never caches.
+            state_file.unlink()
+            snapshot_calls.clear()
+            with (
+                mock.patch.object(ai_status, "load_logs", return_value=[]),
+                mock.patch.object(ai_status, "write_current_work"),
+                mock.patch.object(ai_status, "write_dashboard_bundle", side_effect=_fake_dashboard),
+                mock.patch.object(ai_status, "sync_docs_site", side_effect=_fake_docs),
+                mock.patch.object(ai_status, "load_runtime_state_snapshot", side_effect=lambda _c: snapshot_calls.append(99) or {"step": 99}),
+            ):
+                ai_status.refresh_derived_status_views(canonical_state)
+            self.assertEqual(snapshot_calls, [99, 99])
+
+    def _seed_real_outbox_fixture(self, *, tasks: list[dict[str, Any]], workers: dict[str, Any]) -> tuple[dict[str, Any], Path, dict[str, str]]:
+        import runtime_state
+
+        root = self._test_root
+        runtime_temp = tempfile.TemporaryDirectory(prefix="ai-status-runtime-")
+        self.addCleanup(runtime_temp.cleanup)
+        runtime_dir = Path(runtime_temp.name)
+        event_log = runtime_dir / "tasks.jsonl"
+        state_file = root / ".orchestrator" / "state.json"
+        config = {
+            "paths": {
+                "status_file": str(ai_status.STATUS_FILE),
+                "state_file": str(state_file),
+                "activity_log": str(ai_status.LOG_FILE),
+            },
+            "task_state_store": {
+                "mode": "authoritative",
+                "event_log": str(event_log),
+            },
+        }
+        runtime_payload = runtime_state.default_state()
+        runtime_payload["workers"] = workers
+        for worker in workers.values():
+            if isinstance(worker, dict) and worker.get("queue_event_id"):
+                runtime_payload["queue"]["events"][worker["queue_event_id"]] = {
+                    "status": "started",
+                    "intent": {"task_id": worker["task_id"]},
+                }
+        state_file.write_text(
+            json.dumps(runtime_payload),
+            encoding="utf-8",
+        )
+        outbox_event = {
+            "event_id": "rcpt-ev-1",
+            "ts": "2026-12-14T10:00:00Z",
+            "agent": "Orchestrator",
+            "type": "worker_lost_lease_recovery_materialized",
+            "task_id": tasks[0]["id"],
+            "recovery_receipt_id": f"rcpt-{tasks[0]['id']}",
+            "message": "Lost-lease recovery materialized replacement worker.",
+        }
+        outbox = {
+            "schema_version": ai_status.STATUS_ACTIVITY_OUTBOX_SCHEMA_VERSION,
+            "transaction_id": "ai-status-tx-" + ai_status._canonical_json_sha256([outbox_event]),
+            "events": [outbox_event],
+        }
+        status_payload = ai_status.default_state()
+        status_payload["tasks"] = tasks
+        status_payload[ai_status.STATUS_ACTIVITY_OUTBOX_KEY] = outbox
+        ai_status._update_pending_outbox_indicators(status_payload)
+        task_state_store.append_state_commit(
+            event_log,
+            status_payload,
+            source="test-seed",
+        )
+        ai_status.STATUS_FILE.write_text(json.dumps(status_payload), encoding="utf-8")
+        identity = common.canonical_task_state_identity_for_paths(
+            status_root=root,
+            event_log=event_log,
+        )
+        env = {
+            "PANTHEON_STATUS_ROOT": str(root),
+            ai_status.TASK_STATE_STORE_MODE_ENV: "authoritative",
+            ai_status.TASK_STATE_EVENT_LOG_ENV: str(event_log),
+            common.CANONICAL_TASK_STATE_IDENTITY_ENV: json.dumps(identity),
+        }
+        return config, event_log, env
+
+    def test_supervisor_dispatch_batch_projects_durable_recovery_on_rejected_batch(self) -> None:
+        _setup_test_isolation(self)
+        self.addCleanup(_teardown_test_isolation, self)
+
+        for case_name in ("single_missing_lease", "partial_mutation_before_rejection"):
+            with self.subTest(case_name=case_name):
+                ai_status.LOG_FILE.write_text("", encoding="utf-8")
+                if ai_status.CURRENT_WORK_FILE.exists():
+                    ai_status.CURRENT_WORK_FILE.unlink()
+                docs_status = ai_status.DOCS_SITE_DIR / "ai-status.json"
+                if docs_status.exists():
+                    docs_status.unlink()
+
+                tasks = [
+                    {
+                        "id": "BATCH-RECOVER-1",
+                        "title": "Recover one",
+                        "phase": "test",
+                        "owner": "Codex",
+                        "reviewer": "Codex2",
+                        "status": "todo",
+                        "depends_on": [],
+                        "artifacts": [],
+                        "acceptance": [],
+                        "next": "queued",
+                    }
+                ]
+                mutations = [
+                    {
+                        "actor": "Codex",
+                        "command": "start",
+                        "expected_statuses": ["todo"],
+                        "message": "started one",
+                        "run_id": "run-valid-1" if case_name == "partial_mutation_before_rejection" else "run-missing-1",
+                        "task_id": "BATCH-RECOVER-1",
+                        "workspace_path": str(self._test_root),
+                    }
+                ]
+                workers: dict[str, Any] = {}
+                if case_name == "partial_mutation_before_rejection":
+                    tasks.append(
+                        {
+                            "id": "BATCH-RECOVER-2",
+                            "title": "Recover two",
+                            "phase": "test",
+                            "owner": "Codex2",
+                            "reviewer": "Codex",
+                            "status": "todo",
+                            "depends_on": [],
+                            "artifacts": [],
+                            "acceptance": [],
+                            "next": "queued",
+                        }
+                    )
+                    mutations.append(
+                        {
+                            "actor": "Codex2",
+                            "command": "start",
+                            "expected_statuses": ["todo"],
+                            "message": "started two",
+                            "run_id": "run-missing-2",
+                            "task_id": "BATCH-RECOVER-2",
+                            "workspace_path": str(self._test_root),
+                        }
+                    )
+                    workers["run-valid-1"] = {
+                        "run_id": "run-valid-1",
+                        "task_id": "BATCH-RECOVER-1",
+                        "queue_event_id": "evt-valid-1",
+                        "agent_id": "codex",
+                        "logical_agent_id": "codex",
+                        "status": "running",
+                        "workspace_path": str(self._test_root),
+                    }
+
+                config, _event_log, env = self._seed_real_outbox_fixture(tasks=tasks, workers=workers)
+                batch_file = self._test_root / f"batch-{case_name}.json"
+                batch_file.write_text(
+                    json.dumps({"schema_version": 1, "mutations": mutations}),
+                    encoding="utf-8",
+                )
+
+                events: list[str] = []
+                real_rt_lock = ai_status.runtime_state_lock
+                real_task_lock = ai_status.canonical_task_state_lock
+                real_refresh = ai_status.refresh_derived_status_views_if_current
+
+                @contextlib.contextmanager
+                def _spied_rt_lock(*args, **kwargs):
+                    events.append("rt_enter")
+                    with real_rt_lock(*args, **kwargs):
+                        try:
+                            yield
+                        finally:
+                            events.append("rt_exit")
+
+                @contextlib.contextmanager
+                def _spied_task_lock(*args, **kwargs):
+                    events.append("task_enter")
+                    with real_task_lock(*args, **kwargs):
+                        try:
+                            yield
+                        finally:
+                            events.append("task_exit")
+
+                def _spied_refresh(st):
+                    events.append("refresh_if_current")
+                    return real_refresh(st)
+
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(ai_status, "validate_status_root_binding"),
+                    mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+                    mock.patch.object(ai_status, "load_config", return_value=config),
+                    mock.patch.object(ai_status, "runtime_state_lock", side_effect=_spied_rt_lock),
+                    mock.patch.object(ai_status, "canonical_task_state_lock", side_effect=_spied_task_lock),
+                    mock.patch.object(ai_status, "refresh_derived_status_views_if_current", side_effect=_spied_refresh),
+                ):
+                    with self.assertRaises((RuntimeError, SystemExit)):
+                        ai_status.main(
+                            ["ai_status.py", ai_status.SUPERVISOR_DISPATCH_BATCH_COMMAND, str(batch_file)]
+                        )
+
+                    self.assertEqual(events, ["rt_enter", "task_enter", "task_exit", "rt_exit", "refresh_if_current"])
+
+                    log_rows = [
+                        json.loads(line)
+                        for line in ai_status.LOG_FILE.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(len(log_rows), 1)
+                    self.assertEqual(log_rows[0]["event_id"], "rcpt-ev-1")
+
+                    canonical = json.loads(ai_status.STATUS_FILE.read_text(encoding="utf-8"))
+                    self.assertIn(canonical.get(ai_status.STATUS_ACTIVITY_OUTBOX_KEY), (None, {}, []))
+                    for t in canonical["tasks"]:
+                        self.assertEqual(t["status"], "todo")
+
+                    mirrored = json.loads(docs_status.read_text(encoding="utf-8"))
+                    for t in mirrored["tasks"]:
+                        self.assertEqual(t["status"], "todo")
+                    self.assertIn("BATCH-RECOVER-1", ai_status.CURRENT_WORK_FILE.read_text(encoding="utf-8"))
+
+                    events.clear()
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                        rc = ai_status.main(["ai_status.py", "recover"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(json.loads(stdout.getvalue())["status"], "no_pending_recovery")
+                    self.assertNotIn("refresh_if_current", events)
+
+    def test_recover_wraps_runtime_error_during_post_unlock_refresh(self) -> None:
+        _setup_test_isolation(self)
+        self.addCleanup(_teardown_test_isolation, self)
+
+        tasks = [
+            {
+                "id": "RECOVER-ERR-1",
+                "title": "Recover error",
+                "phase": "test",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "status": "in_progress",
+                "depends_on": [],
+                "artifacts": [],
+                "acceptance": [],
+                "next": "running",
+            }
+        ]
+        config, _event_log, env = self._seed_real_outbox_fixture(tasks=tasks, workers={})
+        events: list[str] = []
+        real_rt_lock = ai_status.runtime_state_lock
+        real_task_lock = ai_status.canonical_task_state_lock
+
+        @contextlib.contextmanager
+        def _spied_rt_lock(*args, **kwargs):
+            events.append("rt_enter")
+            with real_rt_lock(*args, **kwargs):
+                try:
+                    yield
+                finally:
+                    events.append("rt_exit")
+
+        @contextlib.contextmanager
+        def _spied_task_lock(*args, **kwargs):
+            events.append("task_enter")
+            with real_task_lock(*args, **kwargs):
+                try:
+                    yield
+                finally:
+                    events.append("task_exit")
+
+        def _failing_load_logs():
+            events.append("load_logs")
+            raise RuntimeError("injected load_logs failure")
+
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "load_config", return_value=config),
+            mock.patch.object(ai_status, "runtime_state_lock", side_effect=_spied_rt_lock),
+            mock.patch.object(ai_status, "canonical_task_state_lock", side_effect=_spied_task_lock),
+            mock.patch.object(ai_status, "load_logs", side_effect=_failing_load_logs),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            rc = ai_status.main(["ai_status.py", "recover"])
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(events, ["rt_enter", "task_enter", "task_exit", "rt_exit", "load_logs"])
+        payload = json.loads(stderr.getvalue())
+        self.assertEqual(payload["diagnostic"]["invariant"], "status_recovery_integrity")
+        self.assertEqual(payload["diagnostic"]["evidence"]["command"], "recover")
+        self.assertEqual(payload["diagnostic"]["evidence"]["pending_planes"], ["status_activity_outbox"])
+        self.assertIn("injected load_logs failure", payload["diagnostic"]["evidence"]["error"])

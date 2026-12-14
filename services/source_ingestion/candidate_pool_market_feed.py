@@ -22,7 +22,7 @@ import json
 import os
 import re
 import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -779,6 +779,24 @@ def _suspension_captures_from_store(
     return _suspension_captures_from_windows(windows, events, window, price_captures)
 
 
+def _parse_stored_available_time(value: Any) -> datetime | None:
+    """Parse an explicit timezone-aware ISO-8601 stored available_time to UTC, preserving microseconds."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) <= 10 or not any(sep in text for sep in ("T", "t", " ")):
+        return None
+    if text[-1] in "zZ":
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
 def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[dict[str, Any]]]:
     from .feature_catalogue import FeatureCatalogueError, observations_from_row, parse_time
 
@@ -795,6 +813,11 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
             nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
             if not nrow:
                 continue
+            stored_avail: datetime | None = None
+            if fundamental:
+                stored_avail = _parse_stored_available_time(nrow.get("available_time"))
+                if stored_avail is None:
+                    continue
             ingest = meta.get("ingest_time")
             if not fundamental:
                 ingest = ingest or meta.get("available_time")
@@ -810,9 +833,13 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
                 stamp = parse_time(observations[0]["ingest_time"])
             except FeatureCatalogueError:
                 continue
+            assert stored_avail is not None
             entity = observations[0]["entity"]
             symbol = _canonical(entity) or entity
             for obs in observations:
+                cat_avail = parse_time(obs["available_time"])
+                effective_avail = stored_avail if stored_avail > cat_avail else cat_avail
+                obs["available_time"] = effective_avail.isoformat().replace("+00:00", "Z")
                 key = (symbol, obs["field"], obs["event_time"])
                 held = latest.get(key)
                 if held is not None and held[0] >= stamp:

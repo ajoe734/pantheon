@@ -838,7 +838,21 @@ def test_run_scheduled_skips_disabled_connector(client) -> None:
     assert body["summary"]["total_skipped"] == 1
 
 
-def test_run_scheduled_frontier_retry_backoff_and_dlq_replay_are_durable(client) -> None:
+def test_run_scheduled_frontier_retry_backoff_and_dlq_replay_are_durable(client, monkeypatch) -> None:
+    from services.source_ingestion import pipeline, scheduler
+
+    # The one-second cadence caps backoff at the next whole second. Keep the
+    # scheduler's persisted deadlines and the pipeline's sweep on one clock.
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    class RetryClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(scheduler, "datetime", RetryClock)
+    monkeypatch.setattr(pipeline, "datetime", RetryClock)
+
     test_client, _, module = client
     configured = test_client.post(
         "/api/source-ingest/connectors",
@@ -879,10 +893,17 @@ def test_run_scheduled_frontier_retry_backoff_and_dlq_replay_are_durable(client)
     assert retry_frontier.status_code == 200
     assert len(retry_frontier.json()["frontier"]) == 1
     assert retry_frontier.json()["frontier"][0]["last_error"] == "scheduled feed unavailable"
+    retry_at = (now + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    assert retry_frontier.json()["frontier"][0]["available_at"] == retry_at
+    assert module.runtime.store.failure_retry_at("conn-sched-replay") == retry_at
+    assert module.runtime.connector_store.get_fetch_state("conn-sched-replay")["failed_attempts"] == 2
 
+    now += timedelta(milliseconds=999)
     immediate_retry = test_client.post("/api/source-ingest/run-scheduled", json={"max_concurrency": 1})
     assert immediate_retry.status_code == 200, immediate_retry.text
     assert immediate_retry.json()["summary"]["total_ran"] == 0
+    assert immediate_retry.json()["claimed"] == []
+    assert module.runtime.connector_store.get_fetch_state("conn-sched-replay")["attempts"] == 2
 
     original_dlq_entry = module.runtime.dead_letter_queue.pending_entries(tag_filter="retry_exhausted")[0]
     correlated_dlq_entry = module.runtime.dead_letter_queue.reject(

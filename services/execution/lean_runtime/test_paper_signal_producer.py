@@ -413,6 +413,41 @@ class TestPaperSignalProducer(unittest.TestCase):
             self.assertFalse(state["live_order_submission_enabled"])
 
     @patch("urllib.request.urlopen")
+    def test_one_close_policy_without_pinned_minimum_fails_closed(self, urlopen):
+        binding = {"market_data_policy": {
+            "owner": "source-ingest", "minimum_closes": 1, "max_age_seconds": 300,
+        }}
+        with self.assertRaises(_psp.SignalDecisionUnavailable) as error:
+            _psp._market_input_for_binding(binding, {}, now_iso=_NOW)
+        self.assertEqual(error.exception.code, "market_input_policy_invalid")
+        urlopen.assert_not_called()
+
+    @patch("urllib.request.urlopen")
+    def test_pinned_lookback_and_stricter_policy_drive_source_window(self, urlopen):
+        from services.execution.lean_runtime.test_current_artifact_signal import _artifact, _binding
+
+        artifact = _artifact()
+        key = artifact["strategy_logic"]["lookback_parameter"]
+        artifact["parameters"][key] = 120
+        for control in artifact["mutation_surface"]["controls"]:
+            if control["parameter_key"] == key:
+                control["current_value"] = control["allowed_range"]["max"] = 120
+        binding = _binding(artifact, binding_id="rb-window", include_market_input=False)
+        policy = {"owner": "source-ingest", "max_age_seconds": 300}
+        binding["market_data_policy"] = policy
+        urlopen.return_value.__enter__.return_value.read.return_value = json.dumps({
+            "symbol": "AAPL.US", "closes": [100] * 60,
+        }).encode()
+        with patch.dict(os.environ, {"PANTHEON_SOURCE_INGEST_URL": "http://source-ingest:8080"}):
+            for minimum, requested in ((2, 120), (180, 180)):
+                policy["minimum_closes"] = minimum
+                with self.assertRaises(_psp.SignalDecisionUnavailable) as error:
+                    _psp.CurrentArtifactStrategy()(binding, _NOW)
+                self.assertEqual(error.exception.code, "market_input_insufficient")
+                self.assertIn(f"requires {requested} closes", str(error.exception))
+                self.assertTrue(urlopen.call_args.args[0].full_url.endswith(f"&min_closes={requested}"))
+
+    @patch("urllib.request.urlopen")
     def test_min_closes_requested_and_history_insufficient_reason(self, mock_urlopen) -> None:
         from services.execution.lean_runtime.paper_signal_producer import (
             SignalDecisionUnavailable, _market_input_for_binding,
@@ -6394,6 +6429,55 @@ def test_runner_empty_inventory_recovers_but_malformed_or_failed_reads_degrade(t
 # PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201
 from contextlib import contextmanager
 import pytest
+
+
+@pytest.mark.parametrize("case", ["valid", "missing", "ambiguous", "other_runtime", "dead",
+                                  "wrong_service", "not_leader", "invalid_port", "shared_port",
+                                  "stale_fence", "replaced"])
+def test_retirement_fleet_worker_read(monkeypatch, case):
+    base = "http://shared-fleet:8011"
+    monkeypatch.setenv("PANTHEON_PAPER_FLEET_RECONCILER_URL", base)
+    worker = dict(binding_id="dest", runtime_id="runtime", port=8042, status="running",
+                  started_at="2026-12-02T10:00:00Z", pid=45, fence_token=6)
+    fleet = dict(reconciler="paper_fleet_reconciler", reconciler_id="leader", is_leader=True,
+                 fence_token=6, workers=[worker])
+    if case == "missing":
+        fleet["workers"] = []
+    elif case == "ambiguous":
+        fleet["workers"].append(dict(worker, port=8043))
+    elif case == "other_runtime":
+        worker["runtime_id"] = "other"
+    elif case == "dead":
+        worker["status"] = "dead"
+    elif case == "wrong_service":
+        fleet["reconciler"] = "other"
+    elif case == "not_leader":
+        fleet["is_leader"] = False
+    elif case == "invalid_port":
+        worker["port"] = True
+    elif case == "shared_port":
+        fleet["workers"].append(dict(worker, binding_id="other"))
+    elif case == "stale_fence":
+        worker["fence_token"] = 5
+    calls = []
+
+    def read(req, timeout):
+        assert req.get_method() == "GET" and timeout > 0
+        calls.append(req.full_url)
+        if req.full_url == base + "/api/fleet/state":
+            return io.BytesIO(json.dumps(fleet).encode())
+        assert req.full_url == "http://shared-fleet:8042/api/runtime/state"
+        if case == "replaced":
+            worker["pid"] += 1
+        return io.BytesIO(b'{"runtime_id":"runtime"}')
+
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    if case == "valid":
+        assert _psp._retirement_runtime("runtime", "dest") == {"runtime_id": "runtime"}
+    else:
+        with pytest.raises(ValueError):
+            _psp._retirement_runtime("runtime", "dest")
+    assert len(calls) == (3 if case in {"valid", "replaced"} else 1)
 
 
 @contextmanager

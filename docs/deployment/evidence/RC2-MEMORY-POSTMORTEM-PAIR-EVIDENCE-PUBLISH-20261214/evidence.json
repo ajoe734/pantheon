@@ -1,0 +1,55 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "RC2-MEMORY-POSTMORTEM-PAIR-EVIDENCE-PUBLISH-20261214",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "target_repo": "pantheon",
+  "branch": "task/RC2-MEMORY-POSTMORTEM-PAIR-EVIDENCE-PUBLISH-20261214",
+  "scope": "Publish the supplied de-identified receipt byte for byte. Human/Ops retains hosted evidence and independent review on the original task.",
+  "published_acceptance_evidence": {
+    "task_id": "RC2-MEMORY-POSTMORTEM-PAIR-DEV-20261214",
+    "path": "docs/deployment/evidence/RC2-MEMORY-POSTMORTEM-PAIR-DEV-20261214/evidence.json",
+    "source_filename": "memory-ops-evidence-e88318f77c.json",
+    "publish_sha256": "e88318f77c5ebd9f927d3bbf924075792cc7ff38135ba02d5d186bf52fd1cd7f",
+    "bytes": 5703,
+    "lines": 170,
+    "byte_identical_to_source": true
+  },
+  "acceptance_validation": {
+    "basis": "Local comparison and JSON checks only. No hosted access, backup inspection, replay or repair.",
+    "accepted_release_identities": {
+      "root_workflow": 49156094829,
+      "bff": "36c0597d1f59a2414845d54f683ceb2aba2d3293",
+      "frontend": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+    },
+    "index": {
+      "order": ["previous persona", "correct persona", "institutional"],
+      "before": [1, 0, 1],
+      "after": [0, 1, 1],
+      "after_natural_retries": [0, 1, 1],
+      "metadata_confirmed": true
+    },
+    "natural_bridge_retries": {"before": 0, "after": 2},
+    "source_conflicts": {"before": 5, "after": 0},
+    "row_counts": [57, 33],
+    "untouched_records": [56, 32],
+    "unchanged_other_rows": 88,
+    "rollback": {
+      "backups": 2,
+      "archived": 2,
+      "rollback_tested_in_memory": true,
+      "plan": "The receipt covers full restoration if hashes still match and pair-only restoration if later writes must be preserved."
+    },
+    "health": {
+      "writer_resumed": true,
+      "health_at_resume": "Transient unhealthy indication on unpause. Docker health probe succeeded at 01:21:29Z and on subsequent samples.",
+      "successful_probe_history_samples": 5,
+      "http_writeback_status_since_resume": {"200": 12},
+      "restart_count": 0,
+      "service_after_retries": "healthy"
+    }
+  },
+  "runtime_budget": {
+    "new_or_changed_writers": "none"
+  }
+}

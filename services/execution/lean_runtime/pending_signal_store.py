@@ -93,6 +93,9 @@ class PendingSignalStore(Protocol):
     def complete_execution(self, signal_id: str, fence_token: str) -> bool:
         """Atomically commit processed identity for the owning execution token."""
 
+    def is_execution_completed(self, signal_id: str) -> bool:
+        """Read the execution fence only. Completion says nothing about the outcome."""
+
     def queue_depth(self) -> int:
         """Return the current pending queue depth."""
 
@@ -136,6 +139,9 @@ class InMemoryPendingSignalStore:
 
     def is_processed(self, signal_id: str) -> bool:
         return str(signal_id) in self._processed
+
+    def is_execution_completed(self, signal_id: str) -> bool:
+        return self._execution_fences.get(str(signal_id)) == f"completed:memory:{signal_id}"
 
     def enqueue(self, payload: dict[str, Any]) -> None:
         self._pending.append(_observed_enqueue_payload(payload))
@@ -411,6 +417,14 @@ return moved
             return bool(self._client.exists(self._processed_prefix + str(signal_id)))
         except Exception:  # noqa: BLE001
             return False
+
+    def is_execution_completed(self, signal_id: str) -> bool:
+        # The processed cache also covers filtered signals and expires after 24h.
+        raw = self._client.get(self._execution_key(signal_id))
+        if raw is None:
+            return False
+        state, _, token = self._as_text(raw).partition(":")
+        return state == "completed" and bool(token.strip())
 
     def enqueue(self, payload: dict[str, Any]) -> None:
         self._client.rpush(self._queue_key, json.dumps(_observed_enqueue_payload(payload)))

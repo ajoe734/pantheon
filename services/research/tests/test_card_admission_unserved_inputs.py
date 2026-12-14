@@ -162,23 +162,23 @@ def _price_only_artifact(strategy_id: str) -> dict[str, Any]:
     )
 
 
-def _price_plus_revenue_artifact(strategy_id: str) -> dict[str, Any]:
+def _price_plus_margin_artifact(strategy_id: str) -> dict[str, Any]:
     return _screened_artifact(
         strategy_id,
         inputs=[
             {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
-            {"name": "rev_yoy", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+            {"name": "margin_bal", "dataset": "tw_margin_transactions", "field": "margin_balance", "availability_lag_days": 0},
         ],
         screen_steps=[
-            {"kind": "filter", "refresh": "monthly",
-             "expression": {"op": "gt", "args": [{"ref": "rev_yoy"}, {"const_param": "rev_min"}]}},
+            {"kind": "filter", "refresh": "daily",
+             "expression": {"op": "gt", "args": [{"ref": "margin_bal"}, {"const_param": "margin_min"}]}},
         ],
         signal={"op": "add", "args": [
             {"op": "ts_zscore", "args": [{"ref": "close"}, {"const_param": "w"}]},
-            {"ref": "rev_yoy"},
+            {"ref": "margin_bal"},
         ]},
-        extra_params={"rev_min": 0.1},
-        extra_controls=[_ctl("rev_min", 0.1, -0.5, 2.0, 0.05)],
+        extra_params={"margin_min": 0.1},
+        extra_controls=[_ctl("margin_min", 0.1, -0.5, 2.0, 0.05)],
     )
 
 
@@ -352,13 +352,21 @@ def _recording_registrar() -> tuple[Any, list[dict[str, Any]]]:
 # --- Criterion 2: single definition bound to real market_from_dataset & gate lookup -------------------------
 
 def test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_lookup(tmp_path: Path) -> None:
-    # Single definition: reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME - INTRADAY).
-    assert tds.GATE_MARKET_SERVED_DATASETS == market_feed._PRICE_LIKE
-    assert tds.GATE_MARKET_SERVED_DATASETS == (fr.PRICE_VOLUME_DATASETS - fr.INTRADAY_PRICE_VOLUME_DATASETS)
+    # Single definition: reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME - INTRADAY)
+    # plus the fundamental datasets attached by market_from_dataset.
+    assert tds.GATE_MARKET_SERVED_DATASETS == (
+        market_feed._PRICE_LIKE | tds.GATE_MARKET_FUNDAMENTAL_DATASETS
+    )
+    assert tds.GATE_MARKET_SERVED_DATASETS == (
+        (fr.PRICE_VOLUME_DATASETS - fr.INTRADAY_PRICE_VOLUME_DATASETS)
+        | {"tw_monthly_revenue", "tw_quarterly_statements"}
+    )
     for intraday in fr.INTRADAY_PRICE_VOLUME_DATASETS:
         assert intraday not in tds.GATE_MARKET_SERVED_DATASETS
-    assert "tw_monthly_revenue" not in tds.GATE_MARKET_SERVED_DATASETS
+    assert "tw_monthly_revenue" in tds.GATE_MARKET_SERVED_DATASETS
+    assert "tw_quarterly_statements" in tds.GATE_MARKET_SERVED_DATASETS
     assert "tw_index_daily" not in tds.GATE_MARKET_SERVED_DATASETS
+    assert "tw_margin_transactions" not in tds.GATE_MARKET_SERVED_DATASETS
 
     # Build a real market via template_demand_search.market_from_dataset.
     dataset = {
@@ -382,12 +390,12 @@ def test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_l
     market = tds.market_from_dataset(dataset, root=tmp_path)
     _, symbols = cp._market(market)
     payload = symbols["2330.TW"]
-    assert "features" not in payload  # market_from_dataset attaches daily bars only
+    assert "features" not in payload  # no stored fundamentals partitions in tmp_path
     cutoff = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
     features, closes = cp._features(payload, cutoff)
 
-    # For every declared dataset, the gate's own dated input lookup finds dated values.
-    for dataset_name in sorted(tds.GATE_MARKET_SERVED_DATASETS):
+    # For every declared price dataset, the gate's own dated input lookup finds dated values.
+    for dataset_name in sorted(market_feed._PRICE_LIKE):
         for field in ("open", "high", "low", "close", "volume"):
             spec = {"name": f"in_{field}", "dataset": dataset_name, "field": field, "availability_lag_days": 0}
             dated = cp._dated_input_features([spec], features, cutoff)
@@ -397,8 +405,8 @@ def test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_l
             env = fr.resolve_point_in_time_inputs({"inputs": [spec]}, closes, features=dated, decision_time=cutoff)
             assert len(env[spec["name"]]) == 5
 
-    # For tw_monthly_revenue and tw_index_daily, the gate's own lookup finds no dated values.
-    for unserved_ds, field in (("tw_monthly_revenue", "yoy"), ("tw_index_daily", "change_percent")):
+    # For unserved datasets, the gate's own lookup finds no dated values.
+    for unserved_ds, field in (("tw_margin_transactions", "margin_balance"), ("tw_index_daily", "change_percent")):
         assert unserved_ds not in tds.GATE_MARKET_SERVED_DATASETS
         spec = {"name": "unserved_in", "dataset": unserved_ds, "field": field, "availability_lag_days": 0}
         with pytest.raises(fr.FactorRuleValidationError, match="missing_dated_input:unserved_in"):
@@ -410,16 +418,16 @@ def test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_l
 @pytest.mark.parametrize(
     "builder, expected_reason",
     [
-        (lambda sid: _price_plus_revenue_artifact(sid), "needs_data:tw_monthly_revenue"),
+        (lambda sid: _price_plus_margin_artifact(sid), "needs_data:tw_margin_transactions"),
         (lambda sid: _index_only_artifact(sid, field="change_percent"), "needs_data:tw_index_daily"),
         (lambda sid: _index_only_artifact(sid, field="close"), "needs_data:tw_index_daily"),
         (
             lambda sid: _two_unserved_datasets_artifact(
                 sid,
-                first=("tw_monthly_revenue", "yoy", 10, "monthly"),
+                first=("tw_margin_transactions", "margin_balance", 0, "daily"),
                 second=("tw_institutional_flows", "foreign_net_shares", 0, "daily"),
             ),
-            "needs_data:tw_institutional_flows,tw_monthly_revenue",
+            "needs_data:tw_institutional_flows,tw_margin_transactions",
         ),
     ],
 )
@@ -485,7 +493,7 @@ def test_per_card_hold_continues_to_price_only_card_in_same_tick(tmp_path: Path)
     config.memory_probe = lambda: (100 * MIB, 768 * MIB)
 
     drafts = [
-        _draft_entry("reg-rev-1", _price_plus_revenue_artifact("strat-reg-rev-1")),
+        _draft_entry("reg-margin-1", _price_plus_margin_artifact("strat-reg-margin-1")),
         _draft_entry("reg-idx-1", _index_only_artifact("strat-reg-idx-1")),
         _draft_entry("reg-px-1", _price_only_artifact("strat-reg-px-1")),
     ]
@@ -498,12 +506,12 @@ def test_per_card_hold_continues_to_price_only_card_in_same_tick(tmp_path: Path)
     assert [a["registry_id"] for a in result["reconcile"]["card_admissions"]] == ["reg-px-1"]
     assert result["reconcile"]["card_admissions"][0]["status"] == "admitted"
     assert store.get_admission(TENANT, "reg-px-1") is not None
-    assert store.get_admission(TENANT, "reg-rev-1") is None
+    assert store.get_admission(TENANT, "reg-margin-1") is None
     assert store.get_admission(TENANT, "reg-idx-1") is None
     assert result["reconcile"]["card_path"]["held_drafts"] == 2
     assert result["reconcile"]["card_path"]["held_by_missing_dataset"] == {
         "tw_index_daily": 1,
-        "tw_monthly_revenue": 1,
+        "tw_margin_transactions": 1,
     }
 
 
@@ -542,17 +550,21 @@ def _install_paged_draft_transport(
 def test_77_held_cards_followed_by_price_only_card_admitted_within_two_ticks_and_counted_accurately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Build 77 held cards (real rule shapes: 35 revenue, 22 index, 20 revenue+flows) + 1 price-only card at #78.
+    # Build 77 held cards (real rule shapes: 35 margin, 22 index, 20 margin+flows) + 1 price-only card at #78.
     drafts: list[dict[str, Any]] = []
     for i in range(35):
-        rid = f"reg-rev-{i:03d}"
-        drafts.append(_draft_entry(rid, _price_plus_revenue_artifact(f"strat-{rid}")))
+        rid = f"reg-margin-{i:03d}"
+        drafts.append(_draft_entry(rid, _price_plus_margin_artifact(f"strat-{rid}")))
     for i in range(22):
         rid = f"reg-idx-{i:03d}"
         drafts.append(_draft_entry(rid, _index_only_artifact(f"strat-{rid}")))
     for i in range(20):
         rid = f"reg-mix-{i:03d}"
-        drafts.append(_draft_entry(rid, _two_unserved_datasets_artifact(f"strat-{rid}")))
+        drafts.append(_draft_entry(rid, _two_unserved_datasets_artifact(
+            f"strat-{rid}",
+            first=("tw_margin_transactions", "margin_balance", 0, "daily"),
+            second=("tw_institutional_flows", "foreign_net_shares", 0, "daily"),
+        )))
     price_rid = "reg-price-only-078"
     drafts.append(_draft_entry(price_rid, _price_only_artifact(f"strat-{price_rid}")))
     assert len(drafts) == 78
@@ -607,7 +619,7 @@ def test_77_held_cards_followed_by_price_only_card_admitted_within_two_ticks_and
     expected_counts = {
         "tw_index_daily": 22,
         "tw_institutional_flows": 20,
-        "tw_monthly_revenue": 55,  # 35 revenue-only + 20 mix(revenue + flows)
+        "tw_margin_transactions": 55,  # 35 margin-only + 20 mix(margin + flows)
     }
     for card_path in (tick2["reconcile"]["card_path"], state_store.load().reconcile["card_path"]):
         assert card_path["held_drafts"] == 77
@@ -624,8 +636,8 @@ def test_price_only_card_at_start_of_pass_still_produces_exact_full_pass_held_co
     price_rid = "reg-price-only-000"
     drafts: list[dict[str, Any]] = [_draft_entry(price_rid, _price_only_artifact(f"strat-{price_rid}"))]
     for i in range(77):
-        rid = f"reg-rev-{i:03d}"
-        drafts.append(_draft_entry(rid, _price_plus_revenue_artifact(f"strat-{rid}")))
+        rid = f"reg-margin-{i:03d}"
+        drafts.append(_draft_entry(rid, _price_plus_margin_artifact(f"strat-{rid}")))
 
     _install_paged_draft_transport(monkeypatch, drafts)
     store = ReplicationAdmissionStore(tmp_path)
@@ -656,7 +668,7 @@ def test_price_only_card_at_start_of_pass_still_produces_exact_full_pass_held_co
 
     assert matched_ids == [price_rid]
     assert tick2["reconcile"]["card_path"]["held_drafts"] == 77
-    assert tick2["reconcile"]["card_path"]["held_by_missing_dataset"] == {"tw_monthly_revenue": 77}
+    assert tick2["reconcile"]["card_path"]["held_by_missing_dataset"] == {"tw_margin_transactions": 77}
 
 
 # --- Criterion 1 & 5: held card admitted automatically once gate market gains its dataset ------------------
@@ -684,7 +696,7 @@ def test_held_card_admitted_automatically_after_gate_market_definition_gains_dat
     )
     config.memory_probe = lambda: (100 * MIB, 768 * MIB)
 
-    draft = _draft_entry("reg-rev-later", _price_plus_revenue_artifact("strat-reg-rev-later"))
+    draft = _draft_entry("reg-margin-later", _price_plus_margin_artifact("strat-reg-margin-later"))
     draft_snapshot = copy.deepcopy(draft)
 
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[draft]), \
@@ -692,21 +704,21 @@ def test_held_card_admitted_automatically_after_gate_market_definition_gains_dat
         tick1 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
         assert tick1["reconcile"]["card_admissions"] == []
         assert tick1["reconcile"]["card_path"]["held_drafts"] == 1
-        assert tick1["reconcile"]["card_path"]["held_by_missing_dataset"] == {"tw_monthly_revenue": 1}
+        assert tick1["reconcile"]["card_path"]["held_by_missing_dataset"] == {"tw_margin_transactions": 1}
         assert calls == [] and store.list_admissions() == []
         assert draft == draft_snapshot
 
-        # Now the gate market carries tw_monthly_revenue: no manual step on the draft or queue.
+        # Now the gate market carries tw_margin_transactions: no manual step on the draft or queue.
         monkeypatch.setattr(
             tds,
             "GATE_MARKET_SERVED_DATASETS",
-            tds.GATE_MARKET_SERVED_DATASETS | {"tw_monthly_revenue"},
+            tds.GATE_MARKET_SERVED_DATASETS | {"tw_margin_transactions"},
         )
         tick2 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
 
-    assert [a["registry_id"] for a in tick2["reconcile"]["card_admissions"]] == ["reg-rev-later"]
+    assert [a["registry_id"] for a in tick2["reconcile"]["card_admissions"]] == ["reg-margin-later"]
     assert tick2["reconcile"]["card_admissions"][0]["status"] == "admitted"
-    assert store.get_admission(TENANT, "reg-rev-later") is not None
+    assert store.get_admission(TENANT, "reg-margin-later") is not None
     assert tick2["reconcile"]["card_path"]["held_drafts"] == 0
     assert tick2["reconcile"]["card_path"]["held_by_missing_dataset"] == {}
 
@@ -736,7 +748,7 @@ def test_already_admitted_unserved_card_does_not_end_insufficient_history_spend_
         "reg-card-unserved-1.0.0",
         _two_unserved_datasets_artifact(
             "strat-unserved",
-            first=("tw_monthly_revenue", "yoy", 10, "monthly"),
+            first=("tw_margin_transactions", "margin_balance", 0, "daily"),
             second=("tw_index_daily", "change_percent", 0, "daily"),
         ),
     )
@@ -773,11 +785,11 @@ def test_already_admitted_unserved_card_does_not_end_insufficient_history_spend_
     assert stored is not None
     assert stored["status"] == "rejected"
     assert stored["status"] != "insufficient_history"
-    assert stored["rejection_reason"] == "needs_data:tw_index_daily,tw_monthly_revenue"
+    assert stored["rejection_reason"] == "needs_data:tw_index_daily,tw_margin_transactions"
     assert stored["gate_result"] == {
         "admission_status": "rejected",
         "evaluated": False,
-        "summary": "needs_data:tw_index_daily,tw_monthly_revenue",
+        "summary": "needs_data:tw_index_daily,tw_margin_transactions",
     }
     assert result["insufficient_history_strategy_spec_ids"] == []
     assert result["rejected_strategy_spec_ids"] == [unserved_payload["strategy_spec_id"]]
@@ -815,10 +827,10 @@ def test_card_admission_switch_default_remains_off_and_unserved_helper_sorts_ded
     assert card_admission_enabled({}) is False
     art = _two_unserved_datasets_artifact(
         "strat-dup",
-        first=("tw_monthly_revenue", "yoy", 10, "monthly"),
-        second=("tw_monthly_revenue", "mom", 10, "monthly"),
+        first=("tw_margin_transactions", "margin_balance", 0, "daily"),
+        second=("tw_margin_transactions", "short_balance", 0, "daily"),
     )
-    assert card_unserved_datasets(_draft_entry("r-dup", art)) == ("tw_monthly_revenue",)
+    assert card_unserved_datasets(_draft_entry("r-dup", art)) == ("tw_margin_transactions",)
 
 
 def test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_still_tallies_all_drafts(
@@ -829,7 +841,7 @@ def test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_
     completed pass snapshot untouched."""
     drafts = [
         _draft_entry("reg-px-defer", _price_only_artifact("strat-reg-px-defer")),
-        _draft_entry("reg-rev-defer", _price_plus_revenue_artifact("strat-reg-rev-defer")),
+        _draft_entry("reg-margin-defer", _price_plus_margin_artifact("strat-reg-margin-defer")),
         _draft_entry("reg-idx-defer", _index_only_artifact("strat-reg-idx-defer")),
     ]
     store = ReplicationAdmissionStore(tmp_path)
@@ -861,7 +873,7 @@ def test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_
     assert tick1["reconcile"]["card_path"]["held_drafts"] == 2
     assert tick1["reconcile"]["card_path"]["held_by_missing_dataset"] == {
         "tw_index_daily": 1,
-        "tw_monthly_revenue": 1,
+        "tw_margin_transactions": 1,
     }
 
     # Now enqueue a waiting card: next tick returns waiting without touching Registry or wiping held counts.
@@ -877,5 +889,5 @@ def test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_
     assert tick2["reconcile"]["card_path"]["held_drafts"] == 2
     assert tick2["reconcile"]["card_path"]["held_by_missing_dataset"] == {
         "tw_index_daily": 1,
-        "tw_monthly_revenue": 1,
+        "tw_margin_transactions": 1,
     }

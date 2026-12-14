@@ -5031,21 +5031,22 @@
   },
   {
    "bound_proof": {
-    "contains": "ON CONFLICT (rule_name, group_key) DO UPDATE",
+    "contains": "ON CONFLICT (key_hash, collision_slot) DO UPDATE",
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
-   "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
-   "growth_driver": "bounded incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
-   "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
+   "cap": "Hosted-scale budget of 56,100 rows and 24,000,000 bytes including auxiliary storage and both indexes. One winner per exact rule_name and group_key across 5 binding rules, 2 snapshot rules and distinct PnL observations. Isolated wide fixture after updates measured 21,078,016 bytes at 54,644 rows and 21,643,264 at 56,100. Physical size depends on key widths and churn.",
+   "cleanup": "Replace exact matches in place, vacuum dead versions. Transactionally clear the legacy cache, then rebuild in 5,000-row chunks from telemetry_events. Missing or stale anchors trigger recovery. Verify the count, digest and source IDs before releasing a rebuilt cache for pruning.",
+   "growth_driver": "HeartbeatRetentionJob every 300 s, up to 20 sync batches of 5,000 rows and 20 shared recheck/prune batches of 5,000, 15 s statement timeout. Reclaim and summaries use the same resolver. Hash collisions occupy separate slots.",
+   "growth_per_day": "Estimated <= 10 new keys/day (<= 4.5 KB/day) at 22-98 non-dedicated events/day. Existing groups add zero rows. Each new permanently retained PnL observation adds one key.",
    "kind": "table",
    "name": "telemetry_retention_14d_anchors",
-   "note": "persisted incremental keep-set anchor cache for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "note": "14-day telemetry_events keep set. Offline measurement and recovery evidence in docs/deployment/evidence/TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV-4/evidence.json. Hosted remeasurement belongs to the parent after switch.",
    "owner": "telemetry",
    "readers": [
     "services/telemetry/heartbeat_retention.py",
-    "scripts/telemetry_heartbeat_reclaim.py"
+    "scripts/telemetry_heartbeat_reclaim.py",
+    "scripts/verify_telemetry_14d_keep_set.py"
    ],
    "register_class": "RC3",
    "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
@@ -5980,21 +5981,22 @@
   },
   {
    "bound_proof": {
-    "contains": "ON CONFLICT (rule_name, group_key) DO UPDATE",
+    "contains": "ON CONFLICT (key_hash, collision_slot) DO UPDATE",
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
-   "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
-   "growth_driver": "owner-store incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
-   "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
+   "cap": "Hosted-scale budget of 56,100 rows and 24,000,000 bytes including auxiliary storage and both indexes. One winner per exact rule_name and group_key across 5 binding rules, 2 snapshot rules and distinct PnL observations. Isolated wide fixture after updates measured 21,078,016 bytes at 54,644 rows and 21,643,264 at 56,100. Physical size depends on key widths and churn.",
+   "cleanup": "Replace exact matches in place, vacuum dead versions. Transactionally clear the legacy cache, then rebuild in 5,000-row chunks from telemetry_events. Missing or stale anchors trigger recovery. Verify the count, digest and source IDs before releasing a rebuilt cache for pruning.",
+   "growth_driver": "HeartbeatRetentionJob every 300 s, up to 20 sync batches of 5,000 rows and 20 shared recheck/prune batches of 5,000, 15 s statement timeout. Reclaim and summaries use the same resolver. Hash collisions occupy separate slots.",
+   "growth_per_day": "Estimated <= 10 new keys/day (<= 4.5 KB/day) at 22-98 non-dedicated events/day. Existing groups add zero rows. Each new permanently retained PnL observation adds one key.",
    "kind": "schema_table",
    "name": "public.telemetry_retention_14d_anchors",
-   "note": "persisted incremental keep-set anchor cache for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "note": "14-day telemetry_events keep set. Offline measurement and recovery evidence in docs/deployment/evidence/TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV-4/evidence.json. Hosted remeasurement belongs to the parent after switch.",
    "owner": "schema:public",
    "readers": [
     "services/telemetry/heartbeat_retention.py",
-    "scripts/telemetry_heartbeat_reclaim.py"
+    "scripts/telemetry_heartbeat_reclaim.py",
+    "scripts/verify_telemetry_14d_keep_set.py"
    ],
    "register_class": "RC3",
    "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
@@ -7189,6 +7191,24 @@
    "bound_proof": {
     "file": "services/control-plane/bff/agora/trading_room/store.py",
     "contains": "MAX_PENDING_REVIEW_EVENTS = 200"
+   }
+  },
+  {
+   "task": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV",
+   "owner": "execution.paper_runtime",
+   "writers": [
+    "Existing paper lifecycle outbox pending payloads",
+    "Existing telemetry_events paper_order_simulated payload.quantity"
+   ],
+   "cadence": "Once per existing paper_order_simulated event. No new tick, event, file or row.",
+   "count_at_hosted_scale": "3 enrolled dev paper personas. Estimate 3 no-trades per trading day at one decision each. Multi-leg orders, filtered signals and retries can change volume.",
+   "size": "One finite order quantity. 0.0 adds 15 bytes compact JSON or 17 with default spacing, at most 38 bytes for a binary64 number with default spacing.",
+   "growth_per_day": "45 compact JSON bytes at 3 zero outcomes per day. At 98 events per day (stress case using the telemetry_events non-dedicated daily high), at most 3724 extra JSON bytes per copy. No added rows.",
+   "cap": "One field per event. Existing 14-day unreferenced non-permanent event window, subject to retention protections. Pending delivery has no independent time cap.",
+   "cleanup": "LifecycleTelemetryOutbox removes acknowledged payloads and retains chain checkpoints without quantity. HeartbeatRetentionJob prunes eligible telemetry_events in bounded batches every 300 seconds.",
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/paper_runtime.py",
+    "contains": "payload[\"quantity\"] = event_metrics.pop(\"quantity\")"
    }
   },
   {

@@ -1,0 +1,61 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-3",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base_sha": "59424fd73ce7de6419367575a0c16e3d6bf1d10e",
+  "previous_delivery": {
+    "pr": 8912,
+    "merge_commit": "04deaa3ac953555ff014760200963b5dc5104b17"
+  },
+  "source_blobs": {
+    "scripts/verify_research_alpha_owner_reads.py": "5601a689e425dfec4c4ebd37216086d19cd2cc93",
+    "scripts/test_verify_research_alpha_owner_reads.py": "dacff5f4b8482aa8b1f29bc5d8fd427a480533e6"
+  },
+  "scope": "Offline development evidence only. The synthetic fixture uses BFF projections, while the verifier reads JSON with the Python standard library. No hosted read, browser action, login, deployment, approval or change to parent #7888.",
+  "rejoin": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 owns hosted evidence in docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104/evidence.json. On one accepted release, record the hosted manifest FE/BFF SHAs, owner version, workflow run, tenant alias, window, export digest, counts and differences. Run this check alongside acceptance/probes/mgmt-strategy-meeting-research-readable and #8912 scripts/verify_evolution_owner_recount.py. Open every /management/experiments row and its runs in the browser and trace /management/alpha-factory cards on that same release. Journal, qualification, draft reload, isolated stimulus, actual human approval and real terminal research execution remain on the parent.",
+  "command": "python3 scripts/verify_research_alpha_owner_reads.py --snapshot /path/to/deidentified.json --tenant-id tenant-a",
+  "report": "Exit 0 only on a verified nonempty research task/run and replicated sample. Exit 1 reports structural failures or differences. Locations use zero-based indices. missing_expected uses owner visible order. Missing counts after a structural failure are unknown. The verifier cannot authenticate an export or prove simultaneous omission from both sources. Retain original source totals and provenance through the approved capture process.",
+  "export_contract": {
+    "fixture": "scripts/test_verify_research_alpha_owner_reads.py sample() gives an executable two-page example. Use approved captures only. Omit credentials, names, objectives, raw errors and unrelated payloads. Replace IDs consistently across sources, preserving lexical order for timestamp ties. Retain the ACCEPTANCE TEST title prefix where applicable. Trim repeated aliases identically.",
+    "root": "One object containing tasks, runs, entries, research_pages[], details[], alpha_pages[] and optionally personas. Every read is {tenant_id, captured_at, http_status, request, body}. All HTTP statuses must be 200. Use normalized request objects below with explicit defaults. Use RFC 3339 timestamps with timezone. All capture and snapshot times must fit within 300 seconds, as in #8912. This bound does not apply to historical creation times.",
+    "owner": "tasks, runs, entries and personas add total (independent export row count) and use request {} with a complete array body. tasks also adds excluded_unscoped_count. Use approved tenant projections of unfiltered /api/research-orchestrator/tasks and /runs without limit, cursor, task or status filters. The legacy arrays are unscoped. Exclude other tenants before export and count unscoped tasks without exporting them. Keep every run linked by task_id, including unstamped legacy runs. Reject ambiguous ownership. Never substitute the Alpha first page for the research run set.",
+    "tasks": "Keep task_id, id if present, tenant_id or constraints.tenant_id, constraints, status, created_at, task_type, title marker, data_scope including constraints.data_scope and dataset_lineage persona IDs. Preserve missing optional fields. Use the recorded task or run id fallback only when the named field is absent.",
+    "runs": "Keep run_id, id if present, task_id, tenant_id when stamped, created_at, updated_at, adapter, dispatch_mode, requested_mode, status, data_scope, parameters.data_scope, metadata.replication_gate.passed and dataset_lineage. Preserve direct and metadata lineage persona_ids or persona_id. Research latest sorts by created_at, updated_at, run_id.",
+    "personas": "When rapid_eval classification depends on lineage, include the successful directory export reduced to persona_id, data_scope (classify_persona_data_scope result) and release_probe (boolean from the owner display label using the existing strategy_stub_reason probe predicate). Missing classification fails closed. A mixed cohort stays visible.",
+    "research_pages": "All /bff/research-tasks pages in order. request {view: research, include_non_real: false, page_size: 1..200, page_token: null then decimal offset strings}. Keep page_info, next_page_token, meta and the identical items, data, tasks arrays. Preserve meta.status, snapshot_at, surfaces.research_tasks status and source, and both copies of hidden_non_real_count and excluded_unscoped_count. Each item needs id, task_id, task_type, status, created_at, is_non_real, non_real_reason, run_count and the complete latest_run or null. Collector checks and hidden rows stay in the owner denominator.",
+    "details": "One /bff/research-tasks/{task_id} per visible task. request {task_id}. Keep meta including research_tasks surface and all three detail copies (root, data, task) with the list fields plus ordered runs including id, run_id, task_id, tenant stamp if present, status, adapter, dispatch_mode, requested_mode, created_at and updated_at.",
+    "entries": "Complete /api/research-orchestrator/alpha-replication/entries. Keep admission_id, tenant_id, strategy_id, strategy_spec_id, approval_decision_id, status, admission_status, queue_status, experiment_task_id, experiment_run_ids, authority_task_id, authority_run_ids and any embedded replication_gate. Preserve nulls and arrays separately. Match by actual card identity and spec. Never derive IDs from strategy text or equate experiment and authority IDs.",
+    "alpha_pages": "All unfiltered /bff/alpha-factory pages. request {page: 1-based number, page_size: 1..100}. Keep page_info, meta.snapshot_at, filters.lane, alpha_factory and alpha_factory_runs surfaces including runs_used and truncated, items, data.items, snapshotAt and snapshot_at in data, data.counts.passes, full data.lanes and repeated discovered, scaffolded, replicated and document_checked arrays. Keep card id, lane, gate, entry fields and projected lineage IDs. For demands, hypothesis cards and template searches retain id, lane and kind. Only items paginate. A completed admission needs a passing embedded gate or a completed passing experiment run in the newest 200 tenant-stamped runs ordered by created_at and run_id. Document checks remain outside the lanes."
+  },
+  "contracts": [
+    "services/control-plane/bff/research/routes/tasks.py",
+    "services/control-plane/bff/console_gap/alpha_factory.py",
+    "services/research/main.py",
+    "services/control-plane/bff/strategies/routes/common.py",
+    "acceptance/probes/mgmt-strategy-meeting-research-readable"
+  ],
+  "validations": [
+    {
+      "command": "timeout 100 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short scripts/test_verify_research_alpha_owner_reads.py",
+      "exit": 0,
+      "passed": 79,
+      "warnings": 2,
+      "seconds": 7.94
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short acceptance/test_mgmt_strategy_meeting_research_readable.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/alpha_replication/test_replication_entries_read.py services/research/tests/test_research_runs_page.py",
+      "exit": 0,
+      "passed": 94,
+      "warnings": 135,
+      "seconds": 21.42
+    }
+  ],
+  "runtime_budget": "On demand, one supplied file per invocation, one JSON report on stdout. No network calls, scheduled jobs, hosted writers, stored records or daily growth (0 bytes/day). Memory is released on exit. Export retention stays with the approved operator process.",
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research",
+      "finding": "Inherited from #8908 and #8912. Non-pool retrain OOS child_artifact_id and Registry candidate_artifact_id differ. Keep both receipts and verify the relationship separately on the parent. No new out-of-scope findings."
+    }
+  ]
+}

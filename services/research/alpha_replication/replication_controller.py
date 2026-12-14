@@ -288,12 +288,15 @@ TEMPLATE_TURN_WAIT_SECONDS = 300
 _TEMPLATE_TURN_ENV = "ALPHA_REPLICATION_TEMPLATE_TURN"
 
 
-def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
+def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
+                              reuse_loaded_market: bool = False) -> Any:
     """``readiness(entry, demand)`` for the admission owner: None when a card can be evaluated now, else the reason.
 
     Asked after the demand match and before the Governance proposal. It applies the checks the evaluation itself
     will apply (the weekly template evaluation is not running a batch, memory allows a 60-symbol evaluation, and
-    the governed evaluation dataset loads), so no card is approved while its data is unavailable."""
+    the governed evaluation dataset loads, and any declared fundamental inputs cover the full governed boundary
+    before the gate's in-sample window starts), so no card is approved while its data is unavailable."""
+    from services.research.alpha_replication.admission import card_fundamental_coverage_reason
     from services.research.alpha_replication.card_production_wiring import (
         GOVERNED_MARKET_DATASET_ID,
         WHOLE_MARKET_SCOPE,
@@ -306,7 +309,13 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         note_refused_market_read,
     )
 
+    loaded: dict[str, Any] = {}
+
     def readiness(entry: Mapping[str, Any], demand: Mapping[str, Any]) -> str | None:
+        if reuse_loaded_market and "resolved" in loaded:
+            resolved_cached = loaded["resolved"]
+            market = resolved_cached.get("candidate_pool_market") if isinstance(resolved_cached, Mapping) else None
+            return card_fundamental_coverage_reason(entry, market, dataset=resolved_cached)
         # Held, not just looked at: the dataset load below is itself a whole-market allocation.
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             return TEMPLATE_BATCH_RUNNING_REASON
@@ -314,29 +323,65 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
             blocked = check_market_memory_or_in_flight(config.memory_probe)
             if blocked:
                 return blocked
-            reason = load()
+            reason, resolved = load()
             CARD_MARKET_READ.set()
             if reason is None:
                 MARKET_WORK_DONE.set()  # the dataset was loaded: its heap stays behind
+                if reuse_loaded_market and isinstance(resolved, Mapping):
+                    loaded["resolved"] = resolved
+                market = resolved.get("candidate_pool_market") if isinstance(resolved, Mapping) else None
+                return card_fundamental_coverage_reason(entry, market, dataset=resolved)
             else:
                 note_refused_market_read(config.memory_probe)
             return reason
         finally:
             MARKET_EVALUATION_LOCK.release()
 
-    def load() -> str | None:
+    def load() -> tuple[str | None, Mapping[str, Any] | None]:
         if config.dataset_resolver is None:
-            return "evaluation_data_unavailable:dataset_resolver_not_wired"
+            return "evaluation_data_unavailable:dataset_resolver_not_wired", None
         try:
             resolved = config.dataset_resolver(
                 {"dataset_id": GOVERNED_MARKET_DATASET_ID, "scope": WHOLE_MARKET_SCOPE})
         except Exception as exc:  # noqa: BLE001 - named, never discarded
-            return f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500]
+            return f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500], None
         if not isinstance(resolved, Mapping) or not resolved.get("records"):
-            return "evaluation_data_unavailable:no_records"
-        return None
+            return "evaluation_data_unavailable:no_records", None
+        return None, resolved
 
+    def _loaded_resolved() -> Mapping[str, Any] | None:
+        resolved = loaded.get("resolved")
+        return resolved if isinstance(resolved, Mapping) else None
+
+    def _loaded_market() -> Mapping[str, Any] | None:
+        resolved = loaded.get("resolved")
+        return resolved.get("candidate_pool_market") if isinstance(resolved, Mapping) else None
+
+    readiness._loaded_resolved = _loaded_resolved  # type: ignore[attr-defined]
+    readiness._loaded_market = _loaded_market  # type: ignore[attr-defined]
     return readiness
+
+
+def _has_waiting_card_for_admission(queue: AlphaReplicationQueue, tenant_id: str) -> bool:
+    """True while an admitted card is awaiting evaluation (excluding pending ``needs_data:`` holds).
+
+    An already-admitted card deferred on missing fundamental coverage stays pending so it
+    recovers automatically once coverage arrives, without starving fresh price-only drafts.
+    """
+    if not queue.has_waiting(tenant_id, source_kind="card"):
+        return False
+    return any(
+        entry.get("tenant_id") == tenant_id
+        and str(entry.get("source_kind") or "spec") == "card"
+        and (
+            entry.get("status") == "claimed"
+            or (
+                entry.get("status") == "pending"
+                and not str(entry.get("deferred_reason") or "").startswith("needs_data:")
+            )
+        )
+        for entry in queue.list_all()
+    )
 
 
 def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
@@ -348,15 +393,18 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
     from services.research.alpha_replication.admission import (
         CardSpecAdmissionOwner,
         _card_wiring,
+        card_fundamental_coverage_gaps,
         card_unserved_datasets,
+        needs_data_missing_datasets,
     )
 
     queue = queue or AlphaReplicationQueue(config.data_dir)
-    if queue.has_waiting(tenant_id, source_kind="card"):
+    if _has_waiting_card_for_admission(queue, tenant_id):
         return [{"status": "waiting", "reason": "admitted_card_awaiting_evaluation"}]
+    readiness = card_evaluation_readiness(config, reuse_loaded_market=True)
     owner = CardSpecAdmissionOwner(
         registrar=config.card_registrar, store=config.admission_store, matcher=config.card_matcher,
-        readiness=card_evaluation_readiness(config),
+        readiness=readiness,
     )
     demands = list(config.demands_provider(tenant_id))
     cursor_before = getattr(config, "card_draft_cursor", None)
@@ -378,6 +426,19 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
                 and _card_wiring(entry).get("status") == "gate_ready"
             ):
                 missing = card_unserved_datasets(entry)
+                if not missing:
+                    loaded_resolved = readiness._loaded_resolved()
+                    loaded_market = readiness._loaded_market()
+                    if loaded_resolved is not None or loaded_market is not None:
+                        gaps = card_fundamental_coverage_gaps(
+                            entry, loaded_market, dataset=loaded_resolved
+                        )
+                        if gaps:
+                            missing = tuple(sorted({
+                                str(g.get("dataset") or "").strip()
+                                for g in gaps
+                                if isinstance(g, Mapping) and str(g.get("dataset") or "").strip()
+                            }))
                 if missing and holds is not None:
                     holds.record_held(str(entry.get("registry_id") or ""), missing)
             continue
@@ -388,7 +449,7 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
                        "reason": f"{type(exc).__name__}:{str(exc)[:160]}"}
         reason = str(outcome.get("reason") or "")
         if outcome.get("status") == "draft" and reason.startswith("needs_data:"):
-            missing_names = [ds for ds in reason.removeprefix("needs_data:").split(",") if ds]
+            missing_names = needs_data_missing_datasets(reason)
             if holds is not None and missing_names:
                 holds.record_held(str(entry.get("registry_id") or ""), missing_names)
         if outcome["status"] != "draft" or reason == "no_open_demand_match":

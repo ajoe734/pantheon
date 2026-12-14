@@ -374,7 +374,7 @@ def test_both_retirement_probes_preserve_pending_paused_successor():
     bindings = [old, destination]
     since = parse_ts("2026-12-01T00:00:00Z")
     report = psp.retirement_acceptance_report(bindings, lambda bid: stores[bid],
-        lambda _: pytest.fail("pending hold must not query runtime execution"), now=parse_ts(NOW), since=since)
+        lambda rid, bid: pytest.fail("pending hold must not query runtime execution"), now=parse_ts(NOW), since=since)
     assert report["exit_code"] == 77 and not report["failures"]
     assert report["waiting"] == ["successor_paused:" + pending["decision_id"]]
     probe = load_probe("paper-parked-decision-superseded")
@@ -385,8 +385,22 @@ def test_both_retirement_probes_preserve_pending_paused_successor():
         "status": "expired_no_price", "fill": None, "reason": "superseded_by_publication",
         "retired_binding_id": old["binding_id"]})
     assert probe.check(bindings, lambda bid: stores[bid], lambda _: {}, now=parse_ts(NOW), since=since)["exit_code"] == 1
-    assert psp.retirement_acceptance_report(bindings, lambda bid: stores[bid], lambda _: {},
+    assert psp.retirement_acceptance_report(bindings, lambda bid: stores[bid], lambda rid, bid: {},
         now=parse_ts(NOW), since=since)["exit_code"] == 1
+
+
+def test_settled_without_marker_waits_for_release_even_when_successor_pauses():
+    _, stores, old, destination, pending = world(reason="market_input_stale")
+    did = pending["decision_id"]
+    stores[old["binding_id"]].put_decision_record(did + psp.SETTLEMENT_RECORD_SUFFIX, {
+        "status": "settled", "fill": {"price": 220}, "retired_binding_id": old["binding_id"]})
+    for status, reason in (("paused", "successor_paused"), ("active", "release_pending")):
+        destination["status"] = status
+        report = psp.retirement_acceptance_report(
+            [old, destination], stores.__getitem__, lambda *_: pytest.fail("no release yet"),
+            history=lambda: pytest.fail("no release yet"), now=parse_ts(NOW), since=parse_ts("2026-12-01T00:00:00Z"))
+        assert report["exit_code"] == 77 and not report["failures"]
+        assert report["waiting"] == [reason + ":" + did]
 
 
 def test_operator_expiry_releases_counterfactual_carrier_marks():
