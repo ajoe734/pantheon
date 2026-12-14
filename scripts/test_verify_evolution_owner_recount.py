@@ -5751,6 +5751,17 @@ def _make_fixed_clock_snapshot_requester(
             return val(kind, path) if callable(val) else copy.deepcopy(val)
         if kind == "bff":
             if parsed.path == "/bff/management/evolution-journal":
+                if "bff_journal_pages" in snap_copy and snap_copy["bff_journal_pages"] is not None:
+                    j_pages = snap_copy["bff_journal_pages"]
+                    tok = qs.get("page_token", [None])[0]
+                    if not tok:
+                        return copy.deepcopy(j_pages[0])
+                    for p_idx, page in enumerate(j_pages[:-1]):
+                        if str((page.get("page_info") or {}).get("next_page_token") or "") == tok:
+                            return copy.deepcopy(j_pages[p_idx + 1])
+                    if tok.isdigit() and int(tok) < len(j_pages):
+                        return copy.deepcopy(j_pages[int(tok)])
+                    raise AssertionError(f"unexpected journal page_token: {tok}")
                 return copy.deepcopy(snap_copy["bff_journal"])
             if parsed.path == "/api/v1/evolution-decisions":
                 idx = 1 if qs.get("page_token") == ["4"] else 0
@@ -9198,3 +9209,235 @@ def test_round21_finding3_embedded_decision_exclusion_and_created_at_alignment(t
         prog["qualification"]["evaluated_at"] = "2025-12-14T01:59:00Z"
         prog["qualification"]["policy_version"] = "2025-11-01.0"
     _r19_assert_pass_all(tmp_path, "r21_f3_pos_historical_replay", snap_3c_hist)
+
+
+# ---------------------------------------------------------------------------
+# 28. Review-round-22 regression checks (Findings 1-2)
+# ---------------------------------------------------------------------------
+
+
+def _r22_two_page_journal_snap(
+    row1: Dict[str, Any],
+    row2: Dict[str, Any],
+    *,
+    extra_raw_dup: bool = False,
+) -> Dict[str, Any]:
+    from services.control_plane.bff.evolution.service import evolution_journal_summary
+
+    base = _r21_snap_for_decision(0)
+    if extra_raw_dup:
+        base["owner_decisions"].append(copy.deepcopy(base["owner_decisions"][0]))
+    j_sum = evolution_journal_summary([row1, row2], 1)
+    auto_counts = copy.deepcopy(base["bff_journal"]["data"]["auto_proposal_counts"])
+    base_meta = copy.deepcopy(base["bff_journal"]["meta"])
+    base.pop("bff_journal", None)
+    base["bff_journal_pages"] = [
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": [copy.deepcopy(row1)],
+                "summary": copy.deepcopy(j_sum),
+                "auto_proposal_counts": copy.deepcopy(auto_counts),
+            },
+            "page_info": {"next_page_token": "1", "total": 2, "page_size": 1},
+            "meta": copy.deepcopy(base_meta),
+        },
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": [copy.deepcopy(row2)],
+                "summary": copy.deepcopy(j_sum),
+                "auto_proposal_counts": copy.deepcopy(auto_counts),
+            },
+            "page_info": {"next_page_token": None, "total": 2, "page_size": 1},
+            "meta": copy.deepcopy(base_meta),
+        },
+    ]
+    return base
+
+
+def test_round22_finding1_journal_item_identity_and_cross_page_decision_dedup(tmp_path: Path) -> None:
+    row1 = _r21_journal_item_with_real_projection(_positive_snapshot()["owner_decisions"][0])
+
+    # 1a: Exact Codex repro - copy row1 to page 2, delete source_id, change id/journal_id to
+    # evolution_decision:dec-thresh-fail-2 while embedded decision/record/mutation_review stay dec-qual-1 -> MUST FAIL
+    row2_codex = copy.deepcopy(row1)
+    row2_codex.pop("source_id", None)
+    row2_codex.pop("sourceId", None)
+    row2_codex["id"] = "evolution_decision:dec-thresh-fail-2"
+    row2_codex["journal_id"] = "evolution_decision:dec-thresh-fail-2"
+    snap_1a = _r22_two_page_journal_snap(row1, row2_codex)
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f1_codex_repro_deleted_source_id_dup_decision",
+        snap_1a,
+        (
+            "missing_source_id",
+            "journal_id_embedded_mismatch",
+            "duplicate_journal_item_across_pages:evolution_decision:dec-qual-1",
+            "unique_items_lt_total:1<2",
+        ),
+    )
+
+    # 1b-i: Tamper source_id + id + journal_id to dec-thresh-fail-2 while embedded decision/record/mutation_review
+    # remain dec-qual-1 -> MUST FAIL
+    row2_tamper_sid = copy.deepcopy(row1)
+    row2_tamper_sid["source_id"] = "dec-thresh-fail-2"
+    row2_tamper_sid["id"] = "evolution_decision:dec-thresh-fail-2"
+    row2_tamper_sid["journal_id"] = "evolution_decision:dec-thresh-fail-2"
+    snap_1b_i = _r22_two_page_journal_snap(row1, row2_tamper_sid)
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f1_tampered_source_id_dup_embedded_decision",
+        snap_1b_i,
+        (
+            "source_id_embedded_mismatch",
+            "journal_id_embedded_mismatch",
+            "duplicate_journal_item_across_pages:evolution_decision:dec-qual-1",
+            "unique_items_lt_total:1<2",
+        ),
+    )
+
+    # 1b-ii: Keep source_id="dec-qual-1" with tampered id/journal_id -> MUST FAIL
+    row2_keep_sid = copy.deepcopy(row1)
+    row2_keep_sid["id"] = "evolution_decision:dec-thresh-fail-2"
+    row2_keep_sid["journal_id"] = "evolution_decision:dec-thresh-fail-2"
+    snap_1b_ii = _r22_two_page_journal_snap(row1, row2_keep_sid)
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f1_keep_source_id_tampered_journal_id",
+        snap_1b_ii,
+        (
+            "journal_id_source_mismatch",
+            "journal_id_embedded_mismatch",
+            "duplicate_journal_item_across_pages:evolution_decision:dec-qual-1",
+            "unique_items_lt_total:1<2",
+        ),
+    )
+
+    # 1b-iii: Keep only mutation_review (drop decision/record and source_id) with tampered id/journal_id -> MUST FAIL
+    row2_mr_only = copy.deepcopy(row1)
+    row2_mr_only.pop("decision", None)
+    row2_mr_only.pop("record", None)
+    row2_mr_only.pop("source_id", None)
+    row2_mr_only["id"] = "evolution_decision:dec-thresh-fail-2"
+    row2_mr_only["journal_id"] = "evolution_decision:dec-thresh-fail-2"
+    snap_1b_iii = _r22_two_page_journal_snap(row1, row2_mr_only)
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f1_mr_only_deleted_source_id",
+        snap_1b_iii,
+        (
+            "missing_source_id",
+            "journal_id_embedded_mismatch",
+            "duplicate_journal_item_across_pages:evolution_decision:dec-qual-1",
+            "unique_items_lt_total:1<2",
+        ),
+    )
+
+    # 1c: Single-page Journal item missing source_id or with journal_id disagreeing with entry_type:source_id -> MUST FAIL
+    snap_1c_missing_sid = _r21_snap_for_decision(0)
+    snap_1c_missing_sid["bff_journal"]["data"]["items"][0].pop("source_id", None)
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f1_single_page_missing_source_id",
+        snap_1c_missing_sid,
+        ("missing_source_id",),
+    )
+
+    snap_1c_bad_jid = _r21_snap_for_decision(0)
+    snap_1c_bad_jid["bff_journal"]["data"]["items"][0]["id"] = "evolution_decision:dec-thresh-fail-2"
+    snap_1c_bad_jid["bff_journal"]["data"]["items"][0]["journal_id"] = "evolution_decision:dec-thresh-fail-2"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f1_single_page_mismatched_journal_id",
+        snap_1c_bad_jid,
+        ("journal_id_source_mismatch", "journal_id_embedded_mismatch", "journal_id_mismatch"),
+    )
+
+    # 1d: Positive companion - two distinct decisions (dec-qual-1, dec-thresh-fail-2) across 2 pages +
+    # legal raw decision duplicate + history subset (2) independent of auto_proposal_counts (7) -> PASSES
+    row2_distinct = _r21_journal_item_with_real_projection(_positive_snapshot()["owner_decisions"][1])
+    snap_1d_pos = _r22_two_page_journal_snap(row1, row2_distinct, extra_raw_dup=True)
+    _r19_assert_pass_all(tmp_path, "r22_f1_pos_two_distinct_decisions_with_raw_dup", snap_1d_pos)
+    res_pos = verifier.verify_snapshot(copy.deepcopy(snap_1d_pos), tenant_id=TENANT)
+    assert res_pos["decisions"]["duplicates_removed"] == 1
+    assert res_pos["journal_recount"]["recounted"]["total"] == 7
+
+
+def test_round22_finding2_contradictory_qualification_or_draft_invalidates_zero_links(
+    tmp_path: Path,
+) -> None:
+    # 2a: Exact Codex repro 1 - items[0].qualified = False on both owner and BFF while criteria all passed
+    # and program_id="prog-auto-1" -> MUST FAIL with zero_forbidden_links_verified=False and 3 null counts
+    snap_2a = _positive_snapshot()
+    snap_2a["owner_qualification_pages"][0]["items"][0]["qualified"] = False
+    snap_2a["bff_qualification_pages"][0]["data"]["items"][0]["qualified"] = False
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f2_contradictory_qualified_false",
+        snap_2a,
+        ("qualification_row_mismatch:dec-qual-1:qualified=False!=recounted=True",),
+    )
+
+    # 2b: Exact Codex repro 2 - items[1].drafted = True on both owner and BFF (unqualified, program_id=None)
+    # -> MUST FAIL with zero_forbidden_links_verified=False and 3 null counts
+    snap_2b = _positive_snapshot()
+    snap_2b["owner_qualification_pages"][0]["items"][1]["drafted"] = True
+    snap_2b["bff_qualification_pages"][0]["data"]["items"][1]["drafted"] = True
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f2_unqualified_row_drafted_true",
+        snap_2b,
+        ("forbidden_qualification_draft:unqualified_row_drafted:dec-thresh-fail-2",),
+    )
+
+    # 2b-ii: Sub-variant where summary drafted is also mutated to 2 on both sides -> MUST FAIL with 3 null counts
+    snap_2b_sum = copy.deepcopy(snap_2b)
+    for qp in snap_2b_sum["owner_qualification_pages"]:
+        qp["drafted"] = 2
+    for qp in snap_2b_sum["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 2
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f2_unqualified_row_drafted_true_with_summary_2",
+        snap_2b_sum,
+        ("forbidden_qualification_draft:unqualified_row_drafted:dec-thresh-fail-2",),
+    )
+
+    # 2c: Adjacent contradictions (first_failing_criterion mismatch and summary qualified=0) -> 3 null counts
+    snap_2c_ff = _positive_snapshot()
+    snap_2c_ff["owner_qualification_pages"][0]["items"][1]["first_failing_criterion"] = "real_threshold_signal"
+    snap_2c_ff["bff_qualification_pages"][0]["data"]["items"][1]["first_failing_criterion"] = "real_threshold_signal"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f2_first_failing_criterion_mismatch",
+        snap_2c_ff,
+        ("qualification_row_mismatch:dec-thresh-fail-2:first_failing=",),
+    )
+
+    snap_2c_sum = _positive_snapshot()
+    for qp in snap_2c_sum["owner_qualification_pages"]:
+        qp["qualified"] = 0
+    for qp in snap_2c_sum["bff_qualification_pages"]:
+        qp["data"]["qualified"] = 0
+    _r19_assert_fail_all(
+        tmp_path,
+        "r22_f2_summary_qualified_mismatch",
+        snap_2c_sum,
+        ("qualification_summary_mismatch:qualified:",),
+    )
+
+    # 2d: Positive baseline + genuine forbidden link on consistent qualification report keeps concrete count=1
+    _r19_assert_pass_all(tmp_path, "r22_f2_pos_baseline", _positive_snapshot())
+
+    snap_2d_forb = _positive_snapshot()
+    snap_2d_forb["owner_programs"][1]["source_decision_ids"].append("dec-thresh-fail-2")
+    snap_2d_forb["bff_programs_pages"][1]["items"][0]["source_decision_ids"].append("dec-thresh-fail-2")
+    res_forb = verifier.verify_snapshot(copy.deepcopy(snap_2d_forb), tenant_id=TENANT)
+    assert res_forb["passed"] is False
+    assert "forbidden_program_link:unqualified:1" in res_forb["failures"]
+    assert res_forb["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert res_forb["forbidden_program_links"]["unqualified_linked_count"] == 1
+    assert res_forb["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert res_forb["forbidden_program_links"]["incident_severity_linked_count"] == 0

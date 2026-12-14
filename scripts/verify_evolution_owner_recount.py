@@ -3722,6 +3722,8 @@ def _collect_journal_pages(
     single_page = len(pages) == 1
     seen_journal_ids: Dict[str, int] = {}
     seen_entry_source_keys: Dict[Tuple[str, str], int] = {}
+    seen_journal_decision_ids: Dict[str, int] = {}
+    unique_actual_identities: Set[Tuple[str, str]] = set()
     has_duplicate_journal_item = False
 
     relevant_surfaces = (
@@ -4142,27 +4144,156 @@ def _collect_journal_pages(
                         sid_invalid = True
 
                     entry_type_str = et_vals[0] if et_vals and not et_invalid else ""
+                    if not et_vals and not et_invalid:
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_missing_entry_type"
+                        )
                     if entry_type_str == "evolution_decision":
                         total_decision_items += 1
                     source_id_str = sid_vals[0] if sid_vals and not sid_invalid else ""
+                    if not sid_vals and not sid_invalid:
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_missing_source_id"
+                        )
+                    explicit_jid = jid_vals[0] if jid_vals and not jid_invalid else ""
+                    if not jid_vals and not jid_invalid:
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_missing_journal_id"
+                        )
+
+                    embedded_source_ids: List[Tuple[str, str]] = []
+                    embedded_decision_ids: List[str] = []
+                    decision_sub_present = any(
+                        isinstance(j_item.get(k), Mapping)
+                        for k in ("decision", "mutation_review", "mutationReview")
+                    )
+                    if (
+                        entry_type_str
+                        and entry_type_str != "evolution_decision"
+                        and decision_sub_present
+                    ):
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_entry_type_embedded_mismatch"
+                        )
+                    if entry_type_str == "evolution_decision" or decision_sub_present:
+                        raw_dec_obj = j_item.get("decision")
+                        if isinstance(raw_dec_obj, Mapping):
+                            did = _record_id(
+                                raw_dec_obj, "decision_id", "id", "evolution_decision_id"
+                            )
+                            if did:
+                                embedded_source_ids.append(("decision", did))
+                                embedded_decision_ids.append(did)
+                            else:
+                                failures.append(
+                                    f"malformed_source:{page_label}:item_{j_idx}_decision_missing_id"
+                                )
+                        raw_rec_obj = j_item.get("record")
+                        if isinstance(raw_rec_obj, Mapping) and entry_type_str in (
+                            "",
+                            "evolution_decision",
+                        ):
+                            rid = _record_id(
+                                raw_rec_obj, "decision_id", "id", "evolution_decision_id"
+                            )
+                            if rid:
+                                embedded_source_ids.append(("record", rid))
+                                embedded_decision_ids.append(rid)
+                            else:
+                                failures.append(
+                                    f"malformed_source:{page_label}:item_{j_idx}_record_missing_id"
+                                )
+                        for mr_k in ("mutation_review", "mutationReview"):
+                            raw_mr_obj = j_item.get(mr_k)
+                            if isinstance(raw_mr_obj, Mapping):
+                                mid = _record_id(
+                                    raw_mr_obj,
+                                    "decision_id",
+                                    "decisionId",
+                                    "id",
+                                    "evolution_decision_id",
+                                )
+                                if mid:
+                                    embedded_source_ids.append((mr_k, mid))
+                                    embedded_decision_ids.append(mid)
+                                else:
+                                    failures.append(
+                                        f"malformed_source:{page_label}:item_{j_idx}_{mr_k}_missing_id"
+                                    )
+                    elif entry_type_str == "postmortem":
+                        for pm_k in ("postmortem", "record"):
+                            raw_pm_obj = j_item.get(pm_k)
+                            if isinstance(raw_pm_obj, Mapping):
+                                pid = _record_id(raw_pm_obj, "postmortem_id", "report_id", "id")
+                                if pid:
+                                    embedded_source_ids.append((pm_k, pid))
+                    elif entry_type_str == "freeze_order":
+                        for fo_k in ("freeze_order", "freezeOrder", "record"):
+                            raw_fo_obj = j_item.get(fo_k)
+                            if isinstance(raw_fo_obj, Mapping):
+                                fid = _record_id(raw_fo_obj, "freeze_order_id", "id")
+                                if fid:
+                                    embedded_source_ids.append((fo_k, fid))
+                    elif entry_type_str == "rollback":
+                        for rb_k in ("rollback", "record"):
+                            raw_rb_obj = j_item.get(rb_k)
+                            if isinstance(raw_rb_obj, Mapping):
+                                rbid = _record_id(raw_rb_obj, "rollback_id", "id")
+                                if rbid:
+                                    embedded_source_ids.append((rb_k, rbid))
+                    elif entry_type_str == "pool_version":
+                        raw_pv_obj = j_item.get("record")
+                        if isinstance(raw_pv_obj, Mapping):
+                            pv_pid = raw_pv_obj.get("persona_id")
+                            pv_num = raw_pv_obj.get("pool_version")
+                            if isinstance(pv_pid, str) and pv_pid.strip() and pv_num is not None:
+                                embedded_source_ids.append(
+                                    ("record", f"{pv_pid.strip()}:v{pv_num}")
+                                )
+
+                    embedded_id_set = list(dict.fromkeys(eid for _, eid in embedded_source_ids))
+                    if len(embedded_id_set) > 1:
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_conflicting_embedded_source_id"
+                        )
+                    if (
+                        explicit_jid
+                        and entry_type_str
+                        and source_id_str
+                        and explicit_jid != f"{entry_type_str}:{source_id_str}"
+                    ):
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_journal_id_source_mismatch"
+                        )
+                    if source_id_str and any(eid != source_id_str for eid in embedded_id_set):
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_source_id_embedded_mismatch"
+                        )
+                    if (
+                        explicit_jid
+                        and entry_type_str
+                        and any(
+                            explicit_jid != f"{entry_type_str}:{eid}" for eid in embedded_id_set
+                        )
+                    ):
+                        failures.append(
+                            f"malformed_source:{page_label}:item_{j_idx}_journal_id_embedded_mismatch"
+                        )
+
                     canonical_journal_id = (
-                        jid_vals[0]
-                        if jid_vals and not jid_invalid
+                        explicit_jid
+                        if explicit_jid
                         else (
                             f"{entry_type_str}:{source_id_str}"
                             if entry_type_str and source_id_str
                             else (
                                 source_id_str
+                                or (embedded_id_set[0] if embedded_id_set else "")
                                 or _record_id(j_item, "decision_id", "postmortem_id")
                             )
                         )
                     )
-                    if not canonical_journal_id:
-                        if not jid_invalid:
-                            failures.append(
-                                f"malformed_source:{page_label}:item_{j_idx}_missing_journal_id"
-                            )
-                    else:
+                    if canonical_journal_id:
                         dup_reported = False
                         if canonical_journal_id in seen_journal_ids:
                             has_duplicate_journal_item = True
@@ -4179,24 +4310,64 @@ def _collect_journal_pages(
                         else:
                             seen_journal_ids[canonical_journal_id] = idx
 
-                        if entry_type_str and source_id_str:
-                            es_key = (entry_type_str, source_id_str)
-                            if es_key in seen_entry_source_keys:
+                        actual_source_ids = list(
+                            dict.fromkeys(
+                                [
+                                    *embedded_id_set,
+                                    *([source_id_str] if source_id_str else []),
+                                ]
+                            )
+                        )
+                        if entry_type_str and actual_source_ids:
+                            unique_actual_identities.add((entry_type_str, actual_source_ids[0]))
+                            for asid in actual_source_ids:
+                                es_key = (entry_type_str, asid)
+                                if es_key in seen_entry_source_keys:
+                                    if not dup_reported:
+                                        has_duplicate_journal_item = True
+                                        dup_reported = True
+                                        s_es = _sanitize_journal_id(f"{entry_type_str}:{asid}")
+                                        if seen_entry_source_keys[es_key] != idx:
+                                            failures.append(
+                                                f"pagination_incomplete:bff_journal:duplicate_journal_item_across_pages:{s_es}"
+                                            )
+                                        else:
+                                            failures.append(
+                                                f"malformed_source:bff_journal:duplicate_journal_item:{s_es}"
+                                            )
+                                else:
+                                    seen_entry_source_keys[es_key] = idx
+                        else:
+                            unique_actual_identities.add(("", canonical_journal_id))
+
+                        actual_decision_ids = list(
+                            dict.fromkeys(
+                                [
+                                    *embedded_decision_ids,
+                                    *(
+                                        [source_id_str]
+                                        if entry_type_str == "evolution_decision" and source_id_str
+                                        else []
+                                    ),
+                                ]
+                            )
+                        )
+                        for adid in actual_decision_ids:
+                            if adid in seen_journal_decision_ids:
                                 if not dup_reported:
                                     has_duplicate_journal_item = True
-                                    s_es = _sanitize_journal_id(
-                                        f"{entry_type_str}:{source_id_str}"
-                                    )
-                                    if seen_entry_source_keys[es_key] != idx:
+                                    dup_reported = True
+                                    s_ad = _sanitize_journal_id(f"evolution_decision:{adid}")
+                                    if seen_journal_decision_ids[adid] != idx:
                                         failures.append(
-                                            f"pagination_incomplete:bff_journal:duplicate_journal_item_across_pages:{s_es}"
+                                            f"pagination_incomplete:bff_journal:duplicate_journal_item_across_pages:{s_ad}"
                                         )
                                     else:
                                         failures.append(
-                                            f"malformed_source:bff_journal:duplicate_journal_item:{s_es}"
+                                            f"malformed_source:bff_journal:duplicate_journal_item:{s_ad}"
                                         )
                             else:
-                                seen_entry_source_keys[es_key] = idx
+                                seen_journal_decision_ids[adid] = idx
         else:
             failures.append(f"malformed_source:bff_journal:page_{idx}_missing_items")
 
@@ -4344,9 +4515,14 @@ def _collect_journal_pages(
 
     if has_duplicate_journal_item:
         effective_total = reported_total if reported_total is not None else summary_reported_total
-        if effective_total is not None and len(seen_journal_ids) < effective_total:
+        unique_count = (
+            min(len(seen_journal_ids), len(unique_actual_identities))
+            if unique_actual_identities
+            else len(seen_journal_ids)
+        )
+        if effective_total is not None and unique_count < effective_total:
             failures.append(
-                f"pagination_incomplete:bff_journal:unique_items_lt_total:{len(seen_journal_ids)}<{effective_total}"
+                f"pagination_incomplete:bff_journal:unique_items_lt_total:{unique_count}<{effective_total}"
             )
 
     return first_journal_data, raw_bff_auto_counts, bff_auto_counts, journal_items
@@ -6644,12 +6820,14 @@ def verify_snapshot(
             failures.append(
                 f"qualification_row_mismatch:{dec_id}:qualified={_safe_format_scalar(row.get('qualified'))}!=recounted={row_qualified}"
             )
+            has_unverifiable_qual_row = True
         if row.get("first_failing_criterion") != row_first_failing:
             raw_ff = row.get("first_failing_criterion")
             safe_ff = raw_ff if (raw_ff is None or (isinstance(raw_ff, str) and raw_ff in CRITERIA)) else _safe_format_scalar(raw_ff)
             failures.append(
                 f"qualification_row_mismatch:{dec_id}:first_failing={safe_ff}!=recounted={row_first_failing}"
             )
+            has_unverifiable_qual_row = True
 
         if row_first_failing is not None:
             recounted_counts_by_fail[row_first_failing] = (
@@ -6696,8 +6874,11 @@ def verify_snapshot(
             unqualified_decision_ids.add(dec_id)
             if row.get("drafted") is True:
                 failures.append(f"forbidden_qualification_draft:unqualified_row_drafted:{dec_id}")
+                has_unverifiable_qual_row = True
             if row.get("program_id") not in (None, "") or row.get("programId") not in (None, ""):
                 failures.append(f"forbidden_program_link:unqualified_row_program_id:{dec_id}")
+                if not pid:
+                    has_unverifiable_qual_row = True
             if draft_error_vals:
                 failures.append(f"malformed_qualification_row:{s_dec_id}:unqualified_with_draft_error")
                 has_unverifiable_qual_row = True
@@ -6761,6 +6942,7 @@ def verify_snapshot(
                 failures.append(
                     f"qualification_summary_mismatch:{field}:reported={_safe_format_scalar(reported_val)}!=recounted={expected_val}"
                 )
+                has_unverifiable_qual_row = True
         reported_counts = qual_report.get("counts_by_first_failing_criterion")
         if (
             not isinstance(reported_counts, Mapping)
@@ -6772,16 +6954,19 @@ def verify_snapshot(
                 f"qualification_summary_mismatch:counts_by_first_failing_criterion:"
                 f"reported={_safe_format_criteria_counts(reported_counts)}!=recounted={recounted_counts_by_fail}"
             )
+            has_unverifiable_qual_row = True
         recounted_unqualified = recounted_evaluated - recounted_qualified
         if sum(recounted_counts_by_fail.values()) != recounted_unqualified:
             failures.append(
                 f"qualification_summary_mismatch:unaccounted_unqualified_rows:"
                 f"{sum(recounted_counts_by_fail.values())}!={recounted_unqualified}"
             )
+            has_unverifiable_qual_row = True
 
         # Cross-check proposed decisions against qualification evaluation window
         if not proposed_decisions:
             failures.append("empty_sample:proposed_decisions_empty")
+            has_unverifiable_qual_row = True
         excluded_infra_recount = 0
         for dec in proposed_decisions:
             dec_id = _record_id(dec, "decision_id", "id", "evolution_decision_id")
@@ -6791,6 +6976,7 @@ def verify_snapshot(
                     excluded_infra_decision_ids.add(dec_id)
                 if dec_id in qual_rows_by_id:
                     failures.append(f"qualification_infra_leak:{dec_id}")
+                    has_unverifiable_qual_row = True
             elif dec_id not in qual_rows_by_id:
                 failures.append(f"window_drift:proposed_decision_missing_from_qualification_report:{dec_id}")
                 has_unverifiable_qual_row = True
@@ -6805,6 +6991,7 @@ def verify_snapshot(
                 failures.append(
                     f"window_drift:qualification_row_decision_not_proposed:{dec_id}:{safe_dec_st}"
                 )
+                has_unverifiable_qual_row = True
 
         rep_excl = qual_report.get("excluded_infrastructure")
         if not _is_int(rep_excl) or rep_excl != excluded_infra_recount:
@@ -6812,6 +6999,7 @@ def verify_snapshot(
                 f"qualification_summary_mismatch:excluded_infrastructure:"
                 f"reported={_safe_format_scalar(rep_excl)}!=recounted={excluded_infra_recount}"
             )
+            has_unverifiable_qual_row = True
 
         if owner_qual is not None and bff_qual is not None:
             for field, expected_val in (
@@ -6826,6 +7014,7 @@ def verify_snapshot(
                     failures.append(
                         f"qualification_summary_mismatch:bff_qualification:{field}:reported={_safe_format_scalar(b_val)}!=recounted={expected_val}"
                     )
+                    has_unverifiable_qual_row = True
             b_counts = bff_qual.get("counts_by_first_failing_criterion")
             if (
                 not isinstance(b_counts, Mapping)
@@ -6837,6 +7026,7 @@ def verify_snapshot(
                     f"qualification_summary_mismatch:bff_qualification:counts_by_first_failing_criterion:"
                     f"reported={_safe_format_criteria_counts(b_counts)}!=recounted={recounted_counts_by_fail}"
                 )
+                has_unverifiable_qual_row = True
 
     # --- 9. Zero forbidden program linkages ---
     incident_followup_ids: Set[str] = set(qual_metric_followup_ids)
@@ -7161,6 +7351,14 @@ def verify_snapshot(
 
         src_id_val = _first_non_empty(j_item.get("source_id"), j_item.get("sourceId"))
         src_id_str = src_id_val.strip() if isinstance(src_id_val, str) and src_id_val.strip() else ""
+        if not src_id_str:
+            failures.append(f"malformed_journal_item:idx_{j_idx}:missing_source_id")
+            has_journal_decision_contradiction = True
+        explicit_item_jids = [
+            j_item.get(jk).strip()
+            for jk in ("journal_id", "journalId", "id")
+            if isinstance(j_item.get(jk), str) and j_item.get(jk).strip()
+        ]
         embedded_dec_ids: List[str] = []
         for sub_key, j_dec in embedded_decs:
             j_dec_id = _record_id(j_dec, "decision_id", "id", "evolution_decision_id")
@@ -7304,19 +7502,25 @@ def verify_snapshot(
                     has_journal_decision_contradiction = True
 
         ref_dec_ids: List[str] = list(dict.fromkeys(embedded_dec_ids))
-        if not ref_dec_ids and j_entry_type == "evolution_decision":
-            if not src_id_str:
-                failures.append(f"malformed_journal_item:idx_{j_idx}:missing_source_id")
-                has_journal_decision_contradiction = True
-            else:
-                ref_dec_ids = [src_id_str]
-                s_src_id = _sanitize_identifier(src_id_str)
-                for raw_label, raw_map in raw_decision_maps:
-                    if src_id_str not in raw_map:
-                        failures.append(
-                            f"window_drift:bff_journal_item:decision_missing_from_{raw_label}_decisions:{s_src_id}"
-                        )
-                        has_journal_decision_contradiction = True
+        if not ref_dec_ids and j_entry_type == "evolution_decision" and src_id_str:
+            ref_dec_ids = [src_id_str]
+            s_src_id = _sanitize_identifier(src_id_str)
+            for raw_label, raw_map in raw_decision_maps:
+                if src_id_str not in raw_map:
+                    failures.append(
+                        f"window_drift:bff_journal_item:decision_missing_from_{raw_label}_decisions:{s_src_id}"
+                    )
+                    has_journal_decision_contradiction = True
+
+        if j_entry_type == "evolution_decision" and explicit_item_jids:
+            check_dids = ref_dec_ids or ([src_id_str] if src_id_str else [])
+            for did in check_dids:
+                expected_jid = f"evolution_decision:{did}"
+                if any(jid != expected_jid for jid in explicit_item_jids):
+                    failures.append(
+                        f"journal_decision_mismatch:{_sanitize_identifier(did)}:journal_id_mismatch"
+                    )
+                    has_journal_decision_contradiction = True
 
         s_ref = _sanitize_identifier(ref_dec_ids[0] if ref_dec_ids else (src_id_str or f"idx_{j_idx}"))
 
@@ -7350,6 +7554,11 @@ def verify_snapshot(
             s_mr_id = _sanitize_identifier(mr_dec_id or s_ref)
 
             if mr_dec_id:
+                if j_entry_type == "evolution_decision" and explicit_item_jids:
+                    expected_mr_jid = f"evolution_decision:{mr_dec_id}"
+                    if any(jid != expected_mr_jid for jid in explicit_item_jids):
+                        failures.append(f"journal_decision_mismatch:{s_mr_id}:journal_id_mismatch")
+                        has_journal_decision_contradiction = True
                 if src_id_str and mr_dec_id != src_id_str:
                     failures.append(f"journal_decision_mismatch:{s_mr_id}:{mr_key}_source_id_mismatch")
                     has_journal_decision_contradiction = True
