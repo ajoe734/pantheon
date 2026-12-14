@@ -2654,6 +2654,66 @@ def test_14d_keep_set_matches_reference_query_on_hosted_row_shapes_and_rebuilds_
     asyncio.run(_verify_parity_and_rebuild())
 
 
+def test_14d_anchor_integrity_seeks_each_page_and_probes_source_by_id(pg_cluster: str) -> None:
+    """Count filtered rows too: an ordered index scan can still discard the entire prefix."""
+    import asyncpg  # type: ignore[import]
+    from services.telemetry.heartbeat_retention import (
+        _anchor_integrity_sql,
+        ensure_retention_14d_schema,
+    )
+
+    async def _check() -> None:
+        dsn = await _create_migrated_db(pg_cluster, "test_anchor_pages", with_trade_journey=False)
+        conn = await asyncpg.connect(dsn)
+        try:
+            await ensure_retention_14d_schema(conn)
+            await conn.execute("""
+                INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                SELECT md5(g::text), 'pnl_snapshot', now(), '{}'::jsonb
+                FROM generate_series(1, 56100) g;
+                INSERT INTO public.telemetry_retention_14d_anchors
+                    (rule_name, group_key, event_id, created_at, ingested_seq)
+                SELECT CASE WHEN ingested_seq <= 53511 THEN 'distinct_pnl_observations'
+                            ELSE 'latest_snapshot_by_created' END,
+                       lpad(ingested_seq::text, 5, '0'), event_id, created_at, ingested_seq
+                FROM public.telemetry_events ORDER BY event_id;
+                ANALYZE public.telemetry_events;
+                ANALYZE public.telemetry_retention_14d_anchors;
+                SET statement_timeout = '15s';
+            """)
+            for mode in ("force_generic_plan", "force_custom_plan"):
+                await conn.execute(f"SET plan_cache_mode = {mode}")
+                for first, args, count in (
+                    (True, "5000", 5000),
+                    (False, "5000, 'distinct_pnl_observations', '50000'", 5000),
+                    (False, "5000, 'latest_snapshot_by_created', '55000'", 1100),
+                ):
+                    await conn.execute(f"PREPARE verify_page AS {_anchor_integrity_sql(first=first)}")
+                    execute = f"EXECUTE verify_page({args})"
+                    for _ in range(6):
+                        row = await conn.fetchrow(execute)
+                        assert row["checked_rows"] == count
+                        assert row["has_missing"] is False
+                    raw = await conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {execute}")
+                    await conn.execute("DEALLOCATE verify_page")
+                    plan = json.loads(raw)[0]["Plan"]
+                    (anchor,) = _collect_plan_nodes_for_relation(plan, "telemetry_retention_14d_anchors")
+                    assert anchor["Index Name"] == "telemetry_retention_14d_anchors_pkey"
+                    assert anchor["Actual Rows"] == count and anchor["Actual Loops"] == 1
+                    assert anchor.get("Rows Removed by Filter", 0) == 0
+                    if not first:
+                        assert "group_key" in anchor["Index Cond"]
+                    (source,) = _collect_plan_nodes_for_relation(plan, "telemetry_events")
+                    assert source["Index Name"] == "telemetry_events_pkey"
+                    assert "event_id" in source["Index Cond"]
+                    assert source["Actual Rows"] == 1 and source["Actual Loops"] == count
+                    assert source.get("Rows Removed by Filter", 0) == 0
+        finally:
+            await conn.close()
+
+    asyncio.run(_check())
+
+
 def test_14d_per_batch_statements_touch_bounded_rows_independent_of_table_size(
     pg_cluster: str,
 ) -> None:
@@ -3366,6 +3426,7 @@ def test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_ancho
     """TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 1: truncated, dropped, partially deleted, or altered anchor state is detected and rebuilt before pruning without manually resetting checkpoint."""
     import asyncpg  # type: ignore[import]
     from services.telemetry.heartbeat_retention import (
+        _verify_stored_anchors_integrity,
         resolve_protected_telemetry_anchor_event_ids,
         run_heartbeat_retention_on_connection,
         sync_protected_telemetry_anchors,
@@ -3542,6 +3603,39 @@ def test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_ancho
                 for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
             }
             assert remaining_drop == {"dropped-e1", "dropped-e10"}
+
+            # A valid digest alone cannot prove the source still exists. With one
+            # row per page the oldest winner is on the last nonempty page, followed by
+            # an empty page when the set is intact.
+            await _seed_ten_signals(conn, "source")
+            await sync_protected_telemetry_anchors(conn, chunk_size=5)
+            expected = dict(await conn.fetchrow("""
+                SELECT anchor_row_count AS expected_row_count,
+                       anchor_digest_lo AS expected_digest_lo,
+                       anchor_digest_hi AS expected_digest_hi
+                FROM public.telemetry_retention_14d_state WHERE state_id = 'default'
+            """))
+            # Newest and newest-lifecycle share an event but count as two rows.
+            assert expected["expected_row_count"] == 3
+            assert await conn.fetchval("""
+                SELECT event_id FROM public.telemetry_retention_14d_anchors
+                ORDER BY rule_name DESC, group_key DESC LIMIT 1
+            """) == "source-e1"
+            assert await _verify_stored_anchors_integrity(conn, chunk_size=1, **expected)
+            for field in expected:
+                changed = {**expected, field: expected[field] ^ 1}
+                assert not await _verify_stored_anchors_integrity(conn, chunk_size=1, **changed)
+                missing = {**expected, field: None}
+                assert not await _verify_stored_anchors_integrity(conn, chunk_size=1, **missing)
+            await conn.execute("DELETE FROM public.telemetry_events WHERE event_id = 'source-e1'")
+            assert not await _verify_stored_anchors_integrity(conn, chunk_size=1, **expected)
+            partial = await run_heartbeat_retention_on_connection(
+                conn, now=now, batch_size=10, max_batches=1, anchor_chunk_size=3,
+            )
+            assert partial.status == "ok"
+            assert partial.phases["telemetry_events_14d"]["anchor_sync_complete"] is False
+            assert partial.telemetry_events_rows_deleted == 0
+            assert await conn.fetchval("SELECT COUNT(*) FROM public.telemetry_events") == 9
         finally:
             await conn.close()
 
