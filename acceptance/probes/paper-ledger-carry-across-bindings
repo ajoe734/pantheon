@@ -438,8 +438,6 @@ def _validate_pending_fill_publication_record(
             if cost_key in meta:
                 if not _is_finite_number(meta[cost_key]) or float(meta[cost_key]) < 0.0:
                     raise error_cls(error_code)
-        if PaperExecutionAlgorithm._is_futures_fill_metadata(meta):
-            raise error_cls(error_code)
         if "ledger_fill_count" in meta and meta["ledger_fill_count"] is not None:
             raw_lfc = meta["ledger_fill_count"]
             if isinstance(raw_lfc, bool) or not isinstance(raw_lfc, int) or raw_lfc < 1:
@@ -583,6 +581,13 @@ def _check_pending_fill_matches_history_event(
         and isinstance(eff_hev_sym, str)
         and PaperExecutionAlgorithm._is_legacy_missing_cost_cash_fill(eff_rec_sym, rec_meta)
         and not PaperExecutionAlgorithm._is_legacy_missing_cost_cash_fill(eff_hev_sym, hev_meta)
+    ):
+        raise error_cls(error_code)
+
+    if PaperExecutionAlgorithm._is_futures_fill_metadata(
+        {**rec_meta, "symbol": rec_meta.get("symbol") or record["symbol"]}
+    ) is not PaperExecutionAlgorithm._is_futures_fill_metadata(
+        {**hev_meta, "symbol": hev_meta.get("symbol") or event.get("symbol") or ""}
     ):
         raise error_cls(error_code)
 

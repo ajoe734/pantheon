@@ -10743,3 +10743,29 @@ def test_paper_ledger_replacement_continuity_verifies_pending_performance_pair_f
             "status": "unverifiable",
             "code": "attribution_missing",
         }
+
+
+def test_paper_ledger_pending_fill_redelivery_keeps_futures_records_and_rejects_kind_change():
+    """A pending stock-future fill is loadable by the runtime; only a kind change against history conflicts."""
+    mod = _load_paper_ledger_probe()
+    identity = {
+        "tenant_id": "tenant-dev", "runtime_id": "rt-fut",
+        "capital_pool_id": "pool-fut", "deployment_mode": "paper",
+    }
+    meta = {"kind": "stock_future", "instrument_id": "ssf:2330:202612", "multiplier": 2000.0, "fee": 20.0, "tax": 4.0}
+    record = {
+        "event_id": "ev-fut-1", "event_type": "paper_fill_simulated", "symbol": "2330.TWSE",
+        "quantity": 1.0, "fill_price": 1000.0, "action": "buy", "submitted_to_broker": False,
+        "broker_submission_status": None, "metadata": meta, "created_at": "2026-12-02T02:00:00Z",
+    }
+    mod._validate_pending_fill_publication_record(record, identity=identity, ids=["rb-fut"])
+
+    event = {
+        "event_id": "ev-fut-1", "symbol": "2330.TWSE", "created_at": record["created_at"],
+        "metadata": dict(meta), "metrics": {"fill_quantity": 1.0, "fill_price": 1000.0},
+    }
+    event_ts = mod._parse_utc_timestamp(event["created_at"])
+    mod._check_pending_fill_matches_history_event(record, event_ts, event)
+    cash_record = {**record, "metadata": {"fee": 20.0, "tax": 4.0}}
+    with pytest.raises(ValueError, match="paper_account_probe_load_state_mismatch"):
+        mod._check_pending_fill_matches_history_event(cash_record, event_ts, event)
