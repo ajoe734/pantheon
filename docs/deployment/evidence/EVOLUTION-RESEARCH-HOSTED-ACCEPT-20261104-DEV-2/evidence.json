@@ -11,15 +11,22 @@
   "reviewer": "Codex",
   "base_sha": "e8e74c38d96be44a58bf6969a4617006e6731dc1",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "69b88bb560547fceaf26118854c103da2dd05816",
-    "scripts/test_verify_evolution_owner_recount.py": "15c58de4ed02a2a0da9ca6889ccc7b66f14a3c43"
+    "scripts/verify_evolution_owner_recount.py": "eff9bcdb1e404d0963f9eda042eee65599fed699",
+    "scripts/test_verify_evolution_owner_recount.py": "539ea75b23cb8ff1b8600863dfd92bf405add50d"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
-    "services/control-plane/bff/evolution/router.py: GET /bff/management/evolution-journal, GET /bff/management/evolution-qualification, GET /api/v1/evolution-decisions, GET /bff/evolution-programs, and GET /api/v1/postmortems?status=draft&page_size=1.",
-    "services/evolution/main.py & services/evolution/program_router.py: GET /api/evolution/proposals, GET /api/evolution/program-qualification (offset-paged), and GET /api/evolution/programs.",
+    "services/control-plane/bff/evolution/router.py & services/control-plane/bff/postmortems/router.py: GET /bff/management/evolution-journal, GET /bff/management/evolution-qualification, GET /api/v1/evolution-decisions, GET /bff/evolution-programs, and paginated GET /api/v1/postmortems?status=draft&page_size=....",
+    "services/evolution/main.py, services/evolution/program_router.py & services/postmortems/main.py: GET /api/evolution/proposals, GET /api/evolution/program-qualification (offset-paged), GET /api/evolution/programs, and paginated GET /api/postmortems?status=draft&page_size=....",
     "services/evolution/program_qualification.py: canonical 6-criterion evaluation order, _is_infrastructure_decision metadata.runtime_binding_id prefix rule, counts_by_first_failing_criterion, and zero linkage for unqualified / incident_followup_required / severity1_incident_count decisions.",
     "acceptance/probes/mgmt-evolution-pages-readable: preserved intact without duplicating page-readability, pool_version refused wording, target text types, or member_baselines checks."
+  ],
+  "review_remediations": [
+    "Per-source, per-page tenant consistency checks across raw owner/BFF decisions, programs, postmortem drafts, and both qualification reports.",
+    "Pre-dedup forbidden program linkage checks across raw decisions, programs, and qualification row program_id, plus program_id and metrics in decision equivalence keys.",
+    "Explicit pagination termination proof (page_info + next_page_token key) and rejection of qualification evaluated_at or decision created_at after observation window timestamps.",
+    "Paginated item-level postmortem draft recount across all pages (status=draft verification, total cross-check, owner/BFF draft ID set comparison).",
+    "Removed viewer secret reading and POST /bff/auth/dev-login; HTTP transport is strictly GET-only using pre-authorized bearer token env vars when provided."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -30,13 +37,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 12,
+      "passed": 16,
       "failed": 0,
       "skipped": 0,
-      "seconds": 5.57,
-      "junit_sha256": "2917bd4832018a81723dd383e52e7325a904f4c6f60025b1f0d53426b946a6f8",
+      "seconds": 5.74,
+      "junit_sha256": "3193f2bd31e05ccc1ecbbf5567983ab1a4f46b37af0286c194d13e225fd4c912",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 12
+        "scripts.test_verify_evolution_owner_recount": 16
       }
     },
     {
@@ -45,8 +52,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 109.54,
-      "junit_sha256": "bbd45e0af3bc59b67b4b866e8ac83fd4001c4d5b3b24b407a7ac767862d64619",
+      "seconds": 67.79,
+      "junit_sha256": "12f9623aa71787ac63bd0aac8623a0dfa2aae31094c2e6af585bbad26e1a6a69",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -54,18 +61,21 @@
       }
     },
     {
-      "command": "CLI smoke check against isolated positive and tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp>)",
+      "command": "CLI check against isolated positive snapshot and 7 review-repro tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp>)",
       "positive_exit": 0,
       "positive_passed": true,
-      "negative_exit": 1,
-      "negative_passed": false,
-      "negative_failures": [
-        "journal_recount_mismatch:other:bff=99!=recounted=1",
-        "journal_bff_parts_sum_mismatch:105!=7"
+      "negative_cases_exit_1": [
+        "finding_1a_bff_dec_tenant: owner_bff_mismatch:decisions:tenant_differs:dec-infra-bind-6, tenant_mismatch:bff_decision:dec-infra-bind-6:other-tenant!=tenant-recount-a",
+        "finding_1b_bff_prog_tenant: owner_bff_mismatch:programs:tenant_differs:prog-manual-2, tenant_mismatch:bff_program:prog-manual-2:other-tenant!=tenant-recount-a",
+        "finding_2a_dup_reverse_tail: conflicting_duplicate_decision:owner:dec-followup-3, forbidden_program_link:unqualified:1, forbidden_program_link:incident_followup_required:1",
+        "finding_2b_qual_row_severity1: forbidden_program_link:severity1_incident_count:1",
+        "finding_3a_no_page_info: pagination_incomplete:bff_programs:page_0_missing_page_info",
+        "finding_3b_future_evaluated_at: window_drift:qualification_evaluated_at_after_observation_window:2026-12-15T01:59:00Z>2026-12-14T02:00:00Z",
+        "finding_4_published_pm_total_1: non_draft_postmortem_in_draft_source:postmortem_drafts:pm-pub-1:published, postmortem_draft_total_mismatch:postmortem_drafts:recounted=0!=reported_total=1, journal_recount_mismatch:postmortem_draft:bff=1!=recounted=0"
       ]
     }
   ],
-  "runtime_budget": "On-demand read-only CLI script and isolated pytest suite only. Zero new hosted writers, tables, queues, caches, persistent files, or recurring jobs; zero daily storage growth. HTTP mode issues GET requests only (plus optional viewer client_credentials login when ACCEPTANCE_VIEWER_CLIENT_ID/SECRET are set) and never writes to disk or echoes credentials.",
+  "runtime_budget": "On-demand read-only CLI script and isolated pytest suite only. Zero new hosted writers, tables, queues, caches, persistent files, or recurring jobs; zero daily storage growth. HTTP mode issues strictly GET requests using optional pre-authorized bearer token env vars (EVOLUTION_RECOUNT_BFF_TOKEN, EVOLUTION_RECOUNT_OWNER_TOKEN, EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN) with no secret reading, no login exchange, no disk writes, and no credential echoing.",
   "hosted_evidence_remaining_for_parent_task": [
     "Run scripts/verify_evolution_owner_recount.py against the live hosted dev tenant BFF and owner services to collect real hosted recount proof.",
     "Verify hosted /management/experiments task IDs and run drilldowns, plus /management/alpha-factory real replication records.",

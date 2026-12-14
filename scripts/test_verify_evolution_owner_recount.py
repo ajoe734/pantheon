@@ -277,15 +277,40 @@ def _positive_snapshot() -> Dict[str, Any]:
                 "meta": {"snapshot_at": NOW_STR, "surfaces": {"evolution_programs": {"status": "ok"}}},
             },
         ],
-        "postmortem_drafts": {
-            "data": [{"postmortem_id": "pm-draft-1", "status": "draft"}],
-            "page_info": {"total": 12, "page_size": 1, "next_page_token": "1"},
-            "meta": {"surfaces": {"postmortems": {"status": "ok"}}},
-        },
-        "owner_postmortem_drafts": {
-            "items": [{"postmortem_id": "pm-draft-1", "status": "draft"}],
-            "total": 12,
-        },
+        "postmortem_drafts_pages": [
+            {
+                "data": [
+                    {"postmortem_id": "pm-draft-1", "tenant_id": TENANT, "status": "draft"},
+                    {"postmortem_id": "pm-draft-2", "tenant_id": TENANT, "status": "draft"},
+                ],
+                "page_info": {"total": 3, "page_size": 2, "next_page_token": "2"},
+                "meta": {"snapshot_at": NOW_STR, "surfaces": {"postmortems": {"status": "ok"}}},
+            },
+            {
+                "data": [
+                    {"postmortem_id": "pm-draft-3", "tenant_id": TENANT, "status": "draft"},
+                ],
+                "page_info": {"total": 3, "page_size": 2, "next_page_token": None},
+                "meta": {"snapshot_at": NOW_STR, "surfaces": {"postmortems": {"status": "ok"}}},
+            },
+        ],
+        "owner_postmortem_drafts_pages": [
+            {
+                "items": [
+                    {"postmortem_id": "pm-draft-1", "tenant_id": TENANT, "status": "draft"},
+                    {"postmortem_id": "pm-draft-2", "tenant_id": TENANT, "status": "draft"},
+                ],
+                "total": 3,
+                "page_info": {"total": 3, "page_size": 2, "next_page_token": "2"},
+            },
+            {
+                "items": [
+                    {"postmortem_id": "pm-draft-3", "tenant_id": TENANT, "status": "draft"},
+                ],
+                "total": 3,
+                "page_info": {"total": 3, "page_size": 2, "next_page_token": None},
+            },
+        ],
         "incidents": {
             "inc-infra-99": {
                 "incident_id": "inc-infra-99",
@@ -303,7 +328,7 @@ def _positive_snapshot() -> Dict[str, Any]:
                     "incident_severity": 1,
                     "other": 1,
                     "infrastructure": 2,
-                    "postmortem_draft": 12,
+                    "postmortem_draft": 3,
                     "total": 7,
                 },
             },
@@ -334,7 +359,7 @@ def test_positive_multipage_snapshot_passes_and_cli_exits_zero(tmp_path: Path) -
         "incident_severity": 1,
         "other": 1,
         "infrastructure": 2,
-        "postmortem_draft": 12,
+        "postmortem_draft": 3,
         "total": 7,
     }
     assert report["qualification_recount"]["evaluated"] == 6
@@ -363,7 +388,8 @@ def test_positive_multipage_snapshot_passes_and_cli_exits_zero(tmp_path: Path) -
 
 
 def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None:
-    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=30)
+    now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=60)
+    dec_created = (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     dec_store = EvolutionDecisionStore(storage_path=str(tmp_path / "decisions.json"))
 
     d_qualified = EvolutionDecision.create_proposed(
@@ -435,6 +461,7 @@ def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None
         tenant_id=TENANT,
     )
     for d in (d_qualified, d_followup, d_infra):
+        d.created_at = dec_created
         dec_store.put(d)
 
     prog_store = JsonProgramStore(tmp_path / "programs.json")
@@ -501,6 +528,7 @@ def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None
     postmortem_rows = [
         {"postmortem_id": "pm-1", "status": "draft", "title": "Draft 1"},
         {"postmortem_id": "pm-2", "status": "published", "title": "Published 2"},
+        {"postmortem_id": "pm-3", "status": "draft", "title": "Draft 3"},
     ]
 
     def _qual_reader(query: Dict[str, Any]) -> Dict[str, Any]:
@@ -587,7 +615,7 @@ def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None
         "incident_severity": 0,
         "other": 0,
         "infrastructure": 1,
-        "postmortem_draft": 1,
+        "postmortem_draft": 2,
         "total": 3,
     }
     assert report_both["qualification_recount"]["evaluated"] == 2
@@ -759,7 +787,7 @@ def test_fails_on_incomplete_or_cyclic_pagination() -> None:
 
 
 def test_fails_on_missing_or_unavailable_sources() -> None:
-    for key in ("postmortem_drafts", "bff_journal"):
+    for key in ("postmortem_drafts_pages", "bff_journal"):
         snap = _positive_snapshot()
         snap[key] = None
         res = verifier.verify_snapshot(snap)
@@ -780,20 +808,22 @@ def test_fails_on_missing_or_unavailable_sources() -> None:
     assert any(f.startswith("qualification_report_failed:owner_qualification") for f in res_fail_rep["failures"])
 
     snap_bad_pm = _positive_snapshot()
-    snap_bad_pm["postmortem_drafts"]["page_info"]["total"] = 0
+    for page in snap_bad_pm["postmortem_drafts_pages"]:
+        page["page_info"]["total"] = 0
     res_bad_pm = verifier.verify_snapshot(snap_bad_pm)
     assert res_bad_pm["passed"] is False
     assert "malformed_source:postmortem_drafts:total_lt_items" in res_bad_pm["failures"]
 
 
 def test_fails_on_tenant_mismatch_and_window_drift_and_empty_samples() -> None:
-    # Tenant mismatch on page-2 decision
+    # Tenant mismatch on page-2 decision (both owner & BFF)
     snap_tenant = _positive_snapshot()
     snap_tenant["owner_decisions"][5]["tenant_id"] = "other-tenant"
     snap_tenant["bff_decisions_pages"][1]["items"][1]["tenant_id"] = "other-tenant"
     res_t = verifier.verify_snapshot(snap_tenant)
     assert res_t["passed"] is False
-    assert any(f.startswith("tenant_mismatch:decision:dec-infra-bind-6") for f in res_t["failures"])
+    assert any(f.startswith("tenant_mismatch:owner_decision:dec-infra-bind-6") for f in res_t["failures"])
+    assert any(f.startswith("tenant_mismatch:bff_decision:dec-infra-bind-6") for f in res_t["failures"])
 
     # Snapshot skew > max_window_skew_seconds
     snap_skew = _positive_snapshot()
@@ -829,7 +859,143 @@ def test_fails_on_tenant_mismatch_and_window_drift_and_empty_samples() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. HTTP transport read-only, zero credential leak, zero disk write test
+# 7. Review-repro negative checks (AC1-AC5 fail-closed guarantees)
+# ---------------------------------------------------------------------------
+
+
+def test_detects_bff_only_per_page_tenant_mismatch() -> None:
+    # Finding 1a: only bff_decisions_pages[1].items[1] tenant_id mutated
+    snap_dec = _positive_snapshot()
+    snap_dec["bff_decisions_pages"][1]["items"][1]["tenant_id"] = "other-tenant"
+    res_dec = verifier.verify_snapshot(snap_dec)
+    assert res_dec["passed"] is False
+    assert any(f.startswith("tenant_mismatch:bff_decision:dec-infra-bind-6") for f in res_dec["failures"])
+    assert any(f.startswith("owner_bff_mismatch:decisions:tenant_differs:dec-infra-bind-6") for f in res_dec["failures"])
+
+    # Finding 1b: only bff_programs_pages[1].items[0] tenant_id mutated
+    snap_prog = _positive_snapshot()
+    snap_prog["bff_programs_pages"][1]["items"][0]["tenant_id"] = "other-tenant"
+    res_prog = verifier.verify_snapshot(snap_prog)
+    assert res_prog["passed"] is False
+    assert any(f.startswith("tenant_mismatch:bff_program:prog-manual-2") for f in res_prog["failures"])
+    assert any(f.startswith("owner_bff_mismatch:programs:tenant_differs:prog-manual-2") for f in res_prog["failures"])
+
+
+def test_detects_duplicate_reverse_program_link_and_qual_row_incident_program_link() -> None:
+    # Finding 2a: duplicate dec-followup-3 with metadata.program_id appended at the end
+    snap_dup_tail = _positive_snapshot()
+    dup_followup = copy.deepcopy(snap_dup_tail["owner_decisions"][2])
+    dup_followup.setdefault("metadata", {})["program_id"] = "prog-manual-2"
+    snap_dup_tail["owner_decisions"].append(dup_followup)
+    res_tail = verifier.verify_snapshot(snap_dup_tail)
+    assert res_tail["passed"] is False
+    assert "conflicting_duplicate_decision:owner:dec-followup-3" in res_tail["failures"]
+    assert any(f.startswith("forbidden_program_link:incident_followup_required") for f in res_tail["failures"])
+    assert any(f.startswith("forbidden_program_link:unqualified") for f in res_tail["failures"])
+
+    # Finding 2b: duplicate dec-followup-3 with metadata.program_id placed in BFF page 2
+    snap_dup_bff = _positive_snapshot()
+    dup_bff = copy.deepcopy(snap_dup_bff["owner_decisions"][2])
+    dup_bff.setdefault("metadata", {})["program_id"] = "prog-manual-2"
+    snap_dup_bff["bff_decisions_pages"][1]["items"].append(dup_bff)
+    for page in snap_dup_bff["bff_decisions_pages"]:
+        page["page_info"]["total"] = 9
+    res_bff = verifier.verify_snapshot(snap_dup_bff)
+    assert res_bff["passed"] is False
+    assert "conflicting_duplicate_decision:bff:dec-followup-3" in res_bff["failures"]
+    assert any(f.startswith("forbidden_program_link:incident_followup_required") for f in res_bff["failures"])
+
+    # Finding 2c: qualification row metric_name=severity1_incident_count retains program_id while program links cleared
+    for forbidden_metric, expected_failure in (
+        ("severity1_incident_count", "forbidden_program_link:severity1_incident_count"),
+        ("incident_followup_required", "forbidden_program_link:incident_followup_required"),
+    ):
+        snap_qual_link = _positive_snapshot()
+        snap_qual_link["owner_qualification_pages"][0]["items"][0]["metric_name"] = forbidden_metric
+        snap_qual_link["bff_qualification_pages"][0]["data"]["items"][0]["metric_name"] = forbidden_metric
+        for prog_list in (snap_qual_link["owner_programs"], [snap_qual_link["bff_programs_pages"][0]["items"][0]]):
+            prog_list[0]["source_decision_ids"] = []
+            prog_list[0].pop("qualification", None)
+        res_ql = verifier.verify_snapshot(snap_qual_link)
+        assert res_ql["passed"] is False
+        assert any(f.startswith(expected_failure) for f in res_ql["failures"])
+
+
+def test_detects_missing_pagination_termination_proof_and_future_evaluated_at() -> None:
+    # Finding 3a: drop owner_programs, keep only page 0 of bff_programs_pages, and delete page_info
+    snap_no_pinfo = _positive_snapshot()
+    del snap_no_pinfo["owner_programs"]
+    snap_no_pinfo["bff_programs_pages"] = snap_no_pinfo["bff_programs_pages"][:1]
+    del snap_no_pinfo["bff_programs_pages"][0]["page_info"]
+    res_no_pinfo = verifier.verify_snapshot(snap_no_pinfo)
+    assert res_no_pinfo["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_0_missing_page_info" in res_no_pinfo["failures"]
+
+    # Finding 3b: page_info exists but omits next_page_token key
+    snap_no_tok = _positive_snapshot()
+    del snap_no_tok["owner_programs"]
+    snap_no_tok["bff_programs_pages"] = snap_no_tok["bff_programs_pages"][:1]
+    snap_no_tok["bff_programs_pages"][0]["page_info"] = {}
+    res_no_tok = verifier.verify_snapshot(snap_no_tok)
+    assert res_no_tok["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_0_missing_next_page_token" in res_no_tok["failures"]
+
+    # Finding 3c: evaluated_at is in the future relative to snapshot capture (2026-12-15 > 2026-12-14)
+    snap_future = _positive_snapshot()
+    future_eval = "2026-12-15T01:59:00Z"
+    for page in snap_future["owner_qualification_pages"]:
+        page["evaluated_at"] = future_eval
+    for page in snap_future["bff_qualification_pages"]:
+        page["data"]["evaluated_at"] = future_eval
+    res_future = verifier.verify_snapshot(snap_future)
+    assert res_future["passed"] is False
+    assert any(
+        f.startswith("window_drift:qualification_evaluated_at_after_observation_window")
+        for f in res_future["failures"]
+    )
+
+
+def test_detects_postmortem_non_draft_rows_and_incomplete_postmortem_pages() -> None:
+    # Finding 4a: omit owner_postmortem_drafts_pages, BFF row is published with total=1 and journal=1
+    snap_pub = _positive_snapshot()
+    del snap_pub["owner_postmortem_drafts_pages"]
+    snap_pub["postmortem_drafts_pages"] = [
+        {
+            "data": [{"postmortem_id": "pm-pub-1", "tenant_id": TENANT, "status": "published"}],
+            "page_info": {"total": 1, "page_size": 1, "next_page_token": None},
+            "meta": {"snapshot_at": NOW_STR, "surfaces": {"postmortems": {"status": "ok"}}},
+        }
+    ]
+    snap_pub["bff_journal"]["data"]["auto_proposal_counts"]["postmortem_draft"] = 1
+    res_pub = verifier.verify_snapshot(snap_pub)
+    assert res_pub["passed"] is False
+    assert "non_draft_postmortem_in_draft_source:postmortem_drafts:pm-pub-1:published" in res_pub["failures"]
+    assert any(f.startswith("postmortem_draft_total_mismatch:postmortem_drafts") for f in res_pub["failures"])
+    assert any(f.startswith("journal_recount_mismatch:postmortem_draft") for f in res_pub["failures"])
+
+    # Finding 4b: missing second page of postmortem_drafts_pages
+    snap_pm_page = _positive_snapshot()
+    snap_pm_page["postmortem_drafts_pages"] = snap_pm_page["postmortem_drafts_pages"][:1]
+    res_pm_page = verifier.verify_snapshot(snap_pm_page)
+    assert res_pm_page["passed"] is False
+    assert "pagination_incomplete:postmortem_drafts:next_page_token_unfetched" in res_pm_page["failures"]
+
+    # Finding 4c: postmortem page_info missing next_page_token
+    snap_pm_tok = _positive_snapshot()
+    snap_pm_tok["postmortem_drafts_pages"] = [
+        {
+            "data": [{"postmortem_id": "pm-draft-1", "tenant_id": TENANT, "status": "draft"}],
+            "page_info": {"total": 1, "page_size": 1},
+            "meta": {"snapshot_at": NOW_STR, "surfaces": {"postmortems": {"status": "ok"}}},
+        }
+    ]
+    res_pm_tok = verifier.verify_snapshot(snap_pm_tok)
+    assert res_pm_tok["passed"] is False
+    assert "pagination_incomplete:postmortem_drafts:page_0_missing_next_page_token" in res_pm_tok["failures"]
+
+
+# ---------------------------------------------------------------------------
+# 8. HTTP transport read-only, zero credential leak, no auto-login, zero disk write
 # ---------------------------------------------------------------------------
 
 
@@ -837,14 +1003,21 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     snap = _positive_snapshot()
-    live_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    live_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    live_now = live_dt.isoformat().replace("+00:00", "Z")
+    live_eval = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
     snap["captured_at"] = live_now
     snap["bff_journal"]["meta"]["snapshot_at"] = live_now
     for page in snap["bff_decisions_pages"]:
         page["meta"]["snapshot_at"] = live_now
     for page in snap["bff_qualification_pages"]:
         page["meta"]["snapshot_at"] = live_now
+        page["data"]["evaluated_at"] = live_eval
+    for page in snap["owner_qualification_pages"]:
+        page["evaluated_at"] = live_eval
     for page in snap["bff_programs_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+    for page in snap["postmortem_drafts_pages"]:
         page["meta"]["snapshot_at"] = live_now
     seen_requests: List[Tuple[str, str]] = []
     fail_with_401 = {"enabled": False}
@@ -882,7 +1055,8 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
                 idx = 1 if qs.get("page_token") == ["1"] else 0
                 payload = snap["bff_programs_pages"][idx]
             elif parsed.path == "/api/v1/postmortems":
-                payload = snap["postmortem_drafts"]
+                idx = 1 if qs.get("page_token") == ["2"] else 0
+                payload = snap["postmortem_drafts_pages"][idx]
             elif parsed.path == "/api/v1/personas":
                 payload = {"data": []}
             elif parsed.path == "/api/v1/incidents/inc-infra-99":
@@ -896,7 +1070,8 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
             elif parsed.path == "/api/evolution/programs":
                 payload = {"items": snap["owner_programs"]}
             elif parsed.path == "/api/postmortems":
-                payload = snap["owner_postmortem_drafts"]
+                idx = 1 if qs.get("page_token") == ["2"] else 0
+                payload = snap["owner_postmortem_drafts_pages"][idx]
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -918,9 +1093,13 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
     run_dir.mkdir()
     bff_secret = "sentinel-secret-token-do-not-leak"
     owner_secret = "sentinel-owner-secret-999"
+    viewer_client_id = "sentinel-viewer-client-id"
+    viewer_client_secret = "sentinel-viewer-client-secret-do-not-read"
     monkeypatch.setenv("EVOLUTION_RECOUNT_BFF_TOKEN", bff_secret)
     monkeypatch.setenv("EVOLUTION_RECOUNT_OWNER_TOKEN", owner_secret)
     monkeypatch.setenv("EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN", owner_secret)
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", viewer_client_id)
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", viewer_client_secret)
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
 
     try:
@@ -949,12 +1128,18 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
         assert ok_out["passed"] is True
         assert ok_out["source_mode"] == "owner_and_bff_http"
         assert all(method == "GET" for method, _ in seen_requests)
+        assert all("dev-login" not in path for _, path in seen_requests)
         assert all("daily-sweep" not in path for _, path in seen_requests)
         assert bff_secret not in ok_proc.stdout + ok_proc.stderr
         assert owner_secret not in ok_proc.stdout + ok_proc.stderr
+        assert viewer_client_id not in ok_proc.stdout + ok_proc.stderr
+        assert viewer_client_secret not in ok_proc.stdout + ok_proc.stderr
         assert list(run_dir.iterdir()) == []
 
+        # Finding 5: when EVOLUTION_RECOUNT_BFF_TOKEN is absent, viewer secrets must NOT trigger POST /bff/auth/dev-login
+        monkeypatch.delenv("EVOLUTION_RECOUNT_BFF_TOKEN", raising=False)
         fail_with_401["enabled"] = True
+        seen_requests.clear()
         bad_proc = subprocess.run(
             [
                 sys.executable,
@@ -972,9 +1157,18 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
         assert bad_proc.returncode == 1
         bad_out = json.loads(bad_proc.stdout)
         assert bad_out["passed"] is False
+        assert all(method == "GET" for method, _ in seen_requests)
+        assert all("dev-login" not in path for _, path in seen_requests)
         assert bff_secret not in bad_proc.stdout + bad_proc.stderr
         assert owner_secret not in bad_proc.stdout + bad_proc.stderr
+        assert viewer_client_id not in bad_proc.stdout + bad_proc.stderr
+        assert viewer_client_secret not in bad_proc.stdout + bad_proc.stderr
         assert list(run_dir.iterdir()) == []
     finally:
         server.shutdown()
         server.server_close()
+
+    verifier_source = Path(verifier.__file__).read_text(encoding="utf-8")
+    assert "ACCEPTANCE_VIEWER_CLIENT_SECRET" not in verifier_source
+    assert "dev-login" not in verifier_source
+    assert not hasattr(verifier, "_resolve_bff_auth_token")
