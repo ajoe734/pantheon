@@ -7192,6 +7192,24 @@
    }
   },
   {
+   "task": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV",
+   "owner": "execution.paper_runtime",
+   "writers": [
+    "Existing paper lifecycle outbox pending payloads",
+    "Existing telemetry_events paper_order_simulated payload.quantity"
+   ],
+   "cadence": "Once per existing paper_order_simulated event. No new tick, event, file or row.",
+   "count_at_hosted_scale": "3 enrolled dev paper personas. Estimate 3 no-trades per trading day at one decision each. Multi-leg orders, filtered signals and retries can change volume.",
+   "size": "One finite order quantity. 0.0 adds 15 bytes compact JSON or 17 with default spacing, at most 38 bytes for a binary64 number with default spacing.",
+   "growth_per_day": "45 compact JSON bytes at 3 zero outcomes per day. At 98 events per day (stress case using the telemetry_events non-dedicated daily high), at most 3724 extra JSON bytes per copy. No added rows.",
+   "cap": "One field per event. Existing 14-day unreferenced non-permanent event window, subject to retention protections. Pending delivery has no independent time cap.",
+   "cleanup": "LifecycleTelemetryOutbox removes acknowledged payloads and retains chain checkpoints without quantity. HeartbeatRetentionJob prunes eligible telemetry_events in bounded batches every 300 seconds.",
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/paper_runtime.py",
+    "contains": "payload[\"quantity\"] = event_metrics.pop(\"quantity\")"
+   }
+  },
+  {
    "task": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127",
    "owner": "execution.paper-signal-producer",
    "writers": [

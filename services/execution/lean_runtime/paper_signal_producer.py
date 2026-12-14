@@ -3953,7 +3953,8 @@ def _submission_no_trade_reason(event, metadata):
     qty = event.get("quantity")
     if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty != 0:
         return None
-    if event.get("submitted_to_broker") is True:
+    if any(part.get("submitted_to_broker") is True
+           for part in (event, metadata, event.get("metrics") or {})):
         return None
     order_status = metadata.get("order_status") if "order_status" in metadata else event.get("order_status")
     if order_status != "not_submitted":
@@ -3971,8 +3972,128 @@ def _submission_no_trade_reason(event, metadata):
     return None
 
 
-def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since):
-    """Read-only first-publication proof. GET records/state only, never drain queues.
+def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
+    """Resolve a single running worker and check it did not change during the GET."""
+    from urllib.parse import urlsplit
+    from urllib.request import Request, urlopen
+
+    base = (os.getenv("PANTHEON_PAPER_FLEET_RECONCILER_URL") or "http://paper-fleet-reconciler:8011").rstrip("/")
+    origin = urlsplit(base)
+    if origin.scheme not in {"http", "https"} or not origin.hostname:
+        raise ValueError("invalid fleet origin")
+
+    def read(url):
+        with urlopen(Request(url, method="GET"), timeout=20) as response:
+            return json.load(response)
+
+    def worker_identity():
+        fleet = read(base + "/api/fleet/state")
+        if fleet.get("reconciler") != "paper_fleet_reconciler" or fleet.get("is_leader") is not True:
+            raise ValueError("paper fleet leader unavailable")
+        workers = fleet["workers"]
+        matches = [w for w in workers if w.get("binding_id") == binding_id]
+        if len(matches) != 1:
+            raise ValueError("missing or ambiguous paper worker")
+        worker = matches[0]
+        port = worker.get("port")
+        if (worker.get("runtime_id") != runtime_id or worker.get("status") != "running"
+                or type(port) is not int or not 1 <= port <= 65535
+                or any(w is not worker and w.get("port") == port and w.get("status") == "running"
+                       for w in workers)
+                or not worker.get("pid") or not worker.get("started_at")
+                or not fleet.get("fence_token") or worker.get("fence_token") != fleet["fence_token"]):
+            raise ValueError("invalid paper worker")
+        return (port, worker["pid"], worker["started_at"], worker.get("monitoring_session_id"),
+                fleet["reconciler_id"], fleet["fence_token"])
+
+    identity = worker_identity()
+    host = f"[{origin.hostname}]" if ":" in origin.hostname else origin.hostname
+    runtime = read(f"{origin.scheme}://{host}:{identity[0]}/api/runtime/state")
+    if worker_identity() != identity:
+        raise ValueError("paper worker replaced during read")
+    return runtime
+
+
+_RETIREMENT_OUTCOMES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
+
+
+def _retirement_outcomes(events, sid, duplicate_ids):
+    outcomes = []
+    for event in events:
+        meta = event.get("metadata") or {}
+        if event.get("event_type") not in _RETIREMENT_OUTCOMES or sid not in (event.get("signal_id"), meta.get("signal_id")):
+            continue
+        if event["event_type"] != "order_rejection" and meta.get("noop_reason") == "duplicate_signal_id":
+            # A retry is ignorable only if it does not claim the original event's ID.
+            if event.get("event_id"):
+                duplicate_ids.add(event["event_id"])
+            continue
+        outcomes.append(event)
+    return outcomes
+
+
+def _same_retirement_outcome(recent, retained):
+    """Compare OrderEvent.to_dict with its enriched lifecycle payload."""
+    if not recent.get("event_id") or recent["event_id"] != retained.get("event_id"):
+        return False
+    # Telemetry moves broker fields into metadata and action into metrics.
+    # Lifecycle envelopes and other producer-added fields need not be identical.
+    def proof(event):
+        meta = event.get("metadata") or {}
+        metrics = event.get("metrics") or {}
+        return (
+            event["event_type"], event.get("created_at"), event.get("symbol", meta.get("symbol")),
+            event.get("action", metrics.get("action")),
+            event.get("broker_submission_status", meta.get("broker_submission_status")),
+            any(part.get("submitted_to_broker") is True for part in (event, meta, metrics)),
+            meta.get("signal_id"), meta.get("decision_id"),
+            meta.get("journey_id") or (meta.get("correlation_envelope") or {}).get("journey_id"),
+            meta.get("order_status", event.get("order_status")), meta.get("decision_status"),
+            meta.get("noop_reason"), meta.get("reason_code"), meta.get("reason"),
+            meta.get("resized_at_submission") is True, meta.get("resized_quantity"),
+        )
+
+    if proof(recent) != proof(retained):
+        return False
+    # Older telemetry (including fills) can lack the order-level field.
+    # Compare originals only, never substitute a fill or requested amount.
+    a, b = recent.get("quantity"), retained.get("quantity")
+    if a is not None and b is not None and (type(a) not in (int, float) or type(b) not in (int, float) or a != b):
+        return False
+    if recent["event_type"] == "paper_fill_simulated":
+        metrics = retained.get("metrics") or {}
+        for field, metric in (("quantity", "fill_quantity"), ("fill_price", "fill_price")):
+            if recent.get(field) is not None and metric in metrics and recent[field] != metrics[metric]:
+                return False
+    return True
+
+
+def _retirement_history():
+    """Read one bounded lifecycle snapshot to cross-check the worker's rolling window."""
+    import asyncio
+    from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
+
+    async def snapshot():
+        source = AsyncpgTelemetrySource(os.environ["TELEMETRY_DB_DSN"], row_limit=2000,
+                                        query_types=_RETIREMENT_OUTCOMES)
+        return await asyncio.wait_for(source.snapshot(), timeout=20)
+
+    high, rows = asyncio.run(snapshot())
+    if max((r["ingested_seq"] for r in rows), default=0) != high:
+        raise ValueError("incomplete telemetry snapshot")
+    by_signal = {}
+    for row in rows:
+        event = row["payload"]
+        if event.get("event_type") != row["event_type"] or event.get("event_id") != row["event_id"]:
+            raise ValueError("telemetry identity mismatch")
+        for sid in {event.get("signal_id"), (event.get("metadata") or {}).get("signal_id")}:
+            if sid:
+                by_signal.setdefault(sid, []).append(event)
+    return by_signal
+
+
+def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since, history=None):
+    """Read-only first-publication proof. Never drain queues or replay telemetry.
 
     Exit 77 means a real publication/outcome is still unobserved; 1 is a mismatch.
     Caller supplies the deployment switch time as ``since``. At most 2000 indexed
@@ -3982,6 +4103,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
     rows, failures, waiting = [], [], []
     runtime_cache = {}
+    retained = None
     proven = 0
     for binding in retired:
         bid = binding["binding_id"]
@@ -4042,40 +4164,81 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     waiting.append("release_pending:" + did)
                     continue
                 runtime_id = destination["runtime_id"]
-                if runtime_id not in runtime_cache:
-                    runtime_cache[runtime_id] = runtime_for(runtime_id)
-                runtime = runtime_cache[runtime_id]
-                if runtime.get("runtime_id") != runtime_id or (runtime.get("binding_lookup") or {}).get("binding_id") != dest_id:
+                key = (runtime_id, dest_id)
+                if key not in runtime_cache:
+                    runtime_cache[key] = runtime_for(*key)
+                runtime = runtime_cache[key]
+                lookup = runtime.get("binding_lookup") or {}
+                context = runtime.get("runtime_context") or {}
+                if (runtime.get("runtime_package") != "paper_execution_runtime"
+                        or runtime.get("runtime_mode") != "paper"
+                        or runtime.get("runtime_id") != runtime_id
+                        or lookup.get("binding_id") != dest_id
+                        or lookup.get("status") != "active"
+                        or lookup.get("capital_pool_id") != destination["capital_pool_id"]
+                        or (context.get("loaded") and (context.get("runtime_binding_id") != dest_id
+                                                       or context.get("runtime_id") != runtime_id))):
                     failures.append("runtime_identity:" + did)
                     continue
                 sid = pending["decision_out"]["signal_id"]
                 events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
-                if any(e.get("event_type") == "order_rejection" and
-                       (e.get("metadata") or {}).get("signal_id") == sid for e in events):
+                duplicate_ids = set()
+                recent = _retirement_outcomes(events, sid, duplicate_ids)
+                if retained is None:
+                    retained = history() if history is not None else {}
+                historical = _retirement_outcomes(retained.get(sid, []), sid, duplicate_ids)
+                if any(e["event_type"] == "order_rejection" for e in recent + historical):
                     failures.append("runtime_rejection:" + did)
                     continue
-                outcomes = [e for e in events if (e.get("metadata") or {}).get("signal_id") == sid
-                            and (e.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id"
-                            and e.get("event_type") in {"paper_fill_simulated", "paper_order_simulated"}]
-                if not outcomes:
+                if not recent and not historical:
                     waiting.append("runtime_outcome_not_retained:" + did)
                     continue
-                event = outcomes[0]
+                if (len(recent) > 1 or len(historical) > 1
+                        or any(e.get("event_id") in duplicate_ids for e in recent + historical)
+                        or (recent and historical and not _same_retirement_outcome(recent[0], historical[0]))):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                event = (recent or historical)[0]
                 metadata = event.get("metadata") or {}
                 qty = event.get("quantity")
-                zero_qty = isinstance(qty, (int, float)) and not isinstance(qty, bool) and qty == 0
-                zero_resize = zero_qty and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
-                no_trade_reason = _submission_no_trade_reason(event, metadata)
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
                 fill = settled["fill"]
-                if (len(outcomes) != 1 or not store_for(dest_id).is_processed(sid)
+                if historical:
+                    tenant = destination.get("tenant_id") or (destination.get("metadata") or {}).get("tenant_id")
+                    expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
+                                "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
+                                "execution_mode": "paper", "capital_pool_id": destination["capital_pool_id"]}
+                    original = historical[0]
+                    if (not tenant or not original.get("event_id")
+                            or any(original.get(k) != v or event.get(k, v) != v for k, v in expected.items())):
+                        failures.append("telemetry_identity:" + did)
+                        continue
+                    if qty is None:
+                        qty = original.get("quantity")
+                if (not sid or not journey.get("journey_id")
                         or settled.get("retired_binding_id") != bid
+                        or not binding.get("artifact_version")
                         or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
+                        or event.get("runtime_id", runtime_id) != runtime_id or event.get("binding_id", dest_id) != dest_id
+                        or event.get("signal_id", sid) != sid or metadata.get("signal_id") != sid
                         or metadata.get("decision_id") != did
                         or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
                         or parse_ts(fill["bar_start"]) != parse_ts(pending["plan"]["execution_target_bar_start"])
                         or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])
-                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize and not no_trade_reason)):
+                        or metadata.get("noop_reason") == "hold_signal"):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                if qty is None:
+                    waiting.append("runtime_quantity_not_retained:" + did)
+                    continue
+                numeric = type(qty) in (int, float) and math.isfinite(qty)
+                is_fill = event["event_type"] == "paper_fill_simulated" and numeric and qty != 0
+                zero_resize = (event["event_type"] == "paper_order_simulated" and numeric and qty == 0
+                               and type(metadata.get("resized_quantity")) in (int, float)
+                               and metadata["resized_quantity"] == 0 and metadata.get("resized_at_submission") is True)
+                no_trade_reason = _submission_no_trade_reason(event, metadata)
+                if (not store_for(dest_id).is_execution_completed(sid)
+                        or not (is_fill or zero_resize or no_trade_reason)):
                     failures.append("runtime_outcome:" + did)
                     continue
                 row.update(signal_id=sid, journey_id=journey.get("journey_id"), runtime_id=runtime_id,
@@ -4094,26 +4257,19 @@ def retirement_acceptance_main():
     """Run after deployment in the producer environment with existing read authority.
 
     ACCEPTANCE_RETIREMENTS_SINCE is the actual deployment switch timestamp.
-    ACCEPTANCE_PAPER_RUNTIME_URLS is a JSON map of runtime_id to worker base URL.
-    Uses only runtime-manager HTTP GET, worker GET /api/runtime/state and Redis GET.
+    Discover worker ports via the paper fleet leader's GET /api/fleet/state.
     """
-    from urllib.request import Request, urlopen
-    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "ACCEPTANCE_RETIREMENTS_SINCE",
-                "ACCEPTANCE_PAPER_RUNTIME_URLS")
+    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "ACCEPTANCE_RETIREMENTS_SINCE")
     if any(not os.getenv(key) for key in required):
         print(json.dumps({"exit_code": 77, "status": "skipped", "waiting": ["missing_read_configuration"]}))
         return 77
     try:
         now = datetime.now(timezone.utc)
-        urls = json.loads(os.environ["ACCEPTANCE_PAPER_RUNTIME_URLS"])
         bindings = fetch_eligible_paper_bindings(os.environ["PANTHEON_RUNTIME_MANAGER_URL"],
             raise_on_error=True, now_iso=now.isoformat(), require_retired_complete=True)
-        def runtime_for(runtime_id):
-            request = Request(urls[runtime_id].rstrip("/") + "/api/runtime/state", method="GET")
-            with urlopen(request, timeout=20) as response:
-                return json.load(response)
         report = retirement_acceptance_report(bindings, _redis_store_factory(os.environ["SIGNAL_STORE_URL"]),
-            runtime_for, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]))
+            _retirement_runtime, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]),
+            history=_retirement_history if os.getenv("TELEMETRY_DB_DSN") else None)
     except Exception as exc:
         report = {"exit_code": 1, "status": "failed", "failure": type(exc).__name__}
     print(json.dumps(report, sort_keys=True))
