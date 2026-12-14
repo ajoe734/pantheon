@@ -15313,18 +15313,35 @@ def reconcile_pending_worker_recoveries(
     )
     attempted = 0
     backfill_projection_pending = False
+    backfill_sync_failed = False
 
-    def flush_backfill_projection(*, reload_status: bool = True) -> bool:
-        nonlocal status, backfill_projection_pending, changed
+    def flush_backfill_projection(
+        *,
+        reload_status: bool = True,
+        require_clear_outbox: bool = False,
+    ) -> bool:
+        nonlocal status, backfill_projection_pending, backfill_sync_failed, changed
         if not backfill_projection_pending:
             return True
-        if not sync_status_pipeline(config):
+        if not backfill_sync_failed:
+            if sync_status_pipeline(config):
+                backfill_projection_pending = False
+                if reload_status:
+                    status = load_status(config)
+                changed = True
+                return True
+            backfill_sync_failed = True
+        if not require_clear_outbox:
             return False
-        backfill_projection_pending = False
-        if reload_status:
-            status = load_status(config)
-        changed = True
-        return True
+        # Re-read durable status even after sync_status_pipeline returns False
+        # (e.g. outbox drained before a derived-view refresh failure, or cleared
+        # concurrently) without retrying the failed projection sync on every row.
+        status = load_status(config)
+        if status.get("status_activity_outbox") in (None, {}, []):
+            backfill_projection_pending = False
+            changed = True
+            return True
+        return False
 
     def refresh_task_and_receipt(
         target_task_id: str,
@@ -15352,7 +15369,7 @@ def reconcile_pending_worker_recoveries(
                 and worker_recovery_responsibility_is_obsolete(config, task, receipt)
             ):
                 if backfill_projection_pending:
-                    if not flush_backfill_projection():
+                    if not flush_backfill_projection(require_clear_outbox=True):
                         continue
                     task, receipt = refresh_task_and_receipt(str(task.get("id") or ""))
                     if (
@@ -15378,21 +15395,14 @@ def reconcile_pending_worker_recoveries(
             if task_has_active_worker_recovery(task) and receipt.get("recovery_role") == "reviewer":
                 conflict = _review_author_conflict(config, task)
                 if conflict:
-                    if backfill_projection_pending:
-                        if not flush_backfill_projection():
-                            continue
-                        task, receipt = refresh_task_and_receipt(str(task.get("id") or ""))
-                        if task is None or receipt is None or not (
-                            task_has_active_worker_recovery(task)
-                            and receipt.get("recovery_role") == "reviewer"
-                        ):
-                            continue
-                        conflict = _review_author_conflict(config, task)
-                        if not conflict:
-                            continue
                     if not persist_reviewer_authored_head_hold(config, task, conflict):
                         continue
                     status = load_status(config)
+                    if backfill_projection_pending:
+                        if status.get("status_activity_outbox") in (None, {}, []):
+                            backfill_projection_pending = False
+                        else:
+                            backfill_sync_failed = True
                     task = task_index_from_status(config, status).get(task["id"])
                     receipt = _canonical_worker_recovery_receipt(status, task) if task else None
                     changed = True
@@ -15544,7 +15554,7 @@ def reconcile_pending_worker_recoveries(
                     and attempted < limit
                 ):
                     if backfill_projection_pending:
-                        if not flush_backfill_projection():
+                        if not flush_backfill_projection(require_clear_outbox=True):
                             continue
                         task, receipt = refresh_task_and_receipt(task_id)
                         if (
@@ -15601,18 +15611,6 @@ def reconcile_pending_worker_recoveries(
                 # preserves the receipt and replacement generation; it never asks
                 # a generic assignment lane to mutate canonical authority.
                 if replacement_has_capacity:
-                    if backfill_projection_pending:
-                        if not flush_backfill_projection():
-                            continue
-                        task, receipt = refresh_task_and_receipt(task_id)
-                        if (
-                            task is None
-                            or receipt is None
-                            or str(receipt.get("status") or "") != "reassigned"
-                            or str(receipt.get("receipt_id") or "") != receipt_id
-                            or task_generation(task) != generation
-                        ):
-                            continue
                     for _event_id, record in replacement_records:
                         if str(record.get("status") or "") != "queued":
                             _reset_queue_record_for_redispatch(
@@ -15636,7 +15634,7 @@ def reconcile_pending_worker_recoveries(
             if str(receipt.get("status") or "") != "pending" or attempted >= limit:
                 continue
             if backfill_projection_pending:
-                if not flush_backfill_projection():
+                if not flush_backfill_projection(require_clear_outbox=True):
                     continue
                 task, receipt = refresh_task_and_receipt(str(task.get("id") or ""))
                 if (

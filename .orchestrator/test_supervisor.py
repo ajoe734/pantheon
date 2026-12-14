@@ -26238,6 +26238,319 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                 self.assertEqual(len(task_b_workers), 1)
                 self.assertIsNone((rt.get("supervisor") or {}).get("last_loop_error"))
 
+    def _seed_running_backfill_worker(self, state: dict[str, Any], task_id: str, owner: str, event_id: str, run_id: str) -> None:
+        state.setdefault("workers", {})[run_id] = {
+            "run_id": run_id,
+            "task_id": task_id,
+            "task_generation": 1,
+            "agent_id": owner.lower(),
+            "logical_agent_id": owner.lower(),
+            "provider": owner.lower(),
+            "queue_event_id": event_id,
+            "recovery_receipt_id": f"rcpt-{task_id}",
+            "status": "running",
+            "pid": os.getpid(),
+            "lease_acquired_at": supervisor.utc_now(),
+            "lease_expires_at": supervisor.worker_lease_expiry(self.config),
+        }
+
+    def test_p1_reconcile_runtime_retry_independent_of_projection_failure_and_bounded_syncs(self) -> None:
+        # (a) busy first sync (False without draining) then succeed; (b) drain-then-fail first sync then succeed.
+        for mode in ("busy_then_succeed", "drain_fail_then_succeed"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self._seed_restored_workers(
+                    [
+                        ("TASK-A", "Codex", "Codex2", "in_progress"),
+                        ("TASK-B", "Codex2", "Codex", "in_progress"),
+                    ]
+                )
+                state = runtime_state.load_runtime_state(self.config)
+                self._seed_running_backfill_worker(state, "TASK-A", "Codex", "evt-restore-1", "run-a-live")
+                rec_b = state["queue"]["events"]["evt-restore-2"]
+                rec_b["status"] = "failed"
+                rec_b["last_error"] = "simulated pre-materialization failure"
+                runtime_state.save_runtime_state(self.config, state)
+
+                stack, fake_drain, fake_batch = self._run_cycle_patches()
+                sync_calls = 0
+
+                def _flaky_sync(cfg):
+                    nonlocal sync_calls
+                    sync_calls += 1
+                    if sync_calls == 1:
+                        if mode == "drain_fail_then_succeed":
+                            fake_drain(cfg)
+                        return False
+                    return fake_drain(cfg)
+
+                with (
+                    stack,
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=_flaky_sync) as sync_spy,
+                    mock.patch.object(supervisor, "sync_dispatched_task_status_batch", side_effect=fake_batch),
+                ):
+                    with supervisor.runtime_state_lock(self.config):
+                        rt_state = runtime_state.load_runtime_state(self.config)
+                        if supervisor.reconcile_pending_worker_recoveries(self.config, rt_state):
+                            runtime_state.save_runtime_state(self.config, rt_state)
+                    supervisor._run_reserved_runtime_phase(
+                        self.config,
+                        "process_queue",
+                        lambda rt_s: supervisor.process_queue(self.config, rt_s),
+                    )
+
+                self.assertEqual(sync_spy.call_count, 2)
+                rt_after = runtime_state.load_runtime_state(self.config)
+                self.assertEqual(rt_after["queue"]["events"]["evt-restore-2"]["status"], "started")
+                b_workers = [
+                    w for w in (rt_after.get("workers") or {}).values()
+                    if isinstance(w, dict) and w.get("task_id") == "TASK-B"
+                ]
+                self.assertEqual(len(b_workers), 1)
+                status = supervisor.load_status(self.config)
+                self.assertIn(status.get("status_activity_outbox"), (None, {}, []))
+                self.assertEqual(status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"], "materialized")
+                self.assertEqual(status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"], "materialized")
+                mat_events = [
+                    ev for ev in self._read_activity_events()
+                    if ev.get("type") == "worker_lost_lease_recovery_materialized"
+                ]
+                self.assertEqual(sorted(ev["recovery_receipt_id"] for ev in mat_events), ["rcpt-TASK-A", "rcpt-TASK-B"])
+
+        # (c) drain-then-fail before a dependent canonical write re-reads durable outbox and allows obsolete resolve.
+        self.setUp()
+        self._seed_restored_workers([("TASK-A", "Codex", "Codex2", "in_progress")])
+        status = supervisor.load_status(self.config)
+        done_task = task_fixture("TASK-OBS", status="done", owner="Codex", reviewer="Codex2")
+        done_task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+            "receipt_id": "rcpt-TASK-OBS",
+            "status": "pending",
+            "reason_kind": "worker_process_missing",
+            "target_agent": "Codex",
+        }
+        status["tasks"].append(done_task)
+        status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-OBS"] = {
+            "receipt_id": "rcpt-TASK-OBS",
+            "task_id": "TASK-OBS",
+            "task_generation": 1,
+            "fence_generation": 1,
+            "status": "pending",
+            "recovery_role": "owner",
+            "reason_kind": "worker_process_missing",
+            "original_actor": "Codex",
+            "owner": "Codex",
+            "reviewer": "Codex2",
+            "lost_worker_run_id": "run-lost-obs",
+            "history": [],
+        }
+        self._seed_canonical(status)
+        state = runtime_state.load_runtime_state(self.config)
+        self._seed_running_backfill_worker(state, "TASK-A", "Codex", "evt-restore-1", "run-a-live")
+        runtime_state.save_runtime_state(self.config, state)
+        stack, fake_drain, _fake_batch = self._run_cycle_patches()
+        obs_sync_calls = 0
+
+        def _drain_fail_once(cfg):
+            nonlocal obs_sync_calls
+            obs_sync_calls += 1
+            if obs_sync_calls == 1:
+                fake_drain(cfg)
+                return False
+            return fake_drain(cfg)
+
+        with (
+            stack,
+            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=_drain_fail_once) as sync_spy,
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state))
+        self.assertEqual(sync_spy.call_count, 2)
+        latest = supervisor.load_status(self.config)
+        self.assertIn(latest.get("status_activity_outbox"), (None, {}, []))
+        self.assertEqual(latest[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-OBS"]["status"], "resolved")
+
+        # (d-i) Six failed independent replacement rows + persistent False -> exactly 1 sync attempt (not 7), all 6 reset.
+        self.setUp()
+        self.config["agents"]["codex"]["max_parallel"] = 10
+        self.config["agents"]["codex2"]["max_parallel"] = 10
+        self.config["ready_dispatcher"]["max_concurrent_workers"] = 20
+        self.config["ready_dispatcher"]["max_concurrent_per_account"]["codex-account"] = 20
+        self.config["ready_dispatcher"]["max_concurrent_per_account"]["codex2-account"] = 20
+        specs_d1 = [("TASK-A", "Codex", "Codex2", "in_progress")] + [
+            (f"TASK-B{i}", "Codex2" if i % 2 else "Codex", "Codex" if i % 2 else "Codex2", "in_progress")
+            for i in range(1, 7)
+        ]
+        self._seed_restored_workers(specs_d1)
+        state = runtime_state.load_runtime_state(self.config)
+        self._seed_running_backfill_worker(state, "TASK-A", "Codex", "evt-restore-1", "run-a-live")
+        for idx in range(2, 8):
+            state["queue"]["events"][f"evt-restore-{idx}"]["status"] = "failed"
+        runtime_state.save_runtime_state(self.config, state)
+        stack, _fake_drain, _fake_batch = self._run_cycle_patches()
+        with (
+            stack,
+            mock.patch.object(supervisor, "sync_status_pipeline", return_value=False) as sync_spy,
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state))
+        self.assertEqual(sync_spy.call_count, 1)
+        for idx in range(2, 8):
+            self.assertEqual(state["queue"]["events"][f"evt-restore-{idx}"]["status"], "queued")
+
+        # (d-ii) Six dependent canonical rows + persistent False -> bounded to 1 sync attempt (not 7).
+        self.setUp()
+        self._seed_restored_workers([("TASK-A", "Codex", "Codex2", "in_progress")])
+        status = supervisor.load_status(self.config)
+        for i in range(1, 7):
+            tid = f"TASK-DEP-{i}"
+            t = task_fixture(tid, status="done", owner="Codex", reviewer="Codex2")
+            t[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": f"rcpt-{tid}",
+                "status": "pending",
+                "reason_kind": "worker_process_missing",
+                "target_agent": "Codex",
+            }
+            status["tasks"].append(t)
+            status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][f"rcpt-{tid}"] = {
+                "receipt_id": f"rcpt-{tid}",
+                "task_id": tid,
+                "task_generation": 1,
+                "fence_generation": 1,
+                "status": "pending",
+                "recovery_role": "owner",
+                "reason_kind": "worker_process_missing",
+                "original_actor": "Codex",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "lost_worker_run_id": f"run-lost-{i}",
+                "history": [],
+            }
+        self._seed_canonical(status)
+        state = runtime_state.load_runtime_state(self.config)
+        self._seed_running_backfill_worker(state, "TASK-A", "Codex", "evt-restore-1", "run-a-live")
+        runtime_state.save_runtime_state(self.config, state)
+        stack, _fake_drain, _fake_batch = self._run_cycle_patches()
+        with (
+            stack,
+            mock.patch.object(supervisor, "sync_status_pipeline", return_value=False) as sync_spy,
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state))
+        self.assertEqual(sync_spy.call_count, 1)
+        latest = supervisor.load_status(self.config)
+        self.assertNotIn(latest.get("status_activity_outbox"), (None, {}, []))
+        for i in range(1, 7):
+            self.assertEqual(latest[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][f"rcpt-TASK-DEP-{i}"]["status"], "pending")
+
+    def test_p1_todo_restore_rejected_batch_refreshes_derived_views_once(self) -> None:
+        import io
+        from rewrite import status_projection
+
+        self._seed_restored_workers([("TASK-TD-REJ", "Codex", "Codex2", "todo")])
+        seeded = supervisor.load_status(self.config)
+        full_status = ai_status.default_state()
+        full_status.update(seeded)
+        self._seed_canonical(full_status)
+        orig_paths = {
+            "STATUS_ROOT": ai_status.STATUS_ROOT,
+            "STATUS_FILE": ai_status.STATUS_FILE,
+            "LOG_FILE": ai_status.LOG_FILE,
+            "CURRENT_WORK_FILE": ai_status.CURRENT_WORK_FILE,
+            "DOCS_SITE_DIR": ai_status.DOCS_SITE_DIR,
+            "ORCHESTRATOR_STATE_FILE": ai_status.ORCHESTRATOR_STATE_FILE,
+            "APPROVAL_QUEUE_FILE": ai_status.APPROVAL_QUEUE_FILE,
+            "DASHBOARD_BUNDLE_FILE": ai_status.DASHBOARD_BUNDLE_FILE,
+            "TA_STATUS_ROOT": ai_status.task_archive_module.STATUS_ROOT,
+            "TA_STATUS_FILE": ai_status.task_archive_module.STATUS_FILE,
+            "TA_ARCHIVE_DIR": ai_status.task_archive_module.ARCHIVE_DIR,
+            "TA_ARCHIVE_TASKS_DIR": ai_status.task_archive_module.ARCHIVE_TASKS_DIR,
+            "TA_ARCHIVE_INDEX_FILE": ai_status.task_archive_module.ARCHIVE_INDEX_FILE,
+        }
+
+        def _restore_paths() -> None:
+            ai_status.STATUS_ROOT = orig_paths["STATUS_ROOT"]
+            ai_status.STATUS_FILE = orig_paths["STATUS_FILE"]
+            ai_status.LOG_FILE = orig_paths["LOG_FILE"]
+            ai_status.CURRENT_WORK_FILE = orig_paths["CURRENT_WORK_FILE"]
+            ai_status.DOCS_SITE_DIR = orig_paths["DOCS_SITE_DIR"]
+            ai_status.ORCHESTRATOR_STATE_FILE = orig_paths["ORCHESTRATOR_STATE_FILE"]
+            ai_status.APPROVAL_QUEUE_FILE = orig_paths["APPROVAL_QUEUE_FILE"]
+            ai_status.DASHBOARD_BUNDLE_FILE = orig_paths["DASHBOARD_BUNDLE_FILE"]
+            ai_status.task_archive_module.STATUS_ROOT = orig_paths["TA_STATUS_ROOT"]
+            ai_status.task_archive_module.STATUS_FILE = orig_paths["TA_STATUS_FILE"]
+            ai_status.task_archive_module.ARCHIVE_DIR = orig_paths["TA_ARCHIVE_DIR"]
+            ai_status.task_archive_module.ARCHIVE_TASKS_DIR = orig_paths["TA_ARCHIVE_TASKS_DIR"]
+            ai_status.task_archive_module.ARCHIVE_INDEX_FILE = orig_paths["TA_ARCHIVE_INDEX_FILE"]
+
+        self.addCleanup(_restore_paths)
+        ai_status.configure_status_root_paths(self.root)
+        identity = common.canonical_task_state_identity_for_paths(
+            status_root=self.root,
+            event_log=self.event_log,
+        )
+        ai_env = {
+            "PANTHEON_STATUS_ROOT": str(self.root),
+            "PANTHEON_TASK_STATE_STORE_MODE": "authoritative",
+            "PANTHEON_TASK_STATE_EVENT_LOG": str(self.event_log),
+            common.CANONICAL_TASK_STATE_IDENTITY_ENV: json.dumps(identity),
+        }
+        recover_outputs: list[dict[str, Any]] = []
+        real_subprocess_run = supervisor.subprocess.run
+
+        def _inproc_subprocess_run(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "ai_status.py":
+                subcmd = cmd[2]
+                sub_args = cmd[2:]
+                if subcmd == ai_status.SUPERVISOR_DISPATCH_BATCH_COMMAND:
+                    # Drop the active worker lease right before batch validation so recovery drains
+                    # and commits, while the batch itself rejects cleanly.
+                    rt = runtime_state.load_runtime_state(self.config)
+                    rt["workers"] = {}
+                    runtime_state.save_runtime_state(self.config, rt)
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                try:
+                    with (
+                        mock.patch.dict(os.environ, {**kwargs.get("env", {}), **ai_env}),
+                        mock.patch("sys.stdout", stdout_buf),
+                        mock.patch("sys.stderr", stderr_buf),
+                    ):
+                        rc = ai_status.main(["ai_status.py", *sub_args])
+                except (RuntimeError, SystemExit) as exc:
+                    rc = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
+                    stderr_buf.write(str(exc))
+                if subcmd == "recover" and rc == 0 and stdout_buf.getvalue().strip():
+                    recover_outputs.append(json.loads(stdout_buf.getvalue()))
+                return subprocess.CompletedProcess(cmd, rc, stdout_buf.getvalue(), stderr_buf.getvalue())
+            return real_subprocess_run(cmd, **kwargs)
+
+        real_refresh = ai_status.refresh_derived_status_views
+        stack, _fake_drain, _fake_batch = self._run_cycle_patches()
+        with (
+            stack,
+            mock.patch.object(status_projection, "_ai_status_module", return_value=ai_status),
+            mock.patch.object(supervisor, "status_command_subprocess_context", return_value=(Path(ai_status.__file__), dict(ai_env))),
+            mock.patch.object(supervisor.subprocess, "run", side_effect=_inproc_subprocess_run),
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "load_config", return_value=self.config),
+            mock.patch.object(ai_status, "refresh_derived_status_views", side_effect=real_refresh) as refresh_spy,
+        ):
+            supervisor.run_once(self.config, quiet=True)
+
+        self.assertEqual(refresh_spy.call_count, 1)
+        self.assertIsNone((runtime_state.load_runtime_state(self.config).get("supervisor") or {}).get("last_loop_error"))
+        self.assertEqual(len(recover_outputs), 1)
+        self.assertEqual(recover_outputs[0]["status"], "no_pending_recovery")
+        status = supervisor.load_status(self.config)
+        self.assertIn(status.get("status_activity_outbox"), (None, {}, []))
+        self.assertEqual(status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-TD-REJ"]["status"], "materialized")
+        self.assertEqual(status["tasks"][0]["status"], "todo")
+        docs_status = json.loads((self.root / "docs-site" / "ai-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(docs_status["tasks"][0]["status"], "todo")
+        mat_events = [
+            ev for ev in self._read_activity_events()
+            if ev.get("type") == "worker_lost_lease_recovery_materialized"
+        ]
+        self.assertEqual(len(mat_events), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11868,23 +11868,34 @@ def main(argv: list[str]) -> int:
         mutations = load_supervisor_dispatch_batch(args[0])
         config = load_config()
         committed_state: dict[str, Any] | None = None
-        with runtime_state_lock(config, shared=True):
-            runtime_snapshot = load_runtime_state_snapshot(config)
-            with canonical_task_state_lock(shared=False):
-                with authoritative_task_state_transaction():
-                    state = load_state()
-                    recover_status_archive_outbox(state)
-                    recover_status_activity_outbox(state)
-                    with buffer_activity_events():
-                        run_supervisor_dispatch_batch(
-                            state,
-                            mutations,
-                            commands=commands,
-                            runtime_snapshot=runtime_snapshot,
-                            config=config,
-                        )
-                        sync_all(state, refresh_views=False)
-                    committed_state = deepcopy(state)
+        recovered_state: dict[str, Any] | None = None
+        try:
+            with runtime_state_lock(config, shared=True):
+                runtime_snapshot = load_runtime_state_snapshot(config)
+                with canonical_task_state_lock(shared=False):
+                    with authoritative_task_state_transaction():
+                        state = load_state()
+                        if recover_status_archive_outbox(state):
+                            recovered_state = deepcopy(state)
+                        if recover_status_activity_outbox(state):
+                            recovered_state = deepcopy(state)
+                        with buffer_activity_events():
+                            run_supervisor_dispatch_batch(
+                                state,
+                                mutations,
+                                commands=commands,
+                                runtime_snapshot=runtime_snapshot,
+                                config=config,
+                            )
+                            sync_all(state, refresh_views=False)
+                        committed_state = deepcopy(state)
+        except (Exception, SystemExit):
+            if recovered_state is not None:
+                try:
+                    refresh_derived_status_views_if_current(recovered_state)
+                except Exception:
+                    pass
+            raise
         if committed_state is not None:
             refresh_derived_status_views_if_current(committed_state)
         print(
@@ -12041,6 +12052,7 @@ def main(argv: list[str]) -> int:
         if args:
             raise SystemExit("Usage: recover")
         committed_state: dict[str, Any] | None = None
+        pending_planes: list[str] = []
         try:
             config = load_config()
             with runtime_state_lock(config, shared=True):
@@ -12092,6 +12104,19 @@ def main(argv: list[str]) -> int:
                 refresh_derived_status_views_if_current(committed_state)
             except ActivityAuditInvariantError as exc:
                 _emit_fail_closed(exc)
+                return 2
+            except RuntimeError as exc:
+                _emit_fail_closed(
+                    ActivityAuditInvariantError(
+                        "canonical status recovery failed integrity checks",
+                        invariant="status_recovery_integrity",
+                        evidence={
+                            "command": command,
+                            "pending_planes": pending_planes,
+                            "error": str(exc),
+                        },
+                    )
+                )
                 return 2
         print(
             json.dumps(

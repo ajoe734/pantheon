@@ -5277,4 +5277,3 @@ class ActivityAuditMinimalP1OptimizationTests(unittest.TestCase):
             with common.activity_audit_lock_file(log_path, shared=False):
                 with self.assertRaisesRegex(RuntimeError, "symlink"):
                     common._recent_activity_sources_unlocked(log_path, now - 60.0)
-
