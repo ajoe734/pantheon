@@ -9860,6 +9860,11 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         assert len(book_store.snapshot(binding_id=new["binding_id"], envelope_checksum="sha256:new-envelope")) == 1
         # Read-only hosted probe consumes real runtime output and cannot count a duplicate as proof.
         from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
+        # The current worker does not prove admission at the earlier release.
+        new["metadata"]["session_admission"] = {
+            "observed_at": "2026-12-01T11:00:00Z", "reason_code": "market_input_stale",
+            "resumed_at": "2026-12-02T00:00:00Z",
+        }
         def report(runtime):
             return retirement_acceptance_report([new, old], lambda bid: stores[bid], lambda rid, bid: runtime,
                 now=datetime.fromisoformat(now.replace("Z", "+00:00")),
