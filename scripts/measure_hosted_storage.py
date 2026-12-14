@@ -10,13 +10,15 @@ Two modes:
             The remote script inspects running containers for declared mounts at /data or /data/*,
             lists file names, sizes, mtimes and (dev, ino) metadata inside each unique backing data
             mount (never file contents, never container environment, never writable layers, never
-            unrelated mounts outside /data), records mount scan coverage, runs SELECT-only SQL
+            unrelated mounts outside /data), records mount scan coverage, stats the free space and filesystem
+            identity of each unique data mount from inside a container that mounts it, runs SELECT-only SQL
             on catalog views through ``docker exec psql`` (default_transaction_read_only=on) and
             prints disk, docker and memory headline numbers, and per container memory limit,
             cgroup memory.peak, memory.events max and oom_kill and docker restart count. It writes nothing on hosted.
   report    Pure function of (raw collection, manifest, previous report). Exit 1 when a declared
-            bound is exceeded, an orphan temp file exists, mount discovery fails, or a declared
-            /data mount cannot be read; 0 otherwise.
+            bound is exceeded, an orphan temp file exists, mount discovery fails, a declared
+            /data mount cannot be read, or /data/source-ingest free space is below the source
+            guard floor or unmeasured; 0 otherwise.
 
 Growth of the measurement itself: one JSON report per day, kept by workflow artifact retention.
 """
@@ -36,6 +38,10 @@ MANIFEST_PATH = REPO_ROOT / "docs" / "operations" / "storage-manifest.json"
 SCHEMA_VERSION = "hosted_storage_report.v1"
 UNKNOWN_AGE_SECONDS = 7 * 86400
 ORPHAN_TEMP_AGE_SECONDS = 86400
+# Same store path and free-space floor as the source guard (services/source_ingestion/intraday_store.py
+# DISK_FLOOR_BYTES: refuse when free < floor); the test suite holds the two equal.
+SOURCE_STORE_PATH = "/data/source-ingest"
+SOURCE_DISK_FLOOR_BYTES = 20 * 1024 ** 3
 GB = 1000 ** 3
 MB = 1000 ** 2
 
@@ -113,7 +119,6 @@ for id in $(docker ps -q --no-trunc 2>/dev/null); do
   fi
   printf '%s|%s|%s\n' "$meta" "$usec" "$reason" | sed 's/^\///'
 done
-echo "@@files"
 # Discover declared /data mounts across running containers (read-only metadata only).
 # Starts find at each discovered mount root so child mounts below /data (e.g. /data/source-ingest)
 # are traversed with -xdev while never scanning writable layers or unrelated mounts outside /data.
@@ -170,6 +175,36 @@ EOF_MOUNTS
   done
 fi
 
+# Capacity of each unique backing mount, statted from inside a container that mounts it (statvfs of
+# that mount, the same numbers the source disk guard reads). Runs before the file scans so that a
+# slow scan or docker system df never costs the capacity result. Line:
+# scope|mount_key|container|path|exit_code|dev fsid fragment_size avail_blocks total_blocks
+capacity_probe='d="$(stat -c %d "$1")" || exit 1; f="$(stat -f -c "%i %S %a %b" "$1")" || exit 1; echo "$d $f"'
+echo "@@capacity"
+for p in / /var/lib/docker; do
+  out="$(timeout -k 2 5 sh -c "$capacity_probe" sh "$p" 2>/dev/null)"
+  printf 'host|-|-|%s|%s|%s\n' "$p" "$?" "$out"
+done
+declare -A capacity_done=()
+capacity_start=$SECONDS
+# The source store is probed first so that stalled mounts elsewhere cannot starve it.
+ordered_mounts="$(printf '%s' "$mount_candidates" | LC_ALL=C sort -t'|' -k1,1 -k2,2 -k3,3)"
+while IFS='|' read -r rw_rank dst c svc mtype mkey mrw; do
+  [ -n "$dst" ] || continue
+  [ -z "${capacity_done["$mkey|$dst"]:-}" ] || continue
+  if [ $((SECONDS - capacity_start)) -ge 60 ]; then
+    out=""; rc=124
+  else
+    out="$(timeout -k 2 5 docker exec "$c" sh -c "$capacity_probe" sh "$dst" 2>/dev/null)"
+    rc=$?
+  fi
+  [ "$rc" -ne 0 ] || capacity_done["$mkey|$dst"]=1
+  printf 'mount|%s|%s|%s|%s|%s\n' "$mkey" "$c" "$dst" "$rc" "$out"
+done <<EOF_CAPACITY
+$(printf '%s\n' "$ordered_mounts" | grep -F '|/data/source-ingest|'; printf '%s\n' "$ordered_mounts" | grep -vF '|/data/source-ingest|')
+EOF_CAPACITY
+
+echo "@@files"
 declare -A mount_scanned=()
 mount_report=""
 scan_start=$SECONDS
@@ -565,6 +600,116 @@ def mount_findings(mounts: list[dict], mount_errors: list[dict] | None = None) -
     return table, summary, findings
 
 
+def parse_capacity(lines: list[str]) -> list[dict]:
+    """Lines: scope|mount_key|container|path|exit_code|dev fsid fragment_size avail_blocks total_blocks.
+
+    A failed, timed out, malformed or implausible (no blocks, or more available than total) probe keeps
+    every number None: unknown is never zero."""
+    out = []
+    for line in lines:
+        p = line.split("|")
+        if len(p) != 6 or p[0] not in ("host", "mount"):
+            continue
+        row = {"scope": p[0], "mount_key": p[1], "container": p[2], "path": posixpath.normpath(p[3]),
+               "exit_code": _int_or_none(p[4]), "device": None, "filesystem_id": None,
+               "available_bytes": None, "total_bytes": None}
+        m = re.fullmatch(r"(\d+) ([0-9a-fA-F]+) ([1-9]\d*) (\d+) (\d+)", p[5].strip())
+        if row["exit_code"] == 0 and m and int(m.group(5)) > 0 and int(m.group(4)) <= int(m.group(5)):
+            frag = int(m.group(3))
+            row.update(device=int(m.group(1)), filesystem_id=m.group(2).lower(),
+                       available_bytes=frag * int(m.group(4)), total_bytes=frag * int(m.group(5)))
+        out.append(row)
+    return out
+
+
+def _filesystem_identity(row: dict | None) -> tuple[int, str] | None:
+    return None if not row or row["device"] is None else (row["device"], row["filesystem_id"])
+
+
+def _shares_filesystem(a: tuple[int, str] | None, b: tuple[int, str] | None) -> bool | None:
+    """True when st_dev and filesystem id both match, False when both differ, else unknown (None)."""
+    if a is None or b is None or (a[0] == b[0]) != (a[1] == b[1]):
+        return None
+    return a == b
+
+
+def capacity_report(rows: list[dict] | None, mounts: list[dict]) -> tuple[list[dict], dict, list[dict]]:
+    """Return (filesystems, source_capacity, findings).
+
+    One row per filesystem identity (st_dev, filesystem id), so aliases and shared volumes are never counted
+    or summed twice. Probes that agree on only one of the two stay separate rows with sharing unknown.
+    The source store is judged only from a probe taken at SOURCE_STORE_PATH through the same backing
+    mount; host df and docker system df never stand in for it."""
+    host = {r["path"]: r for r in rows or [] if r["scope"] == "host"}
+    root_id = _filesystem_identity(host.get("/"))
+    docker_id = _filesystem_identity(host.get("/var/lib/docker"))
+    probes = [r for r in rows or [] if r["scope"] == "mount"]
+    by_identity: dict[tuple[int, str], dict] = {}
+    for r in [*host.values(), *probes]:
+        if r["device"] is None:
+            continue
+        fs = by_identity.setdefault(_filesystem_identity(r), {
+            "device": r["device"], "filesystem_id": r["filesystem_id"], "available_bytes": r["available_bytes"],
+            "total_bytes": r["total_bytes"], "host_paths": set(), "destinations": set(), "mount_keys": set()})
+        if r["available_bytes"] < fs["available_bytes"]:
+            # Keep available and total from the same probe.
+            fs.update(available_bytes=r["available_bytes"], total_bytes=r["total_bytes"])
+        if r["scope"] == "host":
+            fs["host_paths"].add(r["path"])
+        else:
+            fs["mount_keys"].add(r["mount_key"])
+            fs["destinations"].add(r["path"])
+            fs["destinations"].update(m["destination"] for m in mounts if m["mount_key"] == r["mount_key"])
+    filesystems = [dict(fs, **{k: sorted(fs[k]) for k in ("host_paths", "destinations", "mount_keys")})
+                   for _, fs in sorted(by_identity.items())]
+
+    # Probe rows name their own path, so a capture truncated before @@mounts still identifies the source.
+    at_source = [r for r in probes if r["path"] == SOURCE_STORE_PATH]
+    keys = {r["mount_key"] for r in at_source} | {
+        m["mount_key"] for m in mounts if m["destination"] == SOURCE_STORE_PATH}
+    found: dict[tuple[int, str], dict] = {}
+    for r in at_source:
+        key = _filesystem_identity(r)
+        if key is None:
+            continue
+        old = found.get(key)
+        if old is None or r["available_bytes"] < old["available_bytes"]:
+            found[key] = r
+    sources = [{
+        "device": key[0], "filesystem_id": key[1], "available_bytes": r["available_bytes"],
+        "total_bytes": r["total_bytes"],
+        "shares_filesystem_with_host_root": _shares_filesystem(key, root_id),
+        "shares_filesystem_with_docker_storage": _shares_filesystem(key, docker_id),
+    } for key, r in sorted(found.items())]
+
+    reason = None
+    if rows is None:
+        reason = "not_collected"
+    elif not keys:
+        reason = "mount_not_discovered"
+    elif keys - {r["mount_key"] for r in at_source if r["device"] is not None}:
+        reason = "probe_failed"
+    if any(s["available_bytes"] < SOURCE_DISK_FLOOR_BYTES for s in sources):
+        status = "below_floor"
+    else:
+        status = "unknown" if reason else "meets_floor"
+    source = {"path": SOURCE_STORE_PATH, "status": status, "unknown_reason": reason,
+              "floor_bytes": SOURCE_DISK_FLOOR_BYTES, "filesystems": sources,
+              "probe_exit_codes": sorted({r["exit_code"] for r in at_source if r["exit_code"] not in (0, None)}),
+              "note": "floor only; the source guard also requires 10x projected remaining bytes, not evaluated here"}
+
+    findings = []
+    base = {"register_class": "RC3", "path": SOURCE_STORE_PATH, "floor_bytes": SOURCE_DISK_FLOOR_BYTES}
+    for s in sources:
+        if s["available_bytes"] < SOURCE_DISK_FLOOR_BYTES:
+            findings.append({**base, "finding": "source_disk_below_floor", "device": s["device"],
+                             "available_bytes": s["available_bytes"], "severity": "red"})
+    # Legacy captures without a capacity section stay replayable; a current capture must prove capacity.
+    if reason and rows is not None:
+        findings.append({**base, "finding": "source_capacity_unknown", "reason": reason, "severity": "red"})
+    return filesystems, source, findings
+
+
 def _expand_mount_aliases(
     container: str,
     path: str,
@@ -703,6 +848,7 @@ def parse_collection(raw: str) -> dict:
             mem = {"total": int(p[1]), "used": int(p[2]), "available": int(p[6])}
     return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])),
             "container_cpu": parse_cpu(sec.get("cpu", [])), "host": parse_host(sec.get("host", [])),
+            "capacity": parse_capacity(sec["capacity"]) if "capacity" in sec else None,
             "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
             "transport_exit": transport_exit, "files": files, "line_counts": lines, "tables": tables,
             "disk": disk, "docker_df": docker_df, "top_containers_by_memory": containers[:10], "memory": mem}
@@ -902,6 +1048,8 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
 
     mount_table, mount_cov, mount_f = mount_findings(data["mounts"], data["mount_errors"])
     findings += mount_f
+    filesystems, source_capacity, capacity_f = capacity_report(data["capacity"], data["mounts"])
+    findings += capacity_f
 
     for d in data["diagnostics"]:
         findings.append({"finding": "collection_stage_incomplete", "stage": d["stage"], "status": d["status"],
@@ -927,6 +1075,8 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         "findings": findings,
         "measurements": measurements,
         "mounts": mount_table,
+        "filesystems": filesystems,
+        "source_capacity": source_capacity,
         "container_memory": {r["name"]: r for r in mem_table},
         "container_cpu": {r["id"]: r for r in cpu_table},
         "cpu_table": cpu_table,

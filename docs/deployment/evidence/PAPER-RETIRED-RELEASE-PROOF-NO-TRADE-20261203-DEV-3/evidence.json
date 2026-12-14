@@ -1,0 +1,44 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-3",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "development_for": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+  "base_dev": "bc07233da8 (contains #8914, #8915, #8917, #8920)",
+  "stage": "review finding on 67a4d30b6c fixed; ready for re-review",
+  "delivered": "AsyncpgTelemetrySource.snapshot_signals (03260cbb05) plus retirement_acceptance_report integration: the report collects every released signal ID, calls history(signal_ids) once, and _retirement_history now only reads snapshot_signals. The read-from-zero first batch and the max-sequence completeness check are removed. snapshot_after and snapshot keep their query and row order.",
+  "limits": {
+    "signal_ids": 2000,
+    "result_rows": "the source row_limit",
+    "payload_text_bytes": 33554432,
+    "timeout_seconds": 20
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_retirement_release_history.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/trade_journey/test_hosted_lifecycle_probe.py",
+      "exit_code": 0,
+      "result": "280 passed, 1 skipped. The skip is the opt-in case-source PostgreSQL test (PROBE_TEST_POSTGRES_DSN not set); signal tests ran on a disposable postgres."
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_pool_market_inputs_integration.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py services/telemetry/test_heartbeat_retention.py",
+      "exit_code": 0,
+      "result": "490 passed, 134 subtests passed."
+    }
+  ],
+  "evidence_limits": "Offline only. Query time on hosted data volume is unmeasured: there is no signal_id index, and a slow query fails closed. More than 2000 released signals, or more than 2000 retained rows for them, also fails closed (the report exits 1 with failure ProbeError). No hosted readback; #8396 and #8399 receipts stay with the original tasks. CI on the new candidate had not run when this file was written.",
+  "integration": {
+    "files": [
+      "services/execution/lean_runtime/paper_signal_producer.py",
+      "services/execution/lean_runtime/test_retirement_release_history.py",
+      "services/execution/lean_runtime/test_intraday_settlement.py"
+    ],
+    "design": "retirement_acceptance_report runs the discovery and release checks first, then one history(signal_ids) call, then the outcome checks. No released decision means no telemetry read. history is not called twice.",
+    "reproduction": "test_cli_reads_release_signals_across_the_first_telemetry_batch (2100 unrelated outcomes, original at ingested_seq 0, later row after them) failed 5/5 on the old entry with ValueError from the first-batch completeness check; passes now. Cases: original only, late duplicate, late rejection, late second outcome, conflicting metadata signal_id.",
+    "unchanged_by_design": "services/execution/lean_runtime/test_paper_parked_operator_pause.py (outside this task's artifacts) still has two zero-argument history stubs that fail the test if called; they are never called, so they were not edited."
+  },
+  "review_fix": {
+    "finding": "On 67a4d30b6c a released non-string signal_id was left out of the history read and could still pass on a recent event, hiding a retained rejection.",
+    "fix": "Each released ID is checked before aggregation. A missing, empty or non-string ID fails as invalid_signal_id:<decision_id> (exit 1). Valid IDs in the same batch are still read with one history call.",
+    "reproduction": "test_cli_fails_a_release_whose_signal_id_cannot_be_looked_up (single integer ID; mixed valid and integer IDs) exited 0 passed before the fix in both cases."
+  }
+}

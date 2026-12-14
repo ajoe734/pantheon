@@ -153,26 +153,25 @@ def test_operator_window_is_start_inclusive_end_exclusive(target_offset, expires
         assert outcome["reason"] == "operator_paused" and outcome["fill"] is None
 
 
-def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1",
-                             artifact_version="v1", retired_binding_on_settled="rb-old",
-                             bar_start=None, price_observed_at="2026-12-02T16:00:00+08:00"):
-    from datetime import datetime, timezone
+def _retirement_inputs(*, events, completed=True, journey_id="tj_retired_1", runtime_override=None,
+                       artifact_version="v1", retired_binding_on_settled="rb-old",
+                       bar_start=None, price_observed_at="2026-12-02T16:00:00+08:00"):
     from services.execution.lean_runtime.intraday_settlement import index_slot_id
     from services.execution.lean_runtime.paper_signal_producer import (
         DECISION_JOURNEY_SUFFIX,
+        PaperSignalProducer,
         ENQUEUED_RECORD_SUFFIX,
         PENDING_RECORD_SUFFIX,
         SETTLEMENT_RECORD_SUFFIX,
-        retirement_acceptance_report,
     )
 
     class _ReportStore(_Store):
-        def __init__(self, processed_ids=()):
+        def __init__(self, completed_ids=()):
             super().__init__()
-            self._processed = set(processed_ids)
+            self.completed_ids = set(completed_ids)
 
-        def is_processed(self, signal_id):
-            return signal_id in self._processed
+        def is_execution_completed(self, signal_id):
+            return signal_id in self.completed_ids
 
     plan = plan_daily_next_open_decision(
         event_time="2026-12-01",
@@ -192,6 +191,7 @@ def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1
         "persona_id": "persona-qinghe",
         "deployment_mode": "paper",
         "artifact_version": "v1",
+        "effective_at": "2026-11-29T10:00:00Z",
     }
     new = {
         **old,
@@ -200,6 +200,11 @@ def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1
         "retired_at": None,
         "replacement_binding_id": None,
         "artifact_version": "v2",
+        "effective_at": old["retired_at"],
+        "metadata": {"replacement_kind": "forward", "replacement_parent_binding_id": "rb-old",
+                     "session_admission": {"observed_at": "2026-12-02T11:00:00Z",
+                                           "reason_code": "market_input_stale",
+                                           "resumed_at": "2026-12-02T12:00:00Z"}},
     }
     pending = pending_record(plan, decision_id=did, symbol="2330.TW", direction="SHORT")
     pending["decision_out"] = {"signal_id": sid, "decision_id": did, "symbol": "2330.TW", "action": "SELL"}
@@ -207,6 +212,10 @@ def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1
         "status": "settled",
         "reason": None,
         "retired_binding_id": retired_binding_on_settled,
+        "retired_at": old["retired_at"],
+        "target_open_before_retirement": True,
+        "replacement_binding_id": "rb-new",
+        "release_binding": PaperSignalProducer._lifecycle_binding(new),
         "fill": {
             "price": 1035.0,
             "bar_start": bar_start or plan.execution_target_bar_start,
@@ -217,22 +226,36 @@ def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1
     old_store.records[index_slot_id("rb-old", "2026-12-02", 0)] = {"decision_id": did}
     old_store.records[did + PENDING_RECORD_SUFFIX] = pending
     old_store.records[did + SETTLEMENT_RECORD_SUFFIX] = settled
-    old_store.records[did + ENQUEUED_RECORD_SUFFIX] = {"released_to_binding_id": "rb-new"}
+    old_store.records[did + ENQUEUED_RECORD_SUFFIX] = {
+        "released_to_binding_id": "rb-new", "decision_id": did, "released_at": "2026-12-02T23:37:00Z",
+    }
     old_store.records[did + DECISION_JOURNEY_SUFFIX] = {
         "journey_id": journey_id,
-        "binding": {"artifact_version": artifact_version},
+        "binding": {"binding_id": "rb-old", "artifact_version": artifact_version},
     }
-    new_store = _ReportStore(processed_ids={sid} if processed else ())
+    new_store = _ReportStore(completed_ids={sid} if completed else ())
     stores = {"rb-old": old_store, "rb-new": new_store}
     runtime = {
         "runtime_id": "rt-qinghe",
-        "binding_lookup": {"binding_id": "rb-new"},
+        "runtime_package": "paper_execution_runtime",
+        "runtime_mode": "paper",
+        "binding_lookup": {"binding_id": "rb-new", "status": "active", "capital_pool_id": "pool-qinghe"},
         "paper_state": {"recent_order_events": events},
+        **(runtime_override or {}),
     }
+    return [new, old], stores, runtime
+
+
+def _retirement_report_world(*, history=None, **kwargs):
+    from datetime import datetime, timezone
+    from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
+
+    bindings, stores, runtime = _retirement_inputs(**kwargs)
     return retirement_acceptance_report(
-        [new, old],
-        lambda bid: stores[bid],
-        lambda _: runtime,
+        bindings,
+        stores.__getitem__,
+        lambda runtime_id, binding_id: runtime,
+        history=history,
         now=datetime(2026, 12, 3, 1, 0, tzinfo=timezone.utc),
         since=datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc),
     )
@@ -270,6 +293,8 @@ def _no_trade_event(
         metadata.update(extra_meta)
     event = {
         "event_type": event_type,
+        "created_at": "2026-12-02T23:37:01Z",
+        "event_id": "retry" if noop_reason == "duplicate_signal_id" else "order-event",
         "symbol": "2330.TW",
         "quantity": quantity,
         "submitted_to_broker": submitted_to_broker,
@@ -464,7 +489,7 @@ def test_retirement_acceptance_report_duplicate_signal_id_noop_unchanged():
 @pytest.mark.parametrize(
     "world_override,event_override",
     [
-        ({"processed": False}, {}),
+        ({"completed": False}, {}),
         ({"artifact_version": "v-wrong"}, {}),
         ({"retired_binding_on_settled": "rb-other"}, {}),
         ({"bar_start": "2026-12-03T09:00:00+08:00"}, {}),
@@ -487,8 +512,183 @@ def test_retirement_acceptance_report_keeps_identity_journey_bar_and_expiry_chec
     assert "no_trade_reason" not in report["decisions"][0]
 
 
+@pytest.mark.parametrize("override", [
+    {"runtime_package": "other"}, {"runtime_mode": "live"}, {"runtime_id": "other"},
+    {"binding_lookup": {"binding_id": "old", "status": "active", "capital_pool_id": "pool-qinghe"}},
+    {"runtime_context": {"loaded": True, "runtime_binding_id": "old", "runtime_id": "rt-qinghe"}},
+])
+def test_retirement_acceptance_runtime_identity(override):
+    report = _retirement_report_world(events=[_no_trade_event(reason_code="already_at_target")],
+                                      runtime_override=override)
+    assert report["failures"] == ["runtime_identity:dec-retired-sell-2330"]
+
+
+def _retained_order(**kwargs):
+    order = _no_trade_event(**kwargs)
+    metadata = order["metadata"]
+    return dict(order, event_id="order-event", execution_mode="paper", tenant_id="tenant-dev",
+                binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe",
+                decision_id=metadata["decision_id"], signal_id=metadata["signal_id"],
+                journey_id=metadata["journey_id"], metrics={"fill_quantity": 0.0, "submitted_to_broker": False})
+
+
+@pytest.mark.parametrize("seq,hold,expected", [
+    (14240056, False, 77), (14240064, False, 77),  # #8396
+    (14418493, True, 1), (14446061, True, 1),      # #8399
+    (15000000, False, 0),                         # synthetic future original
+])
+def test_retirement_acceptance_cli_retained_telemetry(monkeypatch, capsys, seq, hold, expected):
+    import json
+    from datetime import datetime
+    from services.execution.lean_runtime import paper_signal_producer as producer
+    from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
+
+    bindings, stores, runtime = _retirement_inputs(events=[])
+    event = _retained_order(reason_code="no_feasible_instrument" if hold else "position_already_closed",
+                            noop_reason="hold_signal" if hold else None, extra_meta={"decision_status": "no_order"})
+    event.pop("submitted_to_broker")
+    if seq != 15000000:
+        event.pop("quantity")
+
+    scopes = []
+
+    async def snapshot_signals(self, signal_ids):
+        scopes.append(list(signal_ids))
+        return [{"ingested_seq": seq, "event_id": event["event_id"],
+                 "event_type": event["event_type"], "payload": event}]
+
+    def runtime_for(rid, bid):
+        assert (rid, bid) == ("rt-qinghe", "rb-new")
+        return runtime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 12, 14, tzinfo=tz)
+
+    monkeypatch.setattr(producer, "datetime", Clock)
+    monkeypatch.setenv("ACCEPTANCE_RETIREMENTS_SINCE", "2026-12-02T10:00:00Z")
+    for key in ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "TELEMETRY_DB_DSN"):
+        monkeypatch.setenv(key, "private-config")
+    monkeypatch.setattr(producer, "fetch_eligible_paper_bindings", lambda *a, **kw: bindings)
+    monkeypatch.setattr(producer, "_redis_store_factory", lambda url: stores.__getitem__)
+    monkeypatch.setattr(producer, "_retirement_runtime", runtime_for)
+    monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot_signals", snapshot_signals)
+    status = producer.retirement_acceptance_main()
+    output = capsys.readouterr().out
+    assert "private-config" not in output
+    report = json.loads(output)
+    assert status == expected, report
+    assert scopes == [[event["signal_id"]]]
+    [row] = report["decisions"]
+    if expected == 0:
+        assert row["no_trade_reason"] == "position_already_closed" and row["quantity"] == 0
+    else:
+        assert "quantity" not in row and "no_trade_reason" not in row
+        if hold:
+            assert report["failures"] == ["runtime_outcome:" + row["decision_id"]]
+        else:
+            assert report["waiting"] == ["runtime_quantity_not_retained:" + row["decision_id"]]
+
+
+def test_retirement_acceptance_requires_original_outcome():
+    event = _retained_order(reason_code="position_already_closed")
+    sid = event["signal_id"]
+
+    def check(*orders):
+        return _retirement_report_world(events=[], history=lambda _: {sid: orders})["exit_code"]
+
+    assert check() == 77
+    assert check(event, dict(event, event_id="other")) == 1
+    assert check(event, dict(event, event_type="order_rejection")) == 1
+    for field in ("tenant_id", "binding_id", "runtime_id", "decision_id", "journey_id", "signal_id"):
+        assert check({**event, field: "other"}) == 1
+    assert check(dict(event, metrics={"submitted_to_broker": True})) == 1
+    assert check(_retained_order(noop_reason="hold_signal", reason_code="no_feasible_instrument",
+                                 extra_meta={"resized_quantity": 0, "resized_at_submission": True})) == 1
+    for kind in ("paper_fill_simulated", "paper_order_simulated"):
+        missing = dict(event, event_type=kind, metrics={"requested_quantity": 0, "fill_quantity": 0},
+                       metadata={**event["metadata"], "holding_quantity": 0, "requested_quantity": 0})
+        del missing["quantity"]
+        assert check(missing) == 77
+
+
+def test_retirement_acceptance_cross_checks_recent_and_retained():
+    event = _retained_order(reason_code="position_already_closed")
+    sid = event["signal_id"]
+
+    def check(recent, history, expected, failure=None):
+        report = _retirement_report_world(events=recent, history=lambda _: {sid: history})
+        assert report["exit_code"] == expected, report
+        if failure:
+            assert report["failures"] == [failure + ":" + event["decision_id"]]
+        if expected:
+            assert "quantity" not in report["decisions"][0]
+
+    check([event], [], 0)
+    check([event], [event], 0)
+    other = dict(event, event_id="other")
+    rejection = dict(other, event_type="order_rejection")
+    for recent in ([], [event]):
+        check(recent, [event, other], 1, "runtime_outcome")
+        check(recent, [event, rejection], 1, "runtime_rejection")
+    check([event, event], [event], 1, "runtime_outcome")
+    check([event], [event, event], 1, "runtime_outcome")
+    check([event, rejection], [event], 1, "runtime_rejection")
+    check([event], [dict(event, tenant_id="other")], 1, "telemetry_identity")
+    retry = dict(event, metadata=dict(event["metadata"], noop_reason="duplicate_signal_id"))
+    check([event], [dict(retry, event_id="retry")], 0)
+    check([event], [retry], 1, "runtime_outcome")
+    for conflict in (other, dict(event, event_id=None), dict(event, quantity=1), dict(event, quantity=False),
+                     dict(event, event_type="paper_fill_simulated"), dict(event, symbol="other"),
+                     dict(event, metrics={"submitted_to_broker": True}),
+                     dict(event, metadata=dict(event["metadata"], noop_reason="hold_signal")),
+                     dict(event, metadata=dict(event["metadata"], reason_code="already_at_target"))):
+        check([event], [conflict], 1, "runtime_outcome")
+    missing = {k: v for k, v in event.items() if k != "quantity"}
+    check([missing], [missing], 77)
+    fill = dict(event, event_type="paper_fill_simulated", quantity=45)
+    legacy = dict(missing, event_type="paper_fill_simulated", metrics={"fill_quantity": 45})
+    check([fill], [legacy], 0)
+    check([fill], [dict(legacy, metrics={"fill_quantity": 46})], 1, "runtime_outcome")
+    check([], [legacy], 77)
+
+
+def test_retirement_acceptance_shares_one_snapshot_across_decisions():
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
+
+    first = _retained_order(reason_code="position_already_closed")
+    second = dict(_retained_order(reason_code="already_at_target", decision_id="second", signal_id="sid2"),
+                  event_id="other")
+    bindings, stores, runtime = _retirement_inputs(events=[first])
+    records = stores["rb-old"].records
+    did = first["decision_id"]
+    for key, value in list(records.items()):
+        if key.startswith(did):
+            copied = dict(value)
+            if "decision_id" in copied:
+                copied["decision_id"] = "second"
+            if "decision_out" in copied:
+                copied.update(decision_id="second", decision_out=second["metadata"])
+            records[key.replace(did, "second")] = copied
+    records[index_slot_id("rb-old", "2026-12-02", 1)] = {"decision_id": "second"}
+    stores["rb-new"].completed_ids.add("sid2")
+    history = Mock(return_value={first["signal_id"]: [first], "sid2": [second]})
+    report = retirement_acceptance_report(
+        bindings, stores.__getitem__, lambda *_: runtime, history=history,
+        now=datetime(2026, 12, 3, 1, tzinfo=timezone.utc), since=datetime(2026, 12, 2, 10, tzinfo=timezone.utc),
+    )
+    history.assert_called_once_with(sorted([first["signal_id"], "sid2"]))
+    assert report["exit_code"] == 0, report
+    assert [r["signal_id"] for r in report["decisions"]] == [first["signal_id"], "sid2"]
+
+
 def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trade_reason():
-    fill_event = _no_trade_event(event_type="paper_fill_simulated", quantity=45.0, order_status=None)
+    fill_event = _no_trade_event(event_type="paper_fill_simulated", quantity=45.0, order_status=None,
+                                 submitted_to_broker=True)
     fill_report = _retirement_report_world(events=[fill_event])
     assert fill_report["exit_code"] == 0
     assert fill_report["decisions"][0]["quantity"] == 45.0
@@ -509,8 +709,10 @@ def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trad
 def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_leg_no_trade(tmp_path, monkeypatch):
     from services.execution.lean_runtime import test_paper_submission_no_trade_status as pub_test
 
-    events, _, _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
+    monkeypatch.setattr(pub_test, "NOW", "2026-12-02T23:37:01Z")
+    events, [payload], _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
     published = events[0].to_dict()
+    published["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe")
     published["metadata"]["signal_id"] = "sig-retired-sell-2330"
     published["metadata"]["decision_id"] = "dec-retired-sell-2330"
     published["metadata"]["journey_id"] = "tj_retired_1"
@@ -519,8 +721,18 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     assert report["decisions"][0]["no_trade_reason"] == "position_already_closed"
     assert report["decisions"][0]["quantity"] == 0.0
 
+    # The real lifecycle emitter enriches metadata and moves several fields.
+    payload.update(binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe", artifact_version="v2")
+    payload["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe", persona_id="persona-qinghe")
+    payload["authority_refs"]["persona_id"] = "persona-qinghe"
+    for field in ("signal_id", "decision_id", "journey_id"):
+        payload[field] = payload["metadata"][field] = published["metadata"][field]
+    overlap = _retirement_report_world(events=[published], history=lambda _: {payload["signal_id"]: [payload]})
+    assert overlap == report
+
     at_target_events, _, _, _ = pub_test.produce_case("already_at_target", tmp_path / "at-target", monkeypatch)
     at_target = at_target_events[0].to_dict()
+    at_target["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe")
     at_target["metadata"]["signal_id"] = "sig-retired-sell-2330"
     at_target["metadata"]["decision_id"] = "dec-retired-sell-2330"
     at_target["metadata"]["journey_id"] = "tj_retired_1"

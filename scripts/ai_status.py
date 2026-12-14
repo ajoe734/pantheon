@@ -249,7 +249,47 @@ def _commit_trailer_checker():
 # reader. Canonical mutation/admission callers must use runtime_state's locked
 # APIs instead; taking a runtime lock here while task-state is held would
 # reverse the global runtime -> task -> audit order.
-load_runtime_state = load_runtime_state_snapshot
+_DERIVED_VIEW_RUNTIME_CACHE = local()
+
+
+def _runtime_state_file_signature(
+    config: Mapping[str, Any],
+) -> tuple[str, int, int, int, int] | None:
+    paths = config.get("paths")
+    raw_state_file = paths.get("state_file") if isinstance(paths, Mapping) else None
+    if not raw_state_file:
+        return None
+    path = Path(str(raw_state_file)).expanduser()
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return (
+        str(path.absolute()),
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+    )
+
+
+def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
+    cache = getattr(_DERIVED_VIEW_RUNTIME_CACHE, "entry", None)
+    if not isinstance(cache, dict):
+        return load_runtime_state_snapshot(config)
+    sig = _runtime_state_file_signature(config)
+    if sig is not None and cache.get("sig") == sig:
+        return cache["state"]
+    state = load_runtime_state_snapshot(config)
+    post_sig = _runtime_state_file_signature(config)
+    if sig is not None and post_sig == sig:
+        cache["sig"] = sig
+        cache["state"] = state
+    else:
+        cache.clear()
+    return state
 
 STATUS_FILE = STATUS_ROOT / "ai-status.json"
 LOG_FILE = STATUS_ROOT / "ai-activity-log.jsonl"
@@ -4089,10 +4129,21 @@ def sync_all(
 def refresh_derived_status_views(state: dict[str, Any]) -> None:
     """Refresh projections after canonical state and audit are durable."""
 
-    logs = load_logs()
-    write_current_work(state, logs)
-    write_dashboard_bundle(state)
-    sync_docs_site(state)
+    previous_cache = getattr(_DERIVED_VIEW_RUNTIME_CACHE, "entry", None)
+    _DERIVED_VIEW_RUNTIME_CACHE.entry = {}
+    try:
+        logs = load_logs()
+        write_current_work(state, logs)
+        write_dashboard_bundle(state)
+        sync_docs_site(state)
+    finally:
+        if previous_cache is None:
+            try:
+                delattr(_DERIVED_VIEW_RUNTIME_CACHE, "entry")
+            except AttributeError:
+                pass
+        else:
+            _DERIVED_VIEW_RUNTIME_CACHE.entry = previous_cache
 
 
 @contextmanager
@@ -11817,23 +11868,34 @@ def main(argv: list[str]) -> int:
         mutations = load_supervisor_dispatch_batch(args[0])
         config = load_config()
         committed_state: dict[str, Any] | None = None
-        with runtime_state_lock(config, shared=True):
-            runtime_snapshot = load_runtime_state_snapshot(config)
-            with canonical_task_state_lock(shared=False):
-                with authoritative_task_state_transaction():
-                    state = load_state()
-                    recover_status_archive_outbox(state)
-                    recover_status_activity_outbox(state)
-                    with buffer_activity_events():
-                        run_supervisor_dispatch_batch(
-                            state,
-                            mutations,
-                            commands=commands,
-                            runtime_snapshot=runtime_snapshot,
-                            config=config,
-                        )
-                        sync_all(state, refresh_views=False)
-                    committed_state = deepcopy(state)
+        recovered_state: dict[str, Any] | None = None
+        try:
+            with runtime_state_lock(config, shared=True):
+                runtime_snapshot = load_runtime_state_snapshot(config)
+                with canonical_task_state_lock(shared=False):
+                    with authoritative_task_state_transaction():
+                        state = load_state()
+                        if recover_status_archive_outbox(state):
+                            recovered_state = deepcopy(state)
+                        if recover_status_activity_outbox(state):
+                            recovered_state = deepcopy(state)
+                        with buffer_activity_events():
+                            run_supervisor_dispatch_batch(
+                                state,
+                                mutations,
+                                commands=commands,
+                                runtime_snapshot=runtime_snapshot,
+                                config=config,
+                            )
+                            sync_all(state, refresh_views=False)
+                        committed_state = deepcopy(state)
+        except (Exception, SystemExit):
+            if recovered_state is not None:
+                try:
+                    refresh_derived_status_views_if_current(recovered_state)
+                except Exception:
+                    pass
+            raise
         if committed_state is not None:
             refresh_derived_status_views_if_current(committed_state)
         print(
@@ -11989,6 +12051,8 @@ def main(argv: list[str]) -> int:
     if command == "recover":
         if args:
             raise SystemExit("Usage: recover")
+        committed_state: dict[str, Any] | None = None
+        pending_planes: list[str] = []
         try:
             config = load_config()
             with runtime_state_lock(config, shared=True):
@@ -12007,7 +12071,7 @@ def main(argv: list[str]) -> int:
                             archive_recovered = recover_status_archive_outbox(state)
                             activity_recovered = recover_status_activity_outbox(state)
                             if archive_recovered or activity_recovered:
-                                refresh_derived_status_views(state)
+                                committed_state = deepcopy(state)
                         except ActivityAuditInvariantError:
                             raise
                         except RuntimeError as exc:
@@ -12035,6 +12099,25 @@ def main(argv: list[str]) -> int:
         except ActivityAuditInvariantError as exc:
             _emit_fail_closed(exc)
             return 2
+        if committed_state is not None:
+            try:
+                refresh_derived_status_views_if_current(committed_state)
+            except ActivityAuditInvariantError as exc:
+                _emit_fail_closed(exc)
+                return 2
+            except RuntimeError as exc:
+                _emit_fail_closed(
+                    ActivityAuditInvariantError(
+                        "canonical status recovery failed integrity checks",
+                        invariant="status_recovery_integrity",
+                        evidence={
+                            "command": command,
+                            "pending_planes": pending_planes,
+                            "error": str(exc),
+                        },
+                    )
+                )
+                return 2
         print(
             json.dumps(
                 {

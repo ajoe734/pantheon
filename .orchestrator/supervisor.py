@@ -310,6 +310,9 @@ def review_decision_intent_recovery_is_current(
 _DEFERRED_DISPATCH_STATUS_SYNCS: ContextVar[
     list[tuple[dict[str, Any], str | None, str | None]] | None
 ] = ContextVar("deferred_dispatch_status_syncs", default=None)
+_DEFERRED_RECOVERY_PROJECTION_SYNC: ContextVar[
+    dict[str, bool] | None
+] = ContextVar("deferred_recovery_projection_sync", default=None)
 _DEFERRED_WORKER_TERMINATIONS: ContextVar[
     list[tuple[int, int]] | None
 ] = ContextVar(
@@ -3703,7 +3706,8 @@ def promotion_launch_guard(operation):
                 return False, "runtime_promotion_fenced", None
             result = operation(config, state, *args, **kwargs)
         # The recovery projection child acquires runtime admission itself.
-        # Its canonical receipt is already durable; run projection after unlock.
+        # Its canonical receipt is already durable; run projection after unlock
+        # (or coalesce within an active reserved phase / delivery batch).
         if (
             isinstance(result, tuple)
             and len(result) > 0
@@ -3712,7 +3716,11 @@ def promotion_launch_guard(operation):
             and getattr(request, "metadata", {}).get("recovery_receipt_id")
             and config.get("paths", {}).get("status_file")
         ):
-            sync_status_pipeline(config)
+            deferred_recovery_sync = _DEFERRED_RECOVERY_PROJECTION_SYNC.get()
+            if deferred_recovery_sync is not None:
+                deferred_recovery_sync["pending"] = True
+            else:
+                sync_status_pipeline(config)
         return result
     return guarded
 
@@ -7233,6 +7241,7 @@ def _flush_deferred_runtime_side_effects(
     worker_terminations: list[tuple[int, int]],
     auto_commit_archives: list[dict[str, Any]],
     activity_events: list[tuple[dict[str, Any], dict[str, Any]]],
+    recovery_projection_sync: dict[str, bool] | None = None,
 ) -> bool:
     """Run all subprocess/audit side effects after the short state commit."""
 
@@ -7253,6 +7262,8 @@ def _flush_deferred_runtime_side_effects(
         config,
         dispatch_status_syncs,
     )
+    if sync_changed and recovery_projection_sync is not None:
+        recovery_projection_sync["pending"] = False
     return archive_changed or sync_changed
 
 
@@ -8307,6 +8318,19 @@ def _run_reserved_runtime_phase(
     process launched by the losing phase is terminated by exact PID generation.
     """
 
+    if _DEFERRED_RECOVERY_PROJECTION_SYNC.get() is None:
+        local_recovery_sync = {"pending": False}
+        recovery_sync_token = _DEFERRED_RECOVERY_PROJECTION_SYNC.set(
+            local_recovery_sync
+        )
+        try:
+            return _run_reserved_runtime_phase(config, phase_name, operation)
+        finally:
+            _DEFERRED_RECOVERY_PROJECTION_SYNC.reset(recovery_sync_token)
+            if local_recovery_sync.get("pending"):
+                sync_status_pipeline(config)
+                local_recovery_sync["pending"] = False
+
     reservation_token = new_runtime_id(f"phase-{phase_name}")
     existing_reservation = False
     with _measured_runtime_state_lock(config):
@@ -8652,6 +8676,7 @@ def _run_reserved_runtime_phase(
         worker_terminations=deferred_terminations,
         auto_commit_archives=deferred_archives,
         activity_events=deferred_activity_events,
+        recovery_projection_sync=_DEFERRED_RECOVERY_PROJECTION_SYNC.get(),
     )
     return changed or side_effect_changed
 
@@ -15287,261 +15312,348 @@ def reconcile_pending_worker_recoveries(
         or 4
     )
     attempted = 0
-    for task in status.get("tasks", []) or []:
-        if not isinstance(task, dict):
-            continue
-        if task.get("review_decision_intent") not in (None, {}, []):
-            continue
-        receipt = _canonical_worker_recovery_receipt(status, task)
-        if receipt is None:
-            continue
-        changed = _adopt_worker_recovery_receipt(state, receipt) or changed
-        if (
-            str(receipt.get("status") or "") == "pending"
-            and worker_recovery_responsibility_is_obsolete(config, task, receipt)
-        ):
-            if resolve_obsolete_worker_recovery_receipt(
-                config,
-                receipt_id=str(receipt.get("receipt_id") or ""),
-                task_id=str(task.get("id") or ""),
-            ):
-                runtime_receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
-                if isinstance(runtime_receipts, dict):
-                    runtime_receipts.pop(str(receipt.get("receipt_id") or ""), None)
+    backfill_projection_pending = False
+    backfill_sync_failed = False
+
+    def flush_backfill_projection(
+        *,
+        reload_status: bool = True,
+        require_clear_outbox: bool = False,
+    ) -> bool:
+        nonlocal status, backfill_projection_pending, backfill_sync_failed, changed
+        if not backfill_projection_pending:
+            return True
+        if not backfill_sync_failed:
+            if sync_status_pipeline(config):
+                backfill_projection_pending = False
+                if reload_status:
+                    status = load_status(config)
                 changed = True
-                status = load_status(config)
-            continue
-        if task_has_active_worker_recovery(task) and receipt.get("recovery_role") == "reviewer":
-            conflict = _review_author_conflict(config, task)
-            if conflict:
-                if not persist_reviewer_authored_head_hold(config, task, conflict):
-                    continue
-                status = load_status(config)
-                task = task_index_from_status(config, status).get(task["id"])
-                receipt = _canonical_worker_recovery_receipt(status, task) if task else None
-                changed = True
-                if not receipt:
-                    continue
-                _adopt_worker_recovery_receipt(state, receipt)
-        if receipt.get("status") == "held":
-            # Also settle a pre-promotion pending lease after a restart.
-            worker = (state.get("workers") or {}).get(receipt.get("worker_run_id"))
-            if (
-                isinstance(worker, dict) and worker.get("status") == "recovery_pending"
-                and worker.get("lost_lease_receipt_id") == receipt["receipt_id"]
-            ):
-                _fence_lost_worker_runtime(config, state, worker, receipt)
-                changed = True
-            continue
-        if str(receipt.get("status") or "") == "reassigned":
-            receipt_id = str(receipt.get("receipt_id") or "")
-            task_id = str(task.get("id") or "")
-            generation = task_generation(task)
-            replacement_worker = None
-            for worker in (state.get("workers") or {}).values():
-                if not isinstance(worker, Mapping):
-                    continue
-                try:
-                    worker_generation = int(worker.get("task_generation") or 0)
-                except (TypeError, ValueError):
-                    continue
-                worker_queue_event_id = str(worker.get("queue_event_id") or "")
-                queue_record = (
-                    (state.get("queue") or {}).get("events") or {}
-                ).get(worker_queue_event_id)
-                queue_intent = (
-                    queue_record.get("intent")
-                    if isinstance(queue_record, Mapping)
-                    else None
-                )
-                try:
-                    queue_generation = int(
-                        (queue_intent or {}).get("task_generation") or 0
-                    )
-                except (AttributeError, TypeError, ValueError):
-                    continue
-                if (
-                    str(worker.get("recovery_receipt_id") or "") == receipt_id
-                    and str(worker.get("task_id") or "") == task_id
-                    and worker_generation == generation
-                    and isinstance(queue_intent, Mapping)
-                    and str(queue_intent.get("recovery_receipt_id") or "")
-                    == receipt_id
-                    and str(queue_intent.get("task_id") or "") == task_id
-                    and queue_generation == generation
-                    and worker_queue_event_id
-                    and str(worker.get("run_id") or "")
-                ):
-                    replacement_worker = worker
-                    break
-            if replacement_worker is not None and mark_worker_recovery_materialized(
-                config,
-                receipt_id=receipt_id,
-                task_id=task_id,
-                task_generation=generation,
-                queue_event_id=str(replacement_worker.get("queue_event_id") or ""),
-                worker_run_id=str(replacement_worker.get("run_id") or ""),
-            ):
-                status = load_status(config)
-                refreshed_task = task_index_from_status(config, status).get(
-                    task_id
-                )
-                refreshed = (
-                    _canonical_worker_recovery_receipt(status, refreshed_task)
-                    if refreshed_task is not None
-                    else None
-                )
-                if refreshed is not None:
-                    changed = _adopt_worker_recovery_receipt(state, refreshed) or changed
-                changed = True
+                return True
+            backfill_sync_failed = True
+        if not require_clear_outbox:
+            return False
+        # Re-read durable status even after sync_status_pipeline returns False
+        # (e.g. outbox drained before a derived-view refresh failure, or cleared
+        # concurrently) without retrying the failed projection sync on every row.
+        status = load_status(config)
+        if status.get("status_activity_outbox") in (None, {}, []):
+            backfill_projection_pending = False
+            changed = True
+            return True
+        return False
+
+    def refresh_task_and_receipt(
+        target_task_id: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        refreshed_task = task_index_from_status(config, status).get(target_task_id)
+        refreshed_receipt = (
+            _canonical_worker_recovery_receipt(status, refreshed_task)
+            if refreshed_task is not None
+            else None
+        )
+        return refreshed_task, refreshed_receipt
+
+    try:
+        for task in list(status.get("tasks", []) or []):
+            if not isinstance(task, dict):
                 continue
-
-            replacement_records: list[tuple[str, dict[str, Any]]] = []
-            for raw_event_id, raw_record in (
-                (state.get("queue") or {}).get("events") or {}
-            ).items():
-                if not isinstance(raw_record, dict):
-                    continue
-                intent = raw_record.get("intent")
-                if not isinstance(intent, Mapping):
-                    continue
-                try:
-                    intent_generation = int(intent.get("task_generation") or 0)
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    str(intent.get("recovery_receipt_id") or "") == receipt_id
-                    and str(intent.get("task_id") or "") == task_id
-                    and intent_generation == generation
-                ):
-                    replacement_records.append((str(raw_event_id), raw_record))
-
-            # Do not count this receipt's own reservation against the lane
-            # whose health/capacity we are re-evaluating.
-            retry_state = deepcopy(state)
-            retry_queue = (retry_state.get("queue") or {}).get("events") or {}
-            if isinstance(retry_queue, dict):
-                for event_id, _record in replacement_records:
-                    retry_queue.pop(event_id, None)
-            replacement = receipt.get("replacement")
-            replacement = replacement if isinstance(replacement, Mapping) else {}
-            role = str(receipt.get("recovery_role") or "owner")
-            replacement_target = str(
-                replacement.get("agent")
-                or (
-                    replacement.get("reviewer")
-                    if role == "reviewer"
-                    else replacement.get("owner")
-                )
-                or ""
-            )
-            replacement_has_capacity = bool(
-                replacement_target
-                and _worker_recovery_candidate_has_capacity(
-                    config,
-                    retry_state,
-                    status,
-                    task,
-                    owner=str(replacement.get("owner") or task.get("owner") or ""),
-                    reviewer=str(
-                        replacement.get("reviewer") or task.get("reviewer") or ""
-                    ),
-                    target_agent=replacement_target,
-                )
-            )
-            alternate_pair = (
-                None
-                if replacement_has_capacity
-                else worker_recovery_assignment_pair(
-                    config, retry_state, status, task, receipt
-                )
-            )
-            current_pair = (
-                str(replacement.get("owner") or ""),
-                str(replacement.get("reviewer") or ""),
-            )
+            if task.get("review_decision_intent") not in (None, {}, []):
+                continue
+            receipt = _canonical_worker_recovery_receipt(status, task)
+            if receipt is None:
+                continue
+            changed = _adopt_worker_recovery_receipt(state, receipt) or changed
             if (
-                alternate_pair is not None
-                and alternate_pair != current_pair
-                and attempted < limit
+                str(receipt.get("status") or "") == "pending"
+                and worker_recovery_responsibility_is_obsolete(config, task, receipt)
             ):
-                reason = (
-                    f"replacement lane {replacement_target or '(unknown)'} lost "
-                    "dispatch health or capacity before worker materialization"
-                )
-                if rearm_worker_recovery_receipt(
+                if backfill_projection_pending:
+                    if not flush_backfill_projection(require_clear_outbox=True):
+                        continue
+                    task, receipt = refresh_task_and_receipt(str(task.get("id") or ""))
+                    if (
+                        task is None
+                        or receipt is None
+                        or str(receipt.get("status") or "") != "pending"
+                        or not worker_recovery_responsibility_is_obsolete(
+                            config, task, receipt
+                        )
+                    ):
+                        continue
+                if resolve_obsolete_worker_recovery_receipt(
+                    config,
+                    receipt_id=str(receipt.get("receipt_id") or ""),
+                    task_id=str(task.get("id") or ""),
+                ):
+                    runtime_receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+                    if isinstance(runtime_receipts, dict):
+                        runtime_receipts.pop(str(receipt.get("receipt_id") or ""), None)
+                    changed = True
+                    status = load_status(config)
+                continue
+            if task_has_active_worker_recovery(task) and receipt.get("recovery_role") == "reviewer":
+                conflict = _review_author_conflict(config, task)
+                if conflict:
+                    if not persist_reviewer_authored_head_hold(config, task, conflict):
+                        continue
+                    status = load_status(config)
+                    if backfill_projection_pending:
+                        if status.get("status_activity_outbox") in (None, {}, []):
+                            backfill_projection_pending = False
+                        else:
+                            backfill_sync_failed = True
+                    task = task_index_from_status(config, status).get(task["id"])
+                    receipt = _canonical_worker_recovery_receipt(status, task) if task else None
+                    changed = True
+                    if not receipt:
+                        continue
+                    _adopt_worker_recovery_receipt(state, receipt)
+            if receipt.get("status") == "held":
+                # Also settle a pre-promotion pending lease after a restart.
+                worker = (state.get("workers") or {}).get(receipt.get("worker_run_id"))
+                if (
+                    isinstance(worker, dict) and worker.get("status") == "recovery_pending"
+                    and worker.get("lost_lease_receipt_id") == receipt["receipt_id"]
+                ):
+                    _fence_lost_worker_runtime(config, state, worker, receipt)
+                    changed = True
+                continue
+            if str(receipt.get("status") or "") == "reassigned":
+                receipt_id = str(receipt.get("receipt_id") or "")
+                task_id = str(task.get("id") or "")
+                generation = task_generation(task)
+                replacement_worker = None
+                for worker in (state.get("workers") or {}).values():
+                    if not isinstance(worker, Mapping):
+                        continue
+                    try:
+                        worker_generation = int(worker.get("task_generation") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    worker_queue_event_id = str(worker.get("queue_event_id") or "")
+                    queue_record = (
+                        (state.get("queue") or {}).get("events") or {}
+                    ).get(worker_queue_event_id)
+                    queue_intent = (
+                        queue_record.get("intent")
+                        if isinstance(queue_record, Mapping)
+                        else None
+                    )
+                    try:
+                        queue_generation = int(
+                            (queue_intent or {}).get("task_generation") or 0
+                        )
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    if (
+                        str(worker.get("recovery_receipt_id") or "") == receipt_id
+                        and str(worker.get("task_id") or "") == task_id
+                        and worker_generation == generation
+                        and isinstance(queue_intent, Mapping)
+                        and str(queue_intent.get("recovery_receipt_id") or "")
+                        == receipt_id
+                        and str(queue_intent.get("task_id") or "") == task_id
+                        and queue_generation == generation
+                        and worker_queue_event_id
+                        and str(worker.get("run_id") or "")
+                    ):
+                        replacement_worker = worker
+                        break
+                if replacement_worker is not None and mark_worker_recovery_materialized(
                     config,
                     receipt_id=receipt_id,
                     task_id=task_id,
                     task_generation=generation,
-                    reason=reason,
+                    queue_event_id=str(replacement_worker.get("queue_event_id") or ""),
+                    worker_run_id=str(replacement_worker.get("run_id") or ""),
+                    sync_projection=False,
                 ):
-                    for _event_id, record in replacement_records:
-                        record["status"] = "completed"
-                        record["processed_at"] = utc_now()
-                        record["skip_reason"] = (
-                            "worker_recovery_replacement_superseded"
-                        )
-                        record["recovery_status"] = "superseded"
+                    backfill_projection_pending = True
                     status = load_status(config)
-                    refreshed_task = task_index_from_status(config, status).get(task_id)
+                    refreshed_task = task_index_from_status(config, status).get(
+                        task_id
+                    )
                     refreshed = (
                         _canonical_worker_recovery_receipt(status, refreshed_task)
                         if refreshed_task is not None
                         else None
                     )
-                    if refreshed_task is not None and refreshed is not None:
-                        attempted += 1
-                        changed = (
-                            attempt_worker_recovery_reassignment(
-                                config,
-                                state,
-                                status,
-                                refreshed_task,
-                                refreshed,
-                            )
-                            or changed
-                        )
+                    if refreshed is not None:
+                        changed = _adopt_worker_recovery_receipt(state, refreshed) or changed
                     changed = True
-                    status = load_status(config)
                     continue
 
-            # If the replacement lane is viable again, retry the exact durable
-            # runtime intent and reserve it from the typed recovery path. This
-            # preserves the receipt and replacement generation; it never asks
-            # a generic assignment lane to mutate canonical authority.
-            if replacement_has_capacity:
-                for _event_id, record in replacement_records:
-                    if str(record.get("status") or "") != "queued":
-                        _reset_queue_record_for_redispatch(
-                            record,
-                            reason=(
-                                "lost-lease replacement did not materialize; "
-                                "retrying exact durable intent"
-                            ),
-                        )
-                        changed = True
-                changed = (
-                    reserve_worker_recovery_replacement(
+                replacement_records: list[tuple[str, dict[str, Any]]] = []
+                for raw_event_id, raw_record in (
+                    (state.get("queue") or {}).get("events") or {}
+                ).items():
+                    if not isinstance(raw_record, dict):
+                        continue
+                    intent = raw_record.get("intent")
+                    if not isinstance(intent, Mapping):
+                        continue
+                    try:
+                        intent_generation = int(intent.get("task_generation") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if (
+                        str(intent.get("recovery_receipt_id") or "") == receipt_id
+                        and str(intent.get("task_id") or "") == task_id
+                        and intent_generation == generation
+                    ):
+                        replacement_records.append((str(raw_event_id), raw_record))
+
+                # Do not count this receipt's own reservation against the lane
+                # whose health/capacity we are re-evaluating.
+                retry_state = deepcopy(state)
+                retry_queue = (retry_state.get("queue") or {}).get("events") or {}
+                if isinstance(retry_queue, dict):
+                    for event_id, _record in replacement_records:
+                        retry_queue.pop(event_id, None)
+                replacement = receipt.get("replacement")
+                replacement = replacement if isinstance(replacement, Mapping) else {}
+                role = str(receipt.get("recovery_role") or "owner")
+                replacement_target = str(
+                    replacement.get("agent")
+                    or (
+                        replacement.get("reviewer")
+                        if role == "reviewer"
+                        else replacement.get("owner")
+                    )
+                    or ""
+                )
+                replacement_has_capacity = bool(
+                    replacement_target
+                    and _worker_recovery_candidate_has_capacity(
                         config,
-                        state,
+                        retry_state,
                         status,
                         task,
-                        receipt,
+                        owner=str(replacement.get("owner") or task.get("owner") or ""),
+                        reviewer=str(
+                            replacement.get("reviewer") or task.get("reviewer") or ""
+                        ),
+                        target_agent=replacement_target,
                     )
-                    or changed
                 )
-        if str(receipt.get("status") or "") != "pending" or attempted >= limit:
-            continue
-        attempted += 1
-        changed = (
-            attempt_worker_recovery_reassignment(
-                config, state, status, task, receipt
+                alternate_pair = (
+                    None
+                    if replacement_has_capacity
+                    else worker_recovery_assignment_pair(
+                        config, retry_state, status, task, receipt
+                    )
+                )
+                current_pair = (
+                    str(replacement.get("owner") or ""),
+                    str(replacement.get("reviewer") or ""),
+                )
+                if (
+                    alternate_pair is not None
+                    and alternate_pair != current_pair
+                    and attempted < limit
+                ):
+                    if backfill_projection_pending:
+                        if not flush_backfill_projection(require_clear_outbox=True):
+                            continue
+                        task, receipt = refresh_task_and_receipt(task_id)
+                        if (
+                            task is None
+                            or receipt is None
+                            or str(receipt.get("status") or "") != "reassigned"
+                            or str(receipt.get("receipt_id") or "") != receipt_id
+                            or task_generation(task) != generation
+                        ):
+                            continue
+                    reason = (
+                        f"replacement lane {replacement_target or '(unknown)'} lost "
+                        "dispatch health or capacity before worker materialization"
+                    )
+                    if rearm_worker_recovery_receipt(
+                        config,
+                        receipt_id=receipt_id,
+                        task_id=task_id,
+                        task_generation=generation,
+                        reason=reason,
+                    ):
+                        for _event_id, record in replacement_records:
+                            record["status"] = "completed"
+                            record["processed_at"] = utc_now()
+                            record["skip_reason"] = (
+                                "worker_recovery_replacement_superseded"
+                            )
+                            record["recovery_status"] = "superseded"
+                        status = load_status(config)
+                        refreshed_task = task_index_from_status(config, status).get(task_id)
+                        refreshed = (
+                            _canonical_worker_recovery_receipt(status, refreshed_task)
+                            if refreshed_task is not None
+                            else None
+                        )
+                        if refreshed_task is not None and refreshed is not None:
+                            attempted += 1
+                            changed = (
+                                attempt_worker_recovery_reassignment(
+                                    config,
+                                    state,
+                                    status,
+                                    refreshed_task,
+                                    refreshed,
+                                )
+                                or changed
+                            )
+                        changed = True
+                        status = load_status(config)
+                        continue
+
+                # If the replacement lane is viable again, retry the exact durable
+                # runtime intent and reserve it from the typed recovery path. This
+                # preserves the receipt and replacement generation; it never asks
+                # a generic assignment lane to mutate canonical authority.
+                if replacement_has_capacity:
+                    for _event_id, record in replacement_records:
+                        if str(record.get("status") or "") != "queued":
+                            _reset_queue_record_for_redispatch(
+                                record,
+                                reason=(
+                                    "lost-lease replacement did not materialize; "
+                                    "retrying exact durable intent"
+                                ),
+                            )
+                            changed = True
+                    changed = (
+                        reserve_worker_recovery_replacement(
+                            config,
+                            state,
+                            status,
+                            task,
+                            receipt,
+                        )
+                        or changed
+                    )
+            if str(receipt.get("status") or "") != "pending" or attempted >= limit:
+                continue
+            if backfill_projection_pending:
+                if not flush_backfill_projection(require_clear_outbox=True):
+                    continue
+                task, receipt = refresh_task_and_receipt(str(task.get("id") or ""))
+                if (
+                    task is None
+                    or receipt is None
+                    or str(receipt.get("status") or "") != "pending"
+                ):
+                    continue
+            attempted += 1
+            changed = (
+                attempt_worker_recovery_reassignment(
+                    config, state, status, task, receipt
+                )
+                or changed
             )
-            or changed
-        )
-        if changed:
-            status = load_status(config)
+            if changed:
+                status = load_status(config)
+    finally:
+        flush_backfill_projection(reload_status=False)
     return changed
 
 
@@ -18201,32 +18313,47 @@ def run_once(
         # provides one exact remote base per repository without creating a
         # second persisted source of truth alongside worker leases.
         worker_base_snapshots: dict[str, dict[str, str]] = {}
-        for _delivery_index in range(max_delivery_launches):
-            delivery_outcome: dict[str, bool] = {}
-            delivery_changed = bool(
+        delivery_recovery_sync = {"pending": False}
+        recovery_sync_token = _DEFERRED_RECOVERY_PROJECTION_SYNC.set(
+            delivery_recovery_sync
+        )
+        try:
+            for _delivery_index in range(max_delivery_launches):
+                delivery_outcome: dict[str, bool] = {}
+                delivery_changed = bool(
+                    _safe_phase(
+                        "process_queue_reserved",
+                        _run_reserved_runtime_phase,
+                        config,
+                        "process_queue",
+                        lambda state: (
+                            False
+                            if watchdog_safe_mode_active(state)
+                            else process_queue(
+                                config,
+                                state,
+                                delivery_outcome=delivery_outcome,
+                                health_refresh_demand=queued_health_refresh_demand,
+                                worker_base_snapshots=worker_base_snapshots,
+                            )
+                        ),
+                        quiet=quiet,
+                        critical=True,
+                    )
+                )
+                process_changed = delivery_changed or process_changed
+                if not delivery_changed or not delivery_outcome.get("launched", False):
+                    break
+        finally:
+            _DEFERRED_RECOVERY_PROJECTION_SYNC.reset(recovery_sync_token)
+            if delivery_recovery_sync.get("pending"):
                 _safe_phase(
-                    "process_queue_reserved",
-                    _run_reserved_runtime_phase,
+                    "sync_worker_recovery_projection_batch",
+                    sync_status_pipeline,
                     config,
-                    "process_queue",
-                    lambda state: (
-                        False
-                        if watchdog_safe_mode_active(state)
-                        else process_queue(
-                            config,
-                            state,
-                            delivery_outcome=delivery_outcome,
-                            health_refresh_demand=queued_health_refresh_demand,
-                            worker_base_snapshots=worker_base_snapshots,
-                        )
-                    ),
                     quiet=quiet,
                     critical=True,
                 )
-            )
-            process_changed = delivery_changed or process_changed
-            if not delivery_changed or not delivery_outcome.get("launched", False):
-                break
         changed = process_changed or changed
 
         # Slow observation/maintenance follows launch and feeds the next cycle.

@@ -184,6 +184,20 @@ _OUTBOX_DEFAULT_RETRY_DELAY_SECONDS = 30
 MARKET_SNAPSHOT_SERVED_CLOSES = 60
 
 
+def _check_explicit_history_policy(policy: Any, needed: int) -> None:
+    if not isinstance(policy, Mapping):
+        raise DeploymentPlanError("market_data_policy must be an object")
+    # Both the paper producer and fleet reconciler default an omitted minimum to two.
+    minimum = policy.get("minimum_closes", 2)
+    if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1:
+        raise DeploymentPlanError("market_data_policy.minimum_closes must be a positive integer")
+    if minimum < needed:
+        raise DeploymentPlanError(
+            f"market_data_policy.minimum_closes={minimum} is below the approved strategy "
+            f"requirement of {needed} closes"
+        )
+
+
 def _refuse_history_beyond_snapshot(artifact: Mapping[str, Any], needed: int, derive: Any) -> None:
     """Refuse at deployment a strategy that needs more closes than the snapshot serves."""
     if needed <= MARKET_SNAPSHOT_SERVED_CLOSES:
@@ -684,13 +698,13 @@ class DeploymentPlannerService:
                     # complete list the producer must obtain at one common bar; there is no
                     # single symbol, and none is invented.
                     plan.metadata["symbols"] = list(symbols)
+            try:
+                minimum_closes = strategy_artifact_minimum_closes(artifact)
+            except (StrategyArtifactValidationError, KeyError, TypeError, ValueError) as exc:
+                raise DeploymentPlanError(f"minimum_closes cannot be derived: {exc}") from exc
             if "market_data_policy" in plan.metadata:
-                minimum_closes = None
+                _check_explicit_history_policy(plan.metadata["market_data_policy"], minimum_closes)
             else:
-                try:
-                    minimum_closes = strategy_artifact_minimum_closes(artifact)
-                except (StrategyArtifactValidationError, KeyError, TypeError, ValueError) as exc:
-                    raise DeploymentPlanError(f"minimum_closes cannot be derived: {exc}") from exc
                 if _history_from_daily_bars_enabled():
                     bound = [plan.metadata["symbol"]] if plan.metadata.get("symbol") else list(
                         plan.metadata.get("symbols") or [])
@@ -698,12 +712,12 @@ class DeploymentPlannerService:
                         artifact, strategy_artifact_minimum_closes, bound, self.history_reader)
                 else:
                     _refuse_history_beyond_snapshot(artifact, minimum_closes, strategy_artifact_minimum_closes)
-            plan.metadata.setdefault("market_data_policy", {
-                "owner": "source-ingest",
-                "contract": "latest_stored_normalized",
-                "minimum_closes": minimum_closes,
-                "max_age_seconds": 86400,
-            })
+                plan.metadata["market_data_policy"] = {
+                    "owner": "source-ingest",
+                    "contract": "latest_stored_normalized",
+                    "minimum_closes": minimum_closes,
+                    "max_age_seconds": 86400,
+                }
         if persist:
             self.plan_store.put(plan)
         return plan
