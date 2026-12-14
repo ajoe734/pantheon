@@ -35,7 +35,7 @@ No ledger is instantiated with a state_path: even temp-file sweeping is avoided.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -277,7 +277,66 @@ def _select_runtime_binding_for_continuity(catalog, runtime_id):
         raise _ContinuityFailure("active_binding_ambiguous") from exc
 
 
-def _verify_ledger_against_history(binding, lineage, history, state_root, identity):
+def _taiwan_date_str(dt):
+    return (dt.astimezone(timezone.utc) + timedelta(hours=8)).date().isoformat()
+
+
+def _parse_history_corporate_actions(history):
+    from services.execution.lean_runtime.paper_runtime import validate_corporate_action_row
+
+    raw_ca = history.get("corporate_actions")
+    if raw_ca is None:
+        return {}, []
+    if not isinstance(raw_ca, list):
+        raise _ContinuityFailure("corporate_action_invalid")
+    by_id = {}
+    for row in raw_ca:
+        if not isinstance(row, dict):
+            raise _ContinuityFailure("corporate_action_invalid")
+        if not str(row.get("action_id") or "").strip() or not str(row.get("effective_date") or "").strip():
+            raise _ContinuityUnverifiable("corporate_action_evidence_incomplete")
+        validated, _err = validate_corporate_action_row(row)
+        if validated is None:
+            raise _ContinuityFailure("corporate_action_invalid")
+        parsed_ts = {}
+        for ts_field in ("applied_at", "created_at"):
+            raw_ts = row.get(ts_field)
+            if raw_ts not in (None, ""):
+                dt = _parse_utc_timestamp(raw_ts)
+                if dt is None:
+                    raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
+                parsed_ts[ts_field] = dt
+        explicit_ts = parsed_ts.get("applied_at") or parsed_ts.get("created_at")
+        aid = validated["action_id"]
+        if aid in by_id:
+            prev_validated, prev_ts = by_id[aid]
+            if prev_validated != validated or (
+                prev_ts is not None and explicit_ts is not None and prev_ts != explicit_ts
+            ):
+                raise _ContinuityFailure("corporate_action_conflict")
+            if prev_ts is None and explicit_ts is not None:
+                by_id[aid] = (prev_validated, explicit_ts)
+        else:
+            by_id[aid] = (validated, explicit_ts)
+    ordered = [
+        by_id[aid][0]
+        for aid in sorted(by_id, key=lambda k: (by_id[k][0]["effective_date"], k))
+    ]
+    return by_id, ordered
+
+
+def _verify_ledger_against_history(
+    binding,
+    lineage,
+    history,
+    state_root,
+    identity,
+    *,
+    snapshot_captured_at_dt,
+    sorted_events,
+    corporate_actions_by_id,
+    ordered_corporate_actions,
+):
     from services.execution.lean_runtime.paper_runtime import (
         PaperExecutionAlgorithm, paper_account_state_filename,
     )
@@ -295,11 +354,27 @@ def _verify_ledger_against_history(binding, lineage, history, state_root, identi
         raise _ContinuityFailure("ledger_unreadable") from exc
     if not isinstance(ledger, dict):
         raise _ContinuityFailure("ledger_unreadable")
+
+    raw_applied = ledger.get("applied_corporate_action_ids")
+    if raw_applied is None:
+        ledger_applied_ids = []
+    elif (
+        not isinstance(raw_applied, list)
+        or any(not isinstance(item, str) or not item.strip() for item in raw_applied)
+        or len(set(raw_applied)) != len(raw_applied)
+    ):
+        raise _ContinuityFailure("ledger_corporate_actions_mismatch")
+    else:
+        ledger_applied_ids = list(raw_applied)
+    for aid in ledger_applied_ids:
+        if aid not in corporate_actions_by_id:
+            raise _ContinuityUnverifiable("corporate_action_evidence_missing")
+
     try:
         replay = PaperExecutionAlgorithm._replay_account_fills(
             identity, ids, history["events"], history["initial_cash"],
             pnl_snapshots=history.get("pnl_snapshots"),
-            corporate_actions=history.get("corporate_actions"),
+            corporate_actions=ordered_corporate_actions or None,
         )
     except (ValueError, KeyError, TypeError) as exc:
         raise _ContinuityFailure("ledger_replay_invalid") from exc
@@ -314,27 +389,89 @@ def _verify_ledger_against_history(binding, lineage, history, state_root, identi
             field = msg[len("paper_account_probe_"):-len("_mismatch")]
             raise _ContinuityFailure(f"ledger_{field}_mismatch") from exc
         raise _ContinuityFailure("ledger_invariant_mismatch") from exc
+
+    if ledger_applied_ids != list(expected.get("applied_corporate_action_ids") or []):
+        raise _ContinuityFailure("ledger_corporate_actions_mismatch")
+    if list(ledger.get("corporate_action_refusals") or []) != list(expected.get("corporate_action_refusals") or []):
+        raise _ContinuityFailure("ledger_corporate_actions_mismatch")
+
+    raw_started = ledger.get("ledger_started_at")
+    raw_first = ledger.get("first_fill_at")
+    raw_last = ledger.get("last_fill_at")
+    if raw_started in (None, ""):
+        raise _ContinuityUnverifiable("ledger_timestamp_missing")
+    started_dt = _parse_utc_timestamp(raw_started)
+    if started_dt is None:
+        raise _ContinuityFailure("ledger_timestamp_mismatch")
+    if ledger["fill_count"] == 0:
+        if raw_first is not None:
+            raise _ContinuityFailure("ledger_first_fill_at_mismatch")
+        if raw_last is not None:
+            raise _ContinuityFailure("ledger_last_fill_at_mismatch")
+        if started_dt > snapshot_captured_at_dt:
+            raise _ContinuityUnverifiable("snapshot_time_unaligned")
+    else:
+        if raw_first in (None, "") or raw_last in (None, ""):
+            raise _ContinuityUnverifiable("ledger_timestamp_missing")
+        first_dt = _parse_utc_timestamp(raw_first)
+        last_dt = _parse_utc_timestamp(raw_last)
+        if first_dt is None or last_dt is None or started_dt > first_dt or first_dt > last_dt:
+            raise _ContinuityFailure("ledger_timestamp_mismatch")
+        first_event_ts = sorted_events[0][0]
+        last_event_ts = sorted_events[-1][0]
+        if first_dt != first_event_ts:
+            raise _ContinuityFailure("ledger_first_fill_at_mismatch")
+        if last_dt != last_event_ts:
+            raise _ContinuityFailure("ledger_last_fill_at_mismatch")
+        if (
+            started_dt > snapshot_captured_at_dt
+            or first_dt > snapshot_captured_at_dt
+            or last_dt > snapshot_captured_at_dt
+        ):
+            raise _ContinuityUnverifiable("snapshot_time_unaligned")
+
     return ledger, expected
 
 
-def _verify_event_attribution(event, identity):
-    if event.get("tenant_id") not in (None, "") and event.get("tenant_id") != identity["tenant_id"]:
+def _verify_event_attribution(event, identity, *, expected_persona=None):
+    if not isinstance(event, dict):
         raise _ContinuityFailure("history_attribution_mismatch")
-    if event.get("runtime_id") not in (None, "") and event.get("runtime_id") != identity["runtime_id"]:
-        raise _ContinuityFailure("history_attribution_mismatch")
-    if event.get("capital_pool_id") not in (None, "") and event.get("capital_pool_id") != identity["capital_pool_id"]:
-        raise _ContinuityFailure("history_attribution_mismatch")
-    stage = event.get("deployment_stage") or event.get("deployment_mode")
-    if stage not in (None, "") and stage != "paper":
+    if event.get("event_type") not in (None, "paper_fill_simulated"):
         raise _ContinuityFailure("history_attribution_mismatch")
     meta = event.get("metadata")
-    if isinstance(meta, dict) and meta.get("paper_account") is not None:
+    if not isinstance(meta, dict):
+        raise _ContinuityFailure("history_attribution_mismatch")
+    raw_bid = event.get("binding_id") or event.get("runtime_binding_id")
+    if not isinstance(raw_bid, str) or not raw_bid.strip():
+        raise _ContinuityFailure("history_attribution_mismatch")
+    bid = raw_bid.strip()
+    if event.get("binding_id", bid) != bid or event.get("runtime_binding_id", bid) != bid:
+        raise _ContinuityFailure("history_attribution_mismatch")
+    if meta.get("binding_id", bid) != bid or meta.get("runtime_binding_id", bid) != bid:
+        raise _ContinuityFailure("history_attribution_mismatch")
+    for key in ("tenant_id", "runtime_id", "capital_pool_id"):
+        if event.get(key) != identity[key] or meta.get(key, identity[key]) != identity[key]:
+            raise _ContinuityFailure("history_attribution_mismatch")
+    if (
+        event.get("deployment_stage") != "paper"
+        or event.get("deployment_mode", "paper") != "paper"
+        or meta.get("deployment_stage", "paper") != "paper"
+        or meta.get("deployment_mode", "paper") != "paper"
+    ):
+        raise _ContinuityFailure("history_attribution_mismatch")
+    if expected_persona:
+        if event.get("persona_id") not in (None, "") and event.get("persona_id") != expected_persona:
+            raise _ContinuityFailure("history_attribution_mismatch")
+        if meta.get("persona_id") not in (None, "") and meta.get("persona_id") != expected_persona:
+            raise _ContinuityFailure("history_attribution_mismatch")
+    if meta.get("paper_account") is not None:
         pa = meta.get("paper_account")
         if not isinstance(pa, dict):
             raise _ContinuityFailure("history_attribution_mismatch")
         for field in CONTINUITY_IDENTITY_FIELDS:
             if pa.get(field) != identity[field]:
                 raise _ContinuityFailure("history_attribution_mismatch")
+    return bid
 
 
 def _verify_history_attribution(history, lineage, identity):
@@ -615,15 +752,92 @@ def _validate_bff_meta(payload, *, is_after, retired_at_dt, binding_effective_at
     return snap_at
 
 
-def _verify_row_binding_id(row, *, is_after, before_binding_id, expected_binding_id):
-    row_bid = row.get("runtime_binding_id") or row.get("binding_id")
-    if not isinstance(row_bid, str) or not row_bid.strip():
+def _check_str_field(obj, field, expected, *, error_code="bff_attribution_mismatch", required=False):
+    val = obj.get(field)
+    if val is not None and not isinstance(val, str):
+        raise _ContinuityFailure(error_code)
+    cleaned = val.strip() if isinstance(val, str) else ""
+    if not cleaned:
+        if required:
+            raise _ContinuityUnverifiable("attribution_missing")
+        return ""
+    if expected is not None and cleaned != expected:
+        raise _ContinuityFailure(error_code)
+    return cleaned
+
+
+def _verify_bff_stage(obj, *, required, error_code="bff_attribution_mismatch"):
+    raw_stage = obj.get("deployment_stage")
+    raw_mode = obj.get("deployment_mode")
+    for candidate in (raw_stage, raw_mode):
+        if candidate is not None and not isinstance(candidate, str):
+            raise _ContinuityFailure(error_code)
+    stage_val = raw_stage.strip() if isinstance(raw_stage, str) else ""
+    mode_val = raw_mode.strip() if isinstance(raw_mode, str) else ""
+    if (stage_val and stage_val != "paper") or (mode_val and mode_val != "paper"):
+        raise _ContinuityFailure(error_code)
+    if not stage_val and not mode_val and required:
         raise _ContinuityUnverifiable("attribution_missing")
-    row_bid = row_bid.strip()
-    if is_after and row_bid == before_binding_id:
-        raise _ContinuityUnverifiable("bff_successor_not_observed")
-    if row_bid != expected_binding_id:
-        raise _ContinuityFailure("bff_attribution_mismatch")
+
+
+def _extract_single_binding_id(obj, *, error_code="bff_attribution_mismatch"):
+    raw_rbid = obj.get("runtime_binding_id")
+    raw_bid = obj.get("binding_id")
+    for candidate in (raw_rbid, raw_bid):
+        if candidate is not None and not isinstance(candidate, str):
+            raise _ContinuityFailure(error_code)
+    rbid = raw_rbid.strip() if isinstance(raw_rbid, str) else ""
+    bid = raw_bid.strip() if isinstance(raw_bid, str) else ""
+    if rbid and bid and rbid != bid:
+        raise _ContinuityFailure(error_code)
+    return rbid or bid
+
+
+def _verify_nested_bff_source_identity(
+    obj,
+    *,
+    identity,
+    expected_persona,
+    expected_binding_id,
+    row_is_predecessor=False,
+    before_binding_id=None,
+):
+    _check_str_field(obj, "runtime_id", identity["runtime_id"])
+    _check_str_field(obj, "tenant_id", identity["tenant_id"])
+    _check_str_field(obj, "capital_pool_id", identity["capital_pool_id"])
+    if expected_persona:
+        _check_str_field(obj, "persona_id", expected_persona)
+    _verify_bff_stage(obj, required=False)
+    nested_bid = _extract_single_binding_id(obj)
+    if nested_bid:
+        expected_nested = before_binding_id if row_is_predecessor else expected_binding_id
+        if nested_bid != expected_nested:
+            raise _ContinuityFailure("bff_attribution_mismatch")
+
+
+def _row_positively_belongs_to_other_account(
+    row,
+    *,
+    identity,
+    expected_persona,
+    runtime_id,
+    catalog_binding_to_runtime,
+):
+    row_bid = _extract_single_binding_id(row)
+    if row_bid and catalog_binding_to_runtime.get(row_bid) not in (None, runtime_id):
+        return True
+    for field, expected_val in (
+        ("tenant_id", identity["tenant_id"]),
+        ("capital_pool_id", identity["capital_pool_id"]),
+        ("persona_id", expected_persona),
+    ):
+        raw_val = row.get(field)
+        if raw_val is not None and not isinstance(raw_val, str):
+            raise _ContinuityFailure("bff_attribution_mismatch")
+        cleaned = raw_val.strip() if isinstance(raw_val, str) else ""
+        if expected_val and cleaned and cleaned != expected_val:
+            return True
+    return False
 
 
 def _parse_tp_positions(raw_positions):
@@ -874,11 +1088,21 @@ def _verify_bff_readbacks(
     retired_at_dt,
     binding_effective_at_dt,
     last_event_ts,
+    last_event_binding_id,
 ):
     if is_after:
         for required in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
             if required not in bff_bundle:
                 raise _ContinuityUnverifiable("bff_readback_missing")
+
+    catalog_binding_to_runtime = {}
+    if isinstance(catalog, list):
+        for b in catalog:
+            if isinstance(b, dict) and isinstance(b.get("binding_id"), str) and isinstance(b.get("runtime_id"), str):
+                bid_k = b["binding_id"].strip()
+                rid_v = b["runtime_id"].strip()
+                if bid_k and rid_v:
+                    catalog_binding_to_runtime[bid_k] = rid_v
 
     # 1. trading_pulse
     if "trading_pulse" in bff_bundle:
@@ -890,30 +1114,78 @@ def _verify_bff_readbacks(
         tp_data = tp.get("data")
         if not isinstance(tp_data, dict) or not isinstance(tp_data.get("runtime_rows"), list):
             raise _ContinuityUnverifiable("bff_readback_missing")
-        matches = [r for r in tp_data["runtime_rows"] if isinstance(r, dict) and r.get("runtime_id") == runtime_id]
-        if not matches:
-            raise _ContinuityUnverifiable("bff_trading_pulse_row_missing")
+        matches = []
+        unattributed_tp_row = False
+        for candidate in tp_data["runtime_rows"]:
+            if not isinstance(candidate, dict):
+                raise _ContinuityFailure("bff_trading_pulse_row_ambiguous")
+            raw_rid = candidate.get("runtime_id")
+            if raw_rid is not None and not isinstance(raw_rid, str):
+                raise _ContinuityFailure("bff_attribution_mismatch")
+            cand_rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+            cand_bid = _extract_single_binding_id(candidate)
+            if cand_rid == runtime_id:
+                matches.append(candidate)
+            elif cand_rid:
+                if cand_bid == expected_binding_id:
+                    raise _ContinuityFailure("bff_attribution_mismatch")
+            else:
+                if cand_bid == expected_binding_id:
+                    raise _ContinuityFailure("bff_trading_pulse_row_ambiguous")
+                if not _row_positively_belongs_to_other_account(
+                    candidate,
+                    identity=identity,
+                    expected_persona=expected_persona,
+                    runtime_id=runtime_id,
+                    catalog_binding_to_runtime=catalog_binding_to_runtime,
+                ):
+                    unattributed_tp_row = True
         if len(matches) > 1:
             raise _ContinuityFailure("bff_trading_pulse_row_ambiguous")
+        if not matches:
+            if unattributed_tp_row:
+                raise _ContinuityUnverifiable("attribution_missing")
+            raise _ContinuityUnverifiable("bff_trading_pulse_row_missing")
         row = matches[0]
-        if row.get("tenant_id") not in (None, "") and row.get("tenant_id") != identity["tenant_id"]:
-            raise _ContinuityFailure("bff_attribution_mismatch")
-        if row.get("capital_pool_id") in (None, ""):
+        _check_str_field(row, "tenant_id", identity["tenant_id"])
+        _check_str_field(row, "capital_pool_id", identity["capital_pool_id"], required=True)
+        _verify_bff_stage(row, required=True)
+        if expected_persona:
+            _check_str_field(row, "persona_id", expected_persona)
+        row_bid = _extract_single_binding_id(row)
+        if not row_bid:
             raise _ContinuityUnverifiable("attribution_missing")
-        if row.get("capital_pool_id") != identity["capital_pool_id"]:
+        row_is_predecessor = bool(is_after and row_bid == before_binding_id)
+        if not row_is_predecessor and row_bid != expected_binding_id:
             raise _ContinuityFailure("bff_attribution_mismatch")
-        stage = row.get("deployment_stage") or row.get("deployment_mode")
-        if stage in (None, ""):
-            raise _ContinuityUnverifiable("attribution_missing")
-        if stage != "paper":
-            raise _ContinuityFailure("bff_attribution_mismatch")
-        if expected_persona and row.get("persona_id") not in (None, "") and row.get("persona_id") != expected_persona:
-            raise _ContinuityFailure("bff_attribution_mismatch")
-        _verify_row_binding_id(
-            row, is_after=is_after, before_binding_id=before_binding_id, expected_binding_id=expected_binding_id,
-        )
-        perf_ctx = row.get("performance_context") if isinstance(row.get("performance_context"), dict) else {}
-        telemetry_summary = row.get("telemetry_summary") if isinstance(row.get("telemetry_summary"), dict) else {}
+
+        raw_perf_ctx = row.get("performance_context")
+        raw_telemetry_summary = row.get("telemetry_summary")
+        raw_monitoring = row.get("paper_runtime_monitoring")
+        for nested in (raw_perf_ctx, raw_telemetry_summary, raw_monitoring):
+            if nested is not None and not isinstance(nested, dict):
+                raise _ContinuityFailure("bff_attribution_mismatch")
+        perf_ctx = raw_perf_ctx or {}
+        telemetry_summary = raw_telemetry_summary or {}
+        monitoring = raw_monitoring or {}
+        for nested in (telemetry_summary, perf_ctx, monitoring):
+            if nested:
+                _verify_nested_bff_source_identity(
+                    nested,
+                    identity=identity,
+                    expected_persona=expected_persona,
+                    expected_binding_id=expected_binding_id,
+                    row_is_predecessor=row_is_predecessor,
+                    before_binding_id=before_binding_id,
+                )
+        ts_staleness = telemetry_summary.get("staleness")
+        if isinstance(ts_staleness, dict) and (
+            ts_staleness.get("is_stale") is True or ts_staleness.get("status") == "stale"
+        ):
+            raise _ContinuityUnverifiable("bff_surface_unavailable")
+        if row_is_predecessor:
+            raise _ContinuityUnverifiable("bff_successor_not_observed")
+
         if (
             perf_ctx.get("source_status") in {"unavailable", "stale"}
             or perf_ctx.get("valuation_status") in {"unavailable", "stale"}
@@ -931,16 +1203,27 @@ def _verify_bff_readbacks(
             snapshot_captured_at_dt=snapshot_captured_at_dt,
             bff_snap_at=tp_snap_at,
         )
-        last_fill_obj = row.get("last_fill")
-        if isinstance(last_fill_obj, dict):
-            lf_at = last_fill_obj.get("at") or last_fill_obj.get("occurred_at") or last_fill_obj.get("filled_at") or last_fill_obj.get("created_at")
-            _verify_bff_last_fill_at(
-                lf_at,
-                required=False,
-                last_event_ts=last_event_ts,
-                snapshot_captured_at_dt=snapshot_captured_at_dt,
-                bff_snap_at=tp_snap_at,
-            )
+        for lf_obj in (row.get("last_fill"), telemetry_summary.get("last_fill")):
+            if lf_obj is not None and not isinstance(lf_obj, dict):
+                raise _ContinuityFailure("bff_attribution_mismatch")
+            if isinstance(lf_obj, dict):
+                _check_str_field(lf_obj, "runtime_id", identity["runtime_id"])
+                _check_str_field(lf_obj, "tenant_id", identity["tenant_id"])
+                _check_str_field(lf_obj, "capital_pool_id", identity["capital_pool_id"])
+                if expected_persona:
+                    _check_str_field(lf_obj, "persona_id", expected_persona)
+                _verify_bff_stage(lf_obj, required=False)
+                lf_bid = _extract_single_binding_id(lf_obj)
+                if lf_bid and (last_event_binding_id is None or lf_bid != last_event_binding_id):
+                    raise _ContinuityFailure("bff_attribution_mismatch")
+                lf_at = lf_obj.get("at") or lf_obj.get("occurred_at") or lf_obj.get("filled_at") or lf_obj.get("created_at")
+                _verify_bff_last_fill_at(
+                    lf_at,
+                    required=False,
+                    last_event_ts=last_event_ts,
+                    snapshot_captured_at_dt=snapshot_captured_at_dt,
+                    bff_snap_at=tp_snap_at,
+                )
         _verify_bff_as_of(
             row.get("as_of"),
             secondary_as_of=perf_ctx.get("as_of"),
@@ -1011,6 +1294,8 @@ def _verify_bff_readbacks(
             ts_pos_count = telemetry_summary.get("position_count")
             if isinstance(ts_pos_count, bool) or not isinstance(ts_pos_count, int) or ts_pos_count != len(expected_holdings):
                 raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
+        if unattributed_tp_row:
+            raise _ContinuityUnverifiable("attribution_missing")
 
     # 2. portfolio_book
     if "portfolio_book" in bff_bundle:
@@ -1022,26 +1307,51 @@ def _verify_bff_readbacks(
         pb_data = pb.get("data")
         if not isinstance(pb_data, dict) or not isinstance(pb_data.get("persona_breakdown"), list):
             raise _ContinuityUnverifiable("bff_readback_missing")
-        matches = [r for r in pb_data["persona_breakdown"] if isinstance(r, dict) and r.get("runtime_id") == runtime_id]
-        if not matches:
-            raise _ContinuityUnverifiable("bff_portfolio_book_row_missing")
+        matches = []
+        unattributed_pb_row = False
+        for candidate in pb_data["persona_breakdown"]:
+            if not isinstance(candidate, dict):
+                raise _ContinuityFailure("bff_portfolio_book_row_ambiguous")
+            raw_rid = candidate.get("runtime_id")
+            if raw_rid is not None and not isinstance(raw_rid, str):
+                raise _ContinuityFailure("bff_attribution_mismatch")
+            cand_rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+            cand_bid = _extract_single_binding_id(candidate)
+            if cand_rid == runtime_id:
+                matches.append(candidate)
+            elif cand_rid:
+                if cand_bid == expected_binding_id:
+                    raise _ContinuityFailure("bff_attribution_mismatch")
+            else:
+                if cand_bid == expected_binding_id:
+                    raise _ContinuityFailure("bff_portfolio_book_row_ambiguous")
+                if not _row_positively_belongs_to_other_account(
+                    candidate,
+                    identity=identity,
+                    expected_persona=expected_persona,
+                    runtime_id=runtime_id,
+                    catalog_binding_to_runtime=catalog_binding_to_runtime,
+                ):
+                    unattributed_pb_row = True
         if len(matches) > 1:
             raise _ContinuityFailure("bff_portfolio_book_row_ambiguous")
+        if not matches:
+            if unattributed_pb_row:
+                raise _ContinuityUnverifiable("attribution_missing")
+            raise _ContinuityUnverifiable("bff_portfolio_book_row_missing")
         row = matches[0]
-        if row.get("capital_pool_id") in (None, ""):
+        _check_str_field(row, "tenant_id", identity["tenant_id"])
+        _check_str_field(row, "capital_pool_id", identity["capital_pool_id"], required=True)
+        _verify_bff_stage(row, required=True)
+        if expected_persona:
+            _check_str_field(row, "persona_id", expected_persona)
+        row_bid = _extract_single_binding_id(row)
+        if not row_bid:
             raise _ContinuityUnverifiable("attribution_missing")
-        if row.get("capital_pool_id") != identity["capital_pool_id"]:
+        if is_after and row_bid == before_binding_id:
+            raise _ContinuityUnverifiable("bff_successor_not_observed")
+        if row_bid != expected_binding_id:
             raise _ContinuityFailure("bff_attribution_mismatch")
-        stage = row.get("deployment_stage") or row.get("deployment_mode")
-        if stage in (None, ""):
-            raise _ContinuityUnverifiable("attribution_missing")
-        if stage != "paper":
-            raise _ContinuityFailure("bff_attribution_mismatch")
-        if expected_persona and row.get("persona_id") not in (None, "") and row.get("persona_id") != expected_persona:
-            raise _ContinuityFailure("bff_attribution_mismatch")
-        _verify_row_binding_id(
-            row, is_after=is_after, before_binding_id=before_binding_id, expected_binding_id=expected_binding_id,
-        )
         if row.get("valuation_status") == "binding_mismatch":
             raise _ContinuityFailure("bff_attribution_mismatch")
         if row.get("valuation_status") in {"unavailable", "stale"}:
@@ -1091,6 +1401,8 @@ def _verify_bff_readbacks(
                 raise _ContinuityFailure("bff_portfolio_book_exposure_mismatch")
             if expected_holdings and float(gross_exposure) <= 0.0:
                 raise _ContinuityFailure("bff_portfolio_book_exposure_mismatch")
+        if unattributed_pb_row:
+            raise _ContinuityUnverifiable("attribution_missing")
 
     # 3. portfolio_book_holdings
     if "portfolio_book_holdings" in bff_bundle:
@@ -1117,9 +1429,10 @@ def _verify_bff_readbacks(
         )
 
         bff_holdings = {}
-        for item in pbh_data["items"]:
-            if not isinstance(item, dict) or item.get("runtime_id") != runtime_id:
-                continue
+        missing_runtime_id_for_target = False
+        unattributed_holding_for_target = False
+
+        def _collect_holding_item(item):
             if (
                 item.get("positions_status") == "unavailable"
                 or item.get("source_status") == "unavailable"
@@ -1127,19 +1440,13 @@ def _verify_bff_readbacks(
                 or item.get("telemetry_stale") is True
             ):
                 raise _ContinuityUnverifiable("bff_surface_unavailable")
-            if item.get("capital_pool_id") in (None, ""):
-                raise _ContinuityUnverifiable("attribution_missing")
-            if item.get("capital_pool_id") != identity["capital_pool_id"]:
-                raise _ContinuityFailure("bff_attribution_mismatch")
-            stage = item.get("deployment_stage") or item.get("deployment_mode")
-            if stage in (None, ""):
-                raise _ContinuityUnverifiable("attribution_missing")
-            if stage != "paper":
-                raise _ContinuityFailure("bff_attribution_mismatch")
-            if expected_persona and item.get("persona_id") not in (None, "") and item.get("persona_id") != expected_persona:
-                raise _ContinuityFailure("bff_attribution_mismatch")
-            item_bid = item.get("runtime_binding_id") or item.get("binding_id")
-            if item_bid not in (None, ""):
+            _check_str_field(item, "tenant_id", identity["tenant_id"])
+            _check_str_field(item, "capital_pool_id", identity["capital_pool_id"], required=True)
+            _verify_bff_stage(item, required=True)
+            if expected_persona:
+                _check_str_field(item, "persona_id", expected_persona)
+            item_bid = _extract_single_binding_id(item)
+            if item_bid:
                 if is_after and item_bid == before_binding_id:
                     raise _ContinuityUnverifiable("bff_successor_not_observed")
                 if item_bid != expected_binding_id:
@@ -1153,6 +1460,34 @@ def _verify_bff_readbacks(
             if abs(float(qty)) > 1e-12:
                 bff_holdings[symbol] = float(qty)
 
+        for item in pbh_data["items"]:
+            if not isinstance(item, dict):
+                raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+            raw_rid = item.get("runtime_id")
+            if raw_rid is not None and not isinstance(raw_rid, str):
+                raise _ContinuityFailure("bff_attribution_mismatch")
+            item_rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+            item_bid = _extract_single_binding_id(item)
+            if item_rid == runtime_id:
+                _collect_holding_item(item)
+            elif item_rid:
+                if item_bid == expected_binding_id:
+                    raise _ContinuityFailure("bff_attribution_mismatch")
+            else:
+                if item_bid == expected_binding_id:
+                    _collect_holding_item(item)
+                    missing_runtime_id_for_target = True
+                elif is_after and item_bid == before_binding_id:
+                    raise _ContinuityUnverifiable("bff_successor_not_observed")
+                elif not _row_positively_belongs_to_other_account(
+                    item,
+                    identity=identity,
+                    expected_persona=expected_persona,
+                    runtime_id=runtime_id,
+                    catalog_binding_to_runtime=catalog_binding_to_runtime,
+                ):
+                    unattributed_holding_for_target = True
+
         _verify_holdings_coverage(
             pbh,
             catalog=catalog,
@@ -1164,6 +1499,8 @@ def _verify_bff_readbacks(
             symbol_item_count=symbol_item_count,
         )
         _assert_positions_match(bff_holdings, expected_holdings, "bff_portfolio_book_holdings_mismatch")
+        if missing_runtime_id_for_target or unattributed_holding_for_target:
+            raise _ContinuityUnverifiable("attribution_missing")
 
 
 def _audit_single_replacement_account(
@@ -1228,8 +1565,7 @@ def _audit_single_replacement_account(
     successor_id_set = set(after_ids[len(before_ids):])
 
     for ts, _eid, event in sorted_before:
-        _verify_event_attribution(event, identity)
-        ebid = event.get("binding_id") or event.get("runtime_binding_id")
+        ebid = _verify_event_attribution(event, identity, expected_persona=expected_persona)
         if ebid not in before_id_set:
             raise _ContinuityFailure("forward_lineage_mismatch")
         b_eff, b_ret = before_windows[ebid]
@@ -1243,8 +1579,7 @@ def _audit_single_replacement_account(
     pre_retirement_events = []
     post_retirement_events = []
     for ts, eid, event in sorted_after:
-        _verify_event_attribution(event, identity)
-        ebid = event.get("binding_id") or event.get("runtime_binding_id")
+        ebid = _verify_event_attribution(event, identity, expected_persona=expected_persona)
         if ebid in before_id_set:
             b_eff, b_ret = after_windows[ebid]
             if ts < b_eff:
@@ -1266,6 +1601,9 @@ def _audit_single_replacement_account(
         else:
             raise _ContinuityFailure("forward_lineage_mismatch")
 
+    before_ca_by_id, before_ca_list = _parse_history_corporate_actions(before_history)
+    after_ca_by_id, after_ca_list = _parse_history_corporate_actions(after_history)
+
     before_eff_dt = before_windows[before_binding["binding_id"]][0]
     after_eff_dt = after_windows[after_binding["binding_id"]][0]
     if (
@@ -1286,12 +1624,70 @@ def _audit_single_replacement_account(
     if any(ts > after_captured_at_dt for ts, _eid, _ev in sorted_after):
         raise _ContinuityUnverifiable("snapshot_time_unaligned")
 
+    before_tw_date = _taiwan_date_str(before_captured_at_dt)
+    retired_tw_date = _taiwan_date_str(retired_at_dt)
+    after_tw_date = _taiwan_date_str(after_captured_at_dt)
+    for b_ca, b_ts in before_ca_by_id.values():
+        if b_ca["effective_date"] > before_tw_date or (b_ts is not None and b_ts > before_captured_at_dt):
+            raise _ContinuityUnverifiable("snapshot_time_unaligned")
+    for a_ca, a_ts in after_ca_by_id.values():
+        if a_ca["effective_date"] > after_tw_date or (a_ts is not None and a_ts > after_captured_at_dt):
+            raise _ContinuityUnverifiable("snapshot_time_unaligned")
+
     before_ledger, _before_expected = _verify_ledger_against_history(
-        before_binding, before_lineage, before_history, before_state_root, identity,
+        before_binding,
+        before_lineage,
+        before_history,
+        before_state_root,
+        identity,
+        snapshot_captured_at_dt=before_captured_at_dt,
+        sorted_events=sorted_before,
+        corporate_actions_by_id=before_ca_by_id,
+        ordered_corporate_actions=before_ca_list,
     )
     after_ledger, after_expected = _verify_ledger_against_history(
-        after_binding, after_lineage, after_history, after_state_root, identity,
+        after_binding,
+        after_lineage,
+        after_history,
+        after_state_root,
+        identity,
+        snapshot_captured_at_dt=after_captured_at_dt,
+        sorted_events=sorted_after,
+        corporate_actions_by_id=after_ca_by_id,
+        ordered_corporate_actions=after_ca_list,
     )
+
+    for aid, (b_ca, _b_ts) in before_ca_by_id.items():
+        if aid not in after_ca_by_id or after_ca_by_id[aid][0] != b_ca:
+            raise _ContinuityFailure("corporate_action_prefix_mismatch")
+    before_applied_ca = list(before_ledger.get("applied_corporate_action_ids") or [])
+    after_applied_ca = list(after_ledger.get("applied_corporate_action_ids") or [])
+    if after_applied_ca[:len(before_applied_ca)] != before_applied_ca:
+        raise _ContinuityFailure("corporate_action_prefix_mismatch")
+
+    retired_corporate_actions = []
+    post_retirement_corporate_actions = []
+    for a_ca in after_ca_list:
+        aid = a_ca["action_id"]
+        _norm_ca, a_ts = after_ca_by_id[aid]
+        if aid in before_ca_by_id:
+            retired_corporate_actions.append(a_ca)
+        elif a_ts is not None:
+            if a_ts < before_captured_at_dt:
+                raise _ContinuityFailure("corporate_action_prefix_mismatch")
+            if a_ts <= retired_at_dt:
+                retired_corporate_actions.append(a_ca)
+            else:
+                post_retirement_corporate_actions.append(a_ca)
+        else:
+            if a_ca["effective_date"] < before_tw_date:
+                raise _ContinuityFailure("corporate_action_prefix_mismatch")
+            if a_ca["effective_date"] < retired_tw_date:
+                retired_corporate_actions.append(a_ca)
+            elif a_ca["effective_date"] > retired_tw_date:
+                post_retirement_corporate_actions.append(a_ca)
+            else:
+                raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
 
     retired_pnl_snapshots = None
     after_snaps = after_history.get("pnl_snapshots")
@@ -1309,44 +1705,62 @@ def _audit_single_replacement_account(
         if merged_snaps:
             retired_pnl_snapshots = merged_snaps
 
-    retired_corporate_actions = None
-    raw_ca = after_history.get("corporate_actions")
-    if isinstance(raw_ca, list):
-        retired_date = retired_at_dt.date().isoformat()
-        retired_corporate_actions = [
-            ca for ca in raw_ca
-            if isinstance(ca, dict) and str(ca.get("effective_date") or "") <= retired_date
-        ]
-
     try:
         retired_replay = PaperExecutionAlgorithm._replay_account_fills(
             identity, before_ids, pre_retirement_events, after_history["initial_cash"],
             pnl_snapshots=retired_pnl_snapshots,
-            corporate_actions=retired_corporate_actions,
+            corporate_actions=retired_corporate_actions or None,
         )
     except (ValueError, KeyError, TypeError) as exc:
         raise _ContinuityFailure("ledger_replay_invalid") from exc
     retired_expected = retired_replay.performance_ledger()
     retired_holdings = {item["symbol"]: item["quantity"] for item in retired_expected["positions"]}
+    retired_applied_ca = list(retired_expected.get("applied_corporate_action_ids") or [])
 
-    if not post_retirement_events:
+    if len(pre_retirement_events) == len(sorted_before) and len(retired_corporate_actions) == len(before_ca_list):
+        before_holdings = dict(before_ledger.get("holdings") or {})
+        for field in ("cash", "realized_pnl", "total_costs"):
+            if not math.isclose(
+                float(before_ledger[field]), float(retired_expected[field]), rel_tol=1e-12, abs_tol=1e-8,
+            ):
+                raise _ContinuityFailure("retired_state_carry_mismatch")
+        if (
+            before_ledger["fill_count"] != retired_expected["fill_count"]
+            or before_holdings != retired_holdings
+            or before_applied_ca != retired_applied_ca
+        ):
+            raise _ContinuityFailure("retired_state_carry_mismatch")
+
+    if not post_retirement_events and not post_retirement_corporate_actions:
         for field in ("cash", "realized_pnl", "total_costs"):
             if not math.isclose(
                 float(after_ledger[field]), float(retired_expected[field]), rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise _ContinuityFailure("retired_state_carry_mismatch")
-        if after_ledger["fill_count"] != retired_expected["fill_count"]:
-            raise _ContinuityFailure("retired_state_carry_mismatch")
-        if after_ledger.get("holdings") != retired_holdings:
+        if (
+            after_ledger["fill_count"] != retired_expected["fill_count"]
+            or after_ledger.get("holdings") != retired_holdings
+            or after_applied_ca != retired_applied_ca
+        ):
             raise _ContinuityFailure("retired_state_carry_mismatch")
     else:
         if after_ledger["fill_count"] != retired_expected["fill_count"] + len(post_retirement_events):
+            raise _ContinuityFailure("retired_state_carry_mismatch")
+        if after_applied_ca[:len(retired_applied_ca)] != retired_applied_ca:
             raise _ContinuityFailure("retired_state_carry_mismatch")
 
     after_holdings = {item["symbol"]: item["quantity"] for item in after_expected["positions"]}
     before_holdings = dict(before_ledger.get("holdings") or {})
     last_before_ts = sorted_before[-1][0] if sorted_before else None
     last_after_ts = sorted_after[-1][0] if sorted_after else None
+    last_before_bid = (
+        (sorted_before[-1][2].get("binding_id") or sorted_before[-1][2].get("runtime_binding_id") or "").strip()
+        if sorted_before else None
+    )
+    last_after_bid = (
+        (sorted_after[-1][2].get("binding_id") or sorted_after[-1][2].get("runtime_binding_id") or "").strip()
+        if sorted_after else None
+    )
 
     if before_bff:
         _verify_bff_readbacks(
@@ -1365,6 +1779,7 @@ def _audit_single_replacement_account(
             retired_at_dt=retired_at_dt,
             binding_effective_at_dt=before_eff_dt,
             last_event_ts=last_before_ts,
+            last_event_binding_id=last_before_bid,
         )
 
     _verify_bff_readbacks(
@@ -1383,6 +1798,7 @@ def _audit_single_replacement_account(
         retired_at_dt=retired_at_dt,
         binding_effective_at_dt=after_eff_dt,
         last_event_ts=last_after_ts,
+        last_event_binding_id=last_after_bid,
     )
 
     return {

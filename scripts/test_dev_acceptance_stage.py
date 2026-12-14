@@ -3039,6 +3039,18 @@ def _write_continuity_ledger(state_root: Path, binding: dict, catalog: list[dict
     path = state_root / paper_account_state_filename(binding)
     algo = PaperExecutionAlgorithm(initial_cash=history["initial_cash"], state_path=str(path))
     assert algo.BindPerformanceAccount(binding, catalog, history=history)
+    if not history.get("events"):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        earliest_eff = min(
+            (str(b.get("effective_at")) for b in catalog
+             if b.get("runtime_id") == binding.get("runtime_id") and b.get("effective_at")),
+            default=binding["effective_at"],
+        )
+        payload["ledger_started_at"] = earliest_eff
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        ledger = algo.performance_ledger()
+        ledger["ledger_started_at"] = earliest_eff
+        return ledger, path
     return algo.performance_ledger(), path
 
 
@@ -3098,6 +3110,8 @@ def _build_bff_bundle(
             "last_fill": {"at": last_fill_at} if last_fill_at else None,
             "as_of": snapshot_at,
             "telemetry_summary": {
+                "runtime_binding_id": bid,
+                "deployment_stage": "paper",
                 "metrics": {"total_trades": fill_count},
                 "position_count": len(tp_positions),
                 "positions": tp_positions,
@@ -3844,7 +3858,10 @@ def test_paper_ledger_replacement_continuity_distinguishes_unverifiable_from_fai
     assert p["accounts"][0]["code"] == "bff_surface_unavailable"
     p = _run_unverifiable(
         "bff_still_old_binding",
-        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__("runtime_binding_id", "rb-hy-old"),
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__("runtime_binding_id", "rb-hy-old"),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__("runtime_binding_id", "rb-hy-old"),
+        ),
     )
     assert p["accounts"][0]["code"] == "bff_successor_not_observed"
 
@@ -4118,3 +4135,370 @@ def test_paper_ledger_replacement_continuity_enforces_segment_and_bff_timestamps
     assert r8.returncode == 1
     by_rt8 = {a["runtime_id"]: a for a in json.loads(r8.stdout)["accounts"]}
     assert by_rt8["rt-3252fa75"]["code"] == "bff_last_fill_at_mismatch"
+
+
+def test_paper_ledger_replacement_continuity_verifies_corporate_actions_carry_and_timing(tmp_path):
+    """Covers PR #8916 finding (1): corporate_actions carry, immutability, ex-date partition, and missing evidence."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _split_action(
+        *, action_id: str = "ca-0050-20261204-split", effective_date: str = "2026-12-04",
+        quantity_factor: float = 2.0, price_factor: float = 0.5, reference_price: float = 100.0,
+    ):
+        return {
+            "action_id": action_id,
+            "venue": "TWSE",
+            "symbol": "0050",
+            "action_type": "split",
+            "effective_date": effective_date,
+            "quantity_factor": quantity_factor,
+            "price_factor": price_factor,
+            "reference_price": reference_price,
+        }
+
+    def _rebuild_before_with_split(sc: dict, root: Path, split_action: dict):
+        b1_old, b2_old, b3_old = sc["before_snapshot"]["bindings"]
+        sc["before_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"] = [split_action]
+        sc["before_root"] = root
+        accounts_before = []
+        for b, rid in ((b1_old, "rt-3b65a843"), (b2_old, "rt-3252fa75"), (b3_old, "rt-ad81501b")):
+            ledger, _ = _write_continuity_ledger(
+                root, b, sc["before_snapshot"]["bindings"], sc["before_snapshot"]["histories"][rid],
+            )
+            accounts_before.append({"binding": b, "ledger": ledger})
+        before_bff = _build_bff_bundle(accounts_before, snapshot_at=sc["before_captured"])
+        for k, v in before_bff.items():
+            sc["before_snapshot"][k] = v
+
+    def _rebuild_after_with_split(sc: dict, root: Path, split_actions: list[dict]):
+        bindings = sc["after_snapshot"]["bindings"]
+        sc["after_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"] = list(split_actions)
+        sc["after_root"] = root
+        accounts_after = []
+        for b, rid in ((bindings[1], "rt-3b65a843"), (bindings[3], "rt-3252fa75"), (bindings[5], "rt-ad81501b")):
+            ledger, _ = _write_continuity_ledger(
+                root, b, bindings, sc["after_snapshot"]["histories"][rid],
+            )
+            accounts_after.append({"binding": b, "ledger": ledger})
+        after_bff = _build_bff_bundle(accounts_after, snapshot_at=sc["after_captured"])
+        for k, v in after_bff.items():
+            sc["after_snapshot"][k] = v
+
+    # 1. Exact Codex counterexample: 12/04 split in before (430 shares), omitted in after (back to 215 shares) -> exit 1.
+    s1 = _build_three_account_replacement_scenario(tmp_path / "ca_dropped_in_after")
+    split_1204 = _split_action()
+    _rebuild_before_with_split(s1, tmp_path / "ca_dropped_in_after" / "before_split_state", split_1204)
+    assert s1["before_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["positions"][0]["quantity"] == 430.0
+    r1 = _run_continuity_cli(tmp_path / "ca_dropped_in_after", s1)
+    assert r1.returncode == 1, r1.stdout + r1.stderr
+    by_rt1 = {a["runtime_id"]: a for a in json.loads(r1.stdout)["accounts"]}
+    assert by_rt1["rt-3b65a843"]["status"] == "failed"
+    assert by_rt1["rt-3b65a843"]["code"] == "corporate_action_prefix_mismatch"
+    assert by_rt1["rt-3252fa75"]["status"] == "passed"
+    assert by_rt1["rt-ad81501b"]["status"] == "passed"
+
+    # 2. Same action_id mutated in after (e.g. 4:1 instead of 2:1) -> exit 1 corporate_action_prefix_mismatch.
+    s2 = _build_three_account_replacement_scenario(tmp_path / "ca_mutated_in_after")
+    _rebuild_before_with_split(s2, tmp_path / "ca_mutated_in_after" / "before_split_state", split_1204)
+    _rebuild_after_with_split(
+        s2,
+        tmp_path / "ca_mutated_in_after" / "after_split_state",
+        [_split_action(quantity_factor=4.0, price_factor=0.25, reference_price=50.0)],
+    )
+    r2 = _run_continuity_cli(tmp_path / "ca_mutated_in_after", s2)
+    assert r2.returncode == 1, r2.stdout + r2.stderr
+    by_rt2 = {a["runtime_id"]: a for a in json.loads(r2.stdout)["accounts"]}
+    assert by_rt2["rt-3b65a843"]["code"] == "corporate_action_prefix_mismatch"
+
+    # 3. Split carried faithfully across replacement (430 -> 430) -> exit 0 passed.
+    s3 = _build_three_account_replacement_scenario(tmp_path / "ca_carried_pass")
+    _rebuild_before_with_split(s3, tmp_path / "ca_carried_pass" / "before_split_state", split_1204)
+    _rebuild_after_with_split(s3, tmp_path / "ca_carried_pass" / "after_split_state", [split_1204])
+    r3 = _run_continuity_cli(tmp_path / "ca_carried_pass", s3)
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    by_rt3 = {a["runtime_id"]: a for a in json.loads(r3.stdout)["accounts"]}
+    assert by_rt3["rt-3b65a843"]["retired_holdings"] == {"0050.TWSE": 430.0}
+    assert by_rt3["rt-3b65a843"]["after_holdings"] == {"0050.TWSE": 430.0}
+
+    # 4. Post-retirement split (12/10 > retired_tw_date 12/09) -> retired=215, after=430, exit 0 passed.
+    s4 = _build_three_account_replacement_scenario(tmp_path / "ca_post_retire_pass")
+    split_1210 = _split_action(action_id="ca-0050-20261210-split", effective_date="2026-12-10")
+    _rebuild_after_with_split(s4, tmp_path / "ca_post_retire_pass" / "after_split_state", [split_1210])
+    r4 = _run_continuity_cli(tmp_path / "ca_post_retire_pass", s4)
+    assert r4.returncode == 0, r4.stdout + r4.stderr
+    by_rt4 = {a["runtime_id"]: a for a in json.loads(r4.stdout)["accounts"]}
+    assert by_rt4["rt-3b65a843"]["retired_holdings"] == {"0050.TWSE": 215.0}
+    assert by_rt4["rt-3b65a843"]["after_holdings"] == {"0050.TWSE": 430.0}
+
+    # 5. Same-day split on retired_tw_date (12/09) without timestamp -> exit 77 corporate_action_time_ambiguous.
+    s5 = _build_three_account_replacement_scenario(tmp_path / "ca_ambiguous_date")
+    split_1209 = _split_action(action_id="ca-0050-20261209-split", effective_date="2026-12-09")
+    _rebuild_after_with_split(s5, tmp_path / "ca_ambiguous_date" / "after_split_state", [split_1209])
+    r5 = _run_continuity_cli(tmp_path / "ca_ambiguous_date", s5)
+    assert r5.returncode == 77, r5.stdout + r5.stderr
+    by_rt5 = {a["runtime_id"]: a for a in json.loads(r5.stdout)["accounts"]}
+    assert by_rt5["rt-3b65a843"]["code"] == "corporate_action_time_ambiguous"
+
+    # 6. Ledger records applied_corporate_action_ids while history omits corporate_actions -> exit 77 missing evidence.
+    s6 = _build_three_account_replacement_scenario(tmp_path / "ca_missing_evidence")
+    _rebuild_before_with_split(s6, tmp_path / "ca_missing_evidence" / "before_split_state", split_1204)
+    _rebuild_after_with_split(s6, tmp_path / "ca_missing_evidence" / "after_split_state", [split_1204])
+    s6["after_snapshot"]["histories"]["rt-3b65a843"].pop("corporate_actions")
+    r6 = _run_continuity_cli(tmp_path / "ca_missing_evidence", s6)
+    assert r6.returncode == 77, r6.stdout + r6.stderr
+    by_rt6 = {a["runtime_id"]: a for a in json.loads(r6.stdout)["accounts"]}
+    assert by_rt6["rt-3b65a843"]["code"] == "corporate_action_evidence_missing"
+
+
+def test_paper_ledger_replacement_continuity_rejects_event_metadata_and_bff_source_attribution_conflicts(tmp_path):
+    """Covers PR #8916 finding (2): event metadata.{tenant_id,binding_id,...} and BFF telemetry_summary/context identity."""
+    def _run_case(name: str, mutator, *, target_rt: str, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        payload = json.loads(res.stdout)
+        assert payload["status"] == "failed", (name, payload)
+        by_rt = {a["runtime_id"]: a for a in payload["accounts"]}
+        assert by_rt[target_rt]["status"] == "failed", (name, payload)
+        assert by_rt[target_rt]["code"] == expected_code, (name, payload)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, payload)
+
+    # Exact Codex counterexamples on rt-ad81501b successor SELL metadata.
+    _run_case(
+        "sell_meta_other_tenant",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__("tenant_id", "other"),
+        target_rt="rt-ad81501b",
+        expected_code="history_attribution_mismatch",
+    )
+    _run_case(
+        "sell_meta_old_binding",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__("binding_id", "rb-qh-old"),
+        target_rt="rt-ad81501b",
+        expected_code="history_attribution_mismatch",
+    )
+    _run_case(
+        "sell_meta_other_pool",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__("capital_pool_id", "pool-other"),
+        target_rt="rt-ad81501b",
+        expected_code="history_attribution_mismatch",
+    )
+    _run_case(
+        "sell_meta_live_stage",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__("deployment_stage", "live"),
+        target_rt="rt-ad81501b",
+        expected_code="history_attribution_mismatch",
+    )
+
+    # Exact Codex counterexamples on rt-3b65a843 after trading_pulse.telemetry_summary & performance_context.
+    _run_case(
+        "tp_telemetry_summary_old_binding",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__("runtime_binding_id", "rb-hy-old"),
+        target_rt="rt-3b65a843",
+        expected_code="bff_attribution_mismatch",
+    )
+    _run_case(
+        "tp_telemetry_summary_live_stage",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["telemetry_summary"].__setitem__("deployment_stage", "live"),
+        target_rt="rt-3b65a843",
+        expected_code="bff_attribution_mismatch",
+    )
+    _run_case(
+        "tp_performance_context_old_binding",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]["performance_context"].__setitem__("runtime_binding_id", "rb-hy-old"),
+        target_rt="rt-3b65a843",
+        expected_code="bff_attribution_mismatch",
+    )
+
+
+def test_paper_ledger_replacement_continuity_aligns_persisted_ledger_timestamps(tmp_path):
+    """Covers PR #8916 finding (3): persisted ledger ledger_started_at, first_fill_at, and last_fill_at alignment."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _mutate_after_ledger(name: str, target_rt: str, binding_idx: int, updater, *, expected_exit: int, expected_code: str, zero_fill_flat: bool = False):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub, zero_fill_flat=zero_fill_flat)
+        target_binding = sc["after_snapshot"]["bindings"][binding_idx]
+        lpath = sc["after_root"] / paper_account_state_filename(target_binding)
+        payload = json.loads(lpath.read_text(encoding="utf-8"))
+        updater(payload)
+        lpath.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # Exact Codex counterexample: rt-ad81501b after ledger last_fill_at=12/14 10:00Z while captured_at=12/10 10:00Z, last fill=12/10 02:00Z.
+    _mutate_after_ledger(
+        "after_ledger_future_last_fill",
+        "rt-ad81501b",
+        5,
+        lambda p: p.__setitem__("last_fill_at", "2026-12-14T10:00:00Z"),
+        expected_exit=1,
+        expected_code="ledger_last_fill_at_mismatch",
+    )
+    # Stale after ledger last_fill_at=12/02 02:00Z -> exit 1 ledger_last_fill_at_mismatch.
+    _mutate_after_ledger(
+        "after_ledger_stale_last_fill",
+        "rt-ad81501b",
+        5,
+        lambda p: p.__setitem__("last_fill_at", "2026-12-02T02:00:00Z"),
+        expected_exit=1,
+        expected_code="ledger_last_fill_at_mismatch",
+    )
+    # Wrong first_fill_at -> exit 1 ledger_first_fill_at_mismatch.
+    _mutate_after_ledger(
+        "after_ledger_wrong_first_fill",
+        "rt-ad81501b",
+        5,
+        lambda p: p.__setitem__("first_fill_at", "2026-12-02T03:00:00Z"),
+        expected_exit=1,
+        expected_code="ledger_first_fill_at_mismatch",
+    )
+    # Missing last_fill_at on filled ledger -> exit 77 ledger_timestamp_missing.
+    _mutate_after_ledger(
+        "after_ledger_missing_last_fill",
+        "rt-ad81501b",
+        5,
+        lambda p: p.__setitem__("last_fill_at", None),
+        expected_exit=77,
+        expected_code="ledger_timestamp_missing",
+    )
+    # Zero-fill flat ledger with non-null last_fill_at -> exit 1 ledger_last_fill_at_mismatch.
+    _mutate_after_ledger(
+        "zero_fill_ledger_spurious_last_fill",
+        "rt-3252fa75",
+        3,
+        lambda p: p.__setitem__("last_fill_at", "2026-12-02T02:00:00Z"),
+        expected_exit=1,
+        expected_code="ledger_last_fill_at_mismatch",
+        zero_fill_flat=True,
+    )
+    # Zero-fill flat ledger with ledger_started_at after captured_at -> exit 77 snapshot_time_unaligned.
+    _mutate_after_ledger(
+        "zero_fill_ledger_future_started",
+        "rt-3252fa75",
+        3,
+        lambda p: p.__setitem__("ledger_started_at", "2026-12-14T10:00:00Z"),
+        expected_exit=77,
+        expected_code="snapshot_time_unaligned",
+        zero_fill_flat=True,
+    )
+
+
+def test_paper_ledger_replacement_continuity_rejects_unattributed_holdings_and_splits_77_vs_1(tmp_path):
+    """Covers PR #8916 finding (4): unattributed holdings (missing runtime_id) exit 77 vs attributed contradictions exit 1."""
+    def _add_holding_row(sc: dict, extra_item: dict):
+        pbh = sc["after_snapshot"]["portfolio_book_holdings"]
+        pbh["data"]["items"].append(extra_item)
+        new_total = len(pbh["data"]["items"])
+        pbh["page_info"]["total"] = new_total
+        pbh["data"]["summary"]["holding_count"] = new_total
+        pbh["data"]["summary"]["source_row_count"] = new_total
+        pbh["data"]["summary"]["source_coverage"]["source_row_count"] = new_total
+
+    # 1. Exact Codex counterexample: pool-qh/persona-qh/2330.TWSE x 10 without runtime_id (total/counts updated to 2) -> exit 77 attribution_missing.
+    s1 = _build_three_account_replacement_scenario(tmp_path / "missing_rid_pool_persona")
+    _add_holding_row(s1, {
+        "holding_id": ":2330.TWSE",
+        "capital_pool_id": "pool-qh",
+        "persona_id": "persona-qh",
+        "symbol": "2330.TWSE",
+        "quantity": 10.0,
+        "deployment_stage": "paper",
+        "positions_status": "available",
+        "source_status": "ok",
+        "telemetry_available": True,
+    })
+    r1 = _run_continuity_cli(tmp_path / "missing_rid_pool_persona", s1)
+    assert r1.returncode == 77, r1.stdout + r1.stderr
+    p1 = json.loads(r1.stdout)
+    assert p1["status"] == "unverifiable"
+    by_rt1 = {a["runtime_id"]: a for a in p1["accounts"]}
+    assert by_rt1["rt-3b65a843"]["status"] == "passed"
+    assert by_rt1["rt-3252fa75"]["status"] == "passed"
+    assert by_rt1["rt-ad81501b"]["status"] == "unverifiable"
+    assert by_rt1["rt-ad81501b"]["code"] == "attribution_missing"
+
+    # 2. Completely unattributed holding row (no runtime_id/pool/persona) -> exit 77 attribution_missing for all 3 accounts.
+    s2 = _build_three_account_replacement_scenario(tmp_path / "missing_rid_completely_unattributed")
+    _add_holding_row(s2, {
+        "holding_id": ":2330.TWSE",
+        "symbol": "2330.TWSE",
+        "quantity": 10.0,
+        "deployment_stage": "paper",
+        "positions_status": "available",
+        "source_status": "ok",
+        "telemetry_available": True,
+    })
+    r2 = _run_continuity_cli(tmp_path / "missing_rid_completely_unattributed", s2)
+    assert r2.returncode == 77, r2.stdout + r2.stderr
+    p2 = json.loads(r2.stdout)
+    assert all(a["status"] == "unverifiable" and a["code"] == "attribution_missing" for a in p2["accounts"])
+
+    # 3. Missing runtime_id BUT explicitly attributed to rt-ad81501b successor binding -> contradicts flat book, exit 1 failed.
+    s3 = _build_three_account_replacement_scenario(tmp_path / "missing_rid_with_binding_contradiction")
+    _add_holding_row(s3, {
+        "holding_id": ":2330.TWSE",
+        "runtime_binding_id": "rb-qh-new",
+        "capital_pool_id": "pool-qh",
+        "persona_id": "persona-qh",
+        "symbol": "2330.TWSE",
+        "quantity": 10.0,
+        "deployment_stage": "paper",
+        "positions_status": "available",
+        "source_status": "ok",
+        "telemetry_available": True,
+    })
+    r3 = _run_continuity_cli(tmp_path / "missing_rid_with_binding_contradiction", s3)
+    assert r3.returncode == 1, r3.stdout + r3.stderr
+    by_rt3 = {a["runtime_id"]: a for a in json.loads(r3.stdout)["accounts"]}
+    assert by_rt3["rt-ad81501b"]["status"] == "failed"
+    assert by_rt3["rt-ad81501b"]["code"] == "bff_portfolio_book_holdings_mismatch"
+
+    # 4. Attributed with runtime_id=rt-ad81501b on flat account -> exit 1 bff_portfolio_book_holdings_mismatch.
+    s4 = _build_three_account_replacement_scenario(tmp_path / "attributed_contradiction")
+    _add_holding_row(s4, {
+        "holding_id": "rt-ad81501b:2330.TWSE",
+        "runtime_id": "rt-ad81501b",
+        "runtime_binding_id": "rb-qh-new",
+        "capital_pool_id": "pool-qh",
+        "persona_id": "persona-qh",
+        "symbol": "2330.TWSE",
+        "quantity": 10.0,
+        "deployment_stage": "paper",
+        "positions_status": "available",
+        "source_status": "ok",
+        "telemetry_available": True,
+    })
+    r4 = _run_continuity_cli(tmp_path / "attributed_contradiction", s4)
+    assert r4.returncode == 1, r4.stdout + r4.stderr
+    by_rt4 = {a["runtime_id"]: a for a in json.loads(r4.stdout)["accounts"]}
+    assert by_rt4["rt-ad81501b"]["code"] == "bff_portfolio_book_holdings_mismatch"
+
+    # 5. Conflicting runtime_id=rt-other + runtime_binding_id=rb-qh-new -> exit 1 bff_attribution_mismatch.
+    s5 = _build_three_account_replacement_scenario(tmp_path / "conflicting_rid_and_bid")
+    _add_holding_row(s5, {
+        "holding_id": "rt-other:2330.TWSE",
+        "runtime_id": "rt-other",
+        "runtime_binding_id": "rb-qh-new",
+        "capital_pool_id": "pool-qh",
+        "persona_id": "persona-qh",
+        "symbol": "2330.TWSE",
+        "quantity": 10.0,
+        "deployment_stage": "paper",
+        "positions_status": "available",
+        "source_status": "ok",
+        "telemetry_available": True,
+    })
+    r5 = _run_continuity_cli(tmp_path / "conflicting_rid_and_bid", s5)
+    assert r5.returncode == 1, r5.stdout + r5.stderr
+    by_rt5 = {a["runtime_id"]: a for a in json.loads(r5.stdout)["accounts"]}
+    assert by_rt5["rt-ad81501b"]["code"] == "bff_attribution_mismatch"
