@@ -14,10 +14,9 @@ Check release and expiry against half-open operator and market pauses on the
 binding in effect at the event. Bar availability never dates a queue admission.
 Scope rules: (1) on an operator-window chain (when not a paused successor),
 decisions whose decision_out timestamp is at or after the window's resumed_at
-are ordinary post-resume trading and are skipped; (2) pre-R2 retired-binding
-superseded_by_publication settlements written without the
-target_open_before_retirement key are reported in the separate legacy list
-instead of failing or counting as an in-scope sample.
+are ordinary post-resume trading and are skipped; (2) a superseded_by_publication
+expiry without target_open_before_retirement goes in the separate legacy list
+only when its source and immediate cutover prove a pre-R2 event.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -48,23 +47,6 @@ def indexed(store, bid, now):
             if count > 2000:
                 raise ValueError("indexed decision bound exceeded")
             yield str(entry["decision_id"])
-
-
-def _is_legacy_pre_r2_superseded(binding, settled, marker):
-    if (binding.get("status") != "retired"
-            or settled.get("status") != "expired_no_price"
-            or settled.get("reason") != "superseded_by_publication"
-            or settled.get("fill") is not None
-            or marker is not None
-            or "target_open_before_retirement" in settled
-            or settled.get("retired_binding_id") != binding["binding_id"]
-            or not settled.get("retired_at")
-            or not binding.get("retired_at")):
-        return False
-    try:
-        return parse_ts(settled["retired_at"]) == parse_ts(binding["retired_at"])
-    except ValueError:
-        return False
 
 
 def _pause_intervals(binding, now):
@@ -159,6 +141,48 @@ def _outcome_times(settled, marker, target, now):
     return expired, None
 
 
+# c074b3619 (#8124) first added target_open_before_retirement to
+# supersede_pending_decision. Use the earlier source commit as an exclusive
+# bound on the retirement event. There is no independent write timestamp.
+R2_SUPERSESSION_START = parse_ts("2026-11-30T15:40:48Z")
+
+
+def _is_legacy_pre_r2_superseded(binding, by_id, did, pending, settled, marker, target, now):
+    """Verify the old writer's frozen pending envelope and immediate replacement."""
+    if (binding.get("status") != "retired" or settled.get("status") != "expired_no_price"
+            or "target_open_before_retirement" in settled or "target_open_before_retirement" in pending
+            or "release_binding" in settled or "fill" not in settled):
+        return False
+    try:
+        retired = parse_ts(binding["retired_at"])
+        expired, _ = _outcome_times(settled, marker, target, now)
+        if retired >= R2_SUPERSESSION_START or expired != retired or parse_ts(settled["retired_at"]) != retired:
+            return False
+        bid = binding["binding_id"]
+        replacement = by_id[binding["replacement_binding_id"]]
+        metadata = replacement.get("metadata") or {}
+        if (not bid or not did or not replacement["binding_id"] or settled["retired_binding_id"] != bid
+                or settled["replacement_binding_id"] != replacement["binding_id"]
+                or metadata.get("replacement_kind") != "forward" or metadata.get("replacement_parent_binding_id") != bid
+                or parse_ts(replacement["effective_at"]) != retired
+                or (replacement.get("status") == "retired" and parse_ts(replacement["retired_at"]) <= retired)):
+            return False
+        out, plan = pending["decision_out"], pending["plan"]
+        decided = parse_ts(out["timestamp"])
+        if any(record["binding_id"] != bid or record["decision_id"] != did for record in (pending, out, settled)):
+            return False
+        if (settled["target_day"] != plan["target_day"]
+                or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()
+                or settled["decision_out"] != out or settled["plan"] != plan
+                or parse_ts(plan["decision_time"]) != decided or not decided <= target < retired
+                or ("effective_at" in binding and parse_ts(binding["effective_at"]) > decided)):
+            return False
+        return not any(start <= expired and (end is None or expired < end)
+                       for b in (binding, replacement) for start, end in _pause_intervals(b, now))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def check(bindings, store_for, *, now):
     by_id = {b["binding_id"]: b for b in bindings}
     if len(by_id) != len(bindings):
@@ -250,11 +274,12 @@ def check(bindings, store_for, *, now):
                     failures.append("post_retirement_not_superseded:" + did)
                 continue
             if settled.get("reason") == "superseded_by_publication":
-                if paused_successor:
-                    failures.append("pre_retirement_superseded:" + did)
-                elif not covered and _is_legacy_pre_r2_superseded(binding, settled, marker):
+                if not covered and _is_legacy_pre_r2_superseded(
+                        binding, by_id, did, pending, settled, marker, target, now):
                     rows.pop()
                     legacy.append("pre_r2_superseded:" + did)
+                elif paused_successor:
+                    failures.append("pre_retirement_superseded:" + did)
                 else:
                     failures.append("eligible_open_expired:" + did)
                 continue
