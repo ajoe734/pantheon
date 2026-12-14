@@ -1903,20 +1903,63 @@ def _ledger_corporate_action_booked_times(ledger, action):
     """
     aid = action["action_id"]
     times = set()
-    for rec in ledger.get("pending_fill_publications") or []:
+    pending = ledger.get("pending_fill_publications")
+    for rec in pending if isinstance(pending, list) else []:
         meta = rec.get("metadata") if isinstance(rec, dict) else None
         if isinstance(meta, dict) and str(meta.get("action_id") or "").strip() == aid:
             booked = _parse_utc_timestamp(rec.get("created_at"))
             if booked is not None:
                 times.add(booked)
     synthetic = _parse_utc_timestamp(f"{action['effective_date']}T01:00:00Z")
-    positions = ledger.get("instrument_positions") or []
-    for pos in positions.values() if isinstance(positions, dict) else positions:
+    positions = ledger.get("instrument_positions")
+    if isinstance(positions, dict):
+        positions = list(positions.values())
+    for pos in positions if isinstance(positions, list) else []:
         if isinstance(pos, dict) and pos.get("mark_source") == f"corporate_action:{aid}":
             booked = _parse_utc_timestamp(pos.get("mark_as_of"))
             if booked is not None and booked != synthetic:
                 times.add(booked)
     return times
+
+
+def _resolve_corporate_action_booking(
+    before_by_id, after_by_id, ledgers, *, before_captured_at_dt, after_captured_at_dt,
+):
+    """Replace each action's owner time with the one booking window every replay shares.
+
+    A window is ``(earliest, latest)``; both equal the booking time when the owner
+    history or either persisted ledger records it. Otherwise it was booked no
+    earlier than its effective date and no later than the first snapshot citing it.
+    """
+    for aid, (action, after_ts) in list(after_by_id.items()):
+        in_before = aid in before_by_id
+        times = {ts for ts in (after_ts, before_by_id.get(aid, (None, None))[1]) if ts is not None}
+        for ledger in ledgers:
+            times |= _ledger_corporate_action_booked_times(ledger, action)
+        if len(times) > 1:
+            raise _ContinuityFailure("corporate_action_conflict")
+        cited_at = before_captured_at_dt if in_before else after_captured_at_dt
+        if times:
+            booked = times.pop()
+            if booked > cited_at:
+                raise _ContinuityUnverifiable("snapshot_time_unaligned")
+            if not in_before and booked < before_captured_at_dt:
+                raise _ContinuityFailure("corporate_action_prefix_mismatch")
+            window = (booked, booked)
+        else:
+            effective = _parse_utc_timestamp(f"{action['effective_date']}T00:00:00+08:00")
+            window = (effective, cited_at)
+        after_by_id[aid] = (action, window)
+        if in_before:
+            before_by_id[aid] = (before_by_id[aid][0], window)
+
+
+def _corporate_action_booked_by(window, at):
+    """True/False when the action was/was not booked at ``at``; None when unalignable."""
+    earliest, latest = window
+    if at >= latest:
+        return True
+    return False if at < earliest else None
 
 
 def _verify_pending_corporate_action_record(
@@ -2064,6 +2107,20 @@ def _reconcile_ledger_pending_fill_publications(
             or hev.get("runtime_binding_id")
             or ids[-1]
         ).strip()
+        # The declared binding must have owned the account when the record was booked.
+        booked_dt = _parse_utc_timestamp(rec.get("created_at") or hev.get("created_at"))
+        claimed = [rec_meta.get(k) for k in ("binding_id", "runtime_binding_id")]
+        for bid in [c.strip() for c in claimed if isinstance(c, str) and c.strip()] or [owner_bid]:
+            if booked_dt is None or bid not in (windows or {}):
+                continue
+            effective, retired = windows[bid]
+            parent_retired = windows[ids[ids.index(bid) - 1]][1] if ids.index(bid) else None
+            if (
+                booked_dt < effective
+                or (retired is not None and booked_dt > retired)
+                or (parent_retired is not None and booked_dt < parent_retired)
+            ):
+                raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
         if not _binding_effective_at_aligned(
             rec_meta,
             window=(windows or {}).get(owner_bid),
@@ -2495,18 +2552,12 @@ def _verify_ledger_pending_performance_pair(
         local_strictly_before = _fills_required_by_valuation(local_eligible, val_dt, staged_dt)
 
         snap_cas = []
-        snap_tw_date = _taiwan_date_str(val_dt)
-        ca_map = corporate_actions_by_id or {}
         for ca in (ordered_corporate_actions or []):
-            _norm_ca, ca_ts = ca_map.get(ca["action_id"], (ca, None))
-            if ca_ts is not None:
-                if ca_ts <= val_dt:
-                    snap_cas.append(ca)
-            else:
-                if ca["effective_date"] < snap_tw_date:
-                    snap_cas.append(ca)
-                elif ca["effective_date"] == snap_tw_date:
-                    pair_ca_ambiguous = True
+            booked = _corporate_action_booked_by(corporate_actions_by_id[ca["action_id"]][1], val_dt)
+            if booked:
+                snap_cas.append(ca)
+            elif booked is None:
+                pair_ca_ambiguous = True
 
         for leg_name, leg_info in leg_records.items():
             metrics = leg_info["metrics"]
@@ -3638,18 +3689,12 @@ def _verify_history_checkpoints_and_initial_cash(
                     snap_time_ambiguous = True
 
                 snap_cas = []
-                snap_tw_date = _taiwan_date_str(eval_dt)
-                ca_map = corporate_actions_by_id or {}
                 for ca in (ordered_corporate_actions or []):
-                    _norm_ca, ca_ts = ca_map.get(ca["action_id"], (ca, None))
-                    if ca_ts is not None:
-                        if ca_ts <= eval_dt:
-                            snap_cas.append(ca)
-                    else:
-                        if ca["effective_date"] < snap_tw_date:
-                            snap_cas.append(ca)
-                        elif ca["effective_date"] == snap_tw_date:
-                            snap_ca_ambiguous = True
+                    booked = _corporate_action_booked_by(corporate_actions_by_id[ca["action_id"]][1], eval_dt)
+                    if booked:
+                        snap_cas.append(ca)
+                    elif booked is None:
+                        snap_ca_ambiguous = True
 
                 has_legacy_non_strict = (
                     not global_count
@@ -5350,27 +5395,20 @@ def _resolve_bff_expected_candidates(
         event_variants = [strictly_before, at_or_before]
         time_ambiguous = True
 
-    snap_tw_date = _taiwan_date_str(snap_at)
     definite_cas = []
     boundary_cas = []
     all_boundary_in_baseline = True
     for ca in known_ca_list:
         aid = ca["action_id"]
-        _norm_ca, ca_ts = known_ca_by_id.get(aid, (ca, None))
-        if ca_ts is not None:
-            if ca_ts < snap_at:
-                definite_cas.append(ca)
-            elif ca_ts == snap_at:
-                boundary_cas.append(ca)
-                if aid not in baseline_ca_by_id:
-                    all_boundary_in_baseline = False
-        else:
-            if ca["effective_date"] < snap_tw_date:
-                definite_cas.append(ca)
-            elif ca["effective_date"] == snap_tw_date:
-                boundary_cas.append(ca)
-                if aid not in baseline_ca_by_id:
-                    all_boundary_in_baseline = False
+        window = known_ca_by_id[aid][1]
+        # A readback stamped exactly at the booking instant may precede it.
+        booked = None if window == (snap_at, snap_at) else _corporate_action_booked_by(window, snap_at)
+        if booked:
+            definite_cas.append(ca)
+        elif booked is None:
+            boundary_cas.append(ca)
+            if aid not in baseline_ca_by_id:
+                all_boundary_in_baseline = False
 
     if not boundary_cas:
         ca_variants = [definite_cas]
@@ -7736,7 +7774,9 @@ def _audit_single_replacement_account(
     after_pb_last_fill_out=None,
     after_pb_snap_at_out=None,
 ):
-    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_state_filename,
+    )
 
     before_catalog = before_snapshot.get("bindings")
     after_catalog = after_snapshot.get("bindings")
@@ -7919,7 +7959,6 @@ def _audit_single_replacement_account(
         raise _ContinuityUnverifiable("snapshot_time_unaligned")
 
     before_tw_date = _taiwan_date_str(before_captured_at_dt)
-    retired_tw_date = _taiwan_date_str(retired_at_dt)
     after_tw_date = _taiwan_date_str(after_captured_at_dt)
     for b_ca, b_ts in before_ca_by_id.values():
         if b_ca["effective_date"] > before_tw_date or (b_ts is not None and b_ts > before_captured_at_dt):
@@ -7927,6 +7966,19 @@ def _audit_single_replacement_account(
     for a_ca, a_ts in after_ca_by_id.values():
         if a_ca["effective_date"] > after_tw_date or (a_ts is not None and a_ts > after_captured_at_dt):
             raise _ContinuityUnverifiable("snapshot_time_unaligned")
+
+    ledgers = []
+    for binding, state_root in ((after_binding, after_state_root), (before_binding, before_state_root)):
+        try:
+            ledger = read_json(Path(state_root) / paper_account_state_filename(binding))
+        except (OSError, ValueError, TypeError):
+            continue  # Ledger admission below reports missing or unreadable files.
+        if isinstance(ledger, dict):
+            ledgers.append(ledger)
+    _resolve_corporate_action_booking(
+        before_ca_by_id, after_ca_by_id, ledgers,
+        before_captured_at_dt=before_captured_at_dt, after_captured_at_dt=after_captured_at_dt,
+    )
 
     _verify_history_checkpoints_and_initial_cash(
         before_history,
@@ -8034,30 +8086,14 @@ def _audit_single_replacement_account(
     post_retirement_corporate_actions = []
     for a_ca in after_ca_list:
         aid = a_ca["action_id"]
-        _norm_ca, a_ts = after_ca_by_id[aid]
-        if aid in before_ca_by_id:
+        earliest, latest = after_ca_by_id[aid][1]
+        if aid in before_ca_by_id or (earliest == latest and latest <= retired_at_dt):
             retired_corporate_actions.append(a_ca)
+        elif earliest > retired_at_dt:
+            post_retirement_corporate_actions.append(a_ca)
         else:
-            booked_times = _ledger_corporate_action_booked_times(after_ledger, a_ca)
-            if a_ts is not None:
-                booked_times.add(a_ts)
-            if len(booked_times) > 1:
-                raise _ContinuityFailure("corporate_action_conflict")
-            if booked_times:
-                booked = booked_times.pop()
-                if booked < before_captured_at_dt:
-                    raise _ContinuityFailure("corporate_action_prefix_mismatch")
-                if booked > after_captured_at_dt:
-                    raise _ContinuityUnverifiable("snapshot_time_unaligned")
-                if booked <= retired_at_dt:
-                    retired_corporate_actions.append(a_ca)
-                else:
-                    post_retirement_corporate_actions.append(a_ca)
-            elif a_ca["effective_date"] > retired_tw_date:
-                post_retirement_corporate_actions.append(a_ca)
-            else:
-                # An effective date on or before retirement does not say when it was booked.
-                raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
+            # An effective date on or before retirement does not say when it was booked.
+            raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
 
     pending_pnl_snapshot_unverifiable = None
     retired_pnl_snapshots = None

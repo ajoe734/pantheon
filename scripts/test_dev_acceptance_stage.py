@@ -11800,6 +11800,44 @@ def test_paper_ledger_replacement_continuity_split_without_booking_time_is_unver
     assert account["code"] == "corporate_action_time_ambiguous", account
 
 
+@pytest.mark.parametrize("ack", [False, True])
+@pytest.mark.parametrize("readback_at, stale, applied_at, code", [
+    ("2026-12-10T08:00:00Z", True, None, None),
+    ("2026-12-10T08:00:00Z", False, None, "bff_trading_pulse_positions_mismatch"),
+    ("2026-12-10T08:00:00Z", False, "2026-12-10T09:00:00Z", "bff_trading_pulse_positions_mismatch"),
+    ("2026-12-10T09:30:00Z", False, None, None),
+])
+def test_paper_ledger_replacement_continuity_bff_replay_uses_ledger_booking_time(
+    tmp_path, ack, readback_at, stale, applied_at, code,
+):
+    """Booked 09:00 from the ledger: an earlier readback holds 215 shares, a later one 430."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T09:00:00Z", ack=ack,
+    )
+    for key in ("trading_pulse", "portfolio_book", "portfolio_book_holdings"):
+        surface = sc["after_bff"][key] if stale else sc["after_snapshot"][key]
+        sc["after_snapshot"][key] = json.loads(
+            json.dumps(surface).replace(sc["after_captured"], readback_at)
+        )
+    if applied_at:
+        sc["after_snapshot"]["histories"]["rt-3b65a843"]["corporate_actions"][0]["applied_at"] = applied_at
+    account = _split_account(tmp_path, sc, 1 if code else 0)
+    if code:
+        assert account["code"] == code, account
+
+
+@pytest.mark.parametrize("binding_id, expected_exit", [("rb-hy-old", 1), ("rb-hy-new", 0)])
+def test_paper_ledger_replacement_continuity_pending_owner_interval(tmp_path, binding_id, expected_exit):
+    """A record booked after rb-hy-old retired cannot be attributed to it."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T09:00:00Z",
+        pending_meta={"binding_id": binding_id, "runtime_binding_id": binding_id},
+    )
+    account = _split_account(tmp_path, sc, expected_exit)
+    if expected_exit:
+        assert account["code"] == "ledger_pending_fill_publication_mismatch", account
+
+
 @pytest.mark.parametrize("pending_meta", [
     None,
     {"ledger_cash": 0.0},
