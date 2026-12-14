@@ -1,0 +1,84 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-2",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "previous_delivery": {
+    "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV",
+    "pr": 8908,
+    "merge_commit": "bae4c159b88f58e566475eca797f52abe372f2fc"
+  },
+  "rejoin": "Parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 can run scripts/verify_evolution_owner_recount.py (read-only GET mode or captured snapshot mode) alongside acceptance/probes/mgmt-evolution-pages-readable and scripts/run_evolution_program_simulation.py when executing hosted acceptance.",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "base_sha": "e8e74c38d96be44a58bf6969a4617006e6731dc1",
+  "source_blobs": {
+    "scripts/verify_evolution_owner_recount.py": "69b88bb560547fceaf26118854c103da2dd05816",
+    "scripts/test_verify_evolution_owner_recount.py": "15c58de4ed02a2a0da9ca6889ccc7b66f14a3c43"
+  },
+  "contracts_verified": [
+    "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
+    "services/control-plane/bff/evolution/router.py: GET /bff/management/evolution-journal, GET /bff/management/evolution-qualification, GET /api/v1/evolution-decisions, GET /bff/evolution-programs, and GET /api/v1/postmortems?status=draft&page_size=1.",
+    "services/evolution/main.py & services/evolution/program_router.py: GET /api/evolution/proposals, GET /api/evolution/program-qualification (offset-paged), and GET /api/evolution/programs.",
+    "services/evolution/program_qualification.py: canonical 6-criterion evaluation order, _is_infrastructure_decision metadata.runtime_binding_id prefix rule, counts_by_first_failing_criterion, and zero linkage for unqualified / incident_followup_required / severity1_incident_count decisions.",
+    "acceptance/probes/mgmt-evolution-pages-readable: preserved intact without duplicating page-readability, pool_version refused wording, target text types, or member_baselines checks."
+  ],
+  "executable_commands": {
+    "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
+    "bff_readonly_mode": "EVOLUTION_RECOUNT_BFF_TOKEN=\"$BFF_TOKEN\" python3 scripts/verify_evolution_owner_recount.py --bff-url \"$ACCEPTANCE_BFF_URL\" --tenant-id <tenant-id>",
+    "owner_and_bff_readonly_mode": "EVOLUTION_RECOUNT_BFF_TOKEN=\"$BFF_TOKEN\" EVOLUTION_RECOUNT_OWNER_TOKEN=\"$EVOLUTION_TOKEN\" EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN=\"$PM_TOKEN\" python3 scripts/verify_evolution_owner_recount.py --bff-url \"$ACCEPTANCE_BFF_URL\" --evolution-url \"$EVOLUTION_API_URL\" --postmortems-url \"$POSTMORTEMS_API_URL\" --tenant-id <tenant-id>"
+  },
+  "validations": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
+      "exit": 0,
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0,
+      "seconds": 5.57,
+      "junit_sha256": "2917bd4832018a81723dd383e52e7325a904f4c6f60025b1f0d53426b946a6f8",
+      "by_module": {
+        "scripts.test_verify_evolution_owner_recount": 12
+      }
+    },
+    {
+      "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/existing_probes.xml\" acceptance/test_mgmt_evolution_pages_readable.py scripts/test_run_evolution_program_simulation.py services/control-plane/bff/tests/test_evolution_qualification_read.py",
+      "exit": 0,
+      "passed": 40,
+      "failed": 0,
+      "skipped": 0,
+      "seconds": 109.54,
+      "junit_sha256": "bbd45e0af3bc59b67b4b866e8ac83fd4001c4d5b3b24b407a7ac767862d64619",
+      "by_module": {
+        "acceptance.test_mgmt_evolution_pages_readable": 10,
+        "scripts.test_run_evolution_program_simulation": 20,
+        "services.control-plane.bff.tests.test_evolution_qualification_read": 10
+      }
+    },
+    {
+      "command": "CLI smoke check against isolated positive and tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp>)",
+      "positive_exit": 0,
+      "positive_passed": true,
+      "negative_exit": 1,
+      "negative_passed": false,
+      "negative_failures": [
+        "journal_recount_mismatch:other:bff=99!=recounted=1",
+        "journal_bff_parts_sum_mismatch:105!=7"
+      ]
+    }
+  ],
+  "runtime_budget": "On-demand read-only CLI script and isolated pytest suite only. Zero new hosted writers, tables, queues, caches, persistent files, or recurring jobs; zero daily storage growth. HTTP mode issues GET requests only (plus optional viewer client_credentials login when ACCEPTANCE_VIEWER_CLIENT_ID/SECRET are set) and never writes to disk or echoes credentials.",
+  "hosted_evidence_remaining_for_parent_task": [
+    "Run scripts/verify_evolution_owner_recount.py against the live hosted dev tenant BFF and owner services to collect real hosted recount proof.",
+    "Verify hosted /management/experiments task IDs and run drilldowns, plus /management/alpha-factory real replication records.",
+    "Verify manual evolution program draft creation and reload persistence on hosted /management/evolution.",
+    "Verify isolated stimulus decision reaches under_review and stops without automatic approval, followed by real human approval and real research run terminal status.",
+    "Record hosted exact FE and BFF commit SHAs and workflow run ID in EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104."
+  ],
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research",
+      "finding": "Preserved from #8908: in the non-pool retrain path, out_of_sample_gate.child_artifact_id (2ada480473) differs from Registry candidate_artifact_id (c357d4eb53). This task preserves both artifact IDs for traceability and does not coerce them to string equality.",
+      "source": "docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV/evidence.json",
+      "disposition": "Remains with parent RC2 chain and EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104; product code and #7888 remain untouched."
+    }
+  ]
+}

@@ -1,0 +1,980 @@
+"""Isolated tests for scripts/verify_evolution_owner_recount.py."""
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from scripts import verify_evolution_owner_recount as verifier
+from services.control_plane.bff.evolution.router import create_evolution_router
+from services.control_plane.bff.ports import create_in_memory_read_surface_ports
+from services.control_plane.bff.postmortems.router import create_postmortem_router
+from services.evolution import sweep as _sweep  # noqa: F401  (registers governance path)
+from services.evolution.program_qualification import (
+    ProgramQualifier,
+    QualificationReportStore,
+)
+from services.evolution.program_router import create_program_router
+from services.evolution.program_service import ProgramService
+from services.evolution.program_store import JsonProgramStore
+from services.evolution.threshold_sweep_worker import (
+    metric_is_stale,
+    summary_field_for_metric,
+    summary_is_stale_or_degraded,
+)
+
+from evolution_decision import (  # type: ignore
+    ComparisonOperator,
+    EvolutionActionType,
+    EvolutionDecision,
+    EvolutionDecisionStore,
+    EvolutionTargetType,
+    ThresholdSignalType,
+    ThresholdSnapshot,
+)
+
+TENANT = "tenant-recount-a"
+NOW_STR = "2026-12-14T02:00:00Z"
+EVAL_AT_STR = "2026-12-14T01:59:00Z"
+DEC_CREATED_STR = "2026-12-14T01:55:00Z"
+
+
+def _criteria(
+    *,
+    failing: Optional[str] = None,
+    not_evaluated_after: bool = False,
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    seen_fail = False
+    for name in verifier.CRITERIA:
+        if failing is None:
+            result = "passed"
+        elif name == failing:
+            result = "failed"
+            seen_fail = True
+        elif seen_fail and not_evaluated_after:
+            result = "not_evaluated"
+        else:
+            result = "passed"
+        rows.append(
+            {
+                "criterion": name,
+                "result": result,
+                "observed": None,
+                "threshold": None,
+                "reason": f"{name}:{result}",
+            }
+        )
+    return rows
+
+
+def _make_decision(
+    decision_id: str,
+    *,
+    tenant_id: str = TENANT,
+    decision_state: str = "proposed",
+    signal_type: str = "performance_degradation",
+    metric_name: str = "rolling_drawdown_multiple",
+    breached: bool = True,
+    action_type: str = "retrain",
+    target_id: str = "artifact-strat-01",
+    runtime_binding_id: Optional[str] = None,
+    linked_incident_id: Optional[str] = None,
+    created_at: str = DEC_CREATED_STR,
+) -> Dict[str, Any]:
+    metadata: Dict[str, Any] = {}
+    if runtime_binding_id:
+        metadata["runtime_binding_id"] = runtime_binding_id
+    return {
+        "decision_id": decision_id,
+        "id": decision_id,
+        "tenant_id": tenant_id,
+        "target_type": "candidate_artifact",
+        "target_id": target_id,
+        "target_version": "1.0.0",
+        "action_type": action_type,
+        "decision_state": decision_state,
+        "status": decision_state,
+        "risk_level": "medium",
+        "created_at": created_at,
+        "updated_at": created_at,
+        "linked_incident_id": linked_incident_id,
+        "threshold_snapshots": [
+            {
+                "signal_type": signal_type,
+                "metric_name": metric_name,
+                "comparator": "gte",
+                "observed_value": 1.5,
+                "threshold_value": 1.0,
+                "breached": breached,
+            }
+        ],
+        "metadata": metadata,
+    }
+
+
+def _make_qual_row(
+    decision_id: str,
+    *,
+    metric_name: str = "rolling_drawdown_multiple",
+    failing: Optional[str] = None,
+    program_id: Optional[str] = None,
+    drafted: bool = False,
+) -> Dict[str, Any]:
+    return {
+        "decision_id": decision_id,
+        "target_id": "artifact-strat-01",
+        "action_type": "retrain",
+        "metric_name": metric_name,
+        "qualified": failing is None,
+        "first_failing_criterion": failing,
+        "criteria": _criteria(failing=failing, not_evaluated_after=True),
+        "program_id": program_id,
+        "drafted": drafted,
+    }
+
+
+def _positive_snapshot() -> Dict[str, Any]:
+    """Multi-page fixture covering all 5 auto-proposal parts, non-proposed rows, and 0 forbidden links."""
+    d_qual = _make_decision("dec-qual-1")
+    d_thresh_fail = _make_decision("dec-thresh-fail-2")
+    d_followup = _make_decision(
+        "dec-followup-3",
+        signal_type="manual_review",
+        metric_name="incident_followup_required",
+        action_type="flag_for_review",
+    )
+    d_severity = _make_decision(
+        "dec-severity-4",
+        signal_type="governance_incident",
+        metric_name="severity1_incident_count",
+        action_type="freeze",
+    )
+    d_other = _make_decision(
+        "dec-other-5",
+        signal_type="custom_unclassified",
+        metric_name="custom_metric_x",
+        action_type="flag_for_review",
+    )
+    d_infra_binding = _make_decision(
+        "dec-infra-bind-6",
+        signal_type="manual_review",
+        metric_name="incident_followup_required",
+        action_type="flag_for_review",
+        runtime_binding_id="infra-subject-vm-01",
+    )
+    d_infra_incident = _make_decision(
+        "dec-infra-inc-7",
+        signal_type="manual_review",
+        metric_name="incident_followup_required",
+        action_type="flag_for_review",
+        linked_incident_id="inc-infra-99",
+    )
+    d_approved = _make_decision("dec-approved-8", decision_state="approved")
+
+    all_decisions = [
+        d_qual,
+        d_thresh_fail,
+        d_followup,
+        d_severity,
+        d_other,
+        d_infra_binding,
+        d_infra_incident,
+        d_approved,
+    ]
+    # Note: ProgramQualifier evaluates proposed decisions except metadata.runtime_binding_id infra-subject-* (dec-infra-bind-6).
+    qual_rows = [
+        _make_qual_row("dec-qual-1", failing=None, program_id="prog-auto-1", drafted=True),
+        _make_qual_row("dec-thresh-fail-2", failing="persistent_breach"),
+        _make_qual_row("dec-followup-3", metric_name="incident_followup_required", failing="real_threshold_signal"),
+        _make_qual_row("dec-severity-4", metric_name="severity1_incident_count", failing="real_threshold_signal"),
+        _make_qual_row("dec-other-5", metric_name="custom_metric_x", failing="real_threshold_signal"),
+        _make_qual_row("dec-infra-inc-7", metric_name="incident_followup_required", failing="real_threshold_signal"),
+    ]
+    counts_fail = {"persistent_breach": 1, "real_threshold_signal": 4}
+    qual_header = {
+        "tenant_id": TENANT,
+        "sweep_id": "daily-20261214",
+        "policy_version": "2026-11-05.1",
+        "evaluated_at": EVAL_AT_STR,
+        "evaluated": 6,
+        "excluded_infrastructure": 1,
+        "qualified": 1,
+        "drafted": 1,
+        "counts_by_first_failing_criterion": counts_fail,
+        "failure_reason": None,
+        "total": 6,
+    }
+    p1 = {
+        "program_id": "prog-auto-1",
+        "tenant_id": TENANT,
+        "name": "Auto Retrain 1",
+        "status": "under_review",
+        "origin": "auto_qualified",
+        "source_decision_ids": ["dec-qual-1"],
+        "qualification": {"decision_id": "dec-qual-1"},
+    }
+    p2 = {
+        "program_id": "prog-manual-2",
+        "tenant_id": TENANT,
+        "name": "Manual Direction 2",
+        "status": "draft",
+        "origin": "manual",
+        "source_decision_ids": ["dec-approved-8"],
+    }
+
+    return {
+        "tenant_id": TENANT,
+        "captured_at": NOW_STR,
+        "owner_decisions": copy.deepcopy(all_decisions),
+        "bff_decisions_pages": [
+            {
+                "items": copy.deepcopy(all_decisions[:4]),
+                "page_info": {"next_page_token": "4", "total": 8},
+                "meta": {"snapshot_at": NOW_STR},
+            },
+            {
+                "items": copy.deepcopy(all_decisions[4:]),
+                "page_info": {"next_page_token": None, "total": 8},
+                "meta": {"snapshot_at": NOW_STR},
+            },
+        ],
+        "owner_qualification_pages": [
+            {**qual_header, "items": copy.deepcopy(qual_rows[:3]), "limit": 3, "offset": 0},
+            {**qual_header, "items": copy.deepcopy(qual_rows[3:]), "limit": 3, "offset": 3},
+        ],
+        "bff_qualification_pages": [
+            {
+                "data": {**qual_header, "items": copy.deepcopy(qual_rows[:3]), "limit": 3, "offset": 0},
+                "meta": {"snapshot_at": NOW_STR},
+            },
+            {
+                "data": {**qual_header, "items": copy.deepcopy(qual_rows[3:]), "limit": 3, "offset": 3},
+                "meta": {"snapshot_at": NOW_STR},
+            },
+        ],
+        "owner_programs": [copy.deepcopy(p1), copy.deepcopy(p2)],
+        "bff_programs_pages": [
+            {
+                "items": [copy.deepcopy(p1)],
+                "page_info": {"next_page_token": "1"},
+                "meta": {"snapshot_at": NOW_STR, "surfaces": {"evolution_programs": {"status": "ok"}}},
+            },
+            {
+                "items": [copy.deepcopy(p2)],
+                "page_info": {"next_page_token": None},
+                "meta": {"snapshot_at": NOW_STR, "surfaces": {"evolution_programs": {"status": "ok"}}},
+            },
+        ],
+        "postmortem_drafts": {
+            "data": [{"postmortem_id": "pm-draft-1", "status": "draft"}],
+            "page_info": {"total": 12, "page_size": 1, "next_page_token": "1"},
+            "meta": {"surfaces": {"postmortems": {"status": "ok"}}},
+        },
+        "owner_postmortem_drafts": {
+            "items": [{"postmortem_id": "pm-draft-1", "status": "draft"}],
+            "total": 12,
+        },
+        "incidents": {
+            "inc-infra-99": {
+                "incident_id": "inc-infra-99",
+                "incident_cluster_id": "infrastructure:vm-disk",
+            }
+        },
+        "bff_journal": {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": [],
+                "summary": {"decision_count": 8},
+                "auto_proposal_counts": {
+                    "threshold": 2,
+                    "incident_followup": 1,
+                    "incident_severity": 1,
+                    "other": 1,
+                    "infrastructure": 2,
+                    "postmortem_draft": 12,
+                    "total": 7,
+                },
+            },
+            "meta": {
+                "snapshot_at": NOW_STR,
+                "surfaces": {
+                    "evolution_decisions": {"status": "ok"},
+                    "postmortems": {"status": "ok"},
+                },
+            },
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Positive multi-page snapshot & CLI test
+# ---------------------------------------------------------------------------
+
+
+def test_positive_multipage_snapshot_passes_and_cli_exits_zero(tmp_path: Path) -> None:
+    snap = _positive_snapshot()
+    report = verifier.verify_snapshot(snap)
+    assert report["passed"] is True, report["failures"]
+    assert report["decisions"]["unique_count"] == 8
+    assert report["journal_recount"]["recounted"] == {
+        "threshold": 2,
+        "incident_followup": 1,
+        "incident_severity": 1,
+        "other": 1,
+        "infrastructure": 2,
+        "postmortem_draft": 12,
+        "total": 7,
+    }
+    assert report["qualification_recount"]["evaluated"] == 6
+    assert report["qualification_recount"]["qualified"] == 1
+    assert report["qualification_recount"]["drafted"] == 1
+    assert report["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert report["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert report["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    snap_file = tmp_path / "snapshot.json"
+    snap_file.write_text(json.dumps(snap), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(Path(verifier.__file__).resolve()), "--snapshot", str(snap_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_report = json.loads(proc.stdout)
+    assert cli_report["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 2. Real BFF & Evolution router / ProgramQualifier contract integration
+# ---------------------------------------------------------------------------
+
+
+def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None:
+    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=30)
+    dec_store = EvolutionDecisionStore(storage_path=str(tmp_path / "decisions.json"))
+
+    d_qualified = EvolutionDecision.create_proposed(
+        decision_id="dec-real-qual-1",
+        target_type=EvolutionTargetType.CANDIDATE_ARTIFACT,
+        target_id="artifact-real-001",
+        target_version="1.0.0",
+        action_type=EvolutionActionType.RETRAIN,
+        rationale="Persistent drawdown breach.",
+        created_by_id="evolution-daily-sweep",
+        threshold_snapshots=[
+            ThresholdSnapshot(
+                policy_source="EVOLUTION_REVIEW_AND_THRESHOLDS.md",
+                signal_type=ThresholdSignalType.PERFORMANCE_DEGRADATION,
+                metric_name="rolling_drawdown_multiple",
+                comparator=ComparisonOperator.GTE,
+                observed_value=1.8,
+                threshold_value=1.0,
+                window="30d",
+                breached=True,
+            )
+        ],
+        metadata={"runtime_binding_id": "rtb-real-01", "runtime_id": "rt-real-01"},
+        tenant_id=TENANT,
+    )
+    d_followup = EvolutionDecision.create_proposed(
+        decision_id="dec-real-followup-2",
+        target_type=EvolutionTargetType.CANDIDATE_ARTIFACT,
+        target_id="infra-component-agent-finding-01",
+        target_version="v1",
+        action_type=EvolutionActionType.FLAG_FOR_REVIEW,
+        rationale="Incident followup.",
+        created_by_id="evolution-daily-sweep",
+        threshold_snapshots=[
+            ThresholdSnapshot(
+                policy_source="EVOLUTION_REVIEW_AND_THRESHOLDS.md",
+                signal_type=ThresholdSignalType.MANUAL_REVIEW,
+                metric_name="incident_followup_required",
+                comparator=ComparisonOperator.GTE,
+                observed_value=1,
+                threshold_value=1,
+                window="active-incident",
+                breached=True,
+            )
+        ],
+        tenant_id=TENANT,
+    )
+    d_infra = EvolutionDecision.create_proposed(
+        decision_id="dec-real-infra-3",
+        target_type=EvolutionTargetType.CANDIDATE_ARTIFACT,
+        target_id="infra-node-1",
+        target_version="v1",
+        action_type=EvolutionActionType.FLAG_FOR_REVIEW,
+        rationale="Infra monitor.",
+        created_by_id="evolution-daily-sweep",
+        threshold_snapshots=[
+            ThresholdSnapshot(
+                policy_source="EVOLUTION_REVIEW_AND_THRESHOLDS.md",
+                signal_type=ThresholdSignalType.MANUAL_REVIEW,
+                metric_name="incident_followup_required",
+                comparator=ComparisonOperator.GTE,
+                observed_value=1,
+                threshold_value=1,
+                window="active-incident",
+                breached=True,
+            )
+        ],
+        metadata={"runtime_binding_id": "infra-subject-node-1"},
+        tenant_id=TENANT,
+    )
+    for d in (d_qualified, d_followup, d_infra):
+        dec_store.put(d)
+
+    prog_store = JsonProgramStore(tmp_path / "programs.json")
+    prog_service = ProgramService(prog_store)
+
+    class _FakeOwnerReader:
+        def get_registry_entry(self, registry_id: str, *, tenant_id: str, timeout: float) -> Dict[str, Any]:
+            return {"entry": {"registry_id": registry_id, "artifact_type": "execution_bundle", "metadata": {}}}
+
+        def get_runtime_summary(self, runtime_id: str, *, tenant_id: str, timeout: float) -> Dict[str, Any]:
+            ts = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+            return {
+                "runtime_id": runtime_id,
+                "binding_id": "rtb-real-01",
+                "artifact_id": "artifact-real-001",
+                "deployment_stage": "paper",
+                "state": "active",
+                "last_heartbeat_at": ts,
+                "drawdown": 0.052,
+                "drawdown_at": ts,
+                "drawdown_binding_id": "rtb-real-01",
+            }
+
+        def list_evaluations(
+            self, binding_id: str, *, tenant_id: str, timeout: float, since: str, governed_breached_only: bool
+        ) -> List[Dict[str, Any]]:
+            ts = (now - timedelta(minutes=3)).isoformat().replace("+00:00", "Z")
+            return [
+                {
+                    "evaluation_id": "eval-real-1",
+                    "evaluated_at": ts,
+                    "drift_checks": [
+                        {
+                            "threshold_metric": "rolling_drawdown_multiple",
+                            "governed_threshold_breached": True,
+                            "drawdown_event_id": f"ev-{day}",
+                        }
+                        for day in (1, 2, 3)
+                    ],
+                }
+            ]
+
+        def get_telemetry_event(self, event_id: str, *, tenant_id: str, timeout: float) -> Dict[str, Any]:
+            offset = int(event_id.split("-")[1])
+            mark_date = (now - timedelta(days=offset)).date().isoformat()
+            return {"event_id": event_id, "metadata": {"mark_refs": [{"symbol": "2330.TW", "as_of": mark_date + "T00:00:00Z"}]}}
+
+    report_store = QualificationReportStore(tmp_path / "qual_reports.json")
+    qualifier = ProgramQualifier(
+        decision_store=dec_store,
+        program_service=prog_service,
+        owner_reader=_FakeOwnerReader(),
+        report_store=report_store,
+        action_paths=[{"path_key": "research_retrain", "execution_plane": "research", "cooldown_days": 3}],
+        summary_field_for_metric=summary_field_for_metric,
+        summary_is_stale_or_degraded=summary_is_stale_or_degraded,
+        metric_is_stale=metric_is_stale,
+        clock=lambda: now,
+    )
+    qualifier.run(tenant_id=TENANT, sweep_id="daily-int")
+
+    raw_decisions = [d.to_dict() for d in dec_store.list_all()]
+    raw_programs = prog_service.list_programs(tenant_id=TENANT)
+    postmortem_rows = [
+        {"postmortem_id": "pm-1", "status": "draft", "title": "Draft 1"},
+        {"postmortem_id": "pm-2", "status": "published", "title": "Published 2"},
+    ]
+
+    def _qual_reader(query: Dict[str, Any]) -> Dict[str, Any]:
+        rep = qualifier.report(TENANT)
+        assert rep is not None
+        limit = int(query.get("limit", 50))
+        offset = int(query.get("offset", 0))
+        rows = rep.get("decisions", [])
+        out = {k: v for k, v in rep.items() if k != "decisions"}
+        out.update({"items": rows[offset : offset + limit], "total": len(rows), "limit": limit, "offset": offset})
+        return out
+
+    class _Ident:
+        operator_id = "viewer-1"
+        roles = {"viewer"}
+        claims = {"tenant_id": TENANT}
+
+    ports = create_in_memory_read_surface_ports(
+        persona_capital_runtime_kwargs={
+            "evolution_qualification_reader": _qual_reader,
+            "evolution_programs": copy.deepcopy(raw_programs),
+            "evolution_decisions": copy.deepcopy(raw_decisions),
+        },
+        lifecycle_telemetry_governance_kwargs={
+            "evolution_decisions": {d["decision_id"]: copy.deepcopy(d) for d in raw_decisions},
+            "postmortems": {pm["postmortem_id"]: copy.deepcopy(pm) for pm in postmortem_rows},
+        },
+    )
+    orig_ltg_ds = ports.lifecycle_telemetry_governance.dataset_source
+    ports.lifecycle_telemetry_governance.dataset_source = (  # type: ignore[method-assign]
+        lambda ds="incidents": "in_memory" if ds == "postmortems" else orig_ltg_ds(ds)
+    )
+
+    bff_app = FastAPI()
+    bff_app.include_router(
+        create_evolution_router(read_surface=ports, extract_identity=lambda authorization=None: _Ident())
+    )
+    bff_app.include_router(
+        create_postmortem_router(read_surface=ports, extract_identity=lambda authorization=None: _Ident())
+    )
+    bff_client = TestClient(bff_app)
+
+    evo_app = FastAPI()
+    evo_app.include_router(
+        create_program_router(
+            service=prog_service,
+            current_tenant=lambda: TENANT,
+            authorize_request_tenant=lambda req: TENANT,
+        )
+    )
+
+    @evo_app.get("/api/evolution/proposals")
+    def _owner_proposals():
+        return [d.to_dict() for d in dec_store.list_all()]
+
+    @evo_app.get("/api/evolution/program-qualification")
+    def _owner_qual(limit: int = 50, offset: int = 0):
+        return _qual_reader({"limit": limit, "offset": offset})
+
+    evo_client = TestClient(evo_app)
+
+    recorded_calls: List[Tuple[str, str]] = []
+
+    def _requester(kind: str, path: str) -> Any:
+        recorded_calls.append((kind, path))
+        client = bff_client if kind == "bff" else evo_client
+        resp = client.get(path)
+        assert resp.status_code == 200, f"{kind} {path} -> {resp.status_code} {resp.text}"
+        return resp.json()
+
+    # Exercise both BFF+Owner mode and BFF-only mode
+    report_both = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=1,
+        requester=_requester,
+    )
+    assert report_both["passed"] is True, report_both["failures"]
+    assert report_both["source_mode"] == "owner_and_bff_http"
+    assert report_both["journal_recount"]["recounted"] == {
+        "threshold": 1,
+        "incident_followup": 1,
+        "incident_severity": 0,
+        "other": 0,
+        "infrastructure": 1,
+        "postmortem_draft": 1,
+        "total": 3,
+    }
+    assert report_both["qualification_recount"]["evaluated"] == 2
+    assert report_both["qualification_recount"]["qualified"] == 1
+    assert report_both["qualification_recount"]["drafted"] == 1
+    assert all("daily-sweep" not in path for _, path in recorded_calls)
+
+    report_bff_only = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=2,
+        requester=_requester,
+    )
+    assert report_bff_only["passed"] is True, report_bff_only["failures"]
+    assert report_bff_only["source_mode"] == "bff_http"
+
+
+# ---------------------------------------------------------------------------
+# 3. Wrong statistics detection
+# ---------------------------------------------------------------------------
+
+
+def test_detects_wrong_statistics_in_journal_qualification_and_owner_bff_mismatch() -> None:
+    # Self-consistent lie in BFF auto_proposal_counts (shifts 1 from incident_followup to other; total unchanged)
+    snap = _positive_snapshot()
+    snap["bff_journal"]["data"]["auto_proposal_counts"]["incident_followup"] = 0
+    snap["bff_journal"]["data"]["auto_proposal_counts"]["other"] = 2
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert any(f.startswith("journal_recount_mismatch:incident_followup") for f in res["failures"])
+    assert any(f.startswith("journal_recount_mismatch:other") for f in res["failures"])
+
+    # Postmortem draft folded into total or mismatched
+    snap = _positive_snapshot()
+    snap["bff_journal"]["data"]["auto_proposal_counts"]["total"] = 19
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert any(f.startswith("journal_recount_mismatch:total") for f in res["failures"])
+
+    # Qualification summary disagrees with detail rows
+    snap = _positive_snapshot()
+    for page in snap["owner_qualification_pages"]:
+        page["qualified"] = 2
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert any(f.startswith("qualification_summary_mismatch:qualified") for f in res["failures"])
+    assert any(f.startswith("owner_bff_mismatch:qualification:qualified") for f in res["failures"])
+
+    # Qualification row first_failing_criterion disagrees with criteria array
+    snap = _positive_snapshot()
+    snap["owner_qualification_pages"][0]["items"][1]["first_failing_criterion"] = "real_threshold_signal"
+    snap["bff_qualification_pages"][0]["data"]["items"][1]["first_failing_criterion"] = "real_threshold_signal"
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert any(f.startswith("qualification_row_mismatch:dec-thresh-fail-2") for f in res["failures"])
+
+
+# ---------------------------------------------------------------------------
+# 4. Duplicate records handling
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_decisions_and_qualification_rows() -> None:
+    # Identical duplicate decision across pages is deduplicated when BFF counts are truthful
+    snap = _positive_snapshot()
+    dup_dec = copy.deepcopy(snap["owner_decisions"][0])
+    snap["owner_decisions"].append(dup_dec)
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is True, res["failures"]
+    assert res["decisions"]["duplicates_removed"] == 1
+    assert res["decisions"]["unique_count"] == 8
+
+    # If BFF double-counted that duplicate in auto_proposal_counts, verifier catches it
+    snap["bff_journal"]["data"]["auto_proposal_counts"]["threshold"] = 3
+    snap["bff_journal"]["data"]["auto_proposal_counts"]["total"] = 8
+    res_bad = verifier.verify_snapshot(snap)
+    assert res_bad["passed"] is False
+    assert any(f.startswith("journal_recount_mismatch:threshold") for f in res_bad["failures"])
+
+    # Conflicting duplicate decision fails closed
+    snap_conflict = _positive_snapshot()
+    conflict_dec = copy.deepcopy(snap_conflict["owner_decisions"][0])
+    conflict_dec["decision_state"] = "rejected"
+    conflict_dec["status"] = "rejected"
+    snap_conflict["owner_decisions"].append(conflict_dec)
+    res_conflict = verifier.verify_snapshot(snap_conflict)
+    assert res_conflict["passed"] is False
+    assert any(f.startswith("conflicting_duplicate_decision:owner:dec-qual-1") for f in res_conflict["failures"])
+
+    # Duplicate decision_id across qualification report pages fails closed
+    snap_qdup = _positive_snapshot()
+    dup_row = copy.deepcopy(snap_qdup["owner_qualification_pages"][0]["items"][0])
+    snap_qdup["owner_qualification_pages"][1]["items"].append(dup_row)
+    for page in snap_qdup["owner_qualification_pages"]:
+        page["total"] = 7
+    res_qdup = verifier.verify_snapshot(snap_qdup)
+    assert res_qdup["passed"] is False
+    assert "duplicate_qualification_row:dec-qual-1" in res_qdup["failures"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Cross-page linkage & forbidden program links
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "forbidden_decision_id,expected_prefix",
+    [
+        ("dec-thresh-fail-2", "forbidden_program_link:unqualified"),
+        ("dec-followup-3", "forbidden_program_link:incident_followup_required"),
+        ("dec-severity-4", "forbidden_program_link:severity1_incident_count"),
+    ],
+)
+def test_detects_forbidden_program_linkages_across_pages(
+    forbidden_decision_id: str,
+    expected_prefix: str,
+) -> None:
+    snap = _positive_snapshot()
+    # Attach forbidden decision onto page-2 program
+    snap["owner_programs"][1]["source_decision_ids"].append(forbidden_decision_id)
+    snap["bff_programs_pages"][1]["items"][0]["source_decision_ids"].append(forbidden_decision_id)
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert any(f.startswith(expected_prefix) for f in res["failures"])
+
+
+def test_detects_reverse_decision_program_link_and_unqualified_draft_flag() -> None:
+    snap = _positive_snapshot()
+    snap["owner_decisions"][2]["program_id"] = "prog-rogue-99"
+    snap["bff_decisions_pages"][0]["items"][2]["program_id"] = "prog-rogue-99"
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert any(f.startswith("forbidden_program_link:incident_followup_required") for f in res["failures"])
+
+    snap2 = _positive_snapshot()
+    snap2["owner_qualification_pages"][0]["items"][1]["drafted"] = True
+    snap2["bff_qualification_pages"][0]["data"]["items"][1]["drafted"] = True
+    res2 = verifier.verify_snapshot(snap2)
+    assert res2["passed"] is False
+    assert "forbidden_qualification_draft:unqualified_row_drafted:dec-thresh-fail-2" in res2["failures"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Fail-closed checks: pagination, missing sources, tenant, window drift, empty
+# ---------------------------------------------------------------------------
+
+
+def test_fails_on_incomplete_or_cyclic_pagination() -> None:
+    # Token pagination cut off before terminal page
+    snap = _positive_snapshot()
+    snap["bff_decisions_pages"].pop()
+    res = verifier.verify_snapshot(snap)
+    assert res["passed"] is False
+    assert "pagination_incomplete:bff_decisions:next_page_token_unfetched" in res["failures"]
+
+    # Cyclic token
+    snap_cyc = _positive_snapshot()
+    snap_cyc["bff_programs_pages"][1]["page_info"]["next_page_token"] = "1"
+    res_cyc = verifier.verify_snapshot(snap_cyc)
+    assert res_cyc["passed"] is False
+    assert "pagination_incomplete:bff_programs:token_cycle" in res_cyc["failures"]
+
+    # Offset pagination empty page before total
+    snap_off = _positive_snapshot()
+    snap_off["owner_qualification_pages"][1]["items"] = []
+    res_off = verifier.verify_snapshot(snap_off)
+    assert res_off["passed"] is False
+    assert "pagination_incomplete:owner_qualification:empty_page_before_total" in res_off["failures"]
+
+
+def test_fails_on_missing_or_unavailable_sources() -> None:
+    for key in ("postmortem_drafts", "bff_journal"):
+        snap = _positive_snapshot()
+        snap[key] = None
+        res = verifier.verify_snapshot(snap)
+        assert res["passed"] is False
+        assert any(f.startswith("missing_source:") for f in res["failures"])
+
+    snap_unavail = _positive_snapshot()
+    snap_unavail["bff_journal"]["meta"]["surfaces"]["postmortems"]["status"] = "unavailable"
+    res_unavail = verifier.verify_snapshot(snap_unavail)
+    assert res_unavail["passed"] is False
+    assert "source_unavailable:bff_journal:postmortems" in res_unavail["failures"]
+
+    snap_fail_rep = _positive_snapshot()
+    for page in snap_fail_rep["owner_qualification_pages"]:
+        page["failure_reason"] = "no qualification has run"
+    res_fail_rep = verifier.verify_snapshot(snap_fail_rep)
+    assert res_fail_rep["passed"] is False
+    assert any(f.startswith("qualification_report_failed:owner_qualification") for f in res_fail_rep["failures"])
+
+    snap_bad_pm = _positive_snapshot()
+    snap_bad_pm["postmortem_drafts"]["page_info"]["total"] = 0
+    res_bad_pm = verifier.verify_snapshot(snap_bad_pm)
+    assert res_bad_pm["passed"] is False
+    assert "malformed_source:postmortem_drafts:total_lt_items" in res_bad_pm["failures"]
+
+
+def test_fails_on_tenant_mismatch_and_window_drift_and_empty_samples() -> None:
+    # Tenant mismatch on page-2 decision
+    snap_tenant = _positive_snapshot()
+    snap_tenant["owner_decisions"][5]["tenant_id"] = "other-tenant"
+    snap_tenant["bff_decisions_pages"][1]["items"][1]["tenant_id"] = "other-tenant"
+    res_t = verifier.verify_snapshot(snap_tenant)
+    assert res_t["passed"] is False
+    assert any(f.startswith("tenant_mismatch:decision:dec-infra-bind-6") for f in res_t["failures"])
+
+    # Snapshot skew > max_window_skew_seconds
+    snap_skew = _positive_snapshot()
+    snap_skew["bff_journal"]["meta"]["snapshot_at"] = "2026-12-14T00:00:00Z"
+    res_skew = verifier.verify_snapshot(snap_skew, max_window_skew_seconds=300)
+    assert res_skew["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded") for f in res_skew["failures"])
+
+    # Proposed decision newer than qualification.evaluated_at
+    snap_newer = _positive_snapshot()
+    snap_newer["owner_decisions"][0]["created_at"] = "2026-12-14T02:05:00Z"
+    snap_newer["bff_decisions_pages"][0]["items"][0]["created_at"] = "2026-12-14T02:05:00Z"
+    res_newer = verifier.verify_snapshot(snap_newer)
+    assert res_newer["passed"] is False
+    assert "window_drift:decision_newer_than_qualification_report:dec-qual-1" in res_newer["failures"]
+
+    # Qualification evaluated_at drifted between page 0 and page 1
+    snap_drift = _positive_snapshot()
+    snap_drift["owner_qualification_pages"][1]["evaluated_at"] = "2026-12-14T02:01:00Z"
+    res_drift = verifier.verify_snapshot(snap_drift)
+    assert res_drift["passed"] is False
+    assert "window_drift:owner_qualification:header_changed_across_pages:evaluated_at" in res_drift["failures"]
+
+    # Empty sample cannot pass
+    snap_empty = _positive_snapshot()
+    snap_empty["owner_decisions"] = []
+    snap_empty["bff_decisions_pages"] = [
+        {"items": [], "page_info": {"next_page_token": None, "total": 0}, "meta": {"snapshot_at": NOW_STR}}
+    ]
+    res_empty = verifier.verify_snapshot(snap_empty)
+    assert res_empty["passed"] is False
+    assert "empty_sample:decisions_empty" in res_empty["failures"]
+
+
+# ---------------------------------------------------------------------------
+# 7. HTTP transport read-only, zero credential leak, zero disk write test
+# ---------------------------------------------------------------------------
+
+
+def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = _positive_snapshot()
+    live_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    snap["captured_at"] = live_now
+    snap["bff_journal"]["meta"]["snapshot_at"] = live_now
+    for page in snap["bff_decisions_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+    for page in snap["bff_qualification_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+    for page in snap["bff_programs_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+    seen_requests: List[Tuple[str, str]] = []
+    fail_with_401 = {"enabled": False}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # pragma: no cover
+            return
+
+        def do_POST(self) -> None:
+            seen_requests.append(("POST", self.path))
+            self.send_response(405)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            seen_requests.append(("GET", self.path))
+            if fail_with_401["enabled"]:
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"detail":"bad token sentinel-secret-token-do-not-leak"}')
+                return
+
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            payload: Any
+            if parsed.path == "/bff/management/evolution-journal":
+                payload = snap["bff_journal"]
+            elif parsed.path == "/api/v1/evolution-decisions":
+                idx = 1 if qs.get("page_token") == ["4"] else 0
+                payload = snap["bff_decisions_pages"][idx]
+            elif parsed.path == "/bff/management/evolution-qualification":
+                offset = int(qs.get("offset", ["0"])[0])
+                idx = 1 if offset >= 3 else 0
+                payload = snap["bff_qualification_pages"][idx]
+            elif parsed.path == "/bff/evolution-programs":
+                idx = 1 if qs.get("page_token") == ["1"] else 0
+                payload = snap["bff_programs_pages"][idx]
+            elif parsed.path == "/api/v1/postmortems":
+                payload = snap["postmortem_drafts"]
+            elif parsed.path == "/api/v1/personas":
+                payload = {"data": []}
+            elif parsed.path == "/api/v1/incidents/inc-infra-99":
+                payload = {"data": snap["incidents"]["inc-infra-99"]}
+            elif parsed.path == "/api/evolution/proposals":
+                payload = snap["owner_decisions"]
+            elif parsed.path == "/api/evolution/program-qualification":
+                offset = int(qs.get("offset", ["0"])[0])
+                idx = 1 if offset >= 3 else 0
+                payload = snap["owner_qualification_pages"][idx]
+            elif parsed.path == "/api/evolution/programs":
+                payload = {"items": snap["owner_programs"]}
+            elif parsed.path == "/api/postmortems":
+                payload = snap["owner_postmortem_drafts"]
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    run_dir = tmp_path / "clean_cwd"
+    run_dir.mkdir()
+    bff_secret = "sentinel-secret-token-do-not-leak"
+    owner_secret = "sentinel-owner-secret-999"
+    monkeypatch.setenv("EVOLUTION_RECOUNT_BFF_TOKEN", bff_secret)
+    monkeypatch.setenv("EVOLUTION_RECOUNT_OWNER_TOKEN", owner_secret)
+    monkeypatch.setenv("EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN", owner_secret)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+
+    try:
+        ok_proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(verifier.__file__).resolve()),
+                "--bff-url",
+                base,
+                "--evolution-url",
+                base,
+                "--postmortems-url",
+                base,
+                "--tenant-id",
+                TENANT,
+                "--page-size",
+                "4",
+            ],
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_proc.returncode == 0, ok_proc.stderr
+        ok_out = json.loads(ok_proc.stdout)
+        assert ok_out["passed"] is True
+        assert ok_out["source_mode"] == "owner_and_bff_http"
+        assert all(method == "GET" for method, _ in seen_requests)
+        assert all("daily-sweep" not in path for _, path in seen_requests)
+        assert bff_secret not in ok_proc.stdout + ok_proc.stderr
+        assert owner_secret not in ok_proc.stdout + ok_proc.stderr
+        assert list(run_dir.iterdir()) == []
+
+        fail_with_401["enabled"] = True
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(verifier.__file__).resolve()),
+                "--bff-url",
+                base,
+                "--tenant-id",
+                TENANT,
+            ],
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_proc.returncode == 1
+        bad_out = json.loads(bad_proc.stdout)
+        assert bad_out["passed"] is False
+        assert bff_secret not in bad_proc.stdout + bad_proc.stderr
+        assert owner_secret not in bad_proc.stdout + bad_proc.stderr
+        assert list(run_dir.iterdir()) == []
+    finally:
+        server.shutdown()
+        server.server_close()
