@@ -5856,7 +5856,7 @@ def test_paper_ledger_replacement_continuity_rejects_holding_scope_instrument_an
     pb_data_f["currency_status"] = "mixed"
     pb_data_f["totalCash"] = None
     pb_data_f["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
-    pb_data_f["persona_breakdown"][1]["currency"] = "USD"
+    _switch_account_currency(sc_f, 1, "USD")
     res_f = _run_continuity_cli(sub_f, sc_f)
     assert res_f.returncode == 0, res_f.stdout + res_f.stderr
     assert json.loads(res_f.stdout)["complete_proof"] is True
@@ -8143,6 +8143,25 @@ def test_paper_ledger_replacement_continuity_enforces_tp_operator_scope_status_a
     )
 
 
+def _switch_account_currency(sc: dict, index: int, code: str) -> None:
+    """Redenominate one account everywhere its before/after BFF rows declare a currency."""
+    runtime_id = sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][index]["runtime_id"]
+    for name in ("before_snapshot", "after_snapshot"):
+        rows = []
+        for surface, key in (("portfolio_book", "persona_breakdown"), ("trading_pulse", "runtime_rows")):
+            rows += ((sc[name].get(surface) or {}).get("data") or {}).get(key) or []
+        for row in rows:
+            if row.get("runtime_id") == runtime_id:
+                for obj in (row, row.get("performance_context"), row.get("telemetry_summary")):
+                    for field in ("currency", "pnl_currency"):
+                        if obj and obj.get(field):
+                            obj[field] = code
+    # The unchanged before book now mixes currencies too, so its cross-account totals must be null.
+    pb = sc["before_snapshot"]["portfolio_book"]["data"]
+    pb.update({"totalCash": None, "currency": None, "currency_status": "mixed"})
+    pb["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
+
+
 def _detach_scenario_snapshots(sc: dict) -> dict:
     sc["before_snapshot"] = json.loads(json.dumps(sc["before_snapshot"]))
     sc["after_snapshot"] = json.loads(json.dumps(sc["after_snapshot"]))
@@ -9051,7 +9070,7 @@ def test_paper_ledger_replacement_continuity_rejects_mixed_currency_numeric_tota
         pb_data["currency"] = None
         pb_data["currency_status"] = "mixed"
         pb_data["summary"].update({"currency": None, "pnl_currency": None})
-        pb_data["persona_breakdown"][1]["currency"] = "USD"
+        _switch_account_currency(sc, 1, "USD")
         mutator(pb_data)
         res = _run_continuity_cli(sub, sc)
         assert res.returncode == 1, (name, res.stdout, res.stderr)
@@ -9097,7 +9116,7 @@ def test_paper_ledger_replacement_continuity_rejects_mixed_currency_numeric_tota
     pb_ok["totalCash"] = None
     pb_ok["unavailable_reasons"] = {"totalCash": "mixed_currency_without_fx", "currency": "mixed_currency_without_fx"}
     pb_ok["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
-    pb_ok["persona_breakdown"][1]["currency"] = "USD"
+    _switch_account_currency(sc_ok, 1, "USD")
     res_ok = _run_continuity_cli(sub_ok, sc_ok)
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert json.loads(res_ok.stdout)["complete_proof"] is True
@@ -11265,3 +11284,64 @@ def test_paper_ledger_replacement_continuity_aligns_declared_binding_effective_a
         assert row["code"] == "binding_effective_at_mismatch", report
     elif expected[0] == 77:
         assert row["code"] == "attribution_missing", report
+
+
+def _declare_tp_row_currency(row: dict, code: str) -> None:
+    row["currency"] = code
+    for obj in (row, row.setdefault("performance_context", {}), row.setdefault("telemetry_summary", {})):
+        obj.update({"pnl_currency": code, "pnl_currency_status": "single_currency", "pnl_currency_reason": None})
+
+
+@pytest.mark.parametrize(
+    "name, expected_exit",
+    [
+        ("aligned_twd", 0),
+        ("undeclared", 0),
+        ("tp_usd_pb_twd", 1),
+        ("perf_ctx_only", 1),
+        ("telemetry_only", 1),
+        ("metric_units_only", 1),
+        ("usd_without_binding_id", 1),
+        ("currency_changes_across_rebinding", 1),
+    ],
+)
+def test_paper_ledger_replacement_continuity_rejects_bff_cash_currency_conflict(tmp_path, name, expected_exit):
+    """Covers PR #8916 round-21: equal cash amounts in different declared currencies are not continuity."""
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    after = sc["after_snapshot"]
+    row = after["trading_pulse"]["data"]["runtime_rows"][0]
+    runtime_id = row["runtime_id"]
+    if name == "aligned_twd":
+        _declare_tp_row_currency(row, "TWD")
+    elif name == "undeclared":
+        for obj in (row, row.get("performance_context") or {}, row.get("telemetry_summary") or {}):
+            obj.pop("currency", None)
+            obj.pop("pnl_currency", None)
+    elif name == "tp_usd_pb_twd":
+        _declare_tp_row_currency(row, "USD")
+    elif name == "perf_ctx_only":
+        row.setdefault("performance_context", {})["pnl_currency"] = "USD"
+    elif name == "telemetry_only":
+        row.setdefault("telemetry_summary", {})["pnl_currency"] = "USD"
+    elif name == "metric_units_only":
+        row.setdefault("performance_context", {})["metric_units"] = {"pnl": "USD"}
+    elif name == "usd_without_binding_id":
+        _declare_tp_row_currency(row, "USD")
+        for key in ("binding_id", "runtime_binding_id"):
+            row.pop(key, None)
+    else:
+        before_rows = sc["before_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]
+        next(r for r in before_rows if r["runtime_id"] == runtime_id)["currency"] = "TWD"
+        _declare_tp_row_currency(row, "USD")
+        pb = after["portfolio_book"]["data"]
+        next(r for r in pb["persona_breakdown"] if r["runtime_id"] == runtime_id)["currency"] = "USD"
+        pb.update({"totalCash": None, "currency": None, "currency_status": "mixed"})
+        pb["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
+
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    account = {a["runtime_id"]: a for a in report["accounts"]}[runtime_id]
+    assert res.returncode == expected_exit, report
+    assert report["complete_proof"] is (expected_exit == 0), report
+    if expected_exit:
+        assert account["code"] == "bff_cash_currency_mismatch", report

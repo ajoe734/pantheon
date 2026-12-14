@@ -4671,6 +4671,28 @@ def _normalize_iso_currency(value):
     return code
 
 
+def _claim_bff_cash_currency(account_currencies, row):
+    """One paper account carries one cash balance, so every declared currency on its rows must agree."""
+    def _obj(value):
+        return value if isinstance(value, dict) else {}
+
+    perf_ctx = _obj(row.get("performance_context"))
+    telemetry_summary = _obj(row.get("telemetry_summary"))
+    for obj in (
+        row,
+        perf_ctx,
+        telemetry_summary,
+        _obj(telemetry_summary.get("metrics")),
+        _obj(telemetry_summary.get("account_facts")),
+        _obj(row.get("paper_runtime_monitoring")),
+    ):
+        claims = [obj.get(key) for key in ("currency", "pnl_currency", "ledger_currency")]
+        claims.append(_obj(obj.get("metric_units")).get("pnl"))
+        account_currencies.update(filter(None, map(_normalize_iso_currency, claims)))
+    if len(account_currencies) > 1:
+        raise _ContinuityFailure("bff_cash_currency_mismatch")
+
+
 def _verify_portfolio_book_totals(pb_data):
     raw_summary = pb_data.get("summary")
     if raw_summary is not None and not isinstance(raw_summary, dict):
@@ -6420,8 +6442,11 @@ def _verify_bff_readbacks(
     declared_governance=None,
     pb_last_fill_out=None,
     pb_snap_at_out=None,
+    account_currencies=None,
 ):
     first_unverifiable = None
+    if account_currencies is None:
+        account_currencies = set()
 
     def _record_unverifiable(exc):
         nonlocal first_unverifiable
@@ -6524,6 +6549,7 @@ def _verify_bff_readbacks(
                 raise _ContinuityUnverifiable("attribution_missing")
             else:
                 raise _ContinuityUnverifiable("bff_trading_pulse_row_missing")
+            _claim_bff_cash_currency(account_currencies, row)
             row_tenant = _check_str_field(row, "tenant_id", identity["tenant_id"], required=False)
             tp_missing_tenant_id = not bool(row_tenant)
             _check_str_field(row, "capital_pool_id", identity["capital_pool_id"], required=True)
@@ -7176,6 +7202,7 @@ def _verify_bff_readbacks(
                 raise _ContinuityUnverifiable("attribution_missing")
             else:
                 raise _ContinuityUnverifiable("bff_portfolio_book_row_missing")
+            _claim_bff_cash_currency(account_currencies, row)
             _check_str_field(row, "tenant_id", identity["tenant_id"])
             _check_str_field(row, "capital_pool_id", identity["capital_pool_id"], required=True)
             _verify_bff_stage(row, required=True)
@@ -7972,6 +7999,7 @@ def _audit_single_replacement_account(
     before_parent_retired_at_dt = before_parent_retired[before_binding["binding_id"]]
     after_parent_retired_at_dt = after_parent_retired[after_binding["binding_id"]]
     after_predecessor_id_set = set(after_ids[:-1])
+    account_currencies = set()
     if before_bff:
         try:
             _verify_bff_readbacks(
@@ -8008,6 +8036,7 @@ def _audit_single_replacement_account(
                 parent_retired_at_dt=before_parent_retired_at_dt,
                 pb_last_fill_out=before_pb_last_fill_out,
                 pb_snap_at_out=before_pb_snap_at_out,
+                account_currencies=account_currencies,
             )
         except _ContinuityUnverifiable as exc:
             if pending_unverifiable is None:
@@ -8047,6 +8076,7 @@ def _audit_single_replacement_account(
             binding_effective_at_dt=after_eff_dt,
             pb_last_fill_out=after_pb_last_fill_out,
             pb_snap_at_out=after_pb_snap_at_out,
+            account_currencies=account_currencies,
         )
     except _ContinuityUnverifiable as exc:
         if pending_unverifiable is None:
