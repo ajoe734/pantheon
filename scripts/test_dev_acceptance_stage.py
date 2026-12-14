@@ -10769,3 +10769,224 @@ def test_paper_ledger_pending_fill_redelivery_keeps_futures_records_and_rejects_
     cash_record = {**record, "metadata": {"fee": 20.0, "tax": 4.0}}
     with pytest.raises(ValueError, match="paper_account_probe_load_state_mismatch"):
         mod._check_pending_fill_matches_history_event(cash_record, event_ts, event)
+
+
+def _qh_valuation_leg(leg_name: str, *, valuation_as_of: str, recorded_at: str, stale: bool = False) -> dict:
+    """A rt-ad81501b performance event, before (stale) or after the 02:00Z exit fill."""
+    pnl = leg_name == "pnl_snapshot"
+    cash = 89985.75 if stale else 100439.29
+    value = 99985.75 if stale else 100439.29
+    metrics = {
+        "initial_cash": 100000.0,
+        "cash": cash,
+        "portfolio_value": value,
+        "fill_count": 1 if stale else 2,
+        "open_position_count": 1 if stale else 0,
+        "valuation_mark_count": 1 if stale else 0,
+        **({"pnl": value - 100000.0} if pnl else {"drawdown_pct": 0.0}),
+    }
+    return {
+        "event_id": "22222222-2222-4222-8222-222222222222" if pnl else "33333333-3333-4333-8333-333333333333",
+        "event_type": leg_name,
+        "created_at": recorded_at,
+        "execution_mode": "paper",
+        "environment": "paper",
+        "deployment_stage": "paper",
+        "binding_id": "rb-qh-new",
+        "runtime_id": "rt-ad81501b",
+        "capital_pool_id": "pool-qh",
+        ("pnl_as_of" if pnl else "drawdown_as_of"): valuation_as_of,
+        "metrics": metrics,
+        "metadata": {
+            "runtime_package": "paper_execution_runtime",
+            "runtime_binding_id": "rb-qh-new",
+            "ledger_initial_cash": 100000.0,
+            "valuation_as_of": valuation_as_of,
+            "performance_pair_id": "11111111-1111-4111-8111-111111111111",
+            "performance_pair_leg": leg_name,
+            "paper_account": {
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-ad81501b",
+                "capital_pool_id": "pool-qh",
+                "deployment_mode": "paper",
+            },
+        },
+    }
+
+
+def _qh_outbox(*, valuation_as_of: str, staged_at: str, stale: bool = False, pnl_acked: bool = False) -> dict:
+    legs = {
+        name: _qh_valuation_leg(name, valuation_as_of=valuation_as_of, recorded_at=staged_at, stale=stale)
+        for name in ("pnl_snapshot", "drawdown_snapshot")
+    }
+    return {
+        "schema_version": "paper_performance_pair.v1",
+        "pair_id": "11111111-1111-4111-8111-111111111111",
+        "binding_id": "rb-qh-new",
+        "valuation_as_of": valuation_as_of,
+        "staged_at": staged_at,
+        "next_window": {
+            "schema_version": "rolling_drawdown.v1",
+            "values": [{"as_of": valuation_as_of, "portfolio_value": legs["pnl_snapshot"]["metrics"]["portfolio_value"]}],
+            "latest_as_of": valuation_as_of,
+        },
+        "events": {
+            "pnl_snapshot": {"payload": legs["pnl_snapshot"], "acked": pnl_acked},
+            "drawdown_snapshot": {"payload": legs["drawdown_snapshot"], "acked": False},
+        },
+    }
+
+
+def _r17_run(sub: Path, *, snapshot: dict | None = None, outbox: dict | None = None, mutate=None):
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+    after = sc["after_snapshot"]
+    if snapshot is not None:
+        after["histories"]["rt-ad81501b"]["pnl_snapshots"] = {"rb-qh-new": snapshot}
+    if outbox is not None:
+        path = sc["after_root"] / paper_account_state_filename(after["bindings"][5])
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        ledger["pending_performance_pair"] = outbox
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+    if mutate is not None:
+        mutate(sc)
+    return sc, _run_continuity_cli(sub, sc)
+
+
+def _r17_assert_pass(res) -> None:
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["complete_proof"] is True
+
+
+def _r17_assert_fail(res, *codes: str) -> None:
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert any(code in res.stdout for code in codes), res.stdout
+
+
+def test_paper_ledger_replacement_continuity_requires_fills_committed_before_the_record(tmp_path):
+    """PR #8916 round-16 (1): sharing the valuation second does not hide an already committed fill."""
+    times = {"valuation_as_of": "2026-12-10T02:00:00Z"}
+    for stale in (False, True):
+        _sc, res = _r17_run(
+            tmp_path / f"checkpoint_{stale}",
+            snapshot={
+                "tenant_id": "tenant-dev",
+                **_qh_valuation_leg("pnl_snapshot", recorded_at="2026-12-10T04:00:00Z", stale=stale, **times),
+            },
+        )
+        if stale:
+            _r17_assert_fail(res, "history_checkpoint_mismatch")
+        else:
+            _r17_assert_pass(res)
+        _sc, res = _r17_run(
+            tmp_path / f"outbox_{stale}",
+            outbox=_qh_outbox(staged_at="2026-12-10T04:00:00Z", stale=stale, **times),
+        )
+        if stale:
+            _r17_assert_fail(res, "ledger_pending_performance_pair_mismatch")
+        else:
+            _r17_assert_pass(res)
+
+
+def test_paper_ledger_replacement_continuity_accepts_owner_tenant_stamped_redelivery(tmp_path):
+    """PR #8916 round-16 (2): owner-added tenant_id is not a conflict; a foreign tenant or changed fact is."""
+    from services.telemetry.auth import bind_event_tenant
+
+    outbox = _qh_outbox(
+        valuation_as_of="2026-12-10T03:00:00Z", staged_at="2026-12-10T03:00:00Z", pnl_acked=True,
+    )
+    leg = outbox["events"]["pnl_snapshot"]["payload"]
+    assert "tenant_id" not in leg
+    admitted = bind_event_tenant(leg, "tenant-dev")
+
+    sub = tmp_path / "same_tenant"
+    sc, res = _r17_run(sub, snapshot=admitted, outbox=outbox)
+    _r17_assert_pass(res)
+    single = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"),
+            "--snapshot", str(sub / "after_snapshot.json"), "--state-root", str(sc["after_root"]),
+        ],
+        env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert single.returncode == 0, single.stdout + single.stderr
+
+    for name, changed in (
+        ("foreign_tenant", {**admitted, "tenant_id": "tenant-other"}),
+        ("changed_fact", {**admitted, "metrics": {**admitted["metrics"], "valuation_mark_count": 1}}),
+    ):
+        _sc, res = _r17_run(tmp_path / name, snapshot=changed, outbox=outbox)
+        assert res.returncode == 1, name + res.stdout + res.stderr
+
+
+def test_paper_ledger_replacement_continuity_rejects_contradicting_formal_sources(tmp_path):
+    """PR #8916 round-16 (3): envelope, environment, authority and symbol claims must agree."""
+    consistent = {
+        "correlation_envelope": {"tenant_id": "tenant-dev", "environment": "paper"},
+        "environment": "paper",
+        "authority_refs": {"persona_id": "persona-qh", "runtime_mode": "paper"},
+        "symbol": "2330.TWSE",
+    }
+    conflicts = {
+        "envelope_tenant": {"correlation_envelope": {"tenant_id": "tenant-other", "environment": "paper"}},
+        "envelope_environment": {"correlation_envelope": {"tenant_id": "tenant-dev", "environment": "live"}},
+        "environment": {"environment": "live"},
+        "persona": {"authority_refs": {"persona_id": "persona-cc"}},
+        "runtime_mode": {"authority_refs": {"runtime_mode": "live"}},
+        "symbol": {"symbol": "0050.TWSE"},
+    }
+    for name, patch in {"consistent": consistent, **conflicts}.items():
+        def _mutate(sc, patch=patch):
+            sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1].update(patch)
+
+        _sc, res = _r17_run(tmp_path / f"fill_{name}", mutate=_mutate)
+        if name == "consistent":
+            _r17_assert_pass(res)
+        else:
+            _r17_assert_fail(res, "history_attribution_mismatch")
+
+    times = {"valuation_as_of": "2026-12-10T03:00:00Z"}
+    for name in ("envelope_tenant", "environment", "persona"):
+        snapshot = _qh_valuation_leg("pnl_snapshot", recorded_at="2026-12-10T03:00:00Z", **times)
+        snapshot.update(tenant_id="tenant-dev", **conflicts[name])
+        _sc, res = _r17_run(tmp_path / f"checkpoint_{name}", snapshot=snapshot)
+        _r17_assert_fail(res, "history_attribution_mismatch")
+        outbox = _qh_outbox(staged_at="2026-12-10T03:00:00Z", **times)
+        outbox["events"]["drawdown_snapshot"]["payload"].update(conflicts[name])
+        _sc, res = _r17_run(tmp_path / f"outbox_{name}", outbox=outbox)
+        _r17_assert_fail(res, "ledger_pending_performance_pair_mismatch")
+
+
+def test_paper_ledger_replacement_continuity_checks_trading_pulse_governance_refs(tmp_path):
+    """PR #8916 round-16 (4): plan_ref/artifact_ref must match the binding's declared identity."""
+
+    def _declare(borrow: str | None):
+        def _mutate(sc):
+            def _gov(bid: str) -> dict:
+                return {"plan_id": f"plan-{bid}", "artifact_id": f"artifact-{bid}", "artifact_version": f"v-{bid}"}
+
+            for snapshot in (sc["before_snapshot"], sc["after_snapshot"]):
+                bindings = list(snapshot["bindings"])
+                for history in snapshot["histories"].values():
+                    bindings.extend(history["bindings"])
+                for binding in bindings:
+                    binding.update(_gov(binding["binding_id"]))
+                for row in snapshot["trading_pulse"]["data"]["runtime_rows"]:
+                    bid = row.get("runtime_binding_id") or row.get("binding_id")
+                    gov = _gov(bid)
+                    if borrow and snapshot is sc["after_snapshot"] and bid == "rb-qh-new":
+                        other = _gov("rb-cc-new")
+                        for field in (("plan_id",) if borrow == "plan_ref" else ("artifact_id", "artifact_version")):
+                            gov[field] = other[field]
+                    row["plan_ref"] = {"plan_id": gov["plan_id"]}
+                    row["artifact_ref"] = {key: gov[key] for key in ("artifact_id", "artifact_version")}
+
+        return _mutate
+
+    _sc, res = _r17_run(tmp_path / "own_refs", mutate=_declare(None))
+    _r17_assert_pass(res)
+    for borrow in ("plan_ref", "artifact_ref"):
+        _sc, res = _r17_run(tmp_path / borrow, mutate=_declare(borrow))
+        _r17_assert_fail(res, "bff_attribution_mismatch")

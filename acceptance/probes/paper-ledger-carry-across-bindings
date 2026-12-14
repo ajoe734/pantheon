@@ -151,6 +151,77 @@ def _sum_recorded_fill_costs(events):
     return recorded_costs
 
 
+def _fills_required_by_valuation(eligible, valuation_dt, recorded_dt):
+    """Eligible fills that a valuation must include.
+
+    A fill sharing the valuation second is optional only when it may also
+    postdate the record itself; one committed before the record was created
+    (or staged) is part of that valuation.
+    """
+    return [
+        it for it in eligible
+        if it[0] < valuation_dt or (recorded_dt is not None and it[0] < recorded_dt)
+    ]
+
+
+def _tenant_bound_fingerprint(payload, tenant_id):
+    """Fingerprint an outbox payload and its admitted copy on equal terms.
+
+    The telemetry owner stamps the authenticated tenant on admission, so a
+    missing top-level tenant_id is equivalent to the verified account tenant.
+    A payload claiming another tenant is left untouched and still conflicts.
+    """
+    envelope = payload.get("correlation_envelope")
+    claims = (
+        payload.get("tenant_id"),
+        envelope.get("tenant_id") if isinstance(envelope, dict) else None,
+    )
+    if tenant_id and all(
+        claim is None or (isinstance(claim, str) and claim.strip() in ("", tenant_id))
+        for claim in claims
+    ):
+        payload = {**payload, "tenant_id": tenant_id}
+    return _canonical_event_fingerprint(payload)
+
+
+def _verify_formal_source_claims(obj, identity, *, expected_persona, error_cls, error_code):
+    """Reject explicit contradictions between an event's formal source fields."""
+    meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+    for container in (obj, meta):
+        environment = container.get("environment")
+        if environment not in (None, "") and environment != "paper":
+            raise error_cls(error_code)
+        envelope = container.get("correlation_envelope")
+        if envelope is not None:
+            if not isinstance(envelope, dict):
+                raise error_cls(error_code)
+            for key, expected in (("tenant_id", identity["tenant_id"]), ("environment", "paper")):
+                if envelope.get(key) not in (None, "") and envelope[key] != expected:
+                    raise error_cls(error_code)
+        refs = container.get("authority_refs")
+        if refs is not None:
+            if not isinstance(refs, dict):
+                raise error_cls(error_code)
+            expected_refs = {
+                "persona_id": expected_persona,
+                "tenant_id": identity["tenant_id"],
+                "runtime_id": identity["runtime_id"],
+                "capital_pool_id": identity["capital_pool_id"],
+            }
+            for key, expected in expected_refs.items():
+                if expected and refs.get(key) not in (None, "") and refs[key] != expected:
+                    raise error_cls(error_code)
+            if refs.get("runtime_mode") in ("broker_sandbox", "canary", "live"):
+                raise error_cls(error_code)
+    symbols = {
+        value.strip()
+        for value in (obj.get("symbol"), meta.get("symbol"))
+        if isinstance(value, str) and value.strip()
+    }
+    if len(symbols) > 1:
+        raise error_cls(error_code)
+
+
 def _verify_ledger_reconciliation_readonly(ledger):
     if not isinstance(ledger, dict) or not isinstance(ledger.get("instrument_positions"), list):
         raise ValueError("paper_account_probe_reconciliation_mismatch")
@@ -1292,7 +1363,7 @@ def audit(snapshot, state_root, runtime_ids):
             for leg_name in ("pnl_snapshot", "drawdown_snapshot"):
                 leg_payload = pending_pair["events"][leg_name]["payload"]
                 leg_eid = leg_payload["event_id"].strip()
-                leg_fp = _canonical_event_fingerprint(leg_payload)
+                leg_fp = _tenant_bound_fingerprint(leg_payload, identity["tenant_id"])
                 if leg_eid in seen_global_event_ids:
                     owner_rid, owner_kind = seen_global_event_ids[leg_eid]
                     same_admitted_snap = (
@@ -1301,7 +1372,7 @@ def audit(snapshot, state_root, runtime_ids):
                         and leg_name == "pnl_snapshot"
                         and isinstance(hist_snaps_map.get(ids[-1]), dict)
                         and str(hist_snaps_map[ids[-1]].get("event_id") or "").strip() == leg_eid
-                        and _canonical_event_fingerprint(hist_snaps_map[ids[-1]]) == leg_fp
+                        and _tenant_bound_fingerprint(hist_snaps_map[ids[-1]], identity["tenant_id"]) == leg_fp
                     )
                     if not same_admitted_snap:
                         raise ValueError("paper_account_probe_event_id_conflict")
@@ -2045,6 +2116,13 @@ def _verify_ledger_pending_performance_pair(
             error_code=error_code,
         )
 
+        _verify_formal_source_claims(
+            payload,
+            identity,
+            expected_persona=expected_persona,
+            error_cls=error_cls,
+            error_code=error_code,
+        )
         leg_gov = _verify_binding_governance_identity_match(
             payload,
             (expected_gov_by_bid or {}).get(binding_id),
@@ -2177,7 +2255,8 @@ def _verify_ledger_pending_performance_pair(
                 if (
                     leg_name != "pnl_snapshot"
                     or snap_bid != binding_id
-                    or _canonical_event_fingerprint(snap_ev) != _canonical_event_fingerprint(payload)
+                    or _tenant_bound_fingerprint(snap_ev, identity["tenant_id"])
+                    != _tenant_bound_fingerprint(payload, identity["tenant_id"])
                 ):
                     raise error_cls(error_code)
 
@@ -2235,9 +2314,9 @@ def _verify_ledger_pending_performance_pair(
             if (it[2].get("binding_id") or it[2].get("runtime_binding_id") or "").strip() == binding_id
         ]
         global_eligible = [it for it in global_prefix_all if it[0] <= val_dt]
-        global_strictly_before = [it for it in global_eligible if it[0] < val_dt]
+        global_strictly_before = _fills_required_by_valuation(global_eligible, val_dt, staged_dt)
         local_eligible = [it for it in local_bid_all if it[0] <= val_dt]
-        local_strictly_before = [it for it in local_eligible if it[0] < val_dt]
+        local_strictly_before = _fills_required_by_valuation(local_eligible, val_dt, staged_dt)
 
         snap_cas = []
         snap_tw_date = _taiwan_date_str(val_dt)
@@ -2703,6 +2782,13 @@ def _verify_event_attribution(
             error_cls=_ContinuityFailure,
             error_code="history_attribution_mismatch",
         )
+    _verify_formal_source_claims(
+        event,
+        identity,
+        expected_persona=expected_persona,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
     _verify_binding_governance_identity_match(
         event,
         (expected_gov_by_bid or {}).get(bid),
@@ -2986,6 +3072,13 @@ def _verify_history_checkpoints_and_initial_cash(
                         if not isinstance(pval, str) or (pval.strip() and pval.strip() != expected_persona):
                             raise _ContinuityFailure("history_attribution_mismatch")
 
+            _verify_formal_source_claims(
+                snap,
+                identity,
+                expected_persona=expected_persona,
+                error_cls=_ContinuityFailure,
+                error_code="history_attribution_mismatch",
+            )
             _verify_binding_governance_identity_match(
                 snap,
                 (expected_gov_by_bid or {}).get(map_bid),
@@ -3159,9 +3252,9 @@ def _verify_history_checkpoints_and_initial_cash(
             ]
             if eval_dt is not None:
                 global_eligible = [it for it in global_prefix_all if it[0] <= eval_dt]
-                global_strictly_before = [it for it in global_eligible if it[0] < eval_dt]
+                global_strictly_before = _fills_required_by_valuation(global_eligible, eval_dt, snap_dt)
                 local_eligible = [it for it in local_bid_all if it[0] <= eval_dt]
-                local_strictly_before = [it for it in local_eligible if it[0] < eval_dt]
+                local_strictly_before = _fills_required_by_valuation(local_eligible, eval_dt, snap_dt)
             else:
                 global_eligible = global_prefix_all
                 global_strictly_before = None
@@ -6137,6 +6230,21 @@ def _verify_trading_pulse_rankings(
     return rank_missing_runtime_id, defer_unverifiable
 
 
+def _verify_bff_governance_refs(row, declared_governance):
+    """Compare trading-pulse plan_ref/artifact_ref with the binding's declared identity."""
+    for ref_key, fields in (
+        ("plan_ref", ("plan_id",)),
+        ("artifact_ref", ("artifact_id", "artifact_version")),
+    ):
+        ref = row.get(ref_key)
+        if ref is None:
+            continue
+        if not isinstance(ref, dict):
+            raise _ContinuityFailure("bff_attribution_mismatch")
+        for field in fields:
+            _check_str_field(ref, field, declared_governance.get(field))
+
+
 def _verify_bff_readbacks(
     *,
     bff_bundle,
@@ -6166,6 +6274,7 @@ def _verify_bff_readbacks(
     retired_at_dt,
     binding_effective_at_dt,
     parent_retired_at_dt=None,
+    declared_governance=None,
     pb_last_fill_out=None,
     pb_snap_at_out=None,
 ):
@@ -6293,6 +6402,8 @@ def _verify_bff_readbacks(
             row_is_predecessor = bool(is_after and row_bid in predecessor_ids)
             if not row_is_predecessor and row_bid != expected_binding_id:
                 raise _ContinuityFailure("bff_attribution_mismatch")
+            if not row_is_predecessor:
+                _verify_bff_governance_refs(row, declared_governance or {})
 
             raw_perf_ctx = row.get("performance_context")
             raw_telemetry_summary = row.get("telemetry_summary")
@@ -7709,6 +7820,10 @@ def _audit_single_replacement_account(
                 before_id_set=before_id_set,
                 expected_binding_id=before_binding["binding_id"],
                 expected_binding=before_binding,
+                declared_governance={
+                    **observed_event_gov_by_bid.get(before_binding["binding_id"], {}),
+                    **observed_gov_by_bid.get(before_binding["binding_id"], {}),
+                },
                 lineage_ids=before_ids,
                 initial_cash=after_history["initial_cash"],
                 known_events=sorted_pre_retire,
@@ -7745,6 +7860,10 @@ def _audit_single_replacement_account(
             before_id_set=after_predecessor_id_set,
             expected_binding_id=after_binding["binding_id"],
             expected_binding=after_binding,
+            declared_governance={
+                **observed_event_gov_by_bid.get(after_binding["binding_id"], {}),
+                **observed_gov_by_bid.get(after_binding["binding_id"], {}),
+            },
             lineage_ids=after_ids,
             initial_cash=after_history["initial_cash"],
             known_events=sorted_after,
@@ -7807,6 +7926,12 @@ def _canonical_event_fingerprint(event):
     return json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _history_tenant_id(history):
+    paper_account = history.get("paper_account") if isinstance(history, dict) else None
+    tenant_id = paper_account.get("tenant_id") if isinstance(paper_account, dict) else None
+    return tenant_id.strip() if isinstance(tenant_id, str) else ""
+
+
 def _verify_cross_account_event_id_uniqueness(
     cleaned_runtime_ids,
     before_snapshot,
@@ -7860,6 +7985,7 @@ def _verify_cross_account_event_id_uniqueness(
                         bid = str(ca_row.get("binding_id") or ca_row.get("runtime_binding_id") or "").strip()
                         entries.append((eid.strip(), "paper_corporate_action_adjusted", bid, ca_row))
 
+            tenant_id = _history_tenant_id(history)
             for cleaned_eid, kind, bid, payload in entries:
                 snap_owners = seen_in_snapshot.setdefault(cleaned_eid, [])
                 if snap_owners:
@@ -7867,7 +7993,7 @@ def _verify_cross_account_event_id_uniqueness(
                     conflicted_rids.add(runtime_id)
                 snap_owners.append(runtime_id)
                 try:
-                    fp = _canonical_event_fingerprint(payload)
+                    fp = _tenant_bound_fingerprint(payload, tenant_id)
                 except (TypeError, ValueError):
                     conflicted_rids.add(runtime_id)
                     continue
@@ -7943,6 +8069,8 @@ def _verify_cross_account_event_id_uniqueness(
                         pending_registry[cleaned_eid] = pend_record
 
             raw_pair = ledger.get("pending_performance_pair")
+            histories = snap_obj.get("histories")
+            tenant_id = _history_tenant_id(histories.get(runtime_id) if isinstance(histories, dict) else None)
             if isinstance(raw_pair, dict) and isinstance(raw_pair.get("events"), dict):
                 pair_bid = str(raw_pair.get("binding_id") or binding.get("binding_id") or "").strip()
                 for leg_name in ("pnl_snapshot", "drawdown_snapshot"):
@@ -7967,7 +8095,7 @@ def _verify_cross_account_event_id_uniqueness(
                     snap_owners.append(runtime_id)
 
                     try:
-                        fp = _canonical_event_fingerprint(payload)
+                        fp = _tenant_bound_fingerprint(payload, tenant_id)
                     except (TypeError, ValueError):
                         conflicted_rids.add(runtime_id)
                         continue
