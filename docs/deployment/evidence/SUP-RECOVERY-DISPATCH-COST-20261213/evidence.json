@@ -5,17 +5,17 @@
   "reviewer": "Codex",
   "root_cause_class": "RC4 WP4.3 supervisor recovery (#8878 follow-up)",
   "scope_note": "P1 ONLY per operator 2026-12-13T07:16:53Z amendment withdrawing all P2 idle/maintenance/cadence/pruning/scheduler/delivery-health changes (AC3 and idle parts of AC1/AC5). Also fixed undefined verified_parents/log_parent_abs kwargs in common._validated_activity_rotation_resolution_row.",
-  "source_base": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+  "source_base": "79a427dad1173c6c066e3f94889df9c1f8825ae0",
   "profiled_versions": {
     "before_commit": "4fa8f82017d513bcd8bad25dbf9927492db32639",
     "after_commit": "339143e83f38466eacaecfd5aace7a50b82f0a84",
-    "note": "All 6 production/test source blobs at after_commit matched the prior PR head; follow-up commits 48d03d0584dbf897740d3767a757fa095b55b803 (inconsistent queue row exclusion), 5d9e21efe80026401fcfc436fc5b6b5d2ea25b00 (guarded active-worker reattach and locked worker_recovery.replacement_generation matching), and 90436fb6a0c608d18aaf004e338d93e8c469ab3d (reserved-phase queue-attempt binding, prepared workspace-lease restoration/revalidation, and reassigned pre-bound worker_run_id pre-deliver rejection) add zero new locks, syncs, or writes on valid recovery paths, and the final commit updates evidence.json only."
+    "note": "All 6 production/test source blobs at after_commit matched the prior PR head; follow-up commits 48d03d0584dbf897740d3767a757fa095b55b803 (inconsistent queue row exclusion), 5d9e21efe80026401fcfc436fc5b6b5d2ea25b00 (guarded active-worker reattach and locked worker_recovery.replacement_generation matching), 90436fb6a0c608d18aaf004e338d93e8c469ab3d (reserved-phase queue-attempt binding, prepared workspace-lease restoration/revalidation, and reassigned pre-bound worker_run_id pre-deliver rejection), and 879fa7e72549d9a9da36b07ef0fcb0225ffa0d7c (normalized logical actor and role agreement across pre-delivery, materialization/backfill, and batch start) add zero new locks, syncs, or writes on valid recovery paths, and the final commit updates evidence.json only."
   },
   "tested_source_blobs": {
-    ".orchestrator/supervisor.py": "af3307e2e8d51f7eb41f5c38ae2b4961a14a64fe",
-    ".orchestrator/test_supervisor.py": "a37ed2917ae493a13b04fd6cba7663624ceb727c",
-    "scripts/ai_status.py": "d708d3425da0628eb71b047642e9d4694da0c926",
-    "scripts/test_ai_status.py": "4c6c6704ce1933fb53873592bf8abb293c31afae",
+    ".orchestrator/supervisor.py": "f5a078d644d619106eb46704696cbe0eb39c019e",
+    ".orchestrator/test_supervisor.py": "e811e75cd9887d7bc605b9f7fb2e74ca1b2e05b5",
+    "scripts/ai_status.py": "952714994e1b088164f4e6b625266502e2cbf1f2",
+    "scripts/test_ai_status.py": "d67e90d91baea4f91d45424d8ade328791f22794",
     ".orchestrator/common.py": "790c73f98193c8a599301a530ffdf53e6e9d6672",
     ".orchestrator/test_common.py": "6fe65b5aacac858fd43bef84712e8df9066964ca"
   },
@@ -35,7 +35,8 @@
     "After materialized reviewer recovery, _materialized_recovery_allows_successor_dispatch routes same-generation review_ready_dispatch with pending review_decision_intent through _materialized_recovery_allows_review_decision_intent_replay_dispatch (and _retained_recovery_predecessor_released(allow_superseded=True) for reviewer receipts only), verifying review_decision_intent_replay_eligible, presence-gated intent['binding'] agreement (supporting _validated_pr_binding without evidence_manifest), matching event_key/embedded task/replay nonce, no live/unsettled workers or active competing queue rows, and final locked start_worker_for_request revalidation, while blocking ordinary stale same-head handoffs and mismatched intents. Additionally, _match_worker_recovery_backfill_candidate._worker_matches admits minimal running replacement workers with omitted/None lease_expires_at (failing closed on blank/malformed/expired leases), and _is_historical_materialized_recovery_pointer allows well-formed prior-generation materialized pointers (absent receipt, no runtime receipt) in supervisor launch/status sync and ai_status batch authority checks, fixing both SharedQuotaConfigTests CI failures.",
     "Unlaunched recovery queue rows that fail _validate_queue_launch_binding are excluded from duplicate/capacity and endpoint accounting (_queue_event_is_recovery_related, _is_proven_inconsistent_recovery_queue_event, _proven_inconsistent_recovery_queue_rows, and _runtime_state_without_queue_event_ids across queued_account_counts, queued_execution_resource_counts, outstanding_delivery_indexes, agent_dispatch_loads, evaluate_queued_delivery_admission, dispatch_ready_tasks, reserve_dispatch_plan with a before_queue_ids insertion guard, _worker_recovery_candidate_has_capacity, explain_dispatch_for_task, and reconcile_unavailable_assignments) without weakening launch checks, misclassifying synthetic non-recovery rows on minimal fixtures, or altering inter-task FIFO between valid tasks.",
     "process_queue active-worker reattachment now goes through _active_worker_for_queue_reattach: queued records require single-worker initial crash adoption (_queue_record_allows_initial_queued_crash_adoption, rejecting any _reset_queue_record_for_redispatch requeued/retry rows), started/waiting_approval records reject requeue_reason/requeued_at and run_id/lease_owner mismatches, and task/generation/lease/validated_queue_intent_binding/validated_worker_nested_bindings/review_decision_intent/canonical receipt checks all pass before reattaching, while failed reattachment skips duplicate launch so revoked rows cannot silently re-adopt old workers while TASK-B progresses; genuinely new launches clear stale requeue_reason/requeued_at (start_worker_for_request, process_queue, _recover_runtime_phase_reservation). Under canonical_task_state_lock_file, _worker_recovery_pointer_matches_replacement_generation validates task.worker_recovery.replacement_generation across _commit_worker_recovery_materializations, _mark_worker_recovery_materialized_locked, _rearm_worker_recovery_receipt_locked, and reconcile_pending_worker_recoveries so conflicting pointers skip only the affected item without overwriting it.",
-    "_persist_runtime_phase_launch_intent binds reserved-phase launches to queue_attempt_binding via _runtime_launch_queue_attempt_binding (with monotonic redispatch_generation incremented in _reset_queue_record_for_redispatch to catch same-second double resets) and validates/persists prepared workspace_lease metadata via _validated_prepared_workspace_lease. Under _recover_runtime_phase_reservation's second runtime lock, intervening queue resets (including pre-existing intents via requeued_at >= prepared_at fallback) set obsolete_reason=queue_revoked_for_redispatch (failing closed while the old worker is live and reconciling via runtime_phase_launch_reservation_reconciled on exit while preserving genuine retries and fresh adoption), and adoption revalidates workspace_lease via _validated_prepared_workspace_lease and _existing_workspace_lease_matches_prepared (status_root, repository_id, non-symlink dir path, isolated_worktree overlap) to restore the missing worktree lease atomically without weakening scripts/ai_status.py or overwriting competing/malformed leases. _validate_queue_launch_binding also rejects any non-empty replacement.worker_run_id on reassigned receipts before adapter.deliver (including start_worker_for_request's final canonical_task_state_lock_file reread)."
+    "_persist_runtime_phase_launch_intent binds reserved-phase launches to queue_attempt_binding via _runtime_launch_queue_attempt_binding (with monotonic redispatch_generation incremented in _reset_queue_record_for_redispatch to catch same-second double resets) and validates/persists prepared workspace_lease metadata via _validated_prepared_workspace_lease. Under _recover_runtime_phase_reservation's second runtime lock, intervening queue resets (including pre-existing intents via requeued_at >= prepared_at fallback) set obsolete_reason=queue_revoked_for_redispatch (failing closed while the old worker is live and reconciling via runtime_phase_launch_reservation_reconciled on exit while preserving genuine retries and fresh adoption), and adoption revalidates workspace_lease via _validated_prepared_workspace_lease and _existing_workspace_lease_matches_prepared (status_root, repository_id, non-symlink dir path, isolated_worktree overlap) to restore the missing worktree lease atomically without weakening scripts/ai_status.py or overwriting competing/malformed leases. _validate_queue_launch_binding also rejects any non-empty replacement.worker_run_id on reassigned receipts before adapter.deliver (including start_worker_for_request's final canonical_task_state_lock_file reread).",
+    "Enforced config-aware normalized logical actor and role agreement for current-generation recovery replacements and dispatch events across pre-delivery, adoption, materialization/backfill, and batch start: _normalized_logical_actor, _dispatch_reason_role, _validated_event_logical_actor, _validated_worker_logical_actor, and _validated_recovery_replacement_actor_and_role in supervisor.py (wired into _validate_queue_launch_binding, build_request, start_worker_for_request pre-lock and final canonical_task_state_lock_file reread, _active_worker_for_queue_reattach, _recover_runtime_phase_reservation, _mark_worker_recovery_materialized_locked, _commit_worker_recovery_materializations, reserve_worker_recovery_replacement, _match_worker_recovery_backfill_candidate, reconcile_pending_worker_recoveries, prepare_dispatched_task_status_mutation, _collect_pending_dispatched_task_starts, and _materialized_recovery_allows_successor_dispatch) plus _normalize_logical_actor_for_config and _validate_supervisor_dispatch_batch_authority in scripts/ai_status.py reject conflicting intent.metadata.logical_agent_id, replacement.agent/role/owner/reviewer, recovery_role, worker logical_agent_id/agent_id, and queue target fields while preserving valid physical slot mappings (codex1_1..codex2_4), historical prior-generation materialized receipts, and legitimate same-generation successor roles."
   ],
   "fixture": {
     "description": "Fresh isolated paired profile on origin/dev (4fa8f82017d5) vs fixed P1 code (339143e83f38) using synthetic /var/tmp copies (zero live data touched), instrumenting both common.stable_sidecar_lock and runtime_state.stable_sidecar_lock entries (exclusive, shared, and re-entrant task_state checks across 5000 terminal_facts) plus real refresh_derived_status_views and in-process ai_status.main recover.",
@@ -56,125 +57,947 @@
   "paired_profile": {
     "restore0": {
       "before": {
-        "wall_s": 3.102, "cpu_s": 3.018, "launched": 0, "outbox_clear_elapsed_s": [], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"runtime_admission": [55, 1.232, 0.196], "task_state": [7, 0.42, 0.202]},
+        "wall_s": 3.102,
+        "cpu_s": 3.018,
+        "launched": 0,
+        "outbox_clear_elapsed_s": [],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "runtime_admission": [
+            55,
+            1.232,
+            0.196
+          ],
+          "task_state": [
+            7,
+            0.42,
+            0.202
+          ]
+        },
         "ops": {},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.792, 0.792], "finalize_runtime_cycle": [1, 0.196, 0.196], "poll_workers_before_plan_reserved": [1, 0.586, 0.586], "process_queue_reserved": [1, 0.277, 0.277]}
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.792,
+            0.792
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.196,
+            0.196
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.586,
+            0.586
+          ],
+          "process_queue_reserved": [
+            1,
+            0.277,
+            0.277
+          ]
+        }
       },
       "after": {
-        "wall_s": 3.082, "cpu_s": 2.991, "launched": 0, "outbox_clear_elapsed_s": [], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"runtime_admission": [55, 1.213, 0.199], "task_state": [7, 0.412, 0.194]},
+        "wall_s": 3.082,
+        "cpu_s": 2.991,
+        "launched": 0,
+        "outbox_clear_elapsed_s": [],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "runtime_admission": [
+            55,
+            1.213,
+            0.199
+          ],
+          "task_state": [
+            7,
+            0.412,
+            0.194
+          ]
+        },
         "ops": {},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.8, 0.8], "finalize_runtime_cycle": [1, 0.2, 0.2], "poll_workers_before_plan_reserved": [1, 0.612, 0.612], "process_queue_reserved": [1, 0.266, 0.266]}
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.8,
+            0.8
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.2,
+            0.2
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.612,
+            0.612
+          ],
+          "process_queue_reserved": [
+            1,
+            0.266,
+            0.266
+          ]
+        }
       }
     },
     "restore1_in_progress": {
       "before": {
-        "wall_s": 8.183, "cpu_s": 8.021, "launched": 1, "outbox_clear_elapsed_s": [6.653], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"activity_audit": [10, 2.24, 2.207], "runtime_admission": [73, 6.56, 3.642], "task_state": [5017, 6.116, 3.641]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 1.223, 1.223], "_recent_activity_sources_unlocked": [1, 1.918, 1.918], "ai_status_save_state": [1, 0.215, 0.215], "refresh_derived_status_views": [1, 1.291, 1.291], "sync_status_pipeline": [1, 3.644, 3.644], "write_status": [1, 0.357, 0.357]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.625, 0.625], "finalize_runtime_cycle": [1, 0.176, 0.176], "poll_workers_before_plan_reserved": [1, 0.477, 0.477], "process_queue_reserved": [2, 5.506, 5.253]}
+        "wall_s": 8.183,
+        "cpu_s": 8.021,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          6.653
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            10,
+            2.24,
+            2.207
+          ],
+          "runtime_admission": [
+            73,
+            6.56,
+            3.642
+          ],
+          "task_state": [
+            5017,
+            6.116,
+            3.641
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            1.223,
+            1.223
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            1.918,
+            1.918
+          ],
+          "ai_status_save_state": [
+            1,
+            0.215,
+            0.215
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.291,
+            1.291
+          ],
+          "sync_status_pipeline": [
+            1,
+            3.644,
+            3.644
+          ],
+          "write_status": [
+            1,
+            0.357,
+            0.357
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.625,
+            0.625
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.176,
+            0.176
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.477,
+            0.477
+          ],
+          "process_queue_reserved": [
+            2,
+            5.506,
+            5.253
+          ]
+        }
       },
       "after": {
-        "wall_s": 7.307, "cpu_s": 7.138, "launched": 1, "outbox_clear_elapsed_s": [6.096], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"activity_audit": [10, 1.222, 1.189], "runtime_admission": [75, 4.211, 1.334], "task_state": [5017, 3.916, 1.333]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 0.691, 0.691], "_recent_activity_sources_unlocked": [1, 0.828, 0.828], "ai_status_save_state": [1, 0.289, 0.289], "refresh_derived_status_views": [1, 1.396, 1.396], "sync_status_pipeline": [1, 2.757, 2.757], "write_status": [1, 0.335, 0.335]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.625, 0.625], "finalize_runtime_cycle": [1, 0.181, 0.181], "poll_workers_before_plan_reserved": [1, 0.49, 0.49], "process_queue_reserved": [2, 1.561, 1.344], "sync_worker_recovery_projection_batch": [1, 3.013, 3.013]}
+        "wall_s": 7.307,
+        "cpu_s": 7.138,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          6.096
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            10,
+            1.222,
+            1.189
+          ],
+          "runtime_admission": [
+            75,
+            4.211,
+            1.334
+          ],
+          "task_state": [
+            5017,
+            3.916,
+            1.333
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.691,
+            0.691
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.828,
+            0.828
+          ],
+          "ai_status_save_state": [
+            1,
+            0.289,
+            0.289
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.396,
+            1.396
+          ],
+          "sync_status_pipeline": [
+            1,
+            2.757,
+            2.757
+          ],
+          "write_status": [
+            1,
+            0.335,
+            0.335
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.625,
+            0.625
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.181,
+            0.181
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.49,
+            0.49
+          ],
+          "process_queue_reserved": [
+            2,
+            1.561,
+            1.344
+          ],
+          "sync_worker_recovery_projection_batch": [
+            1,
+            3.013,
+            3.013
+          ]
+        }
       }
     },
     "restore3_in_progress": {
       "before": {
-        "wall_s": 19.595, "cpu_s": 19.172, "launched": 3, "outbox_clear_elapsed_s": [7.543, 12.669, 17.94], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"activity_audit": [30, 6.632, 2.219], "runtime_admission": [107, 16.599, 3.654], "task_state": [15037, 17.361, 3.654]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [3, 3.665, 1.248], "_recent_activity_sources_unlocked": [3, 5.614, 1.919], "ai_status_save_state": [3, 0.694, 0.265], "refresh_derived_status_views": [3, 3.89, 1.327], "sync_status_pipeline": [3, 10.803, 3.656], "write_status": [3, 1.005, 0.339]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.696, 0.696], "finalize_runtime_cycle": [1, 0.239, 0.239], "poll_workers_before_plan_reserved": [1, 0.986, 0.986], "process_queue_reserved": [4, 15.913, 5.283]}
+        "wall_s": 19.595,
+        "cpu_s": 19.172,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          7.543,
+          12.669,
+          17.94
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            30,
+            6.632,
+            2.219
+          ],
+          "runtime_admission": [
+            107,
+            16.599,
+            3.654
+          ],
+          "task_state": [
+            15037,
+            17.361,
+            3.654
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            3,
+            3.665,
+            1.248
+          ],
+          "_recent_activity_sources_unlocked": [
+            3,
+            5.614,
+            1.919
+          ],
+          "ai_status_save_state": [
+            3,
+            0.694,
+            0.265
+          ],
+          "refresh_derived_status_views": [
+            3,
+            3.89,
+            1.327
+          ],
+          "sync_status_pipeline": [
+            3,
+            10.803,
+            3.656
+          ],
+          "write_status": [
+            3,
+            1.005,
+            0.339
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.696,
+            0.696
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.239,
+            0.239
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.986,
+            0.986
+          ],
+          "process_queue_reserved": [
+            4,
+            15.913,
+            5.283
+          ]
+        }
       },
       "after": {
-        "wall_s": 10.921, "cpu_s": 10.577, "launched": 3, "outbox_clear_elapsed_s": [9.601], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"activity_audit": [16, 1.2, 1.142], "runtime_admission": [111, 7.208, 1.283], "task_state": [5025, 5.251, 1.282]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 0.716, 0.716], "_recent_activity_sources_unlocked": [1, 0.843, 0.843], "ai_status_save_state": [1, 0.223, 0.223], "refresh_derived_status_views": [1, 1.283, 1.283], "sync_status_pipeline": [1, 2.593, 2.593], "write_status": [3, 1.001, 0.345]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.689, 0.689], "finalize_runtime_cycle": [1, 0.222, 0.222], "poll_workers_before_plan_reserved": [1, 0.992, 0.992], "process_queue_reserved": [4, 4.428, 1.406], "sync_worker_recovery_projection_batch": [1, 2.833, 2.833]}
+        "wall_s": 10.921,
+        "cpu_s": 10.577,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          9.601
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            16,
+            1.2,
+            1.142
+          ],
+          "runtime_admission": [
+            111,
+            7.208,
+            1.283
+          ],
+          "task_state": [
+            5025,
+            5.251,
+            1.282
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.716,
+            0.716
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.843,
+            0.843
+          ],
+          "ai_status_save_state": [
+            1,
+            0.223,
+            0.223
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.283,
+            1.283
+          ],
+          "sync_status_pipeline": [
+            1,
+            2.593,
+            2.593
+          ],
+          "write_status": [
+            3,
+            1.001,
+            0.345
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.689,
+            0.689
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.222,
+            0.222
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.992,
+            0.992
+          ],
+          "process_queue_reserved": [
+            4,
+            4.428,
+            1.406
+          ],
+          "sync_worker_recovery_projection_batch": [
+            1,
+            2.833,
+            2.833
+          ]
+        }
       }
     },
     "restore1_todo": {
       "before": {
-        "wall_s": 10.327, "cpu_s": 10.138, "launched": 1, "outbox_clear_elapsed_s": [6.673, 8.878], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 1,
-        "locks": {"activity_audit": [18, 2.597, 2.316], "runtime_admission": [74, 7.185, 3.708], "task_state": [10023, 7.991, 3.708]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 1.31, 1.31], "_recent_activity_sources_unlocked": [1, 2.017, 2.017], "ai_status_save_state": [3, 0.661, 0.228], "refresh_derived_status_views": [2, 2.489, 1.26], "sync_dispatched_task_status_batch_nonempty": [1, 2.019, 2.019], "sync_status_pipeline": [1, 3.71, 3.71], "write_status": [1, 0.306, 0.306]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.627, 0.627], "finalize_runtime_cycle": [1, 0.183, 0.183], "poll_workers_before_plan_reserved": [1, 0.478, 0.478], "process_queue_reserved": [2, 7.686, 7.432]}
+        "wall_s": 10.327,
+        "cpu_s": 10.138,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          6.673,
+          8.878
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 1,
+        "locks": {
+          "activity_audit": [
+            18,
+            2.597,
+            2.316
+          ],
+          "runtime_admission": [
+            74,
+            7.185,
+            3.708
+          ],
+          "task_state": [
+            10023,
+            7.991,
+            3.708
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            1.31,
+            1.31
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            2.017,
+            2.017
+          ],
+          "ai_status_save_state": [
+            3,
+            0.661,
+            0.228
+          ],
+          "refresh_derived_status_views": [
+            2,
+            2.489,
+            1.26
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            1,
+            2.019,
+            2.019
+          ],
+          "sync_status_pipeline": [
+            1,
+            3.71,
+            3.71
+          ],
+          "write_status": [
+            1,
+            0.306,
+            0.306
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.627,
+            0.627
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.183,
+            0.183
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.478,
+            0.478
+          ],
+          "process_queue_reserved": [
+            2,
+            7.686,
+            7.432
+          ]
+        }
       },
       "after": {
-        "wall_s": 7.687, "cpu_s": 7.499, "launched": 1, "outbox_clear_elapsed_s": [6.477], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 1,
-        "locks": {"activity_audit": [14, 1.434, 1.164], "runtime_admission": [75, 4.731, 1.816], "task_state": [5017, 4.254, 1.805]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 0.721, 0.721], "_recent_activity_sources_unlocked": [1, 0.86, 0.86], "ai_status_save_state": [3, 0.681, 0.231], "refresh_derived_status_views": [1, 1.288, 1.288], "sync_dispatched_task_status_batch_nonempty": [1, 3.273, 3.273], "write_status": [1, 0.334, 0.334]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.62, 0.62], "finalize_runtime_cycle": [1, 0.179, 0.179], "poll_workers_before_plan_reserved": [1, 0.476, 0.476], "process_queue_reserved": [2, 1.584, 1.349], "sync_dispatched_task_status_batch_delivery": [1, 3.392, 3.392]}
+        "wall_s": 7.687,
+        "cpu_s": 7.499,
+        "launched": 1,
+        "outbox_clear_elapsed_s": [
+          6.477
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 1,
+        "locks": {
+          "activity_audit": [
+            14,
+            1.434,
+            1.164
+          ],
+          "runtime_admission": [
+            75,
+            4.731,
+            1.816
+          ],
+          "task_state": [
+            5017,
+            4.254,
+            1.805
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.721,
+            0.721
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.86,
+            0.86
+          ],
+          "ai_status_save_state": [
+            3,
+            0.681,
+            0.231
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.288,
+            1.288
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            1,
+            3.273,
+            3.273
+          ],
+          "write_status": [
+            1,
+            0.334,
+            0.334
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.62,
+            0.62
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.179,
+            0.179
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.476,
+            0.476
+          ],
+          "process_queue_reserved": [
+            2,
+            1.584,
+            1.349
+          ],
+          "sync_dispatched_task_status_batch_delivery": [
+            1,
+            3.392,
+            3.392
+          ]
+        }
       }
     },
     "restore3_todo": {
       "before": {
-        "wall_s": 27.049, "cpu_s": 26.629, "launched": 3, "outbox_clear_elapsed_s": [7.388, 9.608, 14.866, 17.301, 22.789, 25.345], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 3,
-        "locks": {"activity_audit": [54, 7.597, 2.284], "runtime_admission": [110, 18.935, 3.694], "task_state": [30055, 23.701, 3.693]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [3, 3.744, 1.272], "_recent_activity_sources_unlocked": [3, 5.821, 1.978], "ai_status_save_state": [9, 2.061, 0.269], "refresh_derived_status_views": [6, 7.926, 1.441], "sync_dispatched_task_status_batch_nonempty": [3, 6.519, 2.361], "sync_status_pipeline": [3, 11.04, 3.696], "write_status": [3, 1.022, 0.384]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.736, 0.736], "finalize_runtime_cycle": [1, 0.251, 0.251], "poll_workers_before_plan_reserved": [1, 0.95, 0.95], "process_queue_reserved": [4, 23.353, 8.044]}
+        "wall_s": 27.049,
+        "cpu_s": 26.629,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          7.388,
+          9.608,
+          14.866,
+          17.301,
+          22.789,
+          25.345
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 3,
+        "locks": {
+          "activity_audit": [
+            54,
+            7.597,
+            2.284
+          ],
+          "runtime_admission": [
+            110,
+            18.935,
+            3.694
+          ],
+          "task_state": [
+            30055,
+            23.701,
+            3.693
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            3,
+            3.744,
+            1.272
+          ],
+          "_recent_activity_sources_unlocked": [
+            3,
+            5.821,
+            1.978
+          ],
+          "ai_status_save_state": [
+            9,
+            2.061,
+            0.269
+          ],
+          "refresh_derived_status_views": [
+            6,
+            7.926,
+            1.441
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            3,
+            6.519,
+            2.361
+          ],
+          "sync_status_pipeline": [
+            3,
+            11.04,
+            3.696
+          ],
+          "write_status": [
+            3,
+            1.022,
+            0.384
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.736,
+            0.736
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.251,
+            0.251
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            0.95,
+            0.95
+          ],
+          "process_queue_reserved": [
+            4,
+            23.353,
+            8.044
+          ]
+        }
       },
       "after": {
-        "wall_s": 11.794, "cpu_s": 11.51, "launched": 3, "outbox_clear_elapsed_s": [10.508], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 1,
-        "locks": {"activity_audit": [20, 1.504, 1.222], "runtime_admission": [111, 7.861, 1.88], "task_state": [5025, 5.974, 1.869]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 0.804, 0.804], "_recent_activity_sources_unlocked": [1, 0.936, 0.936], "ai_status_save_state": [3, 0.668, 0.238], "refresh_derived_status_views": [1, 1.353, 1.353], "sync_dispatched_task_status_batch_nonempty": [1, 3.397, 3.397], "write_status": [3, 1.051, 0.394]},
-        "key_phases": {"apply_post_dispatch_maintenance": [1, 0.665, 0.665], "finalize_runtime_cycle": [1, 0.217, 0.217], "poll_workers_before_plan_reserved": [1, 1.029, 1.029], "process_queue_reserved": [4, 4.59, 1.472], "sync_dispatched_task_status_batch_delivery": [1, 3.515, 3.515]}
+        "wall_s": 11.794,
+        "cpu_s": 11.51,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          10.508
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 1,
+        "locks": {
+          "activity_audit": [
+            20,
+            1.504,
+            1.222
+          ],
+          "runtime_admission": [
+            111,
+            7.861,
+            1.88
+          ],
+          "task_state": [
+            5025,
+            5.974,
+            1.869
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.804,
+            0.804
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.936,
+            0.936
+          ],
+          "ai_status_save_state": [
+            3,
+            0.668,
+            0.238
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.353,
+            1.353
+          ],
+          "sync_dispatched_task_status_batch_nonempty": [
+            1,
+            3.397,
+            3.397
+          ],
+          "write_status": [
+            3,
+            1.051,
+            0.394
+          ]
+        },
+        "key_phases": {
+          "apply_post_dispatch_maintenance": [
+            1,
+            0.665,
+            0.665
+          ],
+          "finalize_runtime_cycle": [
+            1,
+            0.217,
+            0.217
+          ],
+          "poll_workers_before_plan_reserved": [
+            1,
+            1.029,
+            1.029
+          ],
+          "process_queue_reserved": [
+            4,
+            4.59,
+            1.472
+          ],
+          "sync_dispatched_task_status_batch_delivery": [
+            1,
+            3.515,
+            3.515
+          ]
+        }
       }
     },
     "reconcile3_backfill": {
       "before": {
-        "wall_s": 14.589, "cpu_s": 14.482, "launched": 3, "outbox_clear_elapsed_s": [5.494, 9.962, 14.463], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"activity_audit": [21, 7.006, 2.561], "runtime_admission": [4, 11.953, 4.714], "task_state": [15021, 18.022, 4.714]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [3, 3.638, 1.246], "_recent_activity_sources_unlocked": [3, 5.824, 2.071], "ai_status_save_state": [3, 0.841, 0.354], "refresh_derived_status_views": [3, 4.589, 2.024], "sync_status_pipeline": [3, 11.95, 4.716], "write_status": [3, 1.005, 0.343]},
+        "wall_s": 14.589,
+        "cpu_s": 14.482,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          5.494,
+          9.962,
+          14.463
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            21,
+            7.006,
+            2.561
+          ],
+          "runtime_admission": [
+            4,
+            11.953,
+            4.714
+          ],
+          "task_state": [
+            15021,
+            18.022,
+            4.714
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            3,
+            3.638,
+            1.246
+          ],
+          "_recent_activity_sources_unlocked": [
+            3,
+            5.824,
+            2.071
+          ],
+          "ai_status_save_state": [
+            3,
+            0.841,
+            0.354
+          ],
+          "refresh_derived_status_views": [
+            3,
+            4.589,
+            2.024
+          ],
+          "sync_status_pipeline": [
+            3,
+            11.95,
+            4.716
+          ],
+          "write_status": [
+            3,
+            1.005,
+            0.343
+          ]
+        },
         "key_phases": {}
       },
       "after": {
-        "wall_s": 3.464, "cpu_s": 3.429, "launched": 3, "outbox_clear_elapsed_s": [3.329], "outbox_pending_at_end": false, "batch_status_syncs_nonempty": 0,
-        "locks": {"activity_audit": [7, 1.128, 1.11], "runtime_admission": [2, 1.272, 1.263], "task_state": [5007, 2.982, 1.262]},
-        "ops": {"_load_activity_rotation_lineage_unlocked": [1, 0.687, 0.687], "_recent_activity_sources_unlocked": [1, 0.812, 0.812], "ai_status_save_state": [1, 0.22, 0.22], "refresh_derived_status_views": [1, 1.242, 1.242], "sync_status_pipeline": [1, 2.531, 2.531], "write_status": [1, 0.338, 0.338]},
+        "wall_s": 3.464,
+        "cpu_s": 3.429,
+        "launched": 3,
+        "outbox_clear_elapsed_s": [
+          3.329
+        ],
+        "outbox_pending_at_end": false,
+        "batch_status_syncs_nonempty": 0,
+        "locks": {
+          "activity_audit": [
+            7,
+            1.128,
+            1.11
+          ],
+          "runtime_admission": [
+            2,
+            1.272,
+            1.263
+          ],
+          "task_state": [
+            5007,
+            2.982,
+            1.262
+          ]
+        },
+        "ops": {
+          "_load_activity_rotation_lineage_unlocked": [
+            1,
+            0.687,
+            0.687
+          ],
+          "_recent_activity_sources_unlocked": [
+            1,
+            0.812,
+            0.812
+          ],
+          "ai_status_save_state": [
+            1,
+            0.22,
+            0.22
+          ],
+          "refresh_derived_status_views": [
+            1,
+            1.242,
+            1.242
+          ],
+          "sync_status_pipeline": [
+            1,
+            2.531,
+            2.531
+          ],
+          "write_status": [
+            1,
+            0.338,
+            0.338
+          ]
+        },
         "key_phases": {}
       }
     }
   },
   "regression_coverage": [
-    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 47 P1 tests): 3-worker in_progress/todo coalescing & fallback; CAS/race rejections (including full-cycle crash-restart raced queue reset + fail-closed failed-worker check + retry-lineage repair + replay, gen3 raced queue reset before materialization + fresh queued crash adoption positive control, gen3 conflicting pointer replacement_generation race skipping only TASK-A + pointer repair + replay, reserved-phase crash before/after launch_receipt with intervening queue reset failing closed while old worker live + reconciling on exit + genuine retry positive control + same-second double reset negative control, prepared workspace_lease atomic restoration after/before launch_receipt with zero active-worktree-lease errors + competing lease non-overwrite & repair + 4 tampered negatives, and conflicting pre-bound replacement.worker_run_id on reassigned receipt rejected before adapter.deliver and across final-lock reread race + repair + replay, all with independent TASK-B progress); obsolete exact-token launch_receipt reconciliation preserving competing winner & unresolved live evidence while unblocking B; inconclusive /proc/<pid>/stat OSError fail-closed reread + dead-PID/PID-reuse controls; launch_receipt adoption second-lock persisted worker row validation; gen-3 recovery current-receipt/retry-lineage enforcement; paired same-generation successor lifecycle tests after materialized owner/reviewer recovery; post-start g3 todo -> in_progress 5-cycle retry -> review -> review_approved paired retained/evicted finalize progressions + 12 direct/multi-cycle negative bypass rejections with independent TASK-B progress; worker history rollover survival (max_worker_history=1 and 200); paired review/finalize successor retry eviction survival; failed waiting_approval-disappeared replacement/successor redispatch; missing_handoff -> blocked -> same-generation reopen review_requeue_intent -> fresh handoff -> review -> paired retained/evicted finalize progressions + 28 requeue negatives + 15 finalize negatives with independent TASK-B progress; same-role fresh review_ready_dispatch after trimmed reviewer recovery + evicted/retained stale & duplicate negatives with independent TASK-B progress; role_changed reopen retained predecessor conflict validation & independent TASK-B progress; lost reviewer lease exact review_decision_intent replay after materialized reviewer recovery (direct replacement & later fresh PR handoff H2, approve/reopen, minimal _validated_pr_binding, evicted rep_record/rep_worker, replay retry, plus no-receipt/live-lease/competing-row/10-mutator/ordinary-stale-handoff/3-final-lock-race negatives & independent TASK-B); queued crash-adoption omitted/None vs blank/malformed/expired lease_expires_at & historical materialized pointer compatibility/negatives; inter-task FIFO preservation (max_dispatches_per_tick=1 and 4) + narrowed same-second duplicate tie-breaker; inconsistent recovery queue row exclusion (earlier invalid duplicate + valid receipt on 1 and 4 slots, single invalid intent.metadata.queue_event_id with pre-queued and unqueued same-agent TASK-B, repair/retirement, valid FIFO, and already-started controls); malformed task_generation isolation; backfill & 0-restored no-op.",
+    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 50 P1 tests): 3-worker in_progress/todo coalescing & fallback; CAS/race rejections (including full-cycle crash-restart raced queue reset + fail-closed failed-worker check + retry-lineage repair + replay, gen3 raced queue reset before materialization + fresh queued crash adoption positive control, gen3 conflicting pointer replacement_generation race skipping only TASK-A + pointer repair + replay, reserved-phase crash before/after launch_receipt with intervening queue reset failing closed while old worker live + reconciling on exit + genuine retry positive control + same-second double reset negative control, prepared workspace_lease atomic restoration after/before launch_receipt with zero active-worktree-lease errors + competing lease non-overwrite & repair + 4 tampered negatives, conflicting pre-bound replacement.worker_run_id on reassigned receipt rejected before adapter.deliver and across final-lock reread race + repair + replay, intent.metadata.logical_agent_id mismatch rejected pre-delivery across 3 cycles + physical slot codex1_1/codex2_1 valid/invalid bindings, replacement.agent & recovery_role/replacement.role mismatches rejected pre-launch/final-lock-reread/batch-CAS + historical prior-gen & legitimate same-gen successor controls, and worker logical_agent_id or queue target_agent mutated before materialization skipping A without materialization until repair + backfill, all with independent TASK-B progress); obsolete exact-token launch_receipt reconciliation preserving competing winner & unresolved live evidence while unblocking B; inconclusive /proc/<pid>/stat OSError fail-closed reread + dead-PID/PID-reuse controls; launch_receipt adoption second-lock persisted worker row validation; gen-3 recovery current-receipt/retry-lineage enforcement; paired same-generation successor lifecycle tests after materialized owner/reviewer recovery; post-start g3 todo -> in_progress 5-cycle retry -> review -> review_approved paired retained/evicted finalize progressions + 12 direct/multi-cycle negative bypass rejections with independent TASK-B progress; worker history rollover survival (max_worker_history=1 and 200); paired review/finalize successor retry eviction survival; failed waiting_approval-disappeared replacement/successor redispatch; missing_handoff -> blocked -> same-generation reopen review_requeue_intent -> fresh handoff -> review -> paired retained/evicted finalize progressions + 28 requeue negatives + 15 finalize negatives with independent TASK-B progress; same-role fresh review_ready_dispatch after trimmed reviewer recovery + evicted/retained stale & duplicate negatives with independent TASK-B progress; role_changed reopen retained predecessor conflict validation & independent TASK-B progress; lost reviewer lease exact review_decision_intent replay after materialized reviewer recovery (direct replacement & later fresh PR handoff H2, approve/reopen, minimal _validated_pr_binding, evicted rep_record/rep_worker, replay retry, plus no-receipt/live-lease/competing-row/10-mutator/ordinary-stale-handoff/3-final-lock-race negatives & independent TASK-B); queued crash-adoption omitted/None vs blank/malformed/expired lease_expires_at & historical materialized pointer compatibility/negatives; inter-task FIFO preservation (max_dispatches_per_tick=1 and 4) + narrowed same-second duplicate tie-breaker; inconsistent recovery queue row exclusion (earlier invalid duplicate + valid receipt on 1 and 4 slots, single invalid intent.metadata.queue_event_id with pre-queued and unqueued same-agent TASK-B, repair/retirement, valid FIFO, and already-started controls); malformed task_generation isolation; backfill & 0-restored no-op.",
     ".orchestrator/test_shared_quota_config.py (SharedQuotaConfigTests): full 28-test suite including test_lost_owner_resumes_once_before_independent_review and test_reopened_owner_requeues_once_and_needs_fresh_review.",
-    "scripts/test_ai_status.py (SupervisorDispatchBatchTests, 10 tests + recover): recover outbox replay & unlocked view refresh; optional authority-binding schema checks, 6 batch authority race rejections, 7 cross-copy intent/worker metadata conflict rejections + valid metadata-only receipt acceptance, historical materialized/held receipt distinction vs forged receipt_id rejections, historical materialized pointer with absent receipt acceptance vs same-gen/non-materialized/runtime-receipt rejections, 1/2-hop proven retry lineage + evicted-ancestor recovery_retry_lineage acceptance vs 7 unproven/corrupted/tampered rejections.",
+    "scripts/test_ai_status.py (SupervisorDispatchBatchTests, 11 tests + recover): recover outbox replay & unlocked view refresh; optional authority-binding schema checks, 6 batch authority race rejections, 7 cross-copy intent/worker metadata conflict rejections + valid metadata-only receipt acceptance, 13 logical actor/role mismatch rejections + valid physical slot codex1_1 and historical prior-gen acceptance, historical materialized/held receipt distinction vs forged receipt_id rejections, historical materialized pointer with absent receipt acceptance vs same-gen/non-materialized/runtime-receipt rejections, 1/2-hop proven retry lineage + evicted-ancestor recovery_retry_lineage acceptance vs 7 unproven/corrupted/tampered rejections.",
     ".orchestrator/test_common.py: symlinked archive parent/leaf rejection; fail-closed missing registered archive; unregistered legacy timestamped archive + multi-archive digest scan; _validated_activity_rotation_resolution_row without NameError; worker_run_matches_recovery_replacement and worker_retry_parent_matches_recovery_replacement (1/2/3-hop, pre-upgrade chain trace, evicted rollover, and fail-closed rejections); validated_recovery_retry_lineage, record_recovery_retry_lineage_start, record_recovery_retry_lineage_requeue, and mark_recovery_retry_lineage_requeued_from_started; validated_dispatch_retry_lineage, record_dispatch_retry_lineage_start, record_dispatch_retry_lineage_requeue, mark_dispatch_retry_lineage_requeued_from_started, and worker_retry_parent_matches_dispatch_lineage (eviction, multi-hop, approval requeue, pre-upgrade present chain, and fail-closed negatives); validated_queue_intent_binding and validated_worker_nested_bindings cross-copy conflict rejections + metadata-only receipt acceptance."
   ],
   "validation": [
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 1200 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py",
       "exit_code": 0,
-      "result": "529 passed, 519 subtests passed in 820.89s (0:13:40)"
+      "result": "532 passed, 528 subtests passed in 1142.22s (0:19:02)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
       "exit_code": 0,
-      "result": "730 passed, 578 subtests passed in 95.52s (0:01:35)"
+      "result": "731 passed, 591 subtests passed in 111.43s (0:01:51)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py",
       "exit_code": 0,
-      "result": "28 passed, 50 subtests passed in 13.00s"
+      "result": "28 passed, 50 subtests passed in 15.13s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_dispatch_wait.py",
       "exit_code": 0,
-      "result": "23 passed in 1.04s"
+      "result": "23 passed in 0.88s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_worker_recovery.py",
       "exit_code": 0,
-      "result": "19 passed, 112 subtests passed in 3.52s"
+      "result": "19 passed, 112 subtests passed in 3.22s"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor_recovery_process_e2e.py .orchestrator/test_recovery_contract_boundaries.py",
       "exit_code": 0,
-      "result": "31 passed in 49.83s"
+      "result": "31 passed in 79.74s (0:01:19)"
     },
     {
       "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range \"origin/dev..HEAD\" && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
@@ -187,9 +1010,9 @@
     "new_persistent_writers": 0,
     "new_emitters": 1,
     "additional_emitter_paths": 2,
-    "cadence": "Unchanged supervisor cycle. Normal delivery batch coalesces to <= 1 status/outbox sync per run_once launch batch (_flush_delivery_batch_post_launch_syncs, supervisor.py:23848-23883, falling back to sync_status_pipeline at 23871-23881 only when recovery_projection_pending and not batch_synced) and <= 1 per nonempty backfill in reconcile_pending_worker_recoveries (supervisor.py:20015, 20276; _commit_worker_recovery_materializations at 15712, 15880; plus interrupted-outbox drain at 20023-20031). Batch fallback path: when batch sync fails with _allow_item_fallback=True (supervisor.py:10134-10286, fallback 10276-10285), sync_dispatched_task_status_batch falls back to per-item sync (_allow_item_fallback=False) bounded per tick by ready_dispatcher.max_dispatches_per_tick (code default 4 at supervisor.py:23026/24085, configured at 10 in .orchestrator/config.json:834). New emitter runtime_phase_launch_reservation_reconciled (supervisor.py:12134, _recover_runtime_phase_reservation at 11753; reused for queue_revoked_for_redispatch at 12092/12114 with 0 new emitters, writers, or jobs): fires only on interrupted reserved-phase launch races (0 steady state; hard bound <= 1 per interrupted launch incident; no hard daily cap). Additional worker_retry_queued path 1 - reconcile_queue_intents overdue retry_backoff (supervisor.py:21716): hard-capped per failure-retry chain by worker_retry.max_attempts (default 5 at supervisor.py:9161/17245 and config.json:133, enforced in schedule_retry_from_worker_failure at supervisor.py:17237-17270). Additional worker_retry_queued path 2 - _apply_failed_retry_requeue (supervisor.py:21570-21630, called by reconcile_queue_intents at 21795, 21835, 21844): emits worker_retry_queued at 21596 ONLY when worker is not None; evicted-worker fallback at 21608-21619 updates O(1) retry lineage with 0 emitted events. Crucially, _apply_failed_retry_requeue does NOT consult worker_retry.max_attempts: its hard bound is <= 1 event per present-worker failed-to-queued transition per cycle (and <= max_dispatches_per_tick launches per tick), with no hard per-queue hop cap while the task stays in redispatch_candidate_statuses ({review, review_approved, in_progress, todo} at supervisor.py:20918) without a hold/blocker or lost_lease_receipt_id.",
-    "emitter_sizes_and_hosted_growth": "Measured compact JSON payloads (full log lines include standard envelope fields, <= ~750 B for reconciliation events and <= ~450 B for retry events): runtime_phase_launch_reservation_reconciled ~672 B compact JSON; hard bound <= 1 event per interrupted reserved launch (no hard daily cap); hosted operational estimate 0-5 events/day (<= ~4 KB/day). worker_retry_queued (overdue retry_backoff at 21716): ~373 B compact JSON; hard-capped at <= worker_retry.max_attempts (5) events per retry chain. worker_retry_queued (_apply_failed_retry_requeue at 21596): ~358 B compact JSON when worker is present (0 B on evicted-worker fallback at 21608-21619); hard bound <= 1 event per failed launch cycle per queue (up to max_dispatches_per_tick launches/tick; no hard per-queue hop cap until task leaves redispatch_candidate_statuses, acquires hold/blocker, or receives lost_lease_receipt_id). Hosted operational estimate across both additional worker_retry_queued paths combined: 0-50 events/day (<= ~23 KB/day); worst-case continuous loop growth on one unheld queue is bounded at <= ~450 B log line per failed launch cycle. Existing status_activity_outbox count is unchanged (1 per unique materialized recovery receipt; coalesced flush <= 1 per batch). Existing runtime state queue records add fixed O(1) recovery_retry_lineage (~487 B measured), O(1) dispatch_retry_lineage (~439 B measured), and O(1) int redispatch_generation, invariant across hop counts.",
-    "cap_and_cleanup": "ai-activity-log.jsonl rotates at ACTIVITY_LOG_ROTATE_BYTES_DEFAULT (52428800 B / 50 MiB, paths.activity_log_rotate_bytes, common.py:2087/2123-2129) into gzipped archive/logs/ chunks, and rotation unlinks intent/staging files (common.py:3745-3747); immutable gzipped archive/logs/ files are NOT auto-deleted by common.py (retention is managed outside common.py by host/operator archive lifecycle). Terminal queue records (including O(1) retry-lineage and redispatch_generation fields) are hard-capped at ready_dispatcher.terminal_queue_history_limit (default 200, <= ~100 KB lineage ceiling, supervisor.py:24631) by trim_terminal_queue_records (runtime_state.py:899) every cycle. Worker history is hard-capped at supervisor.max_worker_history (default 200, supervisor.py:24606, config.json:33) by trim_worker_history (supervisor.py:18711); prune_worker_records (runtime_state.py:319, called in _load_runtime_state_unlocked at 676) drops settled completed/failed/superseded/reassigned workers while retaining retry_queued workers until trim_worker_history evicts oldest entries. Temporary batch dispatch payload JSONs are unlinked in finally (supervisor.py:10240-10245). docs/operations/storage-manifest.json scopes services/ and docker-compose.yml only (not .orchestrator/)."
+    "cadence": "Unchanged supervisor cycle. Normal delivery batch coalesces to <= 1 status/outbox sync per run_once launch batch (_flush_delivery_batch_post_launch_syncs, supervisor.py:24511-24546, falling back to sync_status_pipeline at 24534-24544 only when recovery_projection_pending and not batch_synced) and <= 1 per nonempty backfill in reconcile_pending_worker_recoveries (supervisor.py:20626, 20912; _commit_worker_recovery_materializations at 16261, 16441; plus interrupted-outbox drain at 20634-20642). Batch fallback path: when batch sync fails with _allow_item_fallback=True (supervisor.py:10658-10810, fallback 10800-10809), sync_dispatched_task_status_batch falls back to per-item sync (_allow_item_fallback=False) bounded per tick by ready_dispatcher.max_dispatches_per_tick (code default 4 at supervisor.py:23689/24748, configured at 10 in .orchestrator/config.json:834). New emitter runtime_phase_launch_reservation_reconciled (supervisor.py:12675, _recover_runtime_phase_reservation at 12277; reused for queue_revoked_for_redispatch at 12633/12655 with 0 new emitters, writers, or jobs): fires only on interrupted reserved-phase launch races (0 steady state; hard bound <= 1 per interrupted launch incident; no hard daily cap). Additional worker_retry_queued path 1 - reconcile_queue_intents overdue retry_backoff (supervisor.py:22379): hard-capped per failure-retry chain by worker_retry.max_attempts (default 5 at supervisor.py:9646/17806 and config.json:133, enforced in schedule_retry_from_worker_failure at supervisor.py:17798-17830). Additional worker_retry_queued path 2 - _apply_failed_retry_requeue (supervisor.py:22233-22293, called by reconcile_queue_intents at 22458, 22498, 22507): emits worker_retry_queued at 22259 ONLY when worker is not None; evicted-worker fallback at 22271-22282 updates O(1) retry lineage with 0 emitted events. Crucially, _apply_failed_retry_requeue does NOT consult worker_retry.max_attempts: its hard bound is <= 1 event per present-worker failed-to-queued transition per cycle (and <= max_dispatches_per_tick launches per tick), with no hard per-queue hop cap while the task stays in redispatch_candidate_statuses ({review, review_approved, in_progress, todo} at supervisor.py:21581) without a hold/blocker or lost_lease_receipt_id.",
+    "emitter_sizes_and_hosted_growth": "Measured compact JSON payloads (full log lines include standard envelope fields, <= ~750 B for reconciliation events and <= ~450 B for retry events): runtime_phase_launch_reservation_reconciled ~672 B compact JSON; hard bound <= 1 event per interrupted reserved launch (no hard daily cap); hosted operational estimate 0-5 events/day (<= ~4 KB/day). worker_retry_queued (overdue retry_backoff at 22379): ~373 B compact JSON; hard-capped at <= worker_retry.max_attempts (5) events per retry chain. worker_retry_queued (_apply_failed_retry_requeue at 22259): ~358 B compact JSON when worker is present (0 B on evicted-worker fallback at 22271-22282); hard bound <= 1 event per failed launch cycle per queue (up to max_dispatches_per_tick launches/tick; no hard per-queue hop cap until task leaves redispatch_candidate_statuses, acquires hold/blocker, or receives lost_lease_receipt_id). Hosted operational estimate across both additional worker_retry_queued paths combined: 0-50 events/day (<= ~23 KB/day); worst-case continuous loop growth on one unheld queue is bounded at <= ~450 B log line per failed launch cycle. Existing status_activity_outbox count is unchanged (1 per unique materialized recovery receipt; coalesced flush <= 1 per batch). Existing runtime state queue records add fixed O(1) recovery_retry_lineage (~487 B measured), O(1) dispatch_retry_lineage (~439 B measured), and O(1) int redispatch_generation, invariant across hop counts.",
+    "cap_and_cleanup": "ai-activity-log.jsonl rotates at ACTIVITY_LOG_ROTATE_BYTES_DEFAULT (52428800 B / 50 MiB, paths.activity_log_rotate_bytes, common.py:2087/2123-2129) into gzipped archive/logs/ chunks, and rotation unlinks intent/staging files (common.py:3745-3747); immutable gzipped archive/logs/ files are NOT auto-deleted by common.py (retention is managed outside common.py by host/operator archive lifecycle). Terminal queue records (including O(1) retry-lineage and redispatch_generation fields) are hard-capped at ready_dispatcher.terminal_queue_history_limit (default 200, <= ~100 KB lineage ceiling, supervisor.py:25292) by trim_terminal_queue_records (runtime_state.py:899) every cycle. Worker history is hard-capped at supervisor.max_worker_history (default 200, supervisor.py:25267, config.json:33) by trim_worker_history (supervisor.py:19272); prune_worker_records (runtime_state.py:319, called in _load_runtime_state_unlocked at 676) drops settled completed/failed/superseded/reassigned workers while retaining retry_queued workers until trim_worker_history evicts oldest entries. Temporary batch dispatch payload JSONs are unlinked in finally (supervisor.py:10764-10769). docs/operations/storage-manifest.json scopes services/ and docker-compose.yml only (not .orchestrator/)."
   },
   "residual_findings": [
     "All P2 idle/maintenance/cadence/pruning/scheduler/delivery-health changes were explicitly withdrawn by the operator on 2026-12-13T07:16:53Z and stripped from this PR; only P1 worker recovery cost bounds are included."
