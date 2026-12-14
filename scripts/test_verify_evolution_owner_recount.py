@@ -8869,3 +8869,332 @@ def test_round20_finding3_drafted_real_threshold_signal_evidence_matches_program
         qual_policy_version="2025-11-01.0",
     )
     _r19_assert_pass_all(tmp_path, "r20_f3_pos_replay_divergent_rts", snap_3d)
+
+
+# ---------------------------------------------------------------------------
+# 27. Review-round-21 regression checks (Findings 1-3)
+# ---------------------------------------------------------------------------
+
+
+def _r21_journal_item_with_real_projection(
+    dec: Mapping[str, Any],
+    *,
+    snapshot_at: str = NOW_STR,
+) -> Dict[str, Any]:
+    from services.control_plane.bff.evolution.service import evolution_journal_decision_item
+    from services.control_plane.bff.governance.service import GovernanceService
+
+    dec_copy = copy.deepcopy(dict(dec))
+    dec_id = str(dec_copy.get("decision_id") or dec_copy.get("id"))
+    ports = create_in_memory_read_surface_ports(
+        lifecycle_telemetry_governance_kwargs={
+            "evolution_decisions": {dec_id: copy.deepcopy(dec_copy)},
+        },
+    )
+
+    class _Ident:
+        operator_id = "viewer-1"
+        roles = {"viewer"}
+        claims = {"tenant_id": TENANT}
+
+    gov = GovernanceService(read_store=ports.lifecycle_telemetry_governance)
+    mr_proj = gov.mutation_review_projection(
+        dec_id,
+        identity=_Ident(),
+        snapshot_at=snapshot_at,
+        decision=dec_copy,
+    )
+    assert mr_proj is not None
+    for field in ("metadata", "provenance", "origin"):
+        if field in dec_copy and field not in mr_proj:
+            mr_proj[field] = copy.deepcopy(dec_copy[field])
+
+    j_item = evolution_journal_decision_item(dec_copy)
+    assert j_item is not None
+    j_item["subject_class"] = "strategy"
+    mr_proj["evidence_class"] = j_item["evidence_class"]
+    j_item["mutation_review"] = mr_proj
+    return j_item
+
+
+def _r21_snap_for_decision(
+    dec_index: int = 0,
+    *,
+    dec_patch: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    from services.control_plane.bff.evolution.service import evolution_journal_summary
+
+    snap = _positive_snapshot()
+    if dec_patch:
+        snap["owner_decisions"][dec_index].update(copy.deepcopy(dict(dec_patch)))
+        bff_flat_idx = 0
+        for p in snap["bff_decisions_pages"]:
+            for item in p["items"]:
+                if bff_flat_idx == dec_index:
+                    item.update(copy.deepcopy(dict(dec_patch)))
+                bff_flat_idx += 1
+
+    j_item = _r21_journal_item_with_real_projection(snap["owner_decisions"][dec_index])
+    snap["bff_journal"]["data"]["items"] = [j_item]
+    snap["bff_journal"]["data"]["summary"] = evolution_journal_summary([j_item], 1)
+    snap["bff_journal"]["page_info"] = {
+        "next_page_token": None,
+        "total": 1,
+        "page_size": 4,
+    }
+    return snap
+
+
+def test_round21_finding1_mutation_review_threshold_triggers_metrics(tmp_path: Path) -> None:
+    # 1a: Exact Codex repro - dec-qual-1 Journal item via real GovernanceService.mutation_review_projection,
+    # change only mutation_review.risk_assessment.threshold_triggers[0]["metric"] to incident_followup_required -> MUST FAIL
+    snap_1a = _r21_snap_for_decision(0)
+    snap_1a["bff_journal"]["data"]["items"][0]["mutation_review"]["risk_assessment"]["threshold_triggers"][0]["metric"] = (
+        "incident_followup_required"
+    )
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f1_mr_trigger_followup_metric",
+        snap_1a,
+        ("forbidden_program_link:incident_followup_required:", "threshold_triggers_differ"),
+    )
+
+    # 1b: Exact Codex repro - change only threshold_triggers[0]["metric"] to severity1_incident_count -> MUST FAIL
+    snap_1b = _r21_snap_for_decision(0)
+    snap_1b["bff_journal"]["data"]["items"][0]["mutation_review"]["risk_assessment"]["threshold_triggers"][0]["metric"] = (
+        "severity1_incident_count"
+    )
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f1_mr_trigger_severity_metric",
+        snap_1b,
+        ("forbidden_program_link:severity1_incident_count:", "threshold_triggers_differ"),
+    )
+
+    # 1c: Explicit risk_assessment.threshold_triggers on raw dec-qual-1 with denied metric -> MUST FAIL
+    snap_1c = _r21_snap_for_decision(
+        0,
+        dec_patch={
+            "risk_assessment": {
+                "risk_summary": "Explicit denied trigger.",
+                "severity": "medium",
+                "threshold_triggers": [
+                    {
+                        "trigger_type": "manual_review",
+                        "metric": "incident_followup_required",
+                        "observed_value": "1",
+                        "threshold_value": "1",
+                        "threshold_source": "EVOLUTION_REVIEW_AND_THRESHOLDS.md",
+                    }
+                ],
+            }
+        },
+    )
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+    for mode_label, res_1c in (
+        ("snapshot", verifier.verify_snapshot(copy.deepcopy(snap_1c), tenant_id=TENANT)),
+        ("cli", _run_cli_snapshot(tmp_path, "r21_f1_raw_dec_explicit_trigger_denied_metric", snap_1c)[1]),
+        (
+            "owner_bff_http",
+            verifier.verify_http(
+                bff_url="http://bff.local",
+                evolution_url="http://evolution.local",
+                postmortems_url="http://postmortems.local",
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap_1c),
+                clock=fixed_clock,
+            ),
+        ),
+        (
+            "bff_only_http",
+            verifier.verify_http(
+                bff_url="http://bff.local",
+                tenant_id=TENANT,
+                page_size=4,
+                requester=_make_fixed_clock_snapshot_requester(snap_1c),
+                clock=fixed_clock,
+            ),
+        ),
+    ):
+        assert res_1c["passed"] is False, mode_label
+        assert any("forbidden_program_link:incident_followup_required:" in f for f in res_1c["failures"]), (
+            mode_label,
+            res_1c["failures"],
+        )
+        assert res_1c["forbidden_program_links"]["zero_forbidden_links_verified"] is False, mode_label
+        assert (res_1c["forbidden_program_links"]["incident_followup_linked_count"] or 0) >= 1, mode_label
+
+    # 1d: Synthetic Bearer marker in threshold_triggers[0]["metric"] -> fails with zero Bearer/marker echo
+    secret_marker = "Bearer r21-secret-trigger-metric-token"
+    snap_1d = _r21_snap_for_decision(0)
+    snap_1d["bff_journal"]["data"]["items"][0]["mutation_review"]["risk_assessment"]["threshold_triggers"][0]["metric"] = (
+        secret_marker
+    )
+    res_secret = verifier.verify_snapshot(copy.deepcopy(snap_1d), tenant_id=TENANT)
+    assert res_secret["passed"] is False
+    _assert_links_unverifiable(res_secret)
+    dumped = json.dumps(res_secret)
+    assert secret_marker not in dumped
+    assert "Bearer" not in dumped
+
+    # 1e: Positive companions:
+    # (i) unmodified real GovernanceService.mutation_review_projection (snapshot-derived triggers) -> PASSES
+    snap_1e_derived = _r21_snap_for_decision(0)
+    _r19_assert_pass_all(tmp_path, "r21_f1_pos_real_projection_derived_triggers", snap_1e_derived)
+    res_derived = verifier.verify_snapshot(copy.deepcopy(snap_1e_derived), tenant_id=TENANT)
+    assert res_derived["journal_recount"]["recounted"] == res_derived["journal_recount"]["bff_reported"]
+
+    # (ii) explicit matching risk_assessment.threshold_triggers on raw dec-qual-1 -> PASSES
+    snap_1e_explicit = _r21_snap_for_decision(
+        0,
+        dec_patch={
+            "risk_assessment": {
+                "risk_summary": "Explicit matching trigger.",
+                "severity": "medium",
+                "threshold_triggers": [
+                    {
+                        "trigger_type": "performance_degradation",
+                        "metric": "rolling_drawdown_multiple",
+                        "observed_value": "1.5",
+                        "threshold_value": "1.0",
+                        "threshold_source": None,
+                    }
+                ],
+            }
+        },
+    )
+    _r19_assert_pass_all(tmp_path, "r21_f1_pos_explicit_matching_triggers", snap_1e_explicit)
+
+
+def test_round21_finding2_mutation_review_nested_tenants_and_event_timestamps(tmp_path: Path) -> None:
+    # 2a: Exact Codex repro - tenant_id="tenant-other" inside mutation_review.risk_assessment.threshold_triggers[0] -> MUST FAIL
+    snap_2a = _r21_snap_for_decision(0)
+    snap_2a["bff_journal"]["data"]["items"][0]["mutation_review"]["risk_assessment"]["threshold_triggers"][0]["tenant_id"] = (
+        "tenant-other"
+    )
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f2_mr_trigger_foreign_tenant",
+        snap_2a,
+        ("tenant_mismatch",),
+    )
+
+    # 2b: Exact Codex repro - tenant_id="tenant-other" directly on mutation_review -> MUST FAIL & invalidate zero links
+    snap_2b = _r21_snap_for_decision(0)
+    snap_2b["bff_journal"]["data"]["items"][0]["mutation_review"]["tenant_id"] = "tenant-other"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f2_mr_self_foreign_tenant",
+        snap_2b,
+        ("tenant_mismatch",),
+    )
+
+    # 2c: Exact Codex repro - dec-approved-8 with future mutation_review.review_chain[0].acted_at -> MUST FAIL
+    hist_chain = [
+        {
+            "action": "reviewed",
+            "actor_role": "reviewer",
+            "actor_id": "rev-1",
+            "timestamp": "2026-12-13T01:56:00Z",
+            "note": "Initial review",
+        }
+    ]
+    snap_2c = _r21_snap_for_decision(7, dec_patch={"review_chain": copy.deepcopy(hist_chain)})
+    snap_2c["bff_journal"]["data"]["items"][0]["mutation_review"]["review_chain"][0]["acted_at"] = (
+        "2026-12-15T00:00:00Z"
+    )
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f2_mr_future_review_chain_acted_at",
+        snap_2c,
+        ("window_drift",),
+    )
+
+    # 2d: Exact Codex repro - dec-approved-8 with future mutation_review.required_approvals[0].approved_at -> MUST FAIL
+    snap_2d = _r21_snap_for_decision(7, dec_patch={"review_chain": copy.deepcopy(hist_chain)})
+    snap_2d["bff_journal"]["data"]["items"][0]["mutation_review"]["required_approvals"][0]["approved_at"] = (
+        "2026-12-15T00:00:00Z"
+    )
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f2_mr_future_required_approval_approved_at",
+        snap_2d,
+        ("window_drift",),
+    )
+
+    # 2e: Positive companion - dec-approved-8 with historical acted_at, approved_at, pending None approved_at,
+    # and matching tenant_id=TENANT on threshold_triggers[0] -> PASSES
+    snap_2e = _r21_snap_for_decision(7, dec_patch={"review_chain": copy.deepcopy(hist_chain)})
+    snap_2e["bff_journal"]["data"]["items"][0]["mutation_review"]["risk_assessment"]["threshold_triggers"][0]["tenant_id"] = (
+        TENANT
+    )
+    _r19_assert_pass_all(tmp_path, "r21_f2_pos_nested_tenant_and_hist_chain", snap_2e)
+
+
+def test_round21_finding3_embedded_decision_exclusion_and_created_at_alignment(tmp_path: Path) -> None:
+    # 3a: Exact Codex repro - change only embedded decision/record metadata.runtime_binding_id="infra-subject-vm-01"
+    # (raw dec-qual-1 untouched) -> MUST FAIL
+    snap_3a = _r21_snap_for_decision(0)
+    j_item_3a = snap_3a["bff_journal"]["data"]["items"][0]
+    j_item_3a["decision"]["metadata"]["runtime_binding_id"] = "infra-subject-vm-01"
+    j_item_3a["record"]["metadata"]["runtime_binding_id"] = "infra-subject-vm-01"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f3_embedded_infra_binding_contradiction",
+        snap_3a,
+        ("infrastructure_exclusion_differ",),
+    )
+
+    # 3b: Exact Codex repro - change only embedded decision/record created_at="2026-12-14T01:59:30Z"
+    # (after 01:59 sweep, raw dec-qual-1 untouched) -> MUST FAIL
+    snap_3b = _r21_snap_for_decision(0)
+    j_item_3b = snap_3b["bff_journal"]["data"]["items"][0]
+    j_item_3b["decision"]["created_at"] = "2026-12-14T01:59:30Z"
+    j_item_3b["record"]["created_at"] = "2026-12-14T01:59:30Z"
+    _r19_assert_fail_all(
+        tmp_path,
+        "r21_f3_embedded_created_at_after_sweep",
+        snap_3b,
+        ("decision_newer_than_qualification_report", "created_at_differ"),
+    )
+
+    # 3c: Positive companions:
+    # (i) compact mutation_review projection omitting risk_assessment/metadata/review_chain/required_approvals -> PASSES
+    snap_3c_compact = _r21_snap_for_decision(0)
+    dec_qual = snap_3c_compact["owner_decisions"][0]
+    snap_3c_compact["bff_journal"]["data"]["items"][0]["mutation_review"] = {
+        "decision_id": dec_qual["decision_id"],
+        "target_type": dec_qual["target_type"],
+        "target_id": dec_qual["target_id"],
+        "target_version": dec_qual["target_version"],
+        "action_type": dec_qual["action_type"],
+        "decision_state": dec_qual["decision_state"],
+        "risk_level": dec_qual["risk_level"],
+        "created_at": dec_qual["created_at"],
+        "proposed_changes": {"summary": ""},
+        "evidence_class": "threshold_signal",
+        "approval_decision": None,
+    }
+    _r19_assert_pass_all(tmp_path, "r21_f3_pos_compact_mutation_review", snap_3c_compact)
+
+    # (ii) legal historical replay with historical decision/program timestamps -> PASSES
+    snap_3c_hist = _r21_snap_for_decision(
+        0,
+        dec_patch={
+            "created_at": "2025-12-14T01:55:00Z",
+            "updated_at": "2025-12-14T01:55:00Z",
+        },
+    )
+    snap_3c_hist["owner_qualification_pages"][0]["items"][0]["drafted"] = False
+    snap_3c_hist["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = False
+    for qp in snap_3c_hist["owner_qualification_pages"]:
+        qp["drafted"] = 0
+    for qp in snap_3c_hist["bff_qualification_pages"]:
+        qp["data"]["drafted"] = 0
+    for prog in (snap_3c_hist["owner_programs"][0], snap_3c_hist["bff_programs_pages"][0]["items"][0]):
+        prog["created_at"] = "2025-12-14T01:59:00Z"
+        prog["qualification"]["evaluated_at"] = "2025-12-14T01:59:00Z"
+        prog["qualification"]["policy_version"] = "2025-11-01.0"
+    _r19_assert_pass_all(tmp_path, "r21_f3_pos_historical_replay", snap_3c_hist)

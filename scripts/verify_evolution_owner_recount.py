@@ -186,6 +186,12 @@ HAPPENED_EVENT_TIMESTAMP_FIELDS: Tuple[str, ...] = (
     "rejectedAt",
     "approved_at",
     "approvedAt",
+    "acted_at",
+    "actedAt",
+    "decided_at",
+    "decidedAt",
+    "reviewed_at",
+    "reviewedAt",
     "frozen_at",
     "frozenAt",
     "unfrozen_at",
@@ -796,6 +802,16 @@ def _decision_metrics(decision: Mapping[str, Any]) -> Set[str]:
                     val = snap.get(mk)
                     if isinstance(val, str) and val.strip():
                         metrics.add(val.strip().lower())
+    ra = decision.get("risk_assessment")
+    if isinstance(ra, Mapping):
+        raw_triggers = ra.get("threshold_triggers")
+        if isinstance(raw_triggers, list):
+            for trig in raw_triggers:
+                if isinstance(trig, Mapping):
+                    for mk in METRIC_FIELD_ALIASES:
+                        val = trig.get(mk)
+                        if isinstance(val, str) and val.strip():
+                            metrics.add(val.strip().lower())
     for mk in METRIC_FIELD_ALIASES:
         val = decision.get(mk)
         if isinstance(val, str) and val.strip():
@@ -1347,6 +1363,217 @@ def _decision_threshold_snapshot_sig(decision: Mapping[str, Any]) -> Tuple[Any, 
     return tuple(norm_snaps)
 
 
+def _extract_risk_assessment_triggers(
+    obj: Mapping[str, Any],
+    *,
+    prefix: str,
+) -> Tuple[Optional[List[Mapping[str, Any]]], Set[str], List[str]]:
+    """Extract and validate risk_assessment.threshold_triggers entries and metric aliases."""
+    if "risk_assessment" not in obj or obj.get("risk_assessment") is None:
+        return None, set(), []
+    ra = obj.get("risk_assessment")
+    if not isinstance(ra, Mapping):
+        return None, set(), [f"malformed_decision:{prefix}:risk_assessment_not_object"]
+    if "threshold_triggers" not in ra:
+        return None, set(), []
+    raw_trigs = ra.get("threshold_triggers")
+    if not isinstance(raw_trigs, list):
+        return None, set(), [f"malformed_decision:{prefix}:threshold_triggers_not_list"]
+
+    valid_trigs: List[Mapping[str, Any]] = []
+    metrics: Set[str] = set()
+    errs: List[str] = []
+    for t_idx, trig in enumerate(raw_trigs):
+        if not isinstance(trig, Mapping):
+            errs.append(f"malformed_decision:{prefix}:threshold_trigger_{t_idx}_not_object")
+            continue
+        valid_trigs.append(trig)
+        found_m, m_errs = _extract_explicit_metrics(
+            trig,
+            prefix=f"{prefix}:risk_assessment.threshold_triggers[{t_idx}]",
+        )
+        errs.extend(m_errs)
+        for _, m_val in found_m:
+            metrics.add(m_val)
+        tt_vals: List[str] = []
+        for tk in ("trigger_type", "signal_type"):
+            if tk in trig and trig.get(tk) is not None:
+                raw_tt = trig.get(tk)
+                if not isinstance(raw_tt, str) or not raw_tt.strip():
+                    errs.append(
+                        f"malformed_decision:{prefix}:threshold_trigger_{t_idx}_invalid_{tk}"
+                    )
+                else:
+                    tt_vals.append(raw_tt.strip().lower())
+        if len(set(tt_vals)) > 1:
+            errs.append(
+                f"malformed_decision:{prefix}:threshold_trigger_{t_idx}_conflicting_trigger_type"
+            )
+        obs_sig = _extract_snap_scalar_alias(trig, ("observed_value", "observedValue"))
+        if obs_sig[0] == "CONFLICT":
+            errs.append(
+                f"malformed_decision:{prefix}:threshold_trigger_{t_idx}_conflicting_observed_value"
+            )
+        thr_sig = _extract_snap_scalar_alias(trig, ("threshold_value", "thresholdValue"))
+        if thr_sig[0] == "CONFLICT":
+            errs.append(
+                f"malformed_decision:{prefix}:threshold_trigger_{t_idx}_conflicting_threshold_value"
+            )
+    return valid_trigs, metrics, errs
+
+
+def _normalize_trigger_scalar(val: Any, *, numeric_strings: bool) -> Tuple[Any, ...]:
+    """Normalize threshold_triggers observed/threshold scalars without confusing bools for numbers."""
+    if val is None:
+        return ("NULL",)
+    if isinstance(val, bool):
+        return ("BOOL", val)
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return ("NUM", fval) if math.isfinite(fval) else ("NONFINITE", str(val))
+    if isinstance(val, str):
+        s = val.strip()
+        if numeric_strings:
+            if s == "None":
+                return ("NULL",)
+            if s.lower() not in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+                try:
+                    fval = float(s)
+                except ValueError:
+                    pass
+                else:
+                    if math.isfinite(fval):
+                        return ("NUM", fval)
+        return ("STR", s)
+    return ("OTHER", type(val).__name__, repr(val))
+
+
+def _threshold_triggers_sig(
+    triggers: Sequence[Mapping[str, Any]],
+    *,
+    numeric_strings: bool = False,
+) -> Tuple[Any, ...]:
+    """Return canonical normalized signature for risk_assessment.threshold_triggers."""
+    sig_items: List[Tuple[Any, ...]] = []
+    for trig in triggers:
+        raw_tt = _first_non_empty(trig.get("trigger_type"), trig.get("signal_type"))
+        tt = raw_tt.strip().lower() if isinstance(raw_tt, str) else ""
+        found_m, m_errs = _extract_explicit_metrics(trig, prefix="trig_eq")
+        obs_present = any(k in trig for k in ("observed_value", "observedValue"))
+        if obs_present:
+            obs_raw = (
+                trig.get("observed_value")
+                if "observed_value" in trig
+                else trig.get("observedValue")
+            )
+            obs_sig = _normalize_trigger_scalar(obs_raw, numeric_strings=numeric_strings)
+        else:
+            obs_sig = ("ABSENT",)
+        thr_present = any(k in trig for k in ("threshold_value", "thresholdValue"))
+        if thr_present:
+            thr_raw = (
+                trig.get("threshold_value")
+                if "threshold_value" in trig
+                else trig.get("thresholdValue")
+            )
+            thr_sig = _normalize_trigger_scalar(thr_raw, numeric_strings=numeric_strings)
+        else:
+            thr_sig = ("ABSENT",)
+        raw_src = _first_non_empty(trig.get("threshold_source"), trig.get("policy_source"))
+        if raw_src is None:
+            src_sig: Tuple[Any, ...] = ("NULL",)
+        elif isinstance(raw_src, str):
+            src_sig = ("STR", raw_src.strip())
+        else:
+            src_sig = _normalize_trigger_scalar(raw_src, numeric_strings=False)
+        sig_items.append(
+            (
+                tt,
+                tuple(sorted({m for _, m in found_m})),
+                bool(m_errs),
+                obs_sig,
+                thr_sig,
+                src_sig,
+            )
+        )
+    return tuple(sig_items)
+
+
+def _expected_mutation_threshold_triggers(dec: Mapping[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    """Mirror GovernanceService._mutation_threshold_triggers (explicit triggers or snapshot-derived)."""
+    ra = dec.get("risk_assessment")
+    if isinstance(ra, Mapping) and isinstance(ra.get("threshold_triggers"), list):
+        return (
+            "explicit",
+            [dict(t) for t in ra["threshold_triggers"] if isinstance(t, Mapping)],
+        )
+    triggers: List[Dict[str, Any]] = []
+    raw_snaps = dec.get("threshold_snapshots")
+    if isinstance(raw_snaps, list):
+        for snap in raw_snaps:
+            if not isinstance(snap, Mapping):
+                continue
+            obs_val = snap.get("observed_value") if "observed_value" in snap else snap.get("observedValue")
+            thr_val = snap.get("threshold_value") if "threshold_value" in snap else snap.get("thresholdValue")
+            triggers.append(
+                {
+                    "trigger_type": _first_non_empty(snap.get("signal_type"), snap.get("signal")),
+                    "metric": _first_non_empty(
+                        snap.get("metric_name"), snap.get("metricName"), snap.get("metric")
+                    ),
+                    "observed_value": str(obs_val),
+                    "threshold_value": str(thr_val),
+                    "threshold_source": snap.get("policy_source"),
+                }
+            )
+    return ("derived", triggers)
+
+
+def _iter_mutation_review_nested_mappings(
+    mr_obj: Mapping[str, Any],
+    *,
+    include_provenance: bool = True,
+) -> Iterable[Tuple[str, str, Mapping[str, Any]]]:
+    """Yield (dot_path, index_suffix, mapping) for nested objects inside a mutation_review projection."""
+    if include_provenance and isinstance(mr_obj.get("provenance"), Mapping):
+        yield ("provenance", "", mr_obj["provenance"])
+    app_dec = mr_obj.get("approval_decision")
+    if isinstance(app_dec, Mapping):
+        yield ("approval_decision", "", app_dec)
+        if isinstance(app_dec.get("evidence_refs"), list):
+            for idx, eref in enumerate(app_dec["evidence_refs"]):
+                if isinstance(eref, Mapping):
+                    yield ("approval_decision.evidence_ref", f"[{idx}]", eref)
+    prop_chg = mr_obj.get("proposed_changes")
+    if isinstance(prop_chg, Mapping):
+        yield ("proposed_changes", "", prop_chg)
+        if isinstance(prop_chg.get("change_details"), list):
+            for idx, detail in enumerate(prop_chg["change_details"]):
+                if isinstance(detail, Mapping):
+                    yield ("proposed_changes.change_detail", f"[{idx}]", detail)
+    ra = mr_obj.get("risk_assessment")
+    if isinstance(ra, Mapping):
+        yield ("risk_assessment", "", ra)
+        if isinstance(ra.get("threshold_triggers"), list):
+            for idx, trig in enumerate(ra["threshold_triggers"]):
+                if isinstance(trig, Mapping):
+                    yield ("risk_assessment.threshold_trigger", f"[{idx}]", trig)
+    if isinstance(mr_obj.get("required_approvals"), list):
+        for idx, req_app in enumerate(mr_obj["required_approvals"]):
+            if isinstance(req_app, Mapping):
+                yield ("required_approval", f"[{idx}]", req_app)
+    if isinstance(mr_obj.get("review_chain"), list):
+        for idx, step in enumerate(mr_obj["review_chain"]):
+            if isinstance(step, Mapping):
+                yield ("review_step", f"[{idx}]", step)
+    if isinstance(mr_obj.get("evidence_refs"), list):
+        for idx, eref in enumerate(mr_obj["evidence_refs"]):
+            if isinstance(eref, Mapping):
+                yield ("evidence_ref", f"[{idx}]", eref)
+    if isinstance(mr_obj.get("rollback_followthrough"), Mapping):
+        yield ("rollback_followthrough", "", mr_obj["rollback_followthrough"])
+
+
 def _is_embedded_decision_record(j_item: Mapping[str, Any], rec: Mapping[str, Any]) -> bool:
     """Return True when a journal item's ``record`` sub-object represents an EvolutionDecision."""
     entry_type = str(j_item.get("entry_type") or j_item.get("entryType") or "").strip().lower()
@@ -1472,6 +1699,74 @@ def _collect_decision_nested_observation_timestamps(
             relevant_surfaces=relevant_surfaces,
             check_unavailable_surfaces=check_unavailable_surfaces,
         )
+    if isinstance(dec.get("required_approvals"), list):
+        for a_idx, astep in enumerate(dec["required_approvals"]):
+            if isinstance(astep, Mapping):
+                _collect_meta_observation_timestamps(
+                    astep,
+                    ts_prefix=f"{ts_prefix}.required_approvals[{a_idx}]",
+                    unavailable_prefix=unavailable_prefix,
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                    relevant_surfaces=relevant_surfaces,
+                    check_unavailable_surfaces=check_unavailable_surfaces,
+                )
+    if isinstance(dec.get("proposed_changes"), Mapping):
+        pc = dec["proposed_changes"]
+        _collect_meta_observation_timestamps(
+            pc,
+            ts_prefix=f"{ts_prefix}.proposed_changes",
+            unavailable_prefix=unavailable_prefix,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=relevant_surfaces,
+            check_unavailable_surfaces=check_unavailable_surfaces,
+        )
+        if isinstance(pc.get("change_details"), list):
+            for c_idx, cdet in enumerate(pc["change_details"]):
+                if isinstance(cdet, Mapping):
+                    _collect_meta_observation_timestamps(
+                        cdet,
+                        ts_prefix=f"{ts_prefix}.proposed_changes.change_details[{c_idx}]",
+                        unavailable_prefix=unavailable_prefix,
+                        snapshot_timestamps=snapshot_timestamps,
+                        failures=failures,
+                        relevant_surfaces=relevant_surfaces,
+                        check_unavailable_surfaces=check_unavailable_surfaces,
+                    )
+    if isinstance(dec.get("rollback_followthrough"), Mapping):
+        _collect_meta_observation_timestamps(
+            dec["rollback_followthrough"],
+            ts_prefix=f"{ts_prefix}.rollback_followthrough",
+            unavailable_prefix=unavailable_prefix,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=relevant_surfaces,
+            check_unavailable_surfaces=check_unavailable_surfaces,
+        )
+    if isinstance(dec.get("approval_decision"), Mapping):
+        app_dec = dec["approval_decision"]
+        _collect_meta_observation_timestamps(
+            app_dec,
+            ts_prefix=f"{ts_prefix}.approval_decision",
+            unavailable_prefix=unavailable_prefix,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=relevant_surfaces,
+            check_unavailable_surfaces=check_unavailable_surfaces,
+        )
+        if isinstance(app_dec.get("evidence_refs"), list):
+            for e_idx, eref in enumerate(app_dec["evidence_refs"]):
+                if isinstance(eref, Mapping):
+                    _collect_meta_observation_timestamps(
+                        eref,
+                        ts_prefix=f"{ts_prefix}.approval_decision.evidence_refs[{e_idx}]",
+                        unavailable_prefix=unavailable_prefix,
+                        snapshot_timestamps=snapshot_timestamps,
+                        failures=failures,
+                        relevant_surfaces=relevant_surfaces,
+                        check_unavailable_surfaces=check_unavailable_surfaces,
+                    )
 
 
 def _decision_equivalence_key(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
@@ -3474,18 +3769,19 @@ def _collect_journal_pages(
                         relevant_surfaces=relevant_surfaces,
                         check_unavailable_surfaces=unavailable_surfaces,
                     )
-                if sub_key in ("mutation_review", "mutationReview") and isinstance(
-                    sub_obj.get("approval_decision"), Mapping
-                ):
-                    _collect_meta_observation_timestamps(
-                        sub_obj["approval_decision"],
-                        ts_prefix=f"{ts_prefix}.{sub_key}.approval_decision",
-                        unavailable_prefix="bff_journal",
-                        snapshot_timestamps=snapshot_timestamps,
-                        failures=failures,
-                        relevant_surfaces=relevant_surfaces,
-                        check_unavailable_surfaces=unavailable_surfaces,
-                    )
+                if sub_key in ("mutation_review", "mutationReview"):
+                    for rel_path, idx_suffix, nested_map in _iter_mutation_review_nested_mappings(
+                        sub_obj, include_provenance=False
+                    ):
+                        _collect_meta_observation_timestamps(
+                            nested_map,
+                            ts_prefix=f"{ts_prefix}.{sub_key}.{rel_path}{idx_suffix}",
+                            unavailable_prefix="bff_journal",
+                            snapshot_timestamps=snapshot_timestamps,
+                            failures=failures,
+                            relevant_surfaces=relevant_surfaces,
+                            check_unavailable_surfaces=unavailable_surfaces,
+                        )
         for sub_key, dec_obj in _journal_item_embedded_decisions(obj):
             _collect_decision_nested_observation_timestamps(
                 dec_obj,
@@ -5213,6 +5509,17 @@ def verify_snapshot(
                     rec_id=dec_id,
                     expected=expected_tenant,
                 )
+            for rel_path, idx_suffix, nested_map in _iter_mutation_review_nested_mappings(
+                dec, include_provenance=False
+            ):
+                if rel_path in ("risk_assessment", "risk_assessment.threshold_trigger", "evidence_ref", "review_step"):
+                    continue
+                _check_record_tenants(
+                    nested_map,
+                    label=f"{prefix}.{rel_path}",
+                    rec_id=f"{dec_id}{idx_suffix}",
+                    expected=expected_tenant,
+                )
 
         for dec in owner_decisions_raw or []:
             dec_id = _record_id(dec, "decision_id", "id", "evolution_decision_id") or "<missing>"
@@ -5383,6 +5690,10 @@ def verify_snapshot(
                 sub_obj = j_item.get(sub_key)
                 if isinstance(sub_obj, Mapping):
                     pre_sub_t = len(failures)
+                    j_sub_id = (
+                        _record_id(sub_obj, "decision_id", "id", "evolution_decision_id", "postmortem_id")
+                        or ji_id
+                    )
                     _check_record_tenants(
                         sub_obj,
                         label=f"bff_journal_item.{sub_key}",
@@ -5396,27 +5707,24 @@ def verify_snapshot(
                             rec_id=ji_id,
                             expected=expected_tenant,
                         )
-                    if sub_key in ("mutation_review", "mutationReview") and isinstance(
-                        sub_obj.get("approval_decision"), Mapping
-                    ):
-                        _check_record_tenants(
-                            sub_obj["approval_decision"],
-                            label=f"bff_journal_item.{sub_key}.approval_decision",
-                            rec_id=ji_id,
-                            expected=expected_tenant,
-                        )
+                    if sub_key in ("mutation_review", "mutationReview"):
+                        for rel_path, idx_suffix, nested_map in _iter_mutation_review_nested_mappings(
+                            sub_obj, include_provenance=False
+                        ):
+                            _check_record_tenants(
+                                nested_map,
+                                label=f"bff_journal_item.{sub_key}.{rel_path}",
+                                rec_id=f"{j_sub_id}{idx_suffix}",
+                                expected=expected_tenant,
+                            )
                     if sub_key in embedded_dec_keys:
-                        j_dec_id = (
-                            _record_id(sub_obj, "decision_id", "id", "evolution_decision_id")
-                            or ji_id
-                        )
                         _check_decision_nested_tenants(
                             sub_obj,
                             prefix=f"bff_journal_item.{sub_key}",
-                            dec_id=j_dec_id,
+                            dec_id=j_sub_id,
                         )
-                        if len(failures) > pre_sub_t:
-                            linkage_tenant_unverifiable = True
+                    if len(failures) > pre_sub_t:
+                        linkage_tenant_unverifiable = True
     # Collect explicit observation timestamps from nested linkage evidence before Section 6.
     def _collect_nested_criteria_timestamps(
         criteria_obj: Any,
@@ -5739,6 +6047,69 @@ def verify_snapshot(
                     skip_fields=("executed_at",),
                 )
 
+        if "required_approvals" in dec and dec.get("required_approvals") is not None:
+            req_apps = dec["required_approvals"]
+            if not isinstance(req_apps, list):
+                failures.append(f"malformed_decision:{src_label}:{s_dec_id}:required_approvals_not_list")
+            else:
+                for a_idx, astep in enumerate(req_apps):
+                    if not isinstance(astep, Mapping):
+                        failures.append(
+                            f"malformed_decision:{src_label}:{s_dec_id}:required_approval_{a_idx}_not_object"
+                        )
+                        continue
+                    _check_nested_timestamps(
+                        astep,
+                        label_prefix=f"{src_label}_decision_{s_dec_id}_required_approval_{a_idx}",
+                        page_label=page_label,
+                        page_snap_dt=page_snap_dt,
+                        reject_blank=True,
+                    )
+
+        if isinstance(dec.get("proposed_changes"), Mapping):
+            pc = dec["proposed_changes"]
+            _check_nested_timestamps(
+                pc,
+                label_prefix=f"{src_label}_decision_{s_dec_id}_proposed_changes",
+                page_label=page_label,
+                page_snap_dt=page_snap_dt,
+            )
+            if isinstance(pc.get("change_details"), list):
+                for c_idx, cdet in enumerate(pc["change_details"]):
+                    if isinstance(cdet, Mapping):
+                        _check_nested_timestamps(
+                            cdet,
+                            label_prefix=f"{src_label}_decision_{s_dec_id}_proposed_changes_detail_{c_idx}",
+                            page_label=page_label,
+                            page_snap_dt=page_snap_dt,
+                        )
+
+        if isinstance(dec.get("rollback_followthrough"), Mapping):
+            _check_nested_timestamps(
+                dec["rollback_followthrough"],
+                label_prefix=f"{src_label}_decision_{s_dec_id}_rollback_followthrough",
+                page_label=page_label,
+                page_snap_dt=page_snap_dt,
+            )
+
+        if isinstance(dec.get("approval_decision"), Mapping):
+            app_dec = dec["approval_decision"]
+            _check_nested_timestamps(
+                app_dec,
+                label_prefix=f"{src_label}_decision_{s_dec_id}_approval_decision",
+                page_label=page_label,
+                page_snap_dt=page_snap_dt,
+            )
+            if isinstance(app_dec.get("evidence_refs"), list):
+                for e_idx, eref in enumerate(app_dec["evidence_refs"]):
+                    if isinstance(eref, Mapping):
+                        _check_nested_timestamps(
+                            eref,
+                            label_prefix=f"{src_label}_decision_{s_dec_id}_approval_decision_evidence_ref_{e_idx}",
+                            page_label=page_label,
+                            page_snap_dt=page_snap_dt,
+                        )
+
     for src_label, raw_dec_list, dec_page_snaps in (
         ("owner", owner_decisions_raw, owner_dec_page_snapshots),
         ("bff", bff_decisions_raw, bff_dec_page_snapshots),
@@ -5790,7 +6161,7 @@ def verify_snapshot(
                 dec_id=j_dec_id,
                 page_label=page_label,
                 page_snap_dt=j_snap_dt,
-                check_qual_eval=False,
+                check_qual_eval=True,
             )
         for sub_key in ("postmortem", "freeze_order", "freezeOrder", "rollback", "mutation_review", "mutationReview", "record"):
             if sub_key in embedded_dec_keys:
@@ -5803,15 +6174,82 @@ def verify_snapshot(
                     page_label=page_label,
                     page_snap_dt=j_snap_dt,
                 )
-                if sub_key in ("mutation_review", "mutationReview") and isinstance(
-                    sub_obj.get("approval_decision"), Mapping
-                ):
-                    _check_nested_timestamps(
-                        sub_obj["approval_decision"],
-                        label_prefix=f"bff_journal_item_{ji_id}_{sub_key}_approval_decision",
-                        page_label=page_label,
-                        page_snap_dt=j_snap_dt,
-                    )
+                if sub_key in ("mutation_review", "mutationReview"):
+                    mr_dec_id_win = _record_id(sub_obj, "decision_id", "id", "evolution_decision_id") or ji_id
+                    s_mr_dec_id_win = _sanitize_identifier(mr_dec_id_win)
+                    if "created_at" in sub_obj and sub_obj.get("created_at") is not None:
+                        mr_created_dt = _parse_rfc3339(sub_obj.get("created_at"))
+                        raw_mr_dec = (
+                            owner_decisions_by_id.get(mr_dec_id_win)
+                            or bff_decisions_by_id.get(mr_dec_id_win)
+                            or decisions_by_id.get(mr_dec_id_win)
+                        )
+                        mr_st = (
+                            _decision_status(sub_obj)
+                            if any(k in sub_obj and sub_obj.get(k) is not None for k in ("decision_state", "status", "state"))
+                            else (_decision_status(raw_mr_dec) if isinstance(raw_mr_dec, Mapping) else "")
+                        )
+                        if mr_created_dt is not None and mr_st == "proposed":
+                            for _, q_eval_dt in qual_eval_dts:
+                                if mr_created_dt > q_eval_dt and mr_dec_id_win not in seen_newer_decisions:
+                                    seen_newer_decisions.add(mr_dec_id_win)
+                                    failures.append(
+                                        f"window_drift:decision_newer_than_qualification_report:{s_mr_dec_id_win}"
+                                    )
+                                    break
+                    if "review_chain" in sub_obj and sub_obj.get("review_chain") is not None:
+                        mr_rc = sub_obj.get("review_chain")
+                        if not isinstance(mr_rc, list):
+                            failures.append(
+                                f"malformed_decision:bff_journal_{sub_key}:{s_mr_dec_id_win}:review_chain_not_list"
+                            )
+                        else:
+                            for r_idx, rstep in enumerate(mr_rc):
+                                if not isinstance(rstep, Mapping):
+                                    failures.append(
+                                        f"malformed_decision:bff_journal_{sub_key}:{s_mr_dec_id_win}:review_step_{r_idx}_not_object"
+                                    )
+                                    continue
+                                _check_nested_timestamps(
+                                    rstep,
+                                    label_prefix=f"bff_journal_item_{ji_id}_{sub_key}_review_chain_{r_idx}",
+                                    page_label=page_label,
+                                    page_snap_dt=j_snap_dt,
+                                    reject_blank=True,
+                                )
+                    if "required_approvals" in sub_obj and sub_obj.get("required_approvals") is not None:
+                        mr_ra = sub_obj.get("required_approvals")
+                        if not isinstance(mr_ra, list):
+                            failures.append(
+                                f"malformed_decision:bff_journal_{sub_key}:{s_mr_dec_id_win}:required_approvals_not_list"
+                            )
+                        else:
+                            for a_idx, astep in enumerate(mr_ra):
+                                if not isinstance(astep, Mapping):
+                                    failures.append(
+                                        f"malformed_decision:bff_journal_{sub_key}:{s_mr_dec_id_win}:required_approval_{a_idx}_not_object"
+                                    )
+                                    continue
+                                _check_nested_timestamps(
+                                    astep,
+                                    label_prefix=f"bff_journal_item_{ji_id}_{sub_key}_required_approvals_{a_idx}",
+                                    page_label=page_label,
+                                    page_snap_dt=j_snap_dt,
+                                    reject_blank=True,
+                                )
+                    for rel_path, idx_suffix, nested_map in _iter_mutation_review_nested_mappings(
+                        sub_obj, include_provenance=True
+                    ):
+                        if rel_path in ("review_step", "required_approval"):
+                            continue
+                        safe_rel = rel_path.replace(".", "_")
+                        safe_idx = idx_suffix.replace("[", "_").replace("]", "")
+                        _check_nested_timestamps(
+                            nested_map,
+                            label_prefix=f"bff_journal_item_{ji_id}_{sub_key}_{safe_rel}{safe_idx}",
+                            page_label=page_label,
+                            page_snap_dt=j_snap_dt,
+                        )
 
     for src_label, raw_prog_list, prog_page_snaps in (
         ("owner", owner_programs_raw, owner_prog_page_snapshots),
@@ -6658,6 +7096,10 @@ def verify_snapshot(
                             failures.append(
                                 f"malformed_decision:{src_label}:{s_dec_id}:threshold_snapshots[{snap_idx}]:invalid_comparator"
                             )
+        _, ra_trig_errs = (
+            lambda _res: (_res[0], _res[2])
+        )(_extract_risk_assessment_triggers(dec, prefix=metric_prefix))
+        failures.extend(ra_trig_errs)
         _, top_m_errs = _extract_explicit_metrics(
             dec,
             prefix=metric_prefix,
@@ -6691,6 +7133,11 @@ def verify_snapshot(
                 _decision_program_ref(d_obj),
                 _extract_decision_target_id(d_obj)[0],
                 _extract_decision_action_type(d_obj)[0],
+                _is_qualifier_infrastructure_decision(d_obj),
+                str(_meta_dict(d_obj).get("runtime_binding_id") or d_obj.get("runtime_binding_id") or "").strip(),
+                _incident_ref(d_obj),
+                str(_meta_dict(d_obj).get("data_scope") or d_obj.get("data_scope") or "").strip().lower(),
+                _normalize_timestamp_key(d_obj.get("created_at")),
             )
             r_sig = (
                 _record_id(r_obj, "decision_id", "id", "evolution_decision_id"),
@@ -6701,6 +7148,11 @@ def verify_snapshot(
                 _decision_program_ref(r_obj),
                 _extract_decision_target_id(r_obj)[0],
                 _extract_decision_action_type(r_obj)[0],
+                _is_qualifier_infrastructure_decision(r_obj),
+                str(_meta_dict(r_obj).get("runtime_binding_id") or r_obj.get("runtime_binding_id") or "").strip(),
+                _incident_ref(r_obj),
+                str(_meta_dict(r_obj).get("data_scope") or r_obj.get("data_scope") or "").strip().lower(),
+                _normalize_timestamp_key(r_obj.get("created_at")),
             )
             if not _strict_json_equal(d_sig, r_sig):
                 s_ref = _sanitize_identifier(d_sig[0] or r_sig[0] or f"idx_{j_idx}")
@@ -6752,6 +7204,21 @@ def verify_snapshot(
                     failures.append(f"malformed_decision:bff_journal_{sub_key}:{s_j_dec_id}:{err}")
                 has_journal_decision_contradiction = True
 
+            j_meta = _meta_dict(j_dec)
+            j_rb_err = False
+            for rb_owner, rb_raw in (
+                ("metadata.runtime_binding_id", j_meta.get("runtime_binding_id") if "runtime_binding_id" in j_meta else None),
+                ("runtime_binding_id", j_dec.get("runtime_binding_id") if "runtime_binding_id" in j_dec else None),
+            ):
+                if rb_raw is not None and not isinstance(rb_raw, str):
+                    failures.append(
+                        f"malformed_decision:bff_journal_{sub_key}:{s_j_dec_id}:invalid_{rb_owner}"
+                    )
+                    has_journal_decision_contradiction = True
+                    j_rb_err = True
+            j_binding = str(j_meta.get("runtime_binding_id") or j_dec.get("runtime_binding_id") or "").strip()
+            j_scope = str(j_meta.get("data_scope") or j_dec.get("data_scope") or "").strip().lower()
+
             for raw_label, raw_map in raw_decision_maps:
                 if j_dec_id not in raw_map:
                     failures.append(
@@ -6800,6 +7267,41 @@ def verify_snapshot(
                         f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:action_type_differ"
                     )
                     has_journal_decision_contradiction = True
+                if _is_qualifier_infrastructure_decision(j_dec) != _is_qualifier_infrastructure_decision(raw_dec):
+                    failures.append(
+                        f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:infrastructure_exclusion_differ"
+                    )
+                    has_journal_decision_contradiction = True
+                if not j_rb_err and ("metadata" in j_dec or "runtime_binding_id" in j_dec):
+                    raw_meta = _meta_dict(raw_dec)
+                    raw_binding = str(
+                        raw_meta.get("runtime_binding_id") or raw_dec.get("runtime_binding_id") or ""
+                    ).strip()
+                    if j_binding != raw_binding:
+                        failures.append(
+                            f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:runtime_binding_id_differ"
+                        )
+                        has_journal_decision_contradiction = True
+                if "linked_incident_id" in j_dec or "incident_ref" in j_dec or "metadata" in j_dec:
+                    if _incident_ref(j_dec) != _incident_ref(raw_dec):
+                        failures.append(
+                            f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:incident_ref_differ"
+                        )
+                        has_journal_decision_contradiction = True
+                raw_meta = _meta_dict(raw_dec)
+                raw_scope = str(raw_meta.get("data_scope") or raw_dec.get("data_scope") or "").strip().lower()
+                if (j_scope or raw_scope) and (
+                    "data_scope" in j_dec or "data_scope" in j_meta or "metadata" in j_dec
+                ) and j_scope != raw_scope:
+                    failures.append(
+                        f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:data_scope_differ"
+                    )
+                    has_journal_decision_contradiction = True
+                if _normalize_timestamp_key(j_dec.get("created_at")) != _normalize_timestamp_key(raw_dec.get("created_at")):
+                    failures.append(
+                        f"journal_decision_mismatch:{raw_label}:{sub_key}:{s_j_dec_id}:created_at_differ"
+                    )
+                    has_journal_decision_contradiction = True
 
         ref_dec_ids: List[str] = list(dict.fromkeys(embedded_dec_ids))
         if not ref_dec_ids and j_entry_type == "evolution_decision":
@@ -6818,7 +7320,7 @@ def verify_snapshot(
 
         s_ref = _sanitize_identifier(ref_dec_ids[0] if ref_dec_ids else (src_id_str or f"idx_{j_idx}"))
 
-        mr_resolved: List[Tuple[str, str, str]] = []
+        mr_resolved: List[Tuple[str, str, str, Any]] = []
         for mr_key, mr_val in mutation_reviews:
             if not isinstance(mr_val, Mapping):
                 failures.append(f"malformed_journal_item:{s_ref}:{mr_key}_not_object")
@@ -6880,7 +7382,134 @@ def verify_snapshot(
                     journal_rev_links.append((target_did, mr_pid, "journal_mutation_review"))
 
             mr_prog_ref = _decision_program_ref(mr_val)
-            mr_resolved.append((mr_key, mr_dec_id, mr_prog_ref))
+            mr_triggers, mr_trig_metrics, mr_trig_errs = _extract_risk_assessment_triggers(
+                mr_val, prefix=f"bff_journal_{mr_key}:{s_mr_id}"
+            )
+            if mr_trig_errs:
+                failures.extend(mr_trig_errs)
+                has_journal_decision_contradiction = True
+            mr_top_m, mr_top_m_errs = _extract_explicit_metrics(
+                mr_val, prefix=f"bff_journal_{mr_key}:{s_mr_id}"
+            )
+            if mr_top_m_errs:
+                failures.extend(mr_top_m_errs)
+                has_journal_decision_contradiction = True
+            mr_all_metrics = set(mr_trig_metrics) | {m for _, m in mr_top_m}
+            for target_did in target_rev_dids:
+                if "incident_followup_required" in mr_all_metrics:
+                    incident_followup_ids.add(target_did)
+                if "severity1_incident_count" in mr_all_metrics:
+                    incident_severity_ids.add(target_did)
+            mr_trig_sig = (
+                _threshold_triggers_sig(mr_triggers, numeric_strings=False)
+                if mr_triggers is not None
+                else None
+            )
+            mr_resolved.append((mr_key, mr_dec_id, mr_prog_ref, mr_trig_sig))
+            if mr_triggers is not None and not mr_trig_errs:
+                for sub_key, j_dec in embedded_decs:
+                    j_dec_id = _record_id(j_dec, "decision_id", "id", "evolution_decision_id")
+                    if not mr_dec_id or mr_dec_id == j_dec_id:
+                        exp_mode, exp_trigs = _expected_mutation_threshold_triggers(j_dec)
+                        num_str = exp_mode == "derived"
+                        if not _strict_json_equal(
+                            _threshold_triggers_sig(mr_triggers, numeric_strings=num_str),
+                            _threshold_triggers_sig(exp_trigs, numeric_strings=num_str),
+                        ):
+                            failures.append(
+                                f"journal_decision_mismatch:item:{mr_key}_{sub_key}:{s_mr_id}:threshold_triggers_differ"
+                            )
+                            has_journal_decision_contradiction = True
+                if mr_dec_id:
+                    for raw_label, raw_map in raw_decision_maps:
+                        if mr_dec_id in raw_map:
+                            exp_mode, exp_trigs = _expected_mutation_threshold_triggers(raw_map[mr_dec_id])
+                            num_str = exp_mode == "derived"
+                            if not _strict_json_equal(
+                                _threshold_triggers_sig(mr_triggers, numeric_strings=num_str),
+                                _threshold_triggers_sig(exp_trigs, numeric_strings=num_str),
+                            ):
+                                failures.append(
+                                    f"journal_decision_mismatch:{raw_label}:{mr_key}:{s_mr_id}:threshold_triggers_differ"
+                                )
+                                has_journal_decision_contradiction = True
+            if mr_top_m and not mr_top_m_errs and mr_dec_id:
+                mr_top_metric_set = {m for _, m in mr_top_m}
+                for raw_label, raw_map in raw_decision_maps:
+                    if mr_dec_id in raw_map and not mr_top_metric_set.issubset(_decision_metrics(raw_map[mr_dec_id])):
+                        failures.append(
+                            f"journal_decision_mismatch:{raw_label}:{mr_key}:{s_mr_id}:metrics_differ"
+                        )
+                        has_journal_decision_contradiction = True
+
+            if "metadata" in mr_val or "runtime_binding_id" in mr_val:
+                mr_meta = _meta_dict(mr_val)
+                mr_rb_err = False
+                for rb_owner, rb_raw in (
+                    ("metadata.runtime_binding_id", mr_meta.get("runtime_binding_id") if "runtime_binding_id" in mr_meta else None),
+                    ("runtime_binding_id", mr_val.get("runtime_binding_id") if "runtime_binding_id" in mr_val else None),
+                ):
+                    if rb_raw is not None and not isinstance(rb_raw, str):
+                        failures.append(
+                            f"malformed_decision:bff_journal_{mr_key}:{s_mr_id}:invalid_{rb_owner}"
+                        )
+                        has_journal_decision_contradiction = True
+                        mr_rb_err = True
+                if not mr_rb_err:
+                    mr_binding = str(
+                        mr_meta.get("runtime_binding_id") or mr_val.get("runtime_binding_id") or ""
+                    ).strip()
+                    for sub_key, j_dec in embedded_decs:
+                        j_dec_id = _record_id(j_dec, "decision_id", "id", "evolution_decision_id")
+                        if not mr_dec_id or mr_dec_id == j_dec_id:
+                            if _is_qualifier_infrastructure_decision(mr_val) != _is_qualifier_infrastructure_decision(j_dec):
+                                failures.append(
+                                    f"journal_decision_mismatch:item:{mr_key}_{sub_key}:{s_mr_id}:infrastructure_exclusion_differ"
+                                )
+                                has_journal_decision_contradiction = True
+                            j_meta_b = str(
+                                _meta_dict(j_dec).get("runtime_binding_id") or j_dec.get("runtime_binding_id") or ""
+                            ).strip()
+                            if mr_binding != j_meta_b:
+                                failures.append(
+                                    f"journal_decision_mismatch:item:{mr_key}_{sub_key}:{s_mr_id}:runtime_binding_id_differ"
+                                )
+                                has_journal_decision_contradiction = True
+                    if mr_dec_id:
+                        for raw_label, raw_map in raw_decision_maps:
+                            if mr_dec_id in raw_map:
+                                raw_dec = raw_map[mr_dec_id]
+                                if _is_qualifier_infrastructure_decision(mr_val) != _is_qualifier_infrastructure_decision(raw_dec):
+                                    failures.append(
+                                        f"journal_decision_mismatch:{raw_label}:{mr_key}:{s_mr_id}:infrastructure_exclusion_differ"
+                                    )
+                                    has_journal_decision_contradiction = True
+                                raw_meta_b = str(
+                                    _meta_dict(raw_dec).get("runtime_binding_id") or raw_dec.get("runtime_binding_id") or ""
+                                ).strip()
+                                if mr_binding != raw_meta_b:
+                                    failures.append(
+                                        f"journal_decision_mismatch:{raw_label}:{mr_key}:{s_mr_id}:runtime_binding_id_differ"
+                                    )
+                                    has_journal_decision_contradiction = True
+
+            if "created_at" in mr_val and mr_val.get("created_at") is not None:
+                mr_created_key = _normalize_timestamp_key(mr_val.get("created_at"))
+                for sub_key, j_dec in embedded_decs:
+                    j_dec_id = _record_id(j_dec, "decision_id", "id", "evolution_decision_id")
+                    if (not mr_dec_id or mr_dec_id == j_dec_id) and mr_created_key != _normalize_timestamp_key(j_dec.get("created_at")):
+                        failures.append(
+                            f"journal_decision_mismatch:item:{mr_key}_{sub_key}:{s_mr_id}:created_at_differ"
+                        )
+                        has_journal_decision_contradiction = True
+                if mr_dec_id:
+                    for raw_label, raw_map in raw_decision_maps:
+                        if mr_dec_id in raw_map and mr_created_key != _normalize_timestamp_key(raw_map[mr_dec_id].get("created_at")):
+                            failures.append(
+                                f"journal_decision_mismatch:{raw_label}:{mr_key}:{s_mr_id}:created_at_differ"
+                            )
+                            has_journal_decision_contradiction = True
+
             if mr_rev_pids or any(k in mr_val for k in ("metadata", "program_id", "programId")):
                 for sub_key, j_dec in embedded_decs:
                     j_dec_id = _record_id(j_dec, "decision_id", "id", "evolution_decision_id")
@@ -6996,10 +7625,20 @@ def verify_snapshot(
                 has_journal_decision_contradiction = True
 
         if len(mr_resolved) == 2:
-            (_, mr_id_a, mr_prog_a), (_, mr_id_b, mr_prog_b) = mr_resolved
-            if (mr_id_a, mr_prog_a) != (mr_id_b, mr_prog_b):
+            (_, mr_id_a, mr_prog_a, mr_trig_a), (_, mr_id_b, mr_prog_b, mr_trig_b) = mr_resolved
+            if (mr_id_a, mr_prog_a, mr_trig_a) != (mr_id_b, mr_prog_b, mr_trig_b):
                 failures.append(f"journal_decision_mismatch:{s_ref}:mutation_review_alias_conflict")
                 has_journal_decision_contradiction = True
+
+        if "created_at" in j_item and j_item.get("created_at") is not None and ref_dec_ids:
+            outer_created_key = _normalize_timestamp_key(j_item.get("created_at"))
+            for did in ref_dec_ids:
+                for raw_label, raw_map in raw_decision_maps:
+                    if did in raw_map and outer_created_key != _normalize_timestamp_key(raw_map[did].get("created_at")):
+                        failures.append(
+                            f"journal_decision_mismatch:{raw_label}:item:{s_ref}:outer_created_at_differ"
+                        )
+                        has_journal_decision_contradiction = True
 
         if any(k in j_item for k in ("status", "decision_state", "state")):
             outer_st_found, outer_st_errs = _extract_explicit_statuses(
