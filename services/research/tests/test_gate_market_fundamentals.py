@@ -243,13 +243,23 @@ def _screened_card_artifact(
     return artifact
 
 
-def _revenue_card_artifact(strategy_id: str, *, symbols: list[str] | None = None) -> dict[str, Any]:
+def _revenue_card_artifact(
+    strategy_id: str,
+    *,
+    symbols: list[str] | None = None,
+    availability_lag_days: int = 10,
+) -> dict[str, Any]:
     return _screened_card_artifact(
         strategy_id,
         symbols=symbols,
         inputs=[
             {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
-            {"name": "rev_yoy", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": 10},
+            {
+                "name": "rev_yoy",
+                "dataset": MONTHLY,
+                "field": "yoy",
+                "availability_lag_days": availability_lag_days,
+            },
         ],
         screen_steps=[
             {"kind": "filter", "refresh": "monthly",
@@ -2522,3 +2532,396 @@ def test_non_card_factor_rule_inline_features_by_instrument_and_resolver_preserv
     assert len(seen_bindings) == 2
     assert seen_bindings[1]["strategy_inputs"] == art["strategy_logic"]["inputs"]
     assert card_exc.value.reason.startswith(f"needs_data:{MONTHLY}.yoy:coverage=0/2:")
+
+
+def test_card_availability_lag_days_enforced_across_probe_admission_resolver_and_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+    from services.research.alpha_replication.revalidation_worker import EvaluationDeferred
+    from services.research.tests.test_card_gate_evaluation_ready import Probe
+
+    days = _trading_days(10, "2026-06-12")
+    assert days[0] == "2026-06-01"
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    rows = [
+        _filing(
+            MONTHLY,
+            symbol=sym,
+            event="2026-03-31",
+            available_time="2026-04-10T10:00:00Z",
+            revenue=100,
+            mom=1.0,
+            yoy=15.0,
+        )
+        for sym in symbols
+        if sym != "2330.TW"
+    ]
+    rows.append(
+        _filing(
+            MONTHLY,
+            symbol="2330.TW",
+            event="2026-04-30",
+            available_time="2026-05-10T10:00:00Z",
+            revenue=120,
+            mom=2.0,
+            yoy=20.0,
+        )
+    )
+    _write(store_dir, MONTHLY, "2026-05-15", *rows)
+    market = tds.market_from_dataset(dataset, root=store_dir)
+
+    art_lag10 = _revenue_card_artifact("strat-rev-lag10", symbols=symbols, availability_lag_days=10)
+    art_lag60 = _revenue_card_artifact("strat-rev-lag60", symbols=symbols, availability_lag_days=60)
+
+    def _alias_lag_artifact(strategy_id: str, first_lag: int, second_lag: int) -> dict[str, Any]:
+        return _screened_card_artifact(
+            strategy_id,
+            symbols=symbols,
+            inputs=[
+                {"name": "close", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+                {"name": "rev_a", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": first_lag},
+                {"name": "rev_b", "dataset": MONTHLY, "field": "yoy", "availability_lag_days": second_lag},
+            ],
+            screen_steps=[
+                {"kind": "filter", "refresh": "monthly",
+                 "expression": {"op": "gt", "args": [{"ref": "rev_a"}, {"const_param": "rev_min"}]}},
+            ],
+            signal={"op": "add", "args": [{"ref": "rev_b"}, {"op": "ts_mean", "args": [{"ref": "close"}, {"const_param": "w"}]}]},
+            extra_params={"rev_min": 0.0},
+            extra_controls=[_ctl("rev_min", 0.0, -10.0, 10.0, 0.1)],
+        )
+
+    art_alias_10_60 = _alias_lag_artifact("strat-rev-alias-10-60", 10, 60)
+    art_alias_60_10 = _alias_lag_artifact("strat-rev-alias-60-10", 60, 10)
+
+    # Confirm exact evaluator parity at 2026-06-01T08:00:00Z vs 2026-06-29T00:00:00Z.
+    for sym in symbols:
+        res10 = fr.resolve_point_in_time_inputs(
+            art_lag10["strategy_logic"],
+            [100.0],
+            features=market["symbols"][sym]["features"],
+            decision_time="2026-06-01T08:00:00Z",
+        )
+        assert len(res10["rev_yoy"]) == 1
+        if sym != "2330.TW":
+            res60 = fr.resolve_point_in_time_inputs(
+                art_lag60["strategy_logic"],
+                [100.0],
+                features=market["symbols"][sym]["features"],
+                decision_time="2026-06-01T08:00:00Z",
+            )
+            assert res60["rev_yoy"] == (15.0,)
+        else:
+            with pytest.raises(fr.FactorRuleValidationError, match="has no visible observations at decision_time="):
+                fr.resolve_point_in_time_inputs(
+                    art_lag60["strategy_logic"],
+                    [100.0],
+                    features=market["symbols"][sym]["features"],
+                    decision_time="2026-06-01T08:00:00Z",
+                )
+            res60_later = fr.resolve_point_in_time_inputs(
+                art_lag60["strategy_logic"],
+                [100.0],
+                features=market["symbols"][sym]["features"],
+                decision_time="2026-06-29T00:00:00Z",
+            )
+            assert res60_later["rev_yoy"] == (20.0,)
+
+    # Probe verdict: lag-60 and both multi-alias cards held 59/60:uncovered=2330.TW, lag-10 served.
+    expected_reason = f"needs_data:{MONTHLY}.yoy:coverage=59/60:uncovered=2330.TW"
+    probe_cards = [
+        _draft_card_entry("reg-lag60", art_lag60),
+        _draft_card_entry("reg-alias-10-60", art_alias_10_60),
+        _draft_card_entry("reg-alias-60-10", art_alias_60_10),
+        _draft_card_entry("reg-lag10", art_lag10),
+    ]
+    cards_file = tmp_path / "probe_cards.json"
+    cards_file.write_text(json.dumps({"items": [{"entry": c} for c in probe_cards]}), encoding="utf-8")
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_code, report = probe.run_probe(store_root=store_dir, cards_file=cards_file)
+    assert rc_code == 0, report
+    by_reg = {c["registry_id"]: c for c in report["cards"]}
+    assert by_reg["reg-lag60"]["verdict"] == "held" and by_reg["reg-lag60"]["reason"] == expected_reason
+    assert by_reg["reg-alias-10-60"]["verdict"] == "held" and by_reg["reg-alias-10-60"]["reason"] == expected_reason
+    assert by_reg["reg-alias-60-10"]["verdict"] == "held" and by_reg["reg-alias-60-10"]["reason"] == expected_reason
+    assert by_reg["reg-lag10"]["verdict"] == "served" and by_reg["reg-lag10"]["reason"] is None
+
+    # Admission controller holds lag-60 with zero proposals/admissions and admits lag-10 control.
+    resolved_payload = {
+        **dataset,
+        "dataset_id": dataset["dataset_id"],
+        "snapshot_id": dataset["dataset_id"],
+        "compiled_dataset_ref": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "source_dataset_refs": [f"daily_bars:{dataset['dataset_id']}"],
+        "candidate_pool_market": market,
+    }
+    adm_dir = tmp_path / "adm"
+    adm_dir.mkdir()
+    adm_store = ReplicationAdmissionStore(adm_dir)
+    registrar, reg_calls = _recording_registrar()
+    state = ControllerState(
+        controller_id="c-lag",
+        controller_name="alpha-replication-controller",
+        environment="test",
+        tenant_id="tenant-a",
+        deployment={"git_sha": "sha"},
+    )
+    state_store = ControllerStateStore(tmp_path / "state.json")
+    state_store.save(state)
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test",
+        registry_url="http://registry.test",
+        state_path=tmp_path / "state.json",
+        data_dir=adm_dir,
+        seed_store_path=tmp_path / "none.jsonl",
+        authority=FakeAuthority(),
+        admission_store=adm_store,
+        card_registrar=registrar,
+        card_matcher=lambda e, d: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
+        dataset_resolver=lambda b: copy.deepcopy(resolved_payload),
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    draft_60 = _draft_card_entry("reg-adm-lag60", art_lag60)
+    draft_10 = _draft_card_entry("reg-adm-lag10", art_lag10)
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[draft_60]), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
+        tick_60 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+    assert tick_60["reconcile"]["card_admissions"] == []
+    assert adm_store.get_admission("tenant-a", "reg-adm-lag60") is None
+    assert reg_calls == []
+    assert tick_60["reconcile"]["card_path"]["held_drafts"] == 1
+
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[draft_10]), \
+         mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
+        tick_10 = run_controller_tick(config=config, state=state, store=state_store, writer=None)
+    assert len(tick_10["reconcile"]["card_admissions"]) == 1
+    assert tick_10["reconcile"]["card_admissions"][0]["status"] == "admitted"
+    assert adm_store.get_admission("tenant-a", "reg-adm-lag10") is not None
+
+    # Dataset resolver fails closed with needs_data for lag-60 and succeeds for lag-10.
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(store_dir)})
+        with pytest.raises(gmd.GovernedMarketDatasetError) as res_exc:
+            resolver({
+                "dataset_id": GOVERNED_MARKET_DATASET_ID,
+                "scope": "all_governed_tw",
+                "strategy_inputs": art_lag60["strategy_logic"]["inputs"],
+            })
+        assert res_exc.value.code == "needs_data"
+        assert str(res_exc.value) == f"needs_data: {expected_reason}"
+        resolved_10 = resolver({
+            "dataset_id": GOVERNED_MARKET_DATASET_ID,
+            "scope": "all_governed_tw",
+            "strategy_inputs": art_lag10["strategy_logic"]["inputs"],
+        })
+        assert resolved_10["candidate_pool_market"]["fundamentals"][MONTHLY]["in_sample_coverage"] == "60/60"
+
+    # Worker run_once with Probe mocks: lag-60 deferred (zero task/backtest/gate/attempt), lag-10 executes once.
+    mib = 1024 * 1024
+    for label, art, expect_served in (("lag60", art_lag60, False), ("lag10", art_lag10, True)):
+        wdir = tmp_path / f"worker_{label}"
+        wdir.mkdir()
+        authority = FakeAuthority()
+        queue = AlphaReplicationQueue(wdir)
+        worker = AlphaRevalidationWorker(
+            queue,
+            wdir,
+            authority=authority,
+            registry_url="http://registry.test",
+            lease_seconds=300,
+            dataset_resolver=lambda b: copy.deepcopy(resolved_payload),
+            memory_probe=lambda: (100 * mib, 768 * mib),
+        )
+        worker._backtest_run_store = mock.Mock()
+        payload, reg_entry = _approved_card_pair_local(
+            f"reg-w-{label}-1.0.0",
+            art,
+            backtest_dataset={
+                "dataset_id": dataset["dataset_id"],
+                "binding": "governed_reference",
+                "scope": "all_governed_tw",
+            },
+        )
+        queue.enqueue(payload)
+        pr = Probe(wdir, {payload["strategy_spec_id"]: reg_entry})
+        if not expect_served:
+            with pytest.raises(EvaluationDeferred) as lift_exc:
+                worker._lift_card_inputs(reg_entry["metadata"]["strategy_spec"])
+            assert lift_exc.value.reason == expected_reason
+            result = pr.run(worker, tenant="tenant-a")
+            assert result["deferred"] == [{
+                "tenant_id": "tenant-a",
+                "strategy_spec_id": payload["strategy_spec_id"],
+                "reason": expected_reason,
+            }]
+            assert result["created_authority_task_ids"] == []
+            assert result["created_authority_run_ids"] == []
+            assert result["created_experiment_task_ids"] == []
+            assert result["created_experiment_run_ids"] == []
+            assert result["errors"] == []
+            assert pr.protocol_datasets == []
+            assert pr.gate_requests == []
+            stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+            assert stored is not None and stored["attempt_count"] == 0 and stored["status"] == "pending"
+        else:
+            result = pr.run(worker, tenant="tenant-a")
+            assert result["deferred"] == []
+            assert result["errors"] == []
+            assert len(pr.protocol_datasets) == 1
+            assert len(pr.gate_requests) == 1
+            stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+            assert stored is not None and stored["attempt_count"] == 1
+
+
+def test_malformed_inline_fundamental_series_held_before_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from services.research.alpha_replication.revalidation_worker import EvaluationDeferred
+    from services.research.tests.test_card_gate_evaluation_ready import Probe
+
+    days = _trading_days(10, "2026-06-12")
+    assert days[0] == "2026-06-01"
+    symbols = sorted(f"{1100 + i}.TW" for i in range(60))
+    symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir,
+        MONTHLY,
+        "2026-05-15",
+        *[
+            _filing(
+                MONTHLY,
+                symbol=sym,
+                event="2026-04-30" if sym == "2330.TW" else "2026-03-31",
+                available_time="2026-05-10T10:00:00Z" if sym == "2330.TW" else "2026-04-10T10:00:00Z",
+                revenue=100,
+                mom=1.0,
+                yoy=15.0,
+            )
+            for sym in symbols
+        ],
+    )
+    base_market = tds.market_from_dataset(dataset, root=store_dir)
+    art = _revenue_card_artifact("strat-inline-malformed", symbols=symbols, availability_lag_days=10)
+    expected_reason = f"needs_data:{MONTHLY}.yoy:coverage=59/60:uncovered=2330.TW"
+
+    # Control: clean inline market is served and passes _dated_input_features + resolve_point_in_time_inputs + _lift_card_inputs.
+    clean_inline = {
+        **dataset,
+        "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+        "candidate_pool_market": copy.deepcopy(base_market),
+    }
+    assert card_fundamental_coverage_reason({"strategy_artifact": art}, clean_inline["candidate_pool_market"], dataset=clean_inline) is None
+    cutoff = cp._cutoff(date.fromisoformat("2026-06-01"))
+    dated_2330 = cp._dated_input_features(
+        art["strategy_logic"]["inputs"],
+        {**clean_inline["candidate_pool_market"]["symbols"]["2330.TW"]["features"], "close": [
+            {"event_time": "2026-05-29T13:30:00+08:00", "available_time": "2026-05-29T08:00:00Z", "value": 100.0}
+        ]},
+        cutoff,
+    )
+    resolved_ctrl = fr.resolve_point_in_time_inputs(
+        art["strategy_logic"], [100.0], features=dated_2330, decision_time=cutoff
+    )
+    assert resolved_ctrl["rev_yoy"] == (15.0,)
+
+    mib = 1024 * 1024
+    ctrl_dir = tmp_path / "ctrl"
+    ctrl_dir.mkdir()
+    ctrl_worker = AlphaRevalidationWorker(
+        AlphaReplicationQueue(ctrl_dir),
+        ctrl_dir,
+        authority=FakeAuthority(),
+        registry_url="http://registry.test",
+        lease_seconds=300,
+        dataset_resolver=None,
+        memory_probe=lambda: (100 * mib, 768 * mib),
+    )
+    _, ctrl_entry = _approved_card_pair_local("reg-ctrl-inline", art, backtest_dataset=clean_inline)
+    lifted_ctrl = ctrl_worker._lift_card_inputs(ctrl_entry["metadata"]["strategy_spec"])
+    assert lifted_ctrl["backtest_dataset"]["dataset_id"] == "gmd-2026-10-30-aaaaaaaaaaaa"
+
+    bad_series_variants: list[tuple[str, Any, bool]] = [
+        ("missing_event_time", [{"available_time": "2026-05-10T10:00:00Z", "value": 20.0}], True),
+        ("mixed_valid_and_missing_event_time", [
+            {"event_time": "2026-03-31", "available_time": "2026-04-10T10:00:00Z", "value": 15.0},
+            {"available_time": "2026-05-10T10:00:00Z", "value": 20.0},
+        ], True),
+        ("unparseable_event_time", [{"event_time": "not-a-date", "available_time": "2026-05-10T10:00:00Z", "value": 20.0}], False),
+        ("row_level_lag60", [{"event_time": "2026-04-30", "available_time": "2026-05-10T10:00:00Z", "availability_lag_days": 60, "value": 20.0}], False),
+        ("non_numeric_value", [{"event_time": "2026-04-30", "available_time": "2026-05-10T10:00:00Z", "value": None}], False),
+        ("non_list_tuple_series", ({"event_time": "2026-04-30", "available_time": "2026-05-10T10:00:00Z", "value": 20.0},), True),
+    ]
+
+    for label, bad_series, check_missing_dated in bad_series_variants:
+        bad_market = copy.deepcopy(base_market)
+        bad_market["symbols"]["2330.TW"]["features"][f"{MONTHLY}.yoy"] = bad_series
+        if check_missing_dated:
+            with pytest.raises(fr.FactorRuleValidationError, match="missing_dated_input"):
+                cp._dated_input_features(
+                    [art["strategy_logic"]["inputs"][1]],
+                    bad_market["symbols"]["2330.TW"]["features"],
+                    cutoff,
+                )
+        bad_inline = {
+            **dataset,
+            "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "snapshot_id": "gmd-2026-10-30-aaaaaaaaaaaa",
+            "candidate_pool_market": bad_market,
+        }
+        assert card_fundamental_coverage_reason(
+            {"strategy_artifact": art}, bad_market, dataset=bad_inline
+        ) == expected_reason, label
+
+        vdir = tmp_path / f"v_{label}"
+        vdir.mkdir()
+        queue = AlphaReplicationQueue(vdir)
+        worker = AlphaRevalidationWorker(
+            queue,
+            vdir,
+            authority=FakeAuthority(),
+            registry_url="http://registry.test",
+            lease_seconds=300,
+            dataset_resolver=None,
+            memory_probe=lambda: (100 * mib, 768 * mib),
+        )
+        worker._backtest_run_store = mock.Mock()
+        payload, reg_entry = _approved_card_pair_local(
+            f"reg-{label}-1.0.0", art, backtest_dataset=bad_inline
+        )
+        with pytest.raises(EvaluationDeferred) as lift_exc:
+            worker._lift_card_inputs(reg_entry["metadata"]["strategy_spec"])
+        assert lift_exc.value.reason == expected_reason, label
+
+        if label == "missing_event_time":
+            queue.enqueue(payload)
+            pr = Probe(vdir, {payload["strategy_spec_id"]: reg_entry})
+            tick = pr.run(worker, tenant="tenant-a")
+            assert tick["deferred"] == [{
+                "tenant_id": "tenant-a",
+                "strategy_spec_id": payload["strategy_spec_id"],
+                "reason": expected_reason,
+            }]
+            assert tick["created_authority_task_ids"] == []
+            assert tick["created_authority_run_ids"] == []
+            assert tick["created_experiment_task_ids"] == []
+            assert tick["created_experiment_run_ids"] == []
+            assert tick["errors"] == []
+            assert pr.protocol_datasets == []
+            assert pr.gate_requests == []
+            stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
+            assert stored is not None and stored["attempt_count"] == 0 and stored["status"] == "pending"

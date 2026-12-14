@@ -350,6 +350,11 @@ def _attach_market_fundamentals(
 ) -> tuple[dict[str, Any], list[str]]:
     """Attach stored point-in-time monthly revenue & quarterly statements via the shared feed reader."""
     from services.registry.candidate_pool import _cutoff
+    from services.registry.factor_rule import (
+        FactorRuleValidationError,
+        _parse_timestamp_utc,
+        get_feature_definition,
+    )
     from services.source_ingestion.candidate_pool_market_feed import (
         _canonical,
         _parse_stored_available_time,
@@ -389,7 +394,7 @@ def _attach_market_fundamentals(
             if ref not in extra_source_refs:
                 extra_source_refs.append(ref)
 
-        by_field_symbol: dict[str, dict[str, list[tuple[datetime, dict[str, Any]]]]] = {
+        by_field_symbol: dict[str, dict[str, list[tuple[datetime, datetime, dict[str, Any]]]]] = {
             f: {} for f in allowed_fields
         }
         revisions: set[str] = set()
@@ -419,14 +424,21 @@ def _attach_market_fundamentals(
                 avail_dt = _parse_stored_available_time(avail_raw)
                 if avail_dt is None:
                     continue
+                try:
+                    event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
+                except FactorRuleValidationError:
+                    continue
                 if isinstance(rev, str) and rev.strip():
                     revisions.add(rev.strip())
                 by_field_symbol[field].setdefault(symbol, []).append(
-                    (avail_dt, {"event_time": event_raw, "available_time": avail_raw, "value": float(val)})
+                    (avail_dt, event_dt, {"event_time": event_raw, "available_time": avail_raw, "value": float(val)})
                 )
 
         fields_meta: dict[str, Any] = {}
         for field in allowed_fields:
+            cat_def = get_feature_definition(dataset, field)
+            cat_lag = cat_def.min_availability_lag_days if cat_def is not None else 0
+            cat_lag_delta = timedelta(days=cat_lag)
             sym_entries = by_field_symbol[field]
             stored_covered: list[str] = []
             in_sample_covered: set[str] = set()
@@ -434,22 +446,22 @@ def _attach_market_fundamentals(
             for symbol in sorted(sym_entries):
                 items = sym_entries[symbol]
                 # Deduplicate if multiple raw entity aliases collapsed onto the same canonical symbol.
-                dedup: dict[str, tuple[datetime, dict[str, Any]]] = {}
-                for avail_dt, item in items:
-                    dedup[item["event_time"]] = (avail_dt, item)
-                ordered_items = sorted(dedup.values(), key=lambda pair: (pair[1]["event_time"], pair[0]))
+                dedup: dict[str, tuple[datetime, datetime, dict[str, Any]]] = {}
+                for avail_dt, event_dt, item in items:
+                    dedup[item["event_time"]] = (avail_dt, event_dt, item)
+                ordered_items = sorted(dedup.values(), key=lambda triple: (triple[2]["event_time"], triple[0]))
                 if not ordered_items:
                     continue
                 stored_covered.append(symbol)
                 ds_stored_covered.add(symbol)
-                series_out = [pair[1] for pair in ordered_items]
+                series_out = [triple[2] for triple in ordered_items]
                 symbols[symbol].setdefault("features", {})[f"{dataset}.{field}"] = series_out
-                for avail_dt, item in ordered_items:
+                for avail_dt, event_dt, item in ordered_items:
                     if field_first_avail is None or avail_dt < field_first_avail[0]:
                         field_first_avail = (avail_dt, item["available_time"])
                     if ds_first_avail is None or avail_dt < ds_first_avail[0]:
                         ds_first_avail = (avail_dt, item["available_time"])
-                    if avail_dt <= in_sample_cutoff:
+                    if avail_dt <= in_sample_cutoff and event_dt + cat_lag_delta <= in_sample_cutoff:
                         in_sample_covered.add(symbol)
                         ds_in_sample_covered.add(symbol)
             uncovered = [s for s in boundary_symbols if s not in in_sample_covered]
@@ -534,6 +546,83 @@ def _governed_records_boundary(dataset: Mapping[str, Any] | None) -> tuple[bool,
     return True, record_symbols, first_day
 
 
+def _effective_fundamental_input_lag(item: Mapping[str, Any], ds: str, fld: str) -> tuple[str, int | None]:
+    """Return ``(lag_unit, effective_lag)`` matching ``factor_rule.resolve_point_in_time_inputs``."""
+    from services.registry.factor_rule import get_feature_definition
+
+    cat_def = get_feature_definition(ds, fld)
+    if cat_def is not None and cat_def.availability_lag_unit == "minutes":
+        raw_lag = item.get("availability_lag_minutes")
+        if raw_lag is None:
+            item_lag = 0
+        elif isinstance(raw_lag, bool) or not isinstance(raw_lag, int) or raw_lag < 0:
+            return ("minutes", None)
+        else:
+            item_lag = raw_lag
+        return ("minutes", max(item_lag, int(cat_def.min_availability_lag or 0)))
+
+    raw_lag = item.get("availability_lag_days")
+    if raw_lag is None:
+        item_lag = 0
+    elif isinstance(raw_lag, bool) or not isinstance(raw_lag, int) or raw_lag < 0:
+        return ("days", None)
+    else:
+        item_lag = raw_lag
+    min_lag = cat_def.min_availability_lag_days if cat_def is not None else 0
+    return ("days", max(item_lag, min_lag))
+
+
+def _series_has_visible_pre_is_observation(
+    series: Any,
+    *,
+    in_sample_cutoff: datetime,
+    lag_unit: str,
+    effective_lag: int | None,
+) -> bool:
+    """True when ``series`` is a valid dated list with >=1 visible numeric observation at ``in_sample_cutoff``."""
+    from services.registry.factor_rule import FactorRuleValidationError, _parse_timestamp_utc
+    from services.source_ingestion.candidate_pool_market_feed import _parse_stored_available_time
+
+    if effective_lag is None or not isinstance(series, list) or not series:
+        return False
+
+    latest: dict[tuple[Any, datetime], tuple[tuple[datetime, str], Mapping[str, Any]]] = {}
+    for obs in series:
+        if not isinstance(obs, Mapping):
+            return False
+        event_raw = obs.get("event_time")
+        avail_raw = obs.get("available_time")
+        if not event_raw or not avail_raw:
+            return False
+        avail_dt = _parse_stored_available_time(avail_raw)
+        if avail_dt is None:
+            return False
+        try:
+            event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
+        except FactorRuleValidationError:
+            return False
+        row_lag = obs.get("availability_lag_days")
+        lag = max(
+            effective_lag,
+            row_lag if isinstance(row_lag, int) and not isinstance(row_lag, bool) else 0,
+        )
+        lag_delta = timedelta(minutes=lag) if lag_unit == "minutes" else timedelta(days=lag)
+        if avail_dt > in_sample_cutoff or event_dt + lag_delta > in_sample_cutoff:
+            continue
+        key = (obs.get("entity"), event_dt)
+        rank = (avail_dt, str(obs.get("ingest_time") or ""))
+        if key not in latest or rank >= latest[key][0]:
+            latest[key] = (rank, obs)
+
+    if not latest:
+        return False
+    for _, obs in latest.values():
+        val = obs.get("value")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return False
+    return True
+
+
 def gate_market_fundamental_coverage_gaps(
     inputs: Sequence[Mapping[str, Any]] | None,
     market: Mapping[str, Any] | None,
@@ -542,15 +631,27 @@ def gate_market_fundamental_coverage_gaps(
 ) -> list[dict[str, Any]]:
     """Return coverage gaps for fundamental inputs where any boundary symbol lacks a pre-IS observation."""
     from services.registry.candidate_pool import _cutoff
-    from services.source_ingestion.candidate_pool_market_feed import _parse_stored_available_time
 
-    requested = sorted({
-        (str(item.get("dataset") or "").strip(), str(item.get("field") or "").strip())
-        for item in (inputs or ())
-        if isinstance(item, Mapping)
-        and str(item.get("dataset") or "").strip() in GATE_MARKET_FUNDAMENTAL_DATASETS
-        and str(item.get("field") or "").strip()
-    })
+    requested_lags: dict[tuple[str, str], tuple[str, int | None]] = {}
+    for item in (inputs or ()):
+        if not isinstance(item, Mapping):
+            continue
+        ds = str(item.get("dataset") or "").strip()
+        fld = str(item.get("field") or "").strip()
+        if ds not in GATE_MARKET_FUNDAMENTAL_DATASETS or not fld:
+            continue
+        lag_unit, lag_val = _effective_fundamental_input_lag(item, ds, fld)
+        key = (ds, fld)
+        if key not in requested_lags:
+            requested_lags[key] = (lag_unit, lag_val)
+        else:
+            prev_unit, prev_val = requested_lags[key]
+            if prev_val is None or lag_val is None:
+                requested_lags[key] = (prev_unit, None)
+            else:
+                requested_lags[key] = (prev_unit, max(prev_val, lag_val))
+
+    requested = sorted(requested_lags.items())
     if not requested:
         return []
     if market is None and isinstance(dataset, Mapping) and isinstance(dataset.get("candidate_pool_market"), Mapping):
@@ -583,7 +684,7 @@ def gate_market_fundamental_coverage_gaps(
 
     if not boundary or not records_ok or not market_ok:
         fail_gaps: list[dict[str, Any]] = []
-        for ds, fld in requested:
+        for (ds, fld), _ in requested:
             gap_entry: dict[str, Any] = {
                 "dataset": ds,
                 "field": fld,
@@ -601,7 +702,7 @@ def gate_market_fundamental_coverage_gaps(
     first_session = min(d for d in (record_first_day, market_first_day) if d is not None)
     in_sample_cutoff = _cutoff(first_session)
     gaps: list[dict[str, Any]] = []
-    for ds, fld in requested:
+    for (ds, fld), (lag_unit, effective_lag) in requested:
         feature_key = f"{ds}.{fld}"
         covered = 0
         uncovered: list[str] = []
@@ -609,19 +710,12 @@ def gate_market_fundamental_coverage_gaps(
             payload = market_by_sym.get(sym)
             feats = payload.get("features") if isinstance(payload, Mapping) else None
             series = feats.get(feature_key) if isinstance(feats, Mapping) else None
-            ok = False
-            if isinstance(series, Sequence) and not isinstance(series, (str, bytes)):
-                for obs in series:
-                    if not isinstance(obs, Mapping):
-                        continue
-                    val = obs.get("value")
-                    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-                        continue
-                    avail_raw = obs.get("available_time")
-                    avail_dt = _parse_stored_available_time(avail_raw)
-                    if avail_dt is not None and avail_dt <= in_sample_cutoff:
-                        ok = True
-                        break
+            ok = _series_has_visible_pre_is_observation(
+                series,
+                in_sample_cutoff=in_sample_cutoff,
+                lag_unit=lag_unit,
+                effective_lag=effective_lag,
+            )
             if ok:
                 covered += 1
             else:
