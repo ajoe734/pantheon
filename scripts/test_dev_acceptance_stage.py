@@ -3112,6 +3112,7 @@ def _build_bff_bundle(
             "telemetry_summary": {
                 "runtime_binding_id": bid,
                 "deployment_stage": "paper",
+                "executed_trade_count": fill_count,
                 "metrics": {"total_trades": fill_count},
                 "position_count": len(tp_positions),
                 "positions": tp_positions,
@@ -4502,3 +4503,290 @@ def test_paper_ledger_replacement_continuity_rejects_unattributed_holdings_and_s
     assert r5.returncode == 1, r5.stdout + r5.stderr
     by_rt5 = {a["runtime_id"]: a for a in json.loads(r5.stdout)["accounts"]}
     assert by_rt5["rt-ad81501b"]["code"] == "bff_attribution_mismatch"
+
+
+def test_paper_ledger_replacement_continuity_verifies_instrument_positions_and_integer_fill_count(tmp_path):
+    """Covers PR #8916 round-3 finding (1): persisted instrument_positions/ledger_book_from_state & non-bool fill_count."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _mutate_ledger(name: str, *, use_before: bool, binding_idx: int, target_rt: str, mutator, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        snap = sc["before_snapshot"] if use_before else sc["after_snapshot"]
+        root = sc["before_root"] if use_before else sc["after_root"]
+        lpath = root / paper_account_state_filename(snap["bindings"][binding_idx])
+        payload = json.loads(lpath.read_text(encoding="utf-8"))
+        mutator(payload)
+        lpath.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed", (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt]["status"] == "failed", (name, report)
+        assert by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    _mutate_ledger(
+        "after_empty_instrument_positions",
+        use_before=False,
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        mutator=lambda p: p.__setitem__("instrument_positions", []),
+        expected_code="ledger_instrument_positions_mismatch",
+    )
+    _mutate_ledger(
+        "before_empty_instrument_positions",
+        use_before=True,
+        binding_idx=0,
+        target_rt="rt-3b65a843",
+        mutator=lambda p: p.__setitem__("instrument_positions", []),
+        expected_code="ledger_instrument_positions_mismatch",
+    )
+    _mutate_ledger(
+        "after_wrong_instrument_binding",
+        use_before=False,
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        mutator=lambda p: p["instrument_positions"][0].__setitem__("persona_binding_id", "rb-cc-new"),
+        expected_code="ledger_instrument_positions_mismatch",
+    )
+    _mutate_ledger(
+        "after_wrong_instrument_qty",
+        use_before=False,
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        mutator=lambda p: p["instrument_positions"][0].__setitem__("quantity", 100.0),
+        expected_code="ledger_instrument_positions_mismatch",
+    )
+    _mutate_ledger(
+        "after_bool_fill_count",
+        use_before=False,
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        mutator=lambda p: p.__setitem__("fill_count", True),
+        expected_code="ledger_fill_count_mismatch",
+    )
+
+
+def test_paper_ledger_replacement_continuity_verifies_pnl_snapshots_and_recorded_initial_cash(tmp_path):
+    """Covers PR #8916 round-3 finding (2): pnl_snapshots attribution/counts/time & metadata.ledger_initial_cash."""
+    def _hy_pnl_snap(
+        *,
+        fill_count: int = 1,
+        pool_id: str = "pool-hy",
+        created_at: str = "2026-12-10T09:00:00Z",
+        include_paper_account: bool = True,
+        initial_cash: float | None = 100000.0,
+    ):
+        meta = {"runtime_binding_id": "rb-hy-new"}
+        if include_paper_account:
+            meta["paper_account"] = {
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-3b65a843",
+                "capital_pool_id": "pool-hy",
+                "deployment_mode": "paper",
+            }
+        metrics = {"fill_count": fill_count, "cash": 56938.73, "open_position_count": 1, "pnl": 0.0}
+        if initial_cash is not None:
+            metrics["initial_cash"] = initial_cash
+        return {
+            "event_id": "ev-hy-snap-new",
+            "event_type": "pnl_snapshot",
+            "binding_id": "rb-hy-new",
+            "runtime_binding_id": "rb-hy-new",
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-3b65a843",
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "created_at": created_at,
+            "metadata": meta,
+            "metrics": metrics,
+        }
+
+    def _run_case(name: str, mutator, *, target_rt: str, expected_exit: int, expected_code: str | None = None):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        if expected_exit == 0:
+            assert report["status"] == "passed", (name, report)
+            assert all(a["status"] == "passed" for a in report["accounts"]), (name, report)
+            return
+        expected_status = "unverifiable" if expected_exit == 77 else "failed"
+        assert report["status"] == expected_status, (name, report)
+        assert by_rt[target_rt]["status"] == expected_status, (name, report)
+        assert by_rt[target_rt]["code"] == expected_code, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    _run_case(
+        "valid_hy_pnl_snapshot_control",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots", {"rb-hy-new": _hy_pnl_snap(fill_count=1)},
+        ),
+        target_rt="rt-3b65a843",
+        expected_exit=0,
+    )
+    _run_case(
+        "hy_pnl_snapshot_global_fill_gap",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots", {"rb-hy-new": _hy_pnl_snap(fill_count=2)},
+        ),
+        target_rt="rt-3b65a843",
+        expected_exit=1,
+        expected_code="committed_fill_history_gap",
+    )
+    _run_case(
+        "hy_pnl_snapshot_pool_mismatch",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots", {"rb-hy-new": _hy_pnl_snap(fill_count=1, pool_id="pool-cc")},
+        ),
+        target_rt="rt-3b65a843",
+        expected_exit=1,
+        expected_code="history_attribution_mismatch",
+    )
+    _run_case(
+        "hy_pnl_snapshot_per_binding_fill_gap",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots", {"rb-hy-new": _hy_pnl_snap(fill_count=1, include_paper_account=False)},
+        ),
+        target_rt="rt-3b65a843",
+        expected_exit=1,
+        expected_code="committed_fill_history_gap",
+    )
+    _run_case(
+        "qh_sell_ledger_initial_cash_mismatch",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][1]["metadata"].__setitem__(
+            "ledger_initial_cash", 99999.0,
+        ),
+        target_rt="rt-ad81501b",
+        expected_exit=1,
+        expected_code="ledger_initial_cash_mismatch",
+    )
+    _run_case(
+        "hy_missing_recorded_starting_cash",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"]["events"][0]["metadata"].pop("ledger_initial_cash"),
+        target_rt="rt-3b65a843",
+        expected_exit=77,
+        expected_code="recorded_starting_cash_unavailable",
+    )
+    _run_case(
+        "hy_pnl_snapshot_missing_initial_cash",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots", {"rb-hy-new": _hy_pnl_snap(fill_count=1, initial_cash=None)},
+        ),
+        target_rt="rt-3b65a843",
+        expected_exit=77,
+        expected_code="recorded_starting_cash_unavailable",
+    )
+    _run_case(
+        "hy_pnl_snapshot_future_created_at",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3b65a843"].__setitem__(
+            "pnl_snapshots", {"rb-hy-new": _hy_pnl_snap(fill_count=1, created_at="2026-12-14T09:00:00Z")},
+        ),
+        target_rt="rt-3b65a843",
+        expected_exit=77,
+        expected_code="snapshot_time_unaligned",
+    )
+
+
+def test_paper_ledger_replacement_continuity_verifies_bff_nested_snapshot_time_and_trade_count(tmp_path):
+    """Covers PR #8916 round-3 finding (3): performance_context.snapshot_at & telemetry_summary.executed_trade_count."""
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0])
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["code"] == expected_code, (name, report)
+        assert by_rt["rt-3252fa75"]["status"] == "passed", (name, report)
+        assert by_rt["rt-ad81501b"]["status"] == "passed", (name, report)
+
+    _run_case(
+        "pc_snapshot_at_pre_retirement",
+        lambda row: row["performance_context"].__setitem__("snapshot_at", "2026-12-08T10:00:00Z"),
+        expected_exit=77,
+        expected_code="bff_snapshot_time_unaligned",
+    )
+    _run_case(
+        "pc_snapshot_at_missing",
+        lambda row: row["performance_context"].pop("snapshot_at"),
+        expected_exit=77,
+        expected_code="bff_snapshot_time_unaligned",
+    )
+    _run_case(
+        "ts_executed_trade_count_zero",
+        lambda row: row["telemetry_summary"].__setitem__("executed_trade_count", 0),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_trade_count_mismatch",
+    )
+    _run_case(
+        "ts_executed_trade_count_bool",
+        lambda row: row["telemetry_summary"].__setitem__("executed_trade_count", True),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_trade_count_mismatch",
+    )
+
+
+def test_paper_ledger_replacement_continuity_distinguishes_missing_runtime_id_77_from_row_ambiguity_1(tmp_path):
+    """Covers PR #8916 round-3 finding (4): missing runtime_id with unique binding exits 77; duplicate/conflict exits 1."""
+    def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == expected_exit, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt["rt-3b65a843"]["code"] == expected_code, (name, report)
+        assert by_rt["rt-3252fa75"]["status"] == "passed", (name, report)
+        assert by_rt["rt-ad81501b"]["status"] == "passed", (name, report)
+
+    _run_case(
+        "tp_missing_runtime_id_only",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].pop("runtime_id"),
+        expected_exit=77,
+        expected_code="attribution_missing",
+    )
+    _run_case(
+        "pb_missing_runtime_id_only",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0].pop("runtime_id"),
+        expected_exit=77,
+        expected_code="attribution_missing",
+    )
+    _run_case(
+        "tp_missing_runtime_id_with_cash_contradiction",
+        lambda sc: (
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].pop("runtime_id"),
+            sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0].__setitem__("cash", 100000.0),
+        ),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_cash_mismatch",
+    )
+    _run_case(
+        "tp_duplicate_binding_row_without_runtime_id",
+        lambda sc: sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"].append({
+            **dict(sc["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]),
+            "runtime_id": None,
+        }),
+        expected_exit=1,
+        expected_code="bff_trading_pulse_row_ambiguous",
+    )
+    _run_case(
+        "pb_duplicate_binding_row_without_runtime_id",
+        lambda sc: sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"].append({
+            **dict(sc["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"][0]),
+            "runtime_id": None,
+        }),
+        expected_exit=1,
+        expected_code="bff_portfolio_book_row_ambiguous",
+    )
