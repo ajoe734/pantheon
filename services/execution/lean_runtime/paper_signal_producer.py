@@ -4024,8 +4024,37 @@ def _retirement_outcomes(events, sid):
                  or (event.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id")]
 
 
+def _same_retirement_outcome(recent, retained):
+    """Compare OrderEvent.to_dict with its enriched lifecycle payload."""
+    if not recent.get("event_id") or recent["event_id"] != retained.get("event_id"):
+        return False
+    # Telemetry moves broker fields into metadata and action into metrics.
+    # Lifecycle envelopes and other producer-added fields need not be identical.
+    def proof(event):
+        meta = event.get("metadata") or {}
+        metrics = event.get("metrics") or {}
+        return (
+            event["event_type"], event.get("created_at"), event.get("symbol", meta.get("symbol")),
+            event.get("action", metrics.get("action")),
+            event.get("broker_submission_status", meta.get("broker_submission_status")),
+            any(part.get("submitted_to_broker") is True for part in (event, meta, metrics)),
+            meta.get("signal_id"), meta.get("decision_id"),
+            meta.get("journey_id") or (meta.get("correlation_envelope") or {}).get("journey_id"),
+            meta.get("order_status", event.get("order_status")), meta.get("decision_status"),
+            meta.get("noop_reason"), meta.get("reason_code"), meta.get("reason"),
+            meta.get("resized_at_submission") is True, meta.get("resized_quantity"),
+        )
+
+    if proof(recent) != proof(retained):
+        return False
+    # Older telemetry (including fills) can lack the order-level field.
+    # Compare originals only, never substitute a fill or requested amount.
+    a, b = recent.get("quantity"), retained.get("quantity")
+    return a is None or b is None or (type(a) in (int, float) and type(b) in (int, float) and a == b)
+
+
 def _retirement_history():
-    """Reuse the bounded, read-only lifecycle source for events lost from worker memory."""
+    """Read one bounded lifecycle snapshot to cross-check the worker's rolling window."""
     import asyncio
     from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
 
@@ -4042,9 +4071,9 @@ def _retirement_history():
         event = row["payload"]
         if event.get("event_type") != row["event_type"] or event.get("event_id") != row["event_id"]:
             raise ValueError("telemetry identity mismatch")
-        sid = event.get("signal_id") or (event.get("metadata") or {}).get("signal_id")
-        if sid:
-            by_signal.setdefault(sid, []).append(event)
+        for sid in {event.get("signal_id"), (event.get("metadata") or {}).get("signal_id")}:
+            if sid:
+                by_signal.setdefault(sid, []).append(event)
     return by_signal
 
 
@@ -4138,19 +4167,21 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 sid = pending["decision_out"]["signal_id"]
                 events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
-                outcomes = _retirement_outcomes(events, sid)
-                historical = not outcomes and history is not None
-                if historical:
-                    if retained is None:
-                        retained = history()
-                    outcomes = _retirement_outcomes(retained.get(sid, []), sid)
-                if any(e.get("event_type") == "order_rejection" for e in outcomes):
+                recent = _retirement_outcomes(events, sid)
+                if retained is None:
+                    retained = history() if history is not None else {}
+                historical = _retirement_outcomes(retained.get(sid, []), sid)
+                if any(e["event_type"] == "order_rejection" for e in recent + historical):
                     failures.append("runtime_rejection:" + did)
                     continue
-                if not outcomes:
+                if not recent and not historical:
                     waiting.append("runtime_outcome_not_retained:" + did)
                     continue
-                event = outcomes[0]
+                if (len(recent) > 1 or len(historical) > 1
+                        or (recent and historical and not _same_retirement_outcome(recent[0], historical[0]))):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                event = (recent or historical)[0]
                 metadata = event.get("metadata") or {}
                 qty = event.get("quantity")
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
@@ -4160,10 +4191,14 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
                                 "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
                                 "execution_mode": "paper", "capital_pool_id": destination["capital_pool_id"]}
-                    if not tenant or not event.get("event_id") or any(event.get(k) != v for k, v in expected.items()):
+                    original = historical[0]
+                    if (not tenant or not original.get("event_id")
+                            or any(original.get(k) != v or event.get(k, v) != v for k, v in expected.items())):
                         failures.append("telemetry_identity:" + did)
                         continue
-                if (len(outcomes) != 1 or not sid or not journey.get("journey_id")
+                    if qty is None:
+                        qty = original.get("quantity")
+                if (not sid or not journey.get("journey_id")
                         or settled.get("retired_binding_id") != bid
                         or not binding.get("artifact_version")
                         or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")

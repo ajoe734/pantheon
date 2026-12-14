@@ -594,6 +594,70 @@ def test_retirement_acceptance_requires_original_outcome():
         assert check(missing) == 77
 
 
+def test_retirement_acceptance_cross_checks_recent_and_retained():
+    event = _retained_order(reason_code="position_already_closed")
+    sid = event["signal_id"]
+
+    def check(recent, history, expected, failure=None):
+        report = _retirement_report_world(events=recent, history=lambda: {sid: history})
+        assert report["exit_code"] == expected, report
+        if failure:
+            assert report["failures"] == [failure + ":" + event["decision_id"]]
+        if expected:
+            assert "quantity" not in report["decisions"][0]
+
+    check([event], [], 0)
+    check([event], [event], 0)
+    other = dict(event, event_id="other")
+    rejection = dict(other, event_type="order_rejection")
+    for recent in ([], [event]):
+        check(recent, [event, other], 1, "runtime_outcome")
+        check(recent, [event, rejection], 1, "runtime_rejection")
+    check([event, event], [event], 1, "runtime_outcome")
+    check([event], [event, event], 1, "runtime_outcome")
+    check([event, rejection], [event], 1, "runtime_rejection")
+    check([event], [dict(event, tenant_id="other")], 1, "telemetry_identity")
+    for conflict in (other, dict(event, event_id=None), dict(event, quantity=1), dict(event, quantity=False),
+                     dict(event, event_type="paper_fill_simulated"), dict(event, symbol="other"),
+                     dict(event, metrics={"submitted_to_broker": True}),
+                     dict(event, metadata=dict(event["metadata"], noop_reason="hold_signal")),
+                     dict(event, metadata=dict(event["metadata"], reason_code="already_at_target"))):
+        check([event], [conflict], 1, "runtime_outcome")
+    missing = {k: v for k, v in event.items() if k != "quantity"}
+    check([missing], [missing], 77)
+    fill = dict(event, event_type="paper_fill_simulated", quantity=45)
+    legacy = dict(missing, event_type="paper_fill_simulated", metrics={"fill_quantity": 45})
+    check([fill], [legacy], 0)
+    check([], [legacy], 77)
+
+
+def test_retirement_acceptance_shares_one_snapshot_across_decisions():
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
+
+    first = _retained_order(reason_code="position_already_closed")
+    second = dict(_retained_order(reason_code="already_at_target", decision_id="second", signal_id="sid2"),
+                  event_id="other")
+    bindings, stores, runtime = _retirement_inputs(events=[first])
+    records = stores["rb-old"].records
+    did = first["decision_id"]
+    for key, value in list(records.items()):
+        if key.startswith(did):
+            records[key.replace(did, "second")] = dict(value, decision_out=second["metadata"])
+    records[index_slot_id("rb-old", "2026-12-02", 1)] = {"decision_id": "second"}
+    stores["rb-new"].completed_ids.add("sid2")
+    history = Mock(return_value={first["signal_id"]: [first], "sid2": [second]})
+    report = retirement_acceptance_report(
+        bindings, stores.__getitem__, lambda *_: runtime, history=history,
+        now=datetime(2026, 12, 3, 1, tzinfo=timezone.utc), since=datetime(2026, 12, 2, 10, tzinfo=timezone.utc),
+    )
+    history.assert_called_once_with()
+    assert report["exit_code"] == 0, report
+    assert [r["signal_id"] for r in report["decisions"]] == [first["signal_id"], "sid2"]
+
+
 def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trade_reason():
     fill_event = _no_trade_event(event_type="paper_fill_simulated", quantity=45.0, order_status=None,
                                  submitted_to_broker=True)
@@ -617,7 +681,7 @@ def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trad
 def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_leg_no_trade(tmp_path, monkeypatch):
     from services.execution.lean_runtime import test_paper_submission_no_trade_status as pub_test
 
-    events, _, _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
+    events, [payload], _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
     published = events[0].to_dict()
     published["metadata"]["signal_id"] = "sig-retired-sell-2330"
     published["metadata"]["decision_id"] = "dec-retired-sell-2330"
@@ -626,6 +690,13 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     assert report["exit_code"] == 0, report
     assert report["decisions"][0]["no_trade_reason"] == "position_already_closed"
     assert report["decisions"][0]["quantity"] == 0.0
+
+    # The real lifecycle emitter enriches metadata and moves several fields.
+    payload.update(binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe")
+    for field in ("signal_id", "decision_id", "journey_id"):
+        payload[field] = payload["metadata"][field] = published["metadata"][field]
+    overlap = _retirement_report_world(events=[published], history=lambda: {payload["signal_id"]: [payload]})
+    assert overlap == report
 
     at_target_events, _, _, _ = pub_test.produce_case("already_at_target", tmp_path / "at-target", monkeypatch)
     at_target = at_target_events[0].to_dict()
