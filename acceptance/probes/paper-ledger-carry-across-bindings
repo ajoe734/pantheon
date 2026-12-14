@@ -1894,6 +1894,98 @@ def _parse_history_corporate_actions(history):
     return by_id, ordered
 
 
+def _ledger_corporate_action_booked_times(ledger, action):
+    """Times at which the persisted ledger shows this action was actually booked.
+
+    The effective date is not a booking time. Only the pending owner event and a
+    mark still stamped by the action carry one. A ledger rebuilt by replay
+    stamps a synthetic effective-date 01:00Z mark, which proves nothing.
+    """
+    aid = action["action_id"]
+    times = set()
+    for rec in ledger.get("pending_fill_publications") or []:
+        meta = rec.get("metadata") if isinstance(rec, dict) else None
+        if isinstance(meta, dict) and str(meta.get("action_id") or "").strip() == aid:
+            booked = _parse_utc_timestamp(rec.get("created_at"))
+            if booked is not None:
+                times.add(booked)
+    synthetic = _parse_utc_timestamp(f"{action['effective_date']}T01:00:00Z")
+    positions = ledger.get("instrument_positions") or []
+    for pos in positions.values() if isinstance(positions, dict) else positions:
+        if isinstance(pos, dict) and pos.get("mark_source") == f"corporate_action:{aid}":
+            booked = _parse_utc_timestamp(pos.get("mark_as_of"))
+            if booked is not None and booked != synthetic:
+                times.add(booked)
+    return times
+
+
+def _verify_pending_corporate_action_record(
+    rec, identity, ids, history, *, events_by_time, applied_ids, corporate_actions_by_id,
+):
+    """Compare a redeliverable corporate action event with the owner action at its booking time.
+
+    Returns a reason when the booking state cannot be rebuilt; raises on contradiction.
+    """
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    mismatch = "ledger_pending_fill_publication_mismatch"
+    meta = rec.get("metadata") or {}
+    aid = meta["action_id"].strip()
+    booked = _parse_utc_timestamp(rec.get("created_at"))
+    if booked is None or any(ts is None for ts, _eid, _ev in events_by_time):
+        return "corporate_action_time_ambiguous"
+    prior_ids = applied_ids[:applied_ids.index(aid)]
+    if any(item not in corporate_actions_by_id for item in [*prior_ids, aid]):
+        return "corporate_action_evidence_missing"
+    events = [ev for ts, _eid, ev in sorted(events_by_time, key=lambda item: item[:2]) if ts <= booked]
+    captured = []
+    try:
+        replay = PaperExecutionAlgorithm._replay_account_fills(
+            identity, ids, events, history.get("initial_cash"),
+            pnl_snapshots=history.get("pnl_snapshots"),
+            corporate_actions=[corporate_actions_by_id[item][0] for item in prior_ids] or None,
+        )
+        replay._paper_account = identity
+        replay._binding_lineage = list(ids)
+        replay._performance_binding_id = ids[-1]
+        replay._event_sink = captured.append
+        replay._durable_fill_publication = False
+        result = replay.ApplyCorporateAction(
+            corporate_actions_by_id[aid][0], applied_at=rec["created_at"],
+        )
+    except (ValueError, KeyError, TypeError, RuntimeError):
+        return "ledger_pending_fill_publications_unadmitted"
+    owner = next((ev for ev in captured if ev.symbol == rec["symbol"].strip()), None)
+    if result.get("status") != "applied" or owner is None:
+        raise _ContinuityFailure(mismatch)
+
+    def _same(actual, expected):
+        if _is_finite_number(expected):
+            return _is_finite_number(actual) and math.isclose(
+                float(actual), float(expected), rel_tol=1e-9, abs_tol=1e-6,
+            )
+        return actual == expected
+
+    # The live mark at booking is not replayable; prices are only checked against each other.
+    unreplayable = {"execution_price_before", "execution_price_after", "event_id", "paper_account", "non_cash_refusals"}
+    for key, expected in owner.metadata.items():
+        if key in meta and key not in unreplayable and not _same(meta[key], expected):
+            raise _ContinuityFailure(mismatch)
+    before_px, after_px = meta.get("execution_price_before"), meta.get("execution_price_after")
+    if after_px is not None and before_px is not None:
+        if not _is_finite_number(before_px) or not _same(
+            after_px, float(before_px) * float(corporate_actions_by_id[aid][0]["price_factor"]),
+        ):
+            raise _ContinuityFailure(mismatch)
+    if (
+        meta.get("event_id", rec["event_id"]) != rec["event_id"]
+        or ("quantity" in rec and not _same(rec["quantity"], owner.quantity))
+        or ("fill_price" in rec and after_px is not None and not _same(rec["fill_price"], after_px))
+    ):
+        raise _ContinuityFailure(mismatch)
+    return None
+
+
 def _reconcile_ledger_pending_fill_publications(
     ledger,
     identity,
@@ -1932,6 +2024,7 @@ def _reconcile_ledger_pending_fill_publications(
 
     seen_pending_eids = set()
     synthetic_unadmitted = []
+    pending_corporate_actions = []
     pending_unverifiable = None
     missing_created_at = False
     applied_ca_set = set(ledger_applied_ids or [])
@@ -2041,6 +2134,7 @@ def _reconcile_ledger_pending_fill_publications(
                     raw_ca_row = history_ca_by_eid.get(eid)
                     if raw_ca_row is not None and str(raw_ca_row.get("action_id") or "").strip() not in ("", aid):
                         raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
+                    pending_corporate_actions.append(rec)
             else:
                 if eid in history_ca_by_eid:
                     ca_row = history_ca_by_eid[eid]
@@ -2050,6 +2144,15 @@ def _reconcile_ledger_pending_fill_publications(
                     raise _ContinuityFailure("ledger_pending_fill_publication_mismatch")
                 elif pending_unverifiable is None:
                     pending_unverifiable = "ledger_pending_fill_publications_unadmitted"
+
+    for rec in pending_corporate_actions:
+        reason = _verify_pending_corporate_action_record(
+            rec, identity, ids, history,
+            events_by_time=[*sorted_events, *synthetic_unadmitted],
+            applied_ids=list(ledger_applied_ids),
+            corporate_actions_by_id=corporate_actions_by_id,
+        )
+        pending_unverifiable = pending_unverifiable or reason
 
     if synthetic_unadmitted:
         raw_fc = ledger.get("fill_count")
@@ -7934,21 +8037,26 @@ def _audit_single_replacement_account(
         _norm_ca, a_ts = after_ca_by_id[aid]
         if aid in before_ca_by_id:
             retired_corporate_actions.append(a_ca)
-        elif a_ts is not None:
-            if a_ts < before_captured_at_dt:
-                raise _ContinuityFailure("corporate_action_prefix_mismatch")
-            if a_ts <= retired_at_dt:
-                retired_corporate_actions.append(a_ca)
-            else:
-                post_retirement_corporate_actions.append(a_ca)
         else:
-            if a_ca["effective_date"] < before_tw_date:
-                raise _ContinuityFailure("corporate_action_prefix_mismatch")
-            if a_ca["effective_date"] < retired_tw_date:
-                retired_corporate_actions.append(a_ca)
+            booked_times = _ledger_corporate_action_booked_times(after_ledger, a_ca)
+            if a_ts is not None:
+                booked_times.add(a_ts)
+            if len(booked_times) > 1:
+                raise _ContinuityFailure("corporate_action_conflict")
+            if booked_times:
+                booked = booked_times.pop()
+                if booked < before_captured_at_dt:
+                    raise _ContinuityFailure("corporate_action_prefix_mismatch")
+                if booked > after_captured_at_dt:
+                    raise _ContinuityUnverifiable("snapshot_time_unaligned")
+                if booked <= retired_at_dt:
+                    retired_corporate_actions.append(a_ca)
+                else:
+                    post_retirement_corporate_actions.append(a_ca)
             elif a_ca["effective_date"] > retired_tw_date:
                 post_retirement_corporate_actions.append(a_ca)
             else:
+                # An effective date on or before retirement does not say when it was booked.
                 raise _ContinuityUnverifiable("corporate_action_time_ambiguous")
 
     pending_pnl_snapshot_unverifiable = None

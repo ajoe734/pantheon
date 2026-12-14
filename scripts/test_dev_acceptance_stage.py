@@ -11691,3 +11691,133 @@ def test_paper_ledger_replacement_continuity_unreadable_price_time_keeps_conflic
         order_type="market", market_price_as_of="2026-12-10T01:00:00",
     )
     assert account() == baseline
+
+
+def _adopted_split_scenario(
+    tmp_path: Path, *, effective_date: str, booked_at: str, ack: bool = False,
+    pending_meta: dict | None = None, extra_mark: tuple[str, str] | None = None,
+):
+    """rb-hy-new adopts rb-hy-old's ledger (215 shares), then the owner books a 2:1 split live."""
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_state_filename,
+    )
+    from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+    before_captured = "2026-12-07T10:00:00Z"
+    sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(tmp_path))
+    before_bindings = sc["before_snapshot"]["bindings"]
+    after_bindings = sc["after_snapshot"]["bindings"]
+    before_accounts = [
+        {
+            "binding": b,
+            "ledger": json.loads((sc["before_root"] / paper_account_state_filename(b)).read_text(encoding="utf-8")),
+        }
+        for b in before_bindings
+    ]
+    sc["before_snapshot"].update(_build_bff_bundle(before_accounts, snapshot_at=before_captured))
+    sc["before_snapshot"]["captured_at"] = before_captured
+
+    old, new = after_bindings[0], after_bindings[1]
+    new_path = sc["after_root"] / paper_account_state_filename(new)
+    new_path.write_bytes((sc["before_root"] / paper_account_state_filename(before_bindings[0])).read_bytes())
+    events = []
+    algo = PaperExecutionAlgorithm(
+        initial_cash=100000.0, state_path=str(new_path), event_sink=events.append,
+        durable_fill_publication=True,
+    )
+    history = sc["after_snapshot"]["histories"]["rt-3b65a843"]
+    assert algo.BindPerformanceAccount(new, after_bindings, history=history), algo._state_binding_error
+    action = {
+        "action_id": "ca-0050-split", "venue": "TWSE", "symbol": "0050", "action_type": "split",
+        "effective_date": effective_date, "quantity_factor": 2.0, "price_factor": 0.5,
+        "reference_price": 100.0,
+    }
+    assert algo.ApplyCorporateAction(action, applied_at=booked_at)["status"] == "applied"
+    assert [e.event_type for e in events] == ["paper_corporate_action_adjusted"]
+
+    admitted = {
+        **events[0].to_dict(), "binding_id": "rb-hy-new", "runtime_binding_id": "rb-hy-new",
+        "tenant_id": "tenant-dev", "runtime_id": "rt-3b65a843", "capital_pool_id": "pool-hy",
+        "deployment_stage": "paper",
+    }
+    raw_events = [*history["events"], json.loads(json.dumps(admitted))]
+
+    class _Source:
+        def paper_account_snapshot(self, binding_ids, tenant_id):
+            return {"complete": True, "events": [dict(e) for e in raw_events]}
+
+    rebuilt = CanonicalFillHistoryReader(None, _Source()).complete_paper_account_history(new, after_bindings)
+    assert rebuilt["complete"] is True, rebuilt
+    sc["after_snapshot"]["histories"]["rt-3b65a843"] = rebuilt
+
+    if ack:
+        assert algo.ack_fill_publication(events[0].event_id)
+    accounts = [{"binding": new, "ledger": algo.performance_ledger()}]
+    for b in (after_bindings[3], after_bindings[5]):
+        accounts.append({
+            "binding": b,
+            "ledger": json.loads((sc["after_root"] / paper_account_state_filename(b)).read_text(encoding="utf-8")),
+        })
+    sc["after_snapshot"].update(_build_bff_bundle(accounts, snapshot_at=sc["after_captured"]))
+    if pending_meta or extra_mark:
+        payload = json.loads(new_path.read_text(encoding="utf-8"))
+        if pending_meta:
+            payload["pending_fill_publications"][0]["metadata"].update(pending_meta)
+        if extra_mark:
+            positions = payload["instrument_positions"]
+            for pos in positions.values() if isinstance(positions, dict) else positions:
+                pos["mark_source"], pos["mark_as_of"] = extra_mark
+        new_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    return sc
+
+
+def _split_account(tmp_path: Path, sc: dict, expected_exit: int) -> dict:
+    res = _run_continuity_cli(tmp_path, sc)
+    report = json.loads(res.stdout)
+    assert res.returncode == expected_exit, report
+    assert report["complete_proof"] is (expected_exit == 0), report
+    return {a["runtime_id"]: a for a in report["accounts"]}["rt-3b65a843"]
+
+
+@pytest.mark.parametrize("ack", [False, True])
+def test_paper_ledger_replacement_continuity_late_booked_split_uses_booking_time(tmp_path, ack):
+    """Effective before retirement but booked after it: retired 215, successor 430."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T01:00:00Z", ack=ack,
+    )
+    account = _split_account(tmp_path, sc, 0)
+    assert account["retired_holdings"] == {"0050.TWSE": 215.0}, account
+    assert account["after_holdings"] == {"0050.TWSE": 430.0}, account
+
+
+def test_paper_ledger_replacement_continuity_split_without_booking_time_is_unverifiable(tmp_path):
+    """Once the event is acked and the mark overwritten, the effective date cannot order it."""
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-08", booked_at="2026-12-10T01:00:00Z", ack=True,
+        extra_mark=("runtime_price", "2026-12-10T02:00:00Z"),
+    )
+    account = _split_account(tmp_path, sc, 77)
+    assert account["code"] == "corporate_action_time_ambiguous", account
+
+
+@pytest.mark.parametrize("pending_meta", [
+    None,
+    {"ledger_cash": 0.0},
+    {"ledger_fill_count": 0},
+    {"quantity_after": 0.0},
+    {"quantity_before": 0.0},
+    {"cash_delta": 5.0},
+    {"execution_price_after": 1.0},
+    {"applied_corporate_action_ids": []},
+])
+def test_paper_ledger_replacement_continuity_pending_split_redelivery_facts(tmp_path, pending_meta):
+    sc = _adopted_split_scenario(
+        tmp_path, effective_date="2026-12-10", booked_at="2026-12-10T01:00:00Z",
+        pending_meta=pending_meta,
+    )
+    account = _split_account(tmp_path, sc, 1 if pending_meta else 0)
+    if pending_meta:
+        assert account["code"] == "ledger_pending_fill_publication_mismatch", account
+    else:
+        assert account["retired_holdings"] == {"0050.TWSE": 215.0}, account
+        assert account["after_holdings"] == {"0050.TWSE": 430.0}, account
