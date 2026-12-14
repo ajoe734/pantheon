@@ -159,6 +159,7 @@ def _retirement_inputs(*, events, completed=True, journey_id="tj_retired_1", run
     from services.execution.lean_runtime.intraday_settlement import index_slot_id
     from services.execution.lean_runtime.paper_signal_producer import (
         DECISION_JOURNEY_SUFFIX,
+        PaperSignalProducer,
         ENQUEUED_RECORD_SUFFIX,
         PENDING_RECORD_SUFFIX,
         SETTLEMENT_RECORD_SUFFIX,
@@ -190,6 +191,7 @@ def _retirement_inputs(*, events, completed=True, journey_id="tj_retired_1", run
         "persona_id": "persona-qinghe",
         "deployment_mode": "paper",
         "artifact_version": "v1",
+        "effective_at": "2026-11-29T10:00:00Z",
     }
     new = {
         **old,
@@ -198,6 +200,11 @@ def _retirement_inputs(*, events, completed=True, journey_id="tj_retired_1", run
         "retired_at": None,
         "replacement_binding_id": None,
         "artifact_version": "v2",
+        "effective_at": old["retired_at"],
+        "metadata": {"replacement_kind": "forward", "replacement_parent_binding_id": "rb-old",
+                     "session_admission": {"observed_at": "2026-12-02T11:00:00Z",
+                                           "reason_code": "market_input_stale",
+                                           "resumed_at": "2026-12-02T12:00:00Z"}},
     }
     pending = pending_record(plan, decision_id=did, symbol="2330.TW", direction="SHORT")
     pending["decision_out"] = {"signal_id": sid, "decision_id": did, "symbol": "2330.TW", "action": "SELL"}
@@ -205,6 +212,10 @@ def _retirement_inputs(*, events, completed=True, journey_id="tj_retired_1", run
         "status": "settled",
         "reason": None,
         "retired_binding_id": retired_binding_on_settled,
+        "retired_at": old["retired_at"],
+        "target_open_before_retirement": True,
+        "replacement_binding_id": "rb-new",
+        "release_binding": PaperSignalProducer._lifecycle_binding(new),
         "fill": {
             "price": 1035.0,
             "bar_start": bar_start or plan.execution_target_bar_start,
@@ -215,10 +226,12 @@ def _retirement_inputs(*, events, completed=True, journey_id="tj_retired_1", run
     old_store.records[index_slot_id("rb-old", "2026-12-02", 0)] = {"decision_id": did}
     old_store.records[did + PENDING_RECORD_SUFFIX] = pending
     old_store.records[did + SETTLEMENT_RECORD_SUFFIX] = settled
-    old_store.records[did + ENQUEUED_RECORD_SUFFIX] = {"released_to_binding_id": "rb-new"}
+    old_store.records[did + ENQUEUED_RECORD_SUFFIX] = {
+        "released_to_binding_id": "rb-new", "decision_id": did, "released_at": "2026-12-02T23:37:00Z",
+    }
     old_store.records[did + DECISION_JOURNEY_SUFFIX] = {
         "journey_id": journey_id,
-        "binding": {"artifact_version": artifact_version},
+        "binding": {"binding_id": "rb-old", "artifact_version": artifact_version},
     }
     new_store = _ReportStore(completed_ids={sid} if completed else ())
     stores = {"rb-old": old_store, "rb-new": new_store}
@@ -280,6 +293,8 @@ def _no_trade_event(
         metadata.update(extra_meta)
     event = {
         "event_type": event_type,
+        "created_at": "2026-12-02T23:37:01Z",
+        "event_id": "retry" if noop_reason == "duplicate_signal_id" else "order-event",
         "symbol": "2330.TW",
         "quantity": quantity,
         "submitted_to_broker": submitted_to_broker,
@@ -650,6 +665,8 @@ def test_retirement_acceptance_shares_one_snapshot_across_decisions():
     for key, value in list(records.items()):
         if key.startswith(did):
             copied = dict(value)
+            if "decision_id" in copied:
+                copied["decision_id"] = "second"
             if "decision_out" in copied:
                 copied.update(decision_id="second", decision_out=second["metadata"])
             records[key.replace(did, "second")] = copied
@@ -688,8 +705,10 @@ def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trad
 def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_leg_no_trade(tmp_path, monkeypatch):
     from services.execution.lean_runtime import test_paper_submission_no_trade_status as pub_test
 
+    monkeypatch.setattr(pub_test, "NOW", "2026-12-02T23:37:01Z")
     events, [payload], _, _ = pub_test.produce_case("cash_close", tmp_path / "cash-close", monkeypatch)
     published = events[0].to_dict()
+    published["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe")
     published["metadata"]["signal_id"] = "sig-retired-sell-2330"
     published["metadata"]["decision_id"] = "dec-retired-sell-2330"
     published["metadata"]["journey_id"] = "tj_retired_1"
@@ -699,7 +718,9 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     assert report["decisions"][0]["quantity"] == 0.0
 
     # The real lifecycle emitter enriches metadata and moves several fields.
-    payload.update(binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe")
+    payload.update(binding_id="rb-new", runtime_id="rt-qinghe", capital_pool_id="pool-qinghe", artifact_version="v2")
+    payload["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe", persona_id="persona-qinghe")
+    payload["authority_refs"]["persona_id"] = "persona-qinghe"
     for field in ("signal_id", "decision_id", "journey_id"):
         payload[field] = payload["metadata"][field] = published["metadata"][field]
     overlap = _retirement_report_world(events=[published], history=lambda: {payload["signal_id"]: [payload]})
@@ -707,6 +728,7 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
 
     at_target_events, _, _, _ = pub_test.produce_case("already_at_target", tmp_path / "at-target", monkeypatch)
     at_target = at_target_events[0].to_dict()
+    at_target["metadata"].update(binding_id="rb-new", runtime_id="rt-qinghe")
     at_target["metadata"]["signal_id"] = "sig-retired-sell-2330"
     at_target["metadata"]["decision_id"] = "dec-retired-sell-2330"
     at_target["metadata"]["journey_id"] = "tj_retired_1"
