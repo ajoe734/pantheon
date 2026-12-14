@@ -1430,6 +1430,40 @@ def _merge_anchor_entry_in_memory(
             anchors[key] = cand
 
 
+def _anchor_page_sql(*, first: bool) -> str:
+    # An OR for the first page turns the seek into a filter on generic plans.
+    # A scalar subquery keeps the cursor as an index bound even on custom
+    # plans where a skewed rule_name can favor a bitmap scan and full sort.
+    seek = "" if first else "WHERE (rule_name, group_key) > (SELECT $2::text, $3::text)"
+    return f"""
+        SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+        FROM public.telemetry_retention_14d_anchors
+        {seek}
+        ORDER BY rule_name, group_key
+        LIMIT $1
+    """
+
+
+def _anchor_integrity_sql(*, first: bool) -> str:
+    # Materialize one hash per row. Text arrays compare lexicographically
+    # in the same order as the two non-null primary-key columns. A scalar
+    # lookup by event PK avoids building an anti-join over the event table.
+    return f"""
+        WITH anchor_slice AS MATERIALIZED (
+            SELECT s.rule_name, s.group_key, s.event_id, {_anchor_row_md5_expr('s')} AS h
+            FROM ({_anchor_page_sql(first=first)}) s
+        )
+        SELECT COUNT(*) AS checked_rows,
+               MAX(ARRAY[rule_name, group_key]) AS last_key,
+               COALESCE(bit_xor(('x' || substr(h, 1, 16))::bit(64)::bigint), 0) AS slice_digest_lo,
+               COALESCE(bit_xor(('x' || substr(h, 17, 16))::bit(64)::bigint), 0) AS slice_digest_hi,
+               bool_or((
+                   SELECT TRUE FROM public.telemetry_events e WHERE e.event_id = a.event_id
+               ) IS NULL) AS has_missing
+        FROM anchor_slice a
+    """
+
+
 async def _verify_stored_anchors_integrity(
     conn: Any,
     *,
@@ -1456,44 +1490,11 @@ async def _verify_stored_anchors_integrity(
     ):
         return False
 
-    last_rule = ""
-    last_group = ""
+    cursor: tuple[str, ...] = ()
     eff_chunk = max(1, int(chunk_size))
     total_rows = 0
     actual_digest_lo = 0
     actual_digest_hi = 0
-    verify_sql = f"""
-        WITH anchor_slice AS MATERIALIZED (
-            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
-            FROM public.telemetry_retention_14d_anchors
-            WHERE ($1::text = '' AND $2::text = '')
-               OR (rule_name, group_key) > ($1::text, $2::text)
-            ORDER BY rule_name ASC, group_key ASC
-            LIMIT $3
-        ),
-        hashed AS (
-            SELECT
-                ('x' || substr(h, 1, 16))::bit(64)::bigint AS hash_lo,
-                ('x' || substr(h, 17, 16))::bit(64)::bigint AS hash_hi
-            FROM (
-                SELECT {_anchor_row_md5_expr('s')} AS h
-                FROM anchor_slice s
-            ) x
-        )
-        SELECT
-            COUNT(*)::bigint AS checked_rows,
-            (SELECT rule_name FROM anchor_slice ORDER BY rule_name DESC, group_key DESC LIMIT 1) AS last_rule_name,
-            (SELECT group_key FROM anchor_slice ORDER BY rule_name DESC, group_key DESC LIMIT 1) AS last_group_key,
-            COALESCE((SELECT bit_xor(hash_lo) FROM hashed), 0)::bigint AS slice_digest_lo,
-            COALESCE((SELECT bit_xor(hash_hi) FROM hashed), 0)::bigint AS slice_digest_hi,
-            EXISTS (
-                SELECT 1
-                FROM anchor_slice s
-                LEFT JOIN public.telemetry_events e ON e.event_id = s.event_id
-                WHERE e.event_id IS NULL
-            ) AS has_missing
-        FROM anchor_slice
-    """
     while True:
         async with conn.transaction():
             if statement_timeout_ms is not None:
@@ -1503,27 +1504,24 @@ async def _verify_stored_anchors_integrity(
                     timeout=timeout,
                 )
             row = await conn.fetchrow(
-                verify_sql,
-                last_rule,
-                last_group,
+                _anchor_integrity_sql(first=not cursor),
                 eff_chunk,
+                *cursor,
                 timeout=timeout,
             )
-        checked = int(row["checked_rows"] or 0) if row else 0
-        if row and bool(row["has_missing"]):
+        if not row or row["has_missing"]:
             return False
+        checked = int(row["checked_rows"])
         total_rows += checked
-        if row:
-            actual_digest_lo ^= int(row["slice_digest_lo"] or 0)
-            actual_digest_hi ^= int(row["slice_digest_hi"] or 0)
-        if checked < eff_chunk or not row or row["last_rule_name"] is None:
+        actual_digest_lo ^= int(row["slice_digest_lo"])
+        actual_digest_hi ^= int(row["slice_digest_hi"])
+        if checked < eff_chunk:
             return (
                 total_rows == expected_row_count
                 and actual_digest_lo == expected_digest_lo
                 and actual_digest_hi == expected_digest_hi
             )
-        last_rule = str(row["last_rule_name"])
-        last_group = str(row["last_group_key"])
+        cursor = tuple(row["last_key"])
 
 
 def _anchor_state_valid_for_prune(
@@ -1544,58 +1542,6 @@ def _anchor_state_valid_for_prune(
     return True
 
 
-async def _load_stored_anchors_map(
-    conn: Any,
-    *,
-    chunk_size: int,
-    statement_timeout_ms: int | None = None,
-    timeout: float | None = None,
-) -> dict[tuple[str, str], tuple[str, datetime, int, str]]:
-    """Load public.telemetry_retention_14d_anchors in bounded slices for in-memory tail folding."""
-    anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = {}
-    last_rule = ""
-    last_group = ""
-    eff_chunk = max(1, int(chunk_size))
-    while True:
-        async with conn.transaction():
-            if statement_timeout_ms is not None:
-                await conn.execute(
-                    "SELECT set_config('statement_timeout', $1, true)",
-                    f"{int(statement_timeout_ms)}ms",
-                    timeout=timeout,
-                )
-            rows = await conn.fetch(
-                """
-                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
-                FROM public.telemetry_retention_14d_anchors
-                WHERE ($1::text = '' AND $2::text = '')
-                   OR (rule_name, group_key) > ($1::text, $2::text)
-                ORDER BY rule_name ASC, group_key ASC
-                LIMIT $3
-                """,
-                last_rule,
-                last_group,
-                eff_chunk,
-                timeout=timeout,
-            )
-        if not rows:
-            break
-        for r in rows:
-            rule_name = str(r["rule_name"])
-            group_key = str(r["group_key"])
-            anchors[(rule_name, group_key)] = (
-                str(r["event_id"]),
-                _coerce_utc(r["created_at"]),
-                int(r["ingested_seq"]),
-                str(r["metric_as_of_key"] or ""),
-            )
-        if len(rows) < eff_chunk:
-            break
-        last_rule = str(rows[-1]["rule_name"])
-        last_group = str(rows[-1]["group_key"])
-    return anchors
-
-
 async def _load_stored_anchors_map_if_valid(
     conn: Any,
     *,
@@ -1607,8 +1553,7 @@ async def _load_stored_anchors_map_if_valid(
 ) -> tuple[int, dict[tuple[str, str], tuple[str, datetime, int, str]]] | None:
     """Load stored anchors in bounded slices under FOR SHARE on state iff state is still valid."""
     anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = {}
-    last_rule = ""
-    last_group = ""
+    cursor: tuple[str, ...] = ()
     eff_chunk = max(1, int(chunk_size))
     async with conn.transaction():
         if statement_timeout_ms is not None:
@@ -1635,17 +1580,9 @@ async def _load_stored_anchors_map_if_valid(
         loaded_checkpoint = int(st_row["anchor_checkpoint_seq"] or 0)
         while True:
             rows = await conn.fetch(
-                """
-                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
-                FROM public.telemetry_retention_14d_anchors
-                WHERE ($1::text = '' AND $2::text = '')
-                   OR (rule_name, group_key) > ($1::text, $2::text)
-                ORDER BY rule_name ASC, group_key ASC
-                LIMIT $3
-                """,
-                last_rule,
-                last_group,
+                _anchor_page_sql(first=not cursor),
                 eff_chunk,
+                *cursor,
                 timeout=timeout,
             )
             if not rows:
@@ -1661,8 +1598,7 @@ async def _load_stored_anchors_map_if_valid(
                 )
             if len(rows) < eff_chunk:
                 break
-            last_rule = str(rows[-1]["rule_name"])
-            last_group = str(rows[-1]["group_key"])
+            cursor = (str(rows[-1]["rule_name"]), str(rows[-1]["group_key"]))
     return loaded_checkpoint, anchors
 
 
