@@ -6396,6 +6396,55 @@ from contextlib import contextmanager
 import pytest
 
 
+@pytest.mark.parametrize("case", ["valid", "missing", "ambiguous", "other_runtime", "dead",
+                                  "wrong_service", "not_leader", "invalid_port", "shared_port",
+                                  "stale_fence", "replaced"])
+def test_retirement_fleet_worker_read(monkeypatch, case):
+    base = "http://shared-fleet:8011"
+    monkeypatch.setenv("PANTHEON_PAPER_FLEET_RECONCILER_URL", base)
+    worker = dict(binding_id="dest", runtime_id="runtime", port=8042, status="running",
+                  started_at="2026-12-02T10:00:00Z", pid=45, fence_token=6)
+    fleet = dict(reconciler="paper_fleet_reconciler", reconciler_id="leader", is_leader=True,
+                 fence_token=6, workers=[worker])
+    if case == "missing":
+        fleet["workers"] = []
+    elif case == "ambiguous":
+        fleet["workers"].append(dict(worker, port=8043))
+    elif case == "other_runtime":
+        worker["runtime_id"] = "other"
+    elif case == "dead":
+        worker["status"] = "dead"
+    elif case == "wrong_service":
+        fleet["reconciler"] = "other"
+    elif case == "not_leader":
+        fleet["is_leader"] = False
+    elif case == "invalid_port":
+        worker["port"] = True
+    elif case == "shared_port":
+        fleet["workers"].append(dict(worker, binding_id="other"))
+    elif case == "stale_fence":
+        worker["fence_token"] = 5
+    calls = []
+
+    def read(req, timeout):
+        assert req.get_method() == "GET" and timeout > 0
+        calls.append(req.full_url)
+        if req.full_url == base + "/api/fleet/state":
+            return io.BytesIO(json.dumps(fleet).encode())
+        assert req.full_url == "http://shared-fleet:8042/api/runtime/state"
+        if case == "replaced":
+            worker["pid"] += 1
+        return io.BytesIO(b'{"runtime_id":"runtime"}')
+
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    if case == "valid":
+        assert _psp._retirement_runtime("runtime", "dest") == {"runtime_id": "runtime"}
+    else:
+        with pytest.raises(ValueError):
+            _psp._retirement_runtime("runtime", "dest")
+    assert len(calls) == (3 if case in {"valid", "replaced"} else 1)
+
+
 @contextmanager
 def producer_health_runner(tmp_path, producer, bindings, *, ticks=1, fetch=None):
     health = tmp_path / "producer-health.json"

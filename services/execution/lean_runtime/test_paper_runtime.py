@@ -9861,7 +9861,7 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         # Read-only hosted probe consumes real runtime output and cannot count a duplicate as proof.
         from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
         def report(runtime):
-            return retirement_acceptance_report([new, old], lambda bid: stores[bid], lambda _: runtime,
+            return retirement_acceptance_report([new, old], lambda bid: stores[bid], lambda rid, bid: runtime,
                 now=datetime.fromisoformat(now.replace("Z", "+00:00")),
                 since=datetime(2026, 12, 1, tzinfo=timezone.utc))
         result = report(snapshot)

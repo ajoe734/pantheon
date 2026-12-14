@@ -153,7 +153,7 @@ def test_operator_window_is_start_inclusive_end_exclusive(target_offset, expires
         assert outcome["reason"] == "operator_paused" and outcome["fill"] is None
 
 
-def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1",
+def _retirement_report_world(*, events, completed=True, journey_id="tj_retired_1", runtime_override=None,
                              artifact_version="v1", retired_binding_on_settled="rb-old",
                              bar_start=None, price_observed_at="2026-12-02T16:00:00+08:00"):
     from datetime import datetime, timezone
@@ -167,12 +167,12 @@ def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1
     )
 
     class _ReportStore(_Store):
-        def __init__(self, processed_ids=()):
+        def __init__(self, completed_ids=()):
             super().__init__()
-            self._processed = set(processed_ids)
+            self.completed_ids = set(completed_ids)
 
-        def is_processed(self, signal_id):
-            return signal_id in self._processed
+        def is_execution_completed(self, signal_id):
+            return signal_id in self.completed_ids
 
     plan = plan_daily_next_open_decision(
         event_time="2026-12-01",
@@ -222,17 +222,20 @@ def _retirement_report_world(*, events, processed=True, journey_id="tj_retired_1
         "journey_id": journey_id,
         "binding": {"artifact_version": artifact_version},
     }
-    new_store = _ReportStore(processed_ids={sid} if processed else ())
+    new_store = _ReportStore(completed_ids={sid} if completed else ())
     stores = {"rb-old": old_store, "rb-new": new_store}
     runtime = {
         "runtime_id": "rt-qinghe",
-        "binding_lookup": {"binding_id": "rb-new"},
+        "runtime_package": "paper_execution_runtime",
+        "runtime_mode": "paper",
+        "binding_lookup": {"binding_id": "rb-new", "status": "active", "capital_pool_id": "pool-qinghe"},
         "paper_state": {"recent_order_events": events},
+        **(runtime_override or {}),
     }
     return retirement_acceptance_report(
         [new, old],
         lambda bid: stores[bid],
-        lambda _: runtime,
+        lambda runtime_id, binding_id: runtime,
         now=datetime(2026, 12, 3, 1, 0, tzinfo=timezone.utc),
         since=datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc),
     )
@@ -464,7 +467,7 @@ def test_retirement_acceptance_report_duplicate_signal_id_noop_unchanged():
 @pytest.mark.parametrize(
     "world_override,event_override",
     [
-        ({"processed": False}, {}),
+        ({"completed": False}, {}),
         ({"artifact_version": "v-wrong"}, {}),
         ({"retired_binding_on_settled": "rb-other"}, {}),
         ({"bar_start": "2026-12-03T09:00:00+08:00"}, {}),
@@ -485,6 +488,17 @@ def test_retirement_acceptance_report_keeps_identity_journey_bar_and_expiry_chec
     assert report["exit_code"] == 1
     assert report["failures"] == ["runtime_outcome:dec-retired-sell-2330"]
     assert "no_trade_reason" not in report["decisions"][0]
+
+
+@pytest.mark.parametrize("override", [
+    {"runtime_package": "other"}, {"runtime_mode": "live"}, {"runtime_id": "other"},
+    {"binding_lookup": {"binding_id": "old", "status": "active", "capital_pool_id": "pool-qinghe"}},
+    {"runtime_context": {"loaded": True, "runtime_binding_id": "old", "runtime_id": "rt-qinghe"}},
+])
+def test_retirement_acceptance_runtime_identity(override):
+    report = _retirement_report_world(events=[_no_trade_event(reason_code="already_at_target")],
+                                      runtime_override=override)
+    assert report["failures"] == ["runtime_identity:dec-retired-sell-2330"]
 
 
 def test_retirement_acceptance_report_keeps_fill_and_zero_resize_without_no_trade_reason():

@@ -3971,6 +3971,48 @@ def _submission_no_trade_reason(event, metadata):
     return None
 
 
+def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
+    """Resolve a single running worker and check it did not change during the GET."""
+    from urllib.parse import urlsplit
+    from urllib.request import Request, urlopen
+
+    base = (os.getenv("PANTHEON_PAPER_FLEET_RECONCILER_URL") or "http://paper-fleet-reconciler:8011").rstrip("/")
+    origin = urlsplit(base)
+    if origin.scheme not in {"http", "https"} or not origin.hostname:
+        raise ValueError("invalid fleet origin")
+
+    def read(url):
+        with urlopen(Request(url, method="GET"), timeout=20) as response:
+            return json.load(response)
+
+    def worker_identity():
+        fleet = read(base + "/api/fleet/state")
+        if fleet.get("reconciler") != "paper_fleet_reconciler" or fleet.get("is_leader") is not True:
+            raise ValueError("paper fleet leader unavailable")
+        workers = fleet["workers"]
+        matches = [w for w in workers if w.get("binding_id") == binding_id]
+        if len(matches) != 1:
+            raise ValueError("missing or ambiguous paper worker")
+        worker = matches[0]
+        port = worker.get("port")
+        if (worker.get("runtime_id") != runtime_id or worker.get("status") != "running"
+                or type(port) is not int or not 1 <= port <= 65535
+                or any(w is not worker and w.get("port") == port and w.get("status") == "running"
+                       for w in workers)
+                or not worker.get("pid") or not worker.get("started_at")
+                or not fleet.get("fence_token") or worker.get("fence_token") != fleet["fence_token"]):
+            raise ValueError("invalid paper worker")
+        return (port, worker["pid"], worker["started_at"], worker.get("monitoring_session_id"),
+                fleet["reconciler_id"], fleet["fence_token"])
+
+    identity = worker_identity()
+    host = f"[{origin.hostname}]" if ":" in origin.hostname else origin.hostname
+    runtime = read(f"{origin.scheme}://{host}:{identity[0]}/api/runtime/state")
+    if worker_identity() != identity:
+        raise ValueError("paper worker replaced during read")
+    return runtime
+
+
 def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since):
     """Read-only first-publication proof. GET records/state only, never drain queues.
 
@@ -4042,10 +4084,20 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     waiting.append("release_pending:" + did)
                     continue
                 runtime_id = destination["runtime_id"]
-                if runtime_id not in runtime_cache:
-                    runtime_cache[runtime_id] = runtime_for(runtime_id)
-                runtime = runtime_cache[runtime_id]
-                if runtime.get("runtime_id") != runtime_id or (runtime.get("binding_lookup") or {}).get("binding_id") != dest_id:
+                key = (runtime_id, dest_id)
+                if key not in runtime_cache:
+                    runtime_cache[key] = runtime_for(*key)
+                runtime = runtime_cache[key]
+                lookup = runtime.get("binding_lookup") or {}
+                context = runtime.get("runtime_context") or {}
+                if (runtime.get("runtime_package") != "paper_execution_runtime"
+                        or runtime.get("runtime_mode") != "paper"
+                        or runtime.get("runtime_id") != runtime_id
+                        or lookup.get("binding_id") != dest_id
+                        or lookup.get("status") != "active"
+                        or lookup.get("capital_pool_id") != destination["capital_pool_id"]
+                        or (context.get("loaded") and (context.get("runtime_binding_id") != dest_id
+                                                       or context.get("runtime_id") != runtime_id))):
                     failures.append("runtime_identity:" + did)
                     continue
                 sid = pending["decision_out"]["signal_id"]
@@ -4068,7 +4120,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 no_trade_reason = _submission_no_trade_reason(event, metadata)
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
                 fill = settled["fill"]
-                if (len(outcomes) != 1 or not store_for(dest_id).is_processed(sid)
+                if (len(outcomes) != 1 or not store_for(dest_id).is_execution_completed(sid)
                         or settled.get("retired_binding_id") != bid
                         or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
                         or metadata.get("decision_id") != did
@@ -4094,26 +4146,18 @@ def retirement_acceptance_main():
     """Run after deployment in the producer environment with existing read authority.
 
     ACCEPTANCE_RETIREMENTS_SINCE is the actual deployment switch timestamp.
-    ACCEPTANCE_PAPER_RUNTIME_URLS is a JSON map of runtime_id to worker base URL.
-    Uses only runtime-manager HTTP GET, worker GET /api/runtime/state and Redis GET.
+    Discover worker ports via the paper fleet leader's GET /api/fleet/state.
     """
-    from urllib.request import Request, urlopen
-    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "ACCEPTANCE_RETIREMENTS_SINCE",
-                "ACCEPTANCE_PAPER_RUNTIME_URLS")
+    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "ACCEPTANCE_RETIREMENTS_SINCE")
     if any(not os.getenv(key) for key in required):
         print(json.dumps({"exit_code": 77, "status": "skipped", "waiting": ["missing_read_configuration"]}))
         return 77
     try:
         now = datetime.now(timezone.utc)
-        urls = json.loads(os.environ["ACCEPTANCE_PAPER_RUNTIME_URLS"])
         bindings = fetch_eligible_paper_bindings(os.environ["PANTHEON_RUNTIME_MANAGER_URL"],
             raise_on_error=True, now_iso=now.isoformat(), require_retired_complete=True)
-        def runtime_for(runtime_id):
-            request = Request(urls[runtime_id].rstrip("/") + "/api/runtime/state", method="GET")
-            with urlopen(request, timeout=20) as response:
-                return json.load(response)
         report = retirement_acceptance_report(bindings, _redis_store_factory(os.environ["SIGNAL_STORE_URL"]),
-            runtime_for, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]))
+            _retirement_runtime, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]))
     except Exception as exc:
         report = {"exit_code": 1, "status": "failed", "failure": type(exc).__name__}
     print(json.dumps(report, sort_keys=True))
