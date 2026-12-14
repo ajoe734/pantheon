@@ -115,6 +115,18 @@ PAPER_LIFECYCLE_UUID_NAMESPACE = uuid.UUID("1760784c-c9e0-47eb-b0aa-d37f58d892df
 DEFAULT_PROJECTION_SCHEMA = "trade_journey_projection"
 DEFAULT_CONTROLLER_ID = "canonical-lifecycle-projector"
 _SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+# Bounds for the signal-scoped read. Exceeding any of them fails the read.
+MAX_SIGNAL_IDS = 2_000
+MAX_SIGNAL_PAYLOAD_BYTES = 32 * 1024 * 1024
+SIGNAL_QUERY_TIMEOUT_SECONDS = 20.0
+# A payload that is not an object cannot be attributed to a signal, so it is
+# selected too and rejected by the decoder instead of being silently skipped.
+_SIGNAL_SCOPE_SQL = (
+    "FROM telemetry_events WHERE event_type = ANY($1::text[]) "
+    "AND (payload->>'signal_id' = ANY($2::text[]) "
+    "OR payload->'metadata'->>'signal_id' = ANY($2::text[]) "
+    "OR jsonb_typeof(payload) <> 'object')"
+)
 
 
 class ProbeError(RuntimeError):
@@ -192,9 +204,13 @@ class AsyncpgTelemetrySource:
                 "source_query_error", "committed telemetry snapshot query failed"
             ) from exc
 
+        return high, self._normalize(records)
+
+    @staticmethod
+    def _normalize(records: Sequence[Any]) -> list[dict[str, Any]]:
         try:
             iso = lambda dt: dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            rows = [
+            return [
                 {
                     "ingested_seq": int(r["ingested_seq"]),
                     "ingested_at": iso(r["ingested_at"]),
@@ -209,7 +225,6 @@ class AsyncpgTelemetrySource:
             raise ProbeError(
                 "source_decode_error", "committed telemetry snapshot could not be normalized"
             ) from exc
-        return high, rows
 
     async def high_watermark(self) -> int:
         return (await self._fetch(None))[0]
@@ -219,6 +234,78 @@ class AsyncpgTelemetrySource:
 
     async def snapshot(self) -> tuple[int, list[dict[str, Any]]]:
         return await self.snapshot_after(0)
+
+    async def snapshot_signals(self, signal_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Return every committed row for the given signals, or raise.
+
+        A row matches on the payload's top-level or metadata ``signal_id``. The
+        count and the rows come from one read-only repeatable-read transaction.
+        Rows have the shape and order of :meth:`snapshot`.
+        """
+        if isinstance(signal_ids, str) or not all(
+            isinstance(sid, str) and sid for sid in signal_ids
+        ):
+            raise ProbeError("source_signal_scope_invalid", "signal scope is invalid")
+        scope = sorted(set(signal_ids))
+        if len(scope) > MAX_SIGNAL_IDS:
+            raise ProbeError("source_signal_scope_overflow", "signal scope exceeds the limit")
+        if not scope:
+            return []
+        types = list(self._query_types)
+
+        async def read() -> list[Any]:
+            async with _readonly_conn(self._dsn) as conn:
+                size = await conn.fetchrow(
+                    "SELECT COUNT(*) AS row_count, "
+                    "COALESCE(SUM(OCTET_LENGTH(payload::text)), 0) AS payload_bytes "
+                    + _SIGNAL_SCOPE_SQL,
+                    types,
+                    scope,
+                )
+                count = int(size["row_count"])
+                if count > self._row_limit or int(size["payload_bytes"]) > MAX_SIGNAL_PAYLOAD_BYTES:
+                    raise ProbeError(
+                        "source_signal_result_overflow", "signal result exceeds the limit"
+                    )
+                records = await conn.fetch(
+                    "SELECT ingested_seq, ingested_at, event_id, event_type, "
+                    "created_at, payload "
+                    + _SIGNAL_SCOPE_SQL
+                    + " ORDER BY ingested_seq ASC LIMIT $3",
+                    types,
+                    scope,
+                    self._row_limit,
+                )
+                if len(records) != count:
+                    raise ProbeError("source_signal_incomplete", "signal result is incomplete")
+                return records
+
+        try:
+            records = await asyncio.wait_for(read(), timeout=SIGNAL_QUERY_TIMEOUT_SECONDS)
+        except ProbeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never include DSN/error text
+            raise ProbeError("source_query_error", "committed telemetry signal query failed") from exc
+
+        rows = self._normalize(records)
+        requested = set(scope)
+        for row in rows:
+            payload = row["payload"]
+            metadata = payload.get("metadata")
+            found = [
+                value
+                for part in (payload, metadata if isinstance(metadata, Mapping) else {})
+                if (value := part.get("signal_id")) not in (None, "")
+            ]
+            if (
+                payload.get("event_id") != row["event_id"]
+                or payload.get("event_type") != row["event_type"]
+                or not all(isinstance(value, str) for value in found)
+                or len(set(found)) != 1
+                or found[0] not in requested
+            ):
+                raise ProbeError("source_identity_conflict", "telemetry identity mismatch")
+        return rows
 
 
 def _json_object(value: Any) -> dict[str, Any]:

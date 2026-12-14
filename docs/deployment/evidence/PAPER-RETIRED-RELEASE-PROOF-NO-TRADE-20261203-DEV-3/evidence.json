@@ -1,0 +1,33 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-3",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "development_for": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+  "base_dev": "3f3aba83ce",
+  "stage": "read side only; not ready for review",
+  "delivered": "AsyncpgTelemetrySource.snapshot_signals. snapshot_after and snapshot keep their query and row order.",
+  "limits": {
+    "signal_ids": 2000,
+    "result_rows": "the source row_limit",
+    "payload_text_bytes": 33554432,
+    "timeout_seconds": 20
+  },
+  "pending": {
+    "waiting_on": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV to finish with no unsaved producer changes",
+    "artifacts_to_add": [
+      "services/execution/lean_runtime/paper_signal_producer.py",
+      "services/execution/lean_runtime/test_retirement_release_history.py",
+      "services/execution/lean_runtime/test_intraday_settlement.py"
+    ],
+    "work": "Pass every release signal ID to snapshot_signals in one call with the outcome event types and row_limit=2000, remove the read-from-zero path in _retirement_history and its test doubles, then run new CI and independent review."
+  },
+  "validation": [
+    {
+      "command": "timeout 500 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/trade_journey/test_hosted_lifecycle_probe.py services/execution/lean_runtime/test_retirement_release_history.py services/execution/lean_runtime/test_intraday_settlement.py services/telemetry/test_heartbeat_retention.py",
+      "exit_code": 0,
+      "result": "271 passed, 1 skipped (existing opt-in case-source test). Signal tests ran on a disposable postgres:16-alpine."
+    }
+  ],
+  "evidence_limits": "Offline only. Query time on hosted data volume is unmeasured: there is no signal_id index, and a slow query fails closed. No hosted readback; #8396 and #8399 receipts stay with the original tasks."
+}
