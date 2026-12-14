@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import measure_hosted_storage as mhs  # noqa: E402
 
 GB, MB = 1000 ** 3, 1000 ** 2
@@ -218,6 +220,8 @@ args = sys.argv[1:]
 if not args:
     sys.exit(0)
 cmd = args[0]
+if cmd == "system":
+    sys.exit(int(cfg.get("system_df_exit", 0)))
 if cmd == "ps":
     if "--filter" in args:
         if cfg.get("postgres_tables"):
@@ -275,6 +279,12 @@ if cmd == "exec":
         sys.exit(2)
     if m.get("fail_exit") is not None:
         sys.exit(int(m["fail_exit"]))
+    if "stat -f" in body:
+        # Canned capacity so results never depend on the test machine's free space.
+        if m.get("capacity_exit") is not None:
+            sys.exit(int(m["capacity_exit"]))
+        print(m.get("capacity", "2049 abc123 4096 10000000 20000000"))
+        sys.exit(0)
     real_dir = m["host_dir"]
     env = dict(os.environ)
     path_parts = []
@@ -808,7 +818,10 @@ class MountCoverageAndDeduplication(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             report = mhs.build_report(proc.stdout, manifest)
             self.assertEqual(report["status"], "red")
-            self.assertEqual(report["red_count"], 1)
+            # Discovery failure also leaves the source capacity unproven.
+            self.assertEqual(report["red_count"], 2)
+            self.assertEqual(report["source_capacity"]["status"], "unknown")
+            self.assertEqual(report["source_capacity"]["unknown_reason"], "mount_not_discovered")
             self.assertEqual(report["coverage"]["tables_seen"], 1)
             self.assertEqual(report["coverage"]["mounts_discovered"], 0)
             self.assertEqual(report["coverage"]["mount_discovery_errors"], 1)
@@ -845,6 +858,151 @@ class MountCoverageAndDeduplication(unittest.TestCase):
             self.assertEqual(report3["findings"][0]["stage"], "docker_ps")
             self.assertIsNone(report3["findings"][0]["container_id"])
             self.assertEqual(report3["findings"][0]["exit_code"], 1)
+
+
+FRAGMENT = 4096
+FLOOR = 20 * 1024 ** 3
+INCIDENT_FREE = 17_179_348_992
+
+
+def _capacity_line(device, available, fsid="abc123"):
+    return f"{device} {fsid} {FRAGMENT} {available // FRAGMENT} {60_000_000}"
+
+
+def _volume(name, destination, host_dir, **extra):
+    return {"type": "volume", "name": name, "source": f"/var/lib/docker/volumes/{name}/_data",
+            "destination": destination, "rw": True, "host_dir": str(host_dir), **extra}
+
+
+class SourceMountCapacity(unittest.TestCase):
+    """Formal entry points: `collect` through a local transport, then `report`."""
+
+    def run_formal(self, source_extra, **cfg_extra):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            data = root / "data"
+            data.mkdir()
+            source = root / "source"
+            source.mkdir()
+            cfg = {"containers": [
+                {"id": "c1", "name": "source-ingest-1", "service": "source-ingest",
+                 "mounts": [_volume("ingest", "/data/source-ingest", source, **source_extra)]},
+                # Second view of the same volume: an alias, not more space.
+                {"id": "c2", "name": "search-1", "service": "search-svc",
+                 "mounts": [_volume("ingest", "/data/source-ingest", source, **source_extra)]},
+                # Parent mount on a different device with plenty of room.
+                {"id": "c3", "name": "bff-1", "service": "operator-bff",
+                 "mounts": [_volume("bff", "/data", data, capacity=_capacity_line(777, 90 * 10 ** 9, "def"))]},
+            ], **cfg_extra}
+            cfg_path = root / "docker_cfg.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            _write_fake_docker(bin_dir, cfg_path)
+            transport = root / "transport.sh"
+            transport.write_text(f'#!/bin/sh\nPATH="{bin_dir}:$PATH" exec bash -s\n', encoding="utf-8")
+            transport.chmod(0o755)
+            raw, out = root / "raw.txt", root / "report.json"
+            self.assertEqual(mhs.main(["collect", "--output", str(raw), "--transport", str(transport)]), 0)
+            rc = mhs.main(["report", "--raw", str(raw), "--output", str(out)])
+            return rc, json.loads(out.read_text()), raw.read_text()
+
+    def source_guard_refuses(self, free):
+        from types import SimpleNamespace
+        from services.source_ingestion.intraday_store import DiskBudgetExhausted, IntradayStore
+        store = IntradayStore(Path("/tmp"), usage_fn=lambda _: SimpleNamespace(free=free))
+        try:
+            store.check_disk_budget(0)
+        except DiskBudgetExhausted:
+            return True
+        return False
+
+    def test_floor_matches_source_guard(self):
+        from services.source_ingestion import intraday_store
+        self.assertEqual(mhs.SOURCE_DISK_FLOOR_BYTES, intraday_store.DISK_FLOOR_BYTES)
+
+    def test_below_equal_and_above_floor_through_collect_and_report(self):
+        for free, refused in ((INCIDENT_FREE, True), (FLOOR, False), (FLOOR + FRAGMENT, False)):
+            with self.subTest(free=free):
+                rc, report, _ = self.run_formal({"capacity": _capacity_line(2049, free)})
+                source = report["source_capacity"]
+                self.assertEqual(self.source_guard_refuses(free), refused)
+                self.assertEqual(source["status"], "below_floor" if refused else "meets_floor")
+                self.assertEqual([f["available_bytes"] for f in source["filesystems"]], [free])
+                found = [f for f in report["findings"] if f["finding"] == "source_disk_below_floor"]
+                self.assertEqual([f["available_bytes"] for f in found], [free] if refused else [])
+                self.assertEqual(rc, 1 if refused else 0)
+
+    def test_child_mount_device_and_aliases(self):
+        _, report, _ = self.run_formal({"capacity": _capacity_line(2049, INCIDENT_FREE)})
+        by_dev = {f["device"]: f for f in report["filesystems"]}
+        # One row per device; the larger parent filesystem never stands in for the source child mount.
+        self.assertEqual(len(by_dev), len(report["filesystems"]))
+        self.assertEqual(by_dev[2049]["destinations"], ["/data/source-ingest"])
+        self.assertEqual(by_dev[2049]["mount_keys"], ["volume:ingest"])
+        self.assertEqual(by_dev[2049]["available_bytes"], INCIDENT_FREE)
+        self.assertEqual(by_dev[777]["destinations"], ["/data"])
+        self.assertEqual(report["source_capacity"]["filesystems"][0]["filesystem_id"], "abc123")
+
+    def test_timeout_and_invalid_output_are_unknown_never_zero(self):
+        for extra, codes in (({"capacity_exit": 124}, [124]), ({"capacity_exit": 1}, [1]),
+                             ({"capacity": "garbage"}, []), ({"capacity": "2049 abc 0 1 1"}, []), ({"capacity": ""}, [])):
+            with self.subTest(extra=extra):
+                rc, report, _ = self.run_formal(extra)
+                source = report["source_capacity"]
+                self.assertEqual((source["status"], source["unknown_reason"]), ("unknown", "probe_failed"))
+                self.assertEqual(source["filesystems"], [])
+                self.assertEqual(source["probe_exit_codes"], codes)
+                self.assertEqual(rc, 1)
+                self.assertIn("source_capacity_unknown", {f["finding"] for f in report["findings"]})
+                self.assertNotIn("source_disk_below_floor", {f["finding"] for f in report["findings"]})
+
+    def test_docker_system_df_timeout_keeps_capacity(self):
+        _, report, raw = self.run_formal({"capacity": _capacity_line(2049, FLOOR)}, system_df_exit=124)
+        self.assertEqual(report["diagnostics"][0]["stage"], "docker_system_df")
+        self.assertEqual(report["diagnostics"][0]["status"], "timeout")
+        self.assertEqual(report["source_capacity"]["status"], "meets_floor")
+        # Capacity is emitted before the file scans, so a capture truncated during a scan keeps it.
+        truncated = raw[:raw.index("@@files")] + "@@transport\nexit|124\n@@end\n"
+        partial = mhs.build_report(truncated, {"entries": []})
+        self.assertEqual(partial["source_capacity"]["filesystems"][0]["available_bytes"], FLOOR)
+
+    def test_missing_source_mount_is_unknown_even_with_roomy_host(self):
+        raw = f"@@time\n{NOW}\n@@capacity\nhost|-|-|/|0|2049 aa 4096 99999999 99999999\n@@mounts\n@@end"
+        report = mhs.build_report(raw, {"entries": []})
+        self.assertEqual(report["source_capacity"]["unknown_reason"], "mount_not_discovered")
+        self.assertEqual(report["source_capacity"]["filesystems"], [])
+        self.assertEqual(report["status"], "red")
+
+    def test_legacy_capture_stays_replayable(self):
+        report = mhs.build_report(f"@@time\n{NOW}\n@@end", {"entries": []})
+        self.assertEqual(report["source_capacity"]["unknown_reason"], "not_collected")
+        self.assertEqual(report["status"], "green")
+
+    def test_host_and_docker_storage_comparison(self):
+        def raw(docker):
+            return "\n".join(["@@time", str(NOW), "@@capacity",
+                              "host|-|-|/|0|2049 aa 4096 1000 2000", f"host|-|-|/var/lib/docker|{docker}",
+                              "mount|volume:ingest|c1|/data/source-ingest|0|2049 aa 4096 1000 2000", "@@mounts",
+                              "c1|source-ingest|volume|volume:ingest|/data/source-ingest|true|scanned|0", "@@end"])
+        report = mhs.build_report(raw("0|2064 bb 4096 5 9"), {"entries": []})
+        view = report["source_capacity"]["filesystems"][0]
+        self.assertIs(view["shares_filesystem_with_host_root"], True)
+        self.assertIs(view["shares_filesystem_with_docker_storage"], False)
+        self.assertEqual([f["host_paths"] for f in report["filesystems"]], [["/"], ["/var/lib/docker"]])
+        view = mhs.build_report(raw("1|"), {"entries": []})["source_capacity"]["filesystems"][0]
+        self.assertIsNone(view["shares_filesystem_with_docker_storage"])
+
+    def test_probe_runs_on_gnu_and_busybox_stat(self):
+        probe = re.search(r"^capacity_probe='(.*)'$", mhs.REMOTE_SCRIPT, re.M).group(1)
+        shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+        for shell in shells:
+            with self.subTest(shell=shell):
+                proc = subprocess.run([*shell, "-c", probe, "sh", "/"], text=True, capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                row = mhs.parse_capacity([f"host|-|-|/|0|{proc.stdout.strip()}"])[0]
+                self.assertEqual(row["device"], os.stat("/").st_dev)
+                self.assertEqual(row["total_bytes"], shutil.disk_usage("/").total)
 
 
 class PostgresRelationDeduplication(unittest.TestCase):

@@ -1,0 +1,61 @@
+{
+  "task_id": "INTRADAY-KBAR-CONNECTOR-20261111-DEV",
+  "register_class": "RC3",
+  "work_package": "WP3.3",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "parent_task": "INTRADAY-KBAR-CONNECTOR-20261111",
+  "resume_at": "After merge, the next run of .github/workflows/dev-storage-budget.yml publishes report.json; INTRADAY-KBAR-CONNECTOR-20261111 and INTRADAY-DAILY-RECONCILE-20261111 read the same source_capacity block. Capacity recovery and provider acceptance stay on the parent task.",
+  "base_sha": "59424fd73ce7de6419367575a0c16e3d6bf1d10e",
+  "builds_on": ["PR #7499", "3328a4d82"],
+  "changes": {
+    "scripts/measure_hosted_storage.py": [
+      "REMOTE_SCRIPT emits @@capacity before @@files: read-only stat / stat -f (5 s per probe, 60 s total for mounts, /data/source-ingest first) inside a container for each unique (mount_key, destination), plus host / and /var/lib/docker.",
+      "report adds filesystems (one row per st_dev, never summed) and source_capacity (path, status meets_floor|below_floor|unknown, available bytes, filesystem id, whether it shares a filesystem with host root and docker storage).",
+      "Red findings: source_disk_below_floor when available < 21474836480 (same floor and comparison as IntradayStore.check_disk_budget); source_capacity_unknown when a capture with a capacity section cannot prove the source mount's capacity.",
+      "Host df (headline.disk) and docker_df are retained as before and are never used as source capacity. The previous script had no automated judgement based on host df; this adds the source judgement from the source mount only. No reclaimable amount or cache attribution is derived."
+    ],
+    "scripts/test_measure_hosted_storage.py": "collect (local transport + mock docker) then report: 17179348992 refused, 21474836480 and 21474840576 accepted, checked against the source guard; child mount on another device; alias views; capacity exit 124/1, malformed, missing mount; docker system df timeout; truncated capture; GNU and BusyBox stat."
+  },
+  "source_semantics": {
+    "guard": "services/source_ingestion/intraday_store.py check_disk_budget: shutil.disk_usage(INTRADAY_STORE_ROOT).free < max(10 x projected remaining bytes, 20 GiB) raises disk_budget_exhausted",
+    "store_root": "docker-compose.yml source-ingest INTRADAY_STORE_ROOT=/data/source-ingest",
+    "limit": "The report evaluates the 20 GiB floor only. meets_floor does not prove the 10x projected condition."
+  },
+  "tests": {
+    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py scripts/test_ci_test_inventory.py",
+    "result": "75 passed, 10 subtests passed",
+    "exit_status": 0,
+    "guards": "scripts/ci_test_inventory.py check: ok; scripts/check_test_wall_clock.py check: ok",
+    "evidence_class": "Local fixtures and mock docker only. The new probe has not run on the hosted VM."
+  },
+  "hosted_baseline_before_change": {
+    "source": "existing workflow artifact hosted-storage-report, run 49141795564 (read-only download)",
+    "collected_at_iso": "2026-12-13T17:39:59+00:00",
+    "status": "red",
+    "red_count": 12,
+    "mounts_discovered": 27,
+    "mount_views_discovered": 70,
+    "mounts_scanned": 23,
+    "mounts_unreadable": 4,
+    "unreadable": {"/data": 127, "/data/source-ingest": 124, "/data/telemetry": 124, "/data/training-session": 124},
+    "report_bytes": 152268,
+    "host_root_available_bytes": 15541698560,
+    "note": "Host root figure is not a measurement of the source mount. The pre-existing unreadable mounts are not changed by this task."
+  },
+  "runtime_budget": {
+    "new_jobs_or_workflows": 0,
+    "new_persistent_writers": 0,
+    "new_cleanup_operations": 0,
+    "cadence": "unchanged daily workflow",
+    "report_growth_per_day": "measured with synthetic maximum-width rows: 10344 bytes at 27 distinct filesystems, 25437 bytes at 70",
+    "report_growth_over_retention": "at most about 0.77 MB across 30 daily artifacts at 70 filesystems",
+    "retention_and_cleanup": "unchanged: 30 day workflow artifact retention; raw capture deleted before upload",
+    "added_runtime_bound": "host probes 2 x 5 s plus mount probes 60 s (last probe may add 7 s), inside the existing 600 s collect timeout"
+  },
+  "expected_behavior_after_merge": "The daily run stays red while other findings exist. If the source mount is below 20 GiB it adds source_disk_below_floor; if it cannot be measured it adds source_capacity_unknown.",
+  "not_verified": [
+    "Hosted source mount available bytes, filesystem identity and probe duration.",
+    "Independent review, CI on the final head, merge."
+  ]
+}
