@@ -633,6 +633,39 @@ class TestPendingSignalStoreQueueKey(unittest.TestCase):
         with patch.dict(sys.modules, {"redis": mock_redis_module}):
             return build_pending_signal_store(url, **kwargs)
 
+    def test_execution_proof_reads_only_the_destination_fence(self):
+        from services.execution.lean_runtime.pending_signal_store import binding_queue_key
+
+        dest, old = [self._make_redis_store("redis://localhost", queue_key=binding_queue_key(bid))
+                     for bid in ("new", "old")]
+        sid = "retired-release"
+        key = dest._execution_key(sid)
+        records = {key: b"completed:worker:42"}
+        for store in (dest, old):
+            store._client.get.side_effect = records.get
+        self.assertIs(dest.is_execution_completed(sid), True)
+        self.assertIs(old.is_execution_completed(sid), False)
+        self.assertIs(dest.is_execution_completed("other"), False)
+        for value in (None, "started:worker:42", "completed:", "completed", "failed:42", "1"):
+            records[key] = value
+            self.assertIs(dest.is_execution_completed(sid), False)
+        for store in (dest, old):
+            self.assertEqual({call[0] for call in store._client.mock_calls}, {"get"})
+
+    def test_completed_execution_survives_processed_cache_expiry(self):
+        from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+
+        store = InMemoryPendingSignalStore([_make_signal("released")])
+        [signal] = store.get_pending()
+        store.mark_processed("filtered")
+        self.assertFalse(store.is_execution_completed("filtered"))
+        fence = store.begin_execution(signal)
+        self.assertFalse(store.is_execution_completed("released"))
+        self.assertTrue(store.complete_execution("released", fence.token))
+        store._processed.clear()
+        self.assertFalse(store.is_processed("released"))
+        self.assertIs(store.is_execution_completed("released"), True)
+
     def test_build_auto_derives_from_binding_env(self):
         """When PANTHEON_RUNTIME_BINDING_ID is set and queue_key is default, derive scoped key."""
         import os

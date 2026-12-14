@@ -1,5 +1,9 @@
 # Agora Dynamic Visualization & Pantheon Analytics OSS — Design Pack
 
+## 2026-12-14 完整重查
+
+[最新進度、實際接線缺口與交付順序](../PANTHEON_SYSTEM_WIDE_REAUDIT_2026-12-14.md) 以新的原始碼、served 配對及下載驗收結果重新核實；保留已通過子範圍，指出 P3 生產接線與正式 Plugin 鏈尚未完成。12/13 報告及下方舊基準保留作歷史，不取代本次快照或既有 SA／SD。
+
 - Current revision: 2.3 — corrected storage, calculation, contract and task/PR design
 - Date: 2026-12-08
 - Original audit baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`; current correction pins appear in the revision 2.3 section

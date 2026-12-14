@@ -40,6 +40,7 @@ os.environ.setdefault("INCIDENT_DATA_DIR", _tmp)
 os.environ.setdefault("GOVERNANCE_DATA_DIR", os.path.join(_tmp, "governance"))
 os.environ.setdefault("RESEARCH_ORCHESTRATOR_DATA_DIR", os.path.join(_tmp, "research"))
 
+from scripts import run_evolution_program_simulation as simulation  # noqa: E402
 from services.control_plane.bff import command_executor  # noqa: E402
 from services.control_plane.bff.auth.policy import (  # noqa: E402
     bff_error,
@@ -180,14 +181,32 @@ def _training_owner(method: str, path: str, body) -> dict:
                                  "metrics": {"sharpe_ratio": sharpe, "total_return": 0.1, "max_drawdown": 0.01},
                                  "validation_errors": []}}}
     if method == "GET" and "/api/training/controls/" in path:
-        return {"controls": [{"parameter_key": "lookback_bars", "current_value": 2}]}
+        return {"controls": [{"parameter_key": "lookback_bars", "current_value": 3}]}
     if method == "POST" and path.endswith("/controls"):
         return dict(_TRAINING_SCENARIO["controls"])
     return {}
 
 
+@pytest.fixture(scope="module")
+def training_authority(tmp_path_factory):
+    return simulation._training_authority(
+        tmp_path_factory.mktemp("training_authority"), datetime.now(timezone.utc)
+    )
+
+
 @pytest.fixture
-def stack(monkeypatch, tmp_path):
+def stack(monkeypatch, tmp_path, training_authority):
+    # Only the owner transports are simulated. Use Research's file loader,
+    # real in-sample search and real out-of-sample gate with per-test stores.
+    monkeypatch.setenv("RESEARCH_RETRAIN_CANONICAL_DATASET_PATH", str(training_authority.dataset_path))
+    monkeypatch.setenv("RESEARCH_RETRAIN_THRESHOLD_POLICY_PATH", str(training_authority.policy_path))
+    monkeypatch.setenv("RESEARCH_RETRAIN_TRUSTED_NOW", training_authority.trusted_now.isoformat())
+    monkeypatch.setenv("RESEARCH_REPLICATION_TRIAL_COUNTER_PATH", str(tmp_path / "trials.json"))
+    monkeypatch.setattr(research_main, "ALPHA_REPLICATION_DATA_DIR", str(tmp_path / "alpha"))
+    parent, _ = simulation._build_strategy_artifact(
+        artifact_id="art-e2e-v1", strategy_id="s-e2e", persona_id="persona-e2e",
+        pcb_id="pcb-e2e", lookback_bars=3,
+    )
     monkeypatch.setitem(_TRAINING_SCENARIO, "candidate_sharpe", 1.5)
     monkeypatch.setitem(_TRAINING_SCENARIO, "controls", {"status": "accepted"})
     monkeypatch.setenv("RESEARCH_REGISTRY_SERVICE_TOKEN", "e2e-registry-token")
@@ -258,12 +277,19 @@ def stack(monkeypatch, tmp_path):
                 raise urllib.error.HTTPError(url, 404, "missing", {}, io.BytesIO(b'{"detail":"not found"}'))
             if method == "GET" and path.startswith("/api/registry/strategies/"):
                 return _Resp(200, b"[]")
-            if method == "GET":
-                payload = {"entry": {"registry_id": "art-e2e-v1", "metadata": {
-                    "persona_id": "persona-e2e",
-                    "strategy_artifact": {"parameters": {"lookback_bars": 2}, "version": "1.0.0", "strategy_id": "s-e2e"}}}}
-            else:
+            if method == "GET" and path == f"/api/registry/strategy-specs/{simulation.SPEC_ID}":
+                assert headers["X-tenant-id"] == TENANT
+                payload = {"entry": {"registry_id": simulation.SPEC_ID, "owner_tenant": TENANT,
+                                     "artifact_state": "approved",
+                                     "metadata": {"strategy_spec": simulation._strategy_spec(parent["strategy_id"])}}}
+            elif method == "GET" and path == "/api/registry/strategy-artifacts/art-e2e-v1":
+                payload = {"entry": {"registry_id": parent["artifact_id"], "owner_tenant": TENANT,
+                                     "metadata": {"persona_id": "persona-e2e", "strategy_artifact": parent}}}
+            elif method == "POST" and path == "/api/registry/strategy-artifacts/art-e2e-v1/mutate":
+                assert json.loads(body)["parameter_updates"] == {"lookback_bars": 2}
                 payload = {"entry": {"registry_id": "art-e2e-v1-retrain-child", "artifact_state": "candidate"}}
+            else:
+                raise AssertionError(f"unexpected Registry call {method} {path}")
             return _Resp(200, json.dumps(payload).encode())
         else:  # pragma: no cover
             raise AssertionError(f"unexpected host {host}")
@@ -358,10 +384,10 @@ def _tick(stack: Stack, *, later: bool = False):
     )
 
 
-def _wait_for_run(run_id: str, *, timeout: float = 10.0) -> dict:
-    deadline = time.time() + timeout
+def _wait_for_run(run_id: str, *, timeout: float = 150.0) -> dict:
+    deadline = time.monotonic() + timeout
     store = research_main.get_store()
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         run = store.get_run(run_id)
         if run and run["status"] in {"completed", "failed", "rejected"}:
             return run
@@ -424,6 +450,8 @@ def test_human_approved_program_runs_a_real_retrain_through_the_existing_chain(s
     run = _wait_for_run(run_id)
     assert stack.retrain_calls == [run_id]
     assert run["status"] == "completed"
+    assert run["search"]["window"] == "in_sample", run
+    assert run["out_of_sample_gate"]["passed"] is True, run
     assert stack.boundary[0] == ("registry", "GET", "/api/registry/strategy-artifacts/art-e2e-v1")
     assert ("training", "POST", "/api/training/sessions") in stack.boundary
     assert ("registry", "POST", "/api/registry/strategy-artifacts/art-e2e-v1/mutate") in stack.boundary
@@ -616,6 +644,9 @@ def test_bff_runs_carry_the_structured_outcome_fields_the_research_run_recorded(
     _TRAINING_SCENARIO["controls"] = controls
     program_id, run_id, run = _approve_and_run(stack, scenario)
     assert run["status"] == "completed" and run["outcome"] == outcome, run
+    assert ("training", "POST", "/api/training/sessions/ts-e2e-1/controls") in stack.boundary
+    mutations = [path for _, method, path in stack.boundary if method == "POST" and path.endswith("/mutate")]
+    assert len(mutations) == (1 if child else 0)
 
     owner = stack.evolution.get(f"/api/evolution/programs/{program_id}/runs", headers=_service_headers())
     assert owner.status_code == 200, owner.text

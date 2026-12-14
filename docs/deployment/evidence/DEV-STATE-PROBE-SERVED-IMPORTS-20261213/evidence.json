@@ -1,0 +1,49 @@
+{
+  "task": "DEV-STATE-PROBE-SERVED-IMPORTS-20261213",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "Offline source repair for four runner-side state probes. No deployment, hosted probe, VM access, credentials, member changes or schedule changes.",
+  "relatedTasks": [
+    "DEV-STATE-PROBE-REVISION-20261211",
+    "DEV-STATE-PROBE-SHALLOW-ANCESTRY-20261213",
+    "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201"
+  ],
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/49120881650",
+    "artifact": 16679587199,
+    "summary": "six-hosted-20261213/member-stage-76e0b6d4bf.json",
+    "checkout": "020fa3c94fb6322376a6d24e8aea44ff535bf44e",
+    "servedBackend": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+    "servedFrontend": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "stateProbeCount": 17,
+    "memberBook": "Official open skipped (77), no_member_books_to_check. All three trading personas had no_active_members."
+  },
+  "replay": {
+    "method": "Local Git objects for the recorded backend, simulated identity reads and already-fetched origin/dev. Real ancestry check, git archive, tar extraction and four real entry points. No other probes executed in this replay.",
+    "before": "On 020fa3c94 the archive contained no services files. Both discovery-pipeline and persona-pool-refill exited 1 with FileNotFoundError for hypothesis_card.py. Both paper-risk-journey and persona-risk-profile-change exited 1 with ModuleNotFoundError for services in paper-risk-policy-binding.",
+    "after": "On a46e92f1b all seven extracted files matched git show for the served commit byte for byte. All four reached their configuration checks and returned 77 with missing inputs. With simulated login and empty data each returned 1 with the findings below.",
+    "offlineFindings": {
+      "discovery-pipeline": "VERDICT failed",
+      "persona-pool-refill": "unreadable:surface_missing:ooda_packets",
+      "paper-risk-journey": "historical_identity_mismatch",
+      "persona-risk-profile-change": "persona_scope_invalid"
+    }
+  },
+  "bounds": {
+    "cadence": "Existing temporary extraction once per pinned state run when checkout differs from the served commit. No new recurring job or persistent writer.",
+    "serviceFilesMax": 7,
+    "observedServiceBytes": 399837,
+    "serviceBytesMax": 524288,
+    "cleanup": "The existing TemporaryDirectory removes the archive and tree at context exit. Added payload at most 512 KiB each in archive and tree plus tar and filesystem overhead. No bytecode from these four isolated entry points.",
+    "retainedBytesPerDay": 0,
+    "fetch": "One existing dev refspec fetch at depth 1000, no added download. Existing commit, ancestry, identity and executable checks remain."
+  },
+  "isolation": "Fixed paths only, regular blobs and aggregate byte bound checked before archiving. Verify extracted paths and sizes. Discovery uses the standalone hypothesis_card module, avoiding the ingestion package initializer. Risk probes use risk_policy, write_authority and paper_approval_scope. Container imports remain in the deployed image. Python -I -S -B ignores checkout PYTHONPATH and editable installs for these four extracted probes.",
+  "verification": {
+    "command": "timeout 210 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py scripts/test_dev_acceptance_stage.py scripts/test_acceptance_workflows_truthful.py acceptance/test_discovery_pipeline_day.py acceptance/test_persona_pool_refill_day.py acceptance/test_paper_risk_{journey,journey_day,policy_binding}.py acceptance/test_persona_risk_profile_change.py",
+    "coverage": "Real local Git plus a conflicting checkout and PYTHONPATH. Mocked full refill with running member returns 0 without risk modules. Missing imports individually yield probe_source_unavailable and no results. Symlink, directory, oversize and export-ignore cases rejected.",
+    "result": "403 passed, 3 deprecation warnings in 78.69s, exit 0"
+  },
+  "hostedAccepted": false,
+  "followUp": "After independent review and merge, the original Member Book collector should rerun the existing read-only Dev Persona Day workflow, compare probeRevision to the served backend, inspect all four verdicts and recheck official open. No claim of active members or hosted acceptance."
+}

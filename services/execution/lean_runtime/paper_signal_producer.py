@@ -3953,7 +3953,8 @@ def _submission_no_trade_reason(event, metadata):
     qty = event.get("quantity")
     if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty != 0:
         return None
-    if event.get("submitted_to_broker") is True:
+    if any(part.get("submitted_to_broker") is True
+           for part in (event, metadata, event.get("metrics") or {})):
         return None
     order_status = metadata.get("order_status") if "order_status" in metadata else event.get("order_status")
     if order_status != "not_submitted":
@@ -3971,21 +3972,302 @@ def _submission_no_trade_reason(event, metadata):
     return None
 
 
-def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since):
-    """Read-only first-publication proof. GET records/state only, never drain queues.
+class _RetirementWorkerMissing(ValueError):
+    """No rolling event window for this exact historical destination."""
+
+
+def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
+    """Resolve a single running worker and check it did not change during the GET."""
+    from urllib.parse import urlsplit
+    from urllib.request import Request, urlopen
+
+    base = (os.getenv("PANTHEON_PAPER_FLEET_RECONCILER_URL") or "http://paper-fleet-reconciler:8011").rstrip("/")
+    origin = urlsplit(base)
+    if origin.scheme not in {"http", "https"} or not origin.hostname:
+        raise ValueError("invalid fleet origin")
+
+    def read(url):
+        with urlopen(Request(url, method="GET"), timeout=20) as response:
+            return json.load(response)
+
+    def worker_identity():
+        fleet = read(base + "/api/fleet/state")
+        if fleet.get("reconciler") != "paper_fleet_reconciler" or fleet.get("is_leader") is not True:
+            raise ValueError("paper fleet leader unavailable")
+        workers = fleet["workers"]
+        matches = [w for w in workers if w.get("binding_id") == binding_id]
+        if not matches:
+            raise _RetirementWorkerMissing("missing paper worker")
+        if len(matches) != 1:
+            raise ValueError("ambiguous paper worker")
+        worker = matches[0]
+        port = worker.get("port")
+        if (worker.get("runtime_id") != runtime_id or worker.get("status") != "running"
+                or type(port) is not int or not 1 <= port <= 65535
+                or any(w is not worker and w.get("port") == port and w.get("status") == "running"
+                       for w in workers)
+                or not worker.get("pid") or not worker.get("started_at")
+                or not fleet.get("fence_token") or worker.get("fence_token") != fleet["fence_token"]):
+            raise ValueError("invalid paper worker")
+        return (port, worker["pid"], worker["started_at"], worker.get("monitoring_session_id"),
+                fleet["reconciler_id"], fleet["fence_token"])
+
+    identity = worker_identity()
+    host = f"[{origin.hostname}]" if ":" in origin.hostname else origin.hostname
+    runtime = read(f"{origin.scheme}://{host}:{identity[0]}/api/runtime/state")
+    if worker_identity() != identity:
+        raise ValueError("paper worker replaced during read")
+    return runtime
+
+
+_RETIREMENT_OUTCOMES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
+
+
+def _retirement_outcomes(events, sid, duplicate_ids):
+    outcomes = []
+    for event in events:
+        meta = event.get("metadata") or {}
+        if event.get("event_type") not in _RETIREMENT_OUTCOMES or sid not in (event.get("signal_id"), meta.get("signal_id")):
+            continue
+        if event["event_type"] != "order_rejection" and meta.get("noop_reason") == "duplicate_signal_id":
+            # A retry is ignorable only if it does not claim the original event's ID.
+            if event.get("event_id"):
+                duplicate_ids.add(event["event_id"])
+            continue
+        outcomes.append(event)
+    return outcomes
+
+
+def _same_retirement_outcome(recent, retained):
+    """Compare OrderEvent.to_dict with its enriched lifecycle payload."""
+    if not recent.get("event_id") or recent["event_id"] != retained.get("event_id"):
+        return False
+    # Telemetry moves broker fields into metadata and action into metrics.
+    # Lifecycle envelopes and other producer-added fields need not be identical.
+    def proof(event):
+        meta = event.get("metadata") or {}
+        metrics = event.get("metrics") or {}
+        return (
+            event["event_type"], event.get("created_at"), event.get("symbol", meta.get("symbol")),
+            event.get("action", metrics.get("action")),
+            event.get("broker_submission_status", meta.get("broker_submission_status")),
+            any(part.get("submitted_to_broker") is True for part in (event, meta, metrics)),
+            meta.get("signal_id"), meta.get("decision_id"),
+            meta.get("journey_id") or (meta.get("correlation_envelope") or {}).get("journey_id"),
+            meta.get("order_status", event.get("order_status")), meta.get("decision_status"),
+            meta.get("noop_reason"), meta.get("reason_code"), meta.get("reason"),
+            meta.get("resized_at_submission") is True, meta.get("resized_quantity"),
+        )
+
+    if proof(recent) != proof(retained):
+        return False
+    # Older telemetry (including fills) can lack the order-level field.
+    # Compare originals only, never substitute a fill or requested amount.
+    a, b = recent.get("quantity"), retained.get("quantity")
+    if a is not None and b is not None and (type(a) not in (int, float) or type(b) not in (int, float) or a != b):
+        return False
+    if recent["event_type"] == "paper_fill_simulated":
+        metrics = retained.get("metrics") or {}
+        for field, metric in (("quantity", "fill_quantity"), ("fill_price", "fill_price")):
+            if recent.get(field) is not None and metric in metrics and recent[field] != metrics[metric]:
+                return False
+    return True
+
+
+def _retirement_history():
+    """Read one bounded lifecycle snapshot to cross-check the worker's rolling window."""
+    import asyncio
+    from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
+
+    async def snapshot():
+        source = AsyncpgTelemetrySource(os.environ["TELEMETRY_DB_DSN"], row_limit=2000,
+                                        query_types=_RETIREMENT_OUTCOMES)
+        return await asyncio.wait_for(source.snapshot(), timeout=20)
+
+    high, rows = asyncio.run(snapshot())
+    if max((r["ingested_seq"] for r in rows), default=0) != high:
+        raise ValueError("incomplete telemetry snapshot")
+    by_signal = {}
+    for row in rows:
+        event = row["payload"]
+        if event.get("event_type") != row["event_type"] or event.get("event_id") != row["event_id"]:
+            raise ValueError("telemetry identity mismatch")
+        for sid in {event.get("signal_id"), (event.get("metadata") or {}).get("signal_id")}:
+            if sid:
+                by_signal.setdefault(sid, []).append(event)
+    return by_signal
+
+
+def _retirement_scope(binding):
+    """RuntimeBinding detail carries tenant/persona in metadata on hosted."""
+    meta = binding.get("metadata") or {}
+    scope = []
+    for field in ("tenant_id", "persona_id", "runtime_id", "capital_pool_id"):
+        value = binding.get(field)
+        if field in ("tenant_id", "persona_id"):
+            value = value or meta.get(field)
+        if not value or any(part.get(field, value) != value for part in (binding, meta)):
+            raise ValueError("inconsistent binding scope")
+        scope.append(value)
+    if (binding.get("deployment_mode") != "paper" or binding.get("execution_mode", "paper") != "paper"
+            or binding.get("deployment_stage", "paper") != "paper" or meta.get("deployment_mode", "paper") != "paper"
+            or not binding.get("artifact_version") or _is_trader_servant_paper_book_binding(binding)):
+        raise ValueError("invalid paper binding")
+    return scope
+
+
+def _release_destination(source, by_id, children, settled, marker, released, did):
+    """Stop at the recorded destination, even if it has since been replaced."""
+    dest_id = marker.get("released_to_binding_id")
+    snapshot = settled.get("release_binding")
+    origin = marker.get("decision_origin") or {}
+    if (not dest_id or dest_id == source["binding_id"] or marker.get("decision_id") != did
+            or settled.get("decision_id", did) != did or settled.get("replacement_binding_id") != dest_id
+            or origin.get("replacement_binding_id", dest_id) != dest_id
+            or settled.get("target_open_before_retirement") is not True
+            or parse_ts(settled["retired_at"]) != parse_ts(source["retired_at"])
+            or any(origin.get(k, source.get(k)) != source.get(k)
+                   for k in ("binding_id", "artifact_id", "artifact_version", "retired_at"))):
+        raise ValueError("inconsistent release records")
+
+    scope = _retirement_scope(source)
+    seen = {source["binding_id"]}
+    parent = source
+    # deploy() timestamps a child just before atomic cutover(). Both the
+    # effective time and its parent's retirement must have been reached.
+    start = parse_ts(source["effective_at"])
+    while True:
+        cutover = parse_ts(parent["retired_at"])
+        child_id = parent["replacement_binding_id"]
+        if (parent.get("status") != "retired" or child_id in seen
+                or children.get(parent["binding_id"]) != [child_id]
+                or cutover <= start or (released and cutover > released)):
+            raise ValueError("invalid forward cutover")
+        child = by_id[child_id]
+        if _retirement_scope(child) != scope or child.get("rollback_parent"):
+            raise ValueError("cross-chain release")
+        effective = parse_ts(child["effective_at"])
+        if effective < start or (released and effective > released):
+            raise ValueError("invalid effective time")
+        start = max(effective, cutover)
+        if child_id == dest_id:
+            break
+        seen.add(child_id)
+        parent = child
+
+    if child.get("status") == "retired":
+        end = parse_ts(child["retired_at"])
+        if end <= start or (released and released >= end) or child.get("replacement_binding_id") in seen:
+            raise ValueError("destination already retired")
+    elif child.get("status") not in ("active", "paused") or child.get("retired_at"):
+        raise ValueError("invalid destination interval")
+
+    # The snapshot is an identity projection. In particular, hosted tenant_id
+    # in metadata is checked on every edge above but is absent from this projection.
+    if snapshot is not None:
+        expected = PaperSignalProducer._lifecycle_binding(child)
+        actual = dict(snapshot)
+        if (parse_ts(actual.pop("effective_at")) != parse_ts(expected.pop("effective_at"))
+                or actual != expected):
+            raise ValueError("release snapshot mismatch")
+    return child
+
+
+def _release_admission(destination, released):
+    """Latest transitions only. A later pause cannot describe its preceding interval."""
+    meta = destination.get("metadata") or {}
+    admission = meta.get("session_admission") or {}
+    operator = meta.get("operator_pause_window") or {}
+    # Operator resume clears session_admission.paused_at. Market pauses
+    # instead record observed_at (source_event_time is the market clock).
+    resumed = parse_ts(admission["resumed_at"]) if admission.get("resumed_at") else None
+    incomplete = False
+    for window in (operator, admission):
+        if not window:
+            continue
+        since = window.get("paused_at")
+        if window is admission and window.get("reason_code") not in (None, "operator_requested_pause"):
+            since = window.get("observed_at") or since
+        if not since:
+            if window is operator or window.get("reason_code"):
+                incomplete = True
+            continue
+        start = parse_ts(since)
+        end = parse_ts(window["resumed_at"]) if window.get("resumed_at") else None
+        if end and end < start:
+            raise ValueError("invalid pause window")
+        if start <= released and (not end or released < end):
+            return "paused"
+    if not incomplete and resumed and parse_ts(destination["effective_at"]) <= resumed <= released:
+        return "resumed"
+    return "unknown"
+
+
+def _retirement_recent(runtime_for, destination):
+    """Validate the rolling window's owner separately from historical admission."""
+    runtime_id, dest_id = destination["runtime_id"], destination["binding_id"]
+    try:
+        runtime = runtime_for(runtime_id, dest_id)
+    except _RetirementWorkerMissing:
+        return "release_worker_missing", []
+    except (OSError, ValueError, KeyError, TypeError):
+        return "runtime_read_failed", []
+    if runtime is None:
+        return "release_worker_missing", []
+    lookup = runtime.get("binding_lookup") or {}
+    context = runtime.get("runtime_context") or {}
+    if (runtime.get("runtime_package") != "paper_execution_runtime"
+            or runtime.get("runtime_mode") != "paper"
+            or runtime.get("runtime_id") != runtime_id
+            or lookup.get("binding_id") != dest_id
+            or lookup.get("status") != "active"
+            or lookup.get("capital_pool_id") != destination["capital_pool_id"]
+            or any(lookup.get(k, destination.get(k)) != destination.get(k)
+                   for k in ("artifact_id", "artifact_version", "deployment_mode"))
+            or (context.get("loaded") and (context.get("runtime_binding_id") != dest_id
+                                           or context.get("runtime_id") != runtime_id))):
+        return "runtime_identity", []
+    return None, (runtime.get("paper_state") or {}).get("recent_order_events") or []
+
+
+def _release_clocks_valid(pending, fill, released, destination, event, now):
+    try:
+        target = parse_ts(pending["plan"]["execution_target_bar_start"])
+        observed = parse_ts(fill["price_observed_at"])
+        created = parse_ts(event["created_at"])
+        # Paper OrderEvent truncates the execution clock to whole seconds.
+        return (parse_ts(fill["bar_start"]) == target
+                and target <= observed <= parse_ts(pending["plan"]["expires_at"])
+                and (not released or (observed <= released and released.replace(microsecond=0) <= created))
+                and created <= now
+                and (not destination.get("retired_at") or created < parse_ts(destination["retired_at"])))
+    except (KeyError, ValueError):
+        return False
+
+
+def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since, history=None):
+    """Read-only first-publication proof. Never drain queues or replay telemetry.
 
     Exit 77 means a real publication/outcome is still unobserved; 1 is a mismatch.
     Caller supplies the deployment switch time as ``since``. At most 2000 indexed
     records per binding within the existing 45-day discovery window are read.
     """
     by_id = {b["binding_id"]: b for b in bindings}
+    if len(by_id) != len(bindings):
+        raise ValueError("ambiguous binding identity")
+    children = {}
+    for child in bindings:
+        meta = child.get("metadata") or {}
+        if meta.get("replacement_kind") == "forward":
+            children.setdefault(meta.get("replacement_parent_binding_id"), []).append(child["binding_id"])
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
+    successors = {}
     rows, failures, waiting = [], [], []
     runtime_cache = {}
+    retained = None
     proven = 0
     for binding in retired:
         bid = binding["binding_id"]
-        destination = PaperSignalProducer._shared_successor(binding, by_id)
         store = store_for(bid)
         today = now.astimezone(TAIPEI_TZ).date()
         count = 0
@@ -4006,23 +4288,31 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 settled = store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX)
                 pre = parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(binding["retired_at"])
                 marker = store.get_decision_record(did + ENQUEUED_RECORD_SUFFIX)
-                if settled and not settled.get("retired_binding_id"):
+                if (settled and not settled.get("retired_binding_id")
+                        and not (marker and marker.get("released_to_binding_id") != bid)):
                     # An immutable outcome from before retirement is outside this proof.
                     continue
                 row = {"decision_id": did, "retired_binding_id": bid,
                        "target_open_before_retirement": pre, "outcome": (settled or {}).get("status"),
                        "reason": (settled or {}).get("reason")}
                 rows.append(row)
+                if marker is not None and (not pre or not settled or settled.get("status") != STATUS_SETTLED):
+                    failures.append("unexpected_release:" + did)
+                    continue
+                if marker is None:
+                    if bid not in successors:
+                        successors[bid] = PaperSignalProducer._shared_successor(binding, by_id)
+                    successor = successors[bid]
                 if not settled:
-                    waiting.append(("successor_paused:" if destination and destination.get("status") == "paused"
+                    waiting.append(("successor_paused:" if successor and successor.get("status") == "paused"
                                     else "settlement_pending:") + did)
                     continue
-                if not pre or destination is None:
+                if not pre or (marker is None and successor is None):
                     if settled.get("reason") != "superseded_by_publication" or settled.get("fill") is not None or marker is not None:
                         failures.append("supersession:" + did)
                     continue
                 if settled.get("status") == STATUS_EXPIRED:
-                    window = (destination.get("metadata") or {}).get("operator_pause_window")
+                    window = (successor.get("metadata") or {}).get("operator_pause_window")
                     allowed = {"target_session_not_reconciled_by_expiry", "held_past_discovery_window"}
                     if operator_pause_covers_target(pending, window):
                         allowed.add("operator_paused")
@@ -4034,53 +4324,129 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 if settled.get("status") != STATUS_SETTLED or not settled.get("fill"):
                     failures.append("settlement:" + did)
                     continue
-                if destination.get("status") == "paused":
-                    failures.append("released_while_successor_paused:" + did)
+                if marker is None:
+                    waiting.append(("successor_paused:" if successor.get("status") == "paused"
+                                    else "release_pending:") + did)
+                    continue
+
+                # From here on the current chain tail has no evidentiary role.
+                initial_failures, initial_waiting = len(failures), len(waiting)
+                try:
+                    released = parse_ts(marker["released_at"]) if marker.get("released_at") else None
+                    destination = _release_destination(binding, by_id, children, settled, marker, released, did)
+                    if released and released > now:
+                        raise ValueError("future release")
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    failures.append("release_lineage:" + did)
                     continue
                 dest_id = destination["binding_id"]
-                if not marker or marker.get("released_to_binding_id") != dest_id:
-                    waiting.append("release_pending:" + did)
-                    continue
                 runtime_id = destination["runtime_id"]
-                if runtime_id not in runtime_cache:
-                    runtime_cache[runtime_id] = runtime_for(runtime_id)
-                runtime = runtime_cache[runtime_id]
-                if runtime.get("runtime_id") != runtime_id or (runtime.get("binding_lookup") or {}).get("binding_id") != dest_id:
-                    failures.append("runtime_identity:" + did)
-                    continue
                 sid = pending["decision_out"]["signal_id"]
-                events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
-                if any(e.get("event_type") == "order_rejection" and
-                       (e.get("metadata") or {}).get("signal_id") == sid for e in events):
+                row.update(released_to_binding_id=dest_id, released_at=marker.get("released_at"),
+                           runtime_id=runtime_id, signal_id=sid)
+                if settled.get("release_binding") is None:
+                    waiting.append("release_snapshot_missing:" + did)
+                if not released:
+                    waiting.append("release_time_missing:" + did)
+                else:
+                    try:
+                        admission = _release_admission(destination, released)
+                    except (ValueError, TypeError, AttributeError):
+                        failures.append("invalid_release_admission:" + did)
+                    else:
+                        row["release_admission"] = admission
+                        if admission == "paused":
+                            failures.append("released_while_successor_paused:" + did)
+                        elif admission == "unknown":
+                            waiting.append("release_admission_unknown:" + did)
+
+                # A missing old worker leaves a gap in the overlap check, but
+                # must not hide independent retained evidence or other rows.
+                key = (runtime_id, dest_id)
+                if key not in runtime_cache:
+                    runtime_cache[key] = _retirement_recent(runtime_for, destination)
+                worker_issue, events = runtime_cache[key]
+                if worker_issue:
+                    issues = waiting if worker_issue == "release_worker_missing" else failures
+                    issues.append(worker_issue + ":" + did)
+                duplicate_ids = set()
+                recent = _retirement_outcomes(events, sid, duplicate_ids)
+                if retained is None:
+                    retained = history() if history is not None else {}
+                historical = _retirement_outcomes(retained.get(sid, []), sid, duplicate_ids)
+                if any(e["event_type"] == "order_rejection" for e in recent + historical):
                     failures.append("runtime_rejection:" + did)
                     continue
-                outcomes = [e for e in events if (e.get("metadata") or {}).get("signal_id") == sid
-                            and (e.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id"
-                            and e.get("event_type") in {"paper_fill_simulated", "paper_order_simulated"}]
-                if not outcomes:
-                    waiting.append("runtime_outcome_not_retained:" + did)
+                if not recent and not historical:
+                    if worker_issue in (None, "release_worker_missing"):
+                        waiting.append("runtime_outcome_not_retained:" + did)
                     continue
-                event = outcomes[0]
-                metadata = event.get("metadata") or {}
-                qty = event.get("quantity")
-                zero_qty = isinstance(qty, (int, float)) and not isinstance(qty, bool) and qty == 0
-                zero_resize = zero_qty and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
-                no_trade_reason = _submission_no_trade_reason(event, metadata)
-                journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
-                fill = settled["fill"]
-                if (len(outcomes) != 1 or not store_for(dest_id).is_processed(sid)
-                        or settled.get("retired_binding_id") != bid
-                        or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
-                        or metadata.get("decision_id") != did
-                        or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
-                        or parse_ts(fill["bar_start"]) != parse_ts(pending["plan"]["execution_target_bar_start"])
-                        or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])
-                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize and not no_trade_reason)):
+                if (len(recent) > 1 or len(historical) > 1
+                        or any(e.get("event_id") in duplicate_ids for e in recent + historical)
+                        or (recent and historical and not _same_retirement_outcome(recent[0], historical[0]))):
                     failures.append("runtime_outcome:" + did)
                     continue
-                row.update(signal_id=sid, journey_id=journey.get("journey_id"), runtime_id=runtime_id,
-                           retired_artifact_version=binding.get("artifact_version"),
-                           released_to_binding_id=dest_id, price=fill["price"], quantity=qty)
+                event = (recent or historical)[0]
+                metadata = event.get("metadata") or {}
+                qty = event.get("quantity")
+                journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
+                fill = settled["fill"]
+                tenant, persona, _, pool = _retirement_scope(destination)
+                expected = {"tenant_id": tenant, "runtime_id": runtime_id, "binding_id": dest_id,
+                            "signal_id": sid, "decision_id": did, "journey_id": journey.get("journey_id"),
+                            "execution_mode": "paper", "capital_pool_id": pool}
+                if historical:
+                    original = historical[0]
+                    if (not original.get("event_id") or any(original.get(k) != v for k, v in expected.items())
+                            or original.get("artifact_version", destination["artifact_version"]) != destination["artifact_version"]
+                            or (original.get("authority_refs") or {}).get("persona_id", persona) != persona):
+                        failures.append("telemetry_identity:" + did)
+                        continue
+                    if qty is None:
+                        qty = original.get("quantity")
+                # Recent OrderEvent identity lives mainly in metadata. A valid
+                # worker or telemetry envelope cannot override a conflicting ID.
+                expected["persona_id"] = persona
+                if any(part.get(k, v) != v for outcome in recent + historical
+                       for part in (outcome, outcome.get("metadata") or {}) for k, v in expected.items()):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                if (not sid or not event.get("event_id") or not journey.get("journey_id")
+                        or settled.get("retired_binding_id") != bid
+                        or not binding.get("artifact_version")
+                        or (journey.get("binding") or {}).get("binding_id") != bid
+                        or (journey.get("binding") or {}).get("artifact_version") != binding.get("artifact_version")
+                        or (settled.get("decision_out") or {}).get("signal_id", sid) != sid
+                        or metadata.get("signal_id") != sid
+                        or metadata.get("decision_id") != did
+                        or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                row.update(event_type=event["event_type"], event_id=event["event_id"],
+                           event_reason=metadata.get("noop_reason") or metadata.get("reason_code"))
+                if qty is None:
+                    waiting.append("runtime_quantity_not_retained:" + did)
+                if (metadata.get("noop_reason") == "hold_signal"
+                        or not _release_clocks_valid(pending, fill, released, destination, event, now)):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                if qty is None:
+                    continue
+                numeric = type(qty) in (int, float) and math.isfinite(qty)
+                is_fill = event["event_type"] == "paper_fill_simulated" and numeric and qty != 0
+                zero_resize = (event["event_type"] == "paper_order_simulated" and numeric and qty == 0
+                               and type(metadata.get("resized_quantity")) in (int, float)
+                               and metadata["resized_quantity"] == 0 and metadata.get("resized_at_submission") is True)
+                no_trade_reason = _submission_no_trade_reason(event, metadata)
+                if (not store_for(dest_id).is_execution_completed(sid)
+                        or not (is_fill or zero_resize or no_trade_reason)):
+                    failures.append("runtime_outcome:" + did)
+                    continue
+                if len(failures) > initial_failures or len(waiting) > initial_waiting:
+                    row["observed_quantity"] = qty
+                    continue
+                row.update(journey_id=journey["journey_id"], retired_artifact_version=binding["artifact_version"],
+                           price=fill["price"], quantity=qty)
                 if no_trade_reason is not None:
                     row["no_trade_reason"] = no_trade_reason
                 proven += 1
@@ -4094,26 +4460,19 @@ def retirement_acceptance_main():
     """Run after deployment in the producer environment with existing read authority.
 
     ACCEPTANCE_RETIREMENTS_SINCE is the actual deployment switch timestamp.
-    ACCEPTANCE_PAPER_RUNTIME_URLS is a JSON map of runtime_id to worker base URL.
-    Uses only runtime-manager HTTP GET, worker GET /api/runtime/state and Redis GET.
+    Discover worker ports via the paper fleet leader's GET /api/fleet/state.
     """
-    from urllib.request import Request, urlopen
-    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "ACCEPTANCE_RETIREMENTS_SINCE",
-                "ACCEPTANCE_PAPER_RUNTIME_URLS")
+    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "ACCEPTANCE_RETIREMENTS_SINCE")
     if any(not os.getenv(key) for key in required):
         print(json.dumps({"exit_code": 77, "status": "skipped", "waiting": ["missing_read_configuration"]}))
         return 77
     try:
         now = datetime.now(timezone.utc)
-        urls = json.loads(os.environ["ACCEPTANCE_PAPER_RUNTIME_URLS"])
         bindings = fetch_eligible_paper_bindings(os.environ["PANTHEON_RUNTIME_MANAGER_URL"],
             raise_on_error=True, now_iso=now.isoformat(), require_retired_complete=True)
-        def runtime_for(runtime_id):
-            request = Request(urls[runtime_id].rstrip("/") + "/api/runtime/state", method="GET")
-            with urlopen(request, timeout=20) as response:
-                return json.load(response)
         report = retirement_acceptance_report(bindings, _redis_store_factory(os.environ["SIGNAL_STORE_URL"]),
-            runtime_for, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]))
+            _retirement_runtime, now=now, since=parse_ts(os.environ["ACCEPTANCE_RETIREMENTS_SINCE"]),
+            history=_retirement_history if os.getenv("TELEMETRY_DB_DSN") else None)
     except Exception as exc:
         report = {"exit_code": 1, "status": "failed", "failure": type(exc).__name__}
     print(json.dumps(report, sort_keys=True))

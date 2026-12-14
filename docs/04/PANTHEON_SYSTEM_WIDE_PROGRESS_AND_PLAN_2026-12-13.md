@@ -1,5 +1,7 @@
 # Pantheon 全專案進度複核與後續執行規劃
 
+> **歷史快照：目前進度請讀 [2026-12-14 完整重查](PANTHEON_SYSTEM_WIDE_REAUDIT_2026-12-14.md)。** 該報告更正 P3 生產接線、Persona Day 日期判定，並更新 Memory、帳本、基本面與 Agora 的實際交付。下文保留 12/13 當時版本，不能當成今日狀態。
+
 - 文件日期：2026-12-13；時間均以 Asia/Taipei 表示。
 - Tier：L2 工作紀錄與執行規劃；不是新的平台政策或任務狀態來源。
 - 範圍：`ajoe734/pantheon`、`ajoe734/execute-plans`，涵蓋 Persona／OpenClaw、研究與策略來源、Paper／Capital／帳本、Memory／Learning、Agora／Data／Factor／Library／Plugin、前端與交付維運。

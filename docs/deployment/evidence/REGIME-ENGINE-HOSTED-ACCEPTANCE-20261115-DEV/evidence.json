@@ -1,0 +1,65 @@
+{
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV",
+  "development_for": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "root_cause_class": "RC2",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "Local Registry evaluator and regression tests only. No hosted operations.",
+  "reference": {
+    "baseline": "020fa3c94fb6322376a6d24e8aea44ff535bf44e",
+    "dev_base": "82c035e38171602021251bd99c7b452cda9b28b4",
+    "prior_pr": 7889,
+    "finding": "docs/deployment/evidence/REGIME-MEDIUM-CADENCE-UNIT-FIX-20261126/evidence.json#/residual_findings/0",
+    "comparison": "The evaluator and its tests were unchanged from the baseline to the dev base. Research inference still reports frame rows."
+  },
+  "source_commit": "4b661ab8302846e5d7eab2ce821d9a98a8817938",
+  "change": "Registry _axis_detail applies rows_to_sessions with AxisInputs.cadence_sessions once per duration before building market_state. The run length is an integer and expected durations retain fractional sessions. The existing R8 test, snapshot and decision reasoning consume those values unchanged.",
+  "preserved": [
+    "Research inference, model serialization, artifact fingerprints and approval gates",
+    "Switch dates, transition matrices, probabilities and monthly macro handling",
+    "Stored revisions, model set identity, same-session reuse and existing invalidation rules"
+  ],
+  "validation": {
+    "environment": "Worktree .venv-pantheon, Python 3.12.3, pytest 9.2.0, numpy 2.4.6, pandas 3.0.6, scipy 1.18.1, statsmodels 0.15.0, OPENBLAS_NUM_THREADS=1, OMP_NUM_THREADS=1",
+    "fixture": "Locally fitted models on seeded synthetic observations with an in-memory RegimeStore.",
+    "focused": {
+      "command": "python3 -m pytest services/registry/regime/tests/test_evaluator.py -k 'medium_volatility_transition or daily_axes' -q --tb=short",
+      "before": {"exit": 1, "failed": 2, "passed": 3, "deselected": 21, "skipped": 0},
+      "failure": "The first switched row reported 1 session and the second row still classified as regime_transition.",
+      "after": {"exit": 0, "failed": 0, "passed": 5, "deselected": 21, "skipped": 0},
+      "medium_volatility_after_switch": [
+        {"rows": 1, "sessions": 5, "class": "regime_transition"},
+        {"rows": 2, "sessions": 10, "class": "high_volatility"}
+      ],
+      "assertions": [
+        "Both market_state and feature_snapshot contain integer session counts, the same switch date and each expected duration times five. Decision reasoning reports the session count.",
+        "Re-evaluating each session reuses its stored measurement and record with no new regime IDs.",
+        "Short volatility, medium trend and medium risk appetite keep the daily inference durations."
+      ]
+    },
+    "regression": {
+      "command": "python3 -m pytest services/registry/regime/tests/test_evaluator.py services/registry/regime/tests/test_store.py services/registry/regime/tests/test_routes.py",
+      "exit": 0,
+      "collected": 46,
+      "passed": 45,
+      "failed": 0,
+      "skipped": 1,
+      "passed_by_suite": {"evaluator": 26, "store": 6, "routes": 13},
+      "skip": "test_store.py::test_postgres_backend_creates_both_tables_and_round_trips requires REGIME_TEST_POSTGRES_DSN, which was unset.",
+      "warning": "Starlette TestClient httpx deprecation"
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_storage_objects": 0,
+    "additional_bytes_per_day": 0,
+    "cadence_cap_cleanup": "In-memory conversion during existing evaluation. No new schedule or storage allocation. Existing write, retention and cleanup policies apply."
+  },
+  "residual_findings": [
+    "Existing market states keep their original units. For hosted evidence use a newly computed session on a release containing this fix. Do not rewrite historical rows.",
+    "The parent retains governed fit and validation, model version and paper approval evidence, hosted same-session readback and the enrolled Persona packet check."
+  ],
+  "parent_handoff": "Use this source candidate and local tests for the Registry measurement and repeat-read checks in docs/deployment/evidence/REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115/evidence.json after integration and accepted deployment. The parent task and its model candidate were untouched."
+}

@@ -22,7 +22,7 @@ import json
 import os
 import re
 import threading
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -38,6 +38,7 @@ from .survivorship_attestation import ALL_MARKET_BUNDLES, HOLIDAY_DATASET, SUSPE
 SCHEMA_VERSION = "candidate_pool_market.v1"
 SCOPE = "all_governed_tw"
 DAILY_BAR_DATASET = "tw_price_daily"
+_FUNDAMENTALS = frozenset({"tw_monthly_revenue", "tw_quarterly_statements"})
 MAX_BARS_PER_SYMBOL = 504
 
 _CACHE_LOCK = threading.Lock()
@@ -69,8 +70,16 @@ def _run_file_partitions(root: Path, dataset: str) -> list[Path]:
     return sorted(base.glob("date=*/*.jsonl*")) if base.is_dir() else []
 
 
+def _storage_dataset(dataset: str) -> str:
+    if dataset in _FUNDAMENTALS:
+        from .feature_catalogue import get_dataset_spec
+
+        return get_dataset_spec(dataset).normalized_dataset
+    return dataset
+
+
 def _partitions(root: Path, dataset: str) -> list[Path]:
-    slug = _slug(dataset)
+    slug = _slug(_storage_dataset(dataset))
     if _aux_uses_keyed(root, slug):
         base = Path(root) / "keyed" / slug
         return sorted(base.glob("date=*/part-*.jsonl.gz")) if base.is_dir() else []
@@ -770,24 +779,80 @@ def _suspension_captures_from_store(
     return _suspension_captures_from_windows(windows, events, window, price_captures)
 
 
+def _parse_stored_available_time(value: Any) -> datetime | None:
+    """Parse an explicit timezone-aware ISO-8601 stored available_time to UTC, preserving microseconds."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) <= 10 or not any(sep in text for sep in ("T", "t", " ")):
+        return None
+    if text[-1] in "zZ":
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
 def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[dict[str, Any]]]:
-    from .feature_catalogue import FeatureCatalogueError, observations_from_row
+    from .feature_catalogue import FeatureCatalogueError, observations_from_row, parse_time
 
     out: dict[str, list[dict[str, Any]]] = {}
+    # Each fundamentals run repeats history. Hold one version per field, not
+    # one per row (a later filing can omit a field). Dataset is fixed per call.
+    fundamental = dataset in _FUNDAMENTALS
+    latest: dict[tuple[str, str, str], tuple[datetime, dict[str, Any]]] = {}
+    if fundamental:
+        paths = sorted(paths)  # Stable first file wins an exact ingest tie.
     for path in paths:
         for row in _iter_normalized_rows(path):
             meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
             nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
             if not nrow:
                 continue
+            stored_avail: datetime | None = None
+            if fundamental:
+                stored_avail = _parse_stored_available_time(nrow.get("available_time"))
+                if stored_avail is None:
+                    continue
+            ingest = meta.get("ingest_time")
+            if not fundamental:
+                ingest = ingest or meta.get("available_time")
             try:
-                observations = observations_from_row(
-                    dataset, nrow, ingest_time=str(meta.get("ingest_time") or meta.get("available_time") or "") or None,
-                )
+                observations = observations_from_row(dataset, nrow, ingest_time=str(ingest) if ingest else None)
+                if not fundamental:
+                    for obs in observations:
+                        out.setdefault(f"{obs['field']}\x00{obs['entity']}", []).append(obs)
+                    continue
+                if not observations:
+                    continue
+                # Fields from a row share one ingest instant and symbol.
+                stamp = parse_time(observations[0]["ingest_time"])
             except FeatureCatalogueError:
                 continue
+            assert stored_avail is not None
+            entity = observations[0]["entity"]
+            symbol = _canonical(entity) or entity
             for obs in observations:
-                out.setdefault(f"{obs['field']}\x00{obs['entity']}", []).append(obs)
+                cat_avail = parse_time(obs["available_time"])
+                effective_avail = stored_avail if stored_avail > cat_avail else cat_avail
+                obs["available_time"] = effective_avail.isoformat().replace("+00:00", "Z")
+                key = (symbol, obs["field"], obs["event_time"])
+                held = latest.get(key)
+                if held is not None and held[0] >= stamp:
+                    continue
+                if row.get("source_id"):
+                    obs["source_id"] = row["source_id"]
+                for name in ("source_dataset", "value_revision"):
+                    if value := nrow.get(name) or meta.get(name):
+                        obs[name] = value
+                latest[key] = stamp, obs
+    for key in sorted(latest):
+        _, obs = latest[key]
+        out.setdefault(f"{obs['field']}\x00{obs['entity']}", []).append(obs)
     return out
 
 
@@ -923,7 +988,7 @@ def build_candidate_pool_market(
     source_refs = [bars_ref]
     if price_adjustment and price_adjustment.get("digest"):
         source_refs.append(f"tw_corporate_action@{price_adjustment['digest']}")
-    source_refs.extend(f"normalized/{d}" for d in feature_datasets)
+    source_refs.extend(f"normalized/{_storage_dataset(d)}" for d in feature_datasets)
     market = {
         "schema_version": SCHEMA_VERSION,
         "scope": SCOPE,

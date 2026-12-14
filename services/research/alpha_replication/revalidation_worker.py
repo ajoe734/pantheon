@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import ctypes
+import gc
 import hashlib
 import json
 import os
@@ -22,7 +24,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from services.research.experiment_orchestrator.authority import (
     AuthoritativeRunReceipt,
@@ -147,9 +149,10 @@ class EvaluationDeferred(RuntimeError):
     Governed evaluation data unavailable, memory pressure, the weekly template evaluation running a batch: the
     queue entry stays ``pending`` with ``reason`` on it, and neither an attempt nor a family trial is spent."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, market_scoped: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.market_scoped = market_scoped
 
 
 class TerminalSpecRejection(RuntimeError):
@@ -157,9 +160,10 @@ class TerminalSpecRejection(RuntimeError):
 
     Retrying cannot change it, so the queue entry ends ``rejected`` after one look (never DLQ)."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, market_scoped: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.market_scoped = market_scoped
 
 
 # A dataset refusal that comes from the binding itself and cannot heal when the store catches up.
@@ -177,6 +181,30 @@ MAX_CARD_EVALUATIONS_PER_TICK = 1
 # never waits: it is deferred, with a named reason and nothing spent, while a batch runs.
 MARKET_EVALUATION_LOCK = threading.Lock()
 TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
+SURVIVORSHIP_READ_IN_FLIGHT_REASON = "survivorship_read_in_flight"
+CORPORATE_ACTION_READ_IN_FLIGHT_REASON = "corporate_action_read_in_flight"
+DAILY_BARS_READ_IN_FLIGHT_REASON = "daily_bars_read_in_flight"
+_SURVIVORSHIP_READ_THREAD_NAME = "discovery-survivorship-read"
+_CORPORATE_ACTION_READ_THREAD_NAMES = frozenset({
+    "discovery-corporate-action-read",
+    "price-adjustment-ca-read",
+})
+# Set when a refused/failed read exits while an abandoned survivorship, corporate-action, or daily-bars reader
+# thread still runs in the background. That background work may retain heap only after the market lock was
+# released, so the next admission/memory check promotes this to ``MARKET_READ_REFUSED`` once the guard closes.
+MARKET_READ_RETENTION_PENDING = threading.Event()
+# A whole-market read that started with the memory guard open and ended refused or failed can leave the guard closed:
+# late refusals (survivorship) come after the full load, and a template due check keeps what its boundary read built.
+# Set by ``note_refused_market_read``, read by the controller.
+MARKET_READ_REFUSED = threading.Event()
+# Set once this process image has read the whole market for completed work (a card/market evaluation, readiness load,
+# or finished template batch): heap a fresh image would not carry. Never set by a refused or deferred step, so a
+# fresh image cannot ask to be replaced for a memory shortfall of its own, and every replacement follows finished
+# work (cards and template batches are finite).
+MARKET_WORK_DONE = threading.Event()
+# Set once a card gate has read the market in this process image. A template step must not add its own read on top of
+# what a card left behind; what a template step itself retains does not hold back the rest of its cycle.
+CARD_MARKET_READ = threading.Event()
 
 
 def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = None,
@@ -185,7 +213,114 @@ def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = N
 
     ``process_rss_bytes`` + the 60-symbol evaluation increment must stay within 90% of
     ``container_memory_limit_bytes``; an unreadable RSS or limit refuses too. Returns the named reason
-    (``market_evaluation_over_memory:<rss>+<increment>:<limit>``) or ``None`` when the evaluation may start."""
+    (``market_evaluation_over_memory:<rss>+<increment>:<limit>``) or ``None`` when the evaluation may start.
+    Before refusing, memory already freed by an earlier read is handed back to the OS and RSS is read once more,
+    so a finished evaluation's retained heap does not defer every later card. The limit is the same both times."""
+    reason = _memory_refusal_now(probe, increment_bytes)
+    if reason:
+        release_free_memory()
+        reason = _memory_refusal_now(probe, increment_bytes)
+    return reason
+
+
+def _live_named_thread(names: Collection[str]) -> bool:
+    """True when any other live thread in this process has a name in ``names``."""
+    current = threading.current_thread()
+    return any(
+        thread is not current and thread.is_alive() and thread.name in names
+        for thread in threading.enumerate()
+    )
+
+
+def survivorship_read_in_flight() -> bool:
+    """True when an abandoned ``template_demand_search._read_survivorship`` daemon thread is still in flight.
+
+    Non-blocking probe: checks the single-slot semaphore and any live ``discovery-survivorship-read`` thread.
+    Never waits on the daemon."""
+    from services.research import template_demand_search as tds
+
+    slot = getattr(tds, "_SURVIVORSHIP_READ_SLOT", None)
+    if slot is not None:
+        if slot.acquire(blocking=False):
+            slot.release()
+        else:
+            return True
+    return _live_named_thread((_SURVIVORSHIP_READ_THREAD_NAME,))
+
+
+def corporate_action_read_in_flight() -> bool:
+    """True when an abandoned corporate-action reader daemon thread is still alive after timeout.
+
+    Non-blocking probe covering both ``discovery-corporate-action-read`` and ``price-adjustment-ca-read``."""
+    return _live_named_thread(_CORPORATE_ACTION_READ_THREAD_NAMES)
+
+
+def daily_bars_read_in_flight() -> bool:
+    """True when an abandoned ``DailyBarsReader`` sibling thread from a failed governed read is still alive."""
+    from services.research import governed_market_dataset as gmd
+
+    return bool(gmd.daily_bars_read_in_flight())
+
+
+def market_read_in_flight_reason() -> str | None:
+    """Return the named deferral reason when an abandoned market, corporate-action, or daily-bars reader is alive."""
+    if survivorship_read_in_flight():
+        return SURVIVORSHIP_READ_IN_FLIGHT_REASON
+    if corporate_action_read_in_flight():
+        return CORPORATE_ACTION_READ_IN_FLIGHT_REASON
+    if daily_bars_read_in_flight():
+        return DAILY_BARS_READ_IN_FLIGHT_REASON
+    return None
+
+
+def check_market_memory_or_in_flight(
+    probe: Callable[[], tuple[int | None, int | None]] | None = None,
+    increment_bytes: int | None = None,
+) -> str | None:
+    """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship, corporate-action,
+    or daily-bars read is in flight, or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
+
+    Also reconciles delayed retention from a prior failed/timed-out market read: once the background thread(s) exit,
+    if the guard is now closed ``MARKET_READ_REFUSED`` is set so throttled replacement can recover; otherwise the
+    pending marker is cleared."""
+    in_flight = market_read_in_flight_reason()
+    if in_flight:
+        MARKET_READ_RETENTION_PENDING.set()
+        return in_flight
+    reason = memory_refusal(probe, increment_bytes)
+    if MARKET_READ_RETENTION_PENDING.is_set():
+        if reason:
+            MARKET_READ_REFUSED.set()
+        MARKET_READ_RETENTION_PENDING.clear()
+    return reason
+
+
+def note_refused_market_read(probe: Callable[[], tuple[int | None, int | None]] | None = None,
+                             increment_bytes: int | None = None) -> None:
+    """After a refused or failed read that began with the guard open: remember it if its heap now closes the guard,
+    or if an abandoned survivorship, corporate-action, or daily-bars reader is still in flight and may retain heap
+    after unlock.
+
+    Checks the in-flight readers BEFORE sampling RSS so a thread that finishes allocating and exits
+    concurrently is observed either as in-flight (pending) or in the immediately following RSS sample."""
+    if market_read_in_flight_reason():
+        MARKET_READ_RETENTION_PENDING.set()
+    if memory_refusal(probe, increment_bytes):
+        MARKET_READ_REFUSED.set()
+        MARKET_READ_RETENTION_PENDING.clear()
+
+
+def release_free_memory() -> None:
+    """Collect garbage and return free heap pages to the OS (glibc ``malloc_trim``; a no-op elsewhere)."""
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _memory_refusal_now(probe: Callable[[], tuple[int | None, int | None]] | None,
+                        increment_bytes: int | None) -> str | None:
     from services.research import template_demand_search as tds
 
     increment = increment_bytes or tds.EVALUATION_MEMORY_INCREMENT_BYTES
@@ -205,6 +340,56 @@ def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = N
 def _is_card_spec(spec: Mapping[str, Any]) -> bool:
     meta = spec.get("metadata")
     return isinstance(meta, Mapping) and isinstance(meta.get("card_wiring"), Mapping)
+
+
+def _lifted_value(spec: Mapping[str, Any], key: str) -> Any:
+    """Return top-level ``spec[key]`` if present, else ``spec['metadata'][key]``."""
+    if key in spec:
+        return spec.get(key)
+    meta = spec.get("metadata")
+    return meta.get(key) if isinstance(meta, Mapping) else None
+
+
+def _needs_dataset_resolution(spec: Mapping[str, Any]) -> bool:
+    """True when ``_lift_card_inputs`` would call ``_dataset_resolver`` (a dataset mapping without inline records)."""
+    dataset = _lifted_value(spec, "backtest_dataset")
+    return isinstance(dataset, Mapping) and not dataset.get("records")
+
+
+def _has_protocol_capable_inputs(spec: Mapping[str, Any]) -> bool:
+    """True when an inline ``backtest_dataset`` with records can execute the backtest protocol."""
+    dataset = _lifted_value(spec, "backtest_dataset")
+    if not (isinstance(dataset, Mapping) and bool(dataset.get("records"))):
+        return False
+    artifact = _lifted_value(spec, "strategy_artifact")
+    if (
+        isinstance(artifact, Mapping)
+        and isinstance(artifact.get("strategy_logic"), Mapping)
+        and "screen" in artifact["strategy_logic"]
+    ):
+        return True
+    predictions = _lifted_value(spec, "hypothesis_predictions")
+    if predictions is None:
+        card = _lifted_value(spec, "hypothesis_card")
+        if isinstance(card, Mapping):
+            predictions = card.get("predictions")
+    if isinstance(predictions, list) and predictions:
+        return True
+    if (
+        spec.get("skip_backtest") is True
+        or spec.get("backtest_evaluation") is False
+        or isinstance(spec.get("backtest_evaluation"), Mapping)
+    ):
+        return False
+    return isinstance(artifact, Mapping)
+
+
+def _data_deferral_rank(entry: Mapping[str, Any]) -> int:
+    """Rank entry-specific data refusals behind fresh or worker-wide deferred entries."""
+    reason = str(entry.get("deferred_reason") or "")
+    if reason.startswith(("evaluation_data_unavailable:", "needs_data:")):
+        return max(1, int(entry.get("deferral_count") or 1))
+    return 0
 
 
 def _gate_result_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
@@ -257,6 +442,9 @@ class AlphaRevalidationWorker:
             or os.getenv("ALPHA_REPLICATION_CARD_EVALUATION_LEASE_SECONDS", str(CARD_EVALUATION_LEASE_SECONDS))
         )
         self._max_card_evaluations_per_tick = int(max_card_evaluations_per_tick)
+        self._card_evaluations = 0  # of the current run_once: cards whose market work happened, succeeded or not
+        self._market_evaluations = 0  # of the current run_once: card or market-dataset spec evaluations
+        self._market_work_attempts = 0  # of the current run_once: market/protocol work units that held the lock (incl. refused reads)
         self._queue = queue
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -344,24 +532,67 @@ class AlphaRevalidationWorker:
         rejected_strategy_spec_ids: list[str] = []
         deferred: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        card_evaluations = 0
+        market_deferred = False
         processed_count = 0
         attempted: set[tuple[str, str]] = set()
         tick_at = _utc_now()
 
         with self._lock:
+            self._card_evaluations = 0
+            self._market_evaluations = 0
+            self._market_work_attempts = 0
             for tenant in tenants:
                 while True:
+                    market_exhausted = (
+                        market_deferred
+                        or self._market_work_attempts >= self._max_card_evaluations_per_tick
+                    )
+                    # at most max_card_evaluations_per_tick market evaluations/reads a tick: later cards wait
+                    # pending, and after one market-scoped deferral or work unit no other card is tried this tick
+                    exclude_kinds = {"card"} if market_exhausted else None
+                    pending = [
+                        item
+                        for item in self._queue.list_pending(tenant)
+                        if (tenant, str(item["strategy_spec_id"])) not in attempted
+                        and (
+                            not exclude_kinds
+                            or str(item.get("source_kind") or "spec") not in exclude_kinds
+                        )
+                    ]
+                    claim_ignore = set(attempted)
+                    if market_exhausted:
+                        for item in pending:
+                            if _data_deferral_rank(item) > 0:
+                                claim_ignore.add((tenant, str(item["strategy_spec_id"])))
+                    eligible = [
+                        item
+                        for item in pending
+                        if (tenant, str(item["strategy_spec_id"])) not in claim_ignore
+                    ]
+                    if eligible:
+                        min_rank = min(_data_deferral_rank(item) for item in eligible)
+                        for item in eligible:
+                            if _data_deferral_rank(item) > min_rank:
+                                claim_ignore.add((tenant, str(item["strategy_spec_id"])))
                     entry = self._queue.claim_next_pending(
                         tenant,
                         claimant=self._worker_id,
                         lease_seconds=self._lease_seconds,
-                        ignore_keys=attempted,
-                        # at most max_card_evaluations_per_tick card evaluations a tick: later cards wait pending
-                        exclude_source_kinds=(
-                            {"card"} if card_evaluations >= self._max_card_evaluations_per_tick else None
-                        ),
+                        ignore_keys=claim_ignore,
+                        exclude_source_kinds=exclude_kinds,
                     )
+                    if (
+                        entry is None
+                        and not market_exhausted
+                        and len(claim_ignore) > len(attempted)
+                    ):
+                        entry = self._queue.claim_next_pending(
+                            tenant,
+                            claimant=self._worker_id,
+                            lease_seconds=self._lease_seconds,
+                            ignore_keys=attempted,
+                            exclude_source_kinds=exclude_kinds,
+                        )
                     if entry is None:
                         break
                     is_card_entry = str(entry.get("source_kind") or "spec") == "card"
@@ -381,8 +612,6 @@ class AlphaRevalidationWorker:
                         run_id = run_receipt.run.run_id
                         authority_task_id = task_receipt.authority_task_id
                         authority_run_id = run_receipt.authority_run_id
-                        if is_card_entry:
-                            card_evaluations += 1
                         if (
                             run_receipt.run.metadata.get("candidate_status")
                             == "insufficient_history"
@@ -536,13 +765,16 @@ class AlphaRevalidationWorker:
                             }
                         )
                     except EvaluationDeferred as exc:
-                        # Not the spec's fault and not an attempt: stays pending, nothing spent. The cause is
-                        # shared (store, memory, weekly evaluation), so the tick stops instead of trying the rest.
+                        # Not the spec's fault and not an attempt: stays pending, nothing spent. A market-scoped cause
+                        # (card or governed-dataset resolver: memory, weekly evaluation, its data) must not hold back
+                        # genuinely lightweight plain specs queued behind it; any other cause is shared, so the tick stops.
                         self._queue.defer_claim(
                             tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"], reason=exc.reason)
                         deferred.append({"tenant_id": tenant, "strategy_spec_id": entry["strategy_spec_id"],
                                          "reason": exc.reason})
-                        break
+                        if not (is_card_entry or exc.market_scoped):
+                            break
+                        market_deferred = True
                     except TerminalSpecRejection as exc:
                         self._queue.mark_rejected(
                             tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"],
@@ -624,7 +856,8 @@ class AlphaRevalidationWorker:
             "insufficient_history_strategy_spec_ids": insufficient_history_strategy_spec_ids,
             "rejected_strategy_spec_ids": rejected_strategy_spec_ids,
             "deferred": deferred,
-            "card_evaluations": card_evaluations,
+            "card_evaluations": self._card_evaluations,
+            "market_evaluations": self._market_evaluations,
             "errors": errors,
             "dispatch_mode": self._dispatch_mode,
             "configured_mode": self._configured_mode,
@@ -697,7 +930,13 @@ class AlphaRevalidationWorker:
         )
         spec = self._validate_registry_binding(entry, registry_entry)
         is_card = _is_card_spec(spec)
+        uses_market_dataset = (
+            is_card
+            or (self._dataset_resolver is not None and _needs_dataset_resolution(spec))
+            or _has_protocol_capable_inputs(spec)
+        )
         holds_market_lock = False
+        deferred = False
         try:
             if is_card:
                 from services.research.alpha_replication.admission import card_unserved_datasets
@@ -707,6 +946,9 @@ class AlphaRevalidationWorker:
                 missing_datasets = card_unserved_datasets(spec)
                 if missing_datasets:
                     raise TerminalSpecRejection("needs_data:" + ",".join(missing_datasets))
+            if uses_market_dataset:
+                if self._market_work_attempts >= self._max_card_evaluations_per_tick:
+                    raise EvaluationDeferred("market_evaluation_tick_limit_reached", market_scoped=True)
                 # Before any governed read, task or Governance-visible effect: the evaluation may not start yet.
                 self._begin_card_evaluation(entry)
                 holds_market_lock = True
@@ -739,7 +981,7 @@ class AlphaRevalidationWorker:
                 str(entry["tenant_id"]),
                 str(entry["strategy_spec_id"]),
                 claim_token=str(entry["claim_token"]),
-                lease_seconds=self._card_lease_seconds if is_card else self._lease_seconds,
+                lease_seconds=self._card_lease_seconds if uses_market_dataset else self._lease_seconds,
             ):
                 raise RevalidationAttemptError(
                     "claim lease lost before replication gate evaluation",
@@ -748,7 +990,7 @@ class AlphaRevalidationWorker:
                 )
 
             try:
-                with self._evaluation_guard() if is_card else contextlib.nullcontext():
+                with self._evaluation_guard() if uses_market_dataset else contextlib.nullcontext():
                     run = self._evaluate(
                         task, entry, spec, attempt_number, tick_at=tick_at, raw_spec=raw_spec)
                 run_receipt = self._authority.ensure_run(
@@ -764,8 +1006,21 @@ class AlphaRevalidationWorker:
                     task_id=task.task_id,
                     authority_task_id=task_receipt.authority_task_id,
                 ) from exc
+        except EvaluationDeferred:
+            deferred = True
+            raise
         finally:
             if holds_market_lock:
+                CARD_MARKET_READ.set()
+                self._market_work_attempts += 1
+                # Counted here, not on success: a failed receipt, lease or gate has loaded the market all the same.
+                if not deferred:
+                    self._market_evaluations += 1
+                    MARKET_WORK_DONE.set()
+                    if is_card:
+                        self._card_evaluations += 1
+                else:  # nothing spent, but the dataset may have been loaded before it was refused
+                    note_refused_market_read(self._memory_probe, self._memory_increment_bytes)
                 MARKET_EVALUATION_LOCK.release()
         lineage_errors = validate_experiment_run_against_task(
             run_receipt.run,
@@ -789,11 +1044,11 @@ class AlphaRevalidationWorker:
         (RSS plus a 60-symbol evaluation increment must stay within 90% of the container limit), and lengthens the
         claim lease past the slowest evaluation (screen control run included)."""
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
-            raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON)
+            raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON, market_scoped=True)
         try:
-            reason = self._memory_refusal()
+            reason = check_market_memory_or_in_flight(self._memory_probe, self._memory_increment_bytes)
             if reason:
-                raise EvaluationDeferred(reason)
+                raise EvaluationDeferred(reason, market_scoped=True)
             if not self._queue.renew_claim(
                 str(entry["tenant_id"]), str(entry["strategy_spec_id"]),
                 claim_token=str(entry["claim_token"]), lease_seconds=self._card_lease_seconds,
@@ -1527,6 +1782,7 @@ class AlphaRevalidationWorker:
         (fail closed), never synthesised.
         """
         raw = dict(spec)
+        is_card = _is_card_spec(spec)
         meta = spec.get("metadata")
         if isinstance(meta, Mapping):
             for key in (
@@ -1540,25 +1796,55 @@ class AlphaRevalidationWorker:
         if isinstance(dataset, Mapping) and not dataset.get("records"):
             if self._dataset_resolver is None:
                 raw.pop("backtest_dataset", None)  # no resolver configured: fail closed, the gate refuses
-                return raw
-            artifact = raw.get("strategy_artifact")
-            params = artifact.get("parameters") if isinstance(artifact, Mapping) else None
-            symbols = params.get("symbols") if isinstance(params, Mapping) else None
-            try:
-                # the rule's own symbols tell the resolver which bars the gate needs
-                resolved = self._dataset_resolver({**dataset, **({"symbols": list(symbols)} if symbols else {})})
-            except Exception as exc:  # noqa: BLE001 - named, never discarded
-                code = getattr(exc, "code", None)
-                if code in _BINDING_DATASET_CODES:
-                    raise TerminalSpecRejection(f"card_dataset_binding_invalid:{exc}"[:500]) from exc
-                raise EvaluationDeferred(
-                    f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500]) from exc
-            if not isinstance(resolved, Mapping) or not resolved.get("records"):
-                raise EvaluationDeferred("evaluation_data_unavailable:dataset_resolver_returned_no_records")
-            bound = dataset.get("dataset_id")
-            if resolved.get("dataset_id") != bound and resolved.get("compiled_dataset_ref") != bound:
-                raise TerminalSpecRejection("card_dataset_binding_invalid:resolved_dataset_does_not_answer_binding")
-            raw["backtest_dataset"] = dict(resolved)
+                if not is_card:
+                    return raw
+            else:
+                artifact = raw.get("strategy_artifact")
+                params = artifact.get("parameters") if isinstance(artifact, Mapping) else None
+                symbols = params.get("symbols") if isinstance(params, Mapping) else None
+                resolver_binding = {
+                    **dataset,
+                    **({"symbols": list(symbols)} if symbols else {}),
+                }
+                if is_card:
+                    logic = artifact.get("strategy_logic") if isinstance(artifact, Mapping) else None
+                    strategy_inputs = logic.get("inputs") if isinstance(logic, Mapping) else None
+                    if isinstance(strategy_inputs, Sequence) and not isinstance(strategy_inputs, (str, bytes)):
+                        resolver_binding["strategy_inputs"] = [
+                            dict(i) for i in strategy_inputs if isinstance(i, Mapping)
+                        ]
+                try:
+                    # the rule's own symbols tell the resolver which bars the gate needs
+                    resolved = self._dataset_resolver(resolver_binding)
+                except Exception as exc:  # noqa: BLE001 - named, never discarded
+                    code = getattr(exc, "code", None)
+                    if code in _BINDING_DATASET_CODES:
+                        raise TerminalSpecRejection(f"card_dataset_binding_invalid:{exc}"[:500]) from exc
+                    if is_card and code == "needs_data":
+                        text = str(exc)
+                        if text.startswith("needs_data: "):
+                            text = text.removeprefix("needs_data: ")
+                        reason = text if text.startswith("needs_data:") else f"needs_data:{text}"
+                        raise EvaluationDeferred(reason[:2048], market_scoped=True) from exc
+                    raise EvaluationDeferred(
+                        f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500], market_scoped=True) from exc
+                if not isinstance(resolved, Mapping) or not resolved.get("records"):
+                    raise EvaluationDeferred(
+                        "evaluation_data_unavailable:dataset_resolver_returned_no_records", market_scoped=True)
+                bound = dataset.get("dataset_id")
+                if resolved.get("dataset_id") != bound and resolved.get("compiled_dataset_ref") != bound:
+                    raise TerminalSpecRejection("card_dataset_binding_invalid:resolved_dataset_does_not_answer_binding")
+                raw["backtest_dataset"] = dict(resolved)
+
+        if is_card:
+            from services.research.alpha_replication.admission import card_fundamental_coverage_reason
+
+            effective_dataset = raw.get("backtest_dataset")
+            dataset_mapping = effective_dataset if isinstance(effective_dataset, Mapping) else None
+            market = dataset_mapping.get("candidate_pool_market") if dataset_mapping is not None else None
+            cov_reason = card_fundamental_coverage_reason(raw, market, dataset=dataset_mapping)
+            if cov_reason:
+                raise EvaluationDeferred(cov_reason[:2048], market_scoped=True)
         return raw
 
     @staticmethod

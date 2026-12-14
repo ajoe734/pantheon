@@ -1,0 +1,236 @@
+{
+  "schema_version": "gate_market_fundamentals_wiring_evidence.v1",
+  "task_id": "GATE-MARKET-FUNDAMENTALS-WIRING-20261212",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "in_review",
+  "hosted_proof": "pending_deploy_and_coordinator_probe",
+  "hosted_proof_note": "Delivery is in review only (not merged, deployed, or accepted). Coordinator runs scripts/probe_gate_market_fundamentals.py post-deploy on hosted to capture held (2/60) and served (post-backfill) receipts.",
+  "base_dev_sha": "06b44783bd38aeea2c1f19c806c1dee0e35baa46",
+  "code_commit_sha": "b3bd909534de7db8013d7731e1442da2bb5ad2bb",
+  "prior_prs": [
+    {
+      "pr": 8889,
+      "merge_sha": "020fa3c94f",
+      "scope": "candidate_pool_market_feed storage-name resolution (tw_quarterly_statements -> tw_financial_statement) and latest-ingest deduplication"
+    },
+    {
+      "pr": 8899,
+      "merge_sha": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+      "scope": "factor_rule._lookup_raw_feature bare-field fallback guard restricting bare fallback to daily price-volume datasets"
+    }
+  ],
+  "scope_files": [
+    "services/source_ingestion/candidate_pool_market_feed.py",
+    "services/research/template_demand_search.py",
+    "services/research/alpha_replication/admission.py",
+    "services/research/alpha_replication/card_production_wiring.py",
+    "services/research/alpha_replication/replication_controller.py",
+    "services/research/alpha_replication/revalidation_worker.py",
+    "services/research/vectorbt/adapter/vectorbt_adapter.py",
+    "scripts/probe_gate_market_fundamentals.py",
+    "services/research/tests/test_gate_market_fundamentals.py",
+    "services/research/tests/test_card_admission_unserved_inputs.py",
+    "docs/deployment/evidence/GATE-MARKET-FUNDAMENTALS-WIRING-20261212/evidence.json"
+  ],
+  "untouched_declared_files": [
+    {
+      "path": "services/registry/factor_rule.py",
+      "reason": "Already fixed and merged on dev via PR #8899 (4fa8f82017d513bcd8bad25dbf9927492db32639)."
+    }
+  ],
+  "review_reopen_fixes": {
+    "reopened_head_sha": "b143afe61be42296e19fb95a16e0337b13f9007c",
+    "ac1_stored_available_time": "candidate_pool_market_feed._parse_stored_available_time and _read_observations reject absent/None/date-only/naive/unusable stored available_time on fundamental rows, preserve microseconds, retain stricter catalogue floors via max(stored, cat), and template_demand_search validates strictly via _parse_stored_available_time.",
+    "ac2_per_dataset_read_isolation": "template_demand_search._attach_market_fundamentals isolates _partitions/_read_observations exceptions per dataset, records read_error in fundamentals metadata and coverage gaps, omits failed source_refs, and withholds affected features while preserving sibling fundamentals and daily/template paths.",
+    "ac6_probe_coverage_gap_guard": "scripts/probe_gate_market_fundamentals.py requires genuine coverage gaps (boundary > 0, covered < boundary, :coverage= reason) for held success, checks not other_unserved on served verdicts, and surfaces fundamentals_read_error.",
+    "regression_tests": "Added 4 test functions (7 cases incl. 4 bad_kind variants) in services/research/tests/test_gate_market_fundamentals.py."
+  },
+  "review_reopen_fixes_r2": {
+    "reopened_head_sha": "c426b80a14ee39d026ed872064710da853f8959e",
+    "ac2_inline_missing_market_and_no_resolver_guard": "revalidation_worker._lift_card_inputs removed early return raw when _dataset_resolver is None and moved card_fundamental_coverage_reason(raw, market) after dataset resolution so inline backtest_dataset (partial coverage or missing candidate_pool_market), dataset_resolver=None, and missing backtest_dataset all raise EvaluationDeferred(cov_reason[:2048], market_scoped=True) before authority, backtest, or gate.",
+    "ac2_needs_data_demotion_and_price_only_progress": "revalidation_worker._data_deferral_rank demotes needs_data: alongside evaluation_data_unavailable: (rank >= 1 vs 0); replication_controller._has_waiting_card_for_admission ignores pending needs_data: holds so fresh price-only admissions/evaluations are unblocked while claimed, fresh pending, and non-needs_data deferrals still wait, per-tick caps hold, and the fundamentals card recovers automatically at 60/60.",
+    "ac7_branch_ci_clean_evidence": "Replaced prior exit-1 Research shard entry with clean exit-0 branch-ci.yml runs on code commit 3bf7ce57df88247196bbf79908405aa5cd8f5666 for services/research (-n 4 --dist=loadfile in CI-compatible venv: 1692 passed, 117 skipped, 0 failed) and services/source_ingestion (4 shards w/ disposable Postgres: 4274 passed, 10 skipped, 0 failed).",
+    "regression_tests": "Added test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver (4 subcases) and test_needs_data_deferred_card_demotes_allows_price_only_admission_and_recovers in services/research/tests/test_gate_market_fundamentals.py (22 collected tests)."
+  },
+  "review_reopen_fixes_r3": {
+    "reopened_head_sha": "c4d3296bd31e62cd3673fc573c851d87e58fc7d4",
+    "ac2_governed_records_canonical_boundary_and_is_start": "Added _parse_iso_day, _canonical_boundary_symbol, _governed_records_boundary, and optional dataset parameter on gate_market_fundamental_coverage_gaps in services/research/template_demand_search.py to union canonical dataset['records'] symbols with market['symbols'], take min(record_first_day, market_first_day) as _cutoff, and fail closed when records/market are missing or incomplete; forwarded dataset through card_fundamental_coverage_gaps/reason, replication_controller (first/reused readiness + _loaded_resolved post-stop hold tally), revalidation_worker._lift_card_inputs (resolved & inline paths), card_production_wiring.build_gate_dataset_resolver, and scripts/probe_gate_market_fundamentals.py while preserving vectorbt_adapter._screened_artifact_replay set(keyed) != set(symbols).",
+    "ac2_card_spec_admission_owner_default_readiness_none": "Updated CardSpecAdmissionOwner.admit in services/research/alpha_replication/admission.py so when readiness is None, card_fundamental_coverage_reason(entry, None) still executes and returns {'status': 'draft', 'reason': not_ready, 'registry_id': registry_id} for fundamental cards while preserving price-only card behavior.",
+    "regression_tests": "Updated inline_no_market expected reason (coverage=0/60) and added test_governed_records_boundary_overrides_subset_market_on_admission_and_worker, test_governed_records_earlier_is_start_overrides_later_market_window, and test_card_spec_admission_owner_default_readiness_none_fails_closed_for_fundamentals_only in services/research/tests/test_gate_market_fundamentals.py (25 collected tests)."
+  },
+  "review_reopen_fixes_r4": {
+    "reopened_head_sha": "a7529c4d0a7162135b1b3df87948aca596b95e68",
+    "ac6_probe_discovery_candidates_and_incomplete_paging": "scripts/probe_gate_market_fundamentals.py replaced card_admission_drafts paging with bounded read-only _fetch_discovery_candidates GET /api/registry/strategy-specs?view=discovery_candidates&tenant_id=...&page_size=50[&page_token=...] (X-Tenant-Id header, --max-pages default 500), added _is_active_tenant_gate_ready_card accepting omitted artifact_type, excluding retired/rejected states, enforcing tenant scoping, and counting only matching active tenant gate_ready cards (draft, candidate, approved) in gate_ready_total, and fails closed with registry_paging_incomplete:* / registry_read_failed:* on bad shapes, duplicate ids, invalid/empty/repeated tokens, empty page with token, max_pages exhaustion, or transport failure.",
+    "ac2_multi_clause_needs_data_and_structured_gaps": "services/research/alpha_replication/admission.py::needs_data_missing_datasets splits semicolon-delimited clauses and strips needs_data: per clause so multi-dataset coverage holds record every missing dataset without emitting 'needs_data', and replication_controller._admit_card_specs post-stop tally reads structured card_fundamental_coverage_gaps(entry, loaded_market, dataset=loaded_resolved) directly.",
+    "regression_tests": "Added test_probe_registry_discovery_candidates_includes_draft_and_approved_and_fails_incomplete_paging (real in-memory RegistryStore/RegistryService.discovery_candidate_page multi-page walk) and test_multi_dataset_coverage_hold_tallies_each_dataset_once_in_both_paths in services/research/tests/test_gate_market_fundamentals.py (27 collected tests)."
+  },
+  "review_reopen_fixes_r5": {
+    "reopened_head_sha": "47a013a63246f095375feac5a24cc388ec5508a0",
+    "ac2_non_card_lift_scoping": "services/research/alpha_replication/revalidation_worker.py::_lift_card_inputs scopes strategy_inputs forwarding, needs_data resolver exception translation, and card_fundamental_coverage_reason deferral strictly to _is_card_spec(spec) (and returns raw unchanged when not is_card and _dataset_resolver is None), preserving frozen-base non-card resolution for inline features_by_instrument specs without candidate_pool_market while retaining missing-market card holds.",
+    "regression_tests": "Added test_non_card_factor_rule_inline_features_by_instrument_and_resolver_preserved in services/research/tests/test_gate_market_fundamentals.py (28 collected tests) covering _measure_pit_history, real run_replication_backtest_protocol, tick-1 Probe worker execution with source_kind=spec and dataset_resolver=None, non-card resolver/no-resolver _lift_card_inputs parity, and retained card holds."
+  },
+  "review_reopen_fixes_r6": {
+    "reopened_head_sha": "f48eff37417a21d591368173dbbeafb7dbc2a922",
+    "ac2_ac6_lag_and_event_time_visibility": "Updated services/research/template_demand_search.py (_effective_fundamental_input_lag, _series_has_visible_pre_is_observation, _attach_market_fundamentals) to derive lag from declared non-daily-price market inputs with canonical catalogue floor validation, enforce non-empty stored available_time + event_time parsing, and reuse factor_rule._latest_visible_versions + factor_rule._filter_point_in_time_series instead of reimplementing row lag, sorting, or deduplication; synced branch with origin/dev (06b44783bd; code validated on b3bd909534 with zero overlap from PR #8906).",
+    "regression_tests": "Expanded services/research/tests/test_gate_market_fundamentals.py to 30 passed tests (including strict lag/event_time/catalogue floor and zero pre-IS visible observation regressions)."
+  },
+  "amendment_check": {
+    "checked_sources": [
+      ".orchestrator/assistant-dev-packets/sources/gate-market-fundamentals-wiring-20261212/EXECUTION_TASKS.md (mtime 2026-12-12T15:21:03Z)",
+      ".orchestrator/assistant-dev-packets/processed/gate-market-fundamentals-wiring-20261212.json (mtime 2026-12-12T15:21:10Z)",
+      "docs/operations/problem-register.md"
+    ],
+    "finding": "No verifiable 2026-12-12 15:26Z filing-obligation or non-filer amendment exists in canonical sources. Per coordinator instruction, preserved the full 60-symbol governed boundary, 2/60 coverage hold acceptance, and strict vectorbt_adapter._screened_artifact_replay (set(keyed) != set(symbols))."
+  },
+  "runtime_budget_and_memory": {
+    "new_writers_jobs_caches_tables": false,
+    "cache_bound": "market_from_dataset calls candidate_pool_market_feed._partitions and _read_observations directly and does not populate candidate_pool_market_feed._CACHE (which stays bounded at _CACHE_LIMIT = 8 for build_candidate_pool_market only). Per-tick market reuse inside replication_controller._admit_card_specs is closure-local to one tick and released on return.",
+    "hosted_shape_benchmark": {
+      "shape": "60 symbols x 480 daily sessions + 60 symbols x 37 months tw_monthly_revenue across 21 duplicate run-day .jsonl.gz files + 60 symbols x 12 quarters tw_quarterly_statements (normalized/tw_financial_statement) across 20 duplicate run-day .jsonl.gz files, measured in isolated subprocesses at commit ece32bc2986a8b388ff1237df2517355fa55e904",
+      "build_without": {
+        "build_seconds": 0.1164,
+        "rss_before_bytes": 81608704,
+        "rss_after_build_bytes": 93356032,
+        "hwm_after_build_bytes": 93356032,
+        "fundamentals_coverage": {
+          "tw_monthly_revenue": "0/60",
+          "tw_quarterly_statements": "0/60"
+        }
+      },
+      "build_with": {
+        "build_seconds": 5.3964,
+        "rss_before_bytes": 81539072,
+        "rss_after_build_bytes": 101224448,
+        "hwm_after_build_bytes": 101224448,
+        "fundamentals_coverage": {
+          "tw_monthly_revenue": "60/60",
+          "tw_quarterly_statements": "60/60"
+        }
+      },
+      "rss_increase_bytes": 7868416,
+      "rss_increase_mib": 7.504,
+      "hwm_increase_bytes": 7868416,
+      "hwm_increase_mib": 7.504,
+      "rss_target_mib": 32.0,
+      "within_target": true,
+      "eval_daily": {
+        "build_seconds": 5.7214,
+        "eval_seconds": 5.3756,
+        "rss_before_bytes": 81424384,
+        "rss_after_build_bytes": 101109760,
+        "rss_after_eval_bytes": 110010368,
+        "hwm_after_eval_bytes": 110010368
+      },
+      "eval_fund": {
+        "build_seconds": 5.7099,
+        "eval_seconds": 218.4879,
+        "rss_before_bytes": 81584128,
+        "rss_after_build_bytes": 101269504,
+        "rss_after_eval_bytes": 110026752,
+        "hwm_after_eval_bytes": 110026752
+      }
+    }
+  },
+  "existing_test_edits": [
+    {
+      "file": "services/research/tests/test_card_admission_unserved_inputs.py",
+      "reason": "tw_monthly_revenue and tw_quarterly_statements moved into GATE_MARKET_SERVED_DATASETS; static-unserved tests switched from tw_monthly_revenue to tw_margin_transactions while preserving full hold/count/draft coverage assertions.",
+      "edited_items": [
+        "_price_plus_revenue_artifact -> _price_plus_margin_artifact",
+        "test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_lookup",
+        "test_unserved_card_held_as_draft_before_matcher_dataset_registry_and_governance",
+        "test_per_card_hold_continues_to_price_only_card_in_same_tick",
+        "test_77_held_cards_followed_by_price_only_card_admitted_within_two_ticks_and_counted_accurately",
+        "test_price_only_card_at_start_of_pass_still_produces_exact_full_pass_held_counts",
+        "test_held_card_admitted_automatically_after_gate_market_definition_gains_dataset",
+        "test_already_admitted_unserved_card_does_not_end_insufficient_history_spend_trial_or_block_has_waiting",
+        "test_card_admission_switch_default_remains_off_and_unserved_helper_sorts_deduplicates",
+        "test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_still_tallies_all_drafts"
+      ]
+    }
+  ],
+  "validation": {
+    "head_sha": "b3bd909534de7db8013d7731e1442da2bb5ad2bb",
+    "commands": [
+      {
+        "name": "research_branch_ci_full_4_shards",
+        "command": "/tmp/gate-research-ci-venv-r7/bin/python -m pytest -q -n 4 --dist=loadfile services/research (disposable branch-ci.yml venv removed after run)",
+        "exit": 0,
+        "collected": 1817,
+        "ran": 1817,
+        "passed": 1700,
+        "skipped": 117,
+        "failed": 0,
+        "subtests_passed": 10,
+        "seconds": 1221.25,
+        "note": "Includes services/research/mlflow/test_security_boundary.py, test_card_gate_evaluation_ready.py, and all 30 tests in test_gate_market_fundamentals.py."
+      },
+      {
+        "name": "source_ingestion_branch_ci_4_shards",
+        "command": "scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report /tmp/source-ingest-report-GATE-r8.json (disposable postgres:16-alpine via scripts.disposable_container.postgres_container)",
+        "exit": 0,
+        "collected": 4284,
+        "ran": 4284,
+        "passed": 4274,
+        "skipped": 10,
+        "failed": 0,
+        "seconds": 1661.2,
+        "shards": [
+          {"shard": 0, "exit": 0, "passed": 705, "skipped": 2, "failed": 0, "seconds": 997.4},
+          {"shard": 1, "exit": 0, "passed": 1050, "skipped": 1, "failed": 0, "seconds": 1650.8},
+          {"shard": 2, "exit": 0, "passed": 1112, "skipped": 3, "failed": 0, "seconds": 1587.3},
+          {"shard": 3, "exit": 0, "passed": 1407, "skipped": 4, "failed": 0, "seconds": 1425.6}
+        ],
+        "note": "Verified docker ps -a empty (si-test-pg-r8 container removed cleanly after exit)."
+      },
+      {
+        "name": "research_and_registry_focused_suites",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q across test_gate_market_fundamentals.py (30 passed, 122.21s); test_admission.py + test_card_production_wiring.py + test_replication_controller.py (99 passed, 81.97s); test_card_admission_unserved_inputs.py + diff_budget/trailers/inventory/wall_clock tests (101 passed, 2 subtests, 17.87s); services/research-worker-gateway (53 passed, 29.28s); services/registry/tests (161 passed, 8.84s); registry pages + factor_rule + candidate_pool + feature_catalogue + candidate_pool_market_feed (202 passed, 3 skipped, 148.43s)",
+        "exit": 0,
+        "passed": 646,
+        "skipped": 3,
+        "failed": 0,
+        "subtests_passed": 2
+      },
+      {
+        "name": "ci_inventory_wall_clock_and_storage_manifest",
+        "command": "check_storage_manifest.py (394 entries, 0 failures) && ci_test_inventory.py check && check_test_wall_clock.py check && provision_python_distribution.py --check-only && unittest scripts.test_check_storage_manifest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision (53 OK, 15.622s)",
+        "exit": 0,
+        "passed": 53,
+        "failed": 0
+      },
+      {
+        "name": "market_data_budget_gates",
+        "command": "pytest scripts/test_check_market_data_budget.py (21 passed, 2 subtests, 166.93s) && scripts/check_market_data_budget.py (46 checks: 35 passed, 3 measured, 8 waived, 0 failed, 248.3s)",
+        "exit": 0,
+        "passed": 21,
+        "subtests_passed": 2,
+        "failed": 0
+      },
+      {
+        "name": "smoke_acceptance_static_gates",
+        "command": "pytest test_tenant_fallback_audit.py test_bff_test_architecture.py (179 passed, 1 skipped, 296.03s); pytest test_auto_deploy_dev_pair.py with branch-ci deselections (260 passed, 2 deselected, 51.47s); pytest test_hosted_lifecycle_probe.py (134 passed, 1 skipped, 27.84s); pytest test_agora_bundle_digests.py test_backfill_hosted_chain_persona_scope.py test_dev_paper_diagnostics_failure_path.py (43 passed, 72.15s)",
+        "exit": 0,
+        "passed": 616,
+        "skipped": 2,
+        "failed": 0
+      },
+      {
+        "name": "diff_budget_mirror_trailers_and_syntax",
+        "command": "pytest test_task_review_merge_gate/test_github_review_bridge/test_auto_integrator/test_commit_delivery_classification/test_git_workflow_helpers (490 passed, 956 subtests, 63.14s) + test_worker_commit/test_index_safety (37 passed, 2 subtests, 21.99s) && check_staged_generated_files --diff-name-status && check_commit_trailers --range origin/dev..HEAD && diff_budget.py && test ! -d execute-plans && git diff --check && py_compile && probe --help",
+        "exit": 0,
+        "passed": 527,
+        "subtests_passed": 958,
+        "failed": 0
+      }
+    ]
+  },
+  "residual_findings": [
+    "value_revision=provider_latest_revision_not_first_release: restated quarters can introduce look-ahead bias because statutory available_time does not establish first-released values (market-data owner cb4f6795 decides).",
+    "Fundamentals card evaluation slowdown (218.49 s vs 5.38 s for daily-price card on 60x480 replay_screened_views): services/registry/candidate_pool.py::ScreenReplay.step_env (L530-554) returns None and falls back to the general path (_features / _dated_input_features) whenever extra features match or non-daily-price inputs are declared (file outside this task's 12-file artifact contract).",
+    "Carried DEV-2 finding: services/research/alpha_templates/evaluator.py::_resolve_fast_zero_lag_env (L901-925) independently falls back to bare zero_lag_fields.get(inp['field']) without checking daily-price dataset membership.",
+    "Carried DEV-2 finding: services/registry/candidate_pool.py::_dated_input_features (L407-422) filters only the alias (result[spec['name']]) and leaves raw features keys unfiltered on the copied dict.",
+    "Unverified 2026-12-12 15:26Z filing-obligation/non-filer amendment referenced in prior blocker note was not found in canonical sources (EXECUTION_TASKS.md, processed/gate-market-fundamentals-wiring-20261212.json, docs/operations/problem-register.md); full 60-symbol boundary and 2/60 hold acceptance preserved."
+  ]
+}

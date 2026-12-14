@@ -1,0 +1,711 @@
+{
+  "schema": "pantheon.audit-snapshot.v1",
+  "audit_date": "2026-12-14",
+  "timezone": "Asia/Taipei",
+  "scope": "Read-only code/PR/artifact/hosted public read audit with local FE component and contract checks; no hosted write or cycle dispatch.",
+  "source": {
+    "backend": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
+    "frontend": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+  },
+  "public_readback": {
+    "observed_at_utc": "2026-12-14T08:44:10Z",
+    "backend": "c4a24512fde57b9518bb05be71162309e9db6987",
+    "frontend": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "accepted_at": "2026-12-14T08:19:10Z",
+    "deployment_state": "accepted",
+    "profile": "operator-live",
+    "registry_release": "widget_registry.v4",
+    "ready": true,
+    "lifecycle_backlog": 0,
+    "lifecycle_quarantine_count": 0,
+    "paper_risk_renewal_degraded": false,
+    "pool_renewal_states": [
+      "renewed",
+      "renewed",
+      "renewed"
+    ]
+  },
+  "release": {
+    "run_id": 49233176179,
+    "verdict_artifact_id": 16731096799,
+    "release_artifact_id": 16730078413,
+    "generated_at": "2026-12-14T08:34:48Z",
+    "deployment": {
+      "backendSha": "c4a24512fde57b9518bb05be71162309e9db6987",
+      "frontendSha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+    },
+    "verdict": "passed",
+    "counts": {
+      "passed": 18,
+      "skipped": 2
+    },
+    "checks": [
+      {
+        "id": "check:deployed-pair-identity",
+        "status": "passed",
+        "exit_code": null,
+        "owner": "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117"
+      },
+      {
+        "id": "probe:cockpit-roster-under-concurrent-reads",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "ACCEPTANCE-COCKPIT-READ-MODEL-20261209"
+      },
+      {
+        "id": "probe:meeting-review-disposition",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "MEETING-REVIEW-DISPOSITION-20261121"
+      },
+      {
+        "id": "probe:mgmt-evolution-pages-readable",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "BFF-EVO-JOURNAL-POOL-VERSIONS-20261125"
+      },
+      {
+        "id": "probe:mgmt-registry-pages-readable",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "REGISTRY-PAGES-ACCEPTANCE-PROBE-20261125"
+      },
+      {
+        "id": "probe:mgmt-strategy-meeting-research-readable",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "BFF-STRATEGY-SYNTHETIC-STUBS-20261120"
+      },
+      {
+        "id": "probe:paper-ledger-carry-across-bindings",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202"
+      },
+      {
+        "id": "probe:paper-parked-operator-pause",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-PAUSED-PARKED-RETENTION-20261203"
+      },
+      {
+        "id": "probe:paper-pool-drawdown-ladder",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-POOL-DRAWDOWN-LADDER-20261205"
+      },
+      {
+        "id": "probe:paper-producer-functional",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201"
+      },
+      {
+        "id": "probe:paper-risk-policy-binding",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-RISK-POLICY-PROVENANCE-20261121"
+      },
+      {
+        "id": "probe:persona-member-book-admission",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "POOL-MEMBER-JOINED-AT-CARRY-20261126"
+      },
+      {
+        "id": "probe:persona-pool-member-rules",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "BFF-PERSONA-STRATEGY-VISIBILITY-20261119"
+      },
+      {
+        "id": "probe:persona-research-authority-readback",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PERSONA-TOOL-P2-C-20261201"
+      },
+      {
+        "id": "probe:persona-tool-capability-request-readback",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PERSONA-TOOL-P1-A-20261201"
+      },
+      {
+        "id": "probe:trade-journey-parked-expired",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127"
+      },
+      {
+        "id": "probe:trade-journey-quantity-adjustment",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128"
+      },
+      {
+        "id": "probe:trade-journey-readable",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "BFF-TRADE-JOURNEY-READABLE-20261120"
+      },
+      {
+        "id": "probe:trading-pulse-operator",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122"
+      },
+      {
+        "id": "check:management-crawl",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126"
+      }
+    ],
+    "state_probes_listed_but_not_executed_here": 17,
+    "member_books_checked": 0,
+    "quantity_adjustments_checked": 0,
+    "research_approved_path": "not_exercised"
+  },
+  "crawl": {
+    "generatedAt": "2026-12-14T08:30:59Z",
+    "routeCount": 113,
+    "status": "passed",
+    "crawlOverall": "warn",
+    "failedRoutes": [],
+    "crawlFailures": [],
+    "nonGetRequests": []
+  },
+  "pulse": {
+    "completed_at": "2026-12-14T08:21:27.907Z",
+    "passed": true,
+    "persona_count": 3,
+    "runtime_count": 3,
+    "contexts": [
+      {
+        "locale": "zh-TW",
+        "width": 1440,
+        "failed": []
+      },
+      {
+        "locale": "zh-TW",
+        "width": 390,
+        "failed": []
+      },
+      {
+        "locale": "en-US",
+        "width": 1440,
+        "failed": []
+      }
+    ]
+  },
+  "state_snapshot": {
+    "run_id": 49186538030,
+    "artifact_id": 16706452296,
+    "generated_at": "2026-12-14T00:44:04Z",
+    "served_pair": {
+      "backendSha": "36c0597d1f59a2414845d54f683ceb2aba2d3293",
+      "frontendSha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+    },
+    "probe_source": "served-revision",
+    "verdict": "failed",
+    "counts": {
+      "skipped": 6,
+      "failed": 3,
+      "passed": 8
+    },
+    "probes": [
+      {
+        "id": "probe:agora-viz-v22-hosted-acceptance",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207"
+      },
+      {
+        "id": "probe:case-file-research-demand-evidence",
+        "status": "failed",
+        "exit_code": 1,
+        "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+        "failure_scope": "One demand cites after fixed instant; zero cite non-test excerpt."
+      },
+      {
+        "id": "probe:case-file-research-evidence",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "CASE-FILE-EVIDENCE-REAL-QUESTION-20261210"
+      },
+      {
+        "id": "probe:daily-bars-volume",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125"
+      },
+      {
+        "id": "probe:discovery-pipeline",
+        "status": "failed",
+        "exit_code": 1,
+        "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125",
+        "failure_scope": "Latest search record from Dec11 attempted zero templates after memory guard; not a new execution result for later fundamentals merges."
+      },
+      {
+        "id": "probe:meeting-action-followthrough",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123"
+      },
+      {
+        "id": "probe:paper-corporate-action-quantity",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202"
+      },
+      {
+        "id": "probe:paper-ledger-published-positions",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-LEDGER-PUBLISH-POSITIONS-20261210"
+      },
+      {
+        "id": "probe:paper-parked-decision-superseded",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209"
+      },
+      {
+        "id": "probe:paper-risk-facts-available",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PAPER-RISK-FACTS-SINGLE-SOURCE-20261210"
+      },
+      {
+        "id": "probe:paper-risk-journey",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121"
+      },
+      {
+        "id": "probe:persona-member-book-official-open",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201"
+      },
+      {
+        "id": "probe:persona-pool-refill",
+        "status": "failed",
+        "exit_code": 1,
+        "owner": "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209",
+        "failure_scope": "Existing Heng-Yue packet records act TimeoutError; no fresh successful refill proof."
+      },
+      {
+        "id": "probe:persona-risk-profile-change",
+        "status": "skipped",
+        "exit_code": 77,
+        "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123"
+      },
+      {
+        "id": "probe:persona-tool-gap-intake-readback",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PERSONA-TOOL-DEV-A-20261202"
+      },
+      {
+        "id": "probe:persona-tool-mcp-registration-readback",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PERSONA-TOOL-DEV-B-20261202"
+      },
+      {
+        "id": "probe:persona-tool-profile-revision-readback",
+        "status": "passed",
+        "exit_code": 0,
+        "owner": "PERSONA-TOOL-P1-B-20261201"
+      }
+    ]
+  },
+  "source_served_blob_parity": [
+    {
+      "path": "services/control-plane/persona/main.py",
+      "source_blob": "cfd2b72512096e0a50e0b02208f22f8f146bfd35",
+      "served_blob": "cfd2b72512096e0a50e0b02208f22f8f146bfd35",
+      "equal": true
+    },
+    {
+      "path": "services/persona/persona_cycle_controller.py",
+      "source_blob": "5c0ffb793123ec2848f0f6feee583f948f2c6e97",
+      "served_blob": "5c0ffb793123ec2848f0f6feee583f948f2c6e97",
+      "equal": true
+    },
+    {
+      "path": "services/persona/tool_usage_measurements.py",
+      "source_blob": "637e86413801d960474f5218305f1e13a9ebc8be",
+      "served_blob": "637e86413801d960474f5218305f1e13a9ebc8be",
+      "equal": true
+    },
+    {
+      "path": "services/persona/tool_experience.py",
+      "source_blob": "1783d8b6fb8fdec1f1327e1040495249500d0650",
+      "served_blob": "1783d8b6fb8fdec1f1327e1040495249500d0650",
+      "equal": true
+    },
+    {
+      "path": "services/persona/tool_lifecycle_governance.py",
+      "source_blob": "e44417f19be6ed31253152d96e3dd1f2b13b0182",
+      "served_blob": "e44417f19be6ed31253152d96e3dd1f2b13b0182",
+      "equal": true
+    },
+    {
+      "path": "acceptance/persona_day.py",
+      "source_blob": "ed581c2c693f31b8aba4caa38d01a8451c8188e5",
+      "served_blob": "ed581c2c693f31b8aba4caa38d01a8451c8188e5",
+      "equal": true
+    },
+    {
+      "path": "services/source_ingestion/controller_worker.py",
+      "source_blob": "21da9b35337c4a3ba6977e984cc80db6fbf25797",
+      "served_blob": "21da9b35337c4a3ba6977e984cc80db6fbf25797",
+      "equal": true
+    },
+    {
+      "path": "services/source_ingestion/default_desired_state.json",
+      "source_blob": "223b84081f2e612de7b4bc0f4b47050014b1e96d",
+      "served_blob": "223b84081f2e612de7b4bc0f4b47050014b1e96d",
+      "equal": true
+    }
+  ],
+  "merged_pr_ancestry": [
+    {
+      "pr": 8915,
+      "merge_commit": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
+      "git_commit_time": "2026-12-14T16:40:22+08:00",
+      "contained_in_served_backend": false,
+      "url": "https://github.com/ajoe734/pantheon/pull/8915"
+    },
+    {
+      "pr": 8914,
+      "merge_commit": "e97d539ebce501621c89a600424446613e1ce3f8",
+      "git_commit_time": "2026-12-14T15:25:21+08:00",
+      "contained_in_served_backend": false,
+      "url": "https://github.com/ajoe734/pantheon/pull/8914"
+    },
+    {
+      "pr": 8913,
+      "merge_commit": "c4a24512fde57b9518bb05be71162309e9db6987",
+      "git_commit_time": "2026-12-14T13:50:21+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8913"
+    },
+    {
+      "pr": 8909,
+      "merge_commit": "dcd25a504c90372c16cc1104e791ba244e60c5df",
+      "git_commit_time": "2026-12-14T12:15:21+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8909"
+    },
+    {
+      "pr": 8902,
+      "merge_commit": "be05ded1fcd6f9ae0f4390bde136a2e69d0e2dec",
+      "git_commit_time": "2026-12-14T11:55:19+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8902"
+    },
+    {
+      "pr": 8911,
+      "merge_commit": "7da1e2d8893b8720f3720e34592cd45868119513",
+      "git_commit_time": "2026-12-14T11:50:29+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8911"
+    },
+    {
+      "pr": 8910,
+      "merge_commit": "e8e74c38d96be44a58bf6969a4617006e6731dc1",
+      "git_commit_time": "2026-12-14T11:05:33+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8910"
+    },
+    {
+      "pr": 8908,
+      "merge_commit": "bae4c159b88f58e566475eca797f52abe372f2fc",
+      "git_commit_time": "2026-12-14T10:50:48+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8908"
+    },
+    {
+      "pr": 8907,
+      "merge_commit": "7cef68fc7c71481fdd4723d0548db459449ead28",
+      "git_commit_time": "2026-12-14T10:45:34+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8907"
+    },
+    {
+      "pr": 8906,
+      "merge_commit": "06b44783bd38aeea2c1f19c806c1dee0e35baa46",
+      "git_commit_time": "2026-12-14T10:35:25+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8906"
+    },
+    {
+      "pr": 8905,
+      "merge_commit": "79a427dad1173c6c066e3f94889df9c1f8825ae0",
+      "git_commit_time": "2026-12-14T09:40:20+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8905"
+    },
+    {
+      "pr": 8904,
+      "merge_commit": "4c35015f79d9811d308c6d6cb27f4aa0b69d7905",
+      "git_commit_time": "2026-12-14T09:25:26+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8904"
+    },
+    {
+      "pr": 8899,
+      "merge_commit": "4fa8f82017d513bcd8bad25dbf9927492db32639",
+      "git_commit_time": "2026-12-14T04:20:19+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8899"
+    },
+    {
+      "pr": 8900,
+      "merge_commit": "848f4058a28666050da008890125655e02653a71",
+      "git_commit_time": "2026-12-14T03:35:23+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8900"
+    },
+    {
+      "pr": 8901,
+      "merge_commit": "36c0597d1f59a2414845d54f683ceb2aba2d3293",
+      "git_commit_time": "2026-12-14T02:00:23+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8901"
+    },
+    {
+      "pr": 8894,
+      "merge_commit": "a01956fe2dabc8bbcc35b6a6ed8798aac6e610ca",
+      "git_commit_time": "2026-12-14T01:25:18+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8894"
+    },
+    {
+      "pr": 8897,
+      "merge_commit": "86d5130744f13407da5b715f24b59d88207bbdfe",
+      "git_commit_time": "2026-12-14T01:00:24+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8897"
+    },
+    {
+      "pr": 8898,
+      "merge_commit": "5a111be2063977653af35a5e2e461de787d2cef0",
+      "git_commit_time": "2026-12-14T00:50:28+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8898"
+    },
+    {
+      "pr": 8893,
+      "merge_commit": "4765838d2362eb862a6525d50ebd88b66d09b7f2",
+      "git_commit_time": "2026-12-14T00:30:29+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8893"
+    },
+    {
+      "pr": 8891,
+      "merge_commit": "e180af574962ebb4a7f8be6f80840a3a1d1f91ab",
+      "git_commit_time": "2026-12-13T23:35:21+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8891"
+    },
+    {
+      "pr": 8824,
+      "merge_commit": "82c035e38171602021251bd99c7b452cda9b28b4",
+      "git_commit_time": "2026-12-13T22:55:42+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8824"
+    },
+    {
+      "pr": 8889,
+      "merge_commit": "020fa3c94fb6322376a6d24e8aea44ff535bf44e",
+      "git_commit_time": "2026-12-13T22:10:22+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8889"
+    },
+    {
+      "pr": 8876,
+      "merge_commit": "ae0e9b9dd50fe4a93f337366bc351c52371d2542",
+      "git_commit_time": "2026-12-13T20:20:35+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8876"
+    },
+    {
+      "pr": 8884,
+      "merge_commit": "f6182f5932bda6f02bed26ae637ac71e591fef1e",
+      "git_commit_time": "2026-12-13T19:45:33+08:00",
+      "contained_in_served_backend": true,
+      "url": "https://github.com/ajoe734/pantheon/pull/8884"
+    }
+  ],
+  "frontend_local_validation": {
+    "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "source_changed": false,
+    "selected_test_files": 19,
+    "tests_passed": 371,
+    "tests_failed": 0,
+    "tests_skipped": 0,
+    "mode": "jsdom/component/Node only; global Chromium provisioning removed in temporary config; original tests and application source unchanged",
+    "standard_command": "0 tests executed; global Playwright browser download failed (403 CDN)",
+    "tests": [
+      "✓ src/management/pages/oversight/TradingPulsePage.test.tsx (21 tests) 15765ms",
+      "✓ src/agora/pages/strategy-workshop/StrategyWorkshopPage.test.tsx (68 tests) 24635ms",
+      "✓ src/agora/pages/trading-room/TradingRoomWorkspace.test.tsx (52 tests) 1978ms",
+      "✓ src/agora/library/LibraryJourneys.test.tsx (11 tests) 2851ms",
+      "✓ src/management/pages/oversight/PortfolioBook.test.tsx (47 tests) 8972ms",
+      "✓ src/agora/widgets/registry.test.ts (17 tests) 65ms",
+      "✓ src/agora/pages/strategy-performance/StrategyPerformancePage.test.tsx (23 tests) 3208ms",
+      "✓ src/agora/widgets/WidgetDataResolver.test.ts (20 tests) 35ms",
+      "✓ src/lib/bff-v1/agora/library.test.ts (7 tests) 129ms",
+      "✓ src/agora/plugins/PluginRuntime.test.ts (28 tests) 328ms",
+      "✓ src/management/pages/persona-tools/personaTools.pages.test.tsx (23 tests) 3342ms",
+      "✓ src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx (7 tests) 676ms",
+      "✓ src/management/pages/oversight/CockpitOverview.test.tsx (10 tests) 1896ms",
+      "✓ src/agora/plugins/revocationPolling.test.ts (9 tests) 879ms",
+      "✓ src/lib/bff-v1/agora/learning.test.ts (5 tests) 31ms",
+      "✓ src/agora/plugins/pluginManifest.test.ts (5 tests) 89ms",
+      "✓ src/agora/widgets/ChartSpecRenderer.plugin.test.tsx (5 tests) 351ms",
+      "✓ src/agora/plugins/candidateArtifact.test.ts (9 tests) 1580ms",
+      "✓ src/agora/plugins/PluginWidgetHost.test.tsx (4 tests) 469ms"
+    ],
+    "new_source_finding": {
+      "path": "src/agora/pages/strategy-performance/StrategyPerformancePage.tsx",
+      "function": "healthClass",
+      "conditions": "includes available before unavailable; includes healthy before unhealthy",
+      "observed_function_results": {
+        "available": "green",
+        "unavailable": "green",
+        "unhealthy": "green",
+        "missing": "red",
+        "error": "red",
+        "partial": "amber"
+      },
+      "scope": "source-derived local function evaluation; no hosted session claim"
+    },
+    "live_plugin_observation": {
+      "observed_at_utc": "2026-12-14T08:45:44.045967+00:00",
+      "url": "https://app.dev.mvl-cap.tw/plugin-manifest.json",
+      "plugin_versions": [
+        "1.0.0",
+        "1.1.0"
+      ],
+      "candidate_1_2_0_present": false
+    },
+    "deployed_artifact": {
+      "run_id": 49242135258,
+      "artifact_id": 16729198742,
+      "accepted_at": "2026-12-14T08:19:10Z",
+      "backend_sha": "c4a24512fde57b9518bb05be71162309e9db6987",
+      "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+      "profile": "operator-live",
+      "anonymous_release_probe_pass": true,
+      "business_journeys_not_established_by_this_artifact": true
+    },
+    "contract_drift": {
+      "result": "pass",
+      "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+      "backend_sha": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
+      "schemas": 61,
+      "routes": 99,
+      "sha256_entries": 94,
+      "registry_releases": 4,
+      "initial_attempt": "Sparse BE checkout lacked tracked docs/contracts/agora files; after materialization, unchanged canonical checker passed."
+    },
+    "reproduction": {
+      "cwd": "execute-plans at frontend_sha",
+      "path_notation": "Only ephemeral absolute checkout and audit-scratch paths normalized below.",
+      "argv": [
+        "npx",
+        "--no-install",
+        "vitest",
+        "run",
+        "--config",
+        "<audit-scratch>/vitest-jsdom-only.config.mts",
+        "--maxWorkers=2",
+        "--testTimeout=15000",
+        "--hookTimeout=30000",
+        "src/agora/plugins",
+        "src/agora/widgets/ChartSpecRenderer.plugin.test.tsx",
+        "src/agora/widgets/WidgetDataResolver.test.ts",
+        "src/agora/widgets/registry.test.ts",
+        "src/agora/library",
+        "src/lib/bff-v1/agora/library.test.ts",
+        "src/lib/bff-v1/agora/learning.test.ts",
+        "src/management/pages/persona-tools/personaTools.pages.test.tsx",
+        "src/management/pages/oversight/CockpitOverview.test.tsx",
+        "src/management/pages/oversight/TradingPulsePage.test.tsx",
+        "src/management/pages/oversight/PortfolioBook.test.tsx",
+        "src/agora/pages/trading-room/TradingRoomWorkspace.test.tsx",
+        "src/agora/pages/strategy-workshop/StrategyWorkshopPage.test.tsx",
+        "src/agora/pages/strategy-performance/StrategyPerformancePage.test.tsx"
+      ],
+      "timeout_seconds": 240,
+      "test_extra_environment": {},
+      "temporary_config": "import base from \"<fe-checkout>/vitest.config.ts\"; export default { ...base, test: { ...base.test, globalSetup: [] } };",
+      "application_and_tests_modified": false,
+      "stdout_stderr_sha256": "e985107e56168d4655c050fe5c2bf6aef9083017a20ef4a20c84b4e4cb808ecc"
+    }
+  },
+  "cross_repo_contract_validation": {
+    "backend_sha": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
+    "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "schemas": 61,
+    "routes": 99,
+    "sha256_entries": 94,
+    "registry_releases": 4,
+    "exit_code": 0,
+    "executed_in_this_audit": true,
+    "contracts_diff_between_served_and_dev": [],
+    "command": "PANTHEON_CONTRACT_ROOT=<pantheon-checkout> node scripts/contract-drift-check.mjs",
+    "cwd": "execute-plans at frontend_sha",
+    "reported_bundle": "a05e896e8fbe"
+  },
+  "market_refresh_snapshot": {
+    "run_id": 49228846653,
+    "artifact_id": 16726845559,
+    "window_taipei": "2026-12-14 15:03–15:18",
+    "workflow_conclusion": "success",
+    "daily_freshness_log": "stale",
+    "broker_trade_date": "2026-12-11",
+    "broker_persisted": 1624,
+    "broker_total": 1960,
+    "broker_missing": 336,
+    "broker_overdue_at_capture": false,
+    "broker_due_taipei": "2026-12-14 17:45",
+    "industry_session_date": "2026-12-14",
+    "runtime_peak_bytes": 4545949696,
+    "runtime_limit_bytes": 6442450944,
+    "oom": false,
+    "next_run": 49237167731,
+    "next_run_failure": "lease unavailable; exit75; actual refresh steps skipped",
+    "later_source_freshness_not_inferred": true
+  },
+  "limitations": [
+    "No current SSH disk/container inventory.",
+    "No new hosted business writes or broker tests.",
+    "No full BE pytest or full browser E2E executed by this audit.",
+    "Local selected FE tests are jsdom/Node; standard browser provisioning was blocked by Chromium CDN403.",
+    "Author-recorded historical benchmarks are not new hosted measurements.",
+    "Source and acceptance timestamps differ and must not be combined into a fabricated single runtime snapshot.",
+    "Repository work-package references do not establish live TaskStore assignments or dispatch."
+  ],
+  "source_wiring_findings": [
+    {
+      "id": "P3_DAY_N_WRITER",
+      "finding": "Production CycleOwners startup does not inject tool_experience_writer; method returns None.",
+      "source_and_served_equal": true
+    },
+    {
+      "id": "AGORA_DEFAULT_SOURCE_DECLARATION",
+      "finding": "Agora default baseline is in platform_sources, while controller loader reads personas/data/items. Dedicated platform source loader has no found production caller. Adapter and distillation path exist; alternate live configuration is not established.",
+      "source_and_served_equal": true
+    },
+    {
+      "id": "PERSONA_DAY_WEEKEND",
+      "finding": "cycle_day uses calendar today/yesterday; weekday cron and Sunday manual probes disagree."
+    }
+  ]
+}

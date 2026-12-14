@@ -1,0 +1,251 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV-4",
+  "development_for": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "independent_review": {
+    "status": "pending"
+  },
+  "register_class": "RC3",
+  "work_package": "WP3.2",
+  "base_commit": "dcd25a504c90372c16cc1104e791ba244e60c5df",
+  "baseline_merges": {
+    "8909": "dcd25a504c90372c16cc1104e791ba244e60c5df",
+    "8904": "4c35015f79d9811d308c6d6cb27f4aa0b69d7905",
+    "8906": "06b44783bd38aeea2c1f19c806c1dee0e35baa46"
+  },
+  "tested_commit": "291ed163287d802bd2bcdabb03bc5ad78da068b3",
+  "scope": [
+    "docs/operations/storage-manifest.json",
+    "scripts/test_verify_telemetry_14d_keep_set.py",
+    "scripts/verify_telemetry_14d_keep_set.py",
+    "services/telemetry/heartbeat_retention.py",
+    "services/telemetry/test_heartbeat_retention.py",
+    "docs/deployment/evidence/TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202-DEV-4/evidence.json"
+  ],
+  "environment": "Isolated postgres:16-alpine via scripts.disposable_container.postgres_container with repository migrations, separate databases per scale, TELEMETRY_TEST_PG_DSN unset. No hosted connection or data changes.",
+  "reproduction": {
+    "commit": "dcd25a504c90372c16cc1104e791ba244e60c5df",
+    "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q -s --runxfail --tb=short services/telemetry/test_heartbeat_retention.py::test_14d_wide_anchor_storage_budget",
+    "exit_code": 1,
+    "failed": 4,
+    "seconds": 38.81,
+    "reason": "All four total size assertions exceeded 24,000,000 bytes. The original text PK alone used 17,760,256 bytes at 56,100 rows.",
+    "bytes": {
+      "54644": {
+        "initial": {
+          "heap": 14647296,
+          "table_bytes": 14680064,
+          "pk": 16310272,
+          "event_idx": 4349952,
+          "indexes": 20660224,
+          "total": 35340288
+        },
+        "updated": {
+          "heap": 14704640,
+          "table_bytes": 14737408,
+          "pk": 16310272,
+          "event_idx": 4366336,
+          "indexes": 20676608,
+          "total": 35414016
+        }
+      },
+      "56100": {
+        "initial": {
+          "heap": 15122432,
+          "table_bytes": 15155200,
+          "pk": 17760256,
+          "event_idx": 4431872,
+          "indexes": 22192128,
+          "total": 37347328
+        },
+        "updated": {
+          "heap": 15179776,
+          "table_bytes": 15212544,
+          "pk": 17760256,
+          "event_idx": 4440064,
+          "indexes": 22200320,
+          "total": 37412864
+        }
+      }
+    }
+  },
+  "measurement": {
+    "max_rows": 56100,
+    "max_bytes": 24000000,
+    "metric": "pg_total_relation_size('public.telemetry_retention_14d_anchors')",
+    "components": "heap is pg_relation_size. table_bytes is pg_table_size including auxiliary storage. pk and event_idx are pg_total_relation_size on each index. Their sum equals pg_indexes_size. The table plus indexes equals the total.",
+    "method": "Unchanged #8909 inputs, width and ID assertions. Production sync across 172 bindings, then 86 later reports of existing valuations. The capacity test now fails directly on excess. Measure before any truncation or rebuild.",
+    "after": {
+      "54644": {
+        "initial": {
+          "heap": 14909440,
+          "table_bytes": 14942208,
+          "pk": 1720320,
+          "event_idx": 4341760,
+          "indexes": 6062080,
+          "total": 21004288
+        },
+        "initial_ids": 53956,
+        "key_width_histogram": {
+          "68": 342,
+          "84": 342,
+          "110": 2,
+          "112": 536,
+          "113": 4832,
+          "114": 48275,
+          "126": 2,
+          "154": 3,
+          "155": 28,
+          "156": 282
+        },
+        "updated": {
+          "heap": 14950400,
+          "table_bytes": 14983168,
+          "pk": 1720320,
+          "event_idx": 4374528,
+          "indexes": 6094848,
+          "total": 21078016
+        },
+        "updated_ids": 54042,
+        "bucket_lookups": [
+          435,
+          5
+        ],
+        "audit": {
+          "anchor_rows": 54644,
+          "stored_ids": 54042,
+          "sync_errors": 0,
+          "coverage_errors": 0,
+          "source_rows": 54042,
+          "legacy_ids": 54042,
+          "missing": 0,
+          "extra": 0
+        }
+      },
+      "56100": {
+        "initial": {
+          "heap": 15360000,
+          "table_bytes": 15392768,
+          "pk": 1769472,
+          "event_idx": 4440064,
+          "indexes": 6209536,
+          "total": 21602304
+        },
+        "initial_ids": 55412,
+        "key_width_histogram": {
+          "68": 342,
+          "84": 342,
+          "110": 2,
+          "112": 555,
+          "113": 5011,
+          "114": 49524,
+          "126": 2,
+          "154": 4,
+          "155": 29,
+          "156": 289
+        },
+        "updated": {
+          "heap": 15392768,
+          "table_bytes": 15425536,
+          "pk": 1769472,
+          "event_idx": 4448256,
+          "indexes": 6217728,
+          "total": 21643264
+        },
+        "updated_ids": 55498,
+        "bucket_lookups": [
+          435,
+          5
+        ],
+        "audit": {
+          "anchor_rows": 56100,
+          "stored_ids": 55498,
+          "sync_errors": 0,
+          "coverage_errors": 0,
+          "source_rows": 55498,
+          "legacy_ids": 55498,
+          "missing": 0,
+          "extra": 0
+        }
+      }
+    },
+    "repeatability": "Focused capacity run with --runxfail passed all four in 36.05s. The earlier regression on b3d9983d12 measured 20,733,952 and 20,783,104 bytes at 54,644 rows and the same totals as the final regression at 56,100. Physical page allocations vary."
+  },
+  "identity_and_integrity": [
+    "All eight rules still group by the original values. The heap retains rule_name and the whole JSON array text. A generated signed 32-bit MD5 prefix locates a bucket. Both text fields must match to reuse a slot. The state lock serializes allocation above the bucket maximum, with row_number separating simultaneous arrivals. The conflict guard checks the full identity again and a skipped write aborts the transaction.",
+    "The digest includes the physical cursor pair and all prior canonical fields. The independent audit reads the same cursor but computes legacy winners from events in its own repeatable-read snapshot. Both wide updates match the pre-change SQL reference and the standalone audit.",
+    "The oldest_per_binding keys for binding-20732 and binding-51978 share prefix 31322d32. With chunk sizes 1 and 2, both survive, an earlier report replaces only the second, and pages of one retain both. Slot tampering fails the audit and triggers a verified rebuild.",
+    "The old text PK, conflict and seek paths and redundant rule lists are removed. Only the isolated upgrade test constructs the old key. Reclaim and rebuild_runtime_summaries_from_db already call resolve_protected_telemetry_anchor_event_ids. Their shared-path regression and projection comparisons run unchanged."
+  ],
+  "plans": {
+    "method": "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on prepared production integrity pages after updates, 15 s statement timeout. Both force_generic_plan and force_custom_plan. The short-key case also retains six executions at each offset in both modes.",
+    "wide_pages_per_mode": {
+      "54644": [
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        4644
+      ],
+      "56100": [
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        5000,
+        1100
+      ]
+    },
+    "observed": "46 wide plans. Each reads exactly one PK page range with zero rows filtered. Both key_hash and collision_slot are index bounds on continuation. Each anchor probes telemetry_events_pkey once by event_id with one result and no filtered rows. Ordered winners, count and both digest halves match after truncation and rebuild.",
+    "upsert": "In a rolled-back transaction at each size, replay 86 reports and add one new binding. Two anchor PK scans bounded by key_hash, 435 exact-key lookups and 5 high-water lookups. No full anchor scan."
+  },
+  "recovery": "In an isolated six-event fixture with legacy PK, an exception after ALTER restored the original state and rows. Retrying invalidated readiness and advanced the epoch. A partial rebuild stopped at sequence 2. A trigger injected a missing winner at sequence 6, verification failed and rolled back to 4. No event was deleted at either stop. After removing the trigger, retry verified and pruned four rows, retaining e1 and e6.",
+  "runtime_budget": {
+    "cadence": "Existing HeartbeatRetentionJob every 300 s. Up to 20 sync chunks of 5,000 rows, 20 shared recheck/window batches of 5,000 and integrity pages of 5,000. Statement timeout 15 s. Rebuild includes a final integrity walk before readiness.",
+    "scale": "At most 56,100 anchors and 24,000,000 bytes including indexes in the specified model. One existing checkpoint row (~32 KB estimate, zero new rows/day). No new relation, job or index.",
+    "growth": "Estimated <= 10 new keys and <= 4.5 KB/day at 22-98 non-dedicated events/day. Existing groups add no rows, distinct permanent PnL observations each add one. This estimate depends on event mix, key size and update churn.",
+    "cleanup": "Replace superseded winners, vacuum obsolete versions. Transactional cache conversion invalidates state before bounded source replay. Missing, stale or corrupt caches rebuild. The disposable fixture removes its container and volume."
+  },
+  "validation": [
+    {
+      "command": "timeout 540 .venv-pantheon/bin/python -m pytest -q -s -rsx --tb=short services/telemetry/test_heartbeat_retention.py scripts/test_verify_telemetry_14d_keep_set.py scripts/test_telemetry_heartbeat_reclaim.py services/telemetry/test_runtime_summary_*.py",
+      "exit_code": 0,
+      "result": "309 passed, 1 skipped, 114 subtests passed in 253.22s (0:04:13)"
+    },
+    {
+      "command": "PANTHEON_RUN_PERSIST_COST_BENCHMARK=1 timeout 120 .venv-pantheon/bin/python -m pytest -q --tb=short services/telemetry/test_runtime_summary_persist_cost.py -k test_ac5_local_measurement_4mb_store_cpu_and_write_bytes_before_and_after",
+      "exit_code": 0,
+      "result": "1 passed, 6 deselected in 26.03s. This is the sole opt-in skip in the combined suite."
+    },
+    {
+      "command": "timeout 75 .venv-pantheon/bin/python scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "394 entries, 0 failures. Parsed comparison with origin/dev found only the two telemetry anchor definitions changed, preserving #8906."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q -rs --tb=short scripts/test_check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "11 passed in 6.63s"
+    }
+  ],
+  "original_task_handoff": {
+    "location": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC8 and AC9, then AC10 after the actual candidate switch. Return reviewed head, evidence blob and merge SHA through the coordinator.",
+    "hosted_evidence_collected": false,
+    "remaining": "Parent retains candidate and deployment. Re-measure the actual relation and each index. Require a fresh 24h window with zero 14-day statement timeout cancellations, zero eligible >14d backlog and unchanged legacy winners over remaining rows. Record both strict and excluded-tail outcomes. Offline results do not satisfy AC10."
+  },
+  "residual_findings": []
+}
