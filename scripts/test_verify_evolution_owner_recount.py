@@ -222,6 +222,7 @@ def _positive_snapshot() -> Dict[str, Any]:
         "name": "Auto Retrain 1",
         "status": "under_review",
         "origin": "auto_qualified",
+        "created_at": EVAL_AT_STR,
         "source_decision_ids": ["dec-qual-1"],
         "qualification": {"decision_id": "dec-qual-1"},
     }
@@ -231,6 +232,7 @@ def _positive_snapshot() -> Dict[str, Any]:
         "name": "Manual Direction 2",
         "status": "draft",
         "origin": "manual",
+        "created_at": DEC_CREATED_STR,
         "source_decision_ids": ["dec-approved-8"],
     }
 
@@ -1172,3 +1174,315 @@ def test_http_cli_is_get_only_never_leaks_secrets_and_writes_no_files(
     assert "ACCEPTANCE_VIEWER_CLIENT_SECRET" not in verifier_source
     assert "dev-login" not in verifier_source
     assert not hasattr(verifier, "_resolve_bff_auth_token")
+
+
+# ---------------------------------------------------------------------------
+# 9. Review-round-2 negative & provenance checks (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def _build_4page_programs_via_router_slice() -> List[Dict[str, Any]]:
+    from services.control_plane.bff.evolution.router import _default_page_slice
+
+    programs = [
+        {
+            "program_id": "prog-auto-1",
+            "tenant_id": TENANT,
+            "name": "Auto Retrain 1",
+            "status": "under_review",
+            "origin": "auto_qualified",
+            "created_at": EVAL_AT_STR,
+            "source_decision_ids": ["dec-qual-1"],
+            "qualification": {"decision_id": "dec-qual-1"},
+        },
+        {
+            "program_id": "prog-bad-2",
+            "tenant_id": TENANT,
+            "name": "Bad Followup Link 2",
+            "status": "draft",
+            "origin": "manual",
+            "created_at": DEC_CREATED_STR,
+            "source_decision_ids": ["dec-followup-3"],
+        },
+        {
+            "program_id": "prog-manual-3",
+            "tenant_id": TENANT,
+            "name": "Manual 3",
+            "status": "draft",
+            "origin": "manual",
+            "created_at": DEC_CREATED_STR,
+            "source_decision_ids": ["dec-approved-8"],
+        },
+        {
+            "program_id": "prog-manual-4",
+            "tenant_id": TENANT,
+            "name": "Manual 4",
+            "status": "draft",
+            "origin": "manual",
+            "created_at": DEC_CREATED_STR,
+            "source_decision_ids": ["dec-approved-8"],
+        },
+    ]
+    pages: List[Dict[str, Any]] = []
+    token: Optional[str] = None
+    while True:
+        chunk, next_tok = _default_page_slice(programs, token, 1)
+        pages.append(
+            {
+                "items": chunk,
+                "page_info": {"next_page_token": next_tok},
+                "meta": {"snapshot_at": NOW_STR, "surfaces": {"evolution_programs": {"status": "ok"}}},
+            }
+        )
+        if next_tok is None:
+            break
+        token = next_tok
+    return pages
+
+
+def test_detects_skipped_page_in_offset_token_pagination_without_total(tmp_path: Path) -> None:
+    pages = _build_4page_programs_via_router_slice()
+    assert len(pages) == 4
+    assert [p["page_info"]["next_page_token"] for p in pages] == ["1", "2", "3", None]
+
+    # Full 4 pages fail on forbidden link (exit 1)
+    snap_full = _positive_snapshot()
+    del snap_full["owner_programs"]
+    snap_full["bff_programs_pages"] = copy.deepcopy(pages)
+    res_full = verifier.verify_snapshot(snap_full)
+    assert res_full["passed"] is False
+    assert "forbidden_program_link:incident_followup_required:1" in res_full["failures"]
+
+    # Delete page 1 (tokens remain "1", "3", None without total) -> must fail closed via offset gap!
+    snap_skip_p1 = _positive_snapshot()
+    del snap_skip_p1["owner_programs"]
+    snap_skip_p1["bff_programs_pages"] = [
+        copy.deepcopy(pages[0]),
+        copy.deepcopy(pages[2]),
+        copy.deepcopy(pages[3]),
+    ]
+    res_skip_p1 = verifier.verify_snapshot(snap_skip_p1)
+    assert res_skip_p1["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_1_offset_gap:expected=2!=actual=3" in res_skip_p1["failures"]
+
+    snap_file = tmp_path / "skip_p1.json"
+    snap_file.write_text(json.dumps(snap_skip_p1), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert json.loads(proc.stdout)["passed"] is False
+
+    # Delete page 0 (tokens remain "2", "3", None) -> fails on page 0 offset gap
+    snap_skip_p0 = _positive_snapshot()
+    del snap_skip_p0["owner_programs"]
+    snap_skip_p0["bff_programs_pages"] = [
+        copy.deepcopy(pages[1]),
+        copy.deepcopy(pages[2]),
+        copy.deepcopy(pages[3]),
+    ]
+    res_skip_p0 = verifier.verify_snapshot(snap_skip_p0)
+    assert res_skip_p0["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_0_offset_gap:expected=1!=actual=2" in res_skip_p0["failures"]
+
+    # Non-offset opaque token fails closed
+    snap_opaque = _positive_snapshot()
+    del snap_opaque["owner_programs"]
+    snap_opaque["bff_programs_pages"][0]["page_info"]["next_page_token"] = "opaque-abc"
+    res_opaque = verifier.verify_snapshot(snap_opaque)
+    assert res_opaque["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_0_non_offset_next_page_token:opaque-abc" in res_opaque["failures"]
+
+    # Postmortem drafts skipped middle page (with total tampered to match collected length) fails offset gap
+    snap_pm_gap = _positive_snapshot()
+    del snap_pm_gap["owner_postmortem_drafts_pages"]
+    snap_pm_gap["postmortem_drafts_pages"] = [
+        {
+            "data": [{"postmortem_id": "pm-draft-1", "tenant_id": TENANT, "status": "draft"}],
+            "page_info": {"total": 2, "page_size": 1, "next_page_token": "2"},
+            "meta": {"snapshot_at": NOW_STR, "surfaces": {"postmortems": {"status": "ok"}}},
+        },
+        {
+            "data": [{"postmortem_id": "pm-draft-3", "tenant_id": TENANT, "status": "draft"}],
+            "page_info": {"total": 2, "page_size": 1, "next_page_token": None},
+            "meta": {"snapshot_at": NOW_STR, "surfaces": {"postmortems": {"status": "ok"}}},
+        },
+    ]
+    snap_pm_gap["bff_journal"]["data"]["auto_proposal_counts"]["postmortem_draft"] = 2
+    res_pm_gap = verifier.verify_snapshot(snap_pm_gap)
+    assert res_pm_gap["passed"] is False
+    assert "pagination_incomplete:postmortem_drafts:page_0_offset_gap:expected=1!=actual=2" in res_pm_gap["failures"]
+
+
+def test_detects_per_source_timestamp_drift_invalid_timestamps_program_future_and_zero_proposed() -> None:
+    # 2a: BFF-only created_at after evaluated_at (01:59:30Z > 01:59:00Z, <= 02:00:00Z) while owner stays 01:55:00Z
+    snap_bff_newer = _positive_snapshot()
+    snap_bff_newer["bff_decisions_pages"][0]["items"][0]["created_at"] = "2026-12-14T01:59:30Z"
+    res_bff_newer = verifier.verify_snapshot(snap_bff_newer)
+    assert res_bff_newer["passed"] is False
+    assert "owner_bff_mismatch:decisions:field_differs:dec-qual-1" in res_bff_newer["failures"]
+    assert "window_drift:decision_newer_than_qualification_report:dec-qual-1" in res_bff_newer["failures"]
+
+    # 2b: Both owner and BFF decision created_at set to "invalid"
+    snap_invalid_dec = _positive_snapshot()
+    snap_invalid_dec["owner_decisions"][0]["created_at"] = "invalid"
+    snap_invalid_dec["bff_decisions_pages"][0]["items"][0]["created_at"] = "invalid"
+    res_invalid_dec = verifier.verify_snapshot(snap_invalid_dec)
+    assert res_invalid_dec["passed"] is False
+    assert "window_drift:owner_decision_invalid_created_at:dec-qual-1" in res_invalid_dec["failures"]
+    assert "window_drift:bff_decision_invalid_created_at:dec-qual-1" in res_invalid_dec["failures"]
+
+    # 2c: Both owner and BFF program created_at in the future (2026-12-15T02:00:00Z > 2026-12-14T02:00:00Z)
+    snap_future_prog = _positive_snapshot()
+    snap_future_prog["owner_programs"][0]["created_at"] = "2026-12-15T02:00:00Z"
+    snap_future_prog["bff_programs_pages"][0]["items"][0]["created_at"] = "2026-12-15T02:00:00Z"
+    res_future_prog = verifier.verify_snapshot(snap_future_prog)
+    assert res_future_prog["passed"] is False
+    assert "window_drift:owner_program_created_after_observation_window:prog-auto-1" in res_future_prog["failures"]
+    assert "window_drift:bff_program_created_after_observation_window:prog-auto-1" in res_future_prog["failures"]
+
+    # Invalid program created_at also fails closed
+    snap_invalid_prog = _positive_snapshot()
+    snap_invalid_prog["owner_programs"][0]["created_at"] = "not-a-timestamp"
+    snap_invalid_prog["bff_programs_pages"][0]["items"][0]["created_at"] = "not-a-timestamp"
+    res_invalid_prog = verifier.verify_snapshot(snap_invalid_prog)
+    assert res_invalid_prog["passed"] is False
+    assert "window_drift:owner_program_invalid_created_at:prog-auto-1" in res_invalid_prog["failures"]
+    assert "window_drift:bff_program_invalid_created_at:prog-auto-1" in res_invalid_prog["failures"]
+
+    # 2d: All decisions approved + journal proposal counts zeroed + excluded_infrastructure=0 + stale report evaluated=6
+    snap_stale_all_approved = _positive_snapshot()
+    for dec in snap_stale_all_approved["owner_decisions"]:
+        dec["decision_state"] = "approved"
+        dec["status"] = "approved"
+    for page in snap_stale_all_approved["bff_decisions_pages"]:
+        for dec in page["items"]:
+            dec["decision_state"] = "approved"
+            dec["status"] = "approved"
+    snap_stale_all_approved["bff_journal"]["data"]["auto_proposal_counts"] = {
+        "threshold": 0,
+        "incident_followup": 0,
+        "incident_severity": 0,
+        "other": 0,
+        "infrastructure": 0,
+        "postmortem_draft": 3,
+        "total": 0,
+    }
+    for page in snap_stale_all_approved["owner_qualification_pages"]:
+        page["excluded_infrastructure"] = 0
+    for page in snap_stale_all_approved["bff_qualification_pages"]:
+        page["data"]["excluded_infrastructure"] = 0
+    res_stale = verifier.verify_snapshot(snap_stale_all_approved)
+    assert res_stale["passed"] is False
+    assert "empty_sample:proposed_decisions_empty" in res_stale["failures"]
+    assert any(
+        f.startswith("window_drift:qualification_row_decision_not_proposed:")
+        for f in res_stale["failures"]
+    )
+
+
+def test_detects_missing_bff_qualification_missing_excluded_infra_and_missing_incidents() -> None:
+    # 3a: Removing bff_qualification_pages / bff_decisions_pages / bff_programs_pages fails closed
+    for key, expected_failure in (
+        ("bff_qualification_pages", "missing_source:bff_qualification"),
+        ("bff_decisions_pages", "missing_source:bff_decisions"),
+        ("bff_programs_pages", "missing_source:bff_programs"),
+    ):
+        snap_missing = _positive_snapshot()
+        del snap_missing[key]
+        res_missing = verifier.verify_snapshot(snap_missing)
+        assert res_missing["passed"] is False
+        assert expected_failure in res_missing["failures"]
+
+    # 3b: Removing excluded_infrastructure from both qualification reports fails closed
+    snap_no_excl = _positive_snapshot()
+    for page in snap_no_excl["owner_qualification_pages"]:
+        page.pop("excluded_infrastructure", None)
+    for page in snap_no_excl["bff_qualification_pages"]:
+        page["data"].pop("excluded_infrastructure", None)
+    res_no_excl = verifier.verify_snapshot(snap_no_excl)
+    assert res_no_excl["passed"] is False
+    assert "malformed_source:owner_qualification:missing_or_invalid_excluded_infrastructure" in res_no_excl["failures"]
+    assert "malformed_source:bff_qualification:missing_or_invalid_excluded_infrastructure" in res_no_excl["failures"]
+    assert any(
+        f.startswith("qualification_summary_mismatch:excluded_infrastructure:")
+        for f in res_no_excl["failures"]
+    )
+
+    # 3c: Deleting incidents completely with matching fallback journal counts (infra=1, followup=2) fails identically to {}
+    snap_del_inc = _positive_snapshot()
+    del snap_del_inc["incidents"]
+    snap_del_inc["bff_journal"]["data"]["auto_proposal_counts"]["infrastructure"] = 1
+    snap_del_inc["bff_journal"]["data"]["auto_proposal_counts"]["incident_followup"] = 2
+    res_del_inc = verifier.verify_snapshot(snap_del_inc)
+    assert res_del_inc["passed"] is False
+    assert "unresolved_incident_classification:inc-infra-99" in res_del_inc["failures"]
+
+    snap_empty_inc = _positive_snapshot()
+    snap_empty_inc["incidents"] = {}
+    snap_empty_inc["bff_journal"]["data"]["auto_proposal_counts"]["infrastructure"] = 1
+    snap_empty_inc["bff_journal"]["data"]["auto_proposal_counts"]["incident_followup"] = 2
+    res_empty_inc = verifier.verify_snapshot(snap_empty_inc)
+    assert res_empty_inc["passed"] is False
+    assert "unresolved_incident_classification:inc-infra-99" in res_empty_inc["failures"]
+
+
+def test_detects_qualification_row_tenant_conflict_and_bff_only_unverifiable_tenant() -> None:
+    # 4a: Both qualification reports page 1 row 0 carry tenant_id="other-tenant"
+    snap_qrow_tenant = _positive_snapshot()
+    snap_qrow_tenant["owner_qualification_pages"][1]["items"][0]["tenant_id"] = "other-tenant"
+    snap_qrow_tenant["bff_qualification_pages"][1]["data"]["items"][0]["tenant_id"] = "other-tenant"
+    res_qrow = verifier.verify_snapshot(snap_qrow_tenant)
+    assert res_qrow["passed"] is False
+    assert "tenant_mismatch:owner_qualification_row:dec-severity-4:other-tenant!=tenant-recount-a" in res_qrow["failures"]
+    assert "tenant_mismatch:bff_qualification_row:dec-severity-4:other-tenant!=tenant-recount-a" in res_qrow["failures"]
+
+    # 4b: BFF-only mode with tenant_id stripped from all decisions/programs and no page tenant fails closed
+    snap_bff_only_no_tenant = _positive_snapshot()
+    for owner_key in (
+        "owner_decisions",
+        "owner_qualification_pages",
+        "owner_programs",
+        "owner_postmortem_drafts_pages",
+    ):
+        del snap_bff_only_no_tenant[owner_key]
+    for page in snap_bff_only_no_tenant["bff_decisions_pages"]:
+        for item in page["items"]:
+            item.pop("tenant_id", None)
+    for page in snap_bff_only_no_tenant["bff_programs_pages"]:
+        for item in page["items"]:
+            item.pop("tenant_id", None)
+    res_unverifiable = verifier.verify_snapshot(snap_bff_only_no_tenant)
+    assert res_unverifiable["passed"] is False
+    assert any(f.startswith("tenant_unverifiable:bff_decision:") for f in res_unverifiable["failures"])
+    assert any(f.startswith("tenant_unverifiable:bff_program:") for f in res_unverifiable["failures"])
+
+    # Positive companion 1: BFF-only passes when every BFF decisions/programs page carries meta.tenant_id == TENANT
+    snap_bff_only_page_tenant = copy.deepcopy(snap_bff_only_no_tenant)
+    for page in snap_bff_only_page_tenant["bff_decisions_pages"]:
+        page["meta"]["tenant_id"] = TENANT
+    for page in snap_bff_only_page_tenant["bff_programs_pages"]:
+        page["meta"]["tenant_id"] = TENANT
+    res_bff_page_tenant = verifier.verify_snapshot(snap_bff_only_page_tenant)
+    assert res_bff_page_tenant["passed"] is True, res_bff_page_tenant["failures"]
+
+    # Positive companion 2: Owner+BFF passes when BFF items omit tenant_id while owner items verify TENANT
+    snap_owner_traces_bff = _positive_snapshot()
+    for page in snap_owner_traces_bff["bff_decisions_pages"]:
+        for item in page["items"]:
+            item.pop("tenant_id", None)
+    for page in snap_owner_traces_bff["bff_programs_pages"]:
+        for item in page["items"]:
+            item.pop("tenant_id", None)
+    res_owner_traces = verifier.verify_snapshot(snap_owner_traces_bff)
+    assert res_owner_traces["passed"] is True, res_owner_traces["failures"]
