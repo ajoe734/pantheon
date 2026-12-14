@@ -218,3 +218,188 @@ class Check:
                 for key in (*fields, "task_id", "updated_at", "tenant_id"):
                     self.compare(row.get(key), owner.get(key), f"{loc}.runs[{i}].{key}")
                 self.compare(row["id"], owner.get("id") or owner["run_id"], f"{loc}.runs[{i}].id")
+
+    def alpha(self, snapshot, runs):
+        entries = self.read(snapshot["entries"], "entries", {})
+        self.counts["entries"] = len(entries)
+        index_by(entries, "strategy_spec_id", "entries")
+        # The board reads exactly the first tenant-stamped /runs?limit=200
+        # page. Legacy unstamped runs still belong in research drilldowns.
+        stamped = sorted((r for r in runs if "tenant_id" in r),
+                         key=lambda r: (r["created_at"], r["run_id"]), reverse=True)
+        passed = {r["run_id"] for r in stamped[:200] if r["status"].lower() == "completed"
+                  and gate_passed(r.get("metadata") or {})}
+        expected = {}
+        for i, entry in enumerate(entries):
+            loc = f"entries[{i}]"
+            require(entry["tenant_id"] == self.tenant, loc + ".tenant")
+            identifier(entry["strategy_id"], loc + ".strategy_id")
+            cid = identifier(entry["admission_id"] or entry.get("id") or entry["strategy_spec_id"], loc)
+            require(cid not in expected, loc + ".duplicate")
+            for prefix in ("experiment", "authority"):
+                if entry[prefix + "_task_id"] is not None:
+                    identifier(entry[prefix + "_task_id"], loc + ".task_id")
+                ids = entry[prefix + "_run_ids"]
+                if ids is not None:
+                    require(isinstance(ids, list) and len({identifier(r, loc) for r in ids}) == len(ids),
+                            loc + ".run_ids")
+            status = entry["admission_status"]
+            require(entry["status"] == identifier(status, loc + ".status"), loc + ".status")
+            lane = "scaffolded"
+            if (entry["queue_status"] or "").strip().lower() == "completed":
+                # No inferred links via strategy, spec text or authority_run_ids.
+                promoted = gate_passed(entry) or passed.intersection(entry["experiment_run_ids"] or [])
+                lane = "replicated" if promoted else "document_checked"
+            expected[cid] = (lane, entry)
+        replicated = sum(lane == "replicated" for lane, _ in expected.values())
+        self.counts.update(alpha_runs_used=min(200, len(stamped)), expected_replicated=replicated)
+        if not replicated:
+            self.failures.append("alpha.empty_sample")
+
+        pages = rows(snapshot["alpha_pages"], "alpha_pages")
+        require(pages, "alpha_pages.empty")
+        size = number(pages[0]["request"]["page_size"], "alpha.page_size")
+        require(1 <= size <= 100, "alpha.page_size")
+        lanes = ("discovered", "scaffolded", "replicated")
+        for i, capture in enumerate(pages):
+            loc = f"alpha_pages[{i}]"
+            body = self.read(capture, loc, {"page": i + 1, "page_size": size},
+                             "alpha_factory", "alpha_factory_runs")
+            meta = body["meta"]
+            require(meta["filters"]["lane"] is None, loc + ".lane_filter")
+            surface = meta["surfaces"]["alpha_factory_runs"]
+            self.compare(surface["runs_used"], min(len(stamped), 200), loc + ".runs_used")
+            self.compare(surface.get("truncated", False), len(stamped) > 200, loc + ".truncated")
+            data = body["data"]
+            for key in ("snapshotAt", "snapshot_at"):
+                self.compare(data[key], meta["snapshot_at"], loc + "." + key)
+            self.compare(data["counts"]["passes"], {"status": "ok", "value": replicated}, loc + ".passes")
+            board = {lane: rows(data[lane], loc + "." + lane) for lane in (*lanes, "document_checked")}
+            columns = index_by(data["lanes"], "id", loc + ".lanes")
+            self.compare(list(columns), list(lanes), loc + ".lanes")
+            for lane in lanes:
+                self.compare(columns[lane]["items"], board[lane], loc + ".lanes." + lane)
+            if i == 0:
+                baseline = board
+                self.counts.update(alpha_pages=len(pages), replicated=len(board["replicated"]),
+                                   replicated_lane=len(columns["replicated"]["items"]))
+                self.cards(board, expected)
+                flat = [item for lane in lanes for item in board[lane]]
+                self.compare(len(pages), max(1, (len(flat) + size - 1) // size), "alpha.page_count")
+            else:
+                self.compare(board, baseline, loc + ".board_changed")
+            end = (i + 1) * size
+            self.compare(body["page_info"], {"page": i + 1, "page_size": size, "total": len(flat),
+                                             "next_page_token": str(i + 2) if end < len(flat) else None},
+                         loc + ".page_info")
+            for payload in (body, data):
+                self.compare(payload["items"], flat[i * size:end], loc + ".items")
+
+    def cards(self, board, expected):
+        seen = set()
+        for lane, items in board.items():
+            for i, card in enumerate(items):
+                loc = f"alpha.{lane}[{i}]"
+                self.compare(card["lane"], lane, loc + ".lane")
+                cid = identifier(card["id"], loc + ".id")
+                # These other board entities are not replication records.
+                kind = card.get("kind")
+                if ((lane == "discovered" and kind in ("research_demand", "hypothesis_card"))
+                        or (lane == "scaffolded" and kind == "template_search")):
+                    require(not any(k in card for k in ("admission_id", "strategy_id", "strategy_spec_id",
+                                                         "queue_status", "gate")), loc + ".kind")
+                    continue
+                require(kind is None and cid not in seen, loc + ".kind_or_duplicate")
+                seen.add(cid)
+                if cid not in expected:
+                    self.failures.append(loc + ".no_entry")
+                    continue
+                expected_lane, entry = expected[cid]
+                self.compare(lane, expected_lane, loc + ".classification")
+                for key in ("admission_id", "tenant_id", "strategy_id", "strategy_spec_id", "status",
+                            "admission_status", "queue_status", "experiment_task_id", "experiment_run_ids",
+                            "authority_task_id", "authority_run_ids", "approval_decision_id"):
+                    self.compare(card[key], entry[key], loc + "." + key)
+                for key in ("strategy_id", "strategy_spec_id", "approval_decision_id", "experiment_task_id",
+                            "experiment_run_ids", "authority_run_ids"):
+                    self.compare(card["lineage"][key], entry[key], loc + ".lineage." + key)
+                gate = {"passed": True, "source": "owner_run_gate"} if lane == "replicated" else None
+                self.compare(card.get("gate"), gate, loc + ".gate")
+        self.counts["admission_cards"] = len(seen)
+        for i, cid in enumerate(expected):
+            if cid not in seen:
+                self.failures.append(f"entries[{i}].missing_card")
+
+    def verify(self, snapshot):
+        tasks = index_by(self.read(snapshot["tasks"], "tasks", {}), "task_id", "tasks")
+        self.counts["owner_tasks"] = len(tasks)
+        for i, task in enumerate(tasks.values()):
+            require(isinstance(task["constraints"], dict) and
+                    (task.get("tenant_id") or task["constraints"].get("tenant_id")) == self.tenant,
+                    f"tasks[{i}].tenant")
+            identifier(task["status"], f"tasks[{i}].status")
+            timestamp(task["created_at"], f"tasks[{i}].created_at")
+        runs = self.read(snapshot["runs"], "runs", {})
+        index_by(runs, "run_id", "runs")
+        self.counts["owner_runs"] = len(runs)
+        grouped = defaultdict(list)
+        for i, run in enumerate(runs):
+            require(run["task_id"] in tasks, f"runs[{i}].unknown_task")
+            identifier(run["status"], f"runs[{i}].status")
+            timestamp(run["created_at"], f"runs[{i}].created_at")
+            grouped[run["task_id"]].append(run)
+        for group in grouped.values():
+            group.sort(key=lambda r: (r["created_at"], r.get("updated_at") or "", r["run_id"]))
+        personas = {}
+        if "personas" in snapshot:
+            records = index_by(self.read(snapshot["personas"], "personas", {}), "persona_id", "personas")
+            for pid, row in records.items():
+                require(row["data_scope"] in ("regular", "test", "unknown")
+                        and type(row["release_probe"]) is bool, "personas.classification")
+                personas[pid] = row["data_scope"] == "test" or row["release_probe"]
+        self.research(snapshot, tasks, grouped, personas)
+        self.alpha(snapshot, runs)
+
+
+def gate_passed(record):
+    gate = record.get("replication_gate")
+    if gate is None:
+        return False
+    require(isinstance(gate, dict) and type(gate.get("passed")) is bool, "replication_gate.passed")
+    return gate["passed"]
+
+
+def verify_snapshot(snapshot, tenant_id):
+    check = Check(tenant_id)
+    try:
+        check.verify(snapshot)
+    except Invalid as exc:
+        check.failures.append(str(exc))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+        check.failures.append("missing_or_malformed_field")
+    return {"passed": not check.failures, "counts": check.counts, "failures": check.failures}
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), "duplicate_json_key")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--tenant-id", required=True)
+    args = parser.parse_args()
+    try:
+        with args.snapshot.open(encoding="utf-8") as stream:
+            snapshot = json.load(stream, object_pairs_hook=unique_object, parse_constant=lambda _: float("nan"))
+        report = verify_snapshot(snapshot, args.tenant_id)
+    except (OSError, ValueError, RecursionError):
+        report = {"passed": False, "counts": {}, "failures": ["invalid_snapshot"]}
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
