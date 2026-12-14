@@ -6,7 +6,7 @@
   "delivery_state": "in_review",
   "hosted_proof": "pending_deploy_and_coordinator_probe",
   "hosted_proof_note": "Delivery is in review only (not merged, deployed, or accepted). Coordinator runs scripts/probe_gate_market_fundamentals.py post-deploy on hosted to capture held (2/60) and served (post-backfill) receipts.",
-  "base_dev_sha": "79a427dad1173c6c066e3f94889df9c1f8825ae0",
+  "base_dev_sha": "06b44783bd38aeea2c1f19c806c1dee0e35baa46",
   "code_commit_sha": "b3bd909534de7db8013d7731e1442da2bb5ad2bb",
   "prior_prs": [
     {
@@ -72,7 +72,7 @@
   },
   "review_reopen_fixes_r6": {
     "reopened_head_sha": "f48eff37417a21d591368173dbbeafb7dbc2a922",
-    "ac2_ac6_lag_and_event_time_visibility": "Updated services/research/template_demand_search.py (_effective_fundamental_input_lag, _series_has_visible_pre_is_observation, _attach_market_fundamentals) to derive lag from declared non-daily-price market inputs with canonical catalogue floor validation, enforce non-empty stored available_time + event_time parsing, and reuse factor_rule._latest_visible_versions + factor_rule._filter_point_in_time_series instead of reimplementing row lag, sorting, or deduplication; synced branch with origin/dev (79a427dad1).",
+    "ac2_ac6_lag_and_event_time_visibility": "Updated services/research/template_demand_search.py (_effective_fundamental_input_lag, _series_has_visible_pre_is_observation, _attach_market_fundamentals) to derive lag from declared non-daily-price market inputs with canonical catalogue floor validation, enforce non-empty stored available_time + event_time parsing, and reuse factor_rule._latest_visible_versions + factor_rule._filter_point_in_time_series instead of reimplementing row lag, sorting, or deduplication; synced branch with origin/dev (06b44783bd; code validated on b3bd909534 with zero overlap from PR #8906).",
     "regression_tests": "Expanded services/research/tests/test_gate_market_fundamentals.py to 30 passed tests (including strict lag/event_time/catalogue floor and zero pre-IS visible observation regressions)."
   },
   "amendment_check": {
