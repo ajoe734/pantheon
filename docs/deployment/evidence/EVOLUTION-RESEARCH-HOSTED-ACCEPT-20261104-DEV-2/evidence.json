@@ -9,10 +9,10 @@
   "rejoin": "Parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 can run scripts/verify_evolution_owner_recount.py (read-only GET mode or captured snapshot mode) alongside acceptance/probes/mgmt-evolution-pages-readable and scripts/run_evolution_program_simulation.py when executing hosted acceptance.",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "base_sha": "dcd25a504c90372c16cc1104e791ba244e60c5df",
+  "base_sha": "c4a24512fde57b9518bb05be71162309e9db6987",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "6499e962187aee9d497fa28709b39ed2852e1fe8",
-    "scripts/test_verify_evolution_owner_recount.py": "07ac37cbc916589b0bb9d34bee6b64f861f7e1b0"
+    "scripts/verify_evolution_owner_recount.py": "b714d3ce5829f93fe5baeb84d08954fafd61acb2",
+    "scripts/test_verify_evolution_owner_recount.py": "111cab893639c98d4ed8c4a803e680b0cbd74bc5"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -34,7 +34,8 @@
     "Round 5 Findings 1-4: Verify traceability of every program-linked decision ID (never declare zero linkage on untraceable/malformed links); align persona classification metadata priority, dataScope, test flags, duplicate equivalence, and HTTP/snapshot null/foreign-tenant handling; enforce page-by-page explicit total/next_page_token/nextPageToken/has_more/hasMore consistency while keeping valid no-total formats; require meta.snapshot_at on BFF snapshot-contract surfaces and validate per-page observation timestamps.",
     "Round 6 Findings 1-5: Validate explicit tenants on all embedded source sub-objects inside bff_journal.data.items and meta.surfaces; enforce page-by-page qualification envelope/data consistency, limit/offset/total/truncated/has_more/next_page_token/next_offset signals while keeping normal offset pagination; inspect program.qualification.metric_name, criteria, and drafted/qualified decision linkage consistency; report zero_forbidden_links_verified=false and null linked counts whenever any linkage source is missing, incomplete, mismatched, or unverifiable; guard non-Mapping entries inside qualification criteria lists with structured malformed_qualification_row failures.",
     "Round 7 Findings 1-5: Reject duplicate program_id across pages in _dedup_programs while preserving legal decision deduplication; unify explicit tenant (including meta.surfaces.* and program.qualification) and observation-window timestamp checks across all linkage sources and force zero_forbidden_links_verified=false with null linked counts whenever tenant or window validation is unverifiable; require source_decision_ids and qualification.decision_id provenance on origin=auto_qualified programs (preserving legal manual programs) and reject missing/unknown decision status; validate string types before set membership on criteria[*].result to avoid TypeError; emit only allowlisted validated count fields in bff_reported/reported_summary and sanitize failure formatting so extra/sensitive fields are never echoed.",
-    "Round 8 Findings 1-5: Replace arbitrary qualification failure_reason echoing with fixed error codes (failure_reason_present / malformed_failure_reason) and sanitize status tokens in failures; unify _resolve_decision_status and _decision_status across verification, deduplication, and counting while enforcing EvolutionDecisionState allowlist and rejecting blank status fields; collect explicit row-level observation timestamps across decision, program, qualification, postmortem, and journal items while preserving legal timestamp-less rows; inspect all metric aliases (metric_name, metricName, metric) without or-shadowing and reject conflicting aliases; reject incomplete personas pagination (has_more/hasMore/next_offset/offset/inconsistent_total) and reject empty, incomplete, or omitted qualification.criteria on auto_qualified programs."
+    "Round 8 Findings 1-5: Replace arbitrary qualification failure_reason echoing with fixed error codes (failure_reason_present / malformed_failure_reason) and sanitize status tokens in failures; unify _resolve_decision_status and _decision_status across verification, deduplication, and counting while enforcing EvolutionDecisionState allowlist and rejecting blank status fields; collect explicit row-level observation timestamps across decision, program, qualification, postmortem, and journal items while preserving legal timestamp-less rows; inspect all metric aliases (metric_name, metricName, metric) without or-shadowing and reject conflicting aliases; reject incomplete personas pagination (has_more/hasMore/next_offset/offset/inconsistent_total) and reject empty, incomplete, or omitted qualification.criteria on auto_qualified programs.",
+    "Round 9 Findings 1-4: Extract and cross-check real_threshold_signal.criteria[0].observed metric aliases against qualification outer fields, raw decision metrics, and program.qualification metrics (recording denied incident metrics in linkage checks and marking contradictions unverifiable); validate next_offset/nextOffset continuation signals across envelope, page_info, and meta (including owner {items, next_offset} envelopes) and fail closed on unfetched continuations; paginate BFF Evolution Journal reads in HTTP mode, validate Journal page completeness separately from global auto_proposal_counts, and collect explicit observation timestamps across all Journal pages and embedded item sub-objects; replace arbitrary token, raw dict offset, and lowercased metric echoing in CLI/HTTP diagnostics with fixed diagnostic codes or validated integers."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -45,13 +46,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 47,
+      "passed": 51,
       "failed": 0,
       "skipped": 0,
-      "seconds": 18.52,
-      "junit_sha256": "7e3177645b230f38bee8f8b1584bcab87192a1fe5e5a1fef7cb9182564eb2d2e",
+      "seconds": 21.74,
+      "junit_sha256": "a0b23b563dbfd241dd8e4cc6c870505a855dec7c16634e11e35c7e519b21fa6d",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 47
+        "scripts.test_verify_evolution_owner_recount": 51
       }
     },
     {
@@ -60,8 +61,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 58.27,
-      "junit_sha256": "8e6ad4c5c0144aa9f1f9efeb5d65be5f04fb0c46d6cf7cc8211c84f6301df381",
+      "seconds": 59.07,
+      "junit_sha256": "5afb0861d64df8c0826f4de2b2cbc004cc613941e8ef216b75aac84a04852e87",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -69,18 +70,16 @@
       }
     },
     {
-      "command": "CLI check against isolated positive snapshot and round-8 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); all round-8 HTTP cases covered by pytest",
+      "command": "CLI check against isolated positive snapshot and round-9 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); all round-9 HTTP cases covered by pytest",
       "positive_exit": 0,
       "positive_passed": true,
       "negative_cases_exit_1": [
-        "r8_f1_str: qualification_report_failed:bff_qualification:failure_reason_present (no Bearer/token echoed)",
-        "r8_f1_obj: qualification_report_failed:bff_qualification:malformed_failure_reason (no authorization/token echoed)",
-        "r8_f2_blank: malformed_status blank_status with proposed_count=8, zero_forbidden_links_verified=False, linked_counts=None",
-        "r8_f2_typo: malformed_status invalid_status for proposd (value not echoed), zero_forbidden_links_verified=False, linked_counts=None",
-        "r8_f3_prog_meta_dec_meta_qual_meta: window_drift:snapshot_skew_exceeded, zero_forbidden_links_verified=False, linked_counts=None",
-        "r8_f4_metric_shadow: forbidden_program_link:severity1_incident_count:1 + conflicting_metric, zero_forbidden_links_verified=False, linked_counts=None",
-        "r8_f5_personas_has_more: pagination_incomplete:personas:has_more_true + unresolved_persona_classification:p",
-        "r8_f5_empty_prog_criteria: malformed_program_link:incomplete_qualification_criteria, zero_forbidden_links_verified=False, linked_counts=None"
+        "r9_f1_qual_sev: qualification_row_mismatch:owner_qualification:dec-qual-1:real_threshold_signal_metric_mismatch + denied_metric_passed_threshold_signal + forbidden_program_link:severity1_incident_count:2, zero_forbidden_links_verified=False",
+        "r9_f1_prog_fol: program_qualification_mismatch:owner:prog-auto-1:criteria_observed_metric_mismatch + denied_metric_passed_threshold_signal + forbidden_program_link:incident_followup_required:1, zero_forbidden_links_verified=False",
+        "r9_f2_next_offset: pagination_incomplete:bff_programs:page_1_next_offset_unfetched, zero_forbidden_links_verified=False",
+        "r9_f3_journal_trunc: pagination_incomplete:bff_journal:truncated_flag",
+        "r9_f3_journal_stale: window_drift:snapshot_skew_exceeded:86460.0s>300s, zero_forbidden_links_verified=False",
+        "r9_f4_marker_tok: pagination_incomplete:bff_programs:page_0_non_offset_next_page_token (no Bearer/REVIEW_MARKER echoed in stdout/stderr), zero_forbidden_links_verified=False"
       ]
     }
   ],

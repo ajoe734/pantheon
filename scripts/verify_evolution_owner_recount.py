@@ -93,6 +93,19 @@ MAX_INCIDENT_CLASS_READS = 100
 DEFAULT_MAX_WINDOW_SKEW_SECONDS = 300
 DEFAULT_PAGE_SIZE = 200
 DEFAULT_MAX_PAGES = 100
+JOURNAL_ITEM_SUB_KEYS: Tuple[str, ...] = (
+    "decision",
+    "record",
+    "mutation_review",
+    "mutationReview",
+    "postmortem",
+    "freeze_order",
+    "freezeOrder",
+    "rollback",
+    "discovery",
+    "target",
+    "provenance",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +242,45 @@ def _extract_explicit_metrics(
     if len({v for _, v in found}) > 1:
         errs.append(f"conflicting_metric:{prefix}")
     return found, errs
+
+
+def _extract_real_threshold_signal_metrics(
+    criteria: Any,
+    *,
+    prefix: str,
+) -> Tuple[List[str], List[str], bool]:
+    """Extract explicit metric_name aliases from real_threshold_signal.observed."""
+    if not isinstance(criteria, list):
+        return [], [], False
+    metrics: List[str] = []
+    errs: List[str] = []
+    rts_passed = False
+    for entry in criteria:
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("criterion") or "").strip() != "real_threshold_signal":
+            continue
+        raw_res = entry.get("result")
+        if isinstance(raw_res, str) and raw_res.strip().lower() == "passed":
+            rts_passed = True
+        if "observed" in entry and entry.get("observed") is not None:
+            obs = entry.get("observed")
+            if not isinstance(obs, Mapping):
+                errs.append(f"malformed_metric:{prefix}:real_threshold_signal_observed_not_object")
+                continue
+            found_m, m_errs = _extract_explicit_metrics(
+                obs, prefix=f"{prefix}:real_threshold_signal.observed"
+            )
+            errs.extend(m_errs)
+            for _, val in found_m:
+                metrics.append(val)
+    unique_metrics = sorted(set(metrics))
+    if len(unique_metrics) > 1 and not any(
+        err.startswith(f"conflicting_metric:{prefix}:real_threshold_signal.observed")
+        for err in errs
+    ):
+        errs.append(f"conflicting_metric:{prefix}:real_threshold_signal.observed")
+    return unique_metrics, errs, rts_passed
 
 
 def _collect_meta_observation_timestamps(
@@ -815,13 +867,18 @@ def _program_equivalence_key(program: Mapping[str, Any]) -> Tuple[Any, ...]:
         if raw_qc is None:
             qual_criteria = ()
         elif isinstance(raw_qc, list) and all(isinstance(c, Mapping) for c in raw_qc):
-            qual_criteria = tuple(
-                (
-                    str(c.get("criterion") or "").strip(),
-                    str(c.get("result") or "").strip().lower(),
-                )
-                for c in raw_qc
-            )
+            crit_sig: List[Tuple[Any, ...]] = []
+            for c in raw_qc:
+                c_name = str(c.get("criterion") or "").strip()
+                c_res = str(c.get("result") or "").strip().lower()
+                if c_name == "real_threshold_signal":
+                    rts_m, rts_errs, _ = _extract_real_threshold_signal_metrics(
+                        [c], prefix="program_eq"
+                    )
+                    crit_sig.append((c_name, c_res, tuple(rts_m), bool(rts_errs)))
+                else:
+                    crit_sig.append((c_name, c_res))
+            qual_criteria = tuple(crit_sig)
         else:
             qual_criteria = ("INVALID", type(raw_qc).__name__, repr(raw_qc))
     else:
@@ -930,9 +987,13 @@ def _validate_page_offset_and_size(
     explicit_offset = page_offset if page_offset is not None else pinfo_offset
     has_valid_explicit_offset = False
     if explicit_offset is not None:
-        if not _is_int(explicit_offset) or explicit_offset != expected_offset:
+        if not _is_int(explicit_offset) or explicit_offset < 0:
             failures.append(
-                f"pagination_incomplete:{source_name}:page_{idx}_unexpected_offset:{explicit_offset}!={expected_offset}"
+                f"pagination_incomplete:{source_name}:page_{idx}_unexpected_offset:invalid_offset"
+            )
+        elif explicit_offset != expected_offset:
+            failures.append(
+                f"pagination_incomplete:{source_name}:page_{idx}_unexpected_offset:{int(explicit_offset)}!={expected_offset}"
             )
         elif not offset_conflict:
             has_valid_explicit_offset = True
@@ -991,29 +1052,39 @@ def _validate_page_request_meta(
             if req_tok is not None and (not isinstance(req_tok, str) or req_tok.strip() != ""):
                 pos_ok = False
                 failures.append(
-                    f"pagination_incomplete:{source_name}:page_0_nonzero_request_token:{req_tok}"
+                    f"pagination_incomplete:{source_name}:page_0_nonzero_request_token"
                 )
         else:
             if not isinstance(req_tok, str) or not req_tok.strip() or req_tok.strip() != (expected_request_token or ""):
                 pos_ok = False
                 failures.append(
-                    f"pagination_incomplete:{source_name}:page_{idx}_request_token_mismatch:got={req_tok}!=expected={expected_request_token}"
+                    f"pagination_incomplete:{source_name}:page_{idx}_request_token_mismatch"
                 )
             else:
                 tok_off = _parse_offset_token(req_tok.strip())
-                if tok_off is None or tok_off != expected_offset:
+                if tok_off is None:
                     pos_ok = False
                     failures.append(
-                        f"pagination_incomplete:{source_name}:page_{idx}_request_token_offset_mismatch:tok={req_tok}!=offset={expected_offset}"
+                        f"pagination_incomplete:{source_name}:page_{idx}_request_token_offset_mismatch:non_offset"
+                    )
+                elif tok_off != expected_offset:
+                    pos_ok = False
+                    failures.append(
+                        f"pagination_incomplete:{source_name}:page_{idx}_request_token_offset_mismatch:tok={tok_off}!=offset={expected_offset}"
                     )
 
     if "offset" in req and req.get("offset") is not None:
         has_pos = True
         req_off = req.get("offset")
-        if not _is_int(req_off) or req_off != expected_offset:
+        if not _is_int(req_off) or req_off < 0:
             pos_ok = False
             failures.append(
-                f"pagination_incomplete:{source_name}:page_{idx}_request_offset_mismatch:got={req_off}!=expected={expected_offset}"
+                f"pagination_incomplete:{source_name}:page_{idx}_request_offset_mismatch:invalid_offset"
+            )
+        elif req_off != expected_offset:
+            pos_ok = False
+            failures.append(
+                f"pagination_incomplete:{source_name}:page_{idx}_request_offset_mismatch:got={int(req_off)}!=expected={expected_offset}"
             )
 
     return has_pos and pos_ok, observed_request_page_size
@@ -1045,7 +1116,7 @@ def _advance_offset_token_page(
             next_offset = _parse_offset_token(token_str)
             if next_offset is None:
                 failures.append(
-                    f"pagination_incomplete:{source_name}:page_{idx}_non_offset_next_page_token:{token_str}"
+                    f"pagination_incomplete:{source_name}:page_{idx}_non_offset_next_page_token"
                 )
             else:
                 computed_end = expected_offset + raw_items_len
@@ -1091,12 +1162,15 @@ def _validate_page_envelope_signals(
     invalid_total_prefix: str,
     enforce_has_more_token: bool,
     failures: List[str],
+    expected_next_offset: Optional[int] = None,
+    extra_containers: Sequence[Mapping[str, Any]] = (),
 ) -> Tuple[Optional[int], bool, str, bool]:
-    """Validate truncated, total, next_page_token/nextPageToken, and has_more/hasMore across page, page_info, and meta."""
+    """Validate truncated, total, next_page_token, has_more, and next_offset across page, page_info, and meta."""
     meta_map: Mapping[str, Any] = meta if isinstance(meta, Mapping) else {}
-    containers = (page, pinfo, meta_map)
+    total_containers = (page, pinfo, meta_map)
+    signal_containers: Tuple[Mapping[str, Any], ...] = (*total_containers, *extra_containers)
 
-    for container in containers:
+    for container in signal_containers:
         if "truncated" in container and container.get("truncated") is not None:
             t_flag = container.get("truncated")
             if not isinstance(t_flag, bool):
@@ -1106,7 +1180,7 @@ def _validate_page_envelope_signals(
 
     page_totals: List[int] = []
     total_invalid = False
-    for container in containers:
+    for container in total_containers:
         if "total" in container and container.get("total") is not None:
             t_val = container.get("total")
             if not _is_int(t_val) or t_val < 0:
@@ -1128,7 +1202,7 @@ def _validate_page_envelope_signals(
             failures.append(f"window_drift:{source_name}:total_changed_across_pages")
 
     norm_tokens: List[str] = []
-    for container in containers:
+    for container in signal_containers:
         for tok_key in ("next_page_token", "nextPageToken"):
             if tok_key in container:
                 raw_tok = container.get(tok_key)
@@ -1143,7 +1217,7 @@ def _validate_page_envelope_signals(
     token_str = next((t for t in norm_tokens if t), "")
 
     has_more_vals: List[bool] = []
-    for container in containers:
+    for container in signal_containers:
         for hm_key in ("has_more", "hasMore"):
             if hm_key in container and container.get(hm_key) is not None:
                 hm_val = container.get(hm_key)
@@ -1161,6 +1235,44 @@ def _validate_page_envelope_signals(
             failures.append(f"pagination_incomplete:{source_name}:page_{idx}_has_more_without_next_token")
         if hm_bool is False and token_str:
             failures.append(f"malformed_source:{source_name}:page_{idx}_has_more_false_with_next_token")
+
+    norm_next_offsets: List[Optional[int]] = []
+    for container in signal_containers:
+        for no_key in ("next_offset", "nextOffset"):
+            if no_key in container:
+                no_val = container.get(no_key)
+                if no_val is None:
+                    norm_next_offsets.append(None)
+                elif not _is_int(no_val) or no_val < 0:
+                    failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_{no_key}")
+                else:
+                    norm_next_offsets.append(int(no_val))
+    if len(set(norm_next_offsets)) > 1:
+        failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_next_offset")
+    next_offset_val = next((v for v in norm_next_offsets if v is not None), None)
+    if next_offset_val is not None:
+        if not has_more_pages:
+            failures.append(f"pagination_incomplete:{source_name}:page_{idx}_next_offset_unfetched")
+        elif expected_next_offset is not None and next_offset_val != expected_next_offset:
+            failures.append(
+                f"pagination_incomplete:{source_name}:page_{idx}_unexpected_next_offset:{next_offset_val}!={expected_next_offset}"
+            )
+        if has_more_vals and has_more_vals[0] is False:
+            failures.append(f"malformed_source:{source_name}:page_{idx}_has_more_false_with_next_offset")
+        if token_str:
+            tok_off = _parse_offset_token(token_str)
+            if tok_off is not None and tok_off != next_offset_val:
+                failures.append(
+                    f"malformed_source:{source_name}:page_{idx}_next_offset_conflicts_with_next_token"
+                )
+        elif norm_tokens:
+            failures.append(
+                f"malformed_source:{source_name}:page_{idx}_next_offset_conflicts_with_terminal_token"
+            )
+        if reported_total is not None and expected_next_offset is not None and expected_next_offset >= reported_total:
+            failures.append(f"pagination_incomplete:{source_name}:page_{idx}_next_offset_contradicts_total")
+    elif norm_next_offsets and token_str:
+        failures.append(f"malformed_source:{source_name}:page_{idx}_next_offset_conflicts_with_next_token")
 
     return reported_total, page_has_valid_total, token_str, total_invalid
 
@@ -1207,6 +1319,8 @@ def _collect_token_pages(
             page_tenants=page_tenants,
         )
         meta = page.get("meta")
+        if "meta" in page and meta is not None and not isinstance(meta, Mapping):
+            failures.append(f"malformed_source:{source_name}:page_{idx}_meta_not_object")
         if require_snapshot_at and (not isinstance(meta, Mapping) or meta.get("snapshot_at") in (None, "")):
             failures.append(f"window_drift:missing_snapshot_at:{source_name}[{idx}]")
         ts_start = len(snapshot_timestamps)
@@ -1272,6 +1386,7 @@ def _collect_token_pages(
             invalid_total_prefix="pagination_incomplete",
             enforce_has_more_token=require_pagination_proof,
             failures=failures,
+            expected_next_offset=expected_offset + len(raw_items),
         )
         if not page_has_valid_total:
             all_pages_have_total = False
@@ -1618,25 +1733,54 @@ def _collect_qualification_pages(
                 failures.append(f"malformed_source:{source_name}:page_{idx}_has_more_false_with_next_token")
             if has_more_pages:
                 tok_off = _parse_offset_token(token_str)
-                if tok_off is None or tok_off != offset_val + len(raw_items):
+                if tok_off is None:
                     failures.append(
-                        f"pagination_incomplete:{source_name}:page_{idx}_unexpected_next_page_token:{token_str}"
+                        f"pagination_incomplete:{source_name}:page_{idx}_unexpected_next_page_token:non_offset"
+                    )
+                elif tok_off != offset_val + len(raw_items):
+                    failures.append(
+                        f"pagination_incomplete:{source_name}:page_{idx}_unexpected_next_page_token:{tok_off}!={offset_val + len(raw_items)}"
                     )
         elif norm_tokens and has_more_pages:
             failures.append(f"pagination_incomplete:{source_name}:extra_pages_after_terminal_token")
 
+        norm_next_offsets: List[Optional[int]] = []
         for container in signal_containers:
             for no_key in ("next_offset", "nextOffset"):
-                if no_key in container and container.get(no_key) is not None:
+                if no_key in container:
                     no_val = container.get(no_key)
-                    if not _is_int(no_val) or no_val < 0:
+                    if no_val is None:
+                        norm_next_offsets.append(None)
+                    elif not _is_int(no_val) or no_val < 0:
                         failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_next_offset")
-                    elif not has_more_pages or not more_by_total:
-                        failures.append(f"pagination_incomplete:{source_name}:page_{idx}_next_offset_unfetched")
-                    elif int(no_val) != offset_val + len(raw_items):
-                        failures.append(
-                            f"pagination_incomplete:{source_name}:page_{idx}_unexpected_next_offset:{no_val}"
-                        )
+                    else:
+                        norm_next_offsets.append(int(no_val))
+        if len(set(norm_next_offsets)) > 1:
+            failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_next_offset")
+        no_int = next((v for v in norm_next_offsets if v is not None), None)
+        if no_int is not None:
+            if not has_more_pages or not more_by_total:
+                failures.append(f"pagination_incomplete:{source_name}:page_{idx}_next_offset_unfetched")
+            elif no_int != offset_val + len(raw_items):
+                failures.append(
+                    f"pagination_incomplete:{source_name}:page_{idx}_unexpected_next_offset:{no_int}"
+                )
+            if has_more_vals and has_more_vals[0] is False:
+                failures.append(f"malformed_source:{source_name}:page_{idx}_has_more_false_with_next_offset")
+            if token_str:
+                tok_off = _parse_offset_token(token_str)
+                if tok_off is not None and tok_off != no_int:
+                    failures.append(
+                        f"malformed_source:{source_name}:page_{idx}_next_offset_conflicts_with_next_token"
+                    )
+            elif norm_tokens:
+                failures.append(
+                    f"malformed_source:{source_name}:page_{idx}_next_offset_conflicts_with_terminal_token"
+                )
+        elif norm_next_offsets and token_str:
+            failures.append(
+                f"malformed_source:{source_name}:page_{idx}_next_offset_conflicts_with_next_token"
+            )
 
         for cnt_field in ("evaluated", "qualified", "drafted", "excluded_infrastructure"):
             if cnt_field not in report or not _is_int(report.get(cnt_field)) or report[cnt_field] < 0:
@@ -1879,6 +2023,8 @@ def _collect_postmortem_drafts(
             page_tenants=page_tenants,
         )
         meta = page.get("meta")
+        if "meta" in page and meta is not None and not isinstance(meta, Mapping):
+            failures.append(f"malformed_source:{source_name}:page_{idx}_meta_not_object")
         ts_start = len(snapshot_timestamps)
         if _collect_meta_observation_timestamps(
             page,
@@ -1953,6 +2099,7 @@ def _collect_postmortem_drafts(
             invalid_total_prefix="malformed_source",
             enforce_has_more_token=True,
             failures=failures,
+            expected_next_offset=expected_offset + len(raw_items),
         )
         if total_invalid:
             return None, set(), collected_items
@@ -2012,6 +2159,286 @@ def _collect_postmortem_drafts(
         reported_total=reported_total,
         failures=failures,
     )
+
+
+def _collect_journal_pages(
+    pages: Sequence[Any],
+    *,
+    max_pages: int,
+    failures: List[str],
+    snapshot_timestamps: List[Tuple[str, Any]],
+    page_tenants: List[Tuple[str, str]],
+) -> Tuple[
+    Dict[str, Any],
+    Optional[Mapping[str, Any]],
+    Optional[Dict[str, int]],
+    List[Tuple[str, int, Mapping[str, Any]]],
+]:
+    """Validate paginated or single-page BFF Evolution Journal responses and embedded observation metadata."""
+    if not pages:
+        failures.append("missing_source:bff_journal")
+        return {}, None, None, []
+
+    first_journal_data: Dict[str, Any] = {}
+    raw_bff_auto_counts: Optional[Mapping[str, Any]] = None
+    bff_auto_counts: Optional[Dict[str, int]] = None
+    journal_items: List[Tuple[str, int, Mapping[str, Any]]] = []
+
+    seen_tokens: Set[str] = set()
+    reported_total: Optional[int] = None
+    expected_offset = 0
+    observed_page_size: Optional[int] = None
+    observed_request_page_size: Optional[int] = None
+    expected_request_token: Optional[str] = None
+    total_raw_items = 0
+    single_page = len(pages) == 1
+
+    relevant_surfaces = (
+        "evolution_decisions",
+        "postmortems",
+        "incidents",
+        "personas",
+        "management_evolution_journal",
+    )
+    unavailable_surfaces = ("evolution_decisions", "postmortems")
+
+    def _collect_journal_item_timestamps(obj: Mapping[str, Any], ts_prefix: str) -> None:
+        _collect_meta_observation_timestamps(
+            obj,
+            ts_prefix=ts_prefix,
+            unavailable_prefix="bff_journal",
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=relevant_surfaces,
+            check_unavailable_surfaces=unavailable_surfaces,
+        )
+        for sub_key in JOURNAL_ITEM_SUB_KEYS:
+            sub_obj = obj.get(sub_key)
+            if isinstance(sub_obj, Mapping):
+                _collect_meta_observation_timestamps(
+                    sub_obj,
+                    ts_prefix=f"{ts_prefix}.{sub_key}",
+                    unavailable_prefix="bff_journal",
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                    relevant_surfaces=relevant_surfaces,
+                    check_unavailable_surfaces=unavailable_surfaces,
+                )
+                if isinstance(sub_obj.get("provenance"), Mapping):
+                    _collect_meta_observation_timestamps(
+                        sub_obj["provenance"],
+                        ts_prefix=f"{ts_prefix}.{sub_key}.provenance",
+                        unavailable_prefix="bff_journal",
+                        snapshot_timestamps=snapshot_timestamps,
+                        failures=failures,
+                        relevant_surfaces=relevant_surfaces,
+                        check_unavailable_surfaces=unavailable_surfaces,
+                    )
+                if sub_key in ("mutation_review", "mutationReview") and isinstance(
+                    sub_obj.get("approval_decision"), Mapping
+                ):
+                    _collect_meta_observation_timestamps(
+                        sub_obj["approval_decision"],
+                        ts_prefix=f"{ts_prefix}.{sub_key}.approval_decision",
+                        unavailable_prefix="bff_journal",
+                        snapshot_timestamps=snapshot_timestamps,
+                        failures=failures,
+                        relevant_surfaces=relevant_surfaces,
+                        check_unavailable_surfaces=unavailable_surfaces,
+                    )
+
+    for idx, j_page in enumerate(pages):
+        page_label = "bff_journal" if single_page else f"bff_journal[{idx}]"
+        if not isinstance(j_page, Mapping):
+            failures.append(
+                "malformed_source:bff_journal:not_object"
+                if single_page
+                else f"malformed_source:bff_journal:page_{idx}_not_object"
+            )
+            return first_journal_data, raw_bff_auto_counts, bff_auto_counts, journal_items
+
+        j_meta = j_page.get("meta")
+        if "meta" in j_page and j_meta is not None and not isinstance(j_meta, Mapping):
+            failures.append(f"malformed_source:bff_journal:page_{idx}_meta_not_object")
+        if not isinstance(j_meta, Mapping) or j_meta.get("snapshot_at") in (None, ""):
+            failures.append(f"window_drift:missing_snapshot_at:{page_label}")
+
+        j_found, j_errs = _extract_explicit_tenants(
+            j_page,
+            prefix=page_label,
+            include_meta=True,
+            include_metadata=True,
+        )
+        failures.extend(j_errs)
+        for field, val in j_found:
+            page_tenants.append((f"{page_label}.{field}", val))
+        _collect_meta_observation_timestamps(
+            j_page,
+            ts_prefix=page_label,
+            unavailable_prefix="bff_journal",
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=relevant_surfaces,
+            check_unavailable_surfaces=unavailable_surfaces,
+        )
+
+        raw_jdata = j_page.get("data")
+        if not isinstance(raw_jdata, Mapping):
+            failures.append(f"malformed_source:{page_label}:missing_data")
+            return first_journal_data, raw_bff_auto_counts, bff_auto_counts, journal_items
+
+        if idx == 0:
+            first_journal_data = dict(raw_jdata)
+        _collect_meta_observation_timestamps(
+            raw_jdata,
+            ts_prefix=f"{page_label}.data",
+            unavailable_prefix="bff_journal",
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=relevant_surfaces,
+            check_unavailable_surfaces=unavailable_surfaces,
+        )
+        jd_found, jd_errs = _extract_explicit_tenants(
+            raw_jdata,
+            prefix=f"{page_label}.data",
+            include_meta=True,
+            include_metadata=True,
+        )
+        failures.extend(jd_errs)
+        for field, val in jd_found:
+            page_tenants.append((f"{page_label}.data.{field}", val))
+        if isinstance(raw_jdata.get("summary"), Mapping):
+            js_found, js_errs = _extract_explicit_tenants(
+                raw_jdata["summary"],
+                prefix=f"{page_label}.data.summary",
+                include_meta=True,
+                include_metadata=True,
+            )
+            failures.extend(js_errs)
+            for field, val in js_found:
+                page_tenants.append((f"{page_label}.data.summary.{field}", val))
+            _collect_meta_observation_timestamps(
+                raw_jdata["summary"],
+                ts_prefix=f"{page_label}.data.summary",
+                unavailable_prefix="bff_journal",
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+                relevant_surfaces=relevant_surfaces,
+                check_unavailable_surfaces=unavailable_surfaces,
+            )
+
+        raw_counts = raw_jdata.get("auto_proposal_counts")
+        if idx == 0:
+            if not isinstance(raw_counts, Mapping):
+                failures.append("malformed_source:bff_journal:missing_auto_proposal_counts")
+            else:
+                raw_bff_auto_counts = raw_counts
+                bff_auto_counts = {
+                    key: int(raw_counts[key])
+                    for key in AUTO_PROPOSAL_COUNT_KEYS
+                    if key in raw_counts and _is_int(raw_counts[key]) and raw_counts[key] >= 0
+                }
+        else:
+            if not isinstance(raw_counts, Mapping):
+                failures.append(f"malformed_source:bff_journal:page_{idx}_missing_auto_proposal_counts")
+            elif raw_bff_auto_counts is not None and not _strict_json_equal(raw_bff_auto_counts, raw_counts):
+                failures.append("window_drift:bff_journal:auto_proposal_counts_changed_across_pages")
+
+        page_info = j_page.get("page_info")
+        if page_info is None:
+            if not single_page:
+                failures.append(f"pagination_incomplete:bff_journal:page_{idx}_missing_page_info")
+            pinfo: Mapping[str, Any] = {}
+        elif not isinstance(page_info, Mapping):
+            failures.append(f"malformed_source:bff_journal:page_{idx}_page_info_not_object")
+            return first_journal_data, raw_bff_auto_counts, bff_auto_counts, journal_items
+        else:
+            pinfo = page_info
+            if "next_page_token" not in pinfo:
+                failures.append(f"pagination_incomplete:bff_journal:page_{idx}_missing_next_page_token")
+
+        page_items: List[Any] = []
+        raw_items = raw_jdata.get("items")
+        if "items" in raw_jdata and raw_items is not None:
+            if not isinstance(raw_items, list):
+                failures.append(
+                    "malformed_source:bff_journal:items_not_list"
+                    if single_page
+                    else f"malformed_source:bff_journal:page_{idx}_items_not_list"
+                )
+            else:
+                page_items = raw_items
+                for j_idx, j_item in enumerate(raw_items):
+                    if not isinstance(j_item, Mapping):
+                        failures.append(f"malformed_source:{page_label}:item_{j_idx}_not_object")
+                        continue
+                    journal_items.append((page_label, j_idx, j_item))
+                    _collect_journal_item_timestamps(j_item, f"{page_label}.data.items[{j_idx}]")
+        elif page_info is not None or not single_page:
+            failures.append(f"malformed_source:bff_journal:page_{idx}_missing_items")
+
+        total_raw_items += len(page_items)
+        has_more_pages = idx + 1 < len(pages)
+        enforce_token = (page_info is not None) or (not single_page)
+        reported_total, _, token_str, _ = _validate_page_envelope_signals(
+            page=j_page,
+            pinfo=pinfo,
+            meta=j_meta,
+            source_name="bff_journal",
+            idx=idx,
+            has_more_pages=has_more_pages,
+            reported_total=reported_total,
+            invalid_total_prefix="pagination_incomplete",
+            enforce_has_more_token=enforce_token,
+            failures=failures,
+            expected_next_offset=expected_offset + len(page_items),
+            extra_containers=(raw_jdata,),
+        )
+        observed_page_size, _ = _validate_page_offset_and_size(
+            j_page,
+            pinfo,
+            source_name="bff_journal",
+            idx=idx,
+            expected_offset=expected_offset,
+            observed_page_size=observed_page_size,
+            failures=failures,
+        )
+        _, observed_request_page_size = _validate_page_request_meta(
+            j_page,
+            source_name="bff_journal",
+            idx=idx,
+            expected_offset=expected_offset,
+            expected_request_token=expected_request_token,
+            raw_items_len=len(page_items),
+            observed_request_page_size=observed_request_page_size,
+            failures=failures,
+            allow_token=True,
+        )
+        enforce_continuity = (page_info is not None) or bool(token_str) or (not single_page)
+        expected_offset, observed_page_size, should_break = _advance_offset_token_page(
+            source_name="bff_journal",
+            idx=idx,
+            token_str=token_str,
+            raw_items_len=len(page_items),
+            expected_offset=expected_offset,
+            observed_page_size=observed_page_size,
+            has_more_pages=has_more_pages,
+            total_pages=len(pages),
+            max_pages=max_pages,
+            seen_tokens=seen_tokens,
+            failures=failures,
+            enforce_offset_continuity=enforce_continuity,
+        )
+        expected_request_token = token_str if token_str else None
+        if should_break:
+            break
+
+    if reported_total is not None and total_raw_items != reported_total:
+        failures.append(
+            f"pagination_incomplete:bff_journal:total_mismatch:{total_raw_items}!={reported_total}"
+        )
+
+    return first_journal_data, raw_bff_auto_counts, bff_auto_counts, journal_items
 
 
 def _collect_lookup_records(
@@ -2623,91 +3050,42 @@ def verify_snapshot(
         failures.append("empty_sample:qualification_report_empty")
 
     # --- 3. BFF Evolution Journal & Postmortem drafts ---
-    bff_journal = snapshot.get("bff_journal")
     journal_data: Dict[str, Any] = {}
     raw_bff_auto_counts: Optional[Mapping[str, Any]] = None
     bff_auto_counts: Optional[Dict[str, int]] = None
-    if bff_journal is None:
-        failures.append("missing_source:bff_journal")
-    elif not isinstance(bff_journal, Mapping):
-        failures.append("malformed_source:bff_journal:not_object")
-    else:
-        j_meta = bff_journal.get("meta")
-        if not isinstance(j_meta, Mapping) or j_meta.get("snapshot_at") in (None, ""):
-            failures.append("window_drift:missing_snapshot_at:bff_journal")
-        j_found, j_errs = _extract_explicit_tenants(
-            bff_journal,
-            prefix="bff_journal",
-            include_meta=True,
-            include_metadata=True,
-        )
-        failures.extend(j_errs)
-        for field, val in j_found:
-            page_tenants.append((f"bff_journal.{field}", val))
-        _collect_meta_observation_timestamps(
-            bff_journal,
-            ts_prefix="bff_journal",
-            unavailable_prefix="bff_journal",
-            snapshot_timestamps=snapshot_timestamps,
-            failures=failures,
-            relevant_surfaces=(
-                "evolution_decisions",
-                "postmortems",
-                "incidents",
-                "personas",
-                "management_evolution_journal",
-            ),
-            check_unavailable_surfaces=("evolution_decisions", "postmortems"),
-        )
-        raw_jdata = bff_journal.get("data")
-        if not isinstance(raw_jdata, Mapping):
-            failures.append("malformed_source:bff_journal:missing_data")
+    journal_items_for_tenant_check: List[Tuple[str, int, Mapping[str, Any]]] = []
+    if "bff_journal_pages" in snapshot and snapshot["bff_journal_pages"] is not None:
+        raw_j_pages = snapshot["bff_journal_pages"]
+        if not isinstance(raw_j_pages, list):
+            failures.append("malformed_source:bff_journal_pages:not_list")
         else:
-            journal_data = dict(raw_jdata)
-            _collect_meta_observation_timestamps(
+            (
                 journal_data,
-                ts_prefix="bff_journal.data",
-                unavailable_prefix="bff_journal",
-                snapshot_timestamps=snapshot_timestamps,
+                raw_bff_auto_counts,
+                bff_auto_counts,
+                journal_items_for_tenant_check,
+            ) = _collect_journal_pages(
+                raw_j_pages,
+                max_pages=max_pages,
                 failures=failures,
-                relevant_surfaces=(
-                    "evolution_decisions",
-                    "postmortems",
-                    "incidents",
-                    "personas",
-                    "management_evolution_journal",
-                ),
-                check_unavailable_surfaces=("evolution_decisions", "postmortems"),
+                snapshot_timestamps=snapshot_timestamps,
+                page_tenants=page_tenants,
             )
-            jd_found, jd_errs = _extract_explicit_tenants(
-                journal_data,
-                prefix="bff_journal.data",
-                include_meta=True,
-                include_metadata=True,
-            )
-            failures.extend(jd_errs)
-            for field, val in jd_found:
-                page_tenants.append((f"bff_journal.data.{field}", val))
-            if isinstance(journal_data.get("summary"), Mapping):
-                js_found, js_errs = _extract_explicit_tenants(
-                    journal_data["summary"],
-                    prefix="bff_journal.data.summary",
-                    include_meta=True,
-                    include_metadata=True,
-                )
-                failures.extend(js_errs)
-                for field, val in js_found:
-                    page_tenants.append((f"bff_journal.data.summary.{field}", val))
-            raw_counts = journal_data.get("auto_proposal_counts")
-            if not isinstance(raw_counts, Mapping):
-                failures.append("malformed_source:bff_journal:missing_auto_proposal_counts")
-            else:
-                raw_bff_auto_counts = raw_counts
-                bff_auto_counts = {
-                    key: int(raw_counts[key])
-                    for key in AUTO_PROPOSAL_COUNT_KEYS
-                    if key in raw_counts and _is_int(raw_counts[key]) and raw_counts[key] >= 0
-                }
+    elif "bff_journal" in snapshot and snapshot["bff_journal"] is not None:
+        (
+            journal_data,
+            raw_bff_auto_counts,
+            bff_auto_counts,
+            journal_items_for_tenant_check,
+        ) = _collect_journal_pages(
+            [snapshot["bff_journal"]],
+            max_pages=max_pages,
+            failures=failures,
+            snapshot_timestamps=snapshot_timestamps,
+            page_tenants=page_tenants,
+        )
+    else:
+        failures.append("missing_source:bff_journal")
 
     bff_pm_source = (
         snapshot["postmortem_drafts_pages"]
@@ -3192,69 +3570,40 @@ def verify_snapshot(
         for per_id, per in personas_raw_records:
             _check_record_tenants(per, label="persona", rec_id=per_id, expected=expected_tenant)
 
-        if "items" in journal_data and journal_data["items"] is not None:
-            if not isinstance(journal_data["items"], list):
-                failures.append("malformed_source:bff_journal:items_not_list")
-            else:
-                for j_idx, j_item in enumerate(journal_data["items"]):
-                    if not isinstance(j_item, Mapping):
-                        failures.append(f"malformed_source:bff_journal:item_{j_idx}_not_object")
-                        continue
-                    ji_id = (
-                        _record_id(j_item, "id", "source_id", "decision_id", "postmortem_id")
-                        or f"idx_{j_idx}"
-                    )
+        for page_label, j_idx, j_item in journal_items_for_tenant_check:
+            ji_id = (
+                _record_id(j_item, "id", "source_id", "decision_id", "postmortem_id")
+                or f"idx_{j_idx}"
+            )
+            _check_record_tenants(
+                j_item, label="bff_journal_item", rec_id=ji_id, expected=expected_tenant
+            )
+            for sub_key in JOURNAL_ITEM_SUB_KEYS:
+                sub_obj = j_item.get(sub_key)
+                if isinstance(sub_obj, Mapping):
                     _check_record_tenants(
-                        j_item, label="bff_journal_item", rec_id=ji_id, expected=expected_tenant
+                        sub_obj,
+                        label=f"bff_journal_item.{sub_key}",
+                        rec_id=ji_id,
+                        expected=expected_tenant,
                     )
-                    for sub_key in (
-                        "decision",
-                        "record",
-                        "mutation_review",
-                        "mutationReview",
-                        "postmortem",
-                        "freeze_order",
-                        "freezeOrder",
-                        "rollback",
-                        "discovery",
-                        "target",
-                        "provenance",
+                    if isinstance(sub_obj.get("provenance"), Mapping):
+                        _check_record_tenants(
+                            sub_obj["provenance"],
+                            label=f"bff_journal_item.{sub_key}.provenance",
+                            rec_id=ji_id,
+                            expected=expected_tenant,
+                        )
+                    if sub_key in ("mutation_review", "mutationReview") and isinstance(
+                        sub_obj.get("approval_decision"), Mapping
                     ):
-                        sub_obj = j_item.get(sub_key)
-                        if isinstance(sub_obj, Mapping):
-                            _check_record_tenants(
-                                sub_obj,
-                                label=f"bff_journal_item.{sub_key}",
-                                rec_id=ji_id,
-                                expected=expected_tenant,
-                            )
-                            if isinstance(sub_obj.get("provenance"), Mapping):
-                                _check_record_tenants(
-                                    sub_obj["provenance"],
-                                    label=f"bff_journal_item.{sub_key}.provenance",
-                                    rec_id=ji_id,
-                                    expected=expected_tenant,
-                                )
-                            if sub_key in ("mutation_review", "mutationReview") and isinstance(
-                                sub_obj.get("approval_decision"), Mapping
-                            ):
-                                _check_record_tenants(
-                                    sub_obj["approval_decision"],
-                                    label=f"bff_journal_item.{sub_key}.approval_decision",
-                                    rec_id=ji_id,
-                                    expected=expected_tenant,
-                                )
-    # Collect explicit observation timestamps from bff_journal.data.items and program.qualification blocks before Section 6.
-    if isinstance(journal_data.get("items"), list):
-        for j_idx, j_item in enumerate(journal_data["items"]):
-            if isinstance(j_item, Mapping):
-                _collect_meta_observation_timestamps(
-                    j_item,
-                    ts_prefix=f"bff_journal.data.items[{j_idx}]",
-                    unavailable_prefix="bff_journal",
-                    snapshot_timestamps=snapshot_timestamps,
-                    failures=failures,
-                )
+                        _check_record_tenants(
+                            sub_obj["approval_decision"],
+                            label=f"bff_journal_item.{sub_key}.approval_decision",
+                            rec_id=ji_id,
+                            expected=expected_tenant,
+                        )
+    # Collect explicit observation timestamps from program.qualification blocks before Section 6.
     for src_label, raw_prog_list in (
         ("owner", owner_programs_raw),
         ("bff", bff_programs_raw),
@@ -3600,6 +3949,10 @@ def verify_snapshot(
             for mk in METRIC_FIELD_ALIASES
             if isinstance(row.get(mk), str) and str(row.get(mk)).strip()
         }
+        rts_metrics, _, _ = _extract_real_threshold_signal_metrics(
+            criteria_list, prefix=f"qualification_row:{dec_id}"
+        )
+        row_metrics |= set(rts_metrics)
         if "incident_followup_required" in row_metrics:
             qual_metric_followup_ids.add(dec_id)
         if "severity1_incident_count" in row_metrics:
@@ -3711,22 +4064,51 @@ def verify_snapshot(
     incident_severity_ids: Set[str] = set(qual_metric_severity_ids)
 
     all_qual_rows: List[Mapping[str, Any]] = []
-    for q_rep in (owner_qual, bff_qual):
+    for src_label, q_rep, src_dec_map in (
+        ("owner_qualification", owner_qual, owner_decisions_by_id),
+        ("bff_qualification", bff_qual, bff_decisions_by_id),
+    ):
         if isinstance(q_rep, Mapping) and isinstance(q_rep.get("items"), list):
-            for q_row in q_rep["items"]:
+            for q_idx, q_row in enumerate(q_rep["items"]):
                 if isinstance(q_row, Mapping):
                     all_qual_rows.append(q_row)
                     q_did = str(q_row.get("decision_id") or "").strip()
+                    row_label_id = q_did or f"idx_{q_idx}"
+                    q_rts_metrics, q_rts_errs, q_rts_passed = _extract_real_threshold_signal_metrics(
+                        q_row.get("criteria"), prefix=f"{src_label}:{row_label_id}"
+                    )
+                    if q_rts_errs:
+                        failures.extend(q_rts_errs)
+                        has_unverifiable_qual_row = True
                     if q_did:
                         q_metrics = {
                             str(q_row.get(mk)).strip().lower()
                             for mk in METRIC_FIELD_ALIASES
                             if isinstance(q_row.get(mk), str) and str(q_row.get(mk)).strip()
                         }
-                        if "incident_followup_required" in q_metrics:
+                        all_row_metrics = q_metrics | set(q_rts_metrics)
+                        if "incident_followup_required" in all_row_metrics:
                             incident_followup_ids.add(q_did)
-                        if "severity1_incident_count" in q_metrics:
+                        if "severity1_incident_count" in all_row_metrics:
                             incident_severity_ids.add(q_did)
+                        if q_rts_metrics and q_metrics and set(q_rts_metrics) != q_metrics:
+                            failures.append(
+                                f"qualification_row_mismatch:{src_label}:{row_label_id}:real_threshold_signal_metric_mismatch"
+                            )
+                            has_unverifiable_qual_row = True
+                        dec_obj = src_dec_map.get(q_did) or decisions_by_id.get(q_did)
+                        if q_rts_metrics and dec_obj is not None:
+                            dec_metrics = _decision_metrics(dec_obj)
+                            if dec_metrics and any(m not in dec_metrics for m in q_rts_metrics):
+                                failures.append(
+                                    f"qualification_row_mismatch:{src_label}:{row_label_id}:real_threshold_signal_metric_not_in_decision"
+                                )
+                                has_unverifiable_qual_row = True
+                        if q_rts_passed and (all_row_metrics & DENIED_INCIDENT_METRICS):
+                            failures.append(
+                                f"qualification_row_mismatch:{src_label}:{row_label_id}:denied_metric_passed_threshold_signal"
+                            )
+                            has_unverifiable_qual_row = True
                         q_criteria = q_row.get("criteria")
                         if isinstance(q_criteria, list) and any(
                             isinstance(c, Mapping) and c.get("result") != "passed"
@@ -3885,10 +4267,23 @@ def verify_snapshot(
                         for q_did in sorted(qual_dec_ids or linked_ids):
                             q_row = qual_rows_by_id.get(q_did)
                             if q_row is not None:
-                                row_m = str(q_row.get("metric_name") or "").strip().lower()
-                                if row_m and row_m != q_metric:
+                                row_outer_metrics = {
+                                    str(q_row.get(mk)).strip().lower()
+                                    for mk in METRIC_FIELD_ALIASES
+                                    if isinstance(q_row.get(mk), str) and str(q_row.get(mk)).strip()
+                                }
+                                if row_outer_metrics and q_metric not in row_outer_metrics:
                                     failures.append(
-                                        f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:metric_name:{q_metric}!={row_m}"
+                                        f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:metric_name_mismatch"
+                                    )
+                                    if q_metric not in DENIED_INCIDENT_METRICS:
+                                        has_nonforbidden_metric_mismatch = True
+                                row_rts_metrics, _, _ = _extract_real_threshold_signal_metrics(
+                                    q_row.get("criteria"), prefix=f"qual_row:{q_did}"
+                                )
+                                if row_rts_metrics and q_metric not in row_rts_metrics:
+                                    failures.append(
+                                        f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:metric_vs_report_criteria"
                                     )
                                     if q_metric not in DENIED_INCIDENT_METRICS:
                                         has_nonforbidden_metric_mismatch = True
@@ -3897,7 +4292,7 @@ def verify_snapshot(
                                 dec_metrics = _decision_metrics(dec_obj)
                                 if dec_metrics and q_metric not in dec_metrics:
                                     failures.append(
-                                        f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:metric_not_in_decision:{q_metric}"
+                                        f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:metric_not_in_decision"
                                     )
                                     if q_metric not in DENIED_INCIDENT_METRICS:
                                         has_nonforbidden_metric_mismatch = True
@@ -3933,6 +4328,81 @@ def verify_snapshot(
                                     f"malformed_program_link:{src_label}:{pid}:incomplete_qualification_criteria"
                                 )
                                 has_malformed_program_link = True
+                            prog_rts_metrics, prog_rts_errs, prog_rts_passed = (
+                                _extract_real_threshold_signal_metrics(
+                                    q_crit, prefix=f"{src_label}_program:{pid}:qualification.criteria"
+                                )
+                            )
+                            if prog_rts_errs:
+                                failures.extend(prog_rts_errs)
+                                has_malformed_program_link = True
+                            for pm in prog_rts_metrics:
+                                if pm == "incident_followup_required":
+                                    for q_did in qual_metric_targets:
+                                        _record_forbidden_link(
+                                            followup_links,
+                                            followup_seen,
+                                            pid,
+                                            q_did,
+                                            "program_qualification_criteria_metric",
+                                        )
+                                elif pm == "severity1_incident_count":
+                                    for q_did in qual_metric_targets:
+                                        _record_forbidden_link(
+                                            severity_links,
+                                            severity_seen,
+                                            pid,
+                                            q_did,
+                                            "program_qualification_criteria_metric",
+                                        )
+                            if prog_rts_metrics and qual_metrics and set(prog_rts_metrics) != set(qual_metrics):
+                                failures.append(
+                                    f"program_qualification_mismatch:{src_label}:{pid}:criteria_observed_metric_mismatch"
+                                )
+                                has_program_link_contradiction = True
+                            if prog_rts_passed and (
+                                (set(qual_metrics) | set(prog_rts_metrics)) & DENIED_INCIDENT_METRICS
+                            ):
+                                failures.append(
+                                    f"program_qualification_mismatch:{src_label}:{pid}:denied_metric_passed_threshold_signal"
+                                )
+                                has_program_link_contradiction = True
+                            if prog_rts_metrics:
+                                for q_did in sorted(qual_dec_ids or linked_ids):
+                                    q_row = qual_rows_by_id.get(q_did)
+                                    if q_row is not None:
+                                        row_outer_metrics = {
+                                            str(q_row.get(mk)).strip().lower()
+                                            for mk in METRIC_FIELD_ALIASES
+                                            if isinstance(q_row.get(mk), str) and str(q_row.get(mk)).strip()
+                                        }
+                                        if row_outer_metrics and any(
+                                            pm not in row_outer_metrics for pm in prog_rts_metrics
+                                        ):
+                                            failures.append(
+                                                f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:criteria_metric_vs_report"
+                                            )
+                                            has_program_link_contradiction = True
+                                        row_rts_metrics, _, _ = _extract_real_threshold_signal_metrics(
+                                            q_row.get("criteria"), prefix=f"qual_row:{q_did}"
+                                        )
+                                        if row_rts_metrics and any(
+                                            pm not in row_rts_metrics for pm in prog_rts_metrics
+                                        ):
+                                            failures.append(
+                                                f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:criteria_metric_vs_report_criteria"
+                                            )
+                                            has_program_link_contradiction = True
+                                    dec_obj = src_decisions_by_id.get(q_did) or decisions_by_id.get(q_did)
+                                    if dec_obj is not None:
+                                        dec_metrics = _decision_metrics(dec_obj)
+                                        if dec_metrics and any(
+                                            pm not in dec_metrics for pm in prog_rts_metrics
+                                        ):
+                                            failures.append(
+                                                f"program_qualification_mismatch:{src_label}:{pid}:{q_did}:criteria_metric_not_in_decision"
+                                            )
+                                            has_program_link_contradiction = True
 
             if norm_origin == "auto_qualified":
                 if not source_dec_ids:
@@ -4294,7 +4764,9 @@ def _fetch_token_pages(
         pages.append(page_dict)
         pinfo = page_dict.get("page_info")
         next_tok = pinfo.get("next_page_token") if isinstance(pinfo, Mapping) else None
-        tok_str = str(next_tok).strip() if next_tok not in (None, "") else ""
+        if not isinstance(next_tok, str):
+            break
+        tok_str = next_tok.strip()
         if not tok_str or tok_str in seen_tokens:
             break
         seen_tokens.add(tok_str)
@@ -4416,9 +4888,14 @@ def verify_http(
             http_errors.append(f"http_read_failed:{label}:{exc}")
             return None
 
-    snapshot["bff_journal"] = _safe_call(
+    snapshot["bff_journal_pages"] = _safe_call(
         "bff_journal",
-        lambda: _req("bff", "/bff/management/evolution-journal?view=history&page_size=200"),
+        lambda: _fetch_token_pages(
+            lambda p: _req("bff", p),
+            "/bff/management/evolution-journal?view=history",
+            page_size=page_size,
+            max_pages=max_pages,
+        ),
     )
     snapshot["bff_decisions_pages"] = _safe_call(
         "bff_decisions",

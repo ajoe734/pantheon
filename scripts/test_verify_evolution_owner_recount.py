@@ -1301,7 +1301,7 @@ def test_detects_skipped_page_in_offset_token_pagination_without_total(tmp_path:
     snap_opaque["bff_programs_pages"][0]["page_info"]["next_page_token"] = "opaque-abc"
     res_opaque = verifier.verify_snapshot(snap_opaque)
     assert res_opaque["passed"] is False
-    assert "pagination_incomplete:bff_programs:page_0_non_offset_next_page_token:opaque-abc" in res_opaque["failures"]
+    assert "pagination_incomplete:bff_programs:page_0_non_offset_next_page_token" in res_opaque["failures"]
 
     # Postmortem drafts skipped middle page (with total tampered to match collected length) fails offset gap
     snap_pm_gap = _positive_snapshot()
@@ -2690,7 +2690,7 @@ def test_round6_finding3_program_qualification_metric_and_drafted_link_consisten
     # 3b: Only BFF prog-auto-1 qualification.metric_name differs (forbidden and non-forbidden) -> MUST FAIL
     for bff_metric, check_forb in (
         ("severity1_incident_count", "forbidden_program_link:severity1_incident_count:1"),
-        ("rolling_sharpe_ratio", "program_qualification_mismatch:bff:prog-auto-1:dec-qual-1:metric_name:rolling_sharpe_ratio!=rolling_drawdown_multiple"),
+        ("rolling_sharpe_ratio", "program_qualification_mismatch:bff:prog-auto-1:dec-qual-1:metric_name_mismatch"),
     ):
         snap_bff = _positive_snapshot()
         snap_bff["bff_programs_pages"][0]["items"][0]["qualification"]["metric_name"] = bff_metric
@@ -3637,3 +3637,408 @@ def test_round8_finding5_personas_incomplete_pagination_and_incomplete_program_c
     res_full = verifier.verify_snapshot(snap_full_c)
     assert res_full["passed"] is True, res_full["failures"]
     assert res_full["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 16. Review-round-9 regression checks (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_round9_finding1_real_threshold_signal_observed_metric_checked(tmp_path: Path) -> None:
+    # 1a: dec-qual-1 criteria[0].observed.metric_name set to denied incident metric in both qualification reports
+    for denied_metric, expected_forb in (
+        ("severity1_incident_count", "forbidden_program_link:severity1_incident_count:2"),
+        ("incident_followup_required", "forbidden_program_link:incident_followup_required:2"),
+    ):
+        snap_q = _positive_snapshot()
+        snap_q["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = {
+            "signal_type": "performance_degradation",
+            "metric_name": denied_metric,
+            "observed_value": 1.5,
+        }
+        snap_q["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = {
+            "signal_type": "performance_degradation",
+            "metric_name": denied_metric,
+            "observed_value": 1.5,
+        }
+
+        rc_q, out_q = _run_cli_snapshot(tmp_path, f"r9_f1_qual_{denied_metric}", snap_q)
+        assert rc_q == 1
+        assert out_q["passed"] is False
+        assert expected_forb in out_q["failures"]
+        assert (
+            "qualification_row_mismatch:owner_qualification:dec-qual-1:real_threshold_signal_metric_mismatch"
+            in out_q["failures"]
+        )
+        assert (
+            "qualification_row_mismatch:owner_qualification:dec-qual-1:denied_metric_passed_threshold_signal"
+            in out_q["failures"]
+        )
+        _assert_links_unverifiable(out_q)
+
+        http_q = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(snap_q),
+        )
+        assert http_q["passed"] is False
+        assert expected_forb in http_q["failures"]
+        _assert_links_unverifiable(http_q)
+
+    # 1b: prog-auto-1 qualification block has outer metric_name=rolling_drawdown_multiple and full _criteria()
+    # where criteria[0].observed.metric_name is set to denied incident metric in both owner & BFF programs.
+    for denied_metric, expected_forb in (
+        ("severity1_incident_count", "forbidden_program_link:severity1_incident_count:1"),
+        ("incident_followup_required", "forbidden_program_link:incident_followup_required:1"),
+    ):
+        snap_p = _positive_snapshot()
+        prog_criteria = _criteria(failing=None)
+        prog_criteria[0]["observed"] = {
+            "signal_type": "performance_degradation",
+            "metric_name": denied_metric,
+            "observed_value": 1.5,
+        }
+        for prog in (snap_p["owner_programs"][0], snap_p["bff_programs_pages"][0]["items"][0]):
+            prog["qualification"] = {
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": EVAL_AT_STR,
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": copy.deepcopy(prog_criteria),
+            }
+
+        rc_p, out_p = _run_cli_snapshot(tmp_path, f"r9_f1_prog_{denied_metric}", snap_p)
+        assert rc_p == 1
+        assert out_p["passed"] is False
+        assert expected_forb in out_p["failures"]
+        assert (
+            "program_qualification_mismatch:owner:prog-auto-1:criteria_observed_metric_mismatch"
+            in out_p["failures"]
+        )
+        assert (
+            "program_qualification_mismatch:owner:prog-auto-1:denied_metric_passed_threshold_signal"
+            in out_p["failures"]
+        )
+        _assert_links_unverifiable(out_p)
+
+        http_p = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(snap_p),
+        )
+        assert http_p["passed"] is False
+        assert expected_forb in http_p["failures"]
+        _assert_links_unverifiable(http_p)
+
+    # 1c: Non-denied contradicting observed metric in criteria[0].observed never certifies zero links
+    snap_nd = _positive_snapshot()
+    snap_nd["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = {
+        "metric_name": "rolling_sharpe_ratio"
+    }
+    snap_nd["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = {
+        "metric_name": "rolling_sharpe_ratio"
+    }
+    res_nd = verifier.verify_snapshot(snap_nd)
+    assert res_nd["passed"] is False
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:real_threshold_signal_metric_mismatch"
+        in res_nd["failures"]
+    )
+    _assert_links_unverifiable(res_nd)
+
+    # 1d: Positive companion with matching observed.metric_name in reports and program qualification passes
+    snap_ok = _positive_snapshot()
+    valid_obs = {
+        "signal_type": "performance_degradation",
+        "metric_name": "rolling_drawdown_multiple",
+        "observed_value": 1.5,
+    }
+    snap_ok["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = dict(valid_obs)
+    snap_ok["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = dict(valid_obs)
+    ok_criteria = _criteria(failing=None)
+    ok_criteria[0]["observed"] = dict(valid_obs)
+    for prog in (snap_ok["owner_programs"][0], snap_ok["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"] = {
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+            "decision_id": "dec-qual-1",
+            "target_id": "artifact-strat-01",
+            "metric_name": "rolling_drawdown_multiple",
+            "criteria": copy.deepcopy(ok_criteria),
+        }
+    rc_ok, out_ok = _run_cli_snapshot(tmp_path, "r9_f1_positive", snap_ok)
+    assert rc_ok == 0, out_ok["failures"]
+    assert out_ok["passed"] is True
+    assert out_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round9_finding2_next_offset_continuation_rejected_across_sources(tmp_path: Path) -> None:
+    # 2a: bff_programs_pages[-1].page_info.next_offset=2 alongside next_page_token=None
+    snap_bff_no = _positive_snapshot()
+    snap_bff_no["bff_programs_pages"][-1]["page_info"]["next_offset"] = 2
+
+    rc_b, out_b = _run_cli_snapshot(tmp_path, "r9_f2_bff_next_offset", snap_bff_no)
+    assert rc_b == 1
+    assert out_b["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_1_next_offset_unfetched" in out_b["failures"]
+    _assert_links_unverifiable(out_b)
+
+    http_b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_bff_no),
+    )
+    assert http_b["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_1_next_offset_unfetched" in http_b["failures"]
+    _assert_links_unverifiable(http_b)
+
+    snap_bff_only = _make_bff_only_request_snapshot(snap_bff_no)
+    rc_bo, out_bo = _run_cli_snapshot(tmp_path, "r9_f2_bff_only_next_offset", snap_bff_only)
+    assert rc_bo == 1
+    assert out_bo["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_1_next_offset_unfetched" in out_bo["failures"]
+    _assert_links_unverifiable(out_bo)
+
+    # 2b: Owner {items: rows, next_offset: len(rows)} in owner_programs and owner_decisions
+    snap_owner_p = _positive_snapshot()
+    owner_progs = snap_owner_p["owner_programs"]
+    snap_owner_p["owner_programs"] = {"items": owner_progs, "next_offset": len(owner_progs)}
+    rc_op, out_op = _run_cli_snapshot(tmp_path, "r9_f2_owner_prog_next_offset", snap_owner_p)
+    assert rc_op == 1
+    assert out_op["passed"] is False
+    assert "pagination_incomplete:owner_programs:page_0_next_offset_unfetched" in out_op["failures"]
+    _assert_links_unverifiable(out_op)
+
+    http_op = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_owner_p),
+    )
+    assert http_op["passed"] is False
+    assert "pagination_incomplete:owner_programs:page_0_next_offset_unfetched" in http_op["failures"]
+    _assert_links_unverifiable(http_op)
+
+    snap_owner_d = _positive_snapshot()
+    owner_decs = snap_owner_d["owner_decisions"]
+    snap_owner_d["owner_decisions"] = {"items": owner_decs, "next_offset": len(owner_decs)}
+    res_od = verifier.verify_snapshot(snap_owner_d)
+    assert res_od["passed"] is False
+    assert "pagination_incomplete:owner_decisions:page_0_next_offset_unfetched" in res_od["failures"]
+    _assert_links_unverifiable(res_od)
+
+    # 2c: nextOffset in meta and non-int next_offset rejected; matching non-terminal next_offset passes
+    snap_meta_no = _positive_snapshot()
+    snap_meta_no["bff_programs_pages"][-1]["meta"]["nextOffset"] = 2
+    res_mno = verifier.verify_snapshot(snap_meta_no)
+    assert res_mno["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_1_next_offset_unfetched" in res_mno["failures"]
+
+    snap_valid_no = _positive_snapshot()
+    snap_valid_no["bff_programs_pages"][0]["page_info"]["next_offset"] = 1
+    snap_valid_no["bff_programs_pages"][1]["page_info"]["next_offset"] = None
+    res_vno = verifier.verify_snapshot(snap_valid_no)
+    assert res_vno["passed"] is True, res_vno["failures"]
+
+
+def test_round9_finding3_journal_pagination_completeness_and_embedded_timestamps(
+    tmp_path: Path,
+) -> None:
+    from services.control_plane.bff.evolution.service import evolution_journal_decision_item
+
+    # 3a: bff_journal.meta.truncated = True fails closed in CLI and HTTP
+    snap_trunc = _positive_snapshot()
+    snap_trunc["bff_journal"]["meta"]["truncated"] = True
+    rc_t, out_t = _run_cli_snapshot(tmp_path, "r9_f3_journal_truncated", snap_trunc)
+    assert rc_t == 1
+    assert out_t["passed"] is False
+    assert "pagination_incomplete:bff_journal:truncated_flag" in out_t["failures"]
+
+    http_t = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_trunc),
+    )
+    assert http_t["passed"] is False
+    assert "pagination_incomplete:bff_journal:truncated_flag" in http_t["failures"]
+
+    # 3b: Embedded stale timestamp inside bff_journal item.decision.meta.snapshot_at fails closed
+    snap_stale_item = _positive_snapshot()
+    stale_item = evolution_journal_decision_item(dict(snap_stale_item["owner_decisions"][-1]))
+    assert stale_item is not None
+    stale_item["decision"]["meta"] = {"snapshot_at": "2026-12-13T01:59:00Z"}
+    snap_stale_item["bff_journal"]["data"]["items"] = [stale_item]
+
+    rc_si, out_si = _run_cli_snapshot(tmp_path, "r9_f3_journal_item_stale_ts", snap_stale_item)
+    assert rc_si == 1
+    assert out_si["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out_si["failures"])
+    _assert_links_unverifiable(out_si)
+
+    http_si = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_stale_item),
+    )
+    assert http_si["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_si["failures"])
+    _assert_links_unverifiable(http_si)
+
+    # 3c: Multi-page HTTP Journal reads all pages and inspects page 2 items (while keeping history total=5 separate from global auto_proposal_counts.total=7)
+    base_snap = _positive_snapshot()
+    live_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    j_items = []
+    for d in base_snap["owner_decisions"][:5]:
+        it = evolution_journal_decision_item(dict(d))
+        assert it is not None
+        j_items.append(it)
+    journal_pages = [
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(j_items[:4]),
+                "summary": {"decision_count": 8},
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": "4", "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(j_items[4:]),
+                "summary": {"decision_count": 8},
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": None, "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+    ]
+    for jp in journal_pages:
+        jp["meta"]["snapshot_at"] = live_now
+
+    recorded_journal_paths: List[str] = []
+    base_req = _make_live_http_requester(base_snap)
+
+    def _multipage_journal_requester(kind: str, path: str) -> Any:
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if kind == "bff" and parsed.path == "/bff/management/evolution-journal":
+            recorded_journal_paths.append(path)
+            idx = 1 if qs.get("page_token") == ["4"] else 0
+            return copy.deepcopy(journal_pages[idx])
+        return base_req(kind, path)
+
+    http_mp_ok = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_multipage_journal_requester,
+    )
+    assert http_mp_ok["passed"] is True, http_mp_ok["failures"]
+    assert len(recorded_journal_paths) == 2
+    assert any("page_token=4" in p for p in recorded_journal_paths)
+
+    # Tamper page 2 decision.meta.snapshot_at -> HTTP catches drift on page 2
+    journal_pages[1]["data"]["items"][0]["decision"]["meta"] = {"snapshot_at": "2026-12-13T01:59:00Z"}
+    http_mp_stale = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_multipage_journal_requester,
+    )
+    assert http_mp_stale["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_mp_stale["failures"])
+    _assert_links_unverifiable(http_mp_stale)
+
+
+def test_round9_finding4_cli_never_echoes_synthetic_markers_in_tokens_metrics_or_offsets(
+    tmp_path: Path,
+) -> None:
+    marker = "Bearer REVIEW_MARKER_R9_SECRET"
+    cases: List[Tuple[str, Any, str]] = []
+
+    # Case 1: invalid next_page_token carrying synthetic Bearer marker
+    snap_tok = _positive_snapshot()
+    snap_tok["bff_programs_pages"][0]["page_info"]["next_page_token"] = marker
+    cases.append(("r9_f4_bad_tok", snap_tok, "pagination_incomplete:bff_programs:page_0_non_offset_next_page_token"))
+
+    # Case 2: invalid _request.page_token and _request.offset dict carrying synthetic marker
+    snap_req = _make_bff_only_request_snapshot(_positive_snapshot())
+    snap_req["bff_programs_pages"][0]["_request"]["page_token"] = marker
+    snap_req["bff_programs_pages"][1]["_request"]["offset"] = {"authorization": marker}
+    cases.append(("r9_f4_bad_req", snap_req, "pagination_incomplete:bff_programs:page_0_nonzero_request_token"))
+
+    # Case 3: raw dict offset on page_info carrying synthetic marker
+    snap_off = _positive_snapshot()
+    snap_off["bff_programs_pages"][0]["page_info"]["offset"] = {"authorization": marker}
+    cases.append(("r9_f4_dict_off", snap_off, "pagination_incomplete:bff_programs:page_0_unexpected_offset:invalid_offset"))
+
+    # Case 4: synthetic marker in prog-auto-1 qualification.metric_name (even lowercased)
+    snap_met = _positive_snapshot()
+    for prog in (snap_met["owner_programs"][0], snap_met["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"]["metric_name"] = marker
+    cases.append(("r9_f4_bad_metric", snap_met, "program_qualification_mismatch:owner:prog-auto-1:dec-qual-1:metric_name_mismatch"))
+
+    # Case 5: synthetic marker in bff_qualification next_page_token and criteria[0].observed.metric_name
+    snap_qtok = _positive_snapshot()
+    snap_qtok["bff_qualification_pages"][0]["page_info"] = {"next_page_token": marker}
+    prog_crit = _criteria(failing=None)
+    prog_crit[0]["observed"] = {"metric_name": marker}
+    for prog in (snap_qtok["owner_programs"][0], snap_qtok["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"]["criteria"] = copy.deepcopy(prog_crit)
+    cases.append(
+        (
+            "r9_f4_qual_tok_and_obs_metric",
+            snap_qtok,
+            "pagination_incomplete:bff_qualification:page_0_unexpected_next_page_token:non_offset",
+        )
+    )
+
+    for label, snap, expected_failure in cases:
+        snap_file = tmp_path / f"{label}.json"
+        snap_file.write_text(json.dumps(snap), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(verifier.__file__).resolve()),
+                "--snapshot",
+                str(snap_file),
+                "--tenant-id",
+                TENANT,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "review_marker_r9_secret" not in proc.stdout.lower(), proc.stdout
+        assert "review_marker_r9_secret" not in proc.stderr.lower(), proc.stderr
+        assert "bearer" not in proc.stdout.lower(), proc.stdout
+        assert "bearer" not in proc.stderr.lower(), proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["passed"] is False
+        assert expected_failure in out["failures"], out["failures"]
+        _assert_links_unverifiable(out)
