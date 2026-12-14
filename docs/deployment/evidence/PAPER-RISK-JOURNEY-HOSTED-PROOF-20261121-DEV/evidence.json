@@ -1,0 +1,54 @@
+{
+  "task_id": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV",
+  "development_for": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+  "register_class": "RC2 WP2.1",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "delivery": {
+    "branch": "task/PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV",
+    "base": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
+    "incident_version": "e97d539ebce501621c89a600424446613e1ce3f8",
+    "comparison": "Only the parked pause probe, its test and evidence changed between the incident and initial dev base. No existing PR for this task branch was found. Parent PR #7752 remains unchanged.",
+    "reproduction_commit": "1aa73f2ad24b6a3b80b1ecbdf7665e71b96c5e37",
+    "implementation_commit": "a3b6097e5721f79293375710cfed1d21a06499b7",
+    "review": "Independent Claude2 review and required CI apply to the PR head frozen at handoff.",
+    "hosted_acceptance": "Pending on the original task. After integration, return the merge SHA, CI and independent verdict to the parent. On a verified dev rollout containing that SHA, recheck paper-producer-functional and observe the natural paper-risk-journey cycle and BFF readback."
+  },
+  "incident": "Parent reports dev run 49248562343 attempt 1, artifact 16740258461. Two active bindings were rejected at policy parsing. No hosted operations performed in this development task.",
+  "contract": [
+    "Deployment preserves an explicit policy or derives its minimum from the approved artifact. CurrentArtifactStrategy checks the exact paper projection, identity, interpreter and schema before deriving the same Registry minimum.",
+    "A one-close request needs a verified minimum of one. An omitted minimum retains the default of two. For other positive integer policies the larger of the policy and strategy requirements governs Source requests and admission.",
+    "The portfolio uses the maximum of its pinned members for the common Source read and row admission. Grep of Python callers found both policy readers passing pinned_minimum and no remaining global minimum_closes < 2 rejection.",
+    "No changes to runtime bindings, Source, health or risk gates. No new writer or recurring job. The existing per-symbol read count and daily window protocol are unchanged."
+  ],
+  "local_verification": [
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_pool_market_inputs_integration.py -k one_close_policy --tb=line --disable-warnings",
+      "at": "reproduction_commit",
+      "exit": 1,
+      "result": "Both valid paths failed with market_input_policy_invalid before Source. The mixed momentum rejection passed."
+    },
+    {
+      "command": "timeout 200 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_{paper_signal_producer,pool_market_inputs,pool_market_inputs_integration,current_artifact_signal,intraday_paper_grading,portfolio_target_positions}.py --tb=short --disable-warnings",
+      "at": "implementation_commit",
+      "exit": 0,
+      "passed": 316,
+      "subtests_passed": 21,
+      "warnings": 3
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_{strategy_artifact_minimum_closes,strategy_artifact,factor_rule,portfolio_envelope}.py services/deployment/test_{inline_paper_execution_projection,pool_envelope_plan}.py services/execution/test_market_snapshot_admission.py services/source_ingestion/tests/test_{latest_market_snapshot_state,snapshot_min_closes_window}.py --tb=short --disable-warnings",
+      "at": "implementation_commit",
+      "exit": 0,
+      "passed": 229,
+      "subtests_passed": 7,
+      "warnings": 3
+    }
+  ],
+  "review_cases": [
+    "Single factor and two-member portfolio evaluated from the local Source HTTP router and snapshot store. Decision metadata matches the pinned checksum and Source snapshot IDs.",
+    "Reject missing, unapproved, mismatched, invalid or checksum-failing projections, one-close momentum and a mixed portfolio. Metadata and recent_closes cannot authorize the exception.",
+    "Reject invalid minimum types, nonpositive values, stale data, unofficial lineage, wrong owner or contract and inadequate history. Check 120-bar lookback, stricter 180-bar policy, and Source 60/504-bar boundary coverage."
+  ],
+  "residual_findings": []
+}
