@@ -1,0 +1,85 @@
+{
+  "task_id": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV-2",
+  "development_for": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+  "register_class": "RC2 WP2.1",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "delivery": {
+    "branch": "task/PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV-2",
+    "base": "bd5fd95725f10b81d3c47c248a47133d083740db",
+    "reproduction_commit": "3d474e8bb5495d49a86d82fbf0fc2e1aa01e333b",
+    "implementation_commit": "d5a74fc25feb16518dbe1f95bf9111c44648743f",
+    "comparison": "The Deployment service and Registry minimum function files are unchanged between parent PR #7752 (c281d1660a47cfadfdb1e67f0125f3daaedd46a7) and this base. Relative to incident e97d539eb, #8917 added the producer check. This follow-up changes admission for new inline paper plans only.",
+    "return_to_parent": "After independent review, required CI and integration, return the merge SHA and verdict to the parent. On a verified hosted release containing both changes, recheck paper-producer-functional and the natural paper-risk-journey events with BFF readback. No hosted operations or acceptance claims here."
+  },
+  "contract": [
+    "POST /api/deployment/plans and /api/deployment/plans/validate both use DeploymentPlannerService.create_plan. After approval, identity, schema and checksum verification, strategy_artifact_minimum_closes derives momentum lookback, factor history or the maximum across portfolio members.",
+    "Reconciler _check_market_admission takes the binding policy or metadata, defaults to two and applies the value to each symbol. Producer _market_input_policy defaults to two, requires a verified one-close strategy for one, and uses max(policy, pinned minimum).",
+    "Reject malformed minimum values and policies below the Registry requirement before plan_store.put. An explicit object with no minimum retains runtime default two for comparison only. Valid explicit objects stay unchanged and skip Source availability. Without a policy the snapshot limit and per-symbol daily history checks still apply.",
+    "No changes to existing plans, bindings, risk controls, jobs or writers."
+  ],
+  "caller_audit": [
+    "Deployment creation and validation share the guard. Other plan_store.put calls there update existing plans. BFF provisioning posts new plans to Deployment. scripts/probe_dev_runtime_paper_lifecycle.py also posts through these routes with two closes, matching the built-in momentum lookback of two. A different approved parent needing more will now be refused.",
+    "Direct StagePlanner callers in promotion, cron, governance and OODA do not use Deployment's verified inline projection path. No second verified inline plan creation route found in the Deployment service."
+  ],
+  "residual_findings": [
+    "Trader paper book _binding_has_executable_projection in services/control-plane/bff/personas/trader_paper_book.py rejects minima below two even for a valid one-close strategy. The coordinator's build_paper_execution_projection_metadata copies a previously stored explicit policy without rechecking its floor. These are binding readback and repair paths outside new plan creation.",
+    "PaperFleetReconciler._fetch_source_snapshot requests only symbol. With the standard 60-close snapshot it can reject a longer policy even when daily history is available. The producer requests min_closes above 60. Verify separately under RC2 WP2.1."
+  ],
+  "local_verification": [
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/deployment/test_{inline_paper_execution_projection,pool_envelope_plan}.py --tb=line --disable-warnings | cut -c1-180",
+      "at": "reproduction_commit",
+      "exit": 1,
+      "passed": 28,
+      "failed": 9,
+      "result": "HTTP 201 for momentum requiring 120 with one or default two, a 5/12 portfolio with five, and six malformed or nonpositive minima."
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/deployment/test_{inline_paper_execution_projection,pool_envelope_plan}.py --tb=line --disable-warnings",
+      "at": "implementation_commit",
+      "exit": 0,
+      "passed": 39,
+      "result": "Invalid plans return 422 and GET returns 404. Validate reports the same failure. Direct-close factors accept one. Explicit portfolio policies of 12 and 20 survive unchanged with the Source reader configured to fail on any call."
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/deployment --tb=short --disable-warnings",
+      "exit": 1,
+      "passed": 312,
+      "errors": 1,
+      "result": "Missing GOV_APPROVAL_TEST_DSN in dispatcher fixture. Reran full suite on isolated PostgreSQL."
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/deployment --tb=short --disable-warnings",
+      "setup": "scripts.disposable_container.postgres_container with dedicated gov_approval_test database via GOV_APPROVAL_TEST_DSN. Container removed on exit.",
+      "exit": 0,
+      "passed": 313
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_{strategy_artifact_minimum_closes,strategy_artifact,factor_rule,portfolio_envelope}.py services/execution/test_market_snapshot_admission.py services/source_ingestion/tests/test_{latest_market_snapshot_state,snapshot_min_closes_window}.py --tb=short --disable-warnings",
+      "exit": 0,
+      "passed": 204,
+      "subtests_passed": 7
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_{paper_signal_producer,pool_market_inputs,pool_market_inputs_integration,current_artifact_signal,intraday_paper_grading,portfolio_target_positions}.py --tb=short --disable-warnings",
+      "exit": 0,
+      "passed": 316,
+      "subtests_passed": 21
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler --tb=short --disable-warnings",
+      "exit": 0,
+      "passed": 117,
+      "skipped": 2,
+      "result": "Missing Redis client, resolved in the checkout virtual environment."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler -rs --tb=short --disable-warnings",
+      "setup": "Installed redis 8.2.0 in .venv-pantheon for the suite's disposable redis:7-alpine fixture.",
+      "exit": 0,
+      "passed": 119,
+      "subtests_passed": 13
+    }
+  ]
+}
