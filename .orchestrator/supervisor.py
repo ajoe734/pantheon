@@ -22190,8 +22190,14 @@ def reconcile_pending_worker_recoveries(
                         and rec_actor_norm == rep_actor_norm
                         and record.get("retry_parent_run_id") in (None, "")
                         and record.get("approval_parent_run_id") in (None, "")
-                        and str(record.get("last_wait_reason") or "").strip()
-                        != "inconsistent_queue_intent_binding"
+                        and (
+                            (
+                                record.get(RECOVERY_RETRY_LINEAGE_KEY) is None
+                                and record.get(DISPATCH_RETRY_LINEAGE_KEY) is None
+                            )
+                            or str(record.get("last_wait_reason") or "").strip()
+                            != "inconsistent_queue_intent_binding"
+                        )
                     ):
                         _reset_queue_record_for_redispatch(
                             record,
