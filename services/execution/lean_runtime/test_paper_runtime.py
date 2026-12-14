@@ -8300,6 +8300,34 @@ def _fill_rate_runtime_scenario(tmp_path, monkeypatch):
     return summary, partial, events, restarted
 
 
+def test_paper_order_telemetry_keeps_original_quantity_and_identity(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from jsonschema import Draft7Validator
+    from services.execution.lean_runtime.test_paper_submission_no_trade_status import produce_case
+    from services.telemetry.ingest_svc import TelemetryIngestService
+
+    [order], [payload], _, service = produce_case("cash_close", tmp_path / "paper", monkeypatch)
+    assert payload["quantity"] == order.quantity == 0
+    assert payload["event_id"] == order.event_id
+    for key in ("decision_id", "signal_id", "journey_id"):
+        assert payload[key] == payload["metadata"][key]
+    schema = json.loads((Path(__file__).resolve().parents[2] / "telemetry/telemetry_event.schema.json").read_text())
+    Draft7Validator(schema).validate(payload)
+    ingest = TelemetryIngestService(schema=schema, storage_dir=str(tmp_path),
+                                    event_reader=lambda eid, **_: payload if eid == order.event_id else None)
+    assert ingest.get_accepted_event(order.event_id, tenant_id=payload["tenant_id"]) == payload
+
+    # Zero fill and a different request must not mask the raw order quantity.
+    captured = []
+    monkeypatch.setattr(service._telemetry, "emit_payload", lambda p: captured.append(p) or True)
+    service._on_order_event(replace(order, event_id="50000000-0000-4000-8000-000000000002",
+                                    quantity=7.5, metadata={**order.metadata, "requested_quantity": 21}))
+    [second] = captured
+    assert second["quantity"] == 7.5
+    assert second["metrics"]["fill_quantity"] == 0
+    assert second["metrics"]["requested_quantity"] == 21
+
+
 def test_fill_rate_runtime_partial_fill_rejection_noop_and_restart(tmp_path, monkeypatch):
     summary, partial, events, runtime = _fill_rate_runtime_scenario(tmp_path, monkeypatch)
     assert partial["fill_rate"] == 0.4
