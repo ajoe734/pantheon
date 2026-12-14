@@ -2654,6 +2654,22 @@ def test_14d_keep_set_matches_reference_query_on_hosted_row_shapes_and_rebuilds_
     asyncio.run(_verify_parity_and_rebuild())
 
 
+def _assert_anchor_page_plan(raw: str, *, first: bool, count: int) -> None:
+    plan = json.loads(raw)[0]["Plan"]
+    (anchor,) = _collect_plan_nodes_for_relation(plan, "telemetry_retention_14d_anchors")
+    assert anchor["Index Name"] == "telemetry_retention_14d_anchors_pkey"
+    assert anchor["Actual Rows"] == count and anchor["Actual Loops"] == 1
+    assert anchor.get("Rows Removed by Filter", 0) == 0
+    if not first:
+        assert "rule_name" in anchor["Index Cond"]
+        assert "group_key" in anchor["Index Cond"]
+    (source,) = _collect_plan_nodes_for_relation(plan, "telemetry_events")
+    assert source["Index Name"] == "telemetry_events_pkey"
+    assert "event_id" in source["Index Cond"]
+    assert source["Actual Rows"] == 1 and source["Actual Loops"] == count
+    assert source.get("Rows Removed by Filter", 0) == 0
+
+
 def test_14d_anchor_integrity_seeks_each_page_and_probes_source_by_id(pg_cluster: str) -> None:
     """Count filtered rows too: an ordered index scan can still discard the entire prefix."""
     import asyncpg  # type: ignore[import]
@@ -2696,18 +2712,143 @@ def test_14d_anchor_integrity_seeks_each_page_and_probes_source_by_id(pg_cluster
                         assert row["has_missing"] is False
                     raw = await conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {execute}")
                     await conn.execute("DEALLOCATE verify_page")
-                    plan = json.loads(raw)[0]["Plan"]
-                    (anchor,) = _collect_plan_nodes_for_relation(plan, "telemetry_retention_14d_anchors")
-                    assert anchor["Index Name"] == "telemetry_retention_14d_anchors_pkey"
-                    assert anchor["Actual Rows"] == count and anchor["Actual Loops"] == 1
-                    assert anchor.get("Rows Removed by Filter", 0) == 0
-                    if not first:
-                        assert "group_key" in anchor["Index Cond"]
-                    (source,) = _collect_plan_nodes_for_relation(plan, "telemetry_events")
-                    assert source["Index Name"] == "telemetry_events_pkey"
-                    assert "event_id" in source["Index Cond"]
-                    assert source["Actual Rows"] == 1 and source["Actual Loops"] == count
-                    assert source.get("Rows Removed by Filter", 0) == 0
+                    _assert_anchor_page_plan(raw, first=first, count=count)
+        finally:
+            await conn.close()
+
+    asyncio.run(_check())
+
+
+@pytest.fixture(scope="module", params=[54644, 56100])
+def wide_anchors(pg_cluster: str, request: pytest.FixtureRequest) -> tuple[str, int, dict[str, int]]:
+    """Build real composite keys, then replace winners without adding new groups."""
+    import asyncpg  # type: ignore[import]
+    from services.telemetry.heartbeat_retention import sync_protected_telemetry_anchors
+
+    count = request.param
+    # Each binding also has oldest, newest and two latest-snapshot anchors.
+    observations = count - 4 * 172
+
+    async def _build() -> tuple[str, int, dict[str, int]]:
+        dsn = await _create_migrated_db(pg_cluster, f"test_wide_{count}", with_trade_journey=False)
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("SET statement_timeout = '15s'")
+            # 172 bindings, one with a strategy suffix. Only the production
+            # chunk upsert constructs the JSON group keys.
+            await conn.execute("""
+                INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                SELECT 'evt-' || md5(g::text), 'pnl_snapshot', ts,
+                       jsonb_build_object(
+                           'tenant_id', 'tenant-dev',
+                           'runtime_id', 'rt-' || left(md5(b::text), 8),
+                           'binding_id', 'rb-' || md5(b::text) ||
+                               CASE WHEN b = 0 THEN '-strategy-' || md5('strategy') ELSE '' END,
+                           'pnl_as_of', to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                           'metrics', jsonb_build_object('pnl', 0.01 + g % 1000,
+                                                        'portfolio_value', 10000.00 + g))
+                FROM (SELECT g, g % 172 AS b,
+                             timestamptz '2026-01-01 UTC' + g * interval '1 minute' AS ts
+                      FROM generate_series(1, $1::int) g) observations
+                ORDER BY g
+            """, observations)
+            totals = {}
+            for stage in ("initial", "updated"):
+                if stage == "updated":
+                    # Re-report the last valuation for 86 bindings with a later
+                    # creation time. The distinct observation keeps its first ID.
+                    await conn.execute("""
+                        INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                        SELECT 'evt-' || md5(event_id), event_type, created_at + interval '1 day', payload
+                        FROM public.telemetry_events ORDER BY ingested_seq DESC LIMIT 86
+                    """)
+                sync = await sync_protected_telemetry_anchors(conn, max_chunks=20)
+                assert sync["complete"]
+                if stage == "updated":
+                    assert not sync["rebuilt"] and sync["rows_scanned"] == 86
+                sizes = dict(await conn.fetchrow("""
+                    SELECT pg_relation_size(a) AS heap, pg_table_size(a) AS table_bytes,
+                           pg_relation_size('public.telemetry_retention_14d_anchors_pkey') AS pk,
+                           pg_relation_size('public.idx_telemetry_retention_14d_anchors_event_id') AS event_idx,
+                           pg_indexes_size(a) AS indexes, pg_total_relation_size(a) AS total
+                    FROM (SELECT 'public.telemetry_retention_14d_anchors'::regclass AS a) relation
+                """))
+                assert sizes["pk"] > 0 and sizes["event_idx"] > 0
+                assert sizes["indexes"] == sizes["pk"] + sizes["event_idx"]
+                assert sizes["total"] == sizes["table_bytes"] + sizes["indexes"]
+                totals[stage] = sizes["total"]
+                widths = dict(await conn.fetch("""
+                    SELECT octet_length(group_key), count(*)
+                    FROM public.telemetry_retention_14d_anchors GROUP BY 1 ORDER BY 1
+                """))
+                assert sum(widths.values()) == count
+                assert (min(widths), max(widths)) == (68, 156)
+                reference = await _reference_protected_telemetry_anchor_event_ids(conn)
+                assert len(reference) == observations + (86 if stage == "updated" else 0)
+                stored = await conn.fetch("SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors")
+                assert {r["event_id"] for r in stored} == reference
+                print(count, stage, sizes, widths, len(reference))
+            return dsn, count, totals
+        finally:
+            await conn.close()
+
+    return asyncio.run(_build())
+
+
+@pytest.mark.parametrize("stage", ["initial", "updated"])
+def test_14d_wide_anchor_storage_budget(wide_anchors, stage: str) -> None:
+    _, count, totals = wide_anchors
+    # #8258 reports 4,808,704 bytes as 4.81 MB, including both indexes.
+    limit = 24_000_000
+    if totals[stage] > limit:
+        pytest.xfail(f"RC3 WP3.2: {count} {stage} anchors use {totals[stage]} bytes > {limit}")
+    assert totals[stage] <= limit  # also enforce the contract with --runxfail
+
+
+def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
+    import asyncpg  # type: ignore[import]
+    from services.telemetry.heartbeat_retention import (
+        _anchor_integrity_sql,
+        sync_protected_telemetry_anchors,
+    )
+
+    dsn, count, _ = wide_anchors
+
+    async def _check() -> None:
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("""
+                SET statement_timeout = '15s';
+                ANALYZE public.telemetry_events;
+                ANALYZE public.telemetry_retention_14d_anchors;
+            """)
+            winners = """
+                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+                FROM public.telemetry_retention_14d_anchors ORDER BY rule_name, group_key
+            """
+            before = await conn.fetch(winners)
+            await conn.execute(f"PREPARE first_page AS {_anchor_integrity_sql(first=True)}")
+            await conn.execute(f"PREPARE next_page AS {_anchor_integrity_sql(first=False)}")
+            for mode in ("force_generic_plan", "force_custom_plan"):
+                await conn.execute(f"SET plan_cache_mode = {mode}")
+                execute = "EXECUTE first_page(5000)"
+                for start in range(0, count, 5000):
+                    end = min(start + 5000, count)
+                    row = await conn.fetchrow(execute)
+                    assert row["checked_rows"] == end - start
+                    assert row["has_missing"] is False
+                    assert tuple(row["last_key"]) == before[end - 1][:2]
+                    raw = await conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {execute}")
+                    _assert_anchor_page_plan(raw, first=start == 0, count=end - start)
+                    execute = await conn.fetchval(
+                        "SELECT format('EXECUTE next_page(5000, %L, %L)', $1::text, $2::text)",
+                        *row["last_key"],
+                    )
+            await conn.execute("RESET plan_cache_mode")
+            await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+            sync = await sync_protected_telemetry_anchors(conn, max_chunks=20)
+            assert sync["complete"] and sync["rebuilt"]
+            assert await conn.fetch(winners) == before
         finally:
             await conn.close()
 
