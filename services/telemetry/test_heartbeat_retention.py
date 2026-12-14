@@ -2661,8 +2661,8 @@ def _assert_anchor_page_plan(raw: str, *, first: bool, count: int) -> None:
     assert anchor["Actual Rows"] == count and anchor["Actual Loops"] == 1
     assert anchor.get("Rows Removed by Filter", 0) == 0
     if not first:
-        assert "rule_name" in anchor["Index Cond"]
-        assert "group_key" in anchor["Index Cond"]
+        assert "key_hash" in anchor["Index Cond"]
+        assert "collision_slot" in anchor["Index Cond"]
     (source,) = _collect_plan_nodes_for_relation(plan, "telemetry_events")
     assert source["Index Name"] == "telemetry_events_pkey"
     assert "event_id" in source["Index Cond"]
@@ -2688,27 +2688,31 @@ def test_14d_anchor_integrity_seeks_each_page_and_probes_source_by_id(pg_cluster
                 SELECT md5(g::text), 'pnl_snapshot', now(), '{}'::jsonb
                 FROM generate_series(1, 56100) g;
                 INSERT INTO public.telemetry_retention_14d_anchors
-                    (rule_name, group_key, event_id, created_at, ingested_seq)
+                    (rule_name, group_key, event_id, created_at, ingested_seq, collision_slot)
                 SELECT CASE WHEN ingested_seq <= 53511 THEN 'distinct_pnl_observations'
                             ELSE 'latest_snapshot_by_created' END,
-                       lpad(ingested_seq::text, 5, '0'), event_id, created_at, ingested_seq
+                       lpad(ingested_seq::text, 5, '0'), event_id, created_at, ingested_seq, ingested_seq
                 FROM public.telemetry_events ORDER BY event_id;
                 ANALYZE public.telemetry_events;
                 ANALYZE public.telemetry_retention_14d_anchors;
                 SET statement_timeout = '15s';
             """)
+            keys = await conn.fetch("""
+                SELECT key_hash, collision_slot FROM public.telemetry_retention_14d_anchors
+                ORDER BY key_hash, collision_slot
+            """)
+            assert len(keys) == 56100
             for mode in ("force_generic_plan", "force_custom_plan"):
                 await conn.execute(f"SET plan_cache_mode = {mode}")
-                for first, args, count in (
-                    (True, "5000", 5000),
-                    (False, "5000, 'distinct_pnl_observations', '50000'", 5000),
-                    (False, "5000, 'latest_snapshot_by_created', '55000'", 1100),
-                ):
+                for start, count in ((0, 5000), (50000, 5000), (55000, 1100)):
+                    first = start == 0
+                    args = "5000" if first else f"5000, {keys[start-1][0]}, {keys[start-1][1]}"
                     await conn.execute(f"PREPARE verify_page AS {_anchor_integrity_sql(first=first)}")
                     execute = f"EXECUTE verify_page({args})"
                     for _ in range(6):
                         row = await conn.fetchrow(execute)
                         assert row["checked_rows"] == count
+                        assert tuple(row["last_key"]) == tuple(keys[start + count - 1])
                         assert row["has_missing"] is False
                     raw = await conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {execute}")
                     await conn.execute("DEALLOCATE verify_page")
@@ -2805,14 +2809,16 @@ def test_14d_wide_anchor_storage_budget(wide_anchors, stage: str) -> None:
     _, count, totals = wide_anchors
     # #8258 reports 4,808,704 bytes as 4.81 MB, including both indexes.
     limit = 24_000_000
-    if totals[stage] > limit:
-        pytest.xfail(f"RC3 WP3.2: {count} {stage} anchors use {totals[stage]} bytes > {limit}")
-    assert totals[stage] <= limit  # also enforce the contract with --runxfail
+    assert totals[stage] <= limit, (count, stage, totals[stage])
 
 
 def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
     import asyncpg  # type: ignore[import]
+    from scripts.verify_telemetry_14d_keep_set import verify
     from services.telemetry.heartbeat_retention import (
+        _ANCHOR_CHUNK_UPSERT_SQL,
+        LIFECYCLE_IDENTITY_EVENT_TYPES,
+        SNAPSHOT_ANCHOR_EVENT_TYPES,
         _anchor_integrity_sql,
         sync_protected_telemetry_anchors,
     )
@@ -2827,8 +2833,9 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
                 ANALYZE public.telemetry_retention_14d_anchors;
             """)
             winners = """
-                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
-                FROM public.telemetry_retention_14d_anchors ORDER BY rule_name, group_key
+                SELECT key_hash, collision_slot, rule_name, group_key, event_id, created_at,
+                       ingested_seq, metric_as_of_key
+                FROM public.telemetry_retention_14d_anchors ORDER BY key_hash, collision_slot
             """
             before = await conn.fetch(winners)
             integrity = """
@@ -2851,11 +2858,41 @@ def test_14d_wide_anchor_pages_and_rebuild(wide_anchors) -> None:
                     assert tuple(row["last_key"]) == before[end - 1][:2]
                     raw = await conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {execute}")
                     _assert_anchor_page_plan(raw, first=start == 0, count=end - start)
-                    execute = await conn.fetchval(
-                        "SELECT format('EXECUTE next_page(5000, %L, %L)', $1::text, $2::text)",
-                        *row["last_key"],
-                    )
+                    bucket, slot = row["last_key"]
+                    execute = f"EXECUTE next_page(5000, {bucket}, {slot})"
+            # Exercise both bucket probes on a full cache. Replaying the
+            # last 86 IDs and adding one binding must leave no durable writes.
+            tx = conn.transaction()
+            await tx.start()
+            try:
+                last = await conn.fetchval("SELECT max(ingested_seq) FROM public.telemetry_events")
+                await conn.execute("""
+                    INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                    VALUES ('new', 'pnl_snapshot', now(), '{"binding_id":"new"}')
+                """)
+                raw = await conn.fetchval(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _ANCHOR_CHUNK_UPSERT_SQL,
+                    last - 86, last + 1, 5000, list(LIFECYCLE_IDENTITY_EVENT_TYPES),
+                    list(SNAPSHOT_ANCHOR_EVENT_TYPES), 0,
+                )
+                probes = _collect_plan_nodes_for_relation(
+                    json.loads(raw)[0]["Plan"], "telemetry_retention_14d_anchors",
+                )
+                assert len(probes) == 2
+                for node in probes:
+                    assert node["Index Name"] == "telemetry_retention_14d_anchors_pkey"
+                    assert "key_hash" in node["Index Cond"]
+                    assert 0 < node["Actual Loops"] <= 87 * 5
+                    assert node["Actual Rows"] <= 1
+                print(json.dumps({"anchors": count, "bucket_lookups": [n["Actual Loops"] for n in probes]}))
+            finally:
+                await tx.rollback()
             await conn.execute("RESET plan_cache_mode")
+            audit = await verify(conn, 5000)
+            assert audit["anchor_rows"] == count
+            assert audit["sync_errors"] == audit["coverage_errors"] == 0
+            assert audit["missing"] == audit["extra"] == 0
+            print(json.dumps({"anchors": count, "audit": audit}))
             await conn.execute("RESET statement_timeout")
             await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
             sync = await sync_protected_telemetry_anchors(
@@ -3614,7 +3651,7 @@ def test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_ancho
         for i in range(1, 11):
             ev = _build_hosted_event(
                 "signal_generation",
-                runtime_id="rt-trunc-1",
+                runtime_id="rt-trunc-2",
                 created_at=old_ts + timedelta(minutes=i),
                 event_id=f"{prefix}-e{i}",
             )
@@ -3776,7 +3813,7 @@ def test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_ancho
             assert expected["expected_row_count"] == 3
             assert await conn.fetchval("""
                 SELECT event_id FROM public.telemetry_retention_14d_anchors
-                ORDER BY rule_name DESC, group_key DESC LIMIT 1
+                ORDER BY key_hash DESC, collision_slot DESC LIMIT 1
             """) == "source-e1"
             assert await _verify_stored_anchors_integrity(conn, chunk_size=1, **expected)
             for field in expected:
@@ -4515,3 +4552,88 @@ def test_state_snapshot_phase_finishes_large_payload_backlog_within_statement_ti
     # oldest and newest per runtime stay; 11192 rows go in batches of at most 5000
     assert result.state_snapshot_rows_deleted == 4 * 2798
     assert result.state_snapshot_batches_executed == 3
+
+
+def test_14d_legacy_cache_rollback_partial_rebuild_and_failed_verification(pg_cluster: str) -> None:
+    import asyncpg
+    from services.telemetry.heartbeat_retention import (
+        ensure_retention_14d_schema,
+        run_heartbeat_retention_on_connection,
+        sync_protected_telemetry_anchors,
+    )
+
+    async def check() -> None:
+        dsn = await _create_migrated_db(pg_cluster, "test_14d_cache_upgrade", with_trade_journey=False)
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("""
+                INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload)
+                SELECT 'e' || i, 'signal_generation', timestamptz '2026-01-01' + i * interval '1 hour', '{}'
+                FROM generate_series(1, 6) i ORDER BY i
+            """)
+            assert (await sync_protected_telemetry_anchors(conn))["complete"]
+            await conn.execute("""
+                ALTER TABLE public.telemetry_retention_14d_anchors
+                    DROP COLUMN key_hash, DROP COLUMN collision_slot,
+                    ADD PRIMARY KEY (rule_name, group_key)
+            """)
+            state = "SELECT * FROM public.telemetry_retention_14d_state"
+            anchors = "SELECT * FROM public.telemetry_retention_14d_anchors ORDER BY rule_name"
+            original = await conn.fetchrow(state)
+            old_rows = await conn.fetch(anchors)
+            assert original["anchor_ready"] and len(old_rows) == 2
+
+            class InterruptedUpgrade:
+                def __getattr__(self, name):
+                    return getattr(conn, name)
+
+                async def execute(self, sql, *args):
+                    result = await conn.execute(sql, *args)
+                    if "ADD PRIMARY KEY" in sql:
+                        raise RuntimeError("interrupted upgrade")
+                    return result
+
+            with pytest.raises(RuntimeError, match="interrupted upgrade"):
+                await ensure_retention_14d_schema(InterruptedUpgrade())
+            assert await conn.fetchrow(state) == original
+            assert await conn.fetch(anchors) == old_rows
+
+            async def prune(batches):
+                return await run_heartbeat_retention_on_connection(
+                    conn, now=datetime(2026, 12, 2, tzinfo=timezone.utc),
+                    batch_size=10, max_batches=batches, anchor_chunk_size=2,
+                )
+
+            partial = await prune(1)
+            assert not partial.phases["telemetry_events_14d"]["anchor_sync_complete"]
+            assert partial.telemetry_events_rows_deleted == 0
+            pending = await conn.fetchrow(state)
+            assert pending["anchor_rebuild_epoch"] > original["anchor_rebuild_epoch"]
+            assert not pending["anchor_ready"] and pending["anchor_checkpoint_seq"] == 2
+            # Introduce a missing source *during* the final chunk. A correct
+            # pre-chunk digest cannot authorize pruning an unverified rebuild.
+            await conn.execute("""
+                CREATE FUNCTION pg_temp.break_winner() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.ingested_seq = 6 THEN NEW.event_id := 'absent'; END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER break_winner BEFORE UPDATE ON public.telemetry_retention_14d_anchors
+                FOR EACH ROW EXECUTE FUNCTION pg_temp.break_winner()
+            """)
+            failed = await prune(5)
+            assert "failed integrity check" in failed.phases["telemetry_events_14d"]["error"]
+            assert failed.telemetry_events_rows_deleted == 0
+            assert await conn.fetchval("SELECT count(*) FROM public.telemetry_events") == 6
+            retry = await conn.fetchrow(state)
+            assert not retry["anchor_ready"] and retry["anchor_checkpoint_seq"] == 4
+            await conn.execute("DROP TRIGGER break_winner ON public.telemetry_retention_14d_anchors")
+            recovered = await prune(5)
+            assert recovered.phases["telemetry_events_14d"]["anchor_sync_complete"]
+            assert recovered.telemetry_events_rows_deleted == 4
+            assert await _reference_protected_telemetry_anchor_event_ids(conn) == {"e1", "e6"}
+            assert await resolve_protected_telemetry_anchor_event_ids(conn) == {"e1", "e6"}
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
