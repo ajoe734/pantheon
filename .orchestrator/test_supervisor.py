@@ -27783,7 +27783,7 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         self.assertEqual(len([e for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"]), 1)
         self.assertEqual([e.get("task_id") for e in events if e.get("type") == "start"], ["TASK-A"])
 
-        # Subcase B: Mismatched receipt in launch_intent metadata fails closed on adoption (stripped) and never starts.
+        # Subcase B: Mismatched receipt in launch_intent metadata fails closed on adoption (keeps fenced) until repaired.
         self.setUp()
         self._seed_restored_workers([("TASK-A", "Codex", "Codex2", "todo")])
         rt_bad = runtime_state.load_runtime_state(self.config)
@@ -27825,10 +27825,15 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                 return_value=([(forged_marker, forged_status_path)], True),
             ),
         ):
-            self.assertTrue(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+            self.assertFalse(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
         rt_after_bad = runtime_state.load_runtime_state(self.config)
-        self.assertIsNone(rt_after_bad["workers"]["run-TASK-A-forged"].get("recovery_receipt_id"))
-        self.assertIsNone(rt_after_bad["queue"]["events"]["evt-restore-1"].get("recovery_receipt_id"))
+        self.assertNotIn("run-TASK-A-forged", rt_after_bad["workers"])
+        self.assertEqual(
+            rt_after_bad["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"],
+            "tok-forged",
+        )
+        self.assertEqual(rt_after_bad["queue"]["events"]["evt-restore-1"]["status"], "queued")
+        self.assertEqual(rt_after_bad["queue"]["events"]["evt-restore-1"]["intent"].get("recovery_receipt_id"), "rcpt-TASK-A")
         self.assertEqual(
             supervisor._collect_pending_dispatched_task_starts(
                 self.config,
@@ -27837,6 +27842,30 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             ),
             [],
         )
+        # Repair mismatched receipt in launch_intent metadata -> adopts cleanly with verified receipt.
+        rt_after_bad["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_intent"][
+            "request_snapshot"
+        ]["metadata"]["recovery_receipt_id"] = "rcpt-TASK-A"
+        runtime_state.save_runtime_state(self.config, rt_after_bad)
+        stack_rep_b, _drep_b, _brep_b = self._run_cycle_patches()
+        with (
+            stack_rep_b,
+            mock.patch.object(supervisor, "_runtime_launch_marker_candidates", return_value=[]),
+            mock.patch.object(
+                supervisor,
+                "_runtime_launch_process_candidates",
+                return_value=([(forged_marker, forged_status_path)], True),
+            ),
+            mock.patch.object(
+                supervisor.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["ai_status.py"], 1, stdout="", stderr="deferred sync"),
+            ),
+        ):
+            self.assertTrue(supervisor._recover_runtime_phase_reservation(self.config, "process_queue"))
+        rt_repaired_b = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(rt_repaired_b["workers"]["run-TASK-A-forged"].get("recovery_receipt_id"), "rcpt-TASK-A")
+        self.assertEqual((rt_repaired_b.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
 
         # Subcases C & D: Contradictory launch_intent.task_generation=2 or launch_intent.event.event_id fails closed
         # across marker adoption, receipt verification, and sync while retaining zero start mutations.
@@ -42311,6 +42340,472 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                 list(((rt_bare_after.get("supervisor") or {}).get("runtime_phase_reservations") or {}).keys()),
                 ["process_queue"],
             )
+
+    def _seed_crash_after_launch_receipt_board(
+        self,
+        *,
+        task_a_resources: list[str] | None = None,
+        task_b_resources: list[str] | None = None,
+        max_concurrent: int | None = None,
+        resource_limits: dict[str, int] | None = None,
+    ) -> str:
+        self.setUp()
+        if max_concurrent is not None:
+            self.config["ready_dispatcher"]["max_concurrent_workers"] = max_concurrent
+        if resource_limits is not None:
+            self.config["ready_dispatcher"]["execution_resource_limits"] = dict(resource_limits)
+        self._seed_restored_workers([("TASK-A", "Codex", "Codex2", "todo")])
+        st_seed = supervisor.load_status(self.config)
+        t_a = st_seed["tasks"][0]
+        if task_a_resources is not None:
+            t_a["execution_resources"] = list(task_a_resources)
+            self._seed_canonical(st_seed)
+        rt_seed = runtime_state.load_runtime_state(self.config)
+        real_ev_a = supervisor.build_dispatch_event(
+            t_a,
+            "Codex",
+            supervisor.REASON_OWNED_READY,
+            {"TASK-A": t_a},
+            config=self.config,
+        )
+        q_a = rt_seed["queue"]["events"]["evt-restore-1"]
+        q_a["intent"]["event_key"] = real_ev_a["key"]
+        q_a["intent"]["message"] = real_ev_a.get("message") or "wake TASK-A"
+        q_a["intent"]["metadata"] = dict(real_ev_a.get("metadata") or {})
+        q_a["intent"]["metadata"]["task_generation"] = 1
+        q_a["intent"]["metadata"]["recovery_receipt_id"] = "rcpt-TASK-A"
+        q_a["intent"]["metadata"]["task"] = copy.deepcopy(t_a)
+        runtime_state.save_runtime_state(self.config, rt_seed)
+
+        real_persist_receipt = supervisor._persist_runtime_phase_launch_receipt
+
+        def _persist_then_crash(cfg, state, worker_record):
+            real_persist_receipt(cfg, state, worker_record)
+            raise RuntimeError("simulated crash right after durable launch_receipt")
+
+        stack_crash, _dc, _bc = self._run_cycle_patches(run_id_factory=lambda _req: "run-original")
+        with stack_crash, self._real_ai_status_bridge() as real_drain_crash:
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_crash),
+                mock.patch.object(
+                    supervisor,
+                    "_persist_runtime_phase_launch_receipt",
+                    side_effect=_persist_then_crash,
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash right after durable launch_receipt"):
+                    supervisor._run_reserved_runtime_phase(
+                        self.config,
+                        "process_queue",
+                        lambda state: supervisor.process_queue(self.config, state),
+                    )
+
+        st_b = supervisor.load_status(self.config)
+        task_b = task_fixture(
+            "TASK-B",
+            status="todo",
+            owner="Codex2",
+            reviewer="Codex",
+            execution_resources=list(task_b_resources or []),
+        )
+        st_b["tasks"].append(task_b)
+        self._seed_canonical(st_b)
+        rt_post = runtime_state.load_runtime_state(self.config)
+        return str(rt_post["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"])
+
+    def _run_spy_cycles(self, cycles: int, *, run_id_prefix: str = "run") -> list[list[str]]:
+        deliveries: list[list[str]] = []
+        for cycle_idx in range(cycles):
+            stack_c, _dc, _bc = self._run_cycle_patches(
+                run_id_factory=lambda req, idx=cycle_idx: f"{run_id_prefix}-{req.task_id}-{idx}"
+            )
+            with stack_c, self._real_ai_status_bridge() as real_drain_c:
+                orig_build = supervisor.build_adapter
+                delivered_here: list[str] = []
+
+                class _Spy:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def deliver(self, req):
+                        delivered_here.append(str(req.task_id))
+                        return self._inner.deliver(req)
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                with (
+                    mock.patch.object(
+                        supervisor,
+                        "build_adapter",
+                        side_effect=lambda *a, **kw: _Spy(orig_build(*a, **kw)),
+                    ),
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_c),
+                ):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+                deliveries.append(delivered_here)
+        return deliveries
+
+    def test_p1_unresolved_launch_capacity_fences_resource_and_avoids_double_counting(self) -> None:
+        # 1. Exact Finding 1 repro: shared execution_resources=["pantheon-dev"] (limit 1) + corrupted queue row.
+        for bad_field, corrupt_fn, restore_fn in (
+            (
+                "intent_meta_run_id",
+                lambda q_a: q_a["intent"]["metadata"].__setitem__("run_id", "wrong"),
+                lambda q_a: q_a["intent"]["metadata"].pop("run_id", None),
+            ),
+            (
+                "intent_meta_task_generation",
+                lambda q_a: q_a["intent"]["metadata"].__setitem__("task_generation", 3),
+                lambda q_a: q_a["intent"]["metadata"].__setitem__("task_generation", 1),
+            ),
+        ):
+            with self.subTest(shared_resource_limit_1=bad_field):
+                token = self._seed_crash_after_launch_receipt_board(
+                    task_a_resources=["pantheon-dev"],
+                    task_b_resources=["pantheon-dev"],
+                    resource_limits={"pantheon-dev": 1},
+                )
+                rt_bad = runtime_state.load_runtime_state(self.config)
+                corrupt_fn(rt_bad["queue"]["events"]["evt-restore-1"])
+                runtime_state.save_runtime_state(self.config, rt_bad)
+
+                self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-blocked"), [[], []])
+                rt_mid = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_mid)
+                self.assertEqual(rt_mid["workers"], {})
+                self.assertEqual(
+                    list(((rt_mid.get("supervisor") or {}).get("runtime_phase_reservations") or {}).keys()),
+                    ["process_queue"],
+                )
+                self.assertEqual(
+                    rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"],
+                    token,
+                )
+                st_mid = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_mid["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "todo"},
+                )
+
+                # Restore only the bad field and run 3 cycles -> A adopts & runs, B still stays blocked by limit 1.
+                restore_fn(rt_mid["queue"]["events"]["evt-restore-1"])
+                runtime_state.save_runtime_state(self.config, rt_mid)
+                self.assertEqual(self._run_spy_cycles(3, run_id_prefix="run-post"), [[], [], []])
+                rt_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_end)
+                self.assertEqual((rt_end.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+                self.assertEqual(list(rt_end["workers"].keys()), ["run-original"])
+                self.assertEqual(rt_end["workers"]["run-original"]["status"], "running")
+                st_end = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_end["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "todo"},
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "materialized",
+                )
+
+        # 2. Independent B (no pantheon-dev resource) progresses once under invalid A queue row, then A repairs.
+        with self.subTest(independent_b_with_invalid_a=True):
+            token = self._seed_crash_after_launch_receipt_board(
+                task_a_resources=["pantheon-dev"],
+                task_b_resources=[],
+                resource_limits={"pantheon-dev": 1},
+            )
+            rt_bad = runtime_state.load_runtime_state(self.config)
+            rt_bad["queue"]["events"]["evt-restore-1"]["intent"]["metadata"]["run_id"] = "wrong"
+            runtime_state.save_runtime_state(self.config, rt_bad)
+            self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-indep"), [["TASK-B"], []])
+            rt_mid = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(
+                rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"],
+                token,
+            )
+            rt_mid["queue"]["events"]["evt-restore-1"]["intent"]["metadata"].pop("run_id", None)
+            runtime_state.save_runtime_state(self.config, rt_mid)
+            self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-indep-fix"), [[], []])
+            rt_end = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(
+                sorted(w["task_id"] for w in rt_end["workers"].values() if w["status"] == "running"),
+                ["TASK-A", "TASK-B"],
+            )
+            st_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+
+        # 3. No double-counting (max_concurrent=2 admits B once during fence & after repair) + global max_concurrent=1 + intent-only + corrupted alias.
+        with self.subTest(capacity_limit_2_no_double_count=True):
+            self._seed_crash_after_launch_receipt_board(
+                task_a_resources=["pantheon-dev"],
+                task_b_resources=[],
+                max_concurrent=2,
+            )
+            rt_bad = runtime_state.load_runtime_state(self.config)
+            rt_bad["queue"]["events"]["evt-restore-1"]["intent"]["metadata"]["run_id"] = "wrong"
+            # Corrupt nested alias pointing at evt-b must neither suppress A nor hide B.
+            rt_bad["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"][
+                "request_snapshot"
+            ]["metadata"]["event_id"] = "evt-other-b"
+            runtime_state.save_runtime_state(self.config, rt_bad)
+            st_check = supervisor.load_status(self.config)
+            tmap_check = supervisor.task_index_from_status(self.config, st_check)
+            active_statuses = supervisor.normalized_status_set(
+                supervisor.ready_dispatch_settings(self.config).get("active_worker_statuses"), []
+            )
+            acct_state = supervisor._accounting_state_for_admission(
+                self.config, rt_bad, active_statuses=active_statuses, task_map=tmap_check
+            )
+            self.assertEqual(
+                supervisor.active_execution_resource_counts(acct_state, tmap_check, active_statuses),
+                {"pantheon-dev": 1},
+            )
+            self.assertEqual(
+                supervisor.queued_execution_resource_counts(
+                    self.config, acct_state, task_map=tmap_check, status=st_check
+                ),
+                {},
+            )
+            # Even with max_concurrent=2, A has an extra nested event_id conflict on launch_receipt so A stays fenced while B launches once.
+            self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-lim2"), [["TASK-B"], []])
+            rt_mid = runtime_state.load_runtime_state(self.config)
+            rt_mid["queue"]["events"]["evt-restore-1"]["intent"]["metadata"].pop("run_id", None)
+            rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"]["launch_receipt"]["worker"][
+                "request_snapshot"
+            ]["metadata"].pop("event_id", None)
+            runtime_state.save_runtime_state(self.config, rt_mid)
+            self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-lim2-fix"), [[], []])
+            rt_end = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(
+                sorted(w["task_id"] for w in rt_end["workers"].values() if w["status"] == "running"),
+                ["TASK-A", "TASK-B"],
+            )
+            self.assertEqual(
+                supervisor.active_execution_resource_counts(rt_end, tmap_check, active_statuses),
+                {"pantheon-dev": 1},
+            )
+
+        with self.subTest(global_max_concurrent_1_and_intent_only=True):
+            self._seed_crash_after_launch_receipt_board(
+                task_a_resources=["pantheon-dev"],
+                task_b_resources=[],
+                max_concurrent=1,
+            )
+            rt_g = runtime_state.load_runtime_state(self.config)
+            rt_g["queue"]["events"]["evt-restore-1"]["intent"]["metadata"]["task_generation"] = 3
+            rt_g["supervisor"]["runtime_phase_reservations"]["process_queue"].pop("launch_receipt", None)
+            runtime_state.save_runtime_state(self.config, rt_g)
+            # Intent-only unresolved reservation within grace also charges global capacity=1 so B cannot launch.
+            self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-g1"), [[], []])
+            st_g = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_g["tasks"]},
+                {"TASK-A": "todo", "TASK-B": "todo"},
+            )
+
+    def test_p1_event_id_alias_enforced_across_adoption_backfill_replay_and_batch(self) -> None:
+        # Part A: Crash-after-launch-receipt across 5 carriers x 2 aliases (event_id, queue_event_id).
+        carriers = (
+            ("intent_snap_meta", lambda res, k, v: res["launch_intent"]["request_snapshot"]["metadata"].__setitem__(k, v), lambda res, k: res["launch_intent"]["request_snapshot"]["metadata"].pop(k, None)),
+            ("worker_snap_meta", lambda res, k, v: res["launch_receipt"]["worker"]["request_snapshot"]["metadata"].__setitem__(k, v), lambda res, k: res["launch_receipt"]["worker"]["request_snapshot"]["metadata"].pop(k, None)),
+            ("intent_meta", lambda res, k, v: res["launch_intent"].setdefault("metadata", {}).__setitem__(k, v), lambda res, k: (res["launch_intent"].get("metadata") or {}).pop(k, None)),
+            ("receipt_meta", lambda res, k, v: res["launch_receipt"].setdefault("metadata", {}).__setitem__(k, v), lambda res, k: (res["launch_receipt"].get("metadata") or {}).pop(k, None)),
+            ("worker_meta", lambda res, k, v: res["launch_receipt"]["worker"].setdefault("metadata", {}).__setitem__(k, v), lambda res, k: (res["launch_receipt"]["worker"].get("metadata") or {}).pop(k, None)),
+        )
+        for carrier_name, set_fn, clear_fn in carriers:
+            for field_alias in ("event_id", "queue_event_id"):
+                with self.subTest(carrier=carrier_name, alias=field_alias):
+                    token = self._seed_crash_after_launch_receipt_board()
+                    rt_bad = runtime_state.load_runtime_state(self.config)
+                    res_bad = rt_bad["supervisor"]["runtime_phase_reservations"]["process_queue"]
+                    old_val = (
+                        res_bad["launch_intent"]["request_snapshot"]["metadata"].get(field_alias)
+                        if carrier_name == "intent_snap_meta"
+                        else (
+                            res_bad["launch_receipt"]["worker"]["request_snapshot"]["metadata"].get(field_alias)
+                            if carrier_name == "worker_snap_meta"
+                            else None
+                        )
+                    )
+                    set_fn(res_bad, field_alias, "other")
+                    runtime_state.save_runtime_state(self.config, rt_bad)
+
+                    self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-eid"), [["TASK-B"], []])
+                    rt_mid = runtime_state.load_runtime_state(self.config)
+                    self.assertNotIn("run-original", rt_mid["workers"])
+                    self.assertEqual(
+                        rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"],
+                        token,
+                    )
+                    st_mid = supervisor.load_status(self.config)
+                    self.assertEqual(
+                        {t["id"]: t["status"] for t in st_mid["tasks"]},
+                        {"TASK-A": "todo", "TASK-B": "in_progress"},
+                    )
+                    self.assertEqual(
+                        st_mid[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                        "reassigned",
+                    )
+
+                    res_fix = rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"]
+                    if old_val is not None:
+                        set_fn(res_fix, field_alias, old_val)
+                    else:
+                        clear_fn(res_fix, field_alias)
+                    runtime_state.save_runtime_state(self.config, rt_mid)
+
+                    self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-eid-fix"), [[], []])
+                    rt_end = runtime_state.load_runtime_state(self.config)
+                    self._assert_no_poll_errors(rt_end)
+                    self.assertIn("run-original", rt_end["workers"])
+                    self.assertEqual((rt_end.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+                    st_end = supervisor.load_status(self.config)
+                    self.assertEqual(
+                        {t["id"]: t["status"] for t in st_end["tasks"]},
+                        {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                    )
+                    self.assertEqual(
+                        st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                        "materialized",
+                    )
+                    events_end = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    self.assertEqual(
+                        sorted(e.get("task_id") for e in events_end if e.get("type") == "start"),
+                        ["TASK-A", "TASK-B"],
+                    )
+
+        # Part B: Batch commit race with workers[A].request_snapshot.metadata.{event_id,queue_event_id} or workers[A].metadata.event_id.
+        for batch_case, target_container, target_key in (
+            ("worker_snap_meta_event_id", "snap_meta", "event_id"),
+            ("worker_snap_meta_queue_event_id", "snap_meta", "queue_event_id"),
+            ("worker_meta_event_id", "worker_meta", "event_id"),
+        ):
+            with self.subTest(batch_race=batch_case):
+                self.setUp()
+                self._seed_restored_workers(
+                    [
+                        ("TASK-A", "Codex", "Codex2", "todo"),
+                        ("TASK-B", "Codex2", "Codex", "todo"),
+                    ]
+                )
+                injected = {"done": False, "run_a": ""}
+
+                def _inject_before_batch_main(mutations: list[dict[str, Any]]) -> None:
+                    if injected["done"]:
+                        return
+                    a_muts = [m for m in mutations if m.get("task_id") == "TASK-A"]
+                    if not a_muts:
+                        return
+                    injected["done"] = True
+                    rt_m = runtime_state.load_runtime_state(self.config)
+                    w_a = next(w for w in rt_m["workers"].values() if w.get("task_id") == "TASK-A")
+                    injected["run_a"] = str(w_a["run_id"])
+                    if target_container == "snap_meta":
+                        w_a["request_snapshot"]["metadata"][target_key] = "other"
+                    else:
+                        w_a.setdefault("metadata", {})[target_key] = "other"
+                    runtime_state.save_runtime_state(self.config, rt_m)
+
+                stack_b, _db, _bb = self._run_cycle_patches(run_id_factory=lambda req: f"run-{req.task_id}-b")
+                with stack_b, self._real_ai_status_bridge(before_batch_main=_inject_before_batch_main) as real_drain_b:
+                    with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain_b):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+
+                self.assertTrue(injected["done"])
+                st_mid = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_mid["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "in_progress"},
+                )
+                rt_fix = runtime_state.load_runtime_state(self.config)
+                w_fix = rt_fix["workers"][injected["run_a"]]
+                if target_container == "snap_meta":
+                    if target_key == "queue_event_id":
+                        w_fix["request_snapshot"]["metadata"][target_key] = w_fix["queue_event_id"]
+                    else:
+                        w_fix["request_snapshot"]["metadata"].pop(target_key, None)
+                else:
+                    w_fix.get("metadata", {}).pop(target_key, None)
+                runtime_state.save_runtime_state(self.config, rt_fix)
+
+                self.assertEqual(self._run_spy_cycles(1, run_id_prefix="run-batch-replay"), [[]])
+                st_end = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_end["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                )
+                events_end = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(
+                    sorted(e.get("task_id") for e in events_end if e.get("type") == "start"),
+                    ["TASK-A", "TASK-B"],
+                )
+
+    def test_p1_launch_receipt_conflict_across_envelope_and_metadata_keeps_fenced(self) -> None:
+        receipt_carriers = (
+            ("launch_receipt_envelope", lambda res, val: res["launch_receipt"].__setitem__("recovery_receipt_id", val), lambda res: res["launch_receipt"].pop("recovery_receipt_id", None)),
+            ("launch_receipt_metadata", lambda res, val: res["launch_receipt"].setdefault("metadata", {}).__setitem__("recovery_receipt_id", val), lambda res: (res["launch_receipt"].get("metadata") or {}).pop("recovery_receipt_id", None)),
+            ("launch_intent_metadata", lambda res, val: res["launch_intent"].setdefault("metadata", {}).__setitem__("recovery_receipt_id", val), lambda res: (res["launch_intent"].get("metadata") or {}).pop("recovery_receipt_id", None)),
+            ("launch_receipt_worker_metadata", lambda res, val: res["launch_receipt"]["worker"].setdefault("metadata", {}).__setitem__("recovery_receipt_id", val), lambda res: (res["launch_receipt"]["worker"].get("metadata") or {}).pop("recovery_receipt_id", None)),
+        )
+        for label, set_rcpt, clear_rcpt in receipt_carriers:
+            with self.subTest(carrier=label):
+                token = self._seed_crash_after_launch_receipt_board()
+                rt_bad = runtime_state.load_runtime_state(self.config)
+                set_rcpt(rt_bad["supervisor"]["runtime_phase_reservations"]["process_queue"], "rcpt-OTHER")
+                runtime_state.save_runtime_state(self.config, rt_bad)
+
+                self.assertEqual(self._run_spy_cycles(3, run_id_prefix="run-rcpt"), [["TASK-B"], [], []])
+                rt_mid = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_mid)
+                self.assertNotIn("run-original", rt_mid["workers"])
+                self.assertEqual(
+                    rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"]["token"],
+                    token,
+                )
+                self.assertEqual(rt_mid["queue"]["events"]["evt-restore-1"]["status"], "queued")
+                st_mid = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_mid["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_mid[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "reassigned",
+                )
+
+                clear_rcpt(rt_mid["supervisor"]["runtime_phase_reservations"]["process_queue"])
+                runtime_state.save_runtime_state(self.config, rt_mid)
+
+                self.assertEqual(self._run_spy_cycles(2, run_id_prefix="run-rcpt-fix"), [[], []])
+                rt_end = runtime_state.load_runtime_state(self.config)
+                self._assert_no_poll_errors(rt_end)
+                self.assertEqual((rt_end.get("supervisor") or {}).get("runtime_phase_reservations") or {}, {})
+                self.assertIn("run-original", rt_end["workers"])
+                st_end = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_end["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "materialized",
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                    "run-original",
+                )
+                events_end = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(
+                    sorted(e.get("task_id") for e in events_end if e.get("type") == "start"),
+                    ["TASK-A", "TASK-B"],
+                )
+                self.assertEqual(
+                    len([e for e in events_end if e.get("type") == "worker_lost_lease_recovery_materialized" and e.get("task_id") == "TASK-A"]),
+                    1,
+                )
 
 
 if __name__ == "__main__":

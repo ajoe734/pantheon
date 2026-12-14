@@ -1708,8 +1708,11 @@ def active_account_counts(
     active_statuses: set[str],
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for worker in state.get("workers", {}).values():
-        if worker.get("status") not in active_statuses:
+    workers_map = _workers_with_unresolved_launch_reservations(
+        config, state, active_statuses
+    )
+    for worker in workers_map.values():
+        if not isinstance(worker, Mapping) or worker.get("status") not in active_statuses:
             continue
         group_id = provider_account_id(
             config,
@@ -1732,11 +1735,12 @@ def queued_account_counts(
     counts: dict[str, int] = {}
     queue_records = state.get("queue", {}).get("events", {})
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-    active_queue_event_ids = {
-        str(worker.get("queue_event_id") or "")
-        for worker in state.get("workers", {}).values()
-        if worker.get("status") in active_statuses and worker.get("queue_event_id")
-    }
+    workers_map = _workers_with_unresolved_launch_reservations(
+        config, state, active_statuses, task_map=task_map
+    )
+    active_queue_event_ids = _active_queue_event_ids_from_workers(
+        workers_map, active_statuses
+    )
     if events is None:
         events = queue_events(state)
     queued_events = events
@@ -1817,17 +1821,38 @@ def active_execution_resource_counts(
     active_statuses: set[str],
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for worker in (state.get("workers", {}) or {}).values():
+    workers_map = _workers_with_unresolved_launch_reservations(
+        None, state, active_statuses, task_map=task_map
+    )
+    for worker in workers_map.values():
         if not isinstance(worker, Mapping):
             continue
         if str(worker.get("status") or "") not in active_statuses:
             continue
-        task_id = str(worker.get("task_id") or "")
-        task = task_map.get(task_id)
-        if not isinstance(task, Mapping):
-            continue
-        for res in task_execution_resources(task):
-            counts[res] = counts.get(res, 0) + 1
+        seen_res: set[str] = set()
+        raw_tids = worker.get("_all_task_ids")
+        tids: list[str] = (
+            [str(t or "").strip() for t in raw_tids if str(t or "").strip()]
+            if isinstance(raw_tids, (list, tuple, set, frozenset))
+            else []
+        )
+        primary_tid = str(worker.get("task_id") or "").strip()
+        if primary_tid and primary_tid not in tids:
+            tids.insert(0, primary_tid)
+        for tid in tids:
+            task = task_map.get(tid) if isinstance(task_map, Mapping) else None
+            if isinstance(task, Mapping):
+                for res in task_execution_resources(task):
+                    if res not in seen_res:
+                        seen_res.add(res)
+                        counts[res] = counts.get(res, 0) + 1
+        raw_worker_res = worker.get("_execution_resources")
+        if isinstance(raw_worker_res, (list, tuple, set, frozenset)):
+            for res in raw_worker_res:
+                norm_res = str(res or "").strip()
+                if norm_res and norm_res not in seen_res:
+                    seen_res.add(norm_res)
+                    counts[norm_res] = counts.get(norm_res, 0) + 1
     return counts
 
 
@@ -1848,13 +1873,12 @@ def queued_execution_resource_counts(
     active_statuses = {
         str(value) for value in settings.get("active_worker_statuses", [])
     }
-    active_queue_event_ids = {
-        str(worker.get("queue_event_id") or "")
-        for worker in (state.get("workers", {}) or {}).values()
-        if isinstance(worker, Mapping)
-        and str(worker.get("status") or "") in active_statuses
-        and worker.get("queue_event_id")
-    }
+    workers_map = _workers_with_unresolved_launch_reservations(
+        config, state, active_statuses, task_map=task_map
+    )
+    active_queue_event_ids = _active_queue_event_ids_from_workers(
+        workers_map, active_statuses
+    )
     queued_events = queue_events(state) if events is None else events
     inconsistent_event_ids = (
         exclude_event_ids
@@ -5739,6 +5763,334 @@ def _runtime_state_without_queue_event_ids(
     }
 
 
+def _active_queue_event_ids_from_workers(
+    workers: Mapping[str, Any] | None,
+    active_statuses: set[str],
+) -> set[str]:
+    """Return queue event ids already represented by active real or synthetic workers."""
+    if not isinstance(workers, Mapping):
+        return set()
+    active_qids: set[str] = set()
+    for worker in workers.values():
+        if not isinstance(worker, Mapping):
+            continue
+        if str(worker.get("status") or "") not in active_statuses:
+            continue
+        qid = str(worker.get("queue_event_id") or "").strip()
+        if qid:
+            active_qids.add(qid)
+        represented = worker.get("_represented_queue_event_ids")
+        if isinstance(represented, (set, frozenset, list, tuple)):
+            for rep_qid in represented:
+                norm_rep = str(rep_qid or "").strip()
+                if norm_rep:
+                    active_qids.add(norm_rep)
+    return active_qids
+
+
+def _unresolved_launch_reservation_workers(
+    config: dict[str, Any] | None,
+    state: Mapping[str, Any],
+    active_statuses: set[str],
+    *,
+    task_map: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build synthetic read-only active worker views for unresolved durable launches.
+
+    When a runtime phase reservation carries ``launch_intent`` or
+    ``launch_receipt`` whose launch is not yet adopted into ``state["workers"]``
+    and not conclusively dead, existing admission accounting must still charge
+    its global, lane, account, endpoint, task, and execution_resource capacity
+    without double-counting already-adopted workers or represented queue rows.
+    """
+    if not isinstance(state, Mapping):
+        return {}
+    raw_sup = state.get("supervisor")
+    if not isinstance(raw_sup, Mapping):
+        return {}
+    raw_reservations = raw_sup.get("runtime_phase_reservations")
+    if not isinstance(raw_reservations, Mapping) or not raw_reservations:
+        return {}
+
+    raw_workers = state.get("workers")
+    workers_map = raw_workers if isinstance(raw_workers, Mapping) else {}
+    existing_active_run_ids: set[str] = set()
+    for w_key, worker in workers_map.items():
+        if not isinstance(worker, Mapping):
+            continue
+        if str(worker.get("status") or "") not in active_statuses:
+            continue
+        w_run = str(worker.get("run_id") or w_key or "").strip()
+        if w_run:
+            existing_active_run_ids.add(w_run)
+    existing_active_qids = _active_queue_event_ids_from_workers(
+        workers_map, active_statuses
+    )
+    queue_events_map = (
+        (state.get("queue") or {}).get("events")
+        if isinstance(state.get("queue"), Mapping)
+        else None
+    )
+    queue_events_map = queue_events_map if isinstance(queue_events_map, Mapping) else {}
+
+    def _submap(m: Mapping[str, Any] | None, key: str) -> Mapping[str, Any]:
+        if not isinstance(m, Mapping):
+            return {}
+        sub = m.get(key)
+        return sub if isinstance(sub, Mapping) else {}
+
+    def _first_str(pairs: tuple[tuple[Mapping[str, Any], tuple[str, ...]], ...]) -> str:
+        for mapping, keys in pairs:
+            for key in keys:
+                raw_val = mapping.get(key)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    return raw_val.strip()
+        return ""
+
+    synthetic: dict[str, dict[str, Any]] = {}
+    default_active_status = (
+        "running"
+        if "running" in active_statuses
+        else (sorted(active_statuses)[0] if active_statuses else "running")
+    )
+
+    for res_key, res_entry in raw_reservations.items():
+        if not isinstance(res_entry, Mapping):
+            continue
+        raw_intent = res_entry.get("launch_intent")
+        raw_receipt = res_entry.get("launch_receipt")
+        intent_map = raw_intent if isinstance(raw_intent, Mapping) else {}
+        receipt_map = raw_receipt if isinstance(raw_receipt, Mapping) else {}
+        if not intent_map and not receipt_map:
+            continue
+
+        intent_meta = _submap(intent_map, "metadata")
+        intent_event = _submap(intent_map, "event")
+        intent_event_meta = _submap(intent_event, "metadata")
+        intent_snap = _submap(intent_map, "request_snapshot")
+        intent_snap_meta = _submap(intent_snap, "metadata")
+
+        receipt_meta = _submap(receipt_map, "metadata")
+        receipt_worker = _submap(receipt_map, "worker")
+        worker_meta = _submap(receipt_worker, "metadata")
+        worker_snap = _submap(receipt_worker, "request_snapshot")
+        worker_snap_meta = _submap(worker_snap, "metadata")
+
+        top_level_maps = (
+            receipt_worker,
+            receipt_map,
+            intent_map,
+            intent_event,
+            intent_snap,
+            worker_snap,
+        )
+
+        primary_run_id = _first_str(
+            (
+                (receipt_worker, ("run_id",)),
+                (receipt_map, ("run_id",)),
+                (intent_map, ("run_id",)),
+            )
+        )
+        top_qids: list[str] = []
+        for q_host, q_keys in (
+            (receipt_worker, ("queue_event_id",)),
+            (intent_map, ("queue_event_id",)),
+            (intent_event, ("event_id", "queue_event_id")),
+            (receipt_map, ("queue_event_id",)),
+        ):
+            for q_key in q_keys:
+                raw_q = q_host.get(q_key)
+                if isinstance(raw_q, str) and raw_q.strip() and raw_q.strip() not in top_qids:
+                    top_qids.append(raw_q.strip())
+
+        matched_q_rec: Mapping[str, Any] = {}
+        primary_qid = ""
+        for qid in top_qids:
+            if qid in queue_events_map and isinstance(queue_events_map[qid], Mapping):
+                matched_q_rec = queue_events_map[qid]
+                primary_qid = qid
+                break
+        if not primary_qid and top_qids:
+            primary_qid = top_qids[0]
+
+        if primary_run_id and primary_run_id in existing_active_run_ids:
+            continue
+        if primary_qid and primary_qid in existing_active_qids:
+            continue
+
+        if receipt_worker:
+            rw_status = str(receipt_worker.get("status") or "").strip()
+            if rw_status in {"completed", "failed", "terminated", "cancelled"} and (
+                _runtime_launch_worker_is_conclusively_exited(receipt_worker)
+            ):
+                continue
+
+        q_intent = _submap(matched_q_rec, "intent")
+        q_intent_meta = _submap(q_intent, "metadata")
+
+        candidate_tids: list[str] = []
+        for m in (*top_level_maps, q_intent):
+            raw_t = m.get("task_id")
+            if isinstance(raw_t, str) and raw_t.strip() and raw_t.strip() not in candidate_tids:
+                candidate_tids.append(raw_t.strip())
+
+        synth_key = f"__unresolved_launch__:{res_key}:{primary_run_id or 'unknown'}"
+        if synth_key in workers_map or synth_key in synthetic:
+            continue
+
+        primary_task_id = _first_str(
+            (
+                (receipt_worker, ("task_id",)),
+                (receipt_map, ("task_id",)),
+                (intent_map, ("task_id",)),
+                (intent_event, ("task_id",)),
+                (intent_snap, ("task_id",)),
+                (worker_snap, ("task_id",)),
+                (q_intent, ("task_id",)),
+            )
+        )
+        agent_id = _first_str(
+            (
+                (receipt_worker, ("agent_id",)),
+                (worker_snap, ("agent_id",)),
+                (intent_snap, ("agent_id",)),
+                (intent_map, ("delivery_endpoint_id", "agent_id")),
+                (intent_event, ("delivery_endpoint_id", "target_agent")),
+                (receipt_worker, ("logical_agent_id",)),
+                (intent_map, ("logical_agent_id",)),
+                (q_intent, ("delivery_endpoint_id", "target_agent")),
+            )
+        )
+        provider = _first_str(
+            (
+                (receipt_worker, ("provider",)),
+                (worker_snap, ("provider",)),
+                (intent_snap, ("provider",)),
+                (intent_map, ("provider",)),
+            )
+        )
+        if not provider and config is not None and agent_id:
+            provider = agent_provider_key(config, agent_id)
+        reason = ""
+        for r_map in (worker_snap, intent_snap, intent_event, q_intent):
+            raw_reason = str(r_map.get("reason") or "").strip()
+            if raw_reason and dispatch_reason_priority(raw_reason) is not None:
+                reason = raw_reason
+                break
+        if not reason:
+            reason = REASON_OWNED_IN_PROGRESS
+
+        exec_resources: list[str] = []
+        seen_resources: set[str] = set()
+        if isinstance(task_map, Mapping):
+            for tid in candidate_tids:
+                t_obj = task_map.get(tid)
+                if isinstance(t_obj, Mapping):
+                    for res in task_execution_resources(t_obj):
+                        if res not in seen_resources:
+                            seen_resources.add(res)
+                            exec_resources.append(res)
+        for meta_map in (
+            worker_snap_meta,
+            worker_meta,
+            intent_snap_meta,
+            intent_event_meta,
+            intent_meta,
+            receipt_meta,
+            q_intent_meta,
+        ):
+            meta_task = meta_map.get("task")
+            if isinstance(meta_task, Mapping):
+                for res in task_execution_resources(meta_task):
+                    if res not in seen_resources:
+                        seen_resources.add(res)
+                        exec_resources.append(res)
+            if "execution_resources" in meta_map:
+                for res in task_execution_resources(
+                    {"execution_resources": meta_map.get("execution_resources")}
+                ):
+                    if res not in seen_resources:
+                        seen_resources.add(res)
+                        exec_resources.append(res)
+
+        represented_qids = frozenset({primary_qid}) if primary_qid else frozenset()
+        synthetic[synth_key] = {
+            "run_id": primary_run_id or synth_key,
+            "status": default_active_status,
+            "task_id": primary_task_id,
+            "queue_event_id": primary_qid,
+            "agent_id": agent_id,
+            "provider": provider,
+            "request_snapshot": {"reason": reason},
+            "_unresolved_launch_reservation": True,
+            "_all_task_ids": tuple(candidate_tids),
+            "_represented_queue_event_ids": represented_qids,
+            "_execution_resources": tuple(exec_resources),
+        }
+    return synthetic
+
+
+def _workers_with_unresolved_launch_reservations(
+    config: dict[str, Any] | None,
+    state: Mapping[str, Any],
+    active_statuses: set[str],
+    *,
+    task_map: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_workers = state.get("workers") if isinstance(state, Mapping) else None
+    workers_map = dict(raw_workers) if isinstance(raw_workers, Mapping) else {}
+    synthetic = _unresolved_launch_reservation_workers(
+        config, state, active_statuses, task_map=task_map
+    )
+    if synthetic:
+        workers_map.update(synthetic)
+    return workers_map
+
+
+def _accounting_state_for_admission(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    exclude_event_ids: set[str] | None = None,
+    active_statuses: set[str] | None = None,
+    task_map: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return a non-mutating state view for admission accounting.
+
+    Excludes proven-inconsistent unlaunched recovery queue rows while keeping
+    active unresolved durable launch reservations charged against capacity.
+    """
+    base_state = (
+        _runtime_state_without_queue_event_ids(state, exclude_event_ids)
+        if exclude_event_ids
+        else state
+    )
+    if not isinstance(base_state, Mapping):
+        return base_state
+    resolved_active = (
+        active_statuses
+        if active_statuses is not None
+        else normalized_status_set(
+            ready_dispatch_settings(config).get("active_worker_statuses"), []
+        )
+    )
+    synthetic = _unresolved_launch_reservation_workers(
+        config,
+        base_state,
+        resolved_active,
+        task_map=task_map,
+    )
+    if not synthetic:
+        return base_state
+    merged_workers = dict(base_state.get("workers") or {})
+    merged_workers.update(synthetic)
+    return {
+        **base_state,
+        "workers": merged_workers,
+    }
+
+
 def build_request(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -5808,11 +6160,23 @@ def build_request(
     meta_task_id = str(metadata.get("task_id") or "").strip()
     if event_task_id and meta_task_id and meta_task_id != event_task_id:
         raise ValueError("dispatch event metadata.task_id disagrees with event.task_id")
-    event_id = str(event.get("event_id") or event.get("queue_event_id") or "").strip()
-    for raw_meta_qid in (metadata.get("event_id"), metadata.get("queue_event_id")):
-        meta_qid = str(raw_meta_qid or "").strip()
-        if event_id and meta_qid and meta_qid != event_id:
-            raise ValueError("dispatch event metadata queue_event_id disagrees with event_id")
+    raw_ev_eid = event.get("event_id")
+    raw_ev_qid = event.get("queue_event_id")
+    raw_meta_eid = metadata.get("event_id")
+    raw_meta_qid = metadata.get("queue_event_id")
+    if any(
+        raw_val is not None and not isinstance(raw_val, str)
+        for raw_val in (raw_ev_eid, raw_ev_qid, raw_meta_eid, raw_meta_qid)
+    ):
+        raise ValueError("dispatch event queue_event_id/event_id must be a string")
+    ev_qids = {
+        str(raw_val).strip()
+        for raw_val in (raw_ev_eid, raw_ev_qid, raw_meta_eid, raw_meta_qid)
+        if str(raw_val or "").strip()
+    }
+    if len(ev_qids) > 1:
+        raise ValueError("dispatch event metadata queue_event_id disagrees with event_id")
+    event_id = next(iter(ev_qids), "")
     if "task_generation" in event:
         event_gen = _strict_positive_int(event.get("task_generation"))
         if metadata.get("task_generation") is not None:
@@ -10686,14 +11050,17 @@ def prepare_dispatched_task_status_mutation(
     else:
         bound_generation = current_generation
 
+    raw_event_qids = (
+        event.get("event_id"),
+        event.get("queue_event_id"),
+        event_meta.get("event_id"),
+        event_meta.get("queue_event_id"),
+    )
+    if any(raw is not None and not isinstance(raw, str) for raw in raw_event_qids):
+        return None
     event_queue_ids = {
         str(raw).strip()
-        for raw in (
-            event.get("event_id"),
-            event.get("queue_event_id"),
-            event_meta.get("event_id"),
-            event_meta.get("queue_event_id"),
-        )
+        for raw in raw_event_qids
         if str(raw or "").strip()
     }
     if len(event_queue_ids) > 1:
@@ -10739,14 +11106,22 @@ def prepare_dispatched_task_status_mutation(
                 ev_parent = raw_ev_parent.strip()
                 if ev_parent and ev_parent != w_parent:
                     return None
-        if queue_event_id:
+        raw_worker_qid = lease_worker.get("queue_event_id")
+        if raw_worker_qid is not None and not isinstance(raw_worker_qid, str):
+            return None
+        worker_qid = str(raw_worker_qid or "").strip()
+        if queue_event_id and worker_qid and queue_event_id != worker_qid:
+            return None
+        effective_qid = queue_event_id or worker_qid
+        if effective_qid:
             if not validated_worker_nested_bindings(
                 lease_worker,
-                event_id=queue_event_id,
+                event_id=effective_qid,
                 task_id=task_id,
                 task_generation=current_generation,
             )[0]:
                 return None
+        if queue_event_id:
             q_obj = runtime_state.get("queue")
             q_events = q_obj.get("events") if isinstance(q_obj, Mapping) else None
             q_rec = q_events.get(queue_event_id) if isinstance(q_events, Mapping) else None
@@ -12051,6 +12426,8 @@ def _validate_launch_intent_binding(
     event_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate cross-copy consistency of task, generation, queue, and receipt bindings."""
+    raw_intent_meta = intent.get("metadata")
+    intent_meta = raw_intent_meta if isinstance(raw_intent_meta, Mapping) else {}
     snapshot = intent.get("request_snapshot")
     snapshot_map = snapshot if isinstance(snapshot, Mapping) else {}
     raw_snapshot_meta = snapshot_map.get("metadata")
@@ -12066,6 +12443,8 @@ def _validate_launch_intent_binding(
     raw_receipt_meta = receipt_map.get("metadata")
     receipt_meta = raw_receipt_meta if isinstance(raw_receipt_meta, Mapping) else {}
     marker_map = marker if isinstance(marker, Mapping) else {}
+    raw_marker_meta = marker_map.get("metadata")
+    marker_meta = raw_marker_meta if isinstance(raw_marker_meta, Mapping) else {}
     worker_map = worker if isinstance(worker, Mapping) else {}
     raw_worker_snapshot = worker_map.get("request_snapshot")
     worker_snapshot = (
@@ -12090,10 +12469,12 @@ def _validate_launch_intent_binding(
     malformed_metadata = any(
         raw is not None and not isinstance(raw, Mapping)
         for raw in (
+            raw_intent_meta,
             snapshot,
             raw_snapshot_meta,
             raw_intent_event_meta,
             raw_receipt_meta,
+            raw_marker_meta,
             raw_worker_snapshot,
             raw_worker_snapshot_meta,
             raw_worker_meta,
@@ -12104,6 +12485,7 @@ def _validate_launch_intent_binding(
 
     identity_maps = (
         intent,
+        intent_meta,
         snapshot_map,
         snapshot_meta,
         intent_event,
@@ -12111,6 +12493,7 @@ def _validate_launch_intent_binding(
         receipt_map,
         receipt_meta,
         marker_map,
+        marker_meta,
         worker_map,
         worker_snapshot,
         worker_snapshot_meta,
@@ -12119,13 +12502,21 @@ def _validate_launch_intent_binding(
         q_intent_meta,
     )
 
-    task_ids = {
-        str(m.get("task_id") or "").strip()
-        for m in identity_maps
-        if str(m.get("task_id") or "").strip()
-    }
-    task_conflict = len(task_ids) > 1
-    task_id = next(iter(task_ids)) if len(task_ids) == 1 else None
+    task_conflict = False
+    task_ids: set[str] = set()
+    for m in (*identity_maps, q_record):
+        raw_tid = m.get("task_id")
+        if raw_tid is None:
+            continue
+        if not isinstance(raw_tid, str):
+            task_conflict = True
+            continue
+        stripped_tid = raw_tid.strip()
+        if stripped_tid:
+            task_ids.add(stripped_tid)
+    if len(task_ids) > 1:
+        task_conflict = True
+    task_id = next(iter(task_ids)) if (not task_conflict and len(task_ids) == 1) else None
 
     parsed_gens: set[int] = set()
     generation_conflict = False
@@ -12146,35 +12537,31 @@ def _validate_launch_intent_binding(
         else None
     )
 
-    queue_ids = {
-        str(raw).strip()
-        for raw in (
-            event_id,
-            intent.get("queue_event_id"),
-            snapshot_map.get("queue_event_id"),
-            snapshot_meta.get("queue_event_id"),
-            intent_event.get("event_id"),
-            intent_event.get("queue_event_id"),
-            intent_event_meta.get("event_id"),
-            intent_event_meta.get("queue_event_id"),
-            receipt_map.get("queue_event_id"),
-            receipt_meta.get("queue_event_id"),
-            marker_map.get("queue_event_id"),
-            worker_map.get("queue_event_id"),
-            worker_snapshot.get("queue_event_id"),
-            worker_snapshot_meta.get("queue_event_id"),
-            worker_meta.get("queue_event_id"),
-            q_record.get("event_id"),
-            q_record.get("queue_event_id"),
-            q_intent.get("event_id"),
-            q_intent.get("queue_event_id"),
-            q_intent_meta.get("event_id"),
-            q_intent_meta.get("queue_event_id"),
-        )
-        if str(raw or "").strip()
-    }
-    queue_conflict = len(queue_ids) > 1
-    queue_event_id = next(iter(queue_ids)) if len(queue_ids) == 1 else None
+    queue_conflict = False
+    queue_ids: set[str] = set()
+    if event_id is not None:
+        if not isinstance(event_id, str):
+            queue_conflict = True
+        else:
+            stripped_ev = event_id.strip()
+            if stripped_ev:
+                queue_ids.add(stripped_ev)
+    for m in (*identity_maps, q_record):
+        for qk in ("event_id", "queue_event_id"):
+            raw_qid = m.get(qk)
+            if raw_qid is None:
+                continue
+            if not isinstance(raw_qid, str):
+                queue_conflict = True
+                continue
+            stripped_qid = raw_qid.strip()
+            if stripped_qid:
+                queue_ids.add(stripped_qid)
+    if len(queue_ids) > 1:
+        queue_conflict = True
+    queue_event_id = (
+        next(iter(queue_ids)) if (not queue_conflict and len(queue_ids) == 1) else None
+    )
 
     run_conflict = False
     collected_run_ids: set[str] = set()
@@ -12197,15 +12584,25 @@ def _validate_launch_intent_binding(
         if collected_run_ids and (not w_run_id or collected_run_ids != {w_run_id}):
             run_conflict = True
 
-    receipt_ids = {
-        str(m.get("recovery_receipt_id") or "").strip()
-        for m in (*identity_maps, q_record)
-        if str(m.get("recovery_receipt_id") or "").strip()
-    }
-    receipt_conflict = len(receipt_ids) > 1
-    has_any_receipt = len(receipt_ids) > 0
+    receipt_conflict = False
+    receipt_ids: set[str] = set()
+    for m in (*identity_maps, q_record):
+        raw_rcpt = m.get("recovery_receipt_id")
+        if raw_rcpt is None:
+            continue
+        if not isinstance(raw_rcpt, str):
+            receipt_conflict = True
+            continue
+        stripped_rcpt = raw_rcpt.strip()
+        if stripped_rcpt:
+            receipt_ids.add(stripped_rcpt)
+    if len(receipt_ids) > 1:
+        receipt_conflict = True
+    has_any_receipt = len(receipt_ids) > 0 or receipt_conflict
     recovery_receipt_id = (
-        next(iter(receipt_ids)) if len(receipt_ids) == 1 else None
+        next(iter(receipt_ids))
+        if (not receipt_conflict and len(receipt_ids) == 1)
+        else None
     )
 
     return {
@@ -12272,6 +12669,12 @@ def _validated_launch_recovery_parent_binding(
         if (ab_retry or ab_approval) != worker_parent:
             return False
 
+    for parent_host in (intent, worker, marker, receipt):
+        if isinstance(parent_host, Mapping):
+            raw_host_meta = parent_host.get("metadata")
+            if raw_host_meta is not None and not isinstance(raw_host_meta, Mapping):
+                return False
+
     def _submap(m: Mapping[str, Any] | None, key: str) -> Mapping[str, Any]:
         if not isinstance(m, Mapping):
             return {}
@@ -12282,6 +12685,7 @@ def _validated_launch_recovery_parent_binding(
     intent_event = _submap(intent, "event")
     worker_snap = _submap(worker, "request_snapshot")
     parent_containers: tuple[Mapping[str, Any], ...] = (
+        _submap(intent, "metadata"),
         intent_snap,
         _submap(intent_snap, "metadata"),
         intent_event,
@@ -12292,6 +12696,7 @@ def _validated_launch_recovery_parent_binding(
         receipt if isinstance(receipt, Mapping) else {},
         _submap(receipt, "metadata"),
         marker if isinstance(marker, Mapping) else {},
+        _submap(marker, "metadata"),
     )
     for container in parent_containers:
         for pk in ("parent_run_id", "retry_parent_run_id", "approval_parent_run_id"):
@@ -12327,6 +12732,7 @@ def _verified_adopted_recovery_receipt_id(
     queue_record: Mapping[str, Any],
     event_id: str,
     marker: Mapping[str, Any] | None = None,
+    receipt: Mapping[str, Any] | None = None,
     adopted_from_marker: bool = False,
 ) -> str | None:
     """Verify recovery receipt binding across adopted worker, launch intent, and queue record."""
@@ -12336,6 +12742,7 @@ def _verified_adopted_recovery_receipt_id(
         intent=intent,
         marker=marker,
         worker=worker,
+        receipt=receipt,
         queue_record=queue_record,
         event_id=event_id,
     )
@@ -12395,7 +12802,7 @@ def _worker_record_from_runtime_launch_marker(
     if not isinstance(snapshot, dict):
         return None
     binding = _validate_launch_intent_binding(intent=intent, marker=marker)
-    if binding["identity_conflict"]:
+    if binding["identity_conflict"] or binding["receipt_conflict"]:
         return None
     run_id = str(marker.get("run_id") or "")
     task_id = binding["task_id"] or ""
@@ -12663,7 +13070,7 @@ def _launch_binding_matches_identity(
     expected_event_id: str | None = None,
 ) -> bool:
     """Return True only when intent and worker agree on exact task, queue, and generation."""
-    if binding.get("identity_conflict"):
+    if binding.get("identity_conflict") or binding.get("receipt_conflict"):
         return False
     bound_task_id = str(binding.get("task_id") or "").strip()
     bound_event_id = str(binding.get("queue_event_id") or "").strip()
@@ -13866,6 +14273,7 @@ def _recover_runtime_phase_reservation(
                 queue_record=queue_record,
                 event_id=event_id,
                 marker=adopted_marker,
+                receipt=receipt_map,
                 adopted_from_marker=adopted_from_marker,
             )
             if run_id in workers_map:
@@ -13891,10 +14299,17 @@ def _recover_runtime_phase_reservation(
                     queue_record=queue_record,
                     event_id=event_id,
                     marker=adopted_marker,
+                    receipt=receipt_map,
                     adopted_from_marker=False,
                 )
                 if persisted_verified_receipt_id != verified_receipt_id:
                     return False
+            if (
+                binding["identity_conflict"]
+                or binding["receipt_conflict"]
+                or (binding["has_any_receipt"] and verified_receipt_id is None)
+            ):
+                return False
             adopted_worker["recovery_receipt_id"] = verified_receipt_id
             workspace_lease_to_write: tuple[str, dict[str, Any]] | None = None
             if "workspace_lease" in intent:
@@ -13988,11 +14403,7 @@ def _recover_runtime_phase_reservation(
                 require_actor=False,
             ):
                 return False
-            allow_post_adoption_sync = (
-                not binding["identity_conflict"]
-                and not binding["receipt_conflict"]
-                and (not binding["has_any_receipt"] or verified_receipt_id is not None)
-            )
+            allow_post_adoption_sync = True
             current.setdefault("workers", {}).setdefault(run_id, adopted_worker)
             persisted_worker = current["workers"][run_id]
             if verified_receipt_id and not str(persisted_worker.get("recovery_receipt_id") or "").strip():
@@ -18547,7 +18958,6 @@ def reconcile_unavailable_assignments(
     active_statuses = normalized_status_set(
         ready_dispatch_settings(config).get("active_worker_statuses"), []
     )
-    _active_agents, active_pairs = active_worker_indexes(state, active_statuses)
     task_map = {str(task.get("id") or ""): task for task in tasks}
     inconsistent_event_ids, _ = _proven_inconsistent_recovery_queue_rows(
         config,
@@ -18555,9 +18965,14 @@ def reconcile_unavailable_assignments(
         task_map=task_map,
         status=status,
     )
-    accounting_state = _runtime_state_without_queue_event_ids(
-        state, inconsistent_event_ids
+    accounting_state = _accounting_state_for_admission(
+        config,
+        state,
+        exclude_event_ids=inconsistent_event_ids,
+        active_statuses=active_statuses,
+        task_map=task_map,
     )
+    _active_agents, active_pairs = active_worker_indexes(accounting_state, active_statuses)
     _pending_agents, pending_pairs, _pending_keys = outstanding_delivery_indexes(
         config,
         accounting_state,
@@ -20716,8 +21131,12 @@ def _worker_recovery_candidate_has_capacity(
         queued,
         status=status,
     )
-    accounting_state = _runtime_state_without_queue_event_ids(
-        state, inconsistent_event_ids
+    accounting_state = _accounting_state_for_admission(
+        config,
+        state,
+        exclude_event_ids=inconsistent_event_ids,
+        active_statuses=active_statuses,
+        task_map=task_map,
     )
     _active_agents, active_pairs = active_worker_indexes(accounting_state, active_statuses)
     _pending_agents, pending_pairs, _pending_keys = outstanding_delivery_indexes(
@@ -20781,8 +21200,9 @@ def _worker_recovery_candidate_has_capacity(
         resource_limits=resource_limits,
         live_total=sum(
             1
-            for worker in (state.get("workers") or {}).values()
-            if str(worker.get("status") or "") in active_statuses
+            for worker in (accounting_state.get("workers") or {}).values()
+            if isinstance(worker, Mapping)
+            and str(worker.get("status") or "") in active_statuses
         ),
     )
     return bool(decision.eligible)
@@ -23180,15 +23600,29 @@ def task_dependency_signature(task: dict[str, Any], task_lookup: TaskResolver | 
 def active_worker_indexes(state: dict[str, Any], active_statuses: set[str]) -> tuple[set[str], set[tuple[str, str]]]:
     agents: set[str] = set()
     task_agents: set[tuple[str, str]] = set()
-    for worker in state.get("workers", {}).values():
+    workers_map = _workers_with_unresolved_launch_reservations(
+        None, state, active_statuses
+    )
+    for worker in workers_map.values():
+        if not isinstance(worker, Mapping):
+            continue
         if worker.get("status") not in active_statuses:
             continue
         agent_id = str(worker.get("agent_id") or "")
-        task_id = str(worker.get("task_id") or "")
         if agent_id:
             agents.add(agent_id)
-        if task_id and agent_id:
-            task_agents.add((task_id, agent_id))
+        raw_tids = worker.get("_all_task_ids")
+        tids: list[str] = (
+            [str(t or "").strip() for t in raw_tids if str(t or "").strip()]
+            if isinstance(raw_tids, (list, tuple, set, frozenset))
+            else []
+        )
+        primary_tid = str(worker.get("task_id") or "").strip()
+        if primary_tid and primary_tid not in tids:
+            tids.insert(0, primary_tid)
+        for task_id in tids:
+            if task_id and agent_id:
+                task_agents.add((task_id, agent_id))
     return agents, task_agents
 
 
@@ -24378,10 +24812,15 @@ def agent_dispatch_loads(
     exclude_event_ids: set[str] | None = None,
 ) -> dict[str, list[int]]:
     loads: dict[str, list[int]] = {}
-    represented_queue_event_ids: set[str] = set()
+    workers_map = _workers_with_unresolved_launch_reservations(
+        config, state, active_statuses, task_map=task_map
+    )
+    represented_queue_event_ids = _active_queue_event_ids_from_workers(
+        workers_map, active_statuses
+    )
 
-    for worker in state.get("workers", {}).values():
-        if worker.get("status") not in active_statuses:
+    for worker in workers_map.values():
+        if not isinstance(worker, Mapping) or worker.get("status") not in active_statuses:
             continue
         reason = str(worker.get("request_snapshot", {}).get("reason") or "")
         priority = dispatch_reason_priority(reason)
@@ -24391,9 +24830,6 @@ def agent_dispatch_loads(
         if not agent_name:
             continue
         loads.setdefault(agent_name, []).append(priority)
-        queue_event_id = str(worker.get("queue_event_id") or "")
-        if queue_event_id:
-            represented_queue_event_ids.add(queue_event_id)
 
     queue_records = state.get("queue", {}).get("events", {})
     queued_events = queue_events(state) if events is None else events
@@ -25038,7 +25474,15 @@ def evaluate_queued_delivery_admission(
         if str(candidate.get("event_id") or "").strip() not in excluded_ids
         and _queue_event_precedes(candidate, event)
     ]
-    delivery_state = _runtime_state_without_queue_event_ids(state, excluded_ids)
+    delivery_state = _accounting_state_for_admission(
+        config,
+        state,
+        exclude_event_ids=excluded_ids,
+        active_statuses=normalized_status_set(
+            ready_dispatch_settings(config).get("active_worker_statuses"), []
+        ),
+        task_map=task_map,
+    )
     settings = ready_dispatch_settings(config)
     active_statuses = normalized_status_set(settings.get("active_worker_statuses"), [])
     _active_agents, active_pairs = active_worker_indexes(delivery_state, active_statuses)
@@ -25182,8 +25626,12 @@ def dispatch_ready_tasks(
         task_map=task_map,
         status=status,
     )
-    accounting_state = _runtime_state_without_queue_event_ids(
-        state, inconsistent_event_ids
+    accounting_state = _accounting_state_for_admission(
+        config,
+        state,
+        exclude_event_ids=inconsistent_event_ids,
+        active_statuses=active_statuses,
+        task_map=task_map,
     )
     _active_agents, active_task_agents = active_worker_indexes(
         accounting_state, active_statuses
@@ -25256,10 +25704,19 @@ def dispatch_ready_tasks(
         return changed
 
     max_concurrent = ready_dispatch_max_concurrent_workers(config)
-    live_total = (
-        live_total_snapshot
-        if live_total_snapshot is not None
-        else sum(len(pids) for pids in scan_live_worker_pids_by_agent().values())
+    active_accounting_count = sum(
+        1
+        for worker in (accounting_state.get("workers") or {}).values()
+        if isinstance(worker, Mapping)
+        and str(worker.get("status") or "") in active_statuses
+    )
+    live_total = max(
+        (
+            live_total_snapshot
+            if live_total_snapshot is not None
+            else sum(len(pids) for pids in scan_live_worker_pids_by_agent().values())
+        ),
+        active_accounting_count,
     )
     pending_only_total = len(pending_task_ids - active_task_ids)
     if max_concurrent is not None:
@@ -25569,8 +26026,12 @@ def reserve_dispatch_plan(
         task_map=task_map,
         status=dispatch_status,
     )
-    accounting_state = _runtime_state_without_queue_event_ids(
-        state, inconsistent_event_ids
+    accounting_state = _accounting_state_for_admission(
+        config,
+        state,
+        exclude_event_ids=inconsistent_event_ids,
+        active_statuses=active_statuses,
+        task_map=task_map,
     )
     _active_agents, active_pairs = active_worker_indexes(accounting_state, active_statuses)
     _pending_agents, pending_pairs, pending_keys = outstanding_delivery_indexes(
@@ -25621,8 +26082,9 @@ def reserve_dispatch_plan(
     resolver = task_resolver_for_config(config, task_map)
     active_worker_count = sum(
         1
-        for worker in (state.get("workers") or {}).values()
-        if str(worker.get("status") or "") in active_statuses
+        for worker in (accounting_state.get("workers") or {}).values()
+        if isinstance(worker, Mapping)
+        and str(worker.get("status") or "") in active_statuses
     )
     live_total = max(active_worker_count, max(0, int(plan.get("live_total") or 0)))
     planned_at = str(plan.get("planned_at") or utc_now())
@@ -25657,8 +26119,12 @@ def reserve_dispatch_plan(
         if not task_obj:
             continue
         endpoint_id = str(event.get("delivery_endpoint_id") or "").strip() or None
-        current_accounting_state = _runtime_state_without_queue_event_ids(
-            state, inconsistent_event_ids
+        current_accounting_state = _accounting_state_for_admission(
+            config,
+            state,
+            exclude_event_ids=inconsistent_event_ids,
+            active_statuses=active_statuses,
+            task_map=task_map,
         )
         admission = evaluate_task_delivery_admission(
             config,
@@ -25778,8 +26244,12 @@ def explain_dispatch_for_task(
         task_map=task_map,
         status=status,
     )
-    accounting_state = _runtime_state_without_queue_event_ids(
-        state, inconsistent_event_ids
+    accounting_state = _accounting_state_for_admission(
+        config,
+        state,
+        exclude_event_ids=inconsistent_event_ids,
+        active_statuses=active_statuses,
+        task_map=task_map,
     )
     _active_agents, active_pairs = active_worker_indexes(
         accounting_state, active_statuses
@@ -25832,8 +26302,15 @@ def explain_dispatch_for_task(
     except (TypeError, ValueError):
         cooldown = 900.0
     checked_at = utc_now()
+    active_accounting_count = sum(
+        1
+        for worker in (accounting_state.get("workers") or {}).values()
+        if isinstance(worker, Mapping)
+        and str(worker.get("status") or "") in active_statuses
+    )
     if live_total is None:
         live_total = sum(len(pids) for pids in scan_live_worker_pids_by_agent().values())
+    live_total = max(int(live_total), active_accounting_count)
     if activity_events is None:
         activity_events = recent_governance_activity_events(config)
     result: dict[str, Any] = {

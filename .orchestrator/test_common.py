@@ -5933,6 +5933,13 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
             ("worker_meta_retry_parent_conflict", lambda w: w["metadata"].__setitem__("retry_parent_run_id", "other-parent")),
             ("non_str_run_id", lambda w: w["request_snapshot"]["metadata"].__setitem__("run_id", 123)),
             ("non_str_parent_run_id", lambda w: w.__setitem__("parent_run_id", 123)),
+            ("worker_event_id_conflict", lambda w: w.__setitem__("event_id", "evt-other")),
+            ("snap_event_id_conflict", lambda w: w["request_snapshot"].__setitem__("event_id", "evt-other")),
+            ("snap_meta_event_id_conflict", lambda w: w["request_snapshot"]["metadata"].__setitem__("event_id", "evt-other")),
+            ("worker_meta_event_id_conflict", lambda w: w["metadata"].__setitem__("event_id", "evt-other")),
+            ("worker_meta_queue_event_id_conflict", lambda w: w["metadata"].__setitem__("queue_event_id", "evt-other")),
+            ("non_str_snap_meta_event_id", lambda w: w["request_snapshot"]["metadata"].__setitem__("event_id", 99)),
+            ("non_str_worker_receipt", lambda w: w.__setitem__("recovery_receipt_id", 99)),
         ):
             with self.subTest(nested_run_or_parent_case=label):
                 bad_w = copy.deepcopy(valid_worker)
@@ -5943,6 +5950,46 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                     ),
                     (False, ""),
                 )
+
+        # Non-string queue_event_id / event_id / recovery_receipt_id in queue intent fails closed.
+        for bad_q_label, bad_q_mut in (
+            ("non_str_intent_event_id", lambda q: q["intent"].__setitem__("event_id", 42)),
+            ("non_str_intent_meta_qid", lambda q: q["intent"]["metadata"].__setitem__("queue_event_id", 42)),
+            ("non_str_record_receipt", lambda q: q.__setitem__("recovery_receipt_id", 42)),
+        ):
+            with self.subTest(queue_non_str_case=bad_q_label):
+                bad_q = copy.deepcopy(base_record)
+                bad_q_mut(bad_q)
+                self.assertEqual(
+                    common.validated_queue_intent_binding(
+                        bad_q, event_id="evt-1", task_id="TASK-1", task_generation=1
+                    ),
+                    (False, ""),
+                )
+
+        # Retained retry ancestor with conflicting nested event_id fails closed.
+        bad_anc_workers = {
+            "run-old": {
+                "run_id": "run-old",
+                "task_id": "TASK-1",
+                "task_generation": 1,
+                "queue_event_id": "evt-1",
+                "logical_agent_id": "codex",
+                "request_snapshot": {
+                    "reason": "owned_ready_dispatch",
+                    "metadata": {"event_id": "evt-other"},
+                },
+            }
+        }
+        self.assertFalse(
+            common.validated_retained_retry_ancestry(
+                None,
+                bad_anc_workers,
+                start_parent_run_id="run-old",
+                expected_actor_norm="codex",
+                expected_role="owner",
+            )
+        )
 
     def test_worker_retry_parent_matches_recovery_replacement(self) -> None:
         rt = self._base_runtime()
@@ -7262,3 +7309,39 @@ class WorkerRunMatchesRecoveryReplacementTests(unittest.TestCase):
                 same_run_only=True,
             )
         )
+
+        # Receipt or intent metadata conflicts (event_id / recovery_receipt_id) fail closed in same_run_only mode.
+        for label, mutate_res in (
+            (
+                "launch_receipt_envelope_receipt_conflict",
+                lambda res: res["launch_receipt"].__setitem__("recovery_receipt_id", "rcpt-other"),
+            ),
+            (
+                "launch_receipt_meta_receipt_conflict",
+                lambda res: res["launch_receipt"].__setitem__("metadata", {"recovery_receipt_id": "rcpt-other"}),
+            ),
+            (
+                "launch_intent_meta_event_id_conflict",
+                lambda res: res["launch_intent"].__setitem__("metadata", {"event_id": "evt-other"}),
+            ),
+            (
+                "launch_receipt_worker_snap_meta_event_id_conflict",
+                lambda res: res["launch_receipt"]["worker"].__setitem__(
+                    "request_snapshot", {"metadata": {"event_id": "evt-other"}}
+                ),
+            ),
+        ):
+            with self.subTest(reservation_metadata_conflict=label):
+                conflict_state = copy.deepcopy(base_state)
+                mutate_res(conflict_state["supervisor"]["runtime_phase_reservations"]["process_queue"])
+                self.assertTrue(
+                    common.has_unresolved_launch_reservation_for_candidate(
+                        conflict_state,
+                        event_id="evt-a",
+                        task_id="TASK-A",
+                        run_id="run-winner",
+                        receipt_id="rcpt-a",
+                        task_generation=3,
+                        same_run_only=True,
+                    )
+                )

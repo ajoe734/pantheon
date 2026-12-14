@@ -5858,6 +5858,18 @@ def validated_retained_retry_ancestry(
         anc_snap = anc.get("request_snapshot")
         if anc_snap is not None and not isinstance(anc_snap, Mapping):
             return False
+        anc_qid = str(anc.get("queue_event_id") or "").strip()
+        anc_tid = str(anc.get("task_id") or "").strip()
+        anc_gen = _exact_positive_int(anc.get("task_generation"))
+        if anc_qid and anc_tid and anc_gen is not None:
+            anc_nested_ok, _ = validated_worker_nested_bindings(
+                anc,
+                event_id=anc_qid,
+                task_id=anc_tid,
+                task_generation=anc_gen,
+            )
+            if not anc_nested_ok:
+                return False
         anc_reason = (
             str(anc_snap.get("reason") or "").strip()
             if isinstance(anc_snap, Mapping)
@@ -5908,14 +5920,26 @@ def validated_queue_intent_binding(
         intent_meta.get("event_id"),
         intent_meta.get("queue_event_id"),
     ):
+        if raw_qid is not None and not isinstance(raw_qid, str):
+            return False, ""
         qid = str(raw_qid or "").strip()
         if qid and qid != norm_event_id:
             return False, ""
 
+    for raw_tid in (
+        intent.get("task_id"),
+        intent_meta.get("task_id"),
+        queue_record.get("task_id"),
+    ):
+        if raw_tid is not None and not isinstance(raw_tid, str):
+            return False, ""
     if str(intent.get("task_id") or "").strip() != norm_task_id:
         return False, ""
     meta_task_id = str(intent_meta.get("task_id") or "").strip()
     if meta_task_id and meta_task_id != norm_task_id:
+        return False, ""
+    rec_task_id = str(queue_record.get("task_id") or "").strip()
+    if rec_task_id and rec_task_id != norm_task_id:
         return False, ""
 
     if _exact_positive_int(intent.get("task_generation")) != norm_gen:
@@ -5976,12 +6000,21 @@ def validated_queue_intent_binding(
                 if nested_parent and (not queue_parent or nested_parent != queue_parent):
                     return False, ""
 
-    top_receipt = str(intent.get("recovery_receipt_id") or "").strip()
-    meta_receipt = str(intent_meta.get("recovery_receipt_id") or "").strip()
+    raw_top_receipt = intent.get("recovery_receipt_id")
+    raw_meta_receipt = intent_meta.get("recovery_receipt_id")
+    raw_record_receipt = queue_record.get("recovery_receipt_id")
+    if (
+        (raw_top_receipt is not None and not isinstance(raw_top_receipt, str))
+        or (raw_meta_receipt is not None and not isinstance(raw_meta_receipt, str))
+        or (raw_record_receipt is not None and not isinstance(raw_record_receipt, str))
+    ):
+        return False, ""
+    top_receipt = str(raw_top_receipt or "").strip()
+    meta_receipt = str(raw_meta_receipt or "").strip()
     if top_receipt and meta_receipt and top_receipt != meta_receipt:
         return False, ""
     intent_receipt = top_receipt or meta_receipt
-    record_receipt = str(queue_record.get("recovery_receipt_id") or "").strip()
+    record_receipt = str(raw_record_receipt or "").strip()
     if record_receipt and record_receipt != intent_receipt:
         return False, ""
     return True, intent_receipt
@@ -6033,9 +6066,23 @@ def validated_worker_nested_bindings(
     if worker_parent and worker_run_id and worker_parent == worker_run_id:
         return False, ""
 
+    raw_worker_event = worker.get("event_id")
+    if raw_worker_event is not None:
+        if not isinstance(raw_worker_event, str):
+            return False, ""
+        worker_event = raw_worker_event.strip()
+        if worker_event and worker_event != norm_event_id:
+            return False, ""
+    raw_worker_receipt = worker.get("recovery_receipt_id")
+    if raw_worker_receipt is not None and not isinstance(raw_worker_receipt, str):
+        return False, ""
+
     nested_receipts: set[str] = set()
     for m in (req_snap, req_meta, worker_meta):
-        nested_task = str(m.get("task_id") or "").strip()
+        raw_nested_task = m.get("task_id")
+        if raw_nested_task is not None and not isinstance(raw_nested_task, str):
+            return False, ""
+        nested_task = str(raw_nested_task or "").strip()
         if nested_task and nested_task != norm_task_id:
             return False, ""
         if (
@@ -6043,9 +6090,13 @@ def validated_worker_nested_bindings(
             and _exact_positive_int(m.get("task_generation")) != norm_gen
         ):
             return False, ""
-        nested_qid = str(m.get("queue_event_id") or "").strip()
-        if nested_qid and nested_qid != norm_event_id:
-            return False, ""
+        for qk in ("queue_event_id", "event_id"):
+            raw_nested_qid = m.get(qk)
+            if raw_nested_qid is not None and not isinstance(raw_nested_qid, str):
+                return False, ""
+            nested_qid = str(raw_nested_qid or "").strip()
+            if nested_qid and nested_qid != norm_event_id:
+                return False, ""
         for rk in ("run_id", "worker_run_id"):
             raw_nested_run = m.get(rk)
             if raw_nested_run is not None:
@@ -6062,14 +6113,17 @@ def validated_worker_nested_bindings(
                 nested_parent = raw_nested_parent.strip()
                 if nested_parent and (not worker_parent or nested_parent != worker_parent):
                     return False, ""
-        nested_rcpt = str(m.get("recovery_receipt_id") or "").strip()
+        raw_nested_rcpt = m.get("recovery_receipt_id")
+        if raw_nested_rcpt is not None and not isinstance(raw_nested_rcpt, str):
+            return False, ""
+        nested_rcpt = str(raw_nested_rcpt or "").strip()
         if nested_rcpt:
             nested_receipts.add(nested_rcpt)
 
     if len(nested_receipts) > 1:
         return False, ""
     nested_receipt = next(iter(nested_receipts), "")
-    worker_receipt = str(worker.get("recovery_receipt_id") or "").strip()
+    worker_receipt = str(raw_worker_receipt or "").strip()
     if worker_receipt and nested_receipt and worker_receipt != nested_receipt:
         return False, ""
     return True, nested_receipt
@@ -8464,27 +8518,44 @@ def has_unresolved_launch_reservation_for_candidate(
         receipt_ids: set[str] = set()
         base_task_generations: set[int] = set()
         generation_malformed = False
+        malformed_id = False
 
         def _collect_ids(
             mapping: Mapping[str, Any],
             *,
             run_target: set[str],
         ) -> None:
-            nonlocal generation_malformed
-            tid = str(mapping.get("task_id") or "").strip()
-            if tid:
-                task_ids.add(tid)
+            nonlocal generation_malformed, malformed_id
+            raw_tid = mapping.get("task_id")
+            if raw_tid is not None and not isinstance(raw_tid, str):
+                malformed_id = True
+            else:
+                tid = str(raw_tid or "").strip()
+                if tid:
+                    task_ids.add(tid)
             for qk in ("queue_event_id", "event_id"):
-                qid = str(mapping.get(qk) or "").strip()
-                if qid:
-                    event_ids.add(qid)
+                raw_qid = mapping.get(qk)
+                if raw_qid is not None and not isinstance(raw_qid, str):
+                    malformed_id = True
+                else:
+                    qid = str(raw_qid or "").strip()
+                    if qid:
+                        event_ids.add(qid)
             for rk in ("run_id", "worker_run_id"):
-                rid = str(mapping.get(rk) or "").strip()
-                if rid:
-                    run_target.add(rid)
-            rcpt = str(mapping.get("recovery_receipt_id") or "").strip()
-            if rcpt:
-                receipt_ids.add(rcpt)
+                raw_rid = mapping.get(rk)
+                if raw_rid is not None and not isinstance(raw_rid, str):
+                    malformed_id = True
+                else:
+                    rid = str(raw_rid or "").strip()
+                    if rid:
+                        run_target.add(rid)
+            raw_rcpt = mapping.get("recovery_receipt_id")
+            if raw_rcpt is not None and not isinstance(raw_rcpt, str):
+                malformed_id = True
+            else:
+                rcpt = str(raw_rcpt or "").strip()
+                if rcpt:
+                    receipt_ids.add(rcpt)
             if "task_generation" in mapping and mapping.get("task_generation") is not None:
                 parsed_gen = _exact_positive_int(mapping.get("task_generation"))
                 if parsed_gen is None:
@@ -8512,6 +8583,11 @@ def has_unresolved_launch_reservation_for_candidate(
 
         if isinstance(launch_intent, Mapping):
             _collect_ids(launch_intent, run_target=intent_run_ids)
+            intent_meta = launch_intent.get("metadata")
+            if intent_meta is not None and not isinstance(intent_meta, Mapping):
+                return True
+            if isinstance(intent_meta, Mapping):
+                _collect_ids(intent_meta, run_target=intent_run_ids)
             for sub_key in ("event", "request_snapshot"):
                 if not _collect_nested_sub(
                     launch_intent, sub_key, run_target=intent_run_ids
@@ -8520,6 +8596,11 @@ def has_unresolved_launch_reservation_for_candidate(
 
         if isinstance(launch_receipt, Mapping):
             _collect_ids(launch_receipt, run_target=receipt_run_ids)
+            receipt_meta = launch_receipt.get("metadata")
+            if receipt_meta is not None and not isinstance(receipt_meta, Mapping):
+                return True
+            if isinstance(receipt_meta, Mapping):
+                _collect_ids(receipt_meta, run_target=receipt_run_ids)
             rec_worker = launch_receipt.get("worker")
             if rec_worker is not None and not isinstance(rec_worker, Mapping):
                 return True
@@ -8549,6 +8630,10 @@ def has_unresolved_launch_reservation_for_candidate(
             and receipt_run_ids == {receipt_worker_run_id}
             and (not intent_run_ids or intent_run_ids == {receipt_worker_run_id})
             and not generation_malformed
+            and not malformed_id
+            and len(base_task_ids) <= 1
+            and len(base_event_ids) <= 1
+            and len(base_receipt_ids) <= 1
         )
 
         proof_valid = False
@@ -8562,19 +8647,28 @@ def has_unresolved_launch_reservation_for_candidate(
             proof_worker_run_id = str(superseded_proof.get("worker_run_id") or "").strip()
             proof_winning_run_id = str(superseded_proof.get("winning_run_id") or "").strip()
             proof_task_id = str(superseded_proof.get("task_id") or "").strip()
-            proof_event_id = str(superseded_proof.get("queue_event_id") or "").strip()
+            proof_q_eid = str(superseded_proof.get("queue_event_id") or "").strip()
+            proof_alt_eid = str(superseded_proof.get("event_id") or "").strip()
+            proof_event_conflict = bool(
+                proof_q_eid and proof_alt_eid and proof_q_eid != proof_alt_eid
+            )
+            proof_event_id = proof_q_eid or proof_alt_eid
             proof_receipt_id = str(superseded_proof.get("recovery_receipt_id") or "").strip()
             proof_task_generation = _exact_positive_int(superseded_proof.get("task_generation"))
             if proof_worker_run_id:
                 run_ids.add(proof_worker_run_id)
             if proof_task_id:
                 task_ids.add(proof_task_id)
-            if proof_event_id:
-                event_ids.add(proof_event_id)
+            if proof_q_eid:
+                event_ids.add(proof_q_eid)
+            if proof_alt_eid:
+                event_ids.add(proof_alt_eid)
             if proof_receipt_id:
                 receipt_ids.add(proof_receipt_id)
             proof_valid = bool(
-                proof_worker_run_id
+                not malformed_id
+                and not proof_event_conflict
+                and proof_worker_run_id
                 and proof_winning_run_id
                 and proof_worker_run_id != proof_winning_run_id
                 and proof_task_id

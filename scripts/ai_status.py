@@ -11735,7 +11735,27 @@ def _validate_supervisor_dispatch_batch_authority(
             )
 
     binding = getattr(_STATUS_COMMAND_LEASE_LOCAL, "binding", None)
-    mutation_queue_event_id = str(mutation.get("queue_event_id") or "").strip()
+    raw_mutation_qid = mutation.get("queue_event_id")
+    raw_mutation_eid = mutation.get("event_id")
+    if (
+        (raw_mutation_qid is not None and not isinstance(raw_mutation_qid, str))
+        or (raw_mutation_eid is not None and not isinstance(raw_mutation_eid, str))
+    ):
+        raise RuntimeError(
+            f"Supervisor dispatch batch invalid queue_event_id for {task_id}"
+        )
+    mutation_queue_event_id = str(raw_mutation_qid or "").strip()
+    mutation_event_id = str(raw_mutation_eid or "").strip()
+    if (
+        mutation_queue_event_id
+        and mutation_event_id
+        and mutation_queue_event_id != mutation_event_id
+    ):
+        raise RuntimeError(
+            f"Supervisor dispatch batch queue binding mismatch for {task_id}: "
+            f"{mutation_event_id} != {mutation_queue_event_id}"
+        )
+    mutation_queue_event_id = mutation_queue_event_id or mutation_event_id
     mutation_receipt_id = str(mutation.get("recovery_receipt_id") or "").strip()
     has_runtime_binding = (
         isinstance(binding, Mapping)

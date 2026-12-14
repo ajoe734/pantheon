@@ -3466,6 +3466,134 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
             )
         self.assertEqual(ai_status.get_task(st_ok, "BATCH-ONE")["status"], "in_progress")
 
+    def test_batch_authority_rejects_worker_event_id_aliases_without_starving_batch_two(
+        self,
+    ) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        commands = {"start": ai_status.command_start}
+
+        def _make_two_task_fixture():
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 1
+            st["tasks"][1]["generation"] = 1
+            mut_one = {**self.mutations[0], "queue_event_id": "evt-one", "task_generation": 1}
+            mut_two = {**self.mutations[1], "queue_event_id": "evt-two", "task_generation": 1}
+            rt = {
+                "workers": {
+                    "run-one": {
+                        "run_id": "run-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-one",
+                        "agent_id": "codex",
+                        "logical_agent_id": "codex",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "request_snapshot": {
+                            "task_id": "BATCH-ONE",
+                            "task_generation": 1,
+                            "metadata": {
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "queue_event_id": "evt-one",
+                            },
+                        },
+                    },
+                    "run-two": {
+                        "run_id": "run-two",
+                        "task_id": "BATCH-TWO",
+                        "task_generation": 1,
+                        "queue_event_id": "evt-two",
+                        "agent_id": "codex2",
+                        "logical_agent_id": "codex2",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                    },
+                },
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": "started",
+                            "run_id": "run-one",
+                            "lease_owner": "run-one",
+                            "lease_expires_at": future_iso,
+                            "intent": {
+                                "event_id": "evt-one",
+                                "queue_event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 1,
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                            },
+                        },
+                        "evt-two": {
+                            "status": "started",
+                            "run_id": "run-two",
+                            "lease_owner": "run-two",
+                            "lease_expires_at": future_iso,
+                            "intent": {
+                                "event_id": "evt-two",
+                                "queue_event_id": "evt-two",
+                                "task_id": "BATCH-TWO",
+                                "task_generation": 1,
+                                "target_agent": "Codex2",
+                                "target_display_name": "Codex2",
+                            },
+                        },
+                    }
+                },
+            }
+            return st, mut_one, mut_two, rt
+
+        for label, corrupt_fn, repair_fn in (
+            (
+                "worker_snap_meta_event_id",
+                lambda w: w["request_snapshot"]["metadata"].__setitem__("event_id", "other"),
+                lambda w: w["request_snapshot"]["metadata"].pop("event_id", None),
+            ),
+            (
+                "worker_meta_event_id",
+                lambda w: w.setdefault("metadata", {}).__setitem__("event_id", "other"),
+                lambda w: (w.get("metadata") or {}).pop("event_id", None),
+            ),
+            (
+                "worker_top_event_id",
+                lambda w: w.__setitem__("event_id", "other"),
+                lambda w: w.pop("event_id", None),
+            ),
+            (
+                "worker_snap_event_id",
+                lambda w: w["request_snapshot"].__setitem__("event_id", "other"),
+                lambda w: w["request_snapshot"].pop("event_id", None),
+            ),
+        ):
+            with self.subTest(worker_event_alias=label):
+                st, mut_one, mut_two, rt = _make_two_task_fixture()
+                corrupt_fn(rt["workers"]["run-one"])
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        ai_status.run_supervisor_dispatch_batch(
+                            st, [mut_one], commands=commands, runtime_snapshot=rt, config={}
+                        )
+                    ai_status.run_supervisor_dispatch_batch(
+                        st, [mut_two], commands=commands, runtime_snapshot=rt, config={}
+                    )
+                    self.assertEqual(ai_status.get_task(st, "BATCH-ONE")["status"], "todo")
+                    self.assertEqual(ai_status.get_task(st, "BATCH-TWO")["status"], "in_progress")
+
+                    repair_fn(rt["workers"]["run-one"])
+                    ai_status.run_supervisor_dispatch_batch(
+                        st, [mut_one], commands=commands, runtime_snapshot=rt, config={}
+                    )
+                    self.assertEqual(ai_status.get_task(st, "BATCH-ONE")["status"], "in_progress")
+
     def test_batch_authority_revalidation_historical_materialized_pointer_absent_receipt(
         self,
     ) -> None:
