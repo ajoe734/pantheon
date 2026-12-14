@@ -38213,6 +38213,35 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
             self.assertEqual(w_a["agent_id"], "codex1_1")
             self.assertEqual(w_a["logical_agent_id"], "codex")
 
+            # Minimal config without agents allows opaque test delivery_endpoint_id
+            # while still rejecting conflicting logical actors, slots, blank strings,
+            # and configured-agent opaque mismatches.
+            self.assertEqual(
+                supervisor._validated_event_logical_actor(
+                    {},
+                    {"target_agent": "Claude2", "delivery_endpoint_id": "ep"},
+                    require_actor=True,
+                ),
+                (True, "claude2"),
+            )
+            for bad_ep in ("codex2_1", "codex2", ""):
+                self.assertEqual(
+                    supervisor._validated_event_logical_actor(
+                        {},
+                        {"target_agent": "Claude2", "delivery_endpoint_id": bad_ep},
+                        require_actor=True,
+                    ),
+                    (False, ""),
+                )
+            self.assertEqual(
+                supervisor._validated_event_logical_actor(
+                    self.config,
+                    {"target_agent": "Claude2", "delivery_endpoint_id": "ep"},
+                    require_actor=True,
+                ),
+                (False, ""),
+            )
+
     def test_p1_gen3_replacement_actor_role_mismatch_across_launch_reread_and_batch_cas(
         self,
     ) -> None:

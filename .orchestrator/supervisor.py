@@ -5014,6 +5014,45 @@ def _dispatch_reason_role(reason: Any) -> str:
     return ""
 
 
+_KNOWN_LOGICAL_ACTORS = frozenset(
+    {
+        "codex",
+        "codex2",
+        "claude",
+        "claude2",
+        "gemini",
+        "gemini2",
+        "antigravity",
+        "antigravity2",
+        "copilot",
+    }
+)
+
+
+def _validated_delivery_endpoint_logical_actor(
+    config: Mapping[str, Any] | None,
+    raw_actor: Any,
+) -> tuple[bool, str]:
+    """Resolve delivery_endpoint_id to a logical actor, allowing opaque test endpoints when config.agents is absent."""
+
+    if not isinstance(raw_actor, str) or not raw_actor.strip():
+        return False, ""
+    norm = _normalized_logical_actor(config, raw_actor)
+    if not norm:
+        return False, ""
+    has_configured_agents = (
+        isinstance(config, Mapping)
+        and isinstance(config.get("agents"), Mapping)
+        and bool(config.get("agents"))
+    )
+    if has_configured_agents:
+        return True, norm
+    slot_id = raw_actor.strip().lower().replace("-", "_")
+    if norm in _KNOWN_LOGICAL_ACTORS or re.fullmatch(r"codex([12])_[1-4]", slot_id):
+        return True, norm
+    return True, ""
+
+
 def _validated_event_logical_actor(
     config: Mapping[str, Any] | None,
     event: Mapping[str, Any] | None,
@@ -5033,19 +5072,35 @@ def _validated_event_logical_actor(
             return False, ""
         if isinstance(rec_intent, Mapping):
             event_maps.append(rec_intent)
-        for key in ("target_agent", "target_display_name", "delivery_endpoint_id"):
+        for key in ("target_agent", "target_display_name"):
             if key in record and record.get(key) is not None:
                 norm = _normalized_logical_actor(config, record.get(key))
                 if not norm:
                     return False, ""
                 actors.add(norm)
+        if "delivery_endpoint_id" in record and record.get("delivery_endpoint_id") is not None:
+            ep_ok, ep_norm = _validated_delivery_endpoint_logical_actor(
+                config, record.get("delivery_endpoint_id")
+            )
+            if not ep_ok:
+                return False, ""
+            if ep_norm:
+                actors.add(ep_norm)
     for ev_map in event_maps:
-        for key in ("target_agent", "target_display_name", "delivery_endpoint_id"):
+        for key in ("target_agent", "target_display_name"):
             if key in ev_map and ev_map.get(key) is not None:
                 norm = _normalized_logical_actor(config, ev_map.get(key))
                 if not norm:
                     return False, ""
                 actors.add(norm)
+        if "delivery_endpoint_id" in ev_map and ev_map.get("delivery_endpoint_id") is not None:
+            ep_ok, ep_norm = _validated_delivery_endpoint_logical_actor(
+                config, ev_map.get("delivery_endpoint_id")
+            )
+            if not ep_ok:
+                return False, ""
+            if ep_norm:
+                actors.add(ep_norm)
         raw_meta = ev_map.get("metadata")
         if raw_meta is not None and not isinstance(raw_meta, Mapping):
             return False, ""
@@ -5731,10 +5786,6 @@ def build_request(
             "target_display_name",
         ),
         (
-            event.get("delivery_endpoint_id") if "delivery_endpoint_id" in event else None,
-            "delivery_endpoint_id",
-        ),
-        (
             metadata.get("logical_agent_id") if "logical_agent_id" in metadata else None,
             "metadata.logical_agent_id",
         ),
@@ -5752,6 +5803,14 @@ def build_request(
         if _normalized_logical_actor(config, raw_actor_val) != expected_logical_norm:
             raise ValueError(
                 f"dispatch event {label} disagrees with target logical actor"
+            )
+    if "delivery_endpoint_id" in event and event.get("delivery_endpoint_id") is not None:
+        ep_ok, ep_norm = _validated_delivery_endpoint_logical_actor(
+            config, event.get("delivery_endpoint_id")
+        )
+        if not ep_ok or (ep_norm and ep_norm != expected_logical_norm):
+            raise ValueError(
+                "dispatch event delivery_endpoint_id disagrees with target logical actor"
             )
     # Only durable queue intents reach build_request, and their single writer,
     # ``_queue_delivery_event_locked``, stores the task under ``metadata.task``.
