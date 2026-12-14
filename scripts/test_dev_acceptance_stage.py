@@ -9177,6 +9177,7 @@ def test_paper_ledger_replacement_continuity_requires_recorded_funding_on_zero_f
     assert res_ok2.returncode == 0, res_ok2.stdout + res_ok2.stderr
     assert json.loads(res_ok2.stdout)["complete_proof"] is True
 
+
 def test_paper_ledger_replacement_continuity_enforces_tp_telemetry_positions_and_latest_report_at(tmp_path):
     """Covers PR #8916 round-12 finding (4): TP telemetry_summary positions missing vs mismatch & latest_report_at parity."""
     def _run_case(name: str, mutator, *, expected_exit: int, expected_code: str, target_rt: str = "rt-3b65a843"):
@@ -9285,6 +9286,419 @@ def test_paper_ledger_replacement_continuity_enforces_tp_telemetry_positions_and
     row_ok2["telemetry_summary"]["last_event_at"] = None
     row_ok2["telemetry_summary"]["collected_at"] = "2026-12-10T10:00:00Z"
     row_ok2["performance_context"]["latest_report_at"] = "2026-12-10T10:00:00Z"
+    res_ok2 = _run_continuity_cli(sub_ok2, sc_ok2)
+    assert res_ok2.returncode == 0, res_ok2.stdout + res_ok2.stderr
+    assert json.loads(res_ok2.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_rejects_non_paper_safety_flags(tmp_path):
+    """Covers PR #8916 round-13 finding (1): reject non-paper safety flags on fill events and pnl_snapshots."""
+
+    def _run_fail(name: str, mutator, *, target_rt: str, zero_fill_flat: bool = False):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub, zero_fill_flat=zero_fill_flat))
+        mutator(sc)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt] == {
+            "runtime_id": target_rt,
+            "status": "failed",
+            "code": "history_attribution_mismatch",
+        }, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # Exact Codex counterexamples on rt-ad81501b last successor fill metadata.
+    _run_fail(
+        "r13_f1_fill_is_real_capital_true",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metadata"].__setitem__(
+            "is_real_capital", True,
+        ),
+        target_rt="rt-ad81501b",
+    )
+    _run_fail(
+        "r13_f1_fill_is_real_order_true",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metadata"].__setitem__(
+            "is_real_order", True,
+        ),
+        target_rt="rt-ad81501b",
+    )
+    _run_fail(
+        "r13_f1_fill_capital_scale_pct_nonzero",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metadata"].__setitem__(
+            "capital_scale_pct", 10,
+        ),
+        target_rt="rt-ad81501b",
+    )
+    _run_fail(
+        "r13_f1_fill_sim_fill_flag_false",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metadata"].__setitem__(
+            "sim_fill_flag", False,
+        ),
+        target_rt="rt-ad81501b",
+    )
+    _run_fail(
+        "r13_f1_fill_runtime_package_live",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]["metadata"].__setitem__(
+            "runtime_package", "live_execution_runtime",
+        ),
+        target_rt="rt-ad81501b",
+    )
+
+    # Exact Codex counterexample on zero_fill_flat rb-cc-new pnl_snapshot.metadata.
+    _run_fail(
+        "r13_f1_zero_fill_snap_is_real_capital_true",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3252fa75"]["pnl_snapshots"]["rb-cc-new"]["metadata"].__setitem__(
+            "is_real_capital", True,
+        ),
+        target_rt="rt-3252fa75",
+        zero_fill_flat=True,
+    )
+    _run_fail(
+        "r13_f1_zero_fill_snap_is_real_order_true",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3252fa75"]["pnl_snapshots"]["rb-cc-new"]["metadata"].__setitem__(
+            "is_real_order", True,
+        ),
+        target_rt="rt-3252fa75",
+        zero_fill_flat=True,
+    )
+    _run_fail(
+        "r13_f1_zero_fill_snap_capital_scale_pct_nonzero",
+        lambda sc: sc["after_snapshot"]["histories"]["rt-3252fa75"]["pnl_snapshots"]["rb-cc-new"]["metadata"].__setitem__(
+            "capital_scale_pct", 5,
+        ),
+        target_rt="rt-3252fa75",
+        zero_fill_flat=True,
+    )
+
+    # Positive controls: legacy omitted fields pass, and explicit paper flags + legal sandbox submitted_to_broker pass.
+    sub_omitted = tmp_path / "r13_f1_omitted_legacy_ok"
+    sc_omitted = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_omitted))
+    res_omitted = _run_continuity_cli(sub_omitted, sc_omitted)
+    assert res_omitted.returncode == 0, res_omitted.stdout + res_omitted.stderr
+    assert json.loads(res_omitted.stdout)["complete_proof"] is True
+
+    sub_explicit = tmp_path / "r13_f1_explicit_paper_and_sandbox_ok"
+    sc_explicit = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_explicit))
+    last_ev = sc_explicit["after_snapshot"]["histories"]["rt-ad81501b"]["events"][-1]
+    last_ev["submitted_to_broker"] = True
+    last_ev["metrics"]["submitted_to_broker"] = True
+    last_ev["metadata"].update({
+        "is_real_capital": False,
+        "is_real_order": False,
+        "capital_scale_pct": 0,
+        "sim_fill_flag": True,
+        "runtime_package": "paper_execution_runtime",
+        "submitted_to_broker": True,
+    })
+    tp_row = sc_explicit["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][2]
+    tp_row["last_fill"]["submitted_to_broker"] = True
+    tp_row["telemetry_summary"]["last_fill"] = {
+        "at": last_ev["created_at"],
+        "submitted_to_broker": True,
+    }
+    res_explicit = _run_continuity_cli(sub_explicit, sc_explicit)
+    assert res_explicit.returncode == 0, res_explicit.stdout + res_explicit.stderr
+    assert json.loads(res_explicit.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_enforces_effective_cash_and_reconciliation(tmp_path):
+    """Covers PR #8916 round-13 finding (2): verify effective cash and read-only assert_ledger_reconciliation parity."""
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_state_filename,
+    )
+
+    # Confirm real PaperExecutionAlgorithm._load_state + assert_ledger_reconciliation() passes on original
+    # rb-hy-new and raises AssertionError when injected_equity_capital=56938.73.
+    sub_real = tmp_path / "r13_f2_real_reconciliation"
+    sc_real = _build_three_account_replacement_scenario(sub_real)
+    hy_new_binding = sc_real["after_snapshot"]["bindings"][1]
+    hy_new_path = sc_real["after_root"] / paper_account_state_filename(hy_new_binding)
+    hy_new_orig_payload = json.loads(hy_new_path.read_text(encoding="utf-8"))
+
+    tmp_ok_copy = tmp_path / "rb_hy_new_ok_copy.json"
+    tmp_ok_copy.write_text(json.dumps(hy_new_orig_payload), encoding="utf-8")
+    algo_ok = PaperExecutionAlgorithm(initial_cash=100000.0, state_path=str(tmp_ok_copy))
+    assert algo_ok._state_error is None
+    algo_ok.assert_ledger_reconciliation()
+
+    tmp_bad_copy = tmp_path / "rb_hy_new_bad_copy.json"
+    bad_payload = dict(hy_new_orig_payload, injected_equity_capital=56938.73)
+    tmp_bad_copy.write_text(json.dumps(bad_payload), encoding="utf-8")
+    algo_bad = PaperExecutionAlgorithm(initial_cash=100000.0, state_path=str(tmp_bad_copy))
+    assert algo_bad._state_error is None
+    with pytest.raises(AssertionError, match="Paper ledger reconciliation failed"):
+        algo_bad.assert_ledger_reconciliation()
+
+    def _run_fail(name: str, *, root_key: str, binding_idx: int, target_rt: str, injected_val: float, zero_fill_flat: bool = False):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub, zero_fill_flat=zero_fill_flat)
+        snap_key = "before_snapshot" if root_key == "before_root" else "after_snapshot"
+        lpath = sc[root_key] / paper_account_state_filename(sc[snap_key]["bindings"][binding_idx])
+        payload = json.loads(lpath.read_text(encoding="utf-8"))
+        payload["injected_equity_capital"] = injected_val
+        written_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+        lpath.write_bytes(written_bytes)
+
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt] == {
+            "runtime_id": target_rt,
+            "status": "failed",
+            "code": "ledger_reconciliation_mismatch",
+        }, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+        assert lpath.read_bytes() == written_bytes
+
+    # Exact Codex counterexample: rb-hy-new only sets injected_equity_capital=56938.73 -> exit 1.
+    _run_fail(
+        "r13_f2_rb_hy_new_injected_equity_56938_73",
+        root_key="after_root",
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        injected_val=56938.73,
+    )
+    # Before ledger rb-hy-old sets injected_equity_capital=100.0 -> exit 1.
+    _run_fail(
+        "r13_f2_rb_hy_old_injected_equity_100",
+        root_key="before_root",
+        binding_idx=0,
+        target_rt="rt-3b65a843",
+        injected_val=100.0,
+    )
+    # Zero-fill rb-cc-new sets injected_equity_capital=100.0 -> exit 1.
+    _run_fail(
+        "r13_f2_zero_fill_rb_cc_new_injected_equity_100",
+        root_key="after_root",
+        binding_idx=3,
+        target_rt="rt-3252fa75",
+        injected_val=100.0,
+        zero_fill_flat=True,
+    )
+
+    # Positive controls: injected_equity_capital=0.0 and omitted injected_equity_capital -> exit 0.
+    sub_zero = tmp_path / "r13_f2_injected_zero_ok"
+    sc_zero = _build_three_account_replacement_scenario(sub_zero)
+    lpath_zero = sc_zero["after_root"] / paper_account_state_filename(sc_zero["after_snapshot"]["bindings"][1])
+    p_zero = json.loads(lpath_zero.read_text(encoding="utf-8"))
+    p_zero["injected_equity_capital"] = 0.0
+    lpath_zero.write_text(json.dumps(p_zero, sort_keys=True), encoding="utf-8")
+    res_zero = _run_continuity_cli(sub_zero, sc_zero)
+    assert res_zero.returncode == 0, res_zero.stdout + res_zero.stderr
+    assert json.loads(res_zero.stdout)["complete_proof"] is True
+
+    sub_omitted = tmp_path / "r13_f2_injected_omitted_ok"
+    sc_omitted = _build_three_account_replacement_scenario(sub_omitted)
+    lpath_omitted = sc_omitted["after_root"] / paper_account_state_filename(sc_omitted["after_snapshot"]["bindings"][1])
+    p_omitted = json.loads(lpath_omitted.read_text(encoding="utf-8"))
+    p_omitted.pop("injected_equity_capital", None)
+    lpath_omitted.write_text(json.dumps(p_omitted, sort_keys=True), encoding="utf-8")
+    res_omitted = _run_continuity_cli(sub_omitted, sc_omitted)
+    assert res_omitted.returncode == 0, res_omitted.stdout + res_omitted.stderr
+    assert json.loads(res_omitted.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_verifies_ledger_fill_replay(tmp_path):
+    """Covers PR #8916 round-13 finding (3): verify persisted fill_replay against ordered account fill history."""
+    from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+
+    def _run_fail(name: str, *, binding_idx: int, target_rt: str, fill_replay_val):
+        sub = tmp_path / name
+        sc = _build_three_account_replacement_scenario(sub)
+        lpath = sc["after_root"] / paper_account_state_filename(sc["after_snapshot"]["bindings"][binding_idx])
+        payload = json.loads(lpath.read_text(encoding="utf-8"))
+        payload["fill_replay"] = fill_replay_val
+        lpath.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+        assert by_rt[target_rt] == {
+            "runtime_id": target_rt,
+            "status": "failed",
+            "code": "ledger_fill_replay_mismatch",
+        }, (name, report)
+        for other_rt in ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b"):
+            if other_rt != target_rt:
+                assert by_rt[other_rt]["status"] == "passed", (name, other_rt, report)
+
+    # Exact Codex counterexample: rb-hy-new keeps event_count=1 and points to ev-cc-1 -> exit 1.
+    _run_fail(
+        "r13_f3_rb_hy_new_cross_account_ev_cc_1",
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        fill_replay_val={"event_count": 1, "first_event_id": "ev-cc-1", "last_event_id": "ev-cc-1"},
+    )
+    _run_fail(
+        "r13_f3_rb_hy_new_count_2_impossible",
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        fill_replay_val={"event_count": 2, "first_event_id": "ev-hy-1", "last_event_id": "ev-hy-1"},
+    )
+    _run_fail(
+        "r13_f3_rb_hy_new_count_negative",
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        fill_replay_val={"event_count": -1, "first_event_id": None, "last_event_id": None},
+    )
+    _run_fail(
+        "r13_f3_rb_hy_new_count_0_non_null_ids",
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        fill_replay_val={"event_count": 0, "first_event_id": "ev-hy-1", "last_event_id": "ev-hy-1"},
+    )
+    _run_fail(
+        "r13_f3_rt_ad81501b_count_1_with_last_ev_qh_2",
+        binding_idx=5,
+        target_rt="rt-ad81501b",
+        fill_replay_val={"event_count": 1, "first_event_id": "ev-qh-1", "last_event_id": "ev-qh-2"},
+    )
+    _run_fail(
+        "r13_f3_rb_hy_new_invalid_verified_closed_segments",
+        binding_idx=1,
+        target_rt="rt-3b65a843",
+        fill_replay_val={
+            "event_count": 1,
+            "first_event_id": "ev-hy-1",
+            "last_event_id": "ev-hy-1",
+            "verified_closed_segments": ["rb-cc-old"],
+        },
+    )
+
+    # Positive controls: omitted/None fill_replay -> exit 0; valid older prefix on rt-ad81501b -> exit 0;
+    # zero_fill_flat rb-cc-new with event_count=0 and None IDs -> exit 0.
+    sub_none = tmp_path / "r13_f3_fill_replay_none_ok"
+    sc_none = _build_three_account_replacement_scenario(sub_none)
+    lpath_none = sc_none["after_root"] / paper_account_state_filename(sc_none["after_snapshot"]["bindings"][1])
+    p_none = json.loads(lpath_none.read_text(encoding="utf-8"))
+    p_none["fill_replay"] = None
+    lpath_none.write_text(json.dumps(p_none, sort_keys=True), encoding="utf-8")
+    res_none = _run_continuity_cli(sub_none, sc_none)
+    assert res_none.returncode == 0, res_none.stdout + res_none.stderr
+    assert json.loads(res_none.stdout)["complete_proof"] is True
+
+    sub_prefix = tmp_path / "r13_f3_rt_ad81501b_valid_prefix_ok"
+    sc_prefix = _build_three_account_replacement_scenario(sub_prefix)
+    lpath_prefix = sc_prefix["after_root"] / paper_account_state_filename(sc_prefix["after_snapshot"]["bindings"][5])
+    p_prefix = json.loads(lpath_prefix.read_text(encoding="utf-8"))
+    p_prefix["fill_replay"] = {"event_count": 1, "first_event_id": "ev-qh-1", "last_event_id": "ev-qh-1"}
+    lpath_prefix.write_text(json.dumps(p_prefix, sort_keys=True), encoding="utf-8")
+    res_prefix = _run_continuity_cli(sub_prefix, sc_prefix)
+    assert res_prefix.returncode == 0, res_prefix.stdout + res_prefix.stderr
+    assert json.loads(res_prefix.stdout)["complete_proof"] is True
+
+    sub_zero = tmp_path / "r13_f3_zero_fill_ok"
+    sc_zero = _build_three_account_replacement_scenario(sub_zero, zero_fill_flat=True)
+    lpath_zero = sc_zero["after_root"] / paper_account_state_filename(sc_zero["after_snapshot"]["bindings"][3])
+    p_zero = json.loads(lpath_zero.read_text(encoding="utf-8"))
+    p_zero["fill_replay"] = {"event_count": 0, "first_event_id": None, "last_event_id": None}
+    lpath_zero.write_text(json.dumps(p_zero, sort_keys=True), encoding="utf-8")
+    res_zero = _run_continuity_cli(sub_zero, sc_zero)
+    assert res_zero.returncode == 0, res_zero.stdout + res_zero.stderr
+    assert json.loads(res_zero.stdout)["complete_proof"] is True
+
+
+def test_paper_ledger_replacement_continuity_rejects_partial_missing_currency_numeric_total_cash(tmp_path):
+    """Covers PR #8916 round-13 finding (4): reject numeric totalCash/summary.total_cash when row currency is missing."""
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        compute_trading_portfolio_totals,
+    )
+
+    # Confirm real compute_trading_portfolio_totals returns null totals and missing_currency when row 1 currency is None.
+    sub_real = tmp_path / "r13_f4_real_compute"
+    sc_real = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_real))
+    pb_rows_real = [dict(r) for r in sc_real["after_snapshot"]["portfolio_book"]["data"]["persona_breakdown"]]
+    pb_rows_real[1]["currency"] = None
+    computed = compute_trading_portfolio_totals(pb_rows_real)
+    assert computed["totalCash"] is None
+    assert computed["currency"] is None
+    assert computed["currency_status"] == "unknown"
+    assert computed["currency_reason"] == "missing_currency"
+    assert computed["unavailable_reasons"]["totalCash"] == "missing_currency"
+
+    def _run_fail(name: str, mutator):
+        sub = tmp_path / name
+        sc = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub))
+        pb_data = sc["after_snapshot"]["portfolio_book"]["data"]
+        pb_data["currency"] = None
+        pb_data["summary"].update({"currency": None, "pnl_currency": None})
+        pb_data["persona_breakdown"][1]["currency"] = None
+        mutator(pb_data)
+        res = _run_continuity_cli(sub, sc)
+        assert res.returncode == 1, (name, res.stdout, res.stderr)
+        report = json.loads(res.stdout)
+        assert report["status"] == "failed" and report["complete_proof"] is False, (name, report)
+        assert all(
+            a["status"] == "failed" and a["code"] == "bff_portfolio_book_total_cash_mismatch"
+            for a in report["accounts"]
+        ), (name, report)
+
+    # Exact Codex counterexample: row[1].currency=None, others TWD, data/summary currencies=None,
+    # totalCash=0.0 and summary.total_cash=0.0, without currency_status or unavailable_reasons -> exit 1.
+    _run_fail(
+        "r13_f4_partial_missing_currency_zero_totals_no_reasons",
+        lambda pb_data: (
+            pb_data.__setitem__("totalCash", 0.0),
+            pb_data["summary"].__setitem__("total_cash", 0.0),
+        ),
+    )
+    _run_fail(
+        "r13_f4_partial_popped_currency_zero_totals",
+        lambda pb_data: (
+            pb_data["persona_breakdown"][1].pop("currency", None),
+            pb_data.__setitem__("totalCash", 0.0),
+            pb_data["summary"].__setitem__("total_cash", 0.0),
+        ),
+    )
+    _run_fail(
+        "r13_f4_partial_missing_currency_nonzero_sum_totals",
+        lambda pb_data: (
+            pb_data.__setitem__("totalCash", round(sum(float(r["cash"]) for r in pb_data["persona_breakdown"]), 6)),
+            pb_data["summary"].__setitem__("total_cash", round(sum(float(r["cash"]) for r in pb_data["persona_breakdown"]), 6)),
+        ),
+    )
+    _run_fail(
+        "r13_f4_all_rows_missing_currency_zero_totals",
+        lambda pb_data: (
+            [r.__setitem__("currency", None) for r in pb_data["persona_breakdown"]],
+            pb_data.__setitem__("totalCash", 0.0),
+            pb_data["summary"].__setitem__("total_cash", 0.0),
+        ),
+    )
+
+    # Positive controls: partial missing currency with legal null totals (without and with reasons) -> exit 0.
+    sub_ok1 = tmp_path / "r13_f4_partial_missing_null_no_reasons_ok"
+    sc_ok1 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok1))
+    pb_ok1 = sc_ok1["after_snapshot"]["portfolio_book"]["data"]
+    pb_ok1["currency"] = None
+    pb_ok1["totalCash"] = None
+    pb_ok1["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
+    pb_ok1["persona_breakdown"][1]["currency"] = None
+    res_ok1 = _run_continuity_cli(sub_ok1, sc_ok1)
+    assert res_ok1.returncode == 0, res_ok1.stdout + res_ok1.stderr
+    assert json.loads(res_ok1.stdout)["complete_proof"] is True
+
+    sub_ok2 = tmp_path / "r13_f4_partial_missing_null_with_reasons_ok"
+    sc_ok2 = _detach_scenario_snapshots(_build_three_account_replacement_scenario(sub_ok2))
+    pb_ok2 = sc_ok2["after_snapshot"]["portfolio_book"]["data"]
+    pb_ok2["currency"] = None
+    pb_ok2["currency_status"] = "unknown"
+    pb_ok2["currency_reason"] = "missing_currency"
+    pb_ok2["totalCash"] = None
+    pb_ok2["unavailable_reasons"] = {"totalCash": "missing_currency", "currency": "missing_currency"}
+    pb_ok2["summary"].update({"total_cash": None, "currency": None, "pnl_currency": None})
+    pb_ok2["persona_breakdown"][1]["currency"] = None
     res_ok2 = _run_continuity_cli(sub_ok2, sc_ok2)
     assert res_ok2.returncode == 0, res_ok2.stdout + res_ok2.stderr
     assert json.loads(res_ok2.stdout)["complete_proof"] is True

@@ -151,6 +151,116 @@ def _sum_recorded_fill_costs(events):
     return recorded_costs
 
 
+def _verify_ledger_reconciliation_readonly(ledger):
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("instrument_positions"), list):
+        raise ValueError("paper_account_probe_reconciliation_mismatch")
+    for field in ("initial_cash", "cash"):
+        if not _is_finite_number(ledger.get(field)):
+            raise ValueError("paper_account_probe_reconciliation_mismatch")
+    for field in ("injected_equity_capital", "realized_pnl", "total_costs"):
+        if not _is_finite_number(ledger.get(field, 0.0)):
+            raise ValueError("paper_account_probe_reconciliation_mismatch")
+
+    total_unrealized = 0.0
+    futures_unrealized = 0.0
+    equity_holdings_value = 0.0
+    for pos in ledger["instrument_positions"]:
+        if not isinstance(pos, dict):
+            raise ValueError("paper_account_probe_reconciliation_mismatch")
+        raw_qty = pos.get("quantity", 0.0)
+        if not _is_finite_number(raw_qty):
+            raise ValueError("paper_account_probe_reconciliation_mismatch")
+        qty = float(raw_qty)
+        if abs(qty) <= 1e-12:
+            continue
+        raw_mult = pos.get("multiplier", 1.0)
+        raw_mark = pos.get("mark_price", 0.0)
+        raw_avg = pos.get("average_entry_price", 0.0)
+        if (
+            not _is_finite_number(raw_mult)
+            or not _is_finite_number(raw_mark)
+            or not _is_finite_number(raw_avg)
+        ):
+            raise ValueError("paper_account_probe_reconciliation_mismatch")
+        mult = float(raw_mult)
+        mark = float(raw_mark)
+        avg_entry = float(raw_avg)
+        unreal = qty * mult * (mark - avg_entry)
+        total_unrealized += unreal
+        if pos.get("kind") == "stock_future":
+            futures_unrealized += unreal
+        else:
+            equity_holdings_value += qty * mult * mark
+
+    effective_cash = float(ledger["cash"]) - float(ledger.get("injected_equity_capital", 0.0))
+    equity = effective_cash + equity_holdings_value + futures_unrealized
+    lhs = equity - float(ledger["initial_cash"])
+    rhs = float(ledger.get("realized_pnl", 0.0)) + total_unrealized - float(ledger.get("total_costs", 0.0))
+    if not math.isclose(lhs, rhs, rel_tol=0.0, abs_tol=1e-5):
+        raise ValueError("paper_account_probe_reconciliation_mismatch")
+    return effective_cash
+
+
+def _verify_ledger_fill_replay(ledger, history, ids, *, replay_event_ids, verified_closed_segments):
+    raw_fr = ledger.get("fill_replay")
+    if raw_fr is None:
+        return
+    if not isinstance(raw_fr, dict):
+        raise ValueError("paper_account_probe_fill_replay_mismatch")
+    history_events = history.get("events") if isinstance(history, dict) else None
+    if not isinstance(history_events, list):
+        raise ValueError("paper_account_probe_fill_replay_mismatch")
+    event_count = raw_fr.get("event_count")
+    if (
+        isinstance(event_count, bool)
+        or not isinstance(event_count, int)
+        or event_count < 0
+        or event_count > len(history_events)
+    ):
+        raise ValueError("paper_account_probe_fill_replay_mismatch")
+
+    ordered_ids = list(replay_event_ids or [])
+    ca_event_count = max(0, len(history_events) - len(ordered_ids))
+    first_id = raw_fr.get("first_event_id")
+    last_id = raw_fr.get("last_event_id")
+    if event_count == 0:
+        if first_id is not None or last_id is not None:
+            raise ValueError("paper_account_probe_fill_replay_mismatch")
+    else:
+        if (
+            not ordered_ids
+            or not isinstance(first_id, str)
+            or not first_id.strip()
+            or not isinstance(last_id, str)
+            or not last_id.strip()
+            or first_id != ordered_ids[0]
+            or last_id not in ordered_ids
+        ):
+            raise ValueError("paper_account_probe_fill_replay_mismatch")
+        last_idx = ordered_ids.index(last_id)
+        if ca_event_count == 0:
+            if last_idx != event_count - 1:
+                raise ValueError("paper_account_probe_fill_replay_mismatch")
+        elif not (last_idx + 1 <= event_count <= last_idx + 1 + ca_event_count):
+            raise ValueError("paper_account_probe_fill_replay_mismatch")
+
+    expected_vcs = list(verified_closed_segments or [])
+    if "verified_closed_segments" in raw_fr and raw_fr["verified_closed_segments"] is not None:
+        vcs = raw_fr["verified_closed_segments"]
+        if (
+            not isinstance(vcs, list)
+            or not vcs
+            or any(not isinstance(s, str) or not s.strip() for s in vcs)
+            or len(set(vcs)) != len(vcs)
+            or not all(s in set(ids[:-1]) for s in vcs)
+            or event_count == 0
+            or vcs != expected_vcs
+        ):
+            raise ValueError("paper_account_probe_fill_replay_mismatch")
+    elif expected_vcs and event_count > 0:
+        raise ValueError("paper_account_probe_fill_replay_mismatch")
+
+
 def _validate_ledger_load_contract(ledger, *, binding_id, identity, ids):
     from services.execution.lean_runtime.paper_runtime import (
         CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
@@ -296,8 +406,10 @@ def _validate_ledger_load_contract(ledger, *, binding_id, identity, ids):
         if not math.isclose(float(ledger["cash"]), expected_zero_cash, rel_tol=0.0, abs_tol=1e-9):
             raise ValueError("paper_account_probe_load_state_mismatch")
 
+    _verify_ledger_reconciliation_readonly(ledger)
 
-def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
+
+def _compare_ledger_to_replay(ledger, identity, ids, history, expected, *, replay=None):
     from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
 
     if (ledger.get("schema_version") != "paper_performance_ledger.v1"
@@ -423,6 +535,20 @@ def _compare_ledger_to_replay(ledger, identity, ids, history, expected):
             ):
                 raise ValueError("paper_account_probe_instrument_positions_mismatch")
     _validate_ledger_load_contract(ledger, binding_id=ids[-1], identity=identity, ids=ids)
+    actual_effective_cash = float(ledger["cash"]) - float(ledger.get("injected_equity_capital", 0.0))
+    expected_injected = float(getattr(replay, "_injected_equity_capital", 0.0)) if replay is not None else 0.0
+    expected_effective_cash = float(expected["cash"]) - expected_injected
+    if not math.isclose(actual_effective_cash, expected_effective_cash, rel_tol=1e-12, abs_tol=1e-8):
+        raise ValueError("paper_account_probe_effective_cash_mismatch")
+    _verify_ledger_fill_replay(
+        ledger,
+        history,
+        ids,
+        replay_event_ids=getattr(replay, "_replay_event_ids", None) if replay is not None else None,
+        verified_closed_segments=(
+            getattr(replay, "_verified_closed_segments", None) if replay is not None else None
+        ),
+    )
 
 
 def audit(snapshot, state_root, runtime_ids):
@@ -504,6 +630,20 @@ def audit(snapshot, state_root, runtime_ids):
                     error_cls=ValueError,
                     error_code="paper_account_probe_execution_mode_mismatch",
                 )
+                is_fill_ev = ev.get("event_type") in (None, "paper_fill_simulated")
+                _validate_explicit_paper_safety_flags(
+                    ev,
+                    expected_sim_fill=(True if is_fill_ev else None),
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_execution_mode_mismatch",
+                )
+                if isinstance(ev.get("metrics"), dict):
+                    _validate_explicit_paper_safety_flags(
+                        ev["metrics"],
+                        expected_sim_fill=(True if is_fill_ev else None),
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_execution_mode_mismatch",
+                    )
                 eid = ev.get("event_id")
                 if isinstance(eid, str) and eid.strip():
                     cleaned_eid = eid.strip()
@@ -517,7 +657,14 @@ def audit(snapshot, state_root, runtime_ids):
                     error_cls=ValueError,
                     error_code="paper_account_probe_execution_mode_mismatch",
                 )
-                if not isinstance(ev, dict) or ev.get("event_type") in (None, "paper_fill_simulated"):
+                is_fill_ev = not isinstance(ev, dict) or ev.get("event_type") in (None, "paper_fill_simulated")
+                _validate_explicit_paper_safety_flags(
+                    ev_meta,
+                    expected_sim_fill=(True if is_fill_ev else None),
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_execution_mode_mismatch",
+                )
+                if is_fill_ev:
                     _verify_cash_share_fill_instrument_id(
                         ev_meta,
                         error_cls=ValueError,
@@ -526,6 +673,12 @@ def audit(snapshot, state_root, runtime_ids):
                 if isinstance(ev_meta.get("paper_account"), dict):
                     _validate_explicit_paper_execution_mode(
                         ev_meta["paper_account"],
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_execution_mode_mismatch",
+                    )
+                    _validate_explicit_paper_safety_flags(
+                        ev_meta["paper_account"],
+                        expected_sim_fill=None,
                         error_cls=ValueError,
                         error_code="paper_account_probe_execution_mode_mismatch",
                     )
@@ -545,6 +698,19 @@ def audit(snapshot, state_root, runtime_ids):
                     error_cls=ValueError,
                     error_code="paper_account_probe_execution_mode_mismatch",
                 )
+                _validate_explicit_paper_safety_flags(
+                    snap,
+                    expected_sim_fill=None,
+                    error_cls=ValueError,
+                    error_code="paper_account_probe_execution_mode_mismatch",
+                )
+                if isinstance(snap.get("metrics"), dict):
+                    _validate_explicit_paper_safety_flags(
+                        snap["metrics"],
+                        expected_sim_fill=None,
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_execution_mode_mismatch",
+                    )
                 snap_meta = snap.get("metadata")
                 if isinstance(snap_meta, dict):
                     _validate_explicit_paper_execution_mode(
@@ -552,9 +718,21 @@ def audit(snapshot, state_root, runtime_ids):
                         error_cls=ValueError,
                         error_code="paper_account_probe_execution_mode_mismatch",
                     )
+                    _validate_explicit_paper_safety_flags(
+                        snap_meta,
+                        expected_sim_fill=None,
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_execution_mode_mismatch",
+                    )
                     if isinstance(snap_meta.get("paper_account"), dict):
                         _validate_explicit_paper_execution_mode(
                             snap_meta["paper_account"],
+                            error_cls=ValueError,
+                            error_code="paper_account_probe_execution_mode_mismatch",
+                        )
+                        _validate_explicit_paper_safety_flags(
+                            snap_meta["paper_account"],
+                            expected_sim_fill=None,
                             error_cls=ValueError,
                             error_code="paper_account_probe_execution_mode_mismatch",
                         )
@@ -569,7 +747,7 @@ def audit(snapshot, state_root, runtime_ids):
             pnl_snapshots=history.get("pnl_snapshots"),
         )
         expected = replay.performance_ledger()
-        _compare_ledger_to_replay(ledger, identity, ids, history, expected)
+        _compare_ledger_to_replay(ledger, identity, ids, history, expected, replay=replay)
         results.append({"runtime_id": runtime_id, "binding_id": ids[-1],
                         "binding_status": binding["status"],
                         "fill_count": ledger["fill_count"], "status": "passed"})
@@ -672,6 +850,37 @@ def _validate_explicit_paper_execution_mode(
         if candidate is None or candidate == "":
             continue
         if not isinstance(candidate, str) or candidate.strip() != "paper":
+            raise error_cls(error_code)
+
+
+def _validate_explicit_paper_safety_flags(
+    obj,
+    *,
+    expected_sim_fill=None,
+    error_cls=_ContinuityFailure,
+    error_code="history_attribution_mismatch",
+):
+    if not isinstance(obj, dict):
+        raise error_cls(error_code)
+    for flag in ("is_real_capital", "is_real_order"):
+        if flag in obj and obj[flag] is not None:
+            if not isinstance(obj[flag], bool) or obj[flag] is not False:
+                raise error_cls(error_code)
+    if "capital_scale_pct" in obj and obj["capital_scale_pct"] is not None:
+        raw_scale = obj["capital_scale_pct"]
+        if not _is_finite_number(raw_scale) or not math.isclose(
+            float(raw_scale), 0.0, rel_tol=0.0, abs_tol=1e-12,
+        ):
+            raise error_cls(error_code)
+    if expected_sim_fill is not None and "sim_fill_flag" in obj and obj["sim_fill_flag"] is not None:
+        raw_sim = obj["sim_fill_flag"]
+        if not isinstance(raw_sim, bool) or raw_sim is not expected_sim_fill:
+            raise error_cls(error_code)
+    if "runtime_package" in obj and obj["runtime_package"] is not None:
+        raw_pkg = obj["runtime_package"]
+        if not isinstance(raw_pkg, str):
+            raise error_cls(error_code)
+        if raw_pkg.strip() and raw_pkg.strip() != "paper_execution_runtime":
             raise error_cls(error_code)
 
 
@@ -937,7 +1146,7 @@ def _verify_ledger_against_history(
         raise _ContinuityFailure("ledger_replay_invalid") from exc
     expected = replay.performance_ledger()
     try:
-        _compare_ledger_to_replay(ledger, identity, ids, history, expected)
+        _compare_ledger_to_replay(ledger, identity, ids, history, expected, replay=replay)
     except ValueError as exc:
         msg = str(exc)
         if msg == "paper_account_probe_ledger_identity_mismatch":
@@ -1026,6 +1235,18 @@ def _verify_event_attribution(event, identity, *, expected_persona=None):
         error_cls=_ContinuityFailure,
         error_code="history_attribution_mismatch",
     )
+    _validate_explicit_paper_safety_flags(
+        event,
+        expected_sim_fill=True,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
+    _validate_explicit_paper_safety_flags(
+        meta,
+        expected_sim_fill=True,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
     if expected_persona:
         if event.get("persona_id") not in (None, "") and event.get("persona_id") != expected_persona:
             raise _ContinuityFailure("history_attribution_mismatch")
@@ -1035,6 +1256,12 @@ def _verify_event_attribution(event, identity, *, expected_persona=None):
     if metrics is not None and not isinstance(metrics, dict):
         raise _ContinuityFailure("ledger_event_invalid")
     metrics = metrics or {}
+    _validate_explicit_paper_safety_flags(
+        metrics,
+        expected_sim_fill=True,
+        error_cls=_ContinuityFailure,
+        error_code="history_attribution_mismatch",
+    )
     sub_vals = []
     for raw_sub in (
         event.get("submitted_to_broker"),
@@ -1056,6 +1283,12 @@ def _verify_event_attribution(event, identity, *, expected_persona=None):
                 raise _ContinuityFailure("history_attribution_mismatch")
         _validate_explicit_paper_execution_mode(
             pa,
+            error_cls=_ContinuityFailure,
+            error_code="history_attribution_mismatch",
+        )
+        _validate_explicit_paper_safety_flags(
+            pa,
+            expected_sim_fill=None,
             error_cls=_ContinuityFailure,
             error_code="history_attribution_mismatch",
         )
@@ -1303,6 +1536,12 @@ def _verify_history_checkpoints_and_initial_cash(
                     error_cls=_ContinuityFailure,
                     error_code="history_attribution_mismatch",
                 )
+                _validate_explicit_paper_safety_flags(
+                    container,
+                    expected_sim_fill=None,
+                    error_cls=_ContinuityFailure,
+                    error_code="history_attribution_mismatch",
+                )
                 if expected_persona:
                     pval = container.get("persona_id")
                     if pval is not None:
@@ -1329,6 +1568,12 @@ def _verify_history_checkpoints_and_initial_cash(
                     error_cls=_ContinuityFailure,
                     error_code="history_attribution_mismatch",
                 )
+                _validate_explicit_paper_safety_flags(
+                    pa,
+                    expected_sim_fill=None,
+                    error_cls=_ContinuityFailure,
+                    error_code="history_attribution_mismatch",
+                )
 
             snap_eid = snap.get("event_id")
             snap_eid_missing = False
@@ -1348,6 +1593,12 @@ def _verify_history_checkpoints_and_initial_cash(
             if metrics is not None and not isinstance(metrics, dict):
                 raise _ContinuityFailure("history_checkpoint_invalid")
             metrics_dict = metrics or {}
+            _validate_explicit_paper_safety_flags(
+                metrics_dict,
+                expected_sim_fill=None,
+                error_cls=_ContinuityFailure,
+                error_code="history_attribution_mismatch",
+            )
             raw_snap_init = metrics_dict.get("initial_cash")
             if raw_snap_init is not None:
                 if (
@@ -2442,6 +2693,19 @@ def _verify_bff_last_fill_obj(
     if expected_persona:
         _check_str_field(lf_obj, "persona_id", expected_persona)
     _verify_bff_stage(lf_obj, required=False)
+    _validate_explicit_paper_safety_flags(
+        lf_obj,
+        expected_sim_fill=True,
+        error_cls=_ContinuityFailure,
+        error_code="bff_attribution_mismatch",
+    )
+    if isinstance(lf_obj.get("metadata"), dict):
+        _validate_explicit_paper_safety_flags(
+            lf_obj["metadata"],
+            expected_sim_fill=True,
+            error_cls=_ContinuityFailure,
+            error_code="bff_attribution_mismatch",
+        )
     lf_bid = _extract_single_binding_id(lf_obj)
     if lf_bid and (cand_last_bid is None or lf_bid != cand_last_bid):
         raise _ContinuityFailure("bff_attribution_mismatch")
@@ -2745,11 +3009,35 @@ def _verify_portfolio_book_total_cash(pb_data):
         or pb_summary.get("currency_status") == "unknown"
         or pb_data.get("currency_reason") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
         or pb_summary.get("currency_reason") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
+        or pb_unavail.get("currency") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
+        or sum_unavail.get("currency") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
     ):
-        if raw_data_total is not None or raw_sum_total is not None or top_currencies:
+        if (
+            raw_data_total is not None
+            or raw_sum_total is not None
+            or top_currencies
+            or pb_data.get("currency_status") == "single_currency"
+            or pb_summary.get("currency_status") == "single_currency"
+        ):
             raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+        return
 
     if not rows or any(not isinstance(r, dict) or not _is_finite_number(r.get("cash")) for r in rows):
+        return
+
+    partial_or_explicit_missing_row_currency = any_missing_row_currency and (
+        bool(row_currencies)
+        or any("currency" in r or "pnl_currency" in r for r in rows)
+    )
+    if partial_or_explicit_missing_row_currency:
+        if (
+            raw_data_total is not None
+            or raw_sum_total is not None
+            or top_currencies
+            or pb_data.get("currency_status") == "single_currency"
+            or pb_summary.get("currency_status") == "single_currency"
+        ):
+            raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
         return
 
     if len(top_currencies) > 1 or (
@@ -5710,6 +5998,9 @@ def _audit_single_replacement_account(
             ):
                 raise _ContinuityFailure("retired_state_carry_mismatch")
 
+    retired_expected_injected = float(getattr(retired_replay, "_injected_equity_capital", 0.0))
+    retired_expected_effective_cash = float(retired_expected["cash"]) - retired_expected_injected
+
     if len(pre_retirement_events) == len(sorted_before) and len(retired_corporate_actions) == len(before_ca_list):
         before_holdings = dict(before_ledger.get("holdings") or {})
         for field in ("cash", "realized_pnl", "total_costs"):
@@ -5717,6 +6008,11 @@ def _audit_single_replacement_account(
                 float(before_ledger[field]), float(retired_expected[field]), rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise _ContinuityFailure("retired_state_carry_mismatch")
+        before_effective_cash = float(before_ledger["cash"]) - float(before_ledger.get("injected_equity_capital", 0.0))
+        if not math.isclose(
+            before_effective_cash, retired_expected_effective_cash, rel_tol=1e-12, abs_tol=1e-8,
+        ):
+            raise _ContinuityFailure("retired_state_carry_mismatch")
         if (
             before_ledger["fill_count"] != retired_expected["fill_count"]
             or before_holdings != retired_holdings
@@ -5731,6 +6027,11 @@ def _audit_single_replacement_account(
                 float(after_ledger[field]), float(retired_expected[field]), rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise _ContinuityFailure("retired_state_carry_mismatch")
+        after_effective_cash = float(after_ledger["cash"]) - float(after_ledger.get("injected_equity_capital", 0.0))
+        if not math.isclose(
+            after_effective_cash, retired_expected_effective_cash, rel_tol=1e-12, abs_tol=1e-8,
+        ):
+            raise _ContinuityFailure("retired_state_carry_mismatch")
         if (
             after_ledger["fill_count"] != retired_expected["fill_count"]
             or after_ledger.get("holdings") != retired_holdings
@@ -6017,7 +6318,10 @@ def audit_replacement_continuity(
         has_failed = True
         cross_account_code = "history_event_id_conflict"
         for idx, acc_row in enumerate(accounts):
-            if acc_row.get("runtime_id") in event_id_conflicts and acc_row.get("status") != "failed":
+            if acc_row.get("runtime_id") in event_id_conflicts and (
+                acc_row.get("status") != "failed"
+                or acc_row.get("code") == "ledger_fill_replay_mismatch"
+            ):
                 accounts[idx] = {
                     "runtime_id": acc_row["runtime_id"],
                     "status": "failed",
