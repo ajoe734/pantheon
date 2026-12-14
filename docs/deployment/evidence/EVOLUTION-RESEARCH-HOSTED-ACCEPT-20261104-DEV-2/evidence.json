@@ -9,10 +9,10 @@
   "rejoin": "Parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 can run scripts/verify_evolution_owner_recount.py (read-only GET mode or captured snapshot mode) alongside acceptance/probes/mgmt-evolution-pages-readable and scripts/run_evolution_program_simulation.py when executing hosted acceptance.",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "base_sha": "be05ded1fcd6f9ae0f4390bde136a2e69d0e2dec",
+  "base_sha": "dcd25a504c90372c16cc1104e791ba244e60c5df",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "a60d211f81b11edb32a005261f45f23a7dbb0418",
-    "scripts/test_verify_evolution_owner_recount.py": "763756911617d9ec6171666af31c4b24742d94dc"
+    "scripts/verify_evolution_owner_recount.py": "0b50b0329ed942f323660d51bd86f75d1c6651f8",
+    "scripts/test_verify_evolution_owner_recount.py": "60d495db4794e426eb068f227d8170f009fd05c9"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -26,7 +26,11 @@
     "Round 3 Finding 1: HTTP transport records per-page _request provenance (page_token/offset/page_size) verified page-by-page; offline token-paginated sources without total, per-page position proof (_request/explicit offset), and complete owner cross-check fail closed with pagination_incomplete:*:unverifiable_page_positions.",
     "Round 3 Finding 2: Strict type checking across raw program/decision/qualification link fields (source_decision_ids, sourceDecisionIds, qualification, program_id, decision_id, metric_name, drafted) and safe _program_equivalence_key normalization so string/non-list fields fail closed instead of being silently skipped.",
     "Round 3 Finding 3: _extract_explicit_tenants and _check_record_tenants inspect every explicit tenant_id/tenantId/metadata.tenant_id/meta.tenant_id field on qualification envelopes/rows, bff_journal (.data/.data.summary), decisions, programs, postmortems, incidents, and personas, rejecting any conflict.",
-    "Round 3 Finding 4: Qualification recount rejects unqualified rows lacking any failed criterion (unqualified_without_failed_criterion) and verifies unaccounted_unqualified_rows; _parse_rfc3339 enforces strict RFC 3339 section 5.6 grammar (rejecting partial timestamps like 2026-12-14T01Z)."
+    "Round 3 Finding 4: Qualification recount rejects unqualified rows lacking any failed criterion (unqualified_without_failed_criterion) and verifies unaccounted_unqualified_rows; _parse_rfc3339 enforces strict RFC 3339 section 5.6 grammar (rejecting partial timestamps like 2026-12-14T01Z).",
+    "Round 4 Finding 1: verify_snapshot accepts require_owner_evolution/require_owner_postmortems (wired from verify_http) and rejects JSON null owner responses (owner_decisions/owner_programs/owner_qualification/owner_postmortem_drafts) without falling back to BFF.",
+    "Round 4 Finding 2: _collect_lookup_records & verify_http preserve raw incident/persona envelopes, validate non-null Mapping data, queried incident ID match, outer/inner meta.tenant_id, and pre-dedup tenant/conflict checks on list entries without overwriting.",
+    "Round 4 Finding 3: _collect_qualification_pages checks required integer summary counts and boolean row qualified/drafted on every page of both owner and BFF reports; _strict_json_equal rejects bool-as-int (True != 1) across header/summary/cross-checks.",
+    "Round 4 Finding 4: _extract_explicit_statuses rejects status/decision_state/state conflicts across decisions, programs, and postmortems; _collect_meta_observation_timestamps checks explicit meta.surfaces.*.snapshot_at timestamps against the observation window."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -37,13 +41,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 24,
+      "passed": 28,
       "failed": 0,
       "skipped": 0,
-      "seconds": 7.61,
-      "junit_sha256": "93b4c2718ad961cfe8daa21714bad7d39addb91cdc93e0ceb4b667c4ee0bb866",
+      "seconds": 9.33,
+      "junit_sha256": "79f21ed002f57653cb75573855b41d46815b5e95e9bd45c5bd37ec6627d01c0c",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 24
+        "scripts.test_verify_evolution_owner_recount": 28
       }
     },
     {
@@ -52,8 +56,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 59.51,
-      "junit_sha256": "f45b1b920e55660d119373b03e548ec8f9dfba8e677771f4243d0528fd79b19c",
+      "seconds": 62.07,
+      "junit_sha256": "c4e0d1af9d399908addeea4d7779447f0ce33bf2e0ee741db26fcfd6db20e77e",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -61,18 +65,18 @@
       }
     },
     {
-      "command": "CLI check against isolated positive snapshot and 8 round-3 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a)",
+      "command": "CLI check against isolated positive snapshot and 8 round-4 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a); HTTP round-4 cases covered by pytest",
       "positive_exit": 0,
       "positive_passed": true,
       "negative_cases_exit_1": [
-        "f1a_pages_0_3_offline: pagination_incomplete:bff_programs:unverifiable_page_positions",
-        "f1b_swap_p1_p2_del_p2_offline: pagination_incomplete:bff_programs:unverifiable_page_positions",
-        "f2_source_decision_ids_str: malformed_program_link:bff:prog-manual-2:source_decision_ids_not_list",
-        "f3a_bff_qual_page_tenant: tenant_mismatch:bff_qualification[1].tenant_id:other-tenant!=tenant-recount-a",
-        "f3b_bff_journal_tenant: tenant_mismatch:bff_journal.tenant_id:other-tenant!=tenant-recount-a",
-        "f3c_bff_decision_metadata_tenant: tenant_mismatch:bff_decision:dec-qual-1:metadata.tenant_id:other-tenant!=tenant-recount-a",
-        "f4a_unqualified_without_failed: malformed_qualification_row:dec-thresh-fail-2:unqualified_without_failed_criterion, qualification_summary_mismatch:unaccounted_unqualified_rows:4!=5",
-        "f4b_non_rfc3339_created_at: window_drift:owner_decision_invalid_created_at:dec-qual-1, window_drift:bff_decision_invalid_created_at:dec-qual-1"
+        "r4_f1_null_owner_decisions: malformed_source:owner_decisions:null",
+        "r4_f1_null_owner_programs: malformed_source:owner_programs:null, pagination_incomplete:bff_programs:unverifiable_page_positions",
+        "r4_f2_dup_inc_list: conflicting_duplicate_incident:inc-infra-99, tenant_mismatch:incident:inc-infra-99:other-tenant!=tenant-recount-a",
+        "r4_f3_missing_drafted: malformed_qualification_row:owner_qualification:<id>:missing_or_invalid_drafted_flag, malformed_qualification_row:bff_qualification:<id>:missing_or_invalid_drafted_flag",
+        "r4_f3_bool_qualified: malformed_source:bff_qualification:page_0_invalid_qualified, owner_bff_mismatch:qualification:qualified, qualification_summary_mismatch:bff_qualification:qualified:reported=True!=recounted=1",
+        "r4_f3_bool_cbf: malformed_source:bff_qualification:page_0_invalid_counts_by_first_failing_criterion:persistent_breach, owner_bff_mismatch:qualification:counts_by_first_failing_criterion",
+        "r4_f4_status_conflict: conflicting_status:bff_decision:dec-qual-1:status=proposed,decision_state=rejected, owner_bff_mismatch:decisions:field_differs:dec-qual-1",
+        "r4_f4_surface_snapshot_drift: window_drift:snapshot_skew_exceeded:90000.0s>300s"
       ]
     }
   ],

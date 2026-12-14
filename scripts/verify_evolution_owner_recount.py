@@ -89,6 +89,87 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Deep equality that never treats bool as int (e.g. True != 1, False != 0)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, Mapping) or isinstance(b, Mapping):
+        if not (isinstance(a, Mapping) and isinstance(b, Mapping)):
+            return False
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a.keys())
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple))):
+            return False
+        if len(a) != len(b):
+            return False
+        return all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _extract_explicit_statuses(
+    obj: Mapping[str, Any],
+    *,
+    fields: Sequence[str],
+    prefix: str,
+) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Extract all explicit status fields and reject type/value conflicts."""
+    found: List[Tuple[str, str]] = []
+    errs: List[str] = []
+    for field in fields:
+        if field not in obj or obj.get(field) is None:
+            continue
+        val = obj.get(field)
+        if not isinstance(val, str):
+            errs.append(f"malformed_status:{prefix}.{field}:not_string")
+            continue
+        stripped = val.strip().lower()
+        if stripped:
+            found.append((field, stripped))
+    if len({v for _, v in found}) > 1:
+        detail = ",".join(f"{f}={v}" for f, v in found)
+        errs.append(f"conflicting_status:{prefix}:{detail}")
+    return found, errs
+
+
+def _collect_meta_observation_timestamps(
+    obj: Mapping[str, Any],
+    *,
+    ts_prefix: str,
+    unavailable_prefix: str,
+    snapshot_timestamps: List[Tuple[str, Any]],
+    failures: List[str],
+    relevant_surfaces: Optional[Sequence[str]] = None,
+    check_unavailable_surfaces: Optional[Sequence[str]] = None,
+) -> bool:
+    """Collect explicit snapshot_at timestamps from envelope, meta, and meta.surfaces."""
+    unavailable_hit = False
+    if "snapshot_at" in obj and obj.get("snapshot_at") is not None:
+        snapshot_timestamps.append((f"{ts_prefix}.snapshot_at", obj.get("snapshot_at")))
+    meta = obj.get("meta")
+    if isinstance(meta, Mapping):
+        if "snapshot_at" in meta and meta.get("snapshot_at") is not None:
+            snapshot_timestamps.append((f"{ts_prefix}.meta.snapshot_at", meta.get("snapshot_at")))
+        surfaces = meta.get("surfaces")
+        if isinstance(surfaces, Mapping):
+            for surf_key, surf in surfaces.items():
+                if not isinstance(surf, Mapping):
+                    continue
+                if (
+                    check_unavailable_surfaces is None or surf_key in check_unavailable_surfaces
+                ) and surf.get("status") == "unavailable":
+                    failures.append(f"source_unavailable:{unavailable_prefix}:{surf_key}")
+                    unavailable_hit = True
+                if (
+                    relevant_surfaces is None or surf_key in relevant_surfaces
+                ) and "snapshot_at" in surf and surf.get("snapshot_at") is not None:
+                    snapshot_timestamps.append(
+                        (f"{ts_prefix}.meta.surfaces.{surf_key}.snapshot_at", surf.get("snapshot_at"))
+                    )
+    return unavailable_hit
+
+
 def _first_non_empty(*values: Any) -> Any:
     for value in values:
         if value not in (None, ""):
@@ -438,10 +519,17 @@ def _decision_equivalence_key(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
     explicit_tenants, _ = _extract_explicit_tenants(
         decision, prefix="decision_eq", include_meta=True, include_metadata=True
     )
+    explicit_statuses, status_errs = _extract_explicit_statuses(
+        decision, fields=("status", "decision_state", "state"), prefix="decision_eq"
+    )
+    status_sig = (
+        tuple(sorted({v for _, v in explicit_statuses})) or ("unknown",),
+        bool(status_errs),
+    )
     return (
         _decision_tenant(decision),
         tuple(explicit_tenants),
-        _decision_status(decision),
+        status_sig,
         _decision_evidence_class(decision),
         tuple(norm_snaps),
         tuple(sorted(_decision_metrics(decision))),
@@ -732,14 +820,13 @@ def _collect_token_pages(
             page_tenants=page_tenants,
         )
         meta = page.get("meta")
-        if isinstance(meta, Mapping):
-            if "snapshot_at" in meta and meta.get("snapshot_at") is not None:
-                snapshot_timestamps.append((f"{source_name}[{idx}].meta.snapshot_at", meta.get("snapshot_at")))
-            surfaces = meta.get("surfaces")
-            if isinstance(surfaces, Mapping):
-                for surf_key, surf in surfaces.items():
-                    if isinstance(surf, Mapping) and surf.get("status") == "unavailable":
-                        failures.append(f"source_unavailable:{source_name}:{surf_key}")
+        _collect_meta_observation_timestamps(
+            page,
+            ts_prefix=f"{source_name}[{idx}]",
+            unavailable_prefix=source_name,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+        )
 
         raw_items = page.get("items")
         if not isinstance(raw_items, list):
@@ -882,6 +969,13 @@ def _collect_qualification_pages(
             failures.append(f"malformed_source:{source_name}:page_{idx}_not_object")
             return None
         if isinstance(raw_page, Mapping):
+            _collect_meta_observation_timestamps(
+                raw_page,
+                ts_prefix=f"{source_name}[{idx}]",
+                unavailable_prefix=source_name,
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+            )
             outer_found, outer_errs = _extract_explicit_tenants(
                 raw_page,
                 prefix=f"{source_name}[{idx}]",
@@ -893,6 +987,13 @@ def _collect_qualification_pages(
                 for field, val in outer_found:
                     page_tenants.append((f"{source_name}[{idx}].{field}", val))
             if isinstance(raw_page.get("data"), Mapping):
+                _collect_meta_observation_timestamps(
+                    raw_page["data"],
+                    ts_prefix=f"{source_name}[{idx}].data",
+                    unavailable_prefix=source_name,
+                    snapshot_timestamps=snapshot_timestamps,
+                    failures=failures,
+                )
                 inner_found, inner_errs = _extract_explicit_tenants(
                     raw_page["data"],
                     prefix=f"{source_name}[{idx}].data",
@@ -905,7 +1006,7 @@ def _collect_qualification_pages(
                         page_tenants.append((f"{source_name}[{idx}].data.{field}", val))
                 if outer_found and inner_found and {v for _, v in outer_found} != {v for _, v in inner_found}:
                     failures.append(f"tenant_mismatch:{source_name}[{idx}]:envelope_data_conflict")
-        if snap_at is not None:
+        elif snap_at is not None:
             snapshot_timestamps.append((f"{source_name}[{idx}].meta.snapshot_at", snap_at))
 
         if report.get("truncated") is True:
@@ -933,6 +1034,21 @@ def _collect_qualification_pages(
                 f"pagination_incomplete:{source_name}:unexpected_offset:{offset_val}!={expected_offset}"
             )
 
+        for cnt_field in ("evaluated", "qualified", "drafted", "excluded_infrastructure"):
+            if cnt_field not in report or not _is_int(report.get(cnt_field)) or report[cnt_field] < 0:
+                failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_{cnt_field}")
+        raw_cbf = report.get("counts_by_first_failing_criterion")
+        if not isinstance(raw_cbf, Mapping):
+            failures.append(
+                f"malformed_source:{source_name}:page_{idx}_invalid_counts_by_first_failing_criterion"
+            )
+        else:
+            for ck, cv in raw_cbf.items():
+                if not isinstance(ck, str) or ck not in CRITERIA or not _is_int(cv) or cv < 0:
+                    failures.append(
+                        f"malformed_source:{source_name}:page_{idx}_invalid_counts_by_first_failing_criterion:{ck}"
+                    )
+
         if header is None:
             header = {k: v for k, v in report.items() if k not in {"items", "limit", "offset"}}
             total_expected = total_val
@@ -951,7 +1067,7 @@ def _collect_qualification_pages(
                 "failure_reason",
                 "total",
             ):
-                if header.get(field) != current_header.get(field):
+                if not _strict_json_equal(header.get(field), current_header.get(field)):
                     failures.append(f"window_drift:{source_name}:header_changed_across_pages:{field}")
                     break
 
@@ -959,10 +1075,19 @@ def _collect_qualification_pages(
             failures.append(f"pagination_incomplete:{source_name}:empty_page_before_total")
             break
 
-        for item in raw_items:
+        for row_idx, item in enumerate(raw_items):
             if not isinstance(item, Mapping):
                 failures.append(f"malformed_source:{source_name}:page_{idx}_row_not_object")
             else:
+                row_id = str(item.get("decision_id") or f"page_{idx}_idx_{row_idx}").strip()
+                if "qualified" not in item or not isinstance(item.get("qualified"), bool):
+                    failures.append(
+                        f"malformed_qualification_row:{source_name}:{row_id}:missing_or_invalid_qualified_flag"
+                    )
+                if "drafted" not in item or not isinstance(item.get("drafted"), bool):
+                    failures.append(
+                        f"malformed_qualification_row:{source_name}:{row_id}:missing_or_invalid_drafted_flag"
+                    )
                 merged_items.append(dict(item))
 
         if isinstance(raw_page, Mapping):
@@ -1024,10 +1149,18 @@ def _recount_postmortem_rows(
         if not pid:
             failures.append(f"malformed_source:{source_name}:missing_postmortem_id")
             return None, set(), raw_rows
+        explicit_statuses, st_errs = _extract_explicit_statuses(
+            row_dict, fields=("status", "state"), prefix=f"{source_name}:postmortem:{pid}"
+        )
+        failures.extend(st_errs)
         status = _postmortem_status(row_dict)
+        status_sig = (
+            tuple(sorted({v for _, v in explicit_statuses})) or ("unknown",),
+            bool(st_errs),
+        )
         key = (
             _postmortem_tenant(row_dict),
-            status,
+            status_sig,
             str(row_dict.get("incident_id") or "").strip(),
         )
         if pid in dedup:
@@ -1116,15 +1249,15 @@ def _collect_postmortem_drafts(
             page_tenants=page_tenants,
         )
         meta = page.get("meta")
-        if isinstance(meta, Mapping):
-            if meta.get("snapshot_at") is not None:
-                snapshot_timestamps.append((f"{source_name}[{idx}].meta.snapshot_at", meta.get("snapshot_at")))
-            surfaces = meta.get("surfaces")
-            if isinstance(surfaces, Mapping):
-                pm_surf = surfaces.get("postmortems")
-                if isinstance(pm_surf, Mapping) and pm_surf.get("status") == "unavailable":
-                    failures.append(f"source_unavailable:{source_name}:postmortems")
-                    return None, set(), collected_items
+        if _collect_meta_observation_timestamps(
+            page,
+            ts_prefix=f"{source_name}[{idx}]",
+            unavailable_prefix=source_name,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            check_unavailable_surfaces=("postmortems",),
+        ):
+            return None, set(), collected_items
 
         has_items = "items" in page and page.get("items") is not None
         has_data = "data" in page and page.get("data") is not None
@@ -1253,29 +1386,195 @@ def _collect_postmortem_drafts(
     )
 
 
-def _normalize_lookup_map(
+def _collect_lookup_records(
     raw: Any,
     *,
+    source_name: str,
+    singular_name: str,
     id_keys: Tuple[str, ...],
-) -> Dict[str, Optional[Dict[str, Any]]]:
-    result: Dict[str, Optional[Dict[str, Any]]] = {}
-    if isinstance(raw, Mapping):
+    require_id: bool,
+    allow_data_list_envelope: bool,
+    failures: List[str],
+    snapshot_timestamps: List[Tuple[str, Any]],
+    page_tenants: List[Tuple[str, str]],
+) -> Tuple[Dict[str, Optional[Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
+    """Validate and normalize incidents/personas envelopes, IDs, tenants, and duplicates."""
+    if raw is None:
+        return {}, []
+
+    def _unwrap_entry(val: Any, entry_label: str) -> Optional[Dict[str, Any]]:
+        if val is None:
+            failures.append(f"malformed_source:{source_name}:{entry_label}:null_value")
+            return None
+        if not isinstance(val, Mapping):
+            failures.append(f"malformed_source:{source_name}:{entry_label}:not_object")
+            return None
+        if "data" in val:
+            outer_found, outer_errs = _extract_explicit_tenants(
+                val,
+                prefix=f"{source_name}:{entry_label}",
+                include_meta=True,
+                include_metadata=True,
+            )
+            failures.extend(outer_errs)
+            for field, tval in outer_found:
+                page_tenants.append((f"{source_name}:{entry_label}.{field}", tval))
+            _collect_meta_observation_timestamps(
+                val,
+                ts_prefix=f"{source_name}:{entry_label}",
+                unavailable_prefix=f"{source_name}:{entry_label}",
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+            )
+            inner = val.get("data")
+            if not isinstance(inner, Mapping) or not inner:
+                failures.append(f"malformed_source:{source_name}:{entry_label}:invalid_data")
+                return None
+            inner_found, inner_errs = _extract_explicit_tenants(
+                inner,
+                prefix=f"{source_name}:{entry_label}.data",
+                include_meta=True,
+                include_metadata=True,
+            )
+            failures.extend(inner_errs)
+            if outer_found and inner_found and {v for _, v in outer_found} != {v for _, v in inner_found}:
+                failures.append(f"tenant_mismatch:{source_name}:{entry_label}:envelope_data_conflict")
+            _collect_meta_observation_timestamps(
+                inner,
+                ts_prefix=f"{source_name}:{entry_label}.data",
+                unavailable_prefix=f"{source_name}:{entry_label}",
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+            )
+            return dict(inner)
+        if not val:
+            failures.append(f"malformed_source:{source_name}:{entry_label}:empty_object")
+            return None
+        _collect_meta_observation_timestamps(
+            val,
+            ts_prefix=f"{source_name}:{entry_label}",
+            unavailable_prefix=f"{source_name}:{entry_label}",
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+        )
+        return dict(val)
+
+    def _validate_rec_id(rec: Mapping[str, Any], entry_label: str) -> Tuple[str, bool]:
+        id_vals: List[str] = []
+        id_err = False
+        for k in id_keys:
+            if k in rec and rec.get(k) is not None:
+                v = rec.get(k)
+                if not isinstance(v, str) or not v.strip():
+                    failures.append(f"malformed_source:{source_name}:{entry_label}:invalid_{k}")
+                    id_err = True
+                else:
+                    id_vals.append(v.strip())
+        if len(set(id_vals)) > 1:
+            failures.append(f"malformed_source:{source_name}:{entry_label}:conflicting_id")
+            id_err = True
+        return (id_vals[0] if id_vals else ""), id_err
+
+    def _eq_key(rec: Mapping[str, Any]) -> Tuple[Any, ...]:
+        explicit_tenants, _ = _extract_explicit_tenants(
+            rec, prefix=f"{singular_name}_eq", include_meta=True, include_metadata=True
+        )
+        if singular_name == "incident":
+            return (
+                tuple(explicit_tenants),
+                str(rec.get("incident_cluster_id") or "").strip(),
+                str(rec.get("binding_id") or rec.get("runtime_binding_id") or "").strip(),
+                str(rec.get("deployment_plan_id") or "").strip(),
+                str(rec.get("persona_capital_binding_id") or "").strip(),
+                str(rec.get("status") or "").strip().lower(),
+            )
+        p_meta = _meta_dict(rec)
+        return (
+            tuple(explicit_tenants),
+            str(rec.get("data_scope") or "").strip().lower(),
+            str(p_meta.get("data_scope") or "").strip().lower(),
+        )
+
+    records_by_id: Dict[str, Optional[Dict[str, Any]]] = {}
+    raw_records: List[Tuple[str, Dict[str, Any]]] = []
+    eq_keys: Dict[str, Tuple[Any, ...]] = {}
+
+    list_items: Optional[List[Any]] = None
+    if allow_data_list_envelope and isinstance(raw, Mapping) and "data" in raw:
+        outer_found, outer_errs = _extract_explicit_tenants(
+            raw,
+            prefix=source_name,
+            include_meta=True,
+            include_metadata=True,
+        )
+        failures.extend(outer_errs)
+        for field, tval in outer_found:
+            page_tenants.append((f"{source_name}.{field}", tval))
+        _collect_meta_observation_timestamps(
+            raw,
+            ts_prefix=source_name,
+            unavailable_prefix=source_name,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+        )
+        if not isinstance(raw.get("data"), list):
+            failures.append(f"malformed_source:{source_name}:data_not_list")
+            return records_by_id, raw_records
+        list_items = raw["data"]
+    elif isinstance(raw, list):
+        list_items = raw
+    elif isinstance(raw, Mapping):
         for key, val in raw.items():
             clean_key = str(key).strip()
             if not clean_key:
+                failures.append(f"malformed_source:{source_name}:empty_key")
                 continue
-            if val is None:
-                result[clean_key] = None
-            elif isinstance(val, Mapping):
-                result[clean_key] = dict(val)
-        return result
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, Mapping):
-                rec_id = _record_id(item, *id_keys)
-                if rec_id:
-                    result[rec_id] = dict(item)
-    return result
+            rec = _unwrap_entry(val, clean_key)
+            if rec is None:
+                records_by_id[clean_key] = None
+                continue
+            raw_records.append((clean_key, rec))
+            rec_id, id_err = _validate_rec_id(rec, clean_key)
+            if id_err:
+                records_by_id[clean_key] = None
+                continue
+            if require_id and not rec_id:
+                failures.append(f"malformed_source:{source_name}:{clean_key}:missing_id")
+                records_by_id[clean_key] = None
+                continue
+            if rec_id and rec_id != clean_key:
+                failures.append(
+                    f"malformed_source:{source_name}:{clean_key}:id_mismatch:{rec_id}!={clean_key}"
+                )
+                records_by_id[clean_key] = None
+                continue
+            records_by_id[clean_key] = rec
+        return records_by_id, raw_records
+    else:
+        failures.append(f"malformed_source:{source_name}:invalid_type")
+        return records_by_id, raw_records
+
+    for idx, item in enumerate(list_items):
+        entry_label = f"idx_{idx}"
+        rec = _unwrap_entry(item, entry_label)
+        if rec is None:
+            continue
+        rec_id, id_err = _validate_rec_id(rec, entry_label)
+        if id_err:
+            continue
+        if not rec_id:
+            failures.append(f"malformed_source:{source_name}:{entry_label}:missing_id")
+            continue
+        raw_records.append((rec_id, rec))
+        key = _eq_key(rec)
+        if rec_id in records_by_id:
+            if not _strict_json_equal(eq_keys[rec_id], key):
+                failures.append(f"conflicting_duplicate_{singular_name}:{rec_id}")
+            continue
+        records_by_id[rec_id] = rec
+        eq_keys[rec_id] = key
+
+    return records_by_id, raw_records
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1588,8 @@ def verify_snapshot(
     tenant_id: Optional[str] = None,
     max_pages: int = DEFAULT_MAX_PAGES,
     max_window_skew_seconds: int = DEFAULT_MAX_WINDOW_SKEW_SECONDS,
+    require_owner_evolution: bool = False,
+    require_owner_postmortems: bool = False,
 ) -> Dict[str, Any]:
     """Run independent fail-closed recount verification over a read-only snapshot."""
     if not isinstance(snapshot, Mapping):
@@ -1304,28 +1605,33 @@ def verify_snapshot(
     # --- 1. Decisions (owner and/or BFF) ---
     owner_decisions_raw: Optional[List[Dict[str, Any]]] = None
     owner_decisions_complete = False
-    if "owner_decisions" in snapshot and snapshot["owner_decisions"] is not None:
-        pre_od_failures = len(failures)
+    if "owner_decisions" in snapshot:
         raw_od = snapshot["owner_decisions"]
-        if isinstance(raw_od, list):
-            if any(not isinstance(x, Mapping) for x in raw_od):
-                failures.append("malformed_source:owner_decisions:item_not_object")
-            else:
-                owner_decisions_raw = [dict(x) for x in raw_od]
-                owner_decisions_complete = len(failures) == pre_od_failures
-        elif isinstance(raw_od, Mapping):
-            owner_decisions_raw = _collect_token_pages(
-                [raw_od],
-                source_name="owner_decisions",
-                max_pages=max_pages,
-                failures=failures,
-                snapshot_timestamps=snapshot_timestamps,
-                page_tenants=page_tenants,
-                require_pagination_proof=("page_info" in raw_od or "next_page_token" in raw_od),
-            )
-            owner_decisions_complete = len(failures) == pre_od_failures
+        if raw_od is None:
+            failures.append("malformed_source:owner_decisions:null")
         else:
-            failures.append("malformed_source:owner_decisions:invalid_type")
+            pre_od_failures = len(failures)
+            if isinstance(raw_od, list):
+                if any(not isinstance(x, Mapping) for x in raw_od):
+                    failures.append("malformed_source:owner_decisions:item_not_object")
+                else:
+                    owner_decisions_raw = [dict(x) for x in raw_od]
+                    owner_decisions_complete = len(failures) == pre_od_failures
+            elif isinstance(raw_od, Mapping):
+                owner_decisions_raw = _collect_token_pages(
+                    [raw_od],
+                    source_name="owner_decisions",
+                    max_pages=max_pages,
+                    failures=failures,
+                    snapshot_timestamps=snapshot_timestamps,
+                    page_tenants=page_tenants,
+                    require_pagination_proof=("page_info" in raw_od or "next_page_token" in raw_od),
+                )
+                owner_decisions_complete = len(failures) == pre_od_failures
+            else:
+                failures.append("malformed_source:owner_decisions:invalid_type")
+    if require_owner_evolution and owner_decisions_raw is None:
+        failures.append("missing_source:owner_decisions")
 
     bff_decisions_raw: Optional[List[Dict[str, Any]]] = None
     bff_dec_page_tenants: List[str] = []
@@ -1388,9 +1694,15 @@ def verify_snapshot(
                 continue
             if require_tenant_field and not _decision_tenant(rec):
                 failures.append(f"tenant_missing:{source_label}:decision:{dec_id}")
+            _, st_errs = _extract_explicit_statuses(
+                rec,
+                fields=("status", "decision_state", "state"),
+                prefix=f"{source_label}_decision:{dec_id}",
+            )
+            failures.extend(st_errs)
             key = _decision_equivalence_key(rec)
             if dec_id in dedup:
-                if eq_keys[dec_id] != key:
+                if not _strict_json_equal(eq_keys[dec_id], key):
                     failures.append(f"conflicting_duplicate_decision:{source_label}:{dec_id}")
                 else:
                     duplicates_removed += 1
@@ -1419,7 +1731,7 @@ def verify_snapshot(
                 # Compare classification-relevant fields (skip tenant fields if BFF omits them; Section 5 validates explicit tenants)
                 o_key = _decision_equivalence_key(o_dec)[2:]
                 b_key = _decision_equivalence_key(b_dec)[2:]
-                if o_key != b_key:
+                if not _strict_json_equal(o_key, b_key):
                     failures.append(f"owner_bff_mismatch:decisions:field_differs:{dec_id}")
                     break
 
@@ -1432,9 +1744,11 @@ def verify_snapshot(
 
     # --- 2. Qualification report (owner and/or BFF) ---
     owner_qual: Optional[Dict[str, Any]] = None
-    if "owner_qualification_pages" in snapshot and snapshot["owner_qualification_pages"] is not None:
+    if "owner_qualification_pages" in snapshot:
         pages = snapshot["owner_qualification_pages"]
-        if not isinstance(pages, list):
+        if pages is None:
+            failures.append("malformed_source:owner_qualification_pages:null")
+        elif not isinstance(pages, list):
             failures.append("malformed_source:owner_qualification_pages:not_list")
         else:
             owner_qual = _collect_qualification_pages(
@@ -1445,15 +1759,20 @@ def verify_snapshot(
                 snapshot_timestamps=snapshot_timestamps,
                 page_tenants=page_tenants,
             )
-    elif "owner_qualification" in snapshot and snapshot["owner_qualification"] is not None:
-        owner_qual = _collect_qualification_pages(
-            [snapshot["owner_qualification"]],
-            source_name="owner_qualification",
-            max_pages=max_pages,
-            failures=failures,
-            snapshot_timestamps=snapshot_timestamps,
-            page_tenants=page_tenants,
-        )
+    elif "owner_qualification" in snapshot:
+        if snapshot["owner_qualification"] is None:
+            failures.append("malformed_source:owner_qualification:null")
+        else:
+            owner_qual = _collect_qualification_pages(
+                [snapshot["owner_qualification"]],
+                source_name="owner_qualification",
+                max_pages=max_pages,
+                failures=failures,
+                snapshot_timestamps=snapshot_timestamps,
+                page_tenants=page_tenants,
+            )
+    if require_owner_evolution and owner_qual is None:
+        failures.append("missing_source:owner_qualification")
 
     bff_qual: Optional[Dict[str, Any]] = None
     if "bff_qualification_pages" in snapshot and snapshot["bff_qualification_pages"] is not None:
@@ -1499,7 +1818,7 @@ def verify_snapshot(
             "total",
             "items",
         ):
-            if owner_qual.get(field) != bff_qual.get(field):
+            if not _strict_json_equal(owner_qual.get(field), bff_qual.get(field)):
                 failures.append(f"owner_bff_mismatch:qualification:{field}")
                 break
 
@@ -1526,21 +1845,41 @@ def verify_snapshot(
         failures.extend(j_errs)
         for field, val in j_found:
             page_tenants.append((f"bff_journal.{field}", val))
-        j_meta = bff_journal.get("meta")
-        if isinstance(j_meta, Mapping):
-            if j_meta.get("snapshot_at") is not None:
-                snapshot_timestamps.append(("bff_journal.meta.snapshot_at", j_meta.get("snapshot_at")))
-            j_surfaces = j_meta.get("surfaces")
-            if isinstance(j_surfaces, Mapping):
-                for key in ("evolution_decisions", "postmortems"):
-                    surf = j_surfaces.get(key)
-                    if isinstance(surf, Mapping) and surf.get("status") == "unavailable":
-                        failures.append(f"source_unavailable:bff_journal:{key}")
+        _collect_meta_observation_timestamps(
+            bff_journal,
+            ts_prefix="bff_journal",
+            unavailable_prefix="bff_journal",
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+            relevant_surfaces=(
+                "evolution_decisions",
+                "postmortems",
+                "incidents",
+                "personas",
+                "management_evolution_journal",
+            ),
+            check_unavailable_surfaces=("evolution_decisions", "postmortems"),
+        )
         raw_jdata = bff_journal.get("data")
         if not isinstance(raw_jdata, Mapping):
             failures.append("malformed_source:bff_journal:missing_data")
         else:
             journal_data = dict(raw_jdata)
+            _collect_meta_observation_timestamps(
+                journal_data,
+                ts_prefix="bff_journal.data",
+                unavailable_prefix="bff_journal",
+                snapshot_timestamps=snapshot_timestamps,
+                failures=failures,
+                relevant_surfaces=(
+                    "evolution_decisions",
+                    "postmortems",
+                    "incidents",
+                    "personas",
+                    "management_evolution_journal",
+                ),
+                check_unavailable_surfaces=("evolution_decisions", "postmortems"),
+            )
             jd_found, jd_errs = _extract_explicit_tenants(
                 journal_data,
                 prefix="bff_journal.data",
@@ -1582,13 +1921,15 @@ def verify_snapshot(
     )
 
     owner_pm_source: Any = None
-    has_owner_pm_pages = (
-        "owner_postmortem_drafts_pages" in snapshot
-        and snapshot["owner_postmortem_drafts_pages"] is not None
-    )
-    if has_owner_pm_pages:
+    has_owner_pm_pages = "owner_postmortem_drafts_pages" in snapshot
+    has_owner_pm_single = "owner_postmortem_drafts" in snapshot
+    if has_owner_pm_pages and snapshot["owner_postmortem_drafts_pages"] is None:
+        failures.append("malformed_source:owner_postmortem_drafts_pages:null")
+    elif has_owner_pm_pages:
         owner_pm_source = snapshot["owner_postmortem_drafts_pages"]
-    elif "owner_postmortem_drafts" in snapshot and snapshot["owner_postmortem_drafts"] is not None:
+    elif has_owner_pm_single and snapshot["owner_postmortem_drafts"] is None:
+        failures.append("malformed_source:owner_postmortem_drafts:null")
+    elif has_owner_pm_single:
         owner_pm_source = snapshot["owner_postmortem_drafts"]
 
     owner_pm_draft_count: Optional[int] = None
@@ -1611,33 +1952,40 @@ def verify_snapshot(
                 )
             elif owner_pm_draft_ids != bff_pm_draft_ids:
                 failures.append("owner_bff_mismatch:postmortem_draft:id_set_differs")
+    if require_owner_postmortems and owner_pm_draft_count is None:
+        failures.append("missing_source:owner_postmortem_drafts")
     effective_pm_draft_count = owner_pm_draft_count if owner_pm_draft_count is not None else bff_pm_draft_count
 
     # --- 4. Evolution Programs (owner and/or BFF) ---
     owner_programs_raw: Optional[List[Dict[str, Any]]] = None
     owner_programs_complete = False
-    if "owner_programs" in snapshot and snapshot["owner_programs"] is not None:
-        pre_op_failures = len(failures)
+    if "owner_programs" in snapshot:
         raw_op = snapshot["owner_programs"]
-        if isinstance(raw_op, list):
-            if any(not isinstance(x, Mapping) for x in raw_op):
-                failures.append("malformed_source:owner_programs:item_not_object")
-            else:
-                owner_programs_raw = [dict(x) for x in raw_op]
-                owner_programs_complete = len(failures) == pre_op_failures
-        elif isinstance(raw_op, Mapping):
-            owner_programs_raw = _collect_token_pages(
-                [raw_op],
-                source_name="owner_programs",
-                max_pages=max_pages,
-                failures=failures,
-                snapshot_timestamps=snapshot_timestamps,
-                page_tenants=page_tenants,
-                require_pagination_proof=("page_info" in raw_op or "next_page_token" in raw_op),
-            )
-            owner_programs_complete = len(failures) == pre_op_failures
+        if raw_op is None:
+            failures.append("malformed_source:owner_programs:null")
         else:
-            failures.append("malformed_source:owner_programs:invalid_type")
+            pre_op_failures = len(failures)
+            if isinstance(raw_op, list):
+                if any(not isinstance(x, Mapping) for x in raw_op):
+                    failures.append("malformed_source:owner_programs:item_not_object")
+                else:
+                    owner_programs_raw = [dict(x) for x in raw_op]
+                    owner_programs_complete = len(failures) == pre_op_failures
+            elif isinstance(raw_op, Mapping):
+                owner_programs_raw = _collect_token_pages(
+                    [raw_op],
+                    source_name="owner_programs",
+                    max_pages=max_pages,
+                    failures=failures,
+                    snapshot_timestamps=snapshot_timestamps,
+                    page_tenants=page_tenants,
+                    require_pagination_proof=("page_info" in raw_op or "next_page_token" in raw_op),
+                )
+                owner_programs_complete = len(failures) == pre_op_failures
+            else:
+                failures.append("malformed_source:owner_programs:invalid_type")
+    if require_owner_evolution and owner_programs_raw is None:
+        failures.append("missing_source:owner_programs")
 
     bff_programs_raw: Optional[List[Dict[str, Any]]] = None
     bff_prog_page_tenants: List[str] = []
@@ -1699,9 +2047,15 @@ def verify_snapshot(
                 continue
             if require_tenant_field and not _program_tenant(rec):
                 failures.append(f"tenant_missing:{source_label}:program:{pid}")
+            _, st_errs = _extract_explicit_statuses(
+                rec,
+                fields=("status", "state"),
+                prefix=f"{source_label}_program:{pid}",
+            )
+            failures.extend(st_errs)
             key = _program_equivalence_key(rec)
             if pid in dedup:
-                if eq_keys[pid] != key:
+                if not _strict_json_equal(eq_keys[pid], key):
                     failures.append(f"conflicting_duplicate_program:{source_label}:{pid}")
                 continue
             dedup[pid] = rec
@@ -1725,21 +2079,35 @@ def verify_snapshot(
                 if b_tenant and b_tenant != _program_tenant(o_prog):
                     failures.append(f"owner_bff_mismatch:programs:tenant_differs:{pid}")
                     break
-                if _program_equivalence_key(o_prog)[2:] != _program_equivalence_key(b_prog)[2:]:
+                if not _strict_json_equal(_program_equivalence_key(o_prog)[2:], _program_equivalence_key(b_prog)[2:]):
                     failures.append(f"owner_bff_mismatch:programs:field_differs:{pid}")
                     break
 
     programs_by_id = owner_programs_by_id if owner_programs_raw is not None else bff_programs_by_id
 
-    personas_by_id = {
-        k: v
-        for k, v in _normalize_lookup_map(snapshot.get("personas"), id_keys=("persona_id", "id")).items()
-        if isinstance(v, dict)
-    }
-    raw_incidents = snapshot.get("incidents")
-    if raw_incidents is not None and not isinstance(raw_incidents, (Mapping, list)):
-        failures.append("malformed_source:incidents:invalid_type")
-    incidents_by_id = _normalize_lookup_map(raw_incidents, id_keys=("incident_id", "id"))
+    raw_personas_by_id, personas_raw_records = _collect_lookup_records(
+        snapshot.get("personas"),
+        source_name="personas",
+        singular_name="persona",
+        id_keys=("persona_id", "id"),
+        require_id=False,
+        allow_data_list_envelope=True,
+        failures=failures,
+        snapshot_timestamps=snapshot_timestamps,
+        page_tenants=page_tenants,
+    )
+    personas_by_id = {k: v for k, v in raw_personas_by_id.items() if isinstance(v, dict)}
+    incidents_by_id, incidents_raw_records = _collect_lookup_records(
+        snapshot.get("incidents"),
+        source_name="incidents",
+        singular_name="incident",
+        id_keys=("incident_id", "id"),
+        require_id=True,
+        allow_data_list_envelope=False,
+        failures=failures,
+        snapshot_timestamps=snapshot_timestamps,
+        page_tenants=page_tenants,
+    )
 
     # --- 5. Tenant consistency (every source & every raw record across all pages) ---
     def _check_record_tenants(
@@ -1863,11 +2231,10 @@ def verify_snapshot(
                     row, label=f"{src_label}:postmortem", rec_id=pm_id, expected=expected_tenant
                 )
 
-        for inc_id, inc in incidents_by_id.items():
-            if isinstance(inc, Mapping):
-                _check_record_tenants(inc, label="incident", rec_id=inc_id, expected=expected_tenant)
+        for inc_id, inc in incidents_raw_records:
+            _check_record_tenants(inc, label="incident", rec_id=inc_id, expected=expected_tenant)
 
-        for per_id, per in personas_by_id.items():
+        for per_id, per in personas_raw_records:
             _check_record_tenants(per, label="persona", rec_id=per_id, expected=expected_tenant)
 
         if isinstance(journal_data.get("items"), list):
@@ -2144,7 +2511,11 @@ def verify_snapshot(
                     f"qualification_summary_mismatch:{field}:reported={reported_val}!=recounted={expected_val}"
                 )
         reported_counts = qual_report.get("counts_by_first_failing_criterion")
-        if not isinstance(reported_counts, Mapping) or dict(reported_counts) != recounted_counts_by_fail:
+        if (
+            not isinstance(reported_counts, Mapping)
+            or any(not _is_int(v) or v < 0 for v in reported_counts.values())
+            or not _strict_json_equal(dict(reported_counts), recounted_counts_by_fail)
+        ):
             failures.append(
                 f"qualification_summary_mismatch:counts_by_first_failing_criterion:"
                 f"reported={reported_counts}!=recounted={recounted_counts_by_fail}"
@@ -2183,6 +2554,30 @@ def verify_snapshot(
                 f"qualification_summary_mismatch:excluded_infrastructure:"
                 f"reported={rep_excl}!=recounted={excluded_infra_recount}"
             )
+
+        if owner_qual is not None and bff_qual is not None:
+            for field, expected_val in (
+                ("evaluated", recounted_evaluated),
+                ("qualified", recounted_qualified),
+                ("drafted", recounted_drafted),
+                ("total", recounted_evaluated),
+                ("excluded_infrastructure", excluded_infra_recount),
+            ):
+                b_val = bff_qual.get(field)
+                if not _is_int(b_val) or b_val != expected_val:
+                    failures.append(
+                        f"qualification_summary_mismatch:bff_qualification:{field}:reported={b_val}!=recounted={expected_val}"
+                    )
+            b_counts = bff_qual.get("counts_by_first_failing_criterion")
+            if (
+                not isinstance(b_counts, Mapping)
+                or any(not _is_int(v) or v < 0 for v in b_counts.values())
+                or not _strict_json_equal(dict(b_counts), recounted_counts_by_fail)
+            ):
+                failures.append(
+                    f"qualification_summary_mismatch:bff_qualification:counts_by_first_failing_criterion:"
+                    f"reported={b_counts}!=recounted={recounted_counts_by_fail}"
+                )
 
     # --- 9. Zero forbidden program linkages ---
     incident_followup_ids: Set[str] = set(qual_metric_followup_ids)
@@ -2364,10 +2759,6 @@ def verify_snapshot(
                 continue
             dec_id = str(q_row.get("decision_id") or "").strip()
             row_label_id = dec_id or f"idx_{q_idx}"
-            if "drafted" in q_row and q_row["drafted"] is not None and not isinstance(q_row["drafted"], bool):
-                failures.append(
-                    f"malformed_qualification_row:{src_label}:{row_label_id}:invalid_drafted_flag"
-                )
             if (
                 "metric_name" in q_row
                 and q_row["metric_name"] is not None
@@ -2727,7 +3118,7 @@ def verify_http(
     try:
         personas_resp = _req("bff", "/api/v1/personas")
         if isinstance(personas_resp, Mapping) and isinstance(personas_resp.get("data"), list):
-            snapshot["personas"] = personas_resp["data"]
+            snapshot["personas"] = personas_resp
         elif isinstance(personas_resp, list):
             snapshot["personas"] = personas_resp
     except Exception:
@@ -2743,11 +3134,18 @@ def verify_http(
             for item in (page.get("items") or [])
             if isinstance(item, Mapping)
         ]
-    personas_map = {
-        k: v
-        for k, v in _normalize_lookup_map(snapshot.get("personas"), id_keys=("persona_id", "id")).items()
-        if isinstance(v, dict)
-    }
+    raw_personas_map, _ = _collect_lookup_records(
+        snapshot.get("personas"),
+        source_name="personas",
+        singular_name="persona",
+        id_keys=("persona_id", "id"),
+        require_id=False,
+        allow_data_list_envelope=True,
+        failures=[],
+        snapshot_timestamps=[],
+        page_tenants=[],
+    )
+    personas_map = {k: v for k, v in raw_personas_map.items() if isinstance(v, dict)}
     needed_inc_refs: List[str] = []
     for dec in raw_decs_for_inc:
         if not isinstance(dec, Mapping) or _decision_status(dec) != "proposed":
@@ -2759,12 +3157,10 @@ def verify_http(
             needed_inc_refs.append(ref)
 
     if needed_inc_refs:
-        incidents_map: Dict[str, Optional[Dict[str, Any]]] = {}
+        incidents_map: Dict[str, Any] = {}
         for ref in needed_inc_refs[:MAX_INCIDENT_CLASS_READS]:
             try:
-                inc_resp = _req("bff", f"/api/v1/incidents/{urllib.parse.quote(ref, safe='')}")
-                inc_data = inc_resp.get("data") if isinstance(inc_resp, Mapping) and isinstance(inc_resp.get("data"), Mapping) else inc_resp
-                incidents_map[ref] = dict(inc_data) if isinstance(inc_data, Mapping) else None
+                incidents_map[ref] = _req("bff", f"/api/v1/incidents/{urllib.parse.quote(ref, safe='')}")
             except Exception as exc:
                 incidents_map[ref] = None
                 http_errors.append(f"http_read_failed:incident:{ref}:{exc}")
@@ -2779,6 +3175,8 @@ def verify_http(
         tenant_id=tenant_id,
         max_pages=max_pages,
         max_window_skew_seconds=max_window_skew_seconds,
+        require_owner_evolution=(clean_evo is not None),
+        require_owner_postmortems=(clean_pm is not None),
     )
     report["source_mode"] = "owner_and_bff_http" if clean_evo else "bff_http"
     if http_errors:

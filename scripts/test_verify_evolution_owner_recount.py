@@ -1812,3 +1812,334 @@ def test_round3_finding4_rejects_unqualified_without_failed_and_non_rfc3339_time
         "2026-12-14T09:55:00+08:00",
     ):
         assert verifier._parse_rfc3339(good) is not None, f"should accept {good!r}"
+
+
+# ---------------------------------------------------------------------------
+# 11. Review-round-4 negative checks (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def _make_live_http_requester(
+    snap: Mapping[str, Any],
+    *,
+    overrides: Optional[Mapping[str, Any]] = None,
+):
+    live_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    live_now = live_dt.isoformat().replace("+00:00", "Z")
+    live_eval = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+
+    live_snap = copy.deepcopy(dict(snap))
+    live_snap["captured_at"] = live_now
+    live_snap["bff_journal"]["meta"]["snapshot_at"] = live_now
+    for page in live_snap["bff_decisions_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+    for page in live_snap["bff_qualification_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+        page["data"]["evaluated_at"] = live_eval
+    for page in live_snap["owner_qualification_pages"]:
+        page["evaluated_at"] = live_eval
+    for page in live_snap["bff_programs_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+    for page in live_snap["postmortem_drafts_pages"]:
+        page["meta"]["snapshot_at"] = live_now
+
+    ov = dict(overrides or {})
+
+    def _requester(kind: str, path: str) -> Any:
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if parsed.path in ov:
+            val = ov[parsed.path]
+            return val(kind, path) if callable(val) else copy.deepcopy(val)
+        if kind == "bff":
+            if parsed.path == "/bff/management/evolution-journal":
+                return live_snap["bff_journal"]
+            if parsed.path == "/api/v1/evolution-decisions":
+                idx = 1 if qs.get("page_token") == ["4"] else 0
+                return live_snap["bff_decisions_pages"][idx]
+            if parsed.path == "/bff/management/evolution-qualification":
+                offset = int(qs.get("offset", ["0"])[0])
+                idx = 1 if offset >= 3 else 0
+                return live_snap["bff_qualification_pages"][idx]
+            if parsed.path == "/bff/evolution-programs":
+                idx = 1 if qs.get("page_token") == ["1"] else 0
+                return live_snap["bff_programs_pages"][idx]
+            if parsed.path == "/api/v1/postmortems":
+                idx = 1 if qs.get("page_token") == ["2"] else 0
+                return live_snap["postmortem_drafts_pages"][idx]
+            if parsed.path == "/api/v1/personas":
+                return {"data": []}
+            if parsed.path == "/api/v1/incidents/inc-infra-99":
+                return {"data": live_snap["incidents"]["inc-infra-99"]}
+        elif kind == "evolution":
+            if parsed.path == "/api/evolution/proposals":
+                return live_snap["owner_decisions"]
+            if parsed.path == "/api/evolution/program-qualification":
+                offset = int(qs.get("offset", ["0"])[0])
+                idx = 1 if offset >= 3 else 0
+                return live_snap["owner_qualification_pages"][idx]
+            if parsed.path == "/api/evolution/programs":
+                return live_snap["owner_programs"]
+        elif kind == "postmortems":
+            if parsed.path == "/api/postmortems":
+                idx = 1 if qs.get("page_token") == ["2"] else 0
+                return live_snap["owner_postmortem_drafts_pages"][idx]
+        raise AssertionError(f"unexpected request: {kind} {path}")
+
+    return _requester
+
+
+def test_round4_finding1_rejects_null_owner_http_and_snapshot_sources(tmp_path: Path) -> None:
+    base_snap = _positive_snapshot()
+
+    # Baseline owner+BFF HTTP passes
+    ok_res = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(base_snap),
+    )
+    assert ok_res["passed"] is True, ok_res["failures"]
+    assert ok_res["source_mode"] == "owner_and_bff_http"
+
+    # 1a: /api/evolution/proposals returns JSON null -> MUST FAIL (no BFF fallback)
+    res_null_prop = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(base_snap, overrides={"/api/evolution/proposals": None}),
+    )
+    assert res_null_prop["passed"] is False
+    assert "malformed_source:owner_decisions:null" in res_null_prop["failures"]
+    assert "missing_source:owner_decisions" in res_null_prop["failures"]
+
+    # 1b: /api/evolution/programs returns JSON null -> MUST FAIL (no BFF fallback)
+    res_null_prog = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(base_snap, overrides={"/api/evolution/programs": None}),
+    )
+    assert res_null_prog["passed"] is False
+    assert "malformed_source:owner_programs:null" in res_null_prog["failures"]
+    assert "missing_source:owner_programs" in res_null_prog["failures"]
+
+    # 1c: /api/evolution/program-qualification returns JSON null -> MUST FAIL
+    res_null_qual = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(base_snap, overrides={"/api/evolution/program-qualification": None}),
+    )
+    assert res_null_qual["passed"] is False
+    assert "malformed_source:owner_qualification:page_0_not_object" in res_null_qual["failures"]
+    assert "missing_source:owner_qualification" in res_null_qual["failures"]
+
+    # 1d: /api/postmortems?status=draft returns JSON null when postmortems_url specified -> MUST FAIL
+    res_null_pm = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(base_snap, overrides={"/api/postmortems": None}),
+    )
+    assert res_null_pm["passed"] is False
+    assert "pagination_incomplete:owner_postmortem_drafts:missing_pagination_envelope" in res_null_pm["failures"]
+    assert "missing_source:owner_postmortem_drafts" in res_null_pm["failures"]
+
+    # 1e: Offline snapshot with explicit owner_decisions=None / owner_programs=None fails CLI
+    for key in ("owner_decisions", "owner_programs"):
+        snap_null = _positive_snapshot()
+        snap_null[key] = None
+        rc, out = _run_cli_snapshot(tmp_path, f"r4_f1_null_{key}", snap_null)
+        assert rc == 1
+        assert out["passed"] is False
+        assert f"malformed_source:{key}:null" in out["failures"]
+
+
+def test_round4_finding2_rejects_bad_incident_envelope_id_tenant_null_data_and_dup_override(
+    tmp_path: Path,
+) -> None:
+    base_snap = _positive_snapshot()
+
+    # 2a: /api/v1/incidents/inc-infra-99 returns data.incident_id="inc-other" -> MUST FAIL
+    res_wrong_id = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            base_snap,
+            overrides={
+                "/api/v1/incidents/inc-infra-99": {
+                    "data": {"incident_id": "inc-other", "incident_cluster_id": "infrastructure:vm-disk"},
+                    "meta": {},
+                }
+            },
+        ),
+    )
+    assert res_wrong_id["passed"] is False
+    assert "malformed_source:incidents:inc-infra-99:id_mismatch:inc-other!=inc-infra-99" in res_wrong_id["failures"]
+    assert "unresolved_incident_classification:inc-infra-99" in res_wrong_id["failures"]
+
+    # 2b: /api/v1/incidents/inc-infra-99 returns outer meta.tenant_id="other-tenant" -> MUST FAIL
+    res_meta_tenant = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            base_snap,
+            overrides={
+                "/api/v1/incidents/inc-infra-99": {
+                    "data": {"incident_id": "inc-infra-99", "incident_cluster_id": "infrastructure:vm-disk"},
+                    "meta": {"tenant_id": "other-tenant"},
+                }
+            },
+        ),
+    )
+    assert res_meta_tenant["passed"] is False
+    assert f"tenant_mismatch:incidents:inc-infra-99.meta.tenant_id:other-tenant!={TENANT}" in res_meta_tenant["failures"]
+
+    # 2c: /api/v1/incidents/inc-infra-99 returns data=None, meta={} with journal infra=1, followup=2 -> MUST FAIL
+    snap_j12 = _positive_snapshot()
+    snap_j12["bff_journal"]["data"]["auto_proposal_counts"]["infrastructure"] = 1
+    snap_j12["bff_journal"]["data"]["auto_proposal_counts"]["incident_followup"] = 2
+    res_null_data = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            snap_j12,
+            overrides={"/api/v1/incidents/inc-infra-99": {"data": None, "meta": {}}},
+        ),
+    )
+    assert res_null_data["passed"] is False
+    assert "malformed_source:incidents:inc-infra-99:invalid_data" in res_null_data["failures"]
+    assert "unresolved_incident_classification:inc-infra-99" in res_null_data["failures"]
+
+    # 2d: Offline incidents list with same incident_id (other-tenant first, TENANT second) -> MUST FAIL (no overwrite)
+    snap_dup_inc = _positive_snapshot()
+    snap_dup_inc["incidents"] = [
+        {"incident_id": "inc-infra-99", "tenant_id": "other-tenant", "incident_cluster_id": "infrastructure:vm-disk"},
+        {"incident_id": "inc-infra-99", "tenant_id": TENANT, "incident_cluster_id": "infrastructure:vm-disk"},
+    ]
+    rc_dup, out_dup = _run_cli_snapshot(tmp_path, "r4_f2_dup_inc_list", snap_dup_inc)
+    assert rc_dup == 1
+    assert out_dup["passed"] is False
+    assert f"tenant_mismatch:incident:inc-infra-99:other-tenant!={TENANT}" in out_dup["failures"]
+    assert "conflicting_duplicate_incident:inc-infra-99" in out_dup["failures"]
+
+
+def test_round4_finding3_rejects_missing_drafted_and_bool_int_qualification_counts(
+    tmp_path: Path,
+) -> None:
+    # 3a: Delete drafted from every row on both sides and set page summaries drafted=0 -> MUST FAIL
+    snap_missing_drafted = _positive_snapshot()
+    for page in snap_missing_drafted["owner_qualification_pages"]:
+        page["drafted"] = 0
+        for item in page["items"]:
+            item.pop("drafted", None)
+    for page in snap_missing_drafted["bff_qualification_pages"]:
+        page["data"]["drafted"] = 0
+        for item in page["data"]["items"]:
+            item.pop("drafted", None)
+    rc_md, out_md = _run_cli_snapshot(tmp_path, "r4_f3_missing_drafted", snap_missing_drafted)
+    assert rc_md == 1
+    assert out_md["passed"] is False
+    assert (
+        "malformed_qualification_row:owner_qualification:dec-qual-1:missing_or_invalid_drafted_flag"
+        in out_md["failures"]
+    )
+    assert (
+        "malformed_qualification_row:bff_qualification:dec-qual-1:missing_or_invalid_drafted_flag"
+        in out_md["failures"]
+    )
+
+    # 3b: Change only BFF summary qualified from 1 to True -> MUST FAIL (bool != int)
+    snap_bool_qual = _positive_snapshot()
+    for page in snap_bool_qual["bff_qualification_pages"]:
+        page["data"]["qualified"] = True
+    rc_bq, out_bq = _run_cli_snapshot(tmp_path, "r4_f3_bool_qualified", snap_bool_qual)
+    assert rc_bq == 1
+    assert out_bq["passed"] is False
+    assert "malformed_source:bff_qualification:page_0_invalid_qualified" in out_bq["failures"]
+    assert "owner_bff_mismatch:qualification:qualified" in out_bq["failures"]
+    assert (
+        "qualification_summary_mismatch:bff_qualification:qualified:reported=True!=recounted=1"
+        in out_bq["failures"]
+    )
+
+    # 3c: Change only BFF counts_by_first_failing_criterion["persistent_breach"] from 1 to True -> MUST FAIL
+    snap_bool_cbf = _positive_snapshot()
+    for page in snap_bool_cbf["bff_qualification_pages"]:
+        page["data"]["counts_by_first_failing_criterion"] = {
+            **page["data"]["counts_by_first_failing_criterion"],
+            "persistent_breach": True,
+        }
+    rc_bc, out_bc = _run_cli_snapshot(tmp_path, "r4_f3_bool_cbf", snap_bool_cbf)
+    assert rc_bc == 1
+    assert out_bc["passed"] is False
+    assert (
+        "malformed_source:bff_qualification:page_0_invalid_counts_by_first_failing_criterion:persistent_breach"
+        in out_bc["failures"]
+    )
+    assert "owner_bff_mismatch:qualification:counts_by_first_failing_criterion" in out_bc["failures"]
+
+    # 3d: Row drafted=1 (int instead of bool) on BFF -> MUST FAIL
+    snap_int_row_drafted = _positive_snapshot()
+    snap_int_row_drafted["bff_qualification_pages"][0]["data"]["items"][0]["drafted"] = 1
+    res_ird = verifier.verify_snapshot(snap_int_row_drafted)
+    assert res_ird["passed"] is False
+    assert (
+        "malformed_qualification_row:bff_qualification:dec-qual-1:missing_or_invalid_drafted_flag"
+        in res_ird["failures"]
+    )
+
+
+def test_round4_finding4_rejects_status_conflicts_and_surface_snapshot_drift(
+    tmp_path: Path,
+) -> None:
+    # 4a: BFF first decision decision_state="rejected" while status="proposed" -> MUST FAIL
+    snap_st_conflict = _positive_snapshot()
+    snap_st_conflict["bff_decisions_pages"][0]["items"][0]["decision_state"] = "rejected"
+    rc_sc, out_sc = _run_cli_snapshot(tmp_path, "r4_f4_status_conflict", snap_st_conflict)
+    assert rc_sc == 1
+    assert out_sc["passed"] is False
+    assert "conflicting_status:bff_decision:dec-qual-1:status=proposed,decision_state=rejected" in out_sc["failures"]
+
+    # 4b: Only bff_journal.meta.surfaces.evolution_decisions.snapshot_at drifted to 2026-12-13T01:00:00Z -> MUST FAIL
+    snap_surf_drift = _positive_snapshot()
+    snap_surf_drift["bff_journal"]["meta"]["surfaces"]["evolution_decisions"]["snapshot_at"] = (
+        "2026-12-13T01:00:00Z"
+    )
+    rc_sd, out_sd = _run_cli_snapshot(tmp_path, "r4_f4_surface_snapshot_drift", snap_surf_drift)
+    assert rc_sd == 1
+    assert out_sd["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out_sd["failures"])
+
+    # 4c: Surface snapshot_at drift on bff_programs_pages[0] -> MUST FAIL
+    snap_prog_surf = _positive_snapshot()
+    snap_prog_surf["bff_programs_pages"][0]["meta"]["surfaces"]["evolution_programs"]["snapshot_at"] = (
+        "2026-12-13T01:00:00Z"
+    )
+    res_ps = verifier.verify_snapshot(snap_prog_surf)
+    assert res_ps["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in res_ps["failures"])
+
+    # 4d: Postmortem row with status="draft" and state="published" -> MUST FAIL
+    snap_pm_st = _positive_snapshot()
+    snap_pm_st["postmortem_drafts_pages"][0]["data"][0]["state"] = "published"
+    res_pm_st = verifier.verify_snapshot(snap_pm_st)
+    assert res_pm_st["passed"] is False
+    assert (
+        "conflicting_status:postmortem_drafts:postmortem:pm-draft-1:status=draft,state=published"
+        in res_pm_st["failures"]
+    )
