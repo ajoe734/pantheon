@@ -1468,11 +1468,17 @@ def test_detects_qualification_row_tenant_conflict_and_bff_only_unverifiable_ten
     assert any(f.startswith("tenant_unverifiable:bff_program:") for f in res_unverifiable["failures"])
 
     # Positive companion 1: BFF-only passes when every BFF decisions/programs page carries meta.tenant_id == TENANT
+    # and captured HTTP _request provenance proves pagination starting offset/tokens without total
     snap_bff_only_page_tenant = copy.deepcopy(snap_bff_only_no_tenant)
     for page in snap_bff_only_page_tenant["bff_decisions_pages"]:
         page["meta"]["tenant_id"] = TENANT
-    for page in snap_bff_only_page_tenant["bff_programs_pages"]:
+    for idx, page in enumerate(snap_bff_only_page_tenant["bff_programs_pages"]):
         page["meta"]["tenant_id"] = TENANT
+        page["_request"] = {
+            "page_token": None if idx == 0 else "1",
+            "offset": idx,
+            "page_size": 1,
+        }
     res_bff_page_tenant = verifier.verify_snapshot(snap_bff_only_page_tenant)
     assert res_bff_page_tenant["passed"] is True, res_bff_page_tenant["failures"]
 
@@ -1486,3 +1492,323 @@ def test_detects_qualification_row_tenant_conflict_and_bff_only_unverifiable_ten
             item.pop("tenant_id", None)
     res_owner_traces = verifier.verify_snapshot(snap_owner_traces_bff)
     assert res_owner_traces["passed"] is True, res_owner_traces["failures"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Review-round-3 negative & provenance checks (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def _run_cli_snapshot(tmp_path: Path, name: str, snap: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    snap_file = tmp_path / f"{name}.json"
+    snap_file.write_text(json.dumps(snap), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(verifier.__file__).resolve()),
+            "--snapshot",
+            str(snap_file),
+            "--tenant-id",
+            TENANT,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def test_round3_finding1_unverified_terminal_page_and_http_request_provenance(tmp_path: Path) -> None:
+    pages = _build_4page_programs_via_router_slice()
+    assert len(pages) == 4
+
+    # 1a: Keep only pages[0] and pages[3] offline (no total, no _request, no owner_programs) -> MUST FAIL
+    snap_0_3 = _positive_snapshot()
+    del snap_0_3["owner_programs"]
+    snap_0_3["bff_programs_pages"] = [copy.deepcopy(pages[0]), copy.deepcopy(pages[3])]
+    rc_0_3, out_0_3 = _run_cli_snapshot(tmp_path, "r3_f1_0_3_offline", snap_0_3)
+    assert rc_0_3 == 1
+    assert out_0_3["passed"] is False
+    assert "pagination_incomplete:bff_programs:unverifiable_page_positions" in out_0_3["failures"]
+
+    # 1b: Swap page 2 & 3 items and delete page 3 offline (no total, no _request, no owner_programs) -> MUST FAIL
+    swapped_pages = copy.deepcopy(pages)
+    swapped_pages[1]["items"], swapped_pages[2]["items"] = swapped_pages[2]["items"], swapped_pages[1]["items"]
+    snap_swap_del = _positive_snapshot()
+    del snap_swap_del["owner_programs"]
+    snap_swap_del["bff_programs_pages"] = [swapped_pages[0], swapped_pages[1], swapped_pages[3]]
+    rc_swap, out_swap = _run_cli_snapshot(tmp_path, "r3_f1_swap_offline", snap_swap_del)
+    assert rc_swap == 1
+    assert out_swap["passed"] is False
+    assert "pagination_incomplete:bff_programs:unverifiable_page_positions" in out_swap["failures"]
+
+    # 1c: Full 4-page clean offline without total, _request, or owner_programs -> MUST FAIL (unverifiable positions)
+    clean_4_programs = [
+        {
+            "program_id": "prog-auto-1",
+            "tenant_id": TENANT,
+            "name": "Auto Retrain 1",
+            "status": "under_review",
+            "origin": "auto_qualified",
+            "created_at": EVAL_AT_STR,
+            "source_decision_ids": ["dec-qual-1"],
+            "qualification": {"decision_id": "dec-qual-1"},
+        },
+        *[
+            {
+                "program_id": f"prog-clean-{idx}",
+                "tenant_id": TENANT,
+                "name": f"Clean Manual {idx}",
+                "status": "draft",
+                "origin": "manual",
+                "created_at": DEC_CREATED_STR,
+                "source_decision_ids": ["dec-approved-8"],
+            }
+            for idx in (2, 3, 4)
+        ],
+    ]
+    clean_4_pages: List[Dict[str, Any]] = []
+    for idx, prog in enumerate(clean_4_programs):
+        clean_4_pages.append(
+            {
+                "items": [copy.deepcopy(prog)],
+                "page_info": {"next_page_token": str(idx + 1) if idx < 3 else None},
+                "meta": {"snapshot_at": NOW_STR, "surfaces": {"evolution_programs": {"status": "ok"}}},
+            }
+        )
+    snap_clean_offline = _positive_snapshot()
+    del snap_clean_offline["owner_programs"]
+    snap_clean_offline["bff_programs_pages"] = copy.deepcopy(clean_4_pages)
+    res_clean_offline = verifier.verify_snapshot(snap_clean_offline)
+    assert res_clean_offline["passed"] is False
+    assert "pagination_incomplete:bff_programs:unverifiable_page_positions" in res_clean_offline["failures"]
+
+    # 1d: Captured HTTP _request provenance allows clean 4 pages to pass, while catching skipped/swapped pages!
+    clean_4_http_pages = copy.deepcopy(clean_4_pages)
+    for idx, p in enumerate(clean_4_http_pages):
+        p["_request"] = {
+            "page_token": None if idx == 0 else str(idx),
+            "offset": idx,
+            "page_size": 1,
+        }
+    snap_clean_http = _positive_snapshot()
+    del snap_clean_http["owner_programs"]
+    snap_clean_http["bff_programs_pages"] = copy.deepcopy(clean_4_http_pages)
+    rc_clean_http, out_clean_http = _run_cli_snapshot(tmp_path, "r3_f1_clean_http", snap_clean_http)
+    assert rc_clean_http == 0, out_clean_http["failures"]
+    assert out_clean_http["passed"] is True
+
+    # Captured HTTP pages[0] + pages[3] -> rejected by request token/offset check
+    snap_http_0_3 = _positive_snapshot()
+    del snap_http_0_3["owner_programs"]
+    snap_http_0_3["bff_programs_pages"] = [
+        copy.deepcopy(clean_4_http_pages[0]),
+        copy.deepcopy(clean_4_http_pages[3]),
+    ]
+    res_http_0_3 = verifier.verify_snapshot(snap_http_0_3)
+    assert res_http_0_3["passed"] is False
+    assert any(f.startswith("pagination_incomplete:bff_programs:page_1_request_token_mismatch") for f in res_http_0_3["failures"])
+    assert any(f.startswith("pagination_incomplete:bff_programs:page_1_request_offset_mismatch") for f in res_http_0_3["failures"])
+
+    # Captured HTTP swapped pages[1]/pages[2] and deleted pages[2] -> rejected by request token/offset check
+    snap_http_swap = _positive_snapshot()
+    del snap_http_swap["owner_programs"]
+    p1_swapped = copy.deepcopy(clean_4_http_pages[1])
+    p1_swapped["items"] = copy.deepcopy(clean_4_http_pages[2]["items"])
+    snap_http_swap["bff_programs_pages"] = [
+        copy.deepcopy(clean_4_http_pages[0]),
+        p1_swapped,
+        copy.deepcopy(clean_4_http_pages[3]),
+    ]
+    res_http_swap = verifier.verify_snapshot(snap_http_swap)
+    assert res_http_swap["passed"] is False
+    assert any(f.startswith("pagination_incomplete:bff_programs:page_2_request_token_mismatch") for f in res_http_swap["failures"])
+    assert any(f.startswith("pagination_incomplete:bff_programs:page_2_request_offset_mismatch") for f in res_http_swap["failures"])
+
+    # 1e: Live verify_http BFF-only positive test with 4 clean programs paginated at page_size=1
+    base_snap = _positive_snapshot()
+    live_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    live_now = live_dt.isoformat().replace("+00:00", "Z")
+    live_eval = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    base_snap["bff_journal"]["meta"]["snapshot_at"] = live_now
+    clean_4_http_live = copy.deepcopy(clean_4_pages)
+    for p in clean_4_http_live:
+        p["meta"]["snapshot_at"] = live_now
+
+    def _requester(kind: str, path: str) -> Any:
+        assert kind == "bff"
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if parsed.path == "/bff/management/evolution-journal":
+            return base_snap["bff_journal"]
+        if parsed.path == "/api/v1/evolution-decisions":
+            tok = qs.get("page_token", [None])[0]
+            start = int(tok) if tok else 0
+            chunk = base_snap["owner_decisions"][start : start + 1]
+            nxt = str(start + 1) if start + 1 < len(base_snap["owner_decisions"]) else None
+            return {
+                "items": copy.deepcopy(chunk),
+                "page_info": {"next_page_token": nxt, "total": len(base_snap["owner_decisions"])},
+                "meta": {"snapshot_at": live_now},
+            }
+        if parsed.path == "/bff/management/evolution-qualification":
+            offset = int(qs.get("offset", ["0"])[0])
+            all_q = base_snap["owner_qualification_pages"][0]["items"] + base_snap["owner_qualification_pages"][1]["items"]
+            header = {k: v for k, v in base_snap["owner_qualification_pages"][0].items() if k not in {"items", "limit", "offset"}}
+            header["evaluated_at"] = live_eval
+            return {"data": {**header, "items": copy.deepcopy(all_q[offset : offset + 1]), "limit": 1, "offset": offset}, "meta": {"snapshot_at": live_now}}
+        if parsed.path == "/bff/evolution-programs":
+            tok = qs.get("page_token", [None])[0]
+            start = int(tok) if tok else 0
+            return copy.deepcopy(clean_4_http_live[start])
+        if parsed.path == "/api/v1/postmortems":
+            tok = qs.get("page_token", [None])[0]
+            start = int(tok) if tok else 0
+            pm_all = (
+                base_snap["postmortem_drafts_pages"][0]["data"]
+                + base_snap["postmortem_drafts_pages"][1]["data"]
+            )
+            nxt = str(start + 1) if start + 1 < len(pm_all) else None
+            return {
+                "data": copy.deepcopy(pm_all[start : start + 1]),
+                "page_info": {"total": len(pm_all), "page_size": 1, "next_page_token": nxt},
+                "meta": {"snapshot_at": live_now, "surfaces": {"postmortems": {"status": "ok"}}},
+            }
+        if parsed.path == "/api/v1/personas":
+            return {"data": []}
+        if parsed.path == "/api/v1/incidents/inc-infra-99":
+            return {"data": base_snap["incidents"]["inc-infra-99"]}
+        raise AssertionError(f"unexpected path: {path}")
+
+    res_http = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=1,
+        requester=_requester,
+    )
+    assert res_http["passed"] is True, res_http["failures"]
+
+
+def test_round3_finding2_rejects_malformed_program_and_decision_link_types(tmp_path: Path) -> None:
+    # 2a: Delete owner_programs and set bff_programs_pages[1].items[0].source_decision_ids = "dec-followup-3"
+    snap_str = _positive_snapshot()
+    del snap_str["owner_programs"]
+    snap_str["bff_programs_pages"][1]["items"][0]["source_decision_ids"] = "dec-followup-3"
+    rc_str, out_str = _run_cli_snapshot(tmp_path, "r3_f2_src_str", snap_str)
+    assert rc_str == 1
+    assert out_str["passed"] is False
+    assert "malformed_program_link:bff:prog-manual-2:source_decision_ids_not_list" in out_str["failures"]
+
+    # 2b: Non-string item inside source_decision_ids
+    snap_item = _positive_snapshot()
+    del snap_item["owner_programs"]
+    snap_item["bff_programs_pages"][1]["items"][0]["source_decision_ids"] = [123]
+    res_item = verifier.verify_snapshot(snap_item)
+    assert res_item["passed"] is False
+    assert "malformed_program_link:bff:prog-manual-2:invalid_source_decision_ids_item" in res_item["failures"]
+
+    # 2c: Non-object program.qualification
+    snap_qual_obj = _positive_snapshot()
+    del snap_qual_obj["owner_programs"]
+    snap_qual_obj["bff_programs_pages"][0]["items"][0]["qualification"] = "dec-followup-3"
+    res_qual_obj = verifier.verify_snapshot(snap_qual_obj)
+    assert res_qual_obj["passed"] is False
+    assert "malformed_program_link:bff:prog-auto-1:qualification_not_object" in res_qual_obj["failures"]
+
+    # 2d: Non-string decision.program_id and qual_row.program_id
+    snap_dec_ref = _positive_snapshot()
+    snap_dec_ref["bff_decisions_pages"][0]["items"][2]["program_id"] = ["prog-rogue-1"]
+    res_dec_ref = verifier.verify_snapshot(snap_dec_ref)
+    assert res_dec_ref["passed"] is False
+    assert "malformed_decision_link:bff:dec-followup-3:invalid_program_id" in res_dec_ref["failures"]
+
+    snap_qrow_ref = _positive_snapshot()
+    snap_qrow_ref["bff_qualification_pages"][0]["data"]["items"][1]["program_id"] = ["prog-rogue-1"]
+    res_qrow_ref = verifier.verify_snapshot(snap_qrow_ref)
+    assert res_qrow_ref["passed"] is False
+    assert "malformed_qualification_row:bff_qualification:dec-thresh-fail-2:invalid_program_id" in res_qrow_ref["failures"]
+
+
+def test_round3_finding3_rejects_all_explicit_tenant_conflicts(tmp_path: Path) -> None:
+    # 3a: bff_qualification_pages[1].tenant_id = "other-tenant"
+    snap_qpage = _positive_snapshot()
+    snap_qpage["bff_qualification_pages"][1]["tenant_id"] = "other-tenant"
+    rc_qp, out_qp = _run_cli_snapshot(tmp_path, "r3_f3_qual_page_tenant", snap_qpage)
+    assert rc_qp == 1
+    assert out_qp["passed"] is False
+    assert f"tenant_mismatch:bff_qualification[1].tenant_id:other-tenant!={TENANT}" in out_qp["failures"]
+
+    # 3b: bff_journal.tenant_id = "other-tenant"
+    snap_j = _positive_snapshot()
+    snap_j["bff_journal"]["tenant_id"] = "other-tenant"
+    rc_j, out_j = _run_cli_snapshot(tmp_path, "r3_f3_journal_tenant", snap_j)
+    assert rc_j == 1
+    assert out_j["passed"] is False
+    assert f"tenant_mismatch:bff_journal.tenant_id:other-tenant!={TENANT}" in out_j["failures"]
+
+    # 3c: bff_decisions_pages[0].items[0].metadata.tenant_id = "other-tenant" (top-level tenant_id unchanged)
+    snap_dmeta = _positive_snapshot()
+    snap_dmeta["bff_decisions_pages"][0]["items"][0]["metadata"]["tenant_id"] = "other-tenant"
+    rc_dm, out_dm = _run_cli_snapshot(tmp_path, "r3_f3_dec_meta_tenant", snap_dmeta)
+    assert rc_dm == 1
+    assert out_dm["passed"] is False
+    assert f"tenant_mismatch:bff_decision:dec-qual-1:metadata.tenant_id:other-tenant!={TENANT}" in out_dm["failures"]
+
+    # 3d: bff_programs_pages[0].items[0].metadata.tenant_id = "other-tenant"
+    snap_pmeta = _positive_snapshot()
+    snap_pmeta["bff_programs_pages"][0]["items"][0].setdefault("metadata", {})["tenant_id"] = "other-tenant"
+    res_pm = verifier.verify_snapshot(snap_pmeta)
+    assert res_pm["passed"] is False
+    assert f"tenant_mismatch:bff_program:prog-auto-1:metadata.tenant_id:other-tenant!={TENANT}" in res_pm["failures"]
+
+
+def test_round3_finding4_rejects_unqualified_without_failed_and_non_rfc3339_timestamps(tmp_path: Path) -> None:
+    # 4a: dec-thresh-fail-2 all 6 criteria not_evaluated, first_failing_criterion=None, persistent_breach removed from summary
+    snap_no_fail = _positive_snapshot()
+    for row in (
+        snap_no_fail["owner_qualification_pages"][0]["items"][1],
+        snap_no_fail["bff_qualification_pages"][0]["data"]["items"][1],
+    ):
+        row["first_failing_criterion"] = None
+        for crit in row["criteria"]:
+            crit["result"] = "not_evaluated"
+    for page in snap_no_fail["owner_qualification_pages"]:
+        page["counts_by_first_failing_criterion"].pop("persistent_breach", None)
+    for page in snap_no_fail["bff_qualification_pages"]:
+        page["data"]["counts_by_first_failing_criterion"].pop("persistent_breach", None)
+    rc_nf, out_nf = _run_cli_snapshot(tmp_path, "r3_f4_no_failed_crit", snap_no_fail)
+    assert rc_nf == 1
+    assert out_nf["passed"] is False
+    assert "malformed_qualification_row:dec-thresh-fail-2:unqualified_without_failed_criterion" in out_nf["failures"]
+    assert "qualification_summary_mismatch:unaccounted_unqualified_rows:4!=5" in out_nf["failures"]
+
+    # 4b: Both owner and BFF first decision created_at = "2026-12-14T01Z" -> rejected as invalid RFC 3339
+    snap_ts = _positive_snapshot()
+    snap_ts["owner_decisions"][0]["created_at"] = "2026-12-14T01Z"
+    snap_ts["bff_decisions_pages"][0]["items"][0]["created_at"] = "2026-12-14T01Z"
+    rc_ts, out_ts = _run_cli_snapshot(tmp_path, "r3_f4_non_rfc3339", snap_ts)
+    assert rc_ts == 1
+    assert out_ts["passed"] is False
+    assert "window_drift:owner_decision_invalid_created_at:dec-qual-1" in out_ts["failures"]
+    assert "window_drift:bff_decision_invalid_created_at:dec-qual-1" in out_ts["failures"]
+
+    # Direct _parse_rfc3339 strict RFC 3339 §5.6 grammar checks
+    for bad in (
+        "2026-12-14T01Z",
+        "2026-12-14T01:55Z",
+        "20261214T015500Z",
+        "2026-12-14T01:55:00+00",
+        "2026-12-14T24:00:00Z",
+        "2026-02-30T01:55:00Z",
+        " 2026-12-14T01:55:00Z",
+        "2026-12-14T01:55:00",
+    ):
+        assert verifier._parse_rfc3339(bad) is None, f"should reject {bad!r}"
+    for good in (
+        "2026-12-14T01:55:00Z",
+        "2026-12-14t01:55:00z",
+        "2026-12-14T01:55:00.123456Z",
+        "2026-12-14T01:55:00.123456789Z",
+        "2026-12-14T09:55:00+08:00",
+    ):
+        assert verifier._parse_rfc3339(good) is not None, f"should accept {good!r}"

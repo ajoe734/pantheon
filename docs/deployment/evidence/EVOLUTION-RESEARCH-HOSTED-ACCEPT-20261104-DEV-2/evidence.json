@@ -9,10 +9,10 @@
   "rejoin": "Parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 can run scripts/verify_evolution_owner_recount.py (read-only GET mode or captured snapshot mode) alongside acceptance/probes/mgmt-evolution-pages-readable and scripts/run_evolution_program_simulation.py when executing hosted acceptance.",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "base_sha": "e8e74c38d96be44a58bf6969a4617006e6731dc1",
+  "base_sha": "be05ded1fcd6f9ae0f4390bde136a2e69d0e2dec",
   "source_blobs": {
-    "scripts/verify_evolution_owner_recount.py": "b78a0b01f7b49484527c63668f5d7eb0a9ed5bc6",
-    "scripts/test_verify_evolution_owner_recount.py": "5e86b3287bcfe6df45a7899ef6d92ad57d3afc85"
+    "scripts/verify_evolution_owner_recount.py": "a60d211f81b11edb32a005261f45f23a7dbb0418",
+    "scripts/test_verify_evolution_owner_recount.py": "763756911617d9ec6171666af31c4b24742d94dc"
   },
   "contracts_verified": [
     "services/control-plane/bff/evolution/service.py: evolution_journal_auto_proposal_counts, evolution_journal_decision_evidence_class, and evolution_journal_subject_class (deduplication by decision_id/id/evolution_decision_id, proposed-only counting into threshold/incident_followup/incident_severity/other/infrastructure, separate postmortem_draft count).",
@@ -22,12 +22,11 @@
     "acceptance/probes/mgmt-evolution-pages-readable: preserved intact without duplicating page-readability, pool_version refused wording, target text types, or member_baselines checks."
   ],
   "review_remediations": [
-    "Per-source, per-page tenant consistency checks across raw owner/BFF decisions, programs, postmortem drafts, qualification reports/rows, incidents, personas, and journal items; BFF-only omitted record tenants require traceable same-tenant page or owner provenance.",
-    "Pre-dedup forbidden program linkage checks across raw decisions, programs, and qualification row program_id, plus program_id, metrics, and normalized timestamps in equivalence keys.",
-    "Offset-token continuity & page-size consistency checks without requiring total, plus explicit pagination termination proof (page_info + next_page_token) and strict RFC3339 timestamp validation across all raw owner/BFF records before dedup/selection.",
-    "Required BFF display sources (decisions, qualification, programs, journal, postmortem_drafts), mandatory qualification excluded_infrastructure, consistent unresolved_incident_classification rejection, and rejection of zero-proposed / stale non-proposed qualification reports.",
-    "Paginated item-level postmortem draft recount across all pages (status=draft verification, total cross-check, owner/BFF draft ID set comparison).",
-    "Removed viewer secret reading and POST /bff/auth/dev-login; HTTP transport is strictly GET-only using pre-authorized bearer token env vars when provided."
+    "Round 2: Per-source/per-page tenant checks, pre-dedup forbidden program linkage checks, offset-token continuity & termination proof, required BFF sources & excluded_infrastructure, paginated postmortem draft recount, and GET-only pre-authorized token transport.",
+    "Round 3 Finding 1: HTTP transport records per-page _request provenance (page_token/offset/page_size) verified page-by-page; offline token-paginated sources without total, per-page position proof (_request/explicit offset), and complete owner cross-check fail closed with pagination_incomplete:*:unverifiable_page_positions.",
+    "Round 3 Finding 2: Strict type checking across raw program/decision/qualification link fields (source_decision_ids, sourceDecisionIds, qualification, program_id, decision_id, metric_name, drafted) and safe _program_equivalence_key normalization so string/non-list fields fail closed instead of being silently skipped.",
+    "Round 3 Finding 3: _extract_explicit_tenants and _check_record_tenants inspect every explicit tenant_id/tenantId/metadata.tenant_id/meta.tenant_id field on qualification envelopes/rows, bff_journal (.data/.data.summary), decisions, programs, postmortems, incidents, and personas, rejecting any conflict.",
+    "Round 3 Finding 4: Qualification recount rejects unqualified rows lacking any failed criterion (unqualified_without_failed_criterion) and verifies unaccounted_unqualified_rows; _parse_rfc3339 enforces strict RFC 3339 section 5.6 grammar (rejecting partial timestamps like 2026-12-14T01Z)."
   ],
   "executable_commands": {
     "snapshot_mode": "python3 scripts/verify_evolution_owner_recount.py --snapshot <captured-snapshot.json> --tenant-id <tenant-id>",
@@ -38,13 +37,13 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short --junitxml=\"$out/owner_recount.xml\" scripts/test_verify_evolution_owner_recount.py",
       "exit": 0,
-      "passed": 20,
+      "passed": 24,
       "failed": 0,
       "skipped": 0,
-      "seconds": 6.38,
-      "junit_sha256": "8f1375b9e3ea83cc26e29ceaed06425889837d8f686b9109cdeaf976757765a2",
+      "seconds": 7.61,
+      "junit_sha256": "93b4c2718ad961cfe8daa21714bad7d39addb91cdc93e0ceb4b667c4ee0bb866",
       "by_module": {
-        "scripts.test_verify_evolution_owner_recount": 20
+        "scripts.test_verify_evolution_owner_recount": 24
       }
     },
     {
@@ -53,8 +52,8 @@
       "passed": 40,
       "failed": 0,
       "skipped": 0,
-      "seconds": 58.88,
-      "junit_sha256": "65b70df92275035365d3585ef01d54022087b85d66daa4b39165ed9192610c30",
+      "seconds": 59.51,
+      "junit_sha256": "f45b1b920e55660d119373b03e548ec8f9dfba8e677771f4243d0528fd79b19c",
       "by_module": {
         "acceptance.test_mgmt_evolution_pages_readable": 10,
         "scripts.test_run_evolution_program_simulation": 20,
@@ -62,20 +61,18 @@
       }
     },
     {
-      "command": "CLI check against isolated positive snapshot and 10 review-repro tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a)",
+      "command": "CLI check against isolated positive snapshot and 8 round-3 tampered snapshots (python3 scripts/verify_evolution_owner_recount.py --snapshot <tmp> --tenant-id tenant-recount-a)",
       "positive_exit": 0,
       "positive_passed": true,
       "negative_cases_exit_1": [
-        "finding_1_skipped_page2_no_total: pagination_incomplete:bff_programs:page_1_offset_gap:expected=2!=actual=3",
-        "finding_2a_bff_only_created_at: owner_bff_mismatch:decisions:field_differs:dec-qual-1, window_drift:decision_newer_than_qualification_report:dec-qual-1",
-        "finding_2b_both_invalid_created_at: window_drift:owner_decision_invalid_created_at:dec-qual-1, window_drift:bff_decision_invalid_created_at:dec-qual-1",
-        "finding_2c_both_program_future_created_at: window_drift:owner_program_created_after_observation_window:prog-auto-1, window_drift:bff_program_created_after_observation_window:prog-auto-1",
-        "finding_2d_all_approved_stale_qual: empty_sample:proposed_decisions_empty, window_drift:qualification_row_decision_not_proposed:*",
-        "finding_3a_missing_bff_qual: missing_source:bff_qualification",
-        "finding_3b_missing_excluded_infra: malformed_source:owner_qualification:missing_or_invalid_excluded_infrastructure, malformed_source:bff_qualification:missing_or_invalid_excluded_infrastructure, qualification_summary_mismatch:excluded_infrastructure:reported=None!=recounted=1",
-        "finding_3c_missing_incidents: unresolved_incident_classification:inc-infra-99",
-        "finding_4a_qual_row_tenant_conflict: tenant_mismatch:owner_qualification_row:dec-severity-4:other-tenant!=tenant-recount-a, tenant_mismatch:bff_qualification_row:dec-severity-4:other-tenant!=tenant-recount-a",
-        "finding_4b_bff_only_unverifiable_tenant: tenant_unverifiable:bff_decision:*, tenant_unverifiable:bff_program:*"
+        "f1a_pages_0_3_offline: pagination_incomplete:bff_programs:unverifiable_page_positions",
+        "f1b_swap_p1_p2_del_p2_offline: pagination_incomplete:bff_programs:unverifiable_page_positions",
+        "f2_source_decision_ids_str: malformed_program_link:bff:prog-manual-2:source_decision_ids_not_list",
+        "f3a_bff_qual_page_tenant: tenant_mismatch:bff_qualification[1].tenant_id:other-tenant!=tenant-recount-a",
+        "f3b_bff_journal_tenant: tenant_mismatch:bff_journal.tenant_id:other-tenant!=tenant-recount-a",
+        "f3c_bff_decision_metadata_tenant: tenant_mismatch:bff_decision:dec-qual-1:metadata.tenant_id:other-tenant!=tenant-recount-a",
+        "f4a_unqualified_without_failed: malformed_qualification_row:dec-thresh-fail-2:unqualified_without_failed_criterion, qualification_summary_mismatch:unaccounted_unqualified_rows:4!=5",
+        "f4b_non_rfc3339_created_at: window_drift:owner_decision_invalid_created_at:dec-qual-1, window_drift:bff_decision_invalid_created_at:dec-qual-1"
       ]
     }
   ],
