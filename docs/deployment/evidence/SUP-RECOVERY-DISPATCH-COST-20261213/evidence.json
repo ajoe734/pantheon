@@ -9,21 +9,21 @@
   "profiled_versions": {
     "before_commit": "3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35",
     "after_commit": "dcd841e362a691841184e057e97fbabe47c51a52",
-    "note": "Same-base profile of exact origin/dev (3f3aba83ce) vs minimal behavior-preserving P1 anchor commit (dcd841e362); all 6 tested source blobs match final PR #8886 head."
+    "note": "Same-base profile of exact origin/dev (3f3aba83ce) vs minimal behavior-preserving P1 anchor commit (dcd841e362); subsequent forward fix commit 74a262ac26 modifies only failure/rejection/error paths (leaving normal-path recovery behavior unchanged), while all 6 tested_source_blobs and full validation results match final PR #8886 head."
   },
   "tested_source_blobs": {
-    ".orchestrator/supervisor.py": "bdbbb16beebb3d7e083597d722ebd6609bfc3e6c",
-    ".orchestrator/test_supervisor.py": "4faaa5ad3232f7a12ef3abd362b731e990d3e0a4",
-    "scripts/ai_status.py": "b065212c4893ccee601694a1218ecfc7769ad561",
-    "scripts/test_ai_status.py": "54c0e716d84c5e8d7933d4aebc5e3c9fbeee4fab",
+    ".orchestrator/supervisor.py": "04a3419a5420c7b1667432ab823a0613cdb148c5",
+    ".orchestrator/test_supervisor.py": "cfb4fd1896d91b322d250d4b0c100a37d92955c3",
+    "scripts/ai_status.py": "ca6a873cf1974a648ed59b297824c202cf452c95",
+    "scripts/test_ai_status.py": "f2150442605e71b04c0bd5f21d432363ae205400",
     ".orchestrator/common.py": "d5e4ec7eb1bfd042afd119fc4bfac23abdc5d77b",
-    ".orchestrator/test_common.py": "819f779825f2738a1456f9969b90cc54d1db81d8"
+    ".orchestrator/test_common.py": "fb05be535488b2e76e5a60be0ca9a32baa38ab9c"
   },
   "incident": "Dispatch brief observed supervisor-worker-recovery-materialized to activity outbox clear at 45/46/50 s and launch to lease at 50/51/55 s (03:40:54Z-03:43:13Z, seq 111291..96), plus 07:00:49Z poll 63 s and process_queue_reserved 78 s for two replacement dispatches.",
   "findings": [
     ".orchestrator/supervisor.py: Added _DEFERRED_RECOVERY_PROJECTION_SYNC ContextVar so promotion_launch_guard defers redundant sync_status_pipeline inside _run_reserved_runtime_phase and run_once's delivery launch loop; _flush_deferred_runtime_side_effects clears pending sync when existing per-worker sync_dispatched_task_status_batch succeeds (keeping exact per-worker todo batch syncs while dropping redundant pre-batch sync_status_pipeline 3->0), and run_once / _run_reserved_runtime_phase flush sync_status_pipeline once in finally on pure in_progress recovery batches (3->1), partial failure, or error.",
-    ".orchestrator/supervisor.py: reconcile_pending_worker_recoveries passes sync_projection=False to mark_worker_recovery_materialized backfills and flushes once via flush_backfill_projection() before any canonical write path (obsolete/reviewer-hold/rearm/reserve/reassignment) and in finally (backfill syncs 3->1).",
-    "scripts/ai_status.py: command=='recover' snapshots committed_state inside locks when outbox recovery committed and runs refresh_derived_status_views_if_current after releasing both runtime and canonical task locks (failing closed with exit 2 on ActivityAuditInvariantError); refresh_derived_status_views scopes thread-local _DERIVED_VIEW_RUNTIME_CACHE keyed on lstat()-verified state.json (dev, ino, size, mtime_ns) and cleared in finally so write_dashboard_bundle and sync_docs_site share 1 unchanged runtime snapshot read (missing/symlink/mutated files bypass cache).",
+    ".orchestrator/supervisor.py: reconcile_pending_worker_recoveries passes sync_projection=False to mark_worker_recovery_materialized backfills and flushes via flush_backfill_projection() before dependent canonical write paths (obsolete/rearm/reassignment) and in finally (backfill syncs 3->1). Independent runtime retries (_reset_queue_record_for_redispatch / reserve_worker_recovery_replacement) remain unblocked by backfill projection failures, flush_backfill_projection(require_clear_outbox=True) re-reads durable status_activity_outbox when a prior sync drained before returning False, and backfill_sync_failed bounds failed projection sync retries to <= 1 per reconcile cycle.",
+    "scripts/ai_status.py: command=='recover' snapshots committed_state inside locks when outbox recovery committed and runs refresh_derived_status_views_if_current after releasing both runtime and canonical task locks (failing closed with status_recovery_integrity JSON exit 2 on both ActivityAuditInvariantError and RuntimeError); supervisor-dispatch-batch snapshots durable recovered_state after outbox recovery and runs guarded post-unlock refresh_derived_status_views_if_current(recovered_state) even when the batch subsequently rejects (without publishing rejected batch mutations); refresh_derived_status_views scopes thread-local _DERIVED_VIEW_RUNTIME_CACHE keyed on lstat()-verified state.json (dev, ino, size, mtime_ns) and cleared in finally so write_dashboard_bundle and sync_docs_site share 1 unchanged runtime snapshot read (missing/symlink/mutated files bypass cache).",
     ".orchestrator/common.py: _reject_duplicate_activity_json_keys uses C-speed dict(pairs) fast path when lengths match; precompiles archive regexes and lineage key sets; _load_activity_rotation_lineage_unlocked caches already-verified unique archive parent directories while keeping leaf lstat() symlink checks (and omits undefined kwargs in _validated_activity_rotation_resolution_row); repair_activity_log_tail_unlocked seeks the trailing 1 byte before reading the active log; _recent_activity_sources_unlocked scans archive/logs once via os.scandir() reusing non-symlink mtimes and parent resolve check."
   ],
   "fixture": {
@@ -125,27 +125,27 @@
   },
   "regression_coverage": [
     ".orchestrator/test_common.py (ActivityAuditMinimalP1OptimizationTests, 6 tests + 6 subtests): strict_activity_json_loads duplicate-key rejection, lineage parent cache leaf+parent symlink rejection, _validated_activity_rotation_resolution_row undefined-var guard, classify_source variants, repair_activity_log_tail_unlocked fast path/repairs, _recent_activity_sources_unlocked scandir/missing/symlink guards.",
-    "scripts/test_ai_status.py (RecoverAndDerivedViewCacheTests + ArchiveWorkflowTests.test_recover_main_replays_pending_outboxes_without_worker_lease): post-unlock refresh_derived_status_views_if_current, ActivityAuditInvariantError -> exit 2, single-view _DERIVED_VIEW_RUNTIME_CACHE hit/clear/mutation/symlink/missing invalidation.",
-    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 5 tests + 2 subtests): deterministic 0/1/3 in_progress & todo sync counts (preserving exact per-worker todo batches while coalescing redundant pipeline syncs), mixed + concurrent drain, partial failure / CAS conflict / direct caller outbox flush, reconcile_pending_worker_recoveries coalesced backfill + pre-write flush + mid-loop error flush, differential malformed launch_receipt metadata keeping independent TASK-B running once."
+    "scripts/test_ai_status.py (RecoverAndDerivedViewCacheTests + ArchiveWorkflowTests.test_recover_main_replays_pending_outboxes_without_worker_lease, 4 tests + 2 subtests): post-unlock refresh_derived_status_views_if_current, guarded post-unlock projection of durable recovery on rejected/partially-mutated supervisor-dispatch-batch, ActivityAuditInvariantError and RuntimeError -> status_recovery_integrity JSON exit 2 during recover refresh, single-view _DERIVED_VIEW_RUNTIME_CACHE hit/clear/mutation/symlink/missing invalidation.",
+    ".orchestrator/test_supervisor.py (SupervisorRecoveryDispatchCostTests, 7 tests + 4 subtests): deterministic 0/1/3 in_progress & todo sync counts (preserving exact per-worker todo batches while coalescing redundant pipeline syncs), mixed + concurrent drain, partial failure / CAS conflict / direct caller outbox flush, reconcile_pending_worker_recoveries coalesced backfill + pre-write flush + mid-loop error flush + independent runtime retry across busy/drain-fail syncs + durable outbox re-read + 6-row bounded sync retries, todo restore rejected-batch single derived-view refresh, differential malformed launch_receipt metadata keeping independent TASK-B running once."
   ],
   "validation": [
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/test_common.py",
       "exit_code": 0,
-      "result": "721 passed, 514 subtests passed in 73.68s (0:01:13)"
+      "result": "723 passed, 516 subtests passed in 74.88s (0:01:14)"
     },
     {
       "command": "env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" LANG=C.UTF-8 AI_NAME=Antigravity timeout 600 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py .orchestrator/test_dispatch_wait.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/rewrite/test_worker_workspace.py .orchestrator/test_supervisor_recovery_process_e2e.py .orchestrator/test_recovery_contract_boundaries.py",
       "exit_code": 0,
-      "result": "189 passed, 177 subtests passed in 68.02s (0:01:08)"
+      "result": "189 passed, 177 subtests passed in 72.99s (0:01:12)"
     },
     {
-      "command": ".orchestrator/test_supervisor.py in 3 bounded shards (162 + 162 + 163 nodes, exact same TMPDIR/env -i harness)",
+      "command": ".orchestrator/test_supervisor.py in 3 bounded shards (171 + 164 + 154 = 489 nodes, exact same TMPDIR/env -i harness)",
       "exit_code": 0,
-      "result": "487 passed, 219 subtests passed (shard1: 162 passed, 70 subtests in 18.51s; shard2: 162 passed, 61 subtests in 24.80s; shard3: 163 passed, 88 subtests in 63.00s)"
+      "result": "489 passed, 221 subtests passed (shard1: 171 passed, 72 subtests in 18.97s; shard2: 164 passed, 59 subtests in 24.59s; shard3: 154 passed, 90 subtests in 63.71s)"
     },
     {
-      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range \"origin/dev..HEAD\" && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py scripts/ai_status.py scripts/test_ai_status.py .orchestrator/common.py .orchestrator/test_common.py && git diff --check origin/dev..HEAD && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range \"origin/dev..HEAD\" && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0
     }
   ],
