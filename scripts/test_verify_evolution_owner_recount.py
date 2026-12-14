@@ -2143,3 +2143,330 @@ def test_round4_finding4_rejects_status_conflicts_and_surface_snapshot_drift(
         "conflicting_status:postmortem_drafts:postmortem:pm-draft-1:status=draft,state=published"
         in res_pm_st["failures"]
     )
+
+
+# ---------------------------------------------------------------------------
+# 12. Review-round-5 negative & alignment checks (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def _make_bff_only_request_snapshot(base_snap: Mapping[str, Any]) -> Dict[str, Any]:
+    snap = copy.deepcopy(dict(base_snap))
+    for owner_key in (
+        "owner_decisions",
+        "owner_qualification_pages",
+        "owner_programs",
+        "owner_postmortem_drafts_pages",
+    ):
+        snap.pop(owner_key, None)
+    for idx, page in enumerate(snap["bff_decisions_pages"]):
+        page["page_info"].pop("total", None)
+        page["_request"] = {
+            "page_token": None if idx == 0 else "4",
+            "offset": 0 if idx == 0 else 4,
+            "page_size": 4,
+        }
+    for idx, page in enumerate(snap["bff_qualification_pages"]):
+        page["_request"] = {"offset": idx * 3, "page_size": 3}
+    for idx, page in enumerate(snap["bff_programs_pages"]):
+        page["_request"] = {
+            "page_token": None if idx == 0 else "1",
+            "offset": idx,
+            "page_size": 1,
+        }
+    for idx, page in enumerate(snap["postmortem_drafts_pages"]):
+        page["_request"] = {
+            "page_token": None if idx == 0 else "2",
+            "offset": 0 if idx == 0 else 2,
+            "page_size": 2,
+        }
+    return snap
+
+
+def test_round5_finding1_rejects_untraceable_program_decision_links_and_never_reports_zero(
+    tmp_path: Path,
+) -> None:
+    base_snap = _positive_snapshot()
+
+    # Baseline BFF-only with _request provenance and no total on bff_decisions_pages passes
+    snap_ok = _make_bff_only_request_snapshot(base_snap)
+    rc_ok, out_ok = _run_cli_snapshot(tmp_path, "r5_f1_bff_only_ok", snap_ok)
+    assert rc_ok == 0, out_ok["failures"]
+    assert out_ok["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert out_ok["forbidden_program_links"]["untraceable_decision_link_count"] == 0
+
+    # 1a: Mutate dec-approved-8 (referenced by prog-manual-2) metric_name -> severity1_incident_count -> CLI exit 1
+    snap_sev = _make_bff_only_request_snapshot(base_snap)
+    snap_sev["bff_decisions_pages"][1]["items"][3]["threshold_snapshots"][0]["metric_name"] = (
+        "severity1_incident_count"
+    )
+    rc_sev, out_sev = _run_cli_snapshot(tmp_path, "r5_f1_severity_link", snap_sev)
+    assert rc_sev == 1
+    assert out_sev["passed"] is False
+    assert "forbidden_program_link:severity1_incident_count:1" in out_sev["failures"]
+
+    # 1b: Remove dec-approved-8 from last page of bff_decisions_pages while prog-manual-2 still cites it -> MUST FAIL
+    # and never declare zero linked counts!
+    snap_missing_dec = _make_bff_only_request_snapshot(base_snap)
+    snap_missing_dec["bff_decisions_pages"][1]["items"].pop()
+    rc_miss, out_miss = _run_cli_snapshot(tmp_path, "r5_f1_missing_decision", snap_missing_dec)
+    assert rc_miss == 1
+    assert out_miss["passed"] is False
+    assert (
+        "untraceable_program_decision_link:bff:prog-manual-2:dec-approved-8"
+        in out_miss["failures"]
+    )
+    assert out_miss["forbidden_program_links"]["untraceable_decision_link_count"] == 1
+    assert out_miss["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert out_miss["forbidden_program_links"]["unqualified_linked_count"] is None
+    assert out_miss["forbidden_program_links"]["incident_followup_linked_count"] is None
+    assert out_miss["forbidden_program_links"]["incident_severity_linked_count"] is None
+
+    # 1c: Untraceable qualification.decision_id on owner program also fails closed
+    snap_qual_ref = _positive_snapshot()
+    snap_qual_ref["owner_programs"][0]["qualification"]["decision_id"] = "dec-missing-999"
+    res_qr = verifier.verify_snapshot(snap_qual_ref)
+    assert res_qr["passed"] is False
+    assert "untraceable_program_decision_link:owner:prog-auto-1:dec-missing-999" in res_qr["failures"]
+    assert res_qr["forbidden_program_links"]["zero_forbidden_links_verified"] is False
+    assert res_qr["forbidden_program_links"]["incident_severity_linked_count"] is None
+
+
+def test_round5_finding2_persona_classification_alignment_duplicates_and_http_failures(
+    tmp_path: Path,
+) -> None:
+    # 2a: Exact Codex repro: dec-infra-inc-7 carries persona_id="p", personas=[{persona_id:"p",metadata:{is_test:true}}]
+    # True recounted stats: incident_followup=2, infrastructure=1 (because persona test overrides inc-infra-99).
+    snap_true = _positive_snapshot()
+    snap_true["owner_decisions"][6]["persona_id"] = "p"
+    snap_true["bff_decisions_pages"][1]["items"][2]["persona_id"] = "p"
+    snap_true["personas"] = {"data": [{"persona_id": "p", "metadata": {"is_test": True}}]}
+    snap_true["bff_journal"]["data"]["auto_proposal_counts"]["incident_followup"] = 2
+    snap_true["bff_journal"]["data"]["auto_proposal_counts"]["infrastructure"] = 1
+
+    rc_true, out_true = _run_cli_snapshot(tmp_path, "r5_f2_true_2_1", snap_true)
+    assert rc_true == 0, out_true["failures"]
+    assert out_true["journal_recount"]["recounted"]["incident_followup"] == 2
+    assert out_true["journal_recount"]["recounted"]["infrastructure"] == 1
+
+    http_true = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            snap_true,
+            overrides={"/api/v1/personas": snap_true["personas"]},
+        ),
+    )
+    assert http_true["passed"] is True, http_true["failures"]
+
+    # Wrong 1/2 count must fail in BOTH CLI and simulated HTTP
+    snap_wrong = copy.deepcopy(snap_true)
+    snap_wrong["bff_journal"]["data"]["auto_proposal_counts"]["incident_followup"] = 1
+    snap_wrong["bff_journal"]["data"]["auto_proposal_counts"]["infrastructure"] = 2
+    rc_wrong, out_wrong = _run_cli_snapshot(tmp_path, "r5_f2_wrong_1_2", snap_wrong)
+    assert rc_wrong == 1
+    assert any(f.startswith("journal_recount_mismatch:incident_followup") for f in out_wrong["failures"])
+    assert any(f.startswith("journal_recount_mismatch:infrastructure") for f in out_wrong["failures"])
+
+    http_wrong = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            snap_wrong,
+            overrides={"/api/v1/personas": snap_wrong["personas"]},
+        ),
+    )
+    assert http_wrong["passed"] is False
+    assert any(f.startswith("journal_recount_mismatch:incident_followup") for f in http_wrong["failures"])
+
+    # 2b: Metadata priority & dataScope/test_flag alignment with fleet_classification.py:
+    # metadata.data_scope="regular" wins over top-level data_scope="test" and metadata.is_test=True -> infra=2, followup=1
+    snap_reg_wins = _positive_snapshot()
+    snap_reg_wins["owner_decisions"][6]["target_type"] = "persona"
+    snap_reg_wins["owner_decisions"][6]["target_id"] = "p"
+    snap_reg_wins["bff_decisions_pages"][1]["items"][2]["target_type"] = "persona"
+    snap_reg_wins["bff_decisions_pages"][1]["items"][2]["target_id"] = "p"
+    snap_reg_wins["personas"] = {
+        "data": [
+            {
+                "persona_id": "p",
+                "data_scope": "test",
+                "metadata": {"data_scope": "regular", "is_test": True},
+            }
+        ]
+    }
+    res_reg = verifier.verify_snapshot(snap_reg_wins)
+    assert res_reg["passed"] is True, res_reg["failures"]
+    assert res_reg["journal_recount"]["recounted"]["infrastructure"] == 2
+
+    # metadata.dataScope="acceptance" & top-level test flags (test_data="yes" / acceptance_run="1") -> test (2/1)
+    for persona_entry in (
+        {"persona_id": "p", "metadata": {"dataScope": "acceptance"}},
+        {"persona_id": "p", "test_data": "yes"},
+        {"persona_id": "p", "metadata": {"acceptance_run": "1"}},
+        {"persona_id": "p", "is_acceptance": True},
+    ):
+        snap_flag = copy.deepcopy(snap_true)
+        snap_flag["personas"] = {"data": [persona_entry]}
+        res_flag = verifier.verify_snapshot(snap_flag)
+        assert res_flag["passed"] is True, (persona_entry, res_flag["failures"])
+
+    # 2c: Conflicting duplicate persona entries (diff in metadata.is_test or dataScope) fail closed
+    snap_dup_p = copy.deepcopy(snap_true)
+    snap_dup_p["personas"] = {
+        "data": [
+            {"persona_id": "p", "metadata": {"is_test": False}},
+            {"persona_id": "p", "metadata": {"is_test": True}},
+        ]
+    }
+    res_dup_p = verifier.verify_snapshot(snap_dup_p)
+    assert res_dup_p["passed"] is False
+    assert "conflicting_duplicate_persona:p" in res_dup_p["failures"]
+
+    # 2d: Missing personas source when decision requires persona classification fails closed
+    snap_no_personas = copy.deepcopy(snap_true)
+    del snap_no_personas["personas"]
+    res_no_p = verifier.verify_snapshot(snap_no_personas)
+    assert res_no_p["passed"] is False
+    assert "unresolved_persona_classification:p" in res_no_p["failures"]
+
+    # 2e: HTTP /api/v1/personas returning data=None, foreign meta.tenant_id, null, or transport error must FAIL
+    for bad_resp, expected_prefix in (
+        ({"data": None, "meta": {"tenant_id": TENANT}}, "malformed_source:personas:data_not_list"),
+        ({"data": None, "meta": {"tenant_id": "other-tenant"}}, "tenant_mismatch:personas.meta.tenant_id:"),
+        (
+            {"data": [{"persona_id": "p", "metadata": {"is_test": True}}], "meta": {"tenant_id": "other-tenant"}},
+            "tenant_mismatch:personas.meta.tenant_id:",
+        ),
+        (None, "malformed_source:personas:null"),
+    ):
+        res_bad_http = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(
+                snap_true,
+                overrides={"/api/v1/personas": bad_resp},
+            ),
+        )
+        assert res_bad_http["passed"] is False
+        assert any(f.startswith(expected_prefix) for f in res_bad_http["failures"]), res_bad_http["failures"]
+
+    def _raise_personas(_kind: str, _path: str) -> Any:
+        raise RuntimeError("http_503")
+
+    res_err_http = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(
+            snap_true,
+            overrides={"/api/v1/personas": _raise_personas},
+        ),
+    )
+    assert res_err_http["passed"] is False
+    assert any(f.startswith("http_read_failed:personas:") for f in res_err_http["failures"])
+
+
+def test_round5_finding3_rejects_explicit_total_and_continuation_conflicts_preserving_valid_no_total(
+    tmp_path: Path,
+) -> None:
+    # 3a: Official owner_programs wrapped as {"items": orig_2} (no total) MUST PASS
+    snap_valid_obj = _positive_snapshot()
+    snap_valid_obj["owner_programs"] = {"items": copy.deepcopy(snap_valid_obj["owner_programs"])}
+    rc_ok, out_ok = _run_cli_snapshot(tmp_path, "r5_f3_owner_items_no_total_ok", snap_valid_obj)
+    assert rc_ok == 0, out_ok["failures"]
+
+    # 3b: owner_programs = {"items": orig_2, "total": 3} MUST FAIL
+    snap_owner_total = _positive_snapshot()
+    snap_owner_total["owner_programs"] = {
+        "items": copy.deepcopy(snap_owner_total["owner_programs"]),
+        "total": 3,
+    }
+    rc_ot, out_ot = _run_cli_snapshot(tmp_path, "r5_f3_owner_items_bad_total", snap_owner_total)
+    assert rc_ot == 1
+    assert out_ot["passed"] is False
+    assert "pagination_incomplete:owner_programs:total_mismatch:2!=3" in out_ot["failures"]
+    assert "pagination_incomplete:bff_programs:unverifiable_page_positions" in out_ot["failures"]
+
+    # 3c: BFF programs last page has top-level next_page_token="2" and total=3 contradicting page_info.next_page_token=None
+    snap_bff_conflict = _positive_snapshot()
+    snap_bff_conflict["bff_programs_pages"][1]["next_page_token"] = "2"
+    snap_bff_conflict["bff_programs_pages"][1]["total"] = 3
+    rc_bc, out_bc = _run_cli_snapshot(tmp_path, "r5_f3_bff_prog_conflict", snap_bff_conflict)
+    assert rc_bc == 1
+    assert out_bc["passed"] is False
+    assert "malformed_source:bff_programs:page_1_inconsistent_next_page_token" in out_bc["failures"]
+    assert "pagination_incomplete:bff_programs:next_page_token_unfetched" in out_bc["failures"]
+    assert "pagination_incomplete:bff_programs:total_mismatch:2!=3" in out_bc["failures"]
+
+    # 3d: has_more=True on terminal page or meta.total conflict fails closed
+    snap_hm = _positive_snapshot()
+    snap_hm["bff_programs_pages"][1]["has_more"] = True
+    res_hm = verifier.verify_snapshot(snap_hm)
+    assert res_hm["passed"] is False
+    assert "pagination_incomplete:bff_programs:page_1_has_more_true_on_terminal_page" in res_hm["failures"]
+
+
+def test_round5_finding4_requires_bff_snapshot_contract_and_checks_per_page_timestamps(
+    tmp_path: Path,
+) -> None:
+    # 4a: Delete all BFF meta.snapshot_at leaving only snapshot.captured_at -> MUST FAIL
+    snap_no_bff_ts = _positive_snapshot()
+    snap_no_bff_ts["bff_journal"]["meta"].pop("snapshot_at", None)
+    for page in snap_no_bff_ts["bff_decisions_pages"]:
+        page["meta"].pop("snapshot_at", None)
+    for page in snap_no_bff_ts["bff_qualification_pages"]:
+        page["meta"].pop("snapshot_at", None)
+    for page in snap_no_bff_ts["bff_programs_pages"]:
+        page["meta"].pop("snapshot_at", None)
+    for page in snap_no_bff_ts["postmortem_drafts_pages"]:
+        page["meta"].pop("snapshot_at", None)
+
+    rc_nts, out_nts = _run_cli_snapshot(tmp_path, "r5_f4_no_bff_snapshot_at", snap_no_bff_ts)
+    assert rc_nts == 1
+    assert out_nts["passed"] is False
+    assert "window_drift:missing_snapshot_at:bff_journal" in out_nts["failures"]
+    assert "window_drift:missing_snapshot_at:bff_decisions[0]" in out_nts["failures"]
+    assert "window_drift:missing_snapshot_at:bff_qualification[0]" in out_nts["failures"]
+    assert "window_drift:missing_snapshot_at:bff_programs[0]" in out_nts["failures"]
+    assert "window_drift:missing_surface_observation_timestamp" in out_nts["failures"]
+
+    # Companion: deleting meta.snapshot_at ONLY on postmortem_drafts_pages (real router omits it) still passes
+    snap_pm_no_ts = _positive_snapshot()
+    for page in snap_pm_no_ts["postmortem_drafts_pages"]:
+        page["meta"].pop("snapshot_at", None)
+    res_pm = verifier.verify_snapshot(snap_pm_no_ts)
+    assert res_pm["passed"] is True, res_pm["failures"]
+
+    # 4b: Exact Codex repro: bff_programs_pages[0] snapshot_at=01:59:10Z, prog-auto-1 created_at=01:59:55Z,
+    # all other pages stay 02:00:00Z -> MUST FAIL on page 0 contradiction (not masked by global max 02:00:00Z)
+    snap_page_drift = _positive_snapshot()
+    snap_page_drift["bff_programs_pages"][0]["meta"]["snapshot_at"] = "2026-12-14T01:59:10Z"
+    snap_page_drift["owner_programs"][0]["created_at"] = "2026-12-14T01:59:55Z"
+    snap_page_drift["bff_programs_pages"][0]["items"][0]["created_at"] = "2026-12-14T01:59:55Z"
+
+    rc_pd, out_pd = _run_cli_snapshot(tmp_path, "r5_f4_page_snapshot_drift", snap_page_drift)
+    assert rc_pd == 1
+    assert out_pd["passed"] is False
+    assert (
+        "window_drift:bff_program_created_after_page_snapshot:prog-auto-1:bff_programs[0]"
+        in out_pd["failures"]
+    )
+
+    # 4c: Per-page decision snapshot contradiction on bff_decisions_pages[0]
+    snap_dec_drift = _positive_snapshot()
+    snap_dec_drift["bff_decisions_pages"][0]["meta"]["snapshot_at"] = "2026-12-14T01:54:00Z"
+    res_dd = verifier.verify_snapshot(snap_dec_drift)
+    assert res_dd["passed"] is False
+    assert any(
+        f.startswith("window_drift:bff_decision_created_after_page_snapshot:")
+        and f.endswith(":bff_decisions[0]")
+        for f in res_dd["failures"]
+    )

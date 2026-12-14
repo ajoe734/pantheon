@@ -69,6 +69,8 @@ DENIED_INCIDENT_METRICS: frozenset[str] = frozenset(
     }
 )
 TEST_DATA_SCOPES: frozenset[str] = frozenset({"test", "acceptance", "fixture", "synthetic"})
+TEST_FLAG_KEYS: Tuple[str, ...] = ("is_test", "test_data", "acceptance_run", "is_acceptance")
+TRUTHY_STRINGS: frozenset[str] = frozenset({"1", "true", "yes"})
 
 INFRA_BINDING_PREFIX = "infra-subject-"
 INFRA_PLAN_PREFIX = "infra-plan-"
@@ -232,6 +234,11 @@ def _normalize_timestamp_key(value: Any) -> str:
     if parsed is not None:
         return parsed.isoformat()
     return f"INVALID:{value!r}"
+
+
+def _min_valid_rfc3339(entries: Sequence[Tuple[str, Any]]) -> Optional[datetime]:
+    parsed = [dt for _, raw in entries if (dt := _parse_rfc3339(raw)) is not None]
+    return min(parsed) if parsed else None
 
 
 def _parse_offset_token(token: str) -> Optional[int]:
@@ -456,6 +463,66 @@ def _incident_subject_class(incident: Mapping[str, Any]) -> str:
     return "strategy"
 
 
+def _persona_text(record: Mapping[str, Any], *keys: str) -> str:
+    metadata = _meta_dict(record)
+    for key in keys:
+        for source in (metadata, record):
+            value = source.get(key)
+            if value not in (None, ""):
+                return str(value).strip().lower()
+    return ""
+
+
+def _persona_truthy(record: Mapping[str, Any], *keys: str) -> bool:
+    metadata = _meta_dict(record)
+    for key in keys:
+        for source in (metadata, record):
+            value = source.get(key)
+            if value is True or (value is not None and str(value).strip().lower() in TRUTHY_STRINGS):
+                return True
+    return False
+
+
+def _classify_persona_data_scope(record: Mapping[str, Any]) -> str:
+    """Independent replica of persona data_scope classification (metadata-first)."""
+    explicit = _persona_text(record, "data_scope", "dataScope")
+    if explicit in TEST_DATA_SCOPES:
+        return "test"
+    if explicit == "regular":
+        return "regular"
+    if _persona_truthy(record, *TEST_FLAG_KEYS):
+        return "test"
+    return "unknown"
+
+
+def _decision_persona_id(decision: Mapping[str, Any]) -> str:
+    persona_id = ""
+    if str(decision.get("target_type") or "").strip().lower() == "persona":
+        persona_id = str(decision.get("target_id") or "").strip()
+    meta = _meta_dict(decision)
+    return persona_id or str(decision.get("persona_id") or meta.get("persona_id") or "").strip()
+
+
+def _needs_persona_classification(decisions: Sequence[Any]) -> List[str]:
+    needed: List[str] = []
+    for dec in decisions:
+        if not isinstance(dec, Mapping) or _decision_status(dec) != "proposed":
+            continue
+        meta = _meta_dict(dec)
+        binding = str(meta.get("runtime_binding_id") or dec.get("runtime_binding_id") or "")
+        if binding.startswith(INFRA_BINDING_PREFIX):
+            continue
+        persona_id = _decision_persona_id(dec)
+        if not persona_id:
+            continue
+        raw_scope = str(meta.get("data_scope") or dec.get("data_scope") or "").strip().lower()
+        if raw_scope in TEST_DATA_SCOPES:
+            continue
+        if persona_id not in needed:
+            needed.append(persona_id)
+    return needed
+
+
 def _own_subject_class(
     decision: Mapping[str, Any],
     personas_by_id: Mapping[str, Mapping[str, Any]],
@@ -465,15 +532,10 @@ def _own_subject_class(
     if binding.startswith(INFRA_BINDING_PREFIX):
         return "infrastructure"
 
-    persona_id = ""
-    if str(decision.get("target_type") or "").strip().lower() == "persona":
-        persona_id = str(decision.get("target_id") or "").strip()
-    persona_id = persona_id or str(decision.get("persona_id") or meta.get("persona_id") or "").strip()
+    persona_id = _decision_persona_id(decision)
     persona = personas_by_id.get(persona_id) if persona_id else None
     if isinstance(persona, Mapping):
-        p_meta = _meta_dict(persona)
-        p_scope = str(persona.get("data_scope") or p_meta.get("data_scope") or "").strip().lower()
-        if p_scope in TEST_DATA_SCOPES:
+        if _classify_persona_data_scope(persona) == "test":
             return "test"
 
     raw_scope = str(meta.get("data_scope") or decision.get("data_scope") or "").strip().lower()
@@ -536,6 +598,7 @@ def _decision_equivalence_key(decision: Mapping[str, Any]) -> Tuple[Any, ...]:
         str(meta.get("runtime_binding_id") or decision.get("runtime_binding_id") or "").strip(),
         _incident_ref(decision),
         _decision_program_ref(decision),
+        str(decision.get("target_type") or "").strip().lower(),
         str(decision.get("persona_id") or meta.get("persona_id") or "").strip(),
         str(meta.get("data_scope") or decision.get("data_scope") or "").strip().lower(),
         str(decision.get("target_id") or decision.get("artifact_id") or "").strip(),
@@ -781,6 +844,92 @@ def _advance_offset_token_page(
     return expected_offset, observed_page_size, False
 
 
+def _validate_page_envelope_signals(
+    *,
+    page: Mapping[str, Any],
+    pinfo: Mapping[str, Any],
+    meta: Any,
+    source_name: str,
+    idx: int,
+    has_more_pages: bool,
+    reported_total: Optional[int],
+    invalid_total_prefix: str,
+    enforce_has_more_token: bool,
+    failures: List[str],
+) -> Tuple[Optional[int], bool, str, bool]:
+    """Validate truncated, total, next_page_token/nextPageToken, and has_more/hasMore across page, page_info, and meta."""
+    meta_map: Mapping[str, Any] = meta if isinstance(meta, Mapping) else {}
+    containers = (page, pinfo, meta_map)
+
+    for container in containers:
+        if "truncated" in container and container.get("truncated") is not None:
+            t_flag = container.get("truncated")
+            if not isinstance(t_flag, bool):
+                failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_truncated")
+            elif t_flag is True:
+                failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
+
+    page_totals: List[int] = []
+    total_invalid = False
+    for container in containers:
+        if "total" in container and container.get("total") is not None:
+            t_val = container.get("total")
+            if not _is_int(t_val) or t_val < 0:
+                failures.append(f"{invalid_total_prefix}:{source_name}:invalid_total")
+                total_invalid = True
+            else:
+                page_totals.append(int(t_val))
+
+    page_has_valid_total = False
+    if len(set(page_totals)) > 1:
+        failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_total")
+        total_invalid = True
+    elif page_totals and not total_invalid:
+        page_has_valid_total = True
+        page_total = page_totals[0]
+        if reported_total is None:
+            reported_total = page_total
+        elif reported_total != page_total:
+            failures.append(f"window_drift:{source_name}:total_changed_across_pages")
+
+    norm_tokens: List[str] = []
+    for container in containers:
+        for tok_key in ("next_page_token", "nextPageToken"):
+            if tok_key in container:
+                raw_tok = container.get(tok_key)
+                if raw_tok is None:
+                    norm_tokens.append("")
+                elif isinstance(raw_tok, str):
+                    norm_tokens.append(raw_tok.strip())
+                else:
+                    failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_next_page_token")
+    if len(set(norm_tokens)) > 1:
+        failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_next_page_token")
+    token_str = next((t for t in norm_tokens if t), "")
+
+    has_more_vals: List[bool] = []
+    for container in containers:
+        for hm_key in ("has_more", "hasMore"):
+            if hm_key in container and container.get(hm_key) is not None:
+                hm_val = container.get(hm_key)
+                if not isinstance(hm_val, bool):
+                    failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_{hm_key}")
+                else:
+                    has_more_vals.append(hm_val)
+    if len(set(has_more_vals)) > 1:
+        failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_has_more")
+    elif has_more_vals:
+        hm_bool = has_more_vals[0]
+        if hm_bool is True and not has_more_pages:
+            failures.append(f"pagination_incomplete:{source_name}:page_{idx}_has_more_true_on_terminal_page")
+        if hm_bool is True and not token_str and enforce_has_more_token:
+            failures.append(f"pagination_incomplete:{source_name}:page_{idx}_has_more_without_next_token")
+        if hm_bool is False and token_str:
+            failures.append(f"malformed_source:{source_name}:page_{idx}_has_more_false_with_next_token")
+
+    return reported_total, page_has_valid_total, token_str, total_invalid
+
+
 def _collect_token_pages(
     pages: Sequence[Any],
     *,
@@ -792,6 +941,8 @@ def _collect_token_pages(
     item_page_tenants: Optional[List[str]] = None,
     require_pagination_proof: bool = True,
     has_complete_owner_cross_check: bool = False,
+    require_snapshot_at: bool = False,
+    item_page_snapshots: Optional[List[Tuple[str, Optional[datetime]]]] = None,
 ) -> List[Dict[str, Any]]:
     """Validate and flatten token-paginated responses (decisions / programs)."""
     if not pages:
@@ -801,6 +952,7 @@ def _collect_token_pages(
     collected: List[Dict[str, Any]] = []
     seen_tokens: Set[str] = set()
     reported_total: Optional[int] = None
+    all_pages_have_total = True
     expected_offset = 0
     observed_page_size: Optional[int] = None
     observed_request_page_size: Optional[int] = None
@@ -820,6 +972,9 @@ def _collect_token_pages(
             page_tenants=page_tenants,
         )
         meta = page.get("meta")
+        if require_snapshot_at and (not isinstance(meta, Mapping) or meta.get("snapshot_at") in (None, "")):
+            failures.append(f"window_drift:missing_snapshot_at:{source_name}[{idx}]")
+        ts_start = len(snapshot_timestamps)
         _collect_meta_observation_timestamps(
             page,
             ts_prefix=f"{source_name}[{idx}]",
@@ -827,6 +982,7 @@ def _collect_token_pages(
             snapshot_timestamps=snapshot_timestamps,
             failures=failures,
         )
+        page_snap_dt = _min_valid_rfc3339(snapshot_timestamps[ts_start:])
 
         raw_items = page.get("items")
         if not isinstance(raw_items, list):
@@ -839,6 +995,8 @@ def _collect_token_pages(
                 collected.append(dict(item))
                 if item_page_tenants is not None:
                     item_page_tenants.append(page_tenant)
+                if item_page_snapshots is not None:
+                    item_page_snapshots.append((f"{source_name}[{idx}]", page_snap_dt))
 
         page_info = page.get("page_info")
         if page_info is None:
@@ -853,17 +1011,21 @@ def _collect_token_pages(
             if require_pagination_proof and "next_page_token" not in pinfo:
                 failures.append(f"pagination_incomplete:{source_name}:page_{idx}_missing_next_page_token")
 
-        if page.get("truncated") is True or pinfo.get("truncated") is True:
-            failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
-
-        if "total" in pinfo and pinfo.get("total") is not None:
-            t_val = pinfo.get("total")
-            if not _is_int(t_val) or t_val < 0:
-                failures.append(f"pagination_incomplete:{source_name}:invalid_total")
-            elif reported_total is None:
-                reported_total = t_val
-            elif reported_total != t_val:
-                failures.append(f"window_drift:{source_name}:total_changed_across_pages")
+        has_more_pages = idx + 1 < len(pages)
+        reported_total, page_has_valid_total, token_str, _ = _validate_page_envelope_signals(
+            page=page,
+            pinfo=pinfo,
+            meta=meta,
+            source_name=source_name,
+            idx=idx,
+            has_more_pages=has_more_pages,
+            reported_total=reported_total,
+            invalid_total_prefix="pagination_incomplete",
+            enforce_has_more_token=require_pagination_proof,
+            failures=failures,
+        )
+        if not page_has_valid_total:
+            all_pages_have_total = False
 
         observed_page_size, has_explicit_offset = _validate_page_offset_and_size(
             page,
@@ -888,13 +1050,6 @@ def _collect_token_pages(
         if not (has_req_pos or has_explicit_offset):
             all_pages_have_position_proof = False
 
-        next_token = pinfo.get("next_page_token")
-        if next_token is not None and not isinstance(next_token, str):
-            failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_next_page_token")
-            token_str = ""
-        else:
-            token_str = next_token.strip() if isinstance(next_token, str) else ""
-        has_more_pages = idx + 1 < len(pages)
         expected_offset, observed_page_size, should_break = _advance_offset_token_page(
             source_name=source_name,
             idx=idx,
@@ -919,7 +1074,7 @@ def _collect_token_pages(
         )
     elif (
         require_pagination_proof
-        and reported_total is None
+        and not all_pages_have_total
         and not all_pages_have_position_proof
         and not has_complete_owner_cross_check
     ):
@@ -951,6 +1106,8 @@ def _collect_qualification_pages(
     failures: List[str],
     snapshot_timestamps: List[Tuple[str, Any]],
     page_tenants: Optional[List[Tuple[str, str]]] = None,
+    require_snapshot_at: bool = False,
+    page_snapshots: Optional[List[Tuple[str, Optional[datetime]]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Validate and merge offset-paginated qualification report pages into one full report."""
     if not pages:
@@ -968,7 +1125,12 @@ def _collect_qualification_pages(
         if report is None:
             failures.append(f"malformed_source:{source_name}:page_{idx}_not_object")
             return None
+        ts_start = len(snapshot_timestamps)
         if isinstance(raw_page, Mapping):
+            if require_snapshot_at:
+                raw_meta = raw_page.get("meta")
+                if not isinstance(raw_meta, Mapping) or raw_meta.get("snapshot_at") in (None, ""):
+                    failures.append(f"window_drift:missing_snapshot_at:{source_name}[{idx}]")
             _collect_meta_observation_timestamps(
                 raw_page,
                 ts_prefix=f"{source_name}[{idx}]",
@@ -1008,6 +1170,8 @@ def _collect_qualification_pages(
                     failures.append(f"tenant_mismatch:{source_name}[{idx}]:envelope_data_conflict")
         elif snap_at is not None:
             snapshot_timestamps.append((f"{source_name}[{idx}].meta.snapshot_at", snap_at))
+        if page_snapshots is not None:
+            page_snapshots.append((f"{source_name}[{idx}]", _min_valid_rfc3339(snapshot_timestamps[ts_start:])))
 
         if report.get("truncated") is True:
             failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
@@ -1190,6 +1354,7 @@ def _collect_postmortem_drafts(
     snapshot_timestamps: List[Tuple[str, Any]],
     page_tenants: Optional[List[Tuple[str, str]]] = None,
     allow_unpaged_list: bool = False,
+    item_page_snapshots: Optional[List[Tuple[str, Optional[datetime]]]] = None,
 ) -> Tuple[Optional[int], Set[str], List[Dict[str, Any]]]:
     """Validate paginated (or optional unpaged owner) postmortem draft source and recount items."""
     if source is None:
@@ -1208,6 +1373,8 @@ def _collect_postmortem_drafts(
             and not (isinstance(item.get("data"), list) or isinstance(item.get("items"), list))
             for item in source
         ):
+            if item_page_snapshots is not None:
+                item_page_snapshots.extend([(f"{source_name}[unpaged]", None)] * len(source))
             return _recount_postmortem_rows(
                 source,
                 source_name=source_name,
@@ -1249,6 +1416,7 @@ def _collect_postmortem_drafts(
             page_tenants=page_tenants,
         )
         meta = page.get("meta")
+        ts_start = len(snapshot_timestamps)
         if _collect_meta_observation_timestamps(
             page,
             ts_prefix=f"{source_name}[{idx}]",
@@ -1258,6 +1426,7 @@ def _collect_postmortem_drafts(
             check_unavailable_surfaces=("postmortems",),
         ):
             return None, set(), collected_items
+        page_snap_dt = _min_valid_rfc3339(snapshot_timestamps[ts_start:])
 
         has_items = "items" in page and page.get("items") is not None
         has_data = "data" in page and page.get("data") is not None
@@ -1280,6 +1449,8 @@ def _collect_postmortem_drafts(
                 failures.append(f"malformed_source:{source_name}:page_{idx}_item_not_object")
                 return None, set(), collected_items
             collected_items.append(dict(item))
+            if item_page_snapshots is not None:
+                item_page_snapshots.append((f"{source_name}[{idx}]", page_snap_dt))
 
         page_info = page.get("page_info")
         if page_info is None:
@@ -1293,34 +1464,21 @@ def _collect_postmortem_drafts(
             if "next_page_token" not in pinfo:
                 failures.append(f"pagination_incomplete:{source_name}:page_{idx}_missing_next_page_token")
 
-        if page.get("truncated") is True or pinfo.get("truncated") is True:
-            failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
-
-        if "next_page_token" in page and "next_page_token" in pinfo and page.get("next_page_token") != pinfo.get("next_page_token"):
-            failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_next_page_token")
-
-        total_candidates: List[int] = []
-        raw_total_fields = [
-            page.get("total"),
-            pinfo.get("total"),
-            meta.get("total") if isinstance(meta, Mapping) else None,
-        ]
-        for t_raw in raw_total_fields:
-            if t_raw is not None:
-                if not _is_int(t_raw) or t_raw < 0:
-                    failures.append(f"malformed_source:{source_name}:invalid_total")
-                    return None, set(), collected_items
-                total_candidates.append(int(t_raw))
-
-        if len(set(total_candidates)) > 1:
-            failures.append(f"malformed_source:{source_name}:page_{idx}_inconsistent_total")
+        has_more_pages = idx + 1 < len(pages)
+        reported_total, _, token_str, total_invalid = _validate_page_envelope_signals(
+            page=page,
+            pinfo=pinfo,
+            meta=meta,
+            source_name=source_name,
+            idx=idx,
+            has_more_pages=has_more_pages,
+            reported_total=reported_total,
+            invalid_total_prefix="malformed_source",
+            enforce_has_more_token=True,
+            failures=failures,
+        )
+        if total_invalid:
             return None, set(), collected_items
-        if total_candidates:
-            page_total = total_candidates[0]
-            if reported_total is None:
-                reported_total = page_total
-            elif reported_total != page_total:
-                failures.append(f"window_drift:{source_name}:total_changed_across_pages")
 
         observed_page_size, _ = _validate_page_offset_and_size(
             page,
@@ -1343,13 +1501,6 @@ def _collect_postmortem_drafts(
             allow_token=True,
         )
 
-        next_token = pinfo.get("next_page_token")
-        if next_token is not None and not isinstance(next_token, str):
-            failures.append(f"malformed_source:{source_name}:page_{idx}_invalid_next_page_token")
-            token_str = ""
-        else:
-            token_str = next_token.strip() if isinstance(next_token, str) else ""
-        has_more_pages = idx + 1 < len(pages)
         expected_offset, observed_page_size, should_break = _advance_offset_token_page(
             source_name=source_name,
             idx=idx,
@@ -1446,6 +1597,9 @@ def _collect_lookup_records(
                 snapshot_timestamps=snapshot_timestamps,
                 failures=failures,
             )
+            if "metadata" in inner and inner["metadata"] is not None and not isinstance(inner["metadata"], Mapping):
+                failures.append(f"malformed_source:{source_name}:{entry_label}:metadata_not_object")
+                return None
             return dict(inner)
         if not val:
             failures.append(f"malformed_source:{source_name}:{entry_label}:empty_object")
@@ -1457,6 +1611,9 @@ def _collect_lookup_records(
             snapshot_timestamps=snapshot_timestamps,
             failures=failures,
         )
+        if "metadata" in val and val["metadata"] is not None and not isinstance(val["metadata"], Mapping):
+            failures.append(f"malformed_source:{source_name}:{entry_label}:metadata_not_object")
+            return None
         return dict(val)
 
     def _validate_rec_id(rec: Mapping[str, Any], entry_label: str) -> Tuple[str, bool]:
@@ -1491,8 +1648,19 @@ def _collect_lookup_records(
         p_meta = _meta_dict(rec)
         return (
             tuple(explicit_tenants),
+            _classify_persona_data_scope(rec),
             str(rec.get("data_scope") or "").strip().lower(),
             str(p_meta.get("data_scope") or "").strip().lower(),
+            str(rec.get("dataScope") or "").strip().lower(),
+            str(p_meta.get("dataScope") or "").strip().lower(),
+            tuple(
+                (
+                    k,
+                    _persona_truthy({k: p_meta.get(k)}, k),
+                    _persona_truthy({k: rec.get(k)}, k),
+                )
+                for k in TEST_FLAG_KEYS
+            ),
         )
 
     records_by_id: Dict[str, Optional[Dict[str, Any]]] = {}
@@ -1517,10 +1685,53 @@ def _collect_lookup_records(
             snapshot_timestamps=snapshot_timestamps,
             failures=failures,
         )
+        raw_meta = raw.get("meta") if isinstance(raw.get("meta"), Mapping) else {}
+        raw_pinfo = raw.get("page_info") if isinstance(raw.get("page_info"), Mapping) else {}
+        for container in (raw, raw_meta, raw_pinfo):
+            if "truncated" in container and container.get("truncated") is not None:
+                if not isinstance(container.get("truncated"), bool):
+                    failures.append(f"malformed_source:{source_name}:invalid_truncated")
+                elif container.get("truncated") is True:
+                    failures.append(f"pagination_incomplete:{source_name}:truncated_flag")
+            for tok_k in ("next_page_token", "nextPageToken"):
+                if tok_k in container and container.get(tok_k) is not None:
+                    tok_v = container.get(tok_k)
+                    if not isinstance(tok_v, str):
+                        failures.append(f"malformed_source:{source_name}:invalid_{tok_k}")
+                    elif tok_v.strip():
+                        failures.append(f"pagination_incomplete:{source_name}:next_page_token_unfetched")
         if not isinstance(raw.get("data"), list):
             failures.append(f"malformed_source:{source_name}:data_not_list")
             return records_by_id, raw_records
         list_items = raw["data"]
+        for container in (raw, raw_meta, raw_pinfo):
+            if "total" in container and container.get("total") is not None:
+                t_val = container.get("total")
+                if not _is_int(t_val) or t_val < 0:
+                    failures.append(f"malformed_source:{source_name}:invalid_total")
+                elif t_val != len(list_items):
+                    failures.append(
+                        f"pagination_incomplete:{source_name}:total_mismatch:{len(list_items)}!={t_val}"
+                    )
+    elif allow_data_list_envelope and isinstance(raw, Mapping) and "data" not in raw and ("meta" in raw or "page_info" in raw):
+        outer_found, outer_errs = _extract_explicit_tenants(
+            raw,
+            prefix=source_name,
+            include_meta=True,
+            include_metadata=True,
+        )
+        failures.extend(outer_errs)
+        for field, tval in outer_found:
+            page_tenants.append((f"{source_name}.{field}", tval))
+        _collect_meta_observation_timestamps(
+            raw,
+            ts_prefix=source_name,
+            unavailable_prefix=source_name,
+            snapshot_timestamps=snapshot_timestamps,
+            failures=failures,
+        )
+        failures.append(f"malformed_source:{source_name}:missing_data")
+        return records_by_id, raw_records
     elif isinstance(raw, list):
         list_items = raw
     elif isinstance(raw, Mapping):
@@ -1605,6 +1816,7 @@ def verify_snapshot(
     # --- 1. Decisions (owner and/or BFF) ---
     owner_decisions_raw: Optional[List[Dict[str, Any]]] = None
     owner_decisions_complete = False
+    owner_dec_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if "owner_decisions" in snapshot:
         raw_od = snapshot["owner_decisions"]
         if raw_od is None:
@@ -1625,7 +1837,14 @@ def verify_snapshot(
                     failures=failures,
                     snapshot_timestamps=snapshot_timestamps,
                     page_tenants=page_tenants,
-                    require_pagination_proof=("page_info" in raw_od or "next_page_token" in raw_od),
+                    require_pagination_proof=(
+                        "page_info" in raw_od
+                        or "next_page_token" in raw_od
+                        or "nextPageToken" in raw_od
+                        or raw_od.get("has_more") is True
+                        or raw_od.get("hasMore") is True
+                    ),
+                    item_page_snapshots=owner_dec_page_snapshots,
                 )
                 owner_decisions_complete = len(failures) == pre_od_failures
             else:
@@ -1635,6 +1854,7 @@ def verify_snapshot(
 
     bff_decisions_raw: Optional[List[Dict[str, Any]]] = None
     bff_dec_page_tenants: List[str] = []
+    bff_dec_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if "bff_decisions_pages" in snapshot and snapshot["bff_decisions_pages"] is not None:
         pages = snapshot["bff_decisions_pages"]
         if not isinstance(pages, list):
@@ -1650,6 +1870,8 @@ def verify_snapshot(
                 item_page_tenants=bff_dec_page_tenants,
                 require_pagination_proof=True,
                 has_complete_owner_cross_check=owner_decisions_complete,
+                require_snapshot_at=True,
+                item_page_snapshots=bff_dec_page_snapshots,
             )
     elif "bff_decisions" in snapshot and snapshot["bff_decisions"] is not None:
         raw_bd = snapshot["bff_decisions"]
@@ -1667,6 +1889,8 @@ def verify_snapshot(
                 item_page_tenants=bff_dec_page_tenants,
                 require_pagination_proof=True,
                 has_complete_owner_cross_check=owner_decisions_complete,
+                require_snapshot_at=True,
+                item_page_snapshots=bff_dec_page_snapshots,
             )
         else:
             failures.append("malformed_source:bff_decisions:invalid_type")
@@ -1744,6 +1968,7 @@ def verify_snapshot(
 
     # --- 2. Qualification report (owner and/or BFF) ---
     owner_qual: Optional[Dict[str, Any]] = None
+    owner_qual_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if "owner_qualification_pages" in snapshot:
         pages = snapshot["owner_qualification_pages"]
         if pages is None:
@@ -1758,6 +1983,8 @@ def verify_snapshot(
                 failures=failures,
                 snapshot_timestamps=snapshot_timestamps,
                 page_tenants=page_tenants,
+                require_snapshot_at=False,
+                page_snapshots=owner_qual_page_snapshots,
             )
     elif "owner_qualification" in snapshot:
         if snapshot["owner_qualification"] is None:
@@ -1770,11 +1997,14 @@ def verify_snapshot(
                 failures=failures,
                 snapshot_timestamps=snapshot_timestamps,
                 page_tenants=page_tenants,
+                require_snapshot_at=False,
+                page_snapshots=owner_qual_page_snapshots,
             )
     if require_owner_evolution and owner_qual is None:
         failures.append("missing_source:owner_qualification")
 
     bff_qual: Optional[Dict[str, Any]] = None
+    bff_qual_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if "bff_qualification_pages" in snapshot and snapshot["bff_qualification_pages"] is not None:
         pages = snapshot["bff_qualification_pages"]
         if not isinstance(pages, list):
@@ -1787,6 +2017,8 @@ def verify_snapshot(
                 failures=failures,
                 snapshot_timestamps=snapshot_timestamps,
                 page_tenants=page_tenants,
+                require_snapshot_at=True,
+                page_snapshots=bff_qual_page_snapshots,
             )
     elif "bff_qualification" in snapshot and snapshot["bff_qualification"] is not None:
         bff_qual = _collect_qualification_pages(
@@ -1796,6 +2028,8 @@ def verify_snapshot(
             failures=failures,
             snapshot_timestamps=snapshot_timestamps,
             page_tenants=page_tenants,
+            require_snapshot_at=True,
+            page_snapshots=bff_qual_page_snapshots,
         )
     else:
         failures.append("missing_source:bff_qualification")
@@ -1836,6 +2070,9 @@ def verify_snapshot(
     elif not isinstance(bff_journal, Mapping):
         failures.append("malformed_source:bff_journal:not_object")
     else:
+        j_meta = bff_journal.get("meta")
+        if not isinstance(j_meta, Mapping) or j_meta.get("snapshot_at") in (None, ""):
+            failures.append("window_drift:missing_snapshot_at:bff_journal")
         j_found, j_errs = _extract_explicit_tenants(
             bff_journal,
             prefix="bff_journal",
@@ -1910,6 +2147,7 @@ def verify_snapshot(
         if "postmortem_drafts_pages" in snapshot and snapshot["postmortem_drafts_pages"] is not None
         else snapshot.get("postmortem_drafts")
     )
+    bff_pm_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     bff_pm_draft_count, bff_pm_draft_ids, bff_pm_raw_rows = _collect_postmortem_drafts(
         bff_pm_source,
         source_name="postmortem_drafts",
@@ -1918,6 +2156,7 @@ def verify_snapshot(
         snapshot_timestamps=snapshot_timestamps,
         page_tenants=page_tenants,
         allow_unpaged_list=False,
+        item_page_snapshots=bff_pm_page_snapshots,
     )
 
     owner_pm_source: Any = None
@@ -1935,6 +2174,7 @@ def verify_snapshot(
     owner_pm_draft_count: Optional[int] = None
     owner_pm_draft_ids: Set[str] = set()
     owner_pm_raw_rows: List[Dict[str, Any]] = []
+    owner_pm_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if owner_pm_source is not None:
         owner_pm_draft_count, owner_pm_draft_ids, owner_pm_raw_rows = _collect_postmortem_drafts(
             owner_pm_source,
@@ -1944,6 +2184,7 @@ def verify_snapshot(
             snapshot_timestamps=snapshot_timestamps,
             page_tenants=page_tenants,
             allow_unpaged_list=not has_owner_pm_pages,
+            item_page_snapshots=owner_pm_page_snapshots,
         )
         if owner_pm_draft_count is not None and bff_pm_draft_count is not None:
             if owner_pm_draft_count != bff_pm_draft_count:
@@ -1959,6 +2200,7 @@ def verify_snapshot(
     # --- 4. Evolution Programs (owner and/or BFF) ---
     owner_programs_raw: Optional[List[Dict[str, Any]]] = None
     owner_programs_complete = False
+    owner_prog_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if "owner_programs" in snapshot:
         raw_op = snapshot["owner_programs"]
         if raw_op is None:
@@ -1979,7 +2221,14 @@ def verify_snapshot(
                     failures=failures,
                     snapshot_timestamps=snapshot_timestamps,
                     page_tenants=page_tenants,
-                    require_pagination_proof=("page_info" in raw_op or "next_page_token" in raw_op),
+                    require_pagination_proof=(
+                        "page_info" in raw_op
+                        or "next_page_token" in raw_op
+                        or "nextPageToken" in raw_op
+                        or raw_op.get("has_more") is True
+                        or raw_op.get("hasMore") is True
+                    ),
+                    item_page_snapshots=owner_prog_page_snapshots,
                 )
                 owner_programs_complete = len(failures) == pre_op_failures
             else:
@@ -1989,6 +2238,7 @@ def verify_snapshot(
 
     bff_programs_raw: Optional[List[Dict[str, Any]]] = None
     bff_prog_page_tenants: List[str] = []
+    bff_prog_page_snapshots: List[Tuple[str, Optional[datetime]]] = []
     if "bff_programs_pages" in snapshot and snapshot["bff_programs_pages"] is not None:
         pages = snapshot["bff_programs_pages"]
         if not isinstance(pages, list):
@@ -2004,6 +2254,8 @@ def verify_snapshot(
                 item_page_tenants=bff_prog_page_tenants,
                 require_pagination_proof=True,
                 has_complete_owner_cross_check=owner_programs_complete,
+                require_snapshot_at=True,
+                item_page_snapshots=bff_prog_page_snapshots,
             )
     elif "bff_programs" in snapshot and snapshot["bff_programs"] is not None:
         raw_bp = snapshot["bff_programs"]
@@ -2021,6 +2273,8 @@ def verify_snapshot(
                 item_page_tenants=bff_prog_page_tenants,
                 require_pagination_proof=True,
                 has_complete_owner_cross_check=owner_programs_complete,
+                require_snapshot_at=True,
+                item_page_snapshots=bff_prog_page_snapshots,
             )
         else:
             failures.append("malformed_source:bff_programs:invalid_type")
@@ -2085,29 +2339,39 @@ def verify_snapshot(
 
     programs_by_id = owner_programs_by_id if owner_programs_raw is not None else bff_programs_by_id
 
-    raw_personas_by_id, personas_raw_records = _collect_lookup_records(
-        snapshot.get("personas"),
-        source_name="personas",
-        singular_name="persona",
-        id_keys=("persona_id", "id"),
-        require_id=False,
-        allow_data_list_envelope=True,
-        failures=failures,
-        snapshot_timestamps=snapshot_timestamps,
-        page_tenants=page_tenants,
-    )
+    pre_personas_failures = len(failures)
+    if "personas" in snapshot and snapshot["personas"] is None:
+        failures.append("malformed_source:personas:null")
+        raw_personas_by_id, personas_raw_records = {}, []
+    else:
+        raw_personas_by_id, personas_raw_records = _collect_lookup_records(
+            snapshot.get("personas"),
+            source_name="personas",
+            singular_name="persona",
+            id_keys=("persona_id", "id"),
+            require_id=False,
+            allow_data_list_envelope=True,
+            failures=failures,
+            snapshot_timestamps=snapshot_timestamps,
+            page_tenants=page_tenants,
+        )
+    personas_source_invalid = len(failures) > pre_personas_failures
     personas_by_id = {k: v for k, v in raw_personas_by_id.items() if isinstance(v, dict)}
-    incidents_by_id, incidents_raw_records = _collect_lookup_records(
-        snapshot.get("incidents"),
-        source_name="incidents",
-        singular_name="incident",
-        id_keys=("incident_id", "id"),
-        require_id=True,
-        allow_data_list_envelope=False,
-        failures=failures,
-        snapshot_timestamps=snapshot_timestamps,
-        page_tenants=page_tenants,
-    )
+    if "incidents" in snapshot and snapshot["incidents"] is None:
+        failures.append("malformed_source:incidents:null")
+        incidents_by_id, incidents_raw_records = {}, []
+    else:
+        incidents_by_id, incidents_raw_records = _collect_lookup_records(
+            snapshot.get("incidents"),
+            source_name="incidents",
+            singular_name="incident",
+            id_keys=("incident_id", "id"),
+            require_id=True,
+            allow_data_list_envelope=False,
+            failures=failures,
+            snapshot_timestamps=snapshot_timestamps,
+            page_tenants=page_tenants,
+        )
 
     # --- 5. Tenant consistency (every source & every raw record across all pages) ---
     def _check_record_tenants(
@@ -2260,6 +2524,9 @@ def verify_snapshot(
     if not parsed_snapshots:
         failures.append("window_drift:missing_observation_timestamp")
     else:
+        has_surface_snapshot_dt = any(label != "snapshot.captured_at" for label, _ in parsed_snapshots)
+        if not has_surface_snapshot_dt:
+            failures.append("window_drift:missing_surface_observation_timestamp")
         earliest_snapshot_dt = min(dt for _, dt in parsed_snapshots)
         latest_snapshot_dt = max(dt for _, dt in parsed_snapshots)
         if len(parsed_snapshots) >= 2:
@@ -2271,9 +2538,9 @@ def verify_snapshot(
 
     evaluated_at_str = str(qual_report.get("evaluated_at") or "").strip() if qual_report else ""
     qual_eval_dts: List[Tuple[str, datetime]] = []
-    for src_label, q_rep in (
-        ("owner_qualification", owner_qual),
-        ("bff_qualification", bff_qual),
+    for src_label, q_rep, q_page_snaps in (
+        ("owner_qualification", owner_qual, owner_qual_page_snapshots),
+        ("bff_qualification", bff_qual, bff_qual_page_snapshots),
     ):
         if q_rep is None:
             continue
@@ -2288,20 +2555,30 @@ def verify_snapshot(
                 failures.append(
                     f"window_drift:qualification_evaluated_at_after_observation_window:{q_eval_str}>{earliest_iso}"
                 )
+            for page_label, page_snap_dt in q_page_snaps:
+                if page_snap_dt is not None and q_eval_dt > page_snap_dt:
+                    failures.append(
+                        f"window_drift:qualification_evaluated_at_after_page_snapshot:{page_label}"
+                    )
         if not str(q_rep.get("policy_version") or "").strip():
             failures.append(f"malformed_source:{src_label}:missing_policy_version")
 
     seen_newer_decisions: Set[str] = set()
-    for src_label, raw_dec_list in (
-        ("owner", owner_decisions_raw),
-        ("bff", bff_decisions_raw),
+    for src_label, raw_dec_list, dec_page_snaps in (
+        ("owner", owner_decisions_raw, owner_dec_page_snapshots),
+        ("bff", bff_decisions_raw, bff_dec_page_snapshots),
     ):
-        for dec in raw_dec_list or []:
+        for idx, dec in enumerate(raw_dec_list or []):
             dec_id = _record_id(dec, "decision_id", "id", "evolution_decision_id") or "<missing>"
+            page_label, page_snap_dt = dec_page_snaps[idx] if idx < len(dec_page_snaps) else ("", None)
             dec_created_dt = _parse_rfc3339(dec.get("created_at"))
             if dec_created_dt is None:
                 failures.append(f"window_drift:{src_label}_decision_invalid_created_at:{dec_id}")
             else:
+                if page_snap_dt is not None and dec_created_dt > page_snap_dt:
+                    failures.append(
+                        f"window_drift:{src_label}_decision_created_after_page_snapshot:{dec_id}:{page_label}"
+                    )
                 if latest_snapshot_dt is not None and dec_created_dt > latest_snapshot_dt:
                     failures.append(
                         f"window_drift:{src_label}_decision_created_after_observation_window:{dec_id}"
@@ -2316,48 +2593,70 @@ def verify_snapshot(
                 dec_updated_dt = _parse_rfc3339(dec.get("updated_at"))
                 if dec_updated_dt is None:
                     failures.append(f"window_drift:{src_label}_decision_invalid_updated_at:{dec_id}")
-                elif latest_snapshot_dt is not None and dec_updated_dt > latest_snapshot_dt:
-                    failures.append(
-                        f"window_drift:{src_label}_decision_updated_after_observation_window:{dec_id}"
-                    )
+                else:
+                    if page_snap_dt is not None and dec_updated_dt > page_snap_dt:
+                        failures.append(
+                            f"window_drift:{src_label}_decision_updated_after_page_snapshot:{dec_id}:{page_label}"
+                        )
+                    if latest_snapshot_dt is not None and dec_updated_dt > latest_snapshot_dt:
+                        failures.append(
+                            f"window_drift:{src_label}_decision_updated_after_observation_window:{dec_id}"
+                        )
 
-    for src_label, raw_prog_list in (
-        ("owner", owner_programs_raw),
-        ("bff", bff_programs_raw),
+    for src_label, raw_prog_list, prog_page_snaps in (
+        ("owner", owner_programs_raw, owner_prog_page_snapshots),
+        ("bff", bff_programs_raw, bff_prog_page_snapshots),
     ):
-        for prog in raw_prog_list or []:
+        for idx, prog in enumerate(raw_prog_list or []):
             pid = _program_id(prog) or "<missing>"
+            page_label, page_snap_dt = prog_page_snaps[idx] if idx < len(prog_page_snaps) else ("", None)
             prog_created_dt = _parse_rfc3339(prog.get("created_at"))
             if prog_created_dt is None:
                 failures.append(f"window_drift:{src_label}_program_invalid_created_at:{pid}")
-            elif latest_snapshot_dt is not None and prog_created_dt > latest_snapshot_dt:
-                failures.append(
-                    f"window_drift:{src_label}_program_created_after_observation_window:{pid}"
-                )
+            else:
+                if page_snap_dt is not None and prog_created_dt > page_snap_dt:
+                    failures.append(
+                        f"window_drift:{src_label}_program_created_after_page_snapshot:{pid}:{page_label}"
+                    )
+                if latest_snapshot_dt is not None and prog_created_dt > latest_snapshot_dt:
+                    failures.append(
+                        f"window_drift:{src_label}_program_created_after_observation_window:{pid}"
+                    )
             if "updated_at" in prog and prog.get("updated_at") not in (None, ""):
                 prog_updated_dt = _parse_rfc3339(prog.get("updated_at"))
                 if prog_updated_dt is None:
                     failures.append(f"window_drift:{src_label}_program_invalid_updated_at:{pid}")
-                elif latest_snapshot_dt is not None and prog_updated_dt > latest_snapshot_dt:
-                    failures.append(
-                        f"window_drift:{src_label}_program_updated_after_observation_window:{pid}"
-                    )
+                else:
+                    if page_snap_dt is not None and prog_updated_dt > page_snap_dt:
+                        failures.append(
+                            f"window_drift:{src_label}_program_updated_after_page_snapshot:{pid}:{page_label}"
+                        )
+                    if latest_snapshot_dt is not None and prog_updated_dt > latest_snapshot_dt:
+                        failures.append(
+                            f"window_drift:{src_label}_program_updated_after_observation_window:{pid}"
+                        )
 
-    for src_label, pm_rows in (
-        ("postmortem_drafts", bff_pm_raw_rows),
-        ("owner_postmortem_drafts", owner_pm_raw_rows),
+    for src_label, pm_rows, pm_page_snaps in (
+        ("postmortem_drafts", bff_pm_raw_rows, bff_pm_page_snapshots),
+        ("owner_postmortem_drafts", owner_pm_raw_rows, owner_pm_page_snapshots),
     ):
-        for row in pm_rows:
+        for idx, row in enumerate(pm_rows):
             pm_id = _postmortem_id(row) or "<missing>"
+            page_label, page_snap_dt = pm_page_snaps[idx] if idx < len(pm_page_snaps) else ("", None)
             for ts_field in ("created_at", "updated_at"):
                 if ts_field in row and row.get(ts_field) is not None:
                     pm_dt = _parse_rfc3339(row.get(ts_field))
                     if pm_dt is None:
                         failures.append(f"window_drift:{src_label}_postmortem_invalid_{ts_field}:{pm_id}")
-                    elif latest_snapshot_dt is not None and pm_dt > latest_snapshot_dt:
-                        failures.append(
-                            f"window_drift:{src_label}_postmortem_{ts_field}_after_observation_window:{pm_id}"
-                        )
+                    else:
+                        if page_snap_dt is not None and pm_dt > page_snap_dt:
+                            failures.append(
+                                f"window_drift:{src_label}_postmortem_{ts_field}_after_page_snapshot:{pm_id}:{page_label}"
+                            )
+                        if latest_snapshot_dt is not None and pm_dt > latest_snapshot_dt:
+                            failures.append(
+                                f"window_drift:{src_label}_postmortem_{ts_field}_after_observation_window:{pm_id}"
+                            )
 
     # --- 7. Independent Journal auto_proposal_counts recount ---
     recounted_journal: Dict[str, int] = {part: 0 for part in AUTO_PROPOSAL_PARTS}
@@ -2392,6 +2691,12 @@ def verify_snapshot(
     if unresolved_incident_refs:
         failures.append(
             f"unresolved_incident_classification:{','.join(sorted(set(unresolved_incident_refs))[:5])}"
+        )
+
+    needed_persona_ids = _needs_persona_classification(proposed_decisions)
+    if needed_persona_ids and ("personas" not in snapshot or personas_source_invalid):
+        failures.append(
+            f"unresolved_persona_classification:{','.join(sorted(needed_persona_ids)[:5])}"
         )
 
     if bff_auto_counts is not None:
@@ -2620,9 +2925,12 @@ def verify_snapshot(
     unqualified_seen: Set[Tuple[str, str, str]] = set()
     followup_seen: Set[Tuple[str, str, str]] = set()
     severity_seen: Set[Tuple[str, str, str]] = set()
+    untraceable_seen: Set[Tuple[str, str, str]] = set()
     unqualified_links: List[Dict[str, str]] = []
     followup_links: List[Dict[str, str]] = []
     severity_links: List[Dict[str, str]] = []
+    untraceable_links: List[Dict[str, str]] = []
+    has_malformed_program_link = False
 
     def _record_forbidden_link(
         bucket: List[Dict[str, str]],
@@ -2640,6 +2948,15 @@ def verify_snapshot(
         ("owner", owner_programs_raw or []),
         ("bff", bff_programs_raw or []),
     ):
+        src_decisions_by_id = (
+            owner_decisions_by_id
+            if (src_label == "owner" and owner_decisions_raw is not None)
+            else (
+                bff_decisions_by_id
+                if (src_label == "bff" and bff_decisions_raw is not None)
+                else decisions_by_id
+            )
+        )
         for prog in prog_list:
             pid = _program_id(prog) or "<missing>"
             if "metadata" in prog and prog["metadata"] is not None and not isinstance(prog["metadata"], Mapping):
@@ -2650,18 +2967,21 @@ def verify_snapshot(
                     raw_src = prog[src_key]
                     if not isinstance(raw_src, list):
                         failures.append(f"malformed_program_link:{src_label}:{pid}:{src_key}_not_list")
+                        has_malformed_program_link = True
                     else:
                         for sid in raw_src:
                             if not isinstance(sid, str) or not sid.strip():
                                 failures.append(
                                     f"malformed_program_link:{src_label}:{pid}:invalid_{src_key}_item"
                                 )
+                                has_malformed_program_link = True
                             else:
                                 linked_ids.add(sid.strip())
             if "qualification" in prog and prog["qualification"] is not None:
                 qual_block = prog["qualification"]
                 if not isinstance(qual_block, Mapping):
                     failures.append(f"malformed_program_link:{src_label}:{pid}:qualification_not_object")
+                    has_malformed_program_link = True
                 else:
                     for qk in ("decision_id", "decisionId"):
                         if qk in qual_block and qual_block[qk] is not None:
@@ -2670,6 +2990,7 @@ def verify_snapshot(
                                 failures.append(
                                     f"malformed_program_link:{src_label}:{pid}:invalid_qualification_{qk}"
                                 )
+                                has_malformed_program_link = True
                             else:
                                 linked_ids.add(q_val.strip())
             for dk in ("decision_id", "decisionId"):
@@ -2677,10 +2998,14 @@ def verify_snapshot(
                     d_val = prog[dk]
                     if not isinstance(d_val, str) or not d_val.strip():
                         failures.append(f"malformed_program_link:{src_label}:{pid}:invalid_{dk}")
+                        has_malformed_program_link = True
                     else:
                         linked_ids.add(d_val.strip())
 
             for did in sorted(linked_ids):
+                if did not in src_decisions_by_id or did not in decisions_by_id:
+                    _record_forbidden_link(untraceable_links, untraceable_seen, pid, did, f"{src_label}_program")
+                    failures.append(f"untraceable_program_decision_link:{src_label}:{pid}:{did}")
                 if did in unqualified_decision_ids:
                     _record_forbidden_link(unqualified_links, unqualified_seen, pid, did, "program")
                 if did in incident_followup_ids:
@@ -2794,6 +3119,7 @@ def verify_snapshot(
     unqualified_links.sort(key=lambda item: (item["program_id"], item["decision_id"], item["via"]))
     followup_links.sort(key=lambda item: (item["program_id"], item["decision_id"], item["via"]))
     severity_links.sort(key=lambda item: (item["program_id"], item["decision_id"], item["via"]))
+    untraceable_links.sort(key=lambda item: (item["program_id"], item["decision_id"], item["via"]))
 
     for dec_id, pid in drafted_program_refs:
         if pid not in programs_by_id:
@@ -2805,6 +3131,8 @@ def verify_snapshot(
         failures.append(f"forbidden_program_link:incident_followup_required:{len(followup_links)}")
     if severity_links:
         failures.append(f"forbidden_program_link:severity1_incident_count:{len(severity_links)}")
+
+    links_unverifiable = bool(untraceable_links) or has_malformed_program_link or not decisions_by_id
 
     return {
         "passed": len(failures) == 0,
@@ -2847,12 +3175,20 @@ def verify_snapshot(
             "unqualified_decision_count": len(unqualified_decision_ids),
             "incident_followup_decision_count": len(incident_followup_ids),
             "incident_severity_decision_count": len(incident_severity_ids),
-            "unqualified_linked_count": len(unqualified_links),
-            "incident_followup_linked_count": len(followup_links),
-            "incident_severity_linked_count": len(severity_links),
+            "unqualified_linked_count": None if links_unverifiable else len(unqualified_links),
+            "incident_followup_linked_count": None if links_unverifiable else len(followup_links),
+            "incident_severity_linked_count": None if links_unverifiable else len(severity_links),
+            "untraceable_decision_link_count": len(untraceable_links),
+            "zero_forbidden_links_verified": (
+                not links_unverifiable
+                and not unqualified_links
+                and not followup_links
+                and not severity_links
+            ),
             "unqualified_links": unqualified_links,
             "incident_followup_links": followup_links,
             "incident_severity_links": severity_links,
+            "untraceable_decision_links": untraceable_links,
         },
         "failures": failures,
         "residual_notes": [
@@ -3114,19 +3450,12 @@ def verify_http(
             ),
         )
 
-    # Read personas once (best-effort optional for data_scope classification)
-    try:
-        personas_resp = _req("bff", "/api/v1/personas")
-        if isinstance(personas_resp, Mapping) and isinstance(personas_resp.get("data"), list):
-            snapshot["personas"] = personas_resp
-        elif isinstance(personas_resp, list):
-            snapshot["personas"] = personas_resp
-    except Exception:
-        pass
-
-    # Bounded incident lookups only for proposed decisions whose own fields do not decide subject class
-    raw_decs_for_inc = snapshot.get("owner_decisions")
-    if not isinstance(raw_decs_for_inc, list):
+    # Collect decisions first so we know whether persona/incident classification is needed.
+    if isinstance(snapshot.get("owner_decisions"), list):
+        raw_decs_for_inc = [d for d in snapshot["owner_decisions"] if isinstance(d, Mapping)]
+    elif isinstance(snapshot.get("owner_decisions"), Mapping) and isinstance(snapshot["owner_decisions"].get("items"), list):
+        raw_decs_for_inc = [d for d in snapshot["owner_decisions"]["items"] if isinstance(d, Mapping)]
+    else:
         raw_decs_for_inc = [
             item
             for page in (snapshot.get("bff_decisions_pages") or [])
@@ -3134,6 +3463,17 @@ def verify_http(
             for item in (page.get("items") or [])
             if isinstance(item, Mapping)
         ]
+
+    needed_persona_ids = _needs_persona_classification(raw_decs_for_inc)
+
+    # Read personas once; preserve any returned payload (including null/invalid data/foreign meta)
+    # for strict snapshot validation, and fail closed on transport errors when personas are needed.
+    try:
+        snapshot["personas"] = _req("bff", "/api/v1/personas")
+    except Exception as exc:
+        if needed_persona_ids:
+            http_errors.append(f"http_read_failed:personas:{exc}")
+
     raw_personas_map, _ = _collect_lookup_records(
         snapshot.get("personas"),
         source_name="personas",
