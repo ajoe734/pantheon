@@ -473,8 +473,20 @@ def _collect_meta_observation_timestamps(
     relevant_surfaces: Optional[Sequence[str]] = None,
     check_unavailable_surfaces: Optional[Sequence[str]] = None,
 ) -> bool:
-    """Collect explicit snapshot_at timestamps from envelope, meta, metadata, and meta.surfaces."""
+    """Collect explicit snapshot_at/staleness timestamps from envelope, meta, metadata, and meta.surfaces."""
     unavailable_hit = False
+
+    def _collect_staleness_timestamps(container: Mapping[str, Any], prefix: str) -> None:
+        if "staleness" not in container or container.get("staleness") is None:
+            return
+        staleness = container.get("staleness")
+        if not isinstance(staleness, Mapping):
+            snapshot_timestamps.append((f"{prefix}.staleness", None))
+            return
+        for lk_key in ("last_known_at", "lastKnownAt"):
+            if lk_key in staleness and staleness.get(lk_key) is not None:
+                snapshot_timestamps.append((f"{prefix}.staleness.{lk_key}", staleness.get(lk_key)))
+
     for snap_key in ("snapshot_at", "snapshotAt"):
         if snap_key in obj and obj.get(snap_key) is not None:
             snapshot_timestamps.append((f"{ts_prefix}.{snap_key}", obj.get(snap_key)))
@@ -488,14 +500,17 @@ def _collect_meta_observation_timestamps(
         for snap_key in ("snapshot_at", "snapshotAt"):
             if snap_key in meta and meta.get(snap_key) is not None:
                 snapshot_timestamps.append((f"{ts_prefix}.meta.{snap_key}", meta.get(snap_key)))
+        _collect_staleness_timestamps(meta, f"{ts_prefix}.meta")
         surfaces = meta.get("surfaces")
         if isinstance(surfaces, Mapping):
             for surf_key, surf in surfaces.items():
                 if not isinstance(surf, Mapping):
                     continue
+                surf_status = surf.get("status")
+                is_unavailable = isinstance(surf_status, str) and surf_status.strip().lower() == "unavailable"
                 if (
                     check_unavailable_surfaces is None or surf_key in check_unavailable_surfaces
-                ) and surf.get("status") == "unavailable":
+                ) and is_unavailable:
                     failures.append(f"source_unavailable:{unavailable_prefix}:{surf_key}")
                     unavailable_hit = True
                 if relevant_surfaces is None or surf_key in relevant_surfaces:
@@ -504,6 +519,7 @@ def _collect_meta_observation_timestamps(
                             snapshot_timestamps.append(
                                 (f"{ts_prefix}.meta.surfaces.{surf_key}.{snap_key}", surf.get(snap_key))
                             )
+                    _collect_staleness_timestamps(surf, f"{ts_prefix}.meta.surfaces.{surf_key}")
     return unavailable_hit
 
 
@@ -2603,7 +2619,11 @@ def _collect_journal_pages(
         "personas",
         "management_evolution_journal",
     )
-    unavailable_surfaces = ("evolution_decisions", "postmortems")
+    unavailable_surfaces = (
+        "evolution_decisions",
+        "postmortems",
+        "management_evolution_journal",
+    )
 
     def _collect_journal_item_timestamps(obj: Mapping[str, Any], ts_prefix: str) -> None:
         _collect_meta_observation_timestamps(

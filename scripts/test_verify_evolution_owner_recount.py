@@ -5641,3 +5641,511 @@ def test_round13_finding2_null_or_missing_source_decision_ids_fail_closed(tmp_pa
     )
     assert http_bff_2d["passed"] is True, http_bff_2d["failures"]
     assert http_bff_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 22. Review-round-14 checks (Findings 1-2: meta/surface staleness & journal aggregate unavailable)
+# ---------------------------------------------------------------------------
+
+
+def _make_fixed_clock_snapshot_requester(
+    snap: Mapping[str, Any],
+    *,
+    overrides: Optional[Mapping[str, Any]] = None,
+):
+    snap_copy = copy.deepcopy(dict(snap))
+    ov = dict(overrides or {})
+
+    def _requester(kind: str, path: str) -> Any:
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if parsed.path in ov:
+            val = ov[parsed.path]
+            return val(kind, path) if callable(val) else copy.deepcopy(val)
+        if kind == "bff":
+            if parsed.path == "/bff/management/evolution-journal":
+                return copy.deepcopy(snap_copy["bff_journal"])
+            if parsed.path == "/api/v1/evolution-decisions":
+                idx = 1 if qs.get("page_token") == ["4"] else 0
+                return copy.deepcopy(snap_copy["bff_decisions_pages"][idx])
+            if parsed.path == "/bff/management/evolution-qualification":
+                offset = int(qs.get("offset", ["0"])[0])
+                idx = 1 if offset >= 3 else 0
+                return copy.deepcopy(snap_copy["bff_qualification_pages"][idx])
+            if parsed.path == "/bff/evolution-programs":
+                idx = 1 if qs.get("page_token") == ["1"] else 0
+                return copy.deepcopy(snap_copy["bff_programs_pages"][idx])
+            if parsed.path == "/api/v1/postmortems":
+                idx = 1 if qs.get("page_token") == ["2"] else 0
+                return copy.deepcopy(snap_copy["postmortem_drafts_pages"][idx])
+            if parsed.path == "/api/v1/personas":
+                return {"data": []}
+            if parsed.path == "/api/v1/incidents/inc-infra-99":
+                return {"data": copy.deepcopy(snap_copy["incidents"]["inc-infra-99"])}
+        elif kind == "evolution":
+            if parsed.path == "/api/evolution/proposals":
+                return copy.deepcopy(snap_copy["owner_decisions"])
+            if parsed.path == "/api/evolution/program-qualification":
+                offset = int(qs.get("offset", ["0"])[0])
+                idx = 1 if offset >= 3 else 0
+                return copy.deepcopy(snap_copy["owner_qualification_pages"][idx])
+            if parsed.path == "/api/evolution/programs":
+                return copy.deepcopy(snap_copy["owner_programs"])
+        elif kind == "postmortems":
+            if parsed.path == "/api/postmortems":
+                idx = 1 if qs.get("page_token") == ["2"] else 0
+                return copy.deepcopy(snap_copy["owner_postmortem_drafts_pages"][idx])
+        raise AssertionError(f"unexpected request: {kind} {path}")
+
+    return _requester
+
+
+def _build_real_postmortem_router_client(staleness_fn):
+    class _Ident:
+        operator_id = "viewer-1"
+        roles = {"viewer"}
+        claims = {"tenant_id": TENANT}
+
+    draft_rows = {
+        "pm-draft-1": {"postmortem_id": "pm-draft-1", "tenant_id": TENANT, "status": "draft"},
+        "pm-draft-2": {"postmortem_id": "pm-draft-2", "tenant_id": TENANT, "status": "draft"},
+        "pm-draft-3": {"postmortem_id": "pm-draft-3", "tenant_id": TENANT, "status": "draft"},
+    }
+    ports = create_in_memory_read_surface_ports(
+        lifecycle_telemetry_governance_kwargs={"postmortems": draft_rows},
+    )
+    orig_ltg_ds = ports.lifecycle_telemetry_governance.dataset_source
+    ports.lifecycle_telemetry_governance.dataset_source = (  # type: ignore[method-assign]
+        lambda ds="incidents": "in_memory" if ds == "postmortems" else orig_ltg_ds(ds)
+    )
+    pm_app = FastAPI()
+    pm_app.include_router(
+        create_postmortem_router(
+            read_surface=ports,
+            extract_identity=lambda authorization=None: _Ident(),
+            meta_staleness=staleness_fn,
+        )
+    )
+    return TestClient(pm_app)
+
+
+def _fetch_real_pm_draft_pages(
+    pm_client: TestClient,
+    *,
+    page_size: int = 2,
+    include_request: bool = True,
+) -> List[Dict[str, Any]]:
+    pages: List[Dict[str, Any]] = []
+    token: Optional[str] = None
+    for _ in range(10):
+        query = f"/api/v1/postmortems?status=draft&page_size={page_size}"
+        if token is not None:
+            query += f"&page_token={token}"
+        resp = pm_client.get(query)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        if include_request:
+            body["_request"] = {
+                "page_token": token,
+                "offset": 0 if token is None else int(token),
+                "page_size": page_size,
+            }
+        pages.append(body)
+        next_tok = (body.get("page_info") or {}).get("next_page_token")
+        if not next_tok:
+            break
+        token = str(next_tok)
+    return pages
+
+
+def test_round14_finding1_staleness_last_known_at_validated_against_window(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    # 1a & 1b: Exact Codex repro - real create_postmortem_router draft pages with
+    # served_from="cache" and stale (2026-08-30) or future (2027-01-01) last_known_at
+    for bad_label, bad_ts in (
+        ("stale_past", "2026-08-30T00:00:00Z"),
+        ("future_drift", "2027-01-01T00:00:00Z"),
+    ):
+        pm_client = _build_real_postmortem_router_client(
+            lambda ts=bad_ts: {"served_from": "cache", "last_known_at": ts}
+        )
+        snap_bff = _make_bff_only_request_snapshot(_positive_snapshot())
+        snap_bff["postmortem_drafts_pages"] = _fetch_real_pm_draft_pages(
+            pm_client, page_size=2, include_request=True
+        )
+
+        rc_cli, out_cli = _run_cli_snapshot(tmp_path, f"r14_f1_pm_{bad_label}", snap_bff)
+        assert rc_cli == 1
+        assert out_cli["passed"] is False
+        assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out_cli["failures"])
+        assert out_cli["observation_window"]["snapshot_skew_seconds"] > 300
+        _assert_links_unverifiable(out_cli)
+
+        def _pm_override(_kind: str, path: str, client=pm_client) -> Any:
+            resp = client.get(path)
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        http_bff = verifier.verify_http(
+            bff_url="http://bff.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(
+                _positive_snapshot(),
+                overrides={"/api/v1/postmortems": _pm_override},
+            ),
+            clock=fixed_clock,
+        )
+        assert http_bff["passed"] is False
+        assert http_bff["source_mode"] == "bff_http"
+        assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_bff["failures"])
+        _assert_links_unverifiable(http_bff)
+
+        http_both = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(
+                _positive_snapshot(),
+                overrides={"/api/v1/postmortems": _pm_override},
+            ),
+            clock=fixed_clock,
+        )
+        assert http_both["passed"] is False
+        assert http_both["source_mode"] == "owner_and_bff_http"
+        assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_both["failures"])
+        _assert_links_unverifiable(http_both)
+
+    # 1c: Exact Codex repro - bff_programs_pages[1].meta.surfaces.evolution_programs
+    # degraded/local_snapshot with old staleness.last_known_at
+    snap_prog_stale = _make_bff_only_request_snapshot(_positive_snapshot())
+    snap_prog_stale["bff_programs_pages"][1]["meta"]["surfaces"]["evolution_programs"] = {
+        "status": "degraded",
+        "source": "local_snapshot",
+        "staleness": {
+            "served_from": "local_snapshot",
+            "last_known_at": "2026-08-30T00:00:00Z",
+        },
+    }
+    rc_ps, out_ps = _run_cli_snapshot(tmp_path, "r14_f1_prog_surface_stale", snap_prog_stale)
+    assert rc_ps == 1
+    assert out_ps["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out_ps["failures"])
+    _assert_links_unverifiable(out_ps)
+
+    snap_prog_full = _positive_snapshot()
+    snap_prog_full["bff_programs_pages"][1]["meta"]["surfaces"]["evolution_programs"] = {
+        "status": "degraded",
+        "source": "local_snapshot",
+        "staleness": {
+            "served_from": "local_snapshot",
+            "last_known_at": "2026-08-30T00:00:00Z",
+        },
+    }
+    http_ps_bff = verifier.verify_http(
+        bff_url="http://bff.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_fixed_clock_snapshot_requester(snap_prog_full),
+        clock=fixed_clock,
+    )
+    assert http_ps_bff["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_ps_bff["failures"])
+    _assert_links_unverifiable(http_ps_bff)
+
+    http_ps_both = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_fixed_clock_snapshot_requester(snap_prog_full),
+        clock=fixed_clock,
+    )
+    assert http_ps_both["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_ps_both["failures"])
+    _assert_links_unverifiable(http_ps_both)
+
+    # Malformed staleness & invalid/empty last_known_at must fail closed
+    for bad_label, bad_staleness, expected_failure in (
+        (
+            "non_object",
+            "stale",
+            "window_drift:invalid_timestamp:bff_programs[1].meta.surfaces.evolution_programs.staleness",
+        ),
+        (
+            "invalid_ts",
+            {"served_from": "local_snapshot", "last_known_at": "not-a-timestamp"},
+            "window_drift:invalid_timestamp:bff_programs[1].meta.surfaces.evolution_programs.staleness.last_known_at",
+        ),
+        (
+            "blank_ts",
+            {"served_from": "local_snapshot", "last_known_at": ""},
+            "window_drift:invalid_timestamp:bff_programs[1].meta.surfaces.evolution_programs.staleness.last_known_at",
+        ),
+    ):
+        snap_bad = _positive_snapshot()
+        snap_bad["bff_programs_pages"][1]["meta"]["surfaces"]["evolution_programs"] = {
+            "status": "degraded",
+            "source": "local_snapshot",
+            "staleness": bad_staleness,
+        }
+        res_bad = verifier.verify_snapshot(snap_bad)
+        assert res_bad["passed"] is False, bad_label
+        assert expected_failure in res_bad["failures"], (bad_label, res_bad["failures"])
+        _assert_links_unverifiable(res_bad)
+
+    # 1d: Positive companions
+    # (i) Real create_postmortem_router draft pages with null staleness -> PASSES
+    pm_fresh_client = _build_real_postmortem_router_client(lambda: None)
+    snap_fresh = _make_bff_only_request_snapshot(_positive_snapshot())
+    snap_fresh["postmortem_drafts_pages"] = _fetch_real_pm_draft_pages(
+        pm_fresh_client, page_size=2, include_request=True
+    )
+    rc_fresh, out_fresh = _run_cli_snapshot(tmp_path, "r14_f1_pm_null_staleness", snap_fresh)
+    assert rc_fresh == 0, out_fresh["failures"]
+    assert out_fresh["passed"] is True
+    assert out_fresh["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    # (ii) In-window staleness.last_known_at (30s skew <= 300s) + irrelevant surface old staleness -> PASSES
+    in_window_ts = "2026-12-14T01:59:30Z"
+    pm_inwin_client = _build_real_postmortem_router_client(
+        lambda: {"served_from": "cache", "last_known_at": in_window_ts}
+    )
+    snap_inwin_bff = _make_bff_only_request_snapshot(_positive_snapshot())
+    snap_inwin_bff["postmortem_drafts_pages"] = _fetch_real_pm_draft_pages(
+        pm_inwin_client, page_size=2, include_request=True
+    )
+    snap_inwin_bff["bff_programs_pages"][1]["meta"]["surfaces"]["evolution_programs"] = {
+        "status": "degraded",
+        "source": "local_snapshot",
+        "staleness": {
+            "served_from": "local_snapshot",
+            "last_known_at": in_window_ts,
+        },
+    }
+    snap_inwin_bff["bff_journal"]["meta"]["surfaces"]["freeze_orders"] = {
+        "status": "degraded",
+        "source": "local_snapshot",
+        "staleness": {
+            "served_from": "local_snapshot",
+            "last_known_at": "2026-08-30T00:00:00Z",
+        },
+    }
+    rc_inwin, out_inwin = _run_cli_snapshot(tmp_path, "r14_f1_in_window_staleness", snap_inwin_bff)
+    assert rc_inwin == 0, out_inwin["failures"]
+    assert out_inwin["passed"] is True
+    assert out_inwin["observation_window"]["snapshot_skew_seconds"] == 30.0
+    assert out_inwin["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert out_inwin["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert out_inwin["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert out_inwin["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    snap_inwin_full = _positive_snapshot()
+    snap_inwin_full["bff_programs_pages"][1]["meta"]["surfaces"]["evolution_programs"] = {
+        "status": "degraded",
+        "source": "local_snapshot",
+        "staleness": {
+            "served_from": "local_snapshot",
+            "last_known_at": in_window_ts,
+        },
+    }
+    snap_inwin_full["bff_journal"]["meta"]["surfaces"]["freeze_orders"] = {
+        "status": "degraded",
+        "source": "local_snapshot",
+        "staleness": {
+            "served_from": "local_snapshot",
+            "last_known_at": "2026-08-30T00:00:00Z",
+        },
+    }
+
+    def _pm_inwin_override(_kind: str, path: str) -> Any:
+        resp = pm_inwin_client.get(path)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    for evo_url, pm_url, expected_mode in (
+        (None, None, "bff_http"),
+        ("http://evolution.local", "http://postmortems.local", "owner_and_bff_http"),
+    ):
+        http_inwin = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(
+                snap_inwin_full,
+                overrides={"/api/v1/postmortems": _pm_inwin_override},
+            ),
+            clock=fixed_clock,
+        )
+        assert http_inwin["passed"] is True, (expected_mode, http_inwin["failures"])
+        assert http_inwin["source_mode"] == expected_mode
+        assert http_inwin["observation_window"]["snapshot_skew_seconds"] == 30.0
+        assert http_inwin["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round14_finding2_management_evolution_journal_unavailable_fails_closed(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    fixed_clock = lambda: fixed_now  # noqa: E731
+
+    # 2a: Exact Codex repro - replace bff_journal.meta.surfaces with only
+    # management_evolution_journal status="unavailable"
+    snap_2a = _positive_snapshot()
+    snap_2a["bff_journal"]["meta"]["surfaces"] = {
+        "management_evolution_journal": {
+            "status": "unavailable",
+            "source": "bff_composed",
+            "snapshot_at": NOW_STR,
+        }
+    }
+    for cli_name, cli_snap in (
+        ("r14_f2_journal_agg_unavail_full", snap_2a),
+        ("r14_f2_journal_agg_unavail_bff", _make_bff_only_request_snapshot(snap_2a)),
+    ):
+        rc, out = _run_cli_snapshot(tmp_path, cli_name, cli_snap)
+        assert rc == 1
+        assert out["passed"] is False
+        assert "source_unavailable:bff_journal:management_evolution_journal" in out["failures"]
+        _assert_links_unverifiable(out)
+
+    for evo_url, pm_url, expected_mode in (
+        (None, None, "bff_http"),
+        ("http://evolution.local", "http://postmortems.local", "owner_and_bff_http"),
+    ):
+        http_res = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_2a),
+            clock=fixed_clock,
+        )
+        assert http_res["passed"] is False
+        assert http_res["source_mode"] == expected_mode
+        assert "source_unavailable:bff_journal:management_evolution_journal" in http_res["failures"]
+        _assert_links_unverifiable(http_res)
+
+    # 2b: Conflicting child statuses (evolution_decisions/postmortems="ok" while
+    # management_evolution_journal="unavailable") must still fail closed
+    snap_2b = _positive_snapshot()
+    snap_2b["bff_journal"]["meta"]["surfaces"]["management_evolution_journal"] = {
+        "status": "unavailable",
+        "source": "bff_composed",
+        "snapshot_at": NOW_STR,
+    }
+    rc_2b, out_2b = _run_cli_snapshot(tmp_path, "r14_f2_conflicting_children", snap_2b)
+    assert rc_2b == 1
+    assert out_2b["passed"] is False
+    assert "source_unavailable:bff_journal:management_evolution_journal" in out_2b["failures"]
+    _assert_links_unverifiable(out_2b)
+
+    for evo_url, pm_url in (
+        (None, None),
+        ("http://evolution.local", "http://postmortems.local"),
+    ):
+        http_2b = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_2b),
+            clock=fixed_clock,
+        )
+        assert http_2b["passed"] is False
+        assert "source_unavailable:bff_journal:management_evolution_journal" in http_2b["failures"]
+        _assert_links_unverifiable(http_2b)
+
+    # 2c: Multi-page bff_journal_pages where page 1 has unavailable aggregate
+    from services.control_plane.bff.evolution.service import (
+        _management_prune_camel_aliases,
+        evolution_journal_postmortem_item,
+        evolution_journal_summary,
+    )
+
+    pm_j_items = []
+    for idx in (1, 2):
+        j_it = evolution_journal_postmortem_item(
+            {
+                "postmortem_id": f"pm-pub-r14-{idx}",
+                "tenant_id": TENANT,
+                "status": "published",
+                "title": f"Published Postmortem {idx}",
+                "created_at": DEC_CREATED_STR,
+                "published_at": DEC_CREATED_STR,
+            }
+        )
+        assert j_it is not None
+        pm_j_items.append(_management_prune_camel_aliases(j_it))
+
+    snap_2c = _positive_snapshot()
+    j_p0 = copy.deepcopy(snap_2c["bff_journal"])
+    j_p1 = copy.deepcopy(snap_2c["bff_journal"])
+    j_p0["data"]["items"] = [copy.deepcopy(pm_j_items[0])]
+    j_p0["data"]["summary"] = evolution_journal_summary(pm_j_items, 1)
+    j_p0["page_info"] = {"total": 2, "page_size": 1, "next_page_token": "1"}
+    j_p1["data"]["items"] = [copy.deepcopy(pm_j_items[1])]
+    j_p1["data"]["summary"] = evolution_journal_summary(pm_j_items, 1)
+    j_p1["page_info"] = {"total": 2, "page_size": 1, "next_page_token": None}
+    j_p1["meta"]["surfaces"] = {
+        "management_evolution_journal": {
+            "status": "unavailable",
+            "source": "bff_composed",
+            "snapshot_at": NOW_STR,
+        }
+    }
+    snap_2c.pop("bff_journal", None)
+    snap_2c["bff_journal_pages"] = [j_p0, j_p1]
+    res_2c = verifier.verify_snapshot(snap_2c)
+    assert res_2c["passed"] is False
+    assert res_2c["failures"] == ["source_unavailable:bff_journal:management_evolution_journal"]
+    _assert_links_unverifiable(res_2c)
+
+    # 2d: Positive companion - degraded management_evolution_journal with ok core child
+    # surfaces (while non-core freeze_orders/rollbacks are unavailable) passes CLI & HTTP
+    snap_2d = _positive_snapshot()
+    snap_2d["bff_journal"]["meta"]["surfaces"] = {
+        "evolution_decisions": {"status": "ok", "snapshot_at": NOW_STR},
+        "postmortems": {"status": "ok", "snapshot_at": NOW_STR},
+        "freeze_orders": {"status": "unavailable"},
+        "rollbacks": {"status": "unavailable"},
+        "management_evolution_journal": {
+            "status": "degraded",
+            "source": "bff_composed",
+            "snapshot_at": NOW_STR,
+        },
+    }
+    rc_2d, out_2d = _run_cli_snapshot(tmp_path, "r14_f2_degraded_aggregate_ok", snap_2d)
+    assert rc_2d == 0, out_2d["failures"]
+    assert out_2d["passed"] is True
+    assert out_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert out_2d["forbidden_program_links"]["unqualified_linked_count"] == 0
+    assert out_2d["forbidden_program_links"]["incident_followup_linked_count"] == 0
+    assert out_2d["forbidden_program_links"]["incident_severity_linked_count"] == 0
+
+    for evo_url, pm_url, expected_mode in (
+        (None, None, "bff_http"),
+        ("http://evolution.local", "http://postmortems.local", "owner_and_bff_http"),
+    ):
+        http_2d = verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url=evo_url,
+            postmortems_url=pm_url,
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_fixed_clock_snapshot_requester(snap_2d),
+            clock=fixed_clock,
+        )
+        assert http_2d["passed"] is True, (expected_mode, http_2d["failures"])
+        assert http_2d["source_mode"] == expected_mode
+        assert http_2d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+        assert http_2d["forbidden_program_links"]["unqualified_linked_count"] == 0
+        assert http_2d["forbidden_program_links"]["incident_followup_linked_count"] == 0
+        assert http_2d["forbidden_program_links"]["incident_severity_linked_count"] == 0
