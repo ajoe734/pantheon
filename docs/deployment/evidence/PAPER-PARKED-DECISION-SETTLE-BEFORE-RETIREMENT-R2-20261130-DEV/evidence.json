@@ -6,12 +6,15 @@
   "register_class": "RC2 paper pause lifecycle",
   "delivery": {
     "branch": "task/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV",
-    "base": "c4a24512fde57b9518bb05be71162309e9db6987",
+    "base": "e97d539ebce501621c89a600424446613e1ce3f8",
+    "original_base": "c4a24512fde57b9518bb05be71162309e9db6987",
+    "validated_merge": "5d6cd89d4fc412ca5a1d33307b4d5db08b657d85",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8915",
     "implementation_commit": "5760f524933a62b52efac715fd091ea4c1a4531e",
     "scope": ["acceptance/probes/paper-parked-operator-pause", "services/execution/lean_runtime/test_parked_pause_history_probe.py", "docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV/evidence.json"],
     "handoff": "After deployment of a version containing this probe, the original R2 task retains hosted revalidation through probe:paper-parked-operator-pause in scripts/dev_acceptance_stage.py on paper-signal-producer. This development task leaves the original candidate, PR #8914 and P1 untouched.",
     "hosted_acceptance": "Not run. Local replay only.",
-    "review": "Pending independent review of the PR head and this manifest."
+    "review": "The first approval covered c9a6480f3a70d9ec5eb4876b7bf6778ebd563233 only. Fresh independent review required after syncing #8914. The probe and its new tests are unchanged from that first head. All six #8914 paths match dev."
   },
   "reproduction": {
     "fixture": "Read-only imports of world, resume, NOW and load_probe from test_paper_parked_operator_pause.py. In-memory producer.tick at resume, then formal check with snapshots of every decision store.",
@@ -30,9 +33,10 @@
     "Retain the existing operator expiry, hold deadline, supersession, legacy isolation, post-resume filtering and no-sample tests unchanged."
   ],
   "validation": [
-    {"command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_history_probe.py services/execution/lean_runtime/test_paper_parked_operator_pause.py --tb=short", "exit_code": 0, "passed": 65, "new": 33, "existing": 32},
+    {"command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_history_probe.py services/execution/lean_runtime/test_paper_parked_operator_pause.py --tb=short", "exit_code": 0, "passed": 66, "new": 33, "existing": 33},
+    {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/{test_retirement_release_history,test_intraday_settlement,test_paper_runtime}.py --tb=short", "exit_code": 0, "passed": 302, "subtests_passed": 113, "deprecation_warnings": 44},
     {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py --tb=short", "exit_code": 0, "passed": 143, "warnings": "One existing Starlette TestClient httpx deprecation"},
-    {"command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause", "exit_code": 77, "result": "Expected missing read-only configuration skip"},
+    {"command": "timeout 20 env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause", "exit_code": 77, "result": "Expected missing read-only configuration skip"},
     {"command": "git diff --check origin/dev", "exit_code": 0}
   ],
   "runtime_budget": {
@@ -44,5 +48,17 @@
     "growth_bytes_per_day": 0,
     "cleanup": "No new persistent data to clean or register."
   },
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "owning_task": "CONSULT-PANEL-LEASE-RENEWAL-AND-LIVENESS-20261210",
+      "register_class": "RC1 required-check timing, consultation lease and liveness tests",
+      "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/49234860116/job/151470789220",
+      "first_head": "Service suites (postgres) failed with 634 passes and one failure. Last refresh at virtual elapsed 655 exceeded 410. The isolated lease file passed all four tests on c9a6480f3a.",
+      "command": "timeout 20 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing --tb=short",
+      "isolated_exit_codes_after_sync": [0, 0, 0, 1, 0],
+      "observed": "The fourth isolated invocation failed at 415 > 410. A separate clock thread advances during the real SQLite renewal between the budget check and progress callback. The failure alone does not establish a hosted lease overrun.",
+      "unchanged_blobs": {"test_panel_lease_renewal.py": "c2324d888dfc2c2ad3c13d88274c6689d9d0551d", "workflow_executor.py": "ed07b83fe1866b290e5b0e279561b04fdce194e2"},
+      "disposition": "Refer to the consultation owner through the coordinator. Preserve the budget assertion and required CI checks. No consultation or workflow changes in #8915."
+    }
+  ]
 }
