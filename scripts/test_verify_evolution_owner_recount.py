@@ -4042,3 +4042,471 @@ def test_round9_finding4_cli_never_echoes_synthetic_markers_in_tokens_metrics_or
         assert out["passed"] is False
         assert expected_failure in out["failures"], out["failures"]
         _assert_links_unverifiable(out)
+
+
+# ---------------------------------------------------------------------------
+# 17. Review-round-10 regression checks (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_round10_finding1_journal_summary_totals_and_returned_items(tmp_path: Path) -> None:
+    from services.control_plane.bff.evolution.service import evolution_journal_decision_item
+
+    # 1a: 1 history item, summary total_items=5 returned_items=1, page_info total=1 page_size=4 next_page_token=None -> MUST FAIL
+    snap_1a = _positive_snapshot()
+    hist_item = evolution_journal_decision_item(dict(snap_1a["owner_decisions"][-1]))
+    assert hist_item is not None
+    snap_1a["bff_journal"]["data"]["items"] = [copy.deepcopy(hist_item)]
+    snap_1a["bff_journal"]["data"]["summary"] = {"total_items": 5, "returned_items": 1}
+    snap_1a["bff_journal"]["page_info"] = {"total": 1, "page_size": 4, "next_page_token": None}
+
+    rc_1a, out_1a = _run_cli_snapshot(tmp_path, "r10_f1_summary_vs_page_info", snap_1a)
+    assert rc_1a == 1
+    assert out_1a["passed"] is False
+    assert any("summary_total" in f for f in out_1a["failures"]), out_1a["failures"]
+
+    http_1a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1a),
+    )
+    assert http_1a["passed"] is False
+    assert any("summary_total" in f for f in http_1a["failures"]), http_1a["failures"]
+
+    # 1b: Same with page_info dropped -> MUST FAIL
+    snap_1b = copy.deepcopy(snap_1a)
+    snap_1b["bff_journal"].pop("page_info", None)
+    rc_1b, out_1b = _run_cli_snapshot(tmp_path, "r10_f1_summary_no_page_info", snap_1b)
+    assert rc_1b == 1
+    assert out_1b["passed"] is False
+    assert "pagination_incomplete:bff_journal:page_0_terminated_before_summary_total:1<5" in out_1b["failures"]
+    assert "pagination_incomplete:bff_journal:summary_total_mismatch:1!=5" in out_1b["failures"]
+
+    http_1b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_1b),
+    )
+    assert http_1b["passed"] is False
+    assert "pagination_incomplete:bff_journal:page_0_terminated_before_summary_total:1<5" in http_1b["failures"]
+
+    # 1c: Wrong summary.returned_items (2 vs 1 item) -> MUST FAIL
+    snap_1c = _positive_snapshot()
+    snap_1c["bff_journal"]["data"]["items"] = [copy.deepcopy(hist_item)]
+    snap_1c["bff_journal"]["data"]["summary"] = {"total_items": 1, "returned_items": 2}
+    snap_1c["bff_journal"]["page_info"] = {"total": 1, "page_size": 4, "next_page_token": None}
+    res_1c = verifier.verify_snapshot(snap_1c)
+    assert res_1c["passed"] is False
+    assert "pagination_incomplete:bff_journal:page_0_summary_returned_items_mismatch:2!=1" in res_1c["failures"]
+
+    # 1d: Positive multi-page history with matching summary.total_items=5, returned_items=4 / 1, separate from auto_proposal_counts.total=7
+    base_snap = _positive_snapshot()
+    j_items = []
+    for d in base_snap["owner_decisions"][:5]:
+        it = evolution_journal_decision_item(dict(d))
+        assert it is not None
+        j_items.append(it)
+    cli_pages = [
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(j_items[:4]),
+                "summary": {"total_items": 5, "returned_items": 4, "decision_count": 8},
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": "4", "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+        {
+            "data": {
+                "id": "management_evolution_journal",
+                "items": copy.deepcopy(j_items[4:]),
+                "summary": {"total_items": 5, "returned_items": 1, "decision_count": 8},
+                "auto_proposal_counts": copy.deepcopy(base_snap["bff_journal"]["data"]["auto_proposal_counts"]),
+            },
+            "page_info": {"next_page_token": None, "total": 5, "page_size": 4},
+            "meta": copy.deepcopy(base_snap["bff_journal"]["meta"]),
+        },
+    ]
+    snap_1d = copy.deepcopy(base_snap)
+    snap_1d.pop("bff_journal", None)
+    snap_1d["bff_journal_pages"] = copy.deepcopy(cli_pages)
+    rc_1d, out_1d = _run_cli_snapshot(tmp_path, "r10_f1_positive_multipage", snap_1d)
+    assert rc_1d == 0, out_1d["failures"]
+    assert out_1d["passed"] is True
+    assert out_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    live_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    http_pages = copy.deepcopy(cli_pages)
+    for jp in http_pages:
+        jp["meta"]["snapshot_at"] = live_now
+    base_req = _make_live_http_requester(base_snap)
+
+    def _r10_journal_req(kind: str, path: str) -> Any:
+        parsed = urlparse(path)
+        qs = parse_qs(parsed.query)
+        if kind == "bff" and parsed.path == "/bff/management/evolution-journal":
+            idx = 1 if qs.get("page_token") == ["4"] else 0
+            return copy.deepcopy(http_pages[idx])
+        return base_req(kind, path)
+
+    http_1d = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_r10_journal_req,
+    )
+    assert http_1d["passed"] is True, http_1d["failures"]
+    assert http_1d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round10_finding2_missing_and_contradictory_metrics_fail_closed(tmp_path: Path) -> None:
+    # 2a: Delete threshold_snapshots[0].metric_name on dec-approved-8 in owner+BFF (still linked to prog-manual-2)
+    snap_2a = _positive_snapshot()
+    for dec in (snap_2a["owner_decisions"][-1], snap_2a["bff_decisions_pages"][1]["items"][-1]):
+        del dec["threshold_snapshots"][0]["metric_name"]
+
+    rc_2a, out_2a = _run_cli_snapshot(tmp_path, "r10_f2_missing_raw_approved", snap_2a)
+    assert rc_2a == 1
+    assert out_2a["passed"] is False
+    assert (
+        "malformed_metric:owner_decision:dec-approved-8:threshold_snapshots[0]:missing_metric_name"
+        in out_2a["failures"]
+    )
+    assert (
+        "malformed_metric:bff_decision:dec-approved-8:threshold_snapshots[0]:missing_metric_name"
+        in out_2a["failures"]
+    )
+    _assert_links_unverifiable(out_2a)
+
+    http_2a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2a),
+    )
+    assert http_2a["passed"] is False
+    assert (
+        "malformed_metric:owner_decision:dec-approved-8:threshold_snapshots[0]:missing_metric_name"
+        in http_2a["failures"]
+    )
+    _assert_links_unverifiable(http_2a)
+
+    # 2b: Delete threshold_snapshots[0].metric_name on dec-qual-1 in owner+BFF with matching report criteria[0].observed.metric_name
+    snap_2b = _positive_snapshot()
+    for dec in (snap_2b["owner_decisions"][0], snap_2b["bff_decisions_pages"][0]["items"][0]):
+        del dec["threshold_snapshots"][0]["metric_name"]
+    valid_obs = {
+        "signal_type": "performance_degradation",
+        "metric_name": "rolling_drawdown_multiple",
+        "observed_value": 1.5,
+    }
+    snap_2b["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = dict(valid_obs)
+    snap_2b["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = dict(valid_obs)
+
+    rc_2b, out_2b = _run_cli_snapshot(tmp_path, "r10_f2_missing_raw_qual", snap_2b)
+    assert rc_2b == 1
+    assert out_2b["passed"] is False
+    assert (
+        "malformed_metric:owner_decision:dec-qual-1:threshold_snapshots[0]:missing_metric_name"
+        in out_2b["failures"]
+    )
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:real_threshold_signal_metric_not_in_decision"
+        in out_2b["failures"]
+    )
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:metric_not_in_decision"
+        in out_2b["failures"]
+    )
+    _assert_links_unverifiable(out_2b)
+
+    http_2b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2b),
+    )
+    assert http_2b["passed"] is False
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:metric_not_in_decision"
+        in http_2b["failures"]
+    )
+    _assert_links_unverifiable(http_2b)
+
+    # 2c: Change only both reports row 0 metric_name to other_metric with observed=None
+    snap_2c = _positive_snapshot()
+    snap_2c["owner_qualification_pages"][0]["items"][0]["metric_name"] = "other_metric"
+    snap_2c["bff_qualification_pages"][0]["data"]["items"][0]["metric_name"] = "other_metric"
+
+    rc_2c, out_2c = _run_cli_snapshot(tmp_path, "r10_f2_outer_other_metric", snap_2c)
+    assert rc_2c == 1
+    assert out_2c["passed"] is False
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:metric_not_in_decision"
+        in out_2c["failures"]
+    )
+    assert (
+        "qualification_row_mismatch:bff_qualification:dec-qual-1:metric_not_in_decision"
+        in out_2c["failures"]
+    )
+    _assert_links_unverifiable(out_2c)
+
+    http_2c = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2c),
+    )
+    assert http_2c["passed"] is False
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:metric_not_in_decision"
+        in http_2c["failures"]
+    )
+    _assert_links_unverifiable(http_2c)
+
+    # 2d: Empty threshold_snapshots=[] on dec-qual-1 (passed signal) -> MUST FAIL
+    snap_2d = _positive_snapshot()
+    for dec in (snap_2d["owner_decisions"][0], snap_2d["bff_decisions_pages"][0]["items"][0]):
+        dec["threshold_snapshots"] = []
+    res_2d = verifier.verify_snapshot(snap_2d)
+    assert res_2d["passed"] is False
+    assert (
+        "qualification_row_mismatch:owner_qualification:dec-qual-1:real_threshold_signal_passed_without_decision_metric"
+        in res_2d["failures"]
+    )
+    _assert_links_unverifiable(res_2d)
+
+    # 2e: Positive companion: legitimate absent threshold_snapshots=[] on failed signal (dec-other-5) passes
+    snap_2e = _positive_snapshot()
+    for dec in (snap_2e["owner_decisions"][4], snap_2e["bff_decisions_pages"][1]["items"][0]):
+        dec["threshold_snapshots"] = []
+    for q_row in (
+        snap_2e["owner_qualification_pages"][1]["items"][1],
+        snap_2e["bff_qualification_pages"][1]["data"]["items"][1],
+    ):
+        q_row["metric_name"] = None
+        q_row["criteria"][0]["observed"] = None
+    rc_2e, out_2e = _run_cli_snapshot(tmp_path, "r10_f2_legit_absent_snaps", snap_2e)
+    assert rc_2e == 0, out_2e["failures"]
+    assert out_2e["passed"] is True
+    assert out_2e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    http_2e = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_2e),
+    )
+    assert http_2e["passed"] is True, http_2e["failures"]
+    assert http_2e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round10_finding3_nested_evidence_tenant_and_window_checks(tmp_path: Path) -> None:
+    # 3a: tenant_id=tenant-foreign with matching metric_name in both reports items[0].criteria[0].observed
+    snap_3a = _positive_snapshot()
+    foreign_obs = {
+        "signal_type": "performance_degradation",
+        "metric_name": "rolling_drawdown_multiple",
+        "observed_value": 1.5,
+        "tenant_id": "tenant-foreign",
+    }
+    snap_3a["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = dict(foreign_obs)
+    snap_3a["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = dict(foreign_obs)
+
+    rc_3a, out_3a = _run_cli_snapshot(tmp_path, "r10_f3_nested_obs_tenant", snap_3a)
+    assert rc_3a == 1
+    assert out_3a["passed"] is False
+    assert (
+        f"tenant_mismatch:owner_qualification_row.criteria.observed:dec-qual-1[0]:tenant-foreign!={TENANT}"
+        in out_3a["failures"]
+    )
+    _assert_links_unverifiable(out_3a)
+
+    http_3a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_3a),
+    )
+    assert http_3a["passed"] is False
+    assert (
+        f"tenant_mismatch:owner_qualification_row.criteria.observed:dec-qual-1[0]:tenant-foreign!={TENANT}"
+        in http_3a["failures"]
+    )
+    _assert_links_unverifiable(http_3a)
+
+    # 3b: snapshot_at=2026-12-13T02:00:00Z on first BFF decision threshold_snapshots[0]
+    snap_3b = _positive_snapshot()
+    snap_3b["bff_decisions_pages"][0]["items"][0]["threshold_snapshots"][0]["snapshot_at"] = (
+        "2026-12-13T02:00:00Z"
+    )
+
+    rc_3b, out_3b = _run_cli_snapshot(tmp_path, "r10_f3_nested_snap_ts", snap_3b)
+    assert rc_3b == 1
+    assert out_3b["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in out_3b["failures"])
+    _assert_links_unverifiable(out_3b)
+
+    http_3b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_3b),
+    )
+    assert http_3b["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in http_3b["failures"])
+    _assert_links_unverifiable(http_3b)
+
+    # 3c: Foreign tenant on program.qualification.criteria[0].observed and stale snapshot_at on report criteria[0].observed
+    snap_3c_prog = _positive_snapshot()
+    prog_crit = _criteria(failing=None)
+    prog_crit[0]["observed"] = {"metric_name": "rolling_drawdown_multiple", "tenant_id": "tenant-foreign"}
+    for prog in (snap_3c_prog["owner_programs"][0], snap_3c_prog["bff_programs_pages"][0]["items"][0]):
+        prog["qualification"] = {
+            "policy_version": "2026-11-05.1",
+            "evaluated_at": EVAL_AT_STR,
+            "decision_id": "dec-qual-1",
+            "metric_name": "rolling_drawdown_multiple",
+            "criteria": copy.deepcopy(prog_crit),
+        }
+    res_3c_prog = verifier.verify_snapshot(snap_3c_prog)
+    assert res_3c_prog["passed"] is False
+    assert (
+        f"tenant_mismatch:owner_program.qualification.criteria.observed:prog-auto-1[0]:tenant-foreign!={TENANT}"
+        in res_3c_prog["failures"]
+    )
+    _assert_links_unverifiable(res_3c_prog)
+
+    snap_3c_qts = _positive_snapshot()
+    snap_3c_qts["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = {
+        "metric_name": "rolling_drawdown_multiple",
+        "snapshot_at": "2026-12-13T02:00:00Z",
+    }
+    res_3c_qts = verifier.verify_snapshot(snap_3c_qts)
+    assert res_3c_qts["passed"] is False
+    assert any(f.startswith("window_drift:snapshot_skew_exceeded:") for f in res_3c_qts["failures"])
+    _assert_links_unverifiable(res_3c_qts)
+
+    # 3d: Positive companion with matching tenant_id and in-window snapshot_at on nested evidence
+    snap_3d = _positive_snapshot()
+    valid_obs = {
+        "signal_type": "performance_degradation",
+        "metric_name": "rolling_drawdown_multiple",
+        "observed_value": 1.5,
+        "tenant_id": TENANT,
+        "snapshot_at": NOW_STR,
+    }
+    snap_3d["owner_qualification_pages"][0]["items"][0]["criteria"][0]["observed"] = dict(valid_obs)
+    snap_3d["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][0]["observed"] = dict(valid_obs)
+    snap_3d["bff_decisions_pages"][0]["items"][0]["threshold_snapshots"][0]["snapshot_at"] = NOW_STR
+    rc_3d, out_3d = _run_cli_snapshot(tmp_path, "r10_f3_positive_nested", snap_3d)
+    assert rc_3d == 0, out_3d["failures"]
+    assert out_3d["passed"] is True
+    assert out_3d["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_round10_finding4_central_output_sanitization_never_echoes_markers(tmp_path: Path) -> None:
+    marker = "Bearer REVIEW_MARKER_R10_SECRET"
+
+    # 4a: First BFF decision.tenant_id set to synthetic Bearer marker -> exit 1, zero marker echo
+    snap_4a = _positive_snapshot()
+    snap_4a["bff_decisions_pages"][0]["items"][0]["tenant_id"] = marker
+
+    rc_4a, out_4a = _run_cli_snapshot(tmp_path, "r10_f4_bff_dec_tenant", snap_4a)
+    assert rc_4a == 1
+    assert out_4a["passed"] is False
+    _assert_links_unverifiable(out_4a)
+    raw_4a = (tmp_path / "r10_f4_bff_dec_tenant.json").read_text(encoding="utf-8")
+    assert marker in raw_4a
+    out_4a_json = json.dumps(out_4a)
+    assert "review_marker_r10_secret" not in out_4a_json.lower(), out_4a_json
+    assert "bearer" not in out_4a_json.lower(), out_4a_json
+    assert f"tenant_mismatch:bff_decision:dec-qual-1:<redacted>!={TENANT}" in out_4a["failures"]
+
+    http_4a = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_4a),
+    )
+    assert http_4a["passed"] is False
+    _assert_links_unverifiable(http_4a)
+    http_4a_json = json.dumps(http_4a)
+    assert "review_marker_r10_secret" not in http_4a_json.lower(), http_4a_json
+    assert "bearer" not in http_4a_json.lower(), http_4a_json
+
+    # 4b: Second BFF program.source_decision_ids[0] set to synthetic Bearer marker -> exit 1, zero marker echo including untraceable_decision_links
+    snap_4b = _positive_snapshot()
+    snap_4b["bff_programs_pages"][1]["items"][0]["source_decision_ids"][0] = marker
+
+    rc_4b, out_4b = _run_cli_snapshot(tmp_path, "r10_f4_bff_prog_src_dec", snap_4b)
+    assert rc_4b == 1
+    assert out_4b["passed"] is False
+    _assert_links_unverifiable(out_4b)
+    assert out_4b["forbidden_program_links"]["untraceable_decision_link_count"] == 1
+    assert out_4b["forbidden_program_links"]["untraceable_decision_links"] == [
+        {"program_id": "prog-manual-2", "decision_id": "<redacted>", "via": "bff_program"}
+    ]
+    assert "untraceable_program_decision_link:bff:prog-manual-2:<redacted>" in out_4b["failures"]
+    out_4b_json = json.dumps(out_4b)
+    assert "review_marker_r10_secret" not in out_4b_json.lower(), out_4b_json
+    assert "bearer" not in out_4b_json.lower(), out_4b_json
+
+    http_4b = verifier.verify_http(
+        bff_url="http://bff.local",
+        evolution_url="http://evolution.local",
+        postmortems_url="http://postmortems.local",
+        tenant_id=TENANT,
+        page_size=4,
+        requester=_make_live_http_requester(snap_4b),
+    )
+    assert http_4b["passed"] is False
+    _assert_links_unverifiable(http_4b)
+    http_4b_json = json.dumps(http_4b)
+    assert "review_marker_r10_secret" not in http_4b_json.lower(), http_4b_json
+    assert "bearer" not in http_4b_json.lower(), http_4b_json
+
+    # 4c: Synthetic Bearer marker in snapshot tenant_id and linked_incident_id -> sanitized centrally in CLI stdout
+    snap_4c = _positive_snapshot()
+    snap_4c["tenant_id"] = marker
+    snap_4c["owner_decisions"][6]["linked_incident_id"] = marker
+    snap_4c["bff_decisions_pages"][1]["items"][2]["linked_incident_id"] = marker
+    snap_file_4c = tmp_path / "r10_f4_snap_and_inc.json"
+    snap_file_4c.write_text(json.dumps(snap_4c), encoding="utf-8")
+    proc_4c = subprocess.run(
+        [sys.executable, str(Path(verifier.__file__).resolve()), "--snapshot", str(snap_file_4c)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_4c.returncode == 1
+    assert "review_marker_r10_secret" not in proc_4c.stdout.lower(), proc_4c.stdout
+    assert "review_marker_r10_secret" not in proc_4c.stderr.lower(), proc_4c.stderr
+    assert "bearer" not in proc_4c.stdout.lower(), proc_4c.stdout
+    assert "bearer" not in proc_4c.stderr.lower(), proc_4c.stderr
+    out_4c = json.loads(proc_4c.stdout)
+    assert out_4c["tenant_id"] == "<redacted>"
+    assert out_4c["journal_recount"]["unresolved_incident_refs"] == ["<redacted>"]
