@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 import pytest
+from fastapi.testclient import TestClient
+
+from scripts import run_evolution_program_simulation as simulation
 
 from scripts.run_evolution_program_simulation import (
     REPO_ROOT,
@@ -52,6 +55,33 @@ def test_simulation_refusal_guards_fail_closed(
         validate_simulation_config(config)
     with pytest.raises(SimulationRefusalError, match=expected_code):
         run_simulation(config)
+
+
+def test_capital_reader_only_serves_the_bound_tenant_and_binding() -> None:
+    app = simulation._build_capital_owner_app(
+        token="test", tenant_id="tenant-sim", pcb_id="pcb-sim",
+        pool_id="pool-sim", persona_id="persona-sim",
+    )
+    headers = {"Authorization": "Bearer test", "X-Tenant-Id": "tenant-sim"}
+    with TestClient(app) as client:
+        path = "/api/bindings/pcb-sim"
+        assert client.get(path, headers=headers).json()["persona_id"] == "persona-sim"
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers={**headers, "X-Tenant-Id": "other"}).status_code == 403
+        assert client.get("/api/bindings/other", headers=headers).status_code == 404
+        assert client.post(path, headers=headers).status_code == 405
+
+
+def test_missing_binding_stops_before_qualification(tmp_path, monkeypatch) -> None:
+    build = simulation._build_capital_owner_app
+
+    def missing_binding(**kwargs):
+        return build(**{**kwargs, "pcb_id": "other-synthetic-binding"})
+
+    monkeypatch.setattr(simulation, "_build_capital_owner_app", missing_binding)
+    with pytest.raises(RuntimeError, match="Expected one qualification decision, got 0.*skipped_incidents"):
+        run_simulation(SimulationConfig(work_dir=tmp_path))
+    assert not list(tmp_path.iterdir())
 
 
 def test_run_evolution_program_simulation_candidate_created_end_to_end(

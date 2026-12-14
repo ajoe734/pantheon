@@ -369,6 +369,44 @@ def _load_isolated_module(module_name: str, file_path: Path, service_dir: Path) 
             pass
 
 
+def _build_capital_owner_app(
+    *, token: str, tenant_id: str, pcb_id: str, pool_id: str, persona_id: str
+) -> Any:
+    """Expose just the synthetic binding to Evolution's authenticated PoolOwner."""
+    from fastapi import FastAPI, Header, HTTPException
+
+    app = FastAPI(title="Isolated Capital binding reader")
+
+    @app.get(f"/api/bindings/{pcb_id}")
+    def read_binding(
+        authorization: str = Header(default=""),
+        x_tenant_id: str = Header(default=""),
+    ) -> dict[str, str]:
+        if not hmac.compare_digest(authorization, f"Bearer {token}"):
+            raise HTTPException(status_code=401, detail="invalid binding reader token")
+        if x_tenant_id != tenant_id:
+            raise HTTPException(status_code=403, detail="binding tenant mismatch")
+        return {
+            "binding_id": pcb_id,
+            "tenant_id": tenant_id,
+            "capital_pool_id": pool_id,
+            "persona_id": persona_id,
+            "status": "active",
+        }
+
+    return app
+
+
+def _qualification_row(report: dict[str, Any], sweep: dict[str, Any]) -> dict[str, Any]:
+    rows = report.get("items") or []
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"Expected one qualification decision, got {len(rows)}. Sweep {sweep}, "
+            f"qualification failure {report.get('failure_reason')}"
+        )
+    return rows[0]
+
+
 def _build_telemetry_owner_app(
     *,
     summary_store: Any,
@@ -665,6 +703,14 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
         telemetry_server = _UvicornThreadServer(telemetry_app).start()
         servers.append(telemetry_server)
 
+        capital_token = secrets.token_hex(24)
+        capital_app = _build_capital_owner_app(
+            token=capital_token, tenant_id=tenant_id, pcb_id=pcb_id,
+            pool_id=pool_id, persona_id=persona_id,
+        )
+        capital_server = _UvicornThreadServer(capital_app).start()
+        servers.append(capital_server)
+
         # 3. Prepare deterministic Training Session authority fixture
         training_dir = REPO_ROOT / "services" / "training-session"
         sys.path.insert(0, str(training_dir / "tests"))
@@ -718,6 +764,9 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                 if k not in {"TRAINING_SESSION_AUTH_DISABLED", "TRAINING_SESSION_TEST_TENANT_ID"}
             },
             **token_files,
+            "AUTO_CONSUMER_CAPITAL_URL": capital_server.url,
+            "AUTO_CONSUMER_CAPITAL_TOKEN": capital_token,
+            "AUTO_CONSUMER_CAPITAL_TOKEN_FILE": None,
             "EVOLUTION_GOVERNANCE_SERVICE_TOKEN": None,
             "EVOLUTION_REGISTRY_SERVICE_TOKEN": None,
             "EVOLUTION_PERSONA_SERVICE_TOKEN": None,
@@ -1161,7 +1210,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                         f"{evo_server.url}/api/evolution/program-qualification",
                         tenant_id=tenant_id,
                     )
-                    shared_decision_row = shared_qual_report["items"][0]
+                    shared_decision_row = _qualification_row(shared_qual_report, sweep1_body)
                     decision_id = shared_decision_row["decision_id"]
 
                     # Step 2: Switch only isolated ProgramQualifier policy loader to isolated_policy_path
@@ -1191,7 +1240,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                         f"{evo_server.url}/api/evolution/program-qualification",
                         tenant_id=tenant_id,
                     )
-                    qualified_row = isolated_qual_report["items"][0]
+                    qualified_row = _qualification_row(isolated_qual_report, sweep2_body)
                     if not qualified_row.get("qualified") or not qualified_row.get("program_id"):
                         raise RuntimeError(
                             f"Expected synthetic stimulus to qualify under isolated policy, got: {json.dumps(qualified_row, indent=2)}"
