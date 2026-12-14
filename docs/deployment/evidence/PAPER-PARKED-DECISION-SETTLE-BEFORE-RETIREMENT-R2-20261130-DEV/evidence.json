@@ -1,0 +1,48 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV",
+  "development_for": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register_class": "RC2 paper pause lifecycle",
+  "delivery": {
+    "branch": "task/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV",
+    "base": "c4a24512fde57b9518bb05be71162309e9db6987",
+    "implementation_commit": "5760f524933a62b52efac715fd091ea4c1a4531e",
+    "scope": ["acceptance/probes/paper-parked-operator-pause", "services/execution/lean_runtime/test_parked_pause_history_probe.py", "docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV/evidence.json"],
+    "handoff": "After deployment of a version containing this probe, the original R2 task retains hosted revalidation through probe:paper-parked-operator-pause in scripts/dev_acceptance_stage.py on paper-signal-producer. This development task leaves the original candidate, PR #8914 and P1 untouched.",
+    "hosted_acceptance": "Not run. Local replay only.",
+    "review": "Pending independent review of the PR head and this manifest."
+  },
+  "reproduction": {
+    "fixture": "Read-only imports of world, resume, NOW and load_probe from test_paper_parked_operator_pause.py. In-memory producer.tick at resume, then formal check with snapshots of every decision store.",
+    "baseline_commit": "6f8648cb7a30cc8d6f48a3bb4e72d8d980b97100",
+    "operator_paused_at": ["2026-12-02T00:30:00Z", "2026-12-02T03:06:23Z"],
+    "resumed_at": "2026-12-03T02:00:00Z",
+    "market_input_stale": "2026-12-03T03:00:00Z",
+    "check_at": "2026-12-03T04:00:00Z",
+    "before": "Active exit 0 in both cases. Market pause exit 1 with settled_while_paused or paused_enqueued. Both paused_at and fleet observed_at reproduced these failures, four failed tests in total.",
+    "after": "Active and later paused both exit 0 with the original decision retained in all four replays."
+  },
+  "acceptance": [
+    "Apply operator and market pauses from start inclusive to resume exclusive. Check the destination at the event against the forward chain, settlement, release snapshot and marker.",
+    "Use expired_at for expiry and released_at for enqueue. R2 records no independent fill write time. Release proves the fill existed by that instant. Check settled_at independently when supplied. Price availability is only a bound on the official open.",
+    "Reject in-pause events, malformed clocks, inconsistent cutovers and identity conflicts. A missing release marker or expiry receipt waits for proof. Validate known violations even when the marker is absent.",
+    "Retain the existing operator expiry, hold deadline, supersession, legacy isolation, post-resume filtering and no-sample tests unchanged."
+  ],
+  "validation": [
+    {"command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_history_probe.py services/execution/lean_runtime/test_paper_parked_operator_pause.py --tb=short", "exit_code": 0, "passed": 65, "new": 33, "existing": 32},
+    {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py --tb=short", "exit_code": 0, "passed": 143, "warnings": "One existing Starlette TestClient httpx deprecation"},
+    {"command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause", "exit_code": 77, "result": "Expected missing read-only configuration skip"},
+    {"command": "git diff --check origin/dev", "exit_code": 0}
+  ],
+  "runtime_budget": {
+    "cadence": "Existing read-only acceptance invocation only. No new schedule, producer, emitter or writer.",
+    "reads": "Existing runtime binding data and decision record keys only. The same journey and receipt checks also apply to historical operator expiries during a later pause.",
+    "cap": "45 day indexes and 2000 indexed decisions per binding. Excess fails closed.",
+    "persistent_count": 0,
+    "persistent_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "No new persistent data to clean or register."
+  },
+  "residual_findings": []
+}
