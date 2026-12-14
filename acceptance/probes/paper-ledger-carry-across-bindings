@@ -517,6 +517,12 @@ def audit(snapshot, state_root, runtime_ids):
                     error_cls=ValueError,
                     error_code="paper_account_probe_execution_mode_mismatch",
                 )
+                if not isinstance(ev, dict) or ev.get("event_type") in (None, "paper_fill_simulated"):
+                    _verify_cash_share_fill_instrument_id(
+                        ev_meta,
+                        error_cls=ValueError,
+                        error_code="paper_account_probe_fill_instrument_mismatch",
+                    )
                 if isinstance(ev_meta.get("paper_account"), dict):
                     _validate_explicit_paper_execution_mode(
                         ev_meta["paper_account"],
@@ -585,6 +591,63 @@ def _parse_utc_timestamp(value):
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
     return parsed.astimezone(timezone.utc)
+
+
+def _cash_share_instrument_id_matches_symbol(symbol, instrument_id):
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    sym = str(symbol or "").strip()
+    iid = str(instrument_id or "").strip()
+    if not sym or not iid or iid.lower().startswith("ssf:"):
+        return False
+    sym_tw = PaperExecutionAlgorithm._taiwan_underlying_key(sym)
+    sym_u = PaperExecutionAlgorithm._normalise_underlying_symbol(sym).upper()
+    if ":" in iid:
+        parsed = PaperExecutionAlgorithm._try_parse_instrument_id(iid)
+        if parsed is None or parsed.get("kind") != "cash_share":
+            return False
+        iid_raw_part = iid.split(":", 1)[1].strip()
+        iid_tw = PaperExecutionAlgorithm._taiwan_underlying_key(iid_raw_part)
+        if sym_tw is not None and iid_tw is not None and sym_tw != iid_tw:
+            return False
+        return str(parsed.get("underlying") or "").strip().upper() == sym_u
+    if iid.upper() == sym.upper():
+        return True
+    iid_tw = PaperExecutionAlgorithm._taiwan_underlying_key(iid)
+    if sym_tw is not None and iid_tw is not None:
+        return sym_tw == iid_tw
+    return PaperExecutionAlgorithm._normalise_underlying_symbol(iid).upper() == sym_u
+
+
+def _verify_cash_share_fill_instrument_id(
+    metadata,
+    *,
+    error_cls=_ContinuityFailure,
+    error_code="fill_booked_state_mismatch",
+):
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    raw_iid = metadata.get("instrument_id")
+    if raw_iid is None:
+        return
+    if not isinstance(raw_iid, str):
+        raise error_cls(error_code)
+    cleaned_iid = raw_iid.strip()
+    if not cleaned_iid:
+        return
+    raw_kind = metadata.get("kind")
+    if (
+        isinstance(raw_kind, str)
+        and raw_kind.strip().lower() in {"cash_share", "equity", "stock", "etf"}
+        and cleaned_iid.lower().startswith("ssf:")
+    ):
+        raise error_cls(error_code)
+    if PaperExecutionAlgorithm._is_futures_fill_metadata(metadata):
+        return
+    symbol = metadata.get("symbol")
+    if isinstance(symbol, str) and symbol.strip():
+        if not _cash_share_instrument_id_matches_symbol(symbol, cleaned_iid):
+            raise error_cls(error_code)
 
 
 def _is_finite_number(value):
@@ -1609,7 +1672,7 @@ def _verify_history_checkpoints_and_initial_cash(
             ):
                 raise _ContinuityUnverifiable("snapshot_time_unaligned")
 
-    if (sorted_events or (isinstance(raw_snaps, dict) and raw_snaps)) and not recorded_cash_present:
+    if not recorded_cash_present:
         raise _ContinuityUnverifiable("recorded_starting_cash_unavailable")
 
 
@@ -1655,6 +1718,7 @@ def _verify_fill_event_booked_states(
         ]
         for _ts, _eid, seg_event in seg_events:
             seg_meta = seg_event["metadata"]
+            _verify_cash_share_fill_instrument_id(seg_meta)
             if (
                 "cash_after" in seg_meta and seg_meta["cash_after"] is not None
                 and "ledger_cash" in seg_meta and seg_meta["ledger_cash"] is not None
@@ -1766,6 +1830,7 @@ def _verify_fill_event_booked_states(
         symbol = metadata.get("symbol")
         if not isinstance(symbol, str) or not symbol.strip():
             raise _ContinuityFailure("ledger_replay_invalid")
+        _verify_cash_share_fill_instrument_id(metadata)
         resolved_sym = replay._resolve_holding_symbol(symbol)
         expected_pos_before = float(replay._holding(resolved_sym).Quantity)
         expected_cash_before = float(replay._cash)
@@ -2254,7 +2319,10 @@ def _verify_position_instrument_attrs(item, expected_pos, *, error_code):
         iid = item["instrument_id"].strip()
         if iid:
             if exp_kind == "cash_share":
-                if iid.startswith("ssf:") or iid not in {exp_inst_id, exp_symbol, exp_underlying}:
+                if iid.lower().startswith("ssf:") or (
+                    iid not in {exp_inst_id, exp_symbol, exp_underlying}
+                    and not _cash_share_instrument_id_matches_symbol(exp_symbol or exp_underlying, iid)
+                ):
                     raise _ContinuityFailure(error_code)
             else:
                 if iid != exp_inst_id:
@@ -2286,11 +2354,19 @@ def _verify_position_instrument_attrs(item, expected_pos, *, error_code):
             if exp_kind == "stock_future" and ac in {"equity", "stock", "etf", "cash_share"}:
                 raise _ContinuityFailure(error_code)
 
-    if "side" in item and isinstance(item["side"], str) and item["side"].strip():
-        side = item["side"].strip().lower()
-        qty = float(item["quantity"])
-        if (qty > 1e-12 and side == "short") or (qty < -1e-12 and side == "long"):
-            raise _ContinuityFailure(error_code)
+    for dir_key in ("side", "direction"):
+        if dir_key in item and item[dir_key] is not None:
+            if not isinstance(item[dir_key], str):
+                raise _ContinuityFailure(error_code)
+            side = item[dir_key].strip().lower()
+            if side:
+                qty = float(item["quantity"])
+                if qty > 1e-12 and side not in {"long", "buy"}:
+                    raise _ContinuityFailure(error_code)
+                if qty < -1e-12 and side not in {"short", "sell"}:
+                    raise _ContinuityFailure(error_code)
+                if abs(qty) <= 1e-12 and side not in {"flat", "neutral", "zero", "none"}:
+                    raise _ContinuityFailure(error_code)
 
     avg_values = []
     for avg_key in ("average_price", "avg_price", "average_entry_price", "cost_basis"):
@@ -2443,12 +2519,17 @@ def _verify_bff_last_fill_obj(
     ):
         return
 
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
     for ev in cand_last_events:
         ev_meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
         ev_metrics = ev.get("metrics") if isinstance(ev.get("metrics"), dict) else {}
         ev_sym = str(ev_meta.get("symbol") or ev_metrics.get("symbol") or "").strip()
         ev_kind = str(ev_meta.get("kind") or "cash_share").strip().lower()
         ev_inst_id = str(ev_meta.get("instrument_id") or "").strip()
+        ev_is_futures = PaperExecutionAlgorithm._is_futures_fill_metadata(ev_meta) and ev_kind != "cash_share"
+        if not ev_is_futures and ev_sym and ev_inst_id and not _cash_share_instrument_id_matches_symbol(ev_sym, ev_inst_id):
+            continue
         ev_eid = str(ev.get("event_id") or "").strip()
         raw_ev_qty = ev_metrics.get("fill_quantity") if ev_metrics.get("fill_quantity") is not None else ev_meta.get("fill_quantity")
         raw_ev_price = ev_metrics.get("fill_price") if ev_metrics.get("fill_price") is not None else ev_meta.get("fill_price")
@@ -2484,12 +2565,17 @@ def _verify_bff_last_fill_obj(
                 allowed_syms.add(ev_inst_id)
             if lf_sym not in allowed_syms:
                 continue
+        if lf_sym is not None and lf_inst_id is not None and not ev_is_futures:
+            if not _cash_share_instrument_id_matches_symbol(lf_sym, lf_inst_id):
+                continue
         if lf_inst_id is not None:
-            if ev_inst_id:
-                if lf_inst_id != ev_inst_id:
+            if not ev_is_futures:
+                if not ev_sym or not _cash_share_instrument_id_matches_symbol(ev_sym, lf_inst_id):
                     continue
-            elif ev_kind == "cash_share" and ev_sym:
-                if lf_inst_id not in {ev_sym, f"eq:{ev_sym.split('.')[0]}"}:
+                if ev_inst_id and lf_inst_id != ev_inst_id and not _cash_share_instrument_id_matches_symbol(ev_inst_id, lf_inst_id):
+                    continue
+            elif ev_inst_id:
+                if lf_inst_id != ev_inst_id:
                     continue
             else:
                 continue
@@ -2605,16 +2691,33 @@ def _verify_portfolio_book_total_cash(pb_data):
     if has_data_total and has_sum_total and ((raw_data_total is None) != (raw_sum_total is None)):
         raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
 
-    rows = pb_data.get("persona_breakdown") or []
-    if not rows or any(not isinstance(r, dict) or not _is_finite_number(r.get("cash")) for r in rows):
-        return
+    pb_unavail = pb_data.get("unavailable_reasons") if isinstance(pb_data.get("unavailable_reasons"), dict) else {}
+    sum_unavail = pb_summary.get("unavailable_reasons") if isinstance(pb_summary.get("unavailable_reasons"), dict) else {}
+    for unavail_key in ("totalCash", "total_cash"):
+        for unavail_obj in (pb_unavail, sum_unavail):
+            uval = unavail_obj.get(unavail_key)
+            if isinstance(uval, str) and uval.strip() and (raw_data_total is not None or raw_sum_total is not None):
+                raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
 
-    any_mixed = pb_data.get("currency_status") == "mixed" or any(
-        r.get("currency_status") == "mixed" for r in rows
+    rows = pb_data.get("persona_breakdown") or []
+    any_mixed = (
+        pb_data.get("currency_status") == "mixed"
+        or pb_summary.get("currency_status") == "mixed"
+        or pb_data.get("currency_reason") == "mixed_currency_without_fx"
+        or pb_summary.get("currency_reason") == "mixed_currency_without_fx"
+        or pb_unavail.get("totalCash") == "mixed_currency_without_fx"
+        or pb_unavail.get("total_cash") == "mixed_currency_without_fx"
+        or pb_unavail.get("currency") == "mixed_currency_without_fx"
+        or sum_unavail.get("totalCash") == "mixed_currency_without_fx"
+        or sum_unavail.get("total_cash") == "mixed_currency_without_fx"
+        or sum_unavail.get("currency") == "mixed_currency_without_fx"
+        or any(isinstance(r, dict) and r.get("currency_status") == "mixed" for r in rows)
     )
     row_currencies = set()
     any_missing_row_currency = False
     for r in rows:
+        if not isinstance(r, dict):
+            continue
         rc = r.get("currency") or r.get("pnl_currency")
         if isinstance(rc, str) and rc.strip():
             row_currencies.add(rc.strip().upper())
@@ -2625,6 +2728,29 @@ def _verify_portfolio_book_total_cash(pb_data):
     for tc in (pb_data.get("currency"), pb_summary.get("currency"), pb_summary.get("pnl_currency")):
         if isinstance(tc, str) and tc.strip():
             top_currencies.add(tc.strip().upper())
+
+    if any_mixed or len(row_currencies) > 1:
+        if (
+            raw_data_total is not None
+            or raw_sum_total is not None
+            or top_currencies
+            or pb_data.get("currency_status") == "single_currency"
+            or pb_summary.get("currency_status") == "single_currency"
+        ):
+            raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+        return
+
+    if (
+        pb_data.get("currency_status") == "unknown"
+        or pb_summary.get("currency_status") == "unknown"
+        or pb_data.get("currency_reason") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
+        or pb_summary.get("currency_reason") in {"missing_currency", "currency_unverified", "no_admitted_trading_runtimes"}
+    ):
+        if raw_data_total is not None or raw_sum_total is not None or top_currencies:
+            raise _ContinuityFailure("bff_portfolio_book_total_cash_mismatch")
+
+    if not rows or any(not isinstance(r, dict) or not _is_finite_number(r.get("cash")) for r in rows):
+        return
 
     if len(top_currencies) > 1 or (
         len(row_currencies) == 1
@@ -4399,6 +4525,7 @@ def _verify_bff_readbacks(
                 pending_tp_summary_time_unaligned = False
                 pending_tp_scope_unavailable = False
                 pending_tp_hb_time_unaligned = False
+                pending_tp_telemetry_time_unaligned = False
                 actual_row_count = len(tp_data["runtime_rows"])
                 actual_tel_cov = sum(
                     1 for r in tp_data["runtime_rows"]
@@ -4621,26 +4748,42 @@ def _verify_bff_readbacks(
                             bff_snap_at=tp_snap_at,
                             allow_carried_flat=allow_carried_tp,
                         )
-                for ts_val in (
-                    perf_ctx.get("latest_report_at"),
-                    telemetry_summary.get("collected_at"),
-                    telemetry_summary.get("last_event_at"),
-                    telemetry_summary.get("projection_updated_at"),
+                parsed_report_ts = {}
+                for ts_key, ts_val in (
+                    ("latest_report_at", perf_ctx.get("latest_report_at")),
+                    ("collected_at", telemetry_summary.get("collected_at")),
+                    ("last_event_at", telemetry_summary.get("last_event_at")),
+                    ("projection_updated_at", telemetry_summary.get("projection_updated_at")),
                 ):
                     if ts_val not in (None, ""):
                         if not isinstance(ts_val, str):
                             raise _ContinuityFailure("bff_telemetry_time_mismatch")
                         parsed_nested_ts = _parse_utc_timestamp(ts_val)
                         if parsed_nested_ts is None:
-                            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
-                        if parsed_nested_ts < binding_effective_at_dt:
+                            pending_tp_telemetry_time_unaligned = True
+                        else:
+                            parsed_report_ts[ts_key] = parsed_nested_ts
+                            if parsed_nested_ts < binding_effective_at_dt:
+                                raise _ContinuityFailure("bff_telemetry_time_mismatch")
+                            if (
+                                parsed_nested_ts > tp_snap_at
+                                or (parsed_nested_ts < retired_at_dt if is_after else parsed_nested_ts > retired_at_dt)
+                                or (cand_last_ts is not None and parsed_nested_ts < cand_last_ts)
+                            ):
+                                pending_tp_telemetry_time_unaligned = True
+                if raw_telemetry_summary is not None and raw_perf_ctx is not None:
+                    expected_latest_raw = telemetry_summary.get("last_event_at") or telemetry_summary.get("collected_at")
+                    actual_latest_raw = perf_ctx.get("latest_report_at")
+                    if expected_latest_raw not in (None, "") and actual_latest_raw not in (None, ""):
+                        expected_latest_key = (
+                            "last_event_at" if telemetry_summary.get("last_event_at") not in (None, "") else "collected_at"
+                        )
+                        expected_latest_dt = parsed_report_ts.get(expected_latest_key)
+                        actual_latest_dt = parsed_report_ts.get("latest_report_at")
+                        if expected_latest_dt is not None and actual_latest_dt is not None and expected_latest_dt != actual_latest_dt:
                             raise _ContinuityFailure("bff_telemetry_time_mismatch")
-                        if (
-                            parsed_nested_ts > tp_snap_at
-                            or (parsed_nested_ts < retired_at_dt if is_after else parsed_nested_ts > retired_at_dt)
-                            or (cand_last_ts is not None and parsed_nested_ts < cand_last_ts)
-                        ):
-                            raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
+                    else:
+                        pending_tp_telemetry_time_unaligned = True
 
                 for hb_val in (
                     telemetry_summary.get("last_heartbeat_at"),
@@ -4816,6 +4959,13 @@ def _verify_bff_readbacks(
                     if isinstance(ts_pos_count, bool) or not isinstance(ts_pos_count, int) or ts_pos_count != len(cand_holdings):
                         raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
 
+                tp_missing_telemetry_positions = bool(
+                    raw_telemetry_summary is not None
+                    and (
+                        telemetry_summary.get("positions") is None
+                        or telemetry_summary.get("position_count") is None
+                    )
+                )
                 tp_missing_telemetry_trades = bool(
                     raw_telemetry_summary is not None and telemetry_metrics.get("total_trades") is None
                 )
@@ -4850,13 +5000,15 @@ def _verify_bff_readbacks(
                     pending_tp_summary_attribution_missing = True
                 if tp_missing_telemetry_summary or tp_missing_telemetry_trades or runtime_id in actual_missing_tel_rids:
                     raise _ContinuityUnverifiable("bff_trading_pulse_telemetry_missing")
+                if tp_missing_telemetry_positions:
+                    raise _ContinuityUnverifiable("bff_trading_pulse_positions_missing")
                 if rank_unverifiable is not None:
                     raise _ContinuityUnverifiable(rank_unverifiable)
                 if row_lu_unverifiable is not None:
                     raise _ContinuityUnverifiable(row_lu_unverifiable)
                 if pending_tp_scope_unavailable:
                     raise _ContinuityUnverifiable("bff_surface_unavailable")
-                if pending_tp_summary_time_unaligned or pending_tp_hb_time_unaligned:
+                if pending_tp_summary_time_unaligned or pending_tp_hb_time_unaligned or pending_tp_telemetry_time_unaligned:
                     raise _ContinuityUnverifiable("bff_snapshot_time_unaligned")
                 return pending_tp_summary_attribution_missing
 
