@@ -603,7 +603,8 @@ def mount_findings(mounts: list[dict], mount_errors: list[dict] | None = None) -
 def parse_capacity(lines: list[str]) -> list[dict]:
     """Lines: scope|mount_key|container|path|exit_code|dev fsid fragment_size avail_blocks total_blocks.
 
-    A failed, timed out or malformed probe keeps every number None: unknown is never zero."""
+    A failed, timed out, malformed or implausible (no blocks, or more available than total) probe keeps
+    every number None: unknown is never zero."""
     out = []
     for line in lines:
         p = line.split("|")
@@ -613,7 +614,7 @@ def parse_capacity(lines: list[str]) -> list[dict]:
                "exit_code": _int_or_none(p[4]), "device": None, "filesystem_id": None,
                "available_bytes": None, "total_bytes": None}
         m = re.fullmatch(r"(\d+) ([0-9a-fA-F]+) ([1-9]\d*) (\d+) (\d+)", p[5].strip())
-        if row["exit_code"] == 0 and m:
+        if row["exit_code"] == 0 and m and int(m.group(5)) > 0 and int(m.group(4)) <= int(m.group(5)):
             frag = int(m.group(3))
             row.update(device=int(m.group(1)), filesystem_id=m.group(2).lower(),
                        available_bytes=frag * int(m.group(4)), total_bytes=frag * int(m.group(5)))
@@ -621,24 +622,38 @@ def parse_capacity(lines: list[str]) -> list[dict]:
     return out
 
 
+def _filesystem_identity(row: dict | None) -> tuple[int, str] | None:
+    return None if not row or row["device"] is None else (row["device"], row["filesystem_id"])
+
+
+def _shares_filesystem(a: tuple[int, str] | None, b: tuple[int, str] | None) -> bool | None:
+    """True when st_dev and filesystem id both match, False when both differ, else unknown (None)."""
+    if a is None or b is None or (a[0] == b[0]) != (a[1] == b[1]):
+        return None
+    return a == b
+
+
 def capacity_report(rows: list[dict] | None, mounts: list[dict]) -> tuple[list[dict], dict, list[dict]]:
     """Return (filesystems, source_capacity, findings).
 
-    One row per filesystem (st_dev), so aliases and shared volumes are never counted or summed twice.
+    One row per filesystem identity (st_dev, filesystem id), so aliases and shared volumes are never counted
+    or summed twice. Probes that agree on only one of the two stay separate rows with sharing unknown.
     The source store is judged only from a probe taken at SOURCE_STORE_PATH through the same backing
     mount; host df and docker system df never stand in for it."""
     host = {r["path"]: r for r in rows or [] if r["scope"] == "host"}
-    root_dev = (host.get("/") or {}).get("device")
-    docker_dev = (host.get("/var/lib/docker") or {}).get("device")
+    root_id = _filesystem_identity(host.get("/"))
+    docker_id = _filesystem_identity(host.get("/var/lib/docker"))
     probes = [r for r in rows or [] if r["scope"] == "mount"]
-    by_dev: dict[int, dict] = {}
+    by_identity: dict[tuple[int, str], dict] = {}
     for r in [*host.values(), *probes]:
         if r["device"] is None:
             continue
-        fs = by_dev.setdefault(r["device"], {
+        fs = by_identity.setdefault(_filesystem_identity(r), {
             "device": r["device"], "filesystem_id": r["filesystem_id"], "available_bytes": r["available_bytes"],
             "total_bytes": r["total_bytes"], "host_paths": set(), "destinations": set(), "mount_keys": set()})
-        fs["available_bytes"] = min(fs["available_bytes"], r["available_bytes"])
+        if r["available_bytes"] < fs["available_bytes"]:
+            # Keep available and total from the same probe.
+            fs.update(available_bytes=r["available_bytes"], total_bytes=r["total_bytes"])
         if r["scope"] == "host":
             fs["host_paths"].add(r["path"])
         else:
@@ -646,25 +661,26 @@ def capacity_report(rows: list[dict] | None, mounts: list[dict]) -> tuple[list[d
             fs["destinations"].add(r["path"])
             fs["destinations"].update(m["destination"] for m in mounts if m["mount_key"] == r["mount_key"])
     filesystems = [dict(fs, **{k: sorted(fs[k]) for k in ("host_paths", "destinations", "mount_keys")})
-                   for _, fs in sorted(by_dev.items())]
+                   for _, fs in sorted(by_identity.items())]
 
     # Probe rows name their own path, so a capture truncated before @@mounts still identifies the source.
     at_source = [r for r in probes if r["path"] == SOURCE_STORE_PATH]
     keys = {r["mount_key"] for r in at_source} | {
         m["mount_key"] for m in mounts if m["destination"] == SOURCE_STORE_PATH}
-    found: dict[int, dict] = {}
+    found: dict[tuple[int, str], dict] = {}
     for r in at_source:
-        if r["device"] is None:
+        key = _filesystem_identity(r)
+        if key is None:
             continue
-        old = found.get(r["device"])
+        old = found.get(key)
         if old is None or r["available_bytes"] < old["available_bytes"]:
-            found[r["device"]] = r
+            found[key] = r
     sources = [{
-        "device": dev, "filesystem_id": r["filesystem_id"], "available_bytes": r["available_bytes"],
+        "device": key[0], "filesystem_id": key[1], "available_bytes": r["available_bytes"],
         "total_bytes": r["total_bytes"],
-        "shares_filesystem_with_host_root": None if root_dev is None else dev == root_dev,
-        "shares_filesystem_with_docker_storage": None if docker_dev is None else dev == docker_dev,
-    } for dev, r in sorted(found.items())]
+        "shares_filesystem_with_host_root": _shares_filesystem(key, root_id),
+        "shares_filesystem_with_docker_storage": _shares_filesystem(key, docker_id),
+    } for key, r in sorted(found.items())]
 
     reason = None
     if rows is None:

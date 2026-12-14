@@ -869,6 +869,18 @@ def _capacity_line(device, available, fsid="abc123"):
     return f"{device} {fsid} {FRAGMENT} {available // FRAGMENT} {60_000_000}"
 
 
+def _write_fake_host_stat(bin_dir: Path, host_stat: dict) -> None:
+    """Pin `stat` for the two host probe paths so results never depend on the test machine."""
+    cases = "".join(
+        f'  {path}) if [ "$1" = "-f" ]; then echo "{line.partition(" ")[2]}"; '
+        f'else echo {line.partition(" ")[0]}; fi; exit 0 ;;\n'
+        for path, line in host_stat.items())
+    stat = bin_dir / "stat"
+    stat.write_text(f'#!/bin/sh\nfor last; do :; done\ncase "$last" in\n{cases}esac\n'
+                    f'exec {shutil.which("stat")} "$@"\n', encoding="utf-8")
+    stat.chmod(0o755)
+
+
 def _volume(name, destination, host_dir, **extra):
     return {"type": "volume", "name": name, "source": f"/var/lib/docker/volumes/{name}/_data",
             "destination": destination, "rw": True, "host_dir": str(host_dir), **extra}
@@ -877,7 +889,7 @@ def _volume(name, destination, host_dir, **extra):
 class SourceMountCapacity(unittest.TestCase):
     """Formal entry points: `collect` through a local transport, then `report`."""
 
-    def run_formal(self, source_extra, **cfg_extra):
+    def run_formal(self, source_extra, host_stat=None, **cfg_extra):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bin_dir = root / "bin"
@@ -899,6 +911,8 @@ class SourceMountCapacity(unittest.TestCase):
             cfg_path = root / "docker_cfg.json"
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             _write_fake_docker(bin_dir, cfg_path)
+            host = _capacity_line(2049, FLOOR)
+            _write_fake_host_stat(bin_dir, host_stat or {"/": host, "/var/lib/docker": host})
             transport = root / "transport.sh"
             transport.write_text(f'#!/bin/sh\nPATH="{bin_dir}:$PATH" exec bash -s\n', encoding="utf-8")
             transport.chmod(0o755)
@@ -922,7 +936,7 @@ class SourceMountCapacity(unittest.TestCase):
         self.assertEqual(mhs.SOURCE_DISK_FLOOR_BYTES, intraday_store.DISK_FLOOR_BYTES)
 
     def test_below_equal_and_above_floor_through_collect_and_report(self):
-        for free, refused in ((INCIDENT_FREE, True), (FLOOR, False), (FLOOR + FRAGMENT, False)):
+        for free, refused in ((0, True), (INCIDENT_FREE, True), (FLOOR, False), (FLOOR + FRAGMENT, False)):
             with self.subTest(free=free):
                 rc, report, _ = self.run_formal({"capacity": _capacity_line(2049, free)})
                 source = report["source_capacity"]
@@ -944,9 +958,36 @@ class SourceMountCapacity(unittest.TestCase):
         self.assertEqual(by_dev[777]["destinations"], ["/data"])
         self.assertEqual(report["source_capacity"]["filesystems"][0]["filesystem_id"], "abc123")
 
+    def test_contradicting_identity_is_unknown_and_never_mixed(self):
+        for host_line in (_capacity_line(2049, 90 * 10 ** 9, "dbed72740520224c"),  # same st_dev, other id
+                          _capacity_line(64, 90 * 10 ** 9)):  # other st_dev, same id
+            with self.subTest(host_line=host_line):
+                _, report, _ = self.run_formal({"capacity": _capacity_line(2049, INCIDENT_FREE)},
+                                               host_stat={"/": host_line, "/var/lib/docker": host_line})
+                (view,) = report["source_capacity"]["filesystems"]  # both aliases, one identity
+                self.assertIsNone(view["shares_filesystem_with_host_root"])
+                self.assertIsNone(view["shares_filesystem_with_docker_storage"])
+                host = mhs.parse_capacity([f"host|-|-|/|0|{host_line}"])[0]
+                rows = {(f["device"], f["filesystem_id"]): f for f in report["filesystems"]}
+                source_row = rows[(2049, "abc123")]
+                self.assertEqual((source_row["host_paths"], source_row["available_bytes"], source_row["total_bytes"]),
+                                 ([], INCIDENT_FREE, view["total_bytes"]))
+                host_row = rows[(host["device"], host["filesystem_id"])]
+                self.assertEqual((host_row["destinations"], host_row["available_bytes"], host_row["total_bytes"]),
+                                 ([], host["available_bytes"], host["total_bytes"]))
+
+    def test_matching_identity_is_shared_and_deduplicated(self):
+        _, report, _ = self.run_formal({"capacity": _capacity_line(2049, FLOOR)})
+        (view,) = report["source_capacity"]["filesystems"]
+        self.assertIs(view["shares_filesystem_with_host_root"], True)
+        self.assertIs(view["shares_filesystem_with_docker_storage"], True)
+        (row,) = [f for f in report["filesystems"] if f["device"] == 2049]
+        self.assertEqual((row["host_paths"], row["destinations"]), (["/", "/var/lib/docker"], ["/data/source-ingest"]))
+
     def test_timeout_and_invalid_output_are_unknown_never_zero(self):
         for extra, codes in (({"capacity_exit": 124}, [124]), ({"capacity_exit": 1}, [1]),
-                             ({"capacity": "garbage"}, []), ({"capacity": "2049 abc 0 1 1"}, []), ({"capacity": ""}, [])):
+                             ({"capacity": "garbage"}, []), ({"capacity": "2049 abc 0 1 1"}, []), ({"capacity": ""}, []),
+                             ({"capacity": "2049 abc 4096 5242880 1"}, []), ({"capacity": "2049 abc 4096 0 0"}, [])):
             with self.subTest(extra=extra):
                 rc, report, _ = self.run_formal(extra)
                 source = report["source_capacity"]
