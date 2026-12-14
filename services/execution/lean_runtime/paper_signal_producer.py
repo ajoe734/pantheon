@@ -4017,11 +4017,19 @@ def _retirement_runtime(runtime_id: str, binding_id: str) -> dict[str, Any]:
 _RETIREMENT_OUTCOMES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
 
 
-def _retirement_outcomes(events, sid):
-    return [event for event in events if event.get("event_type") in _RETIREMENT_OUTCOMES
-            and sid in (event.get("signal_id"), (event.get("metadata") or {}).get("signal_id"))
-            and (event["event_type"] == "order_rejection"
-                 or (event.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id")]
+def _retirement_outcomes(events, sid, duplicate_ids):
+    outcomes = []
+    for event in events:
+        meta = event.get("metadata") or {}
+        if event.get("event_type") not in _RETIREMENT_OUTCOMES or sid not in (event.get("signal_id"), meta.get("signal_id")):
+            continue
+        if event["event_type"] != "order_rejection" and meta.get("noop_reason") == "duplicate_signal_id":
+            # A retry is ignorable only if it does not claim the original event's ID.
+            if event.get("event_id"):
+                duplicate_ids.add(event["event_id"])
+            continue
+        outcomes.append(event)
+    return outcomes
 
 
 def _same_retirement_outcome(recent, retained):
@@ -4050,7 +4058,14 @@ def _same_retirement_outcome(recent, retained):
     # Older telemetry (including fills) can lack the order-level field.
     # Compare originals only, never substitute a fill or requested amount.
     a, b = recent.get("quantity"), retained.get("quantity")
-    return a is None or b is None or (type(a) in (int, float) and type(b) in (int, float) and a == b)
+    if a is not None and b is not None and (type(a) not in (int, float) or type(b) not in (int, float) or a != b):
+        return False
+    if recent["event_type"] == "paper_fill_simulated":
+        metrics = retained.get("metrics") or {}
+        for field, metric in (("quantity", "fill_quantity"), ("fill_price", "fill_price")):
+            if recent.get(field) is not None and metric in metrics and recent[field] != metrics[metric]:
+                return False
+    return True
 
 
 def _retirement_history():
@@ -4167,10 +4182,11 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 sid = pending["decision_out"]["signal_id"]
                 events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
-                recent = _retirement_outcomes(events, sid)
+                duplicate_ids = set()
+                recent = _retirement_outcomes(events, sid, duplicate_ids)
                 if retained is None:
                     retained = history() if history is not None else {}
-                historical = _retirement_outcomes(retained.get(sid, []), sid)
+                historical = _retirement_outcomes(retained.get(sid, []), sid, duplicate_ids)
                 if any(e["event_type"] == "order_rejection" for e in recent + historical):
                     failures.append("runtime_rejection:" + did)
                     continue
@@ -4178,6 +4194,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     waiting.append("runtime_outcome_not_retained:" + did)
                     continue
                 if (len(recent) > 1 or len(historical) > 1
+                        or any(e.get("event_id") in duplicate_ids for e in recent + historical)
                         or (recent and historical and not _same_retirement_outcome(recent[0], historical[0]))):
                     failures.append("runtime_outcome:" + did)
                     continue

@@ -617,6 +617,9 @@ def test_retirement_acceptance_cross_checks_recent_and_retained():
     check([event], [event, event], 1, "runtime_outcome")
     check([event, rejection], [event], 1, "runtime_rejection")
     check([event], [dict(event, tenant_id="other")], 1, "telemetry_identity")
+    retry = dict(event, metadata=dict(event["metadata"], noop_reason="duplicate_signal_id"))
+    check([event], [dict(retry, event_id="retry")], 0)
+    check([event], [retry], 1, "runtime_outcome")
     for conflict in (other, dict(event, event_id=None), dict(event, quantity=1), dict(event, quantity=False),
                      dict(event, event_type="paper_fill_simulated"), dict(event, symbol="other"),
                      dict(event, metrics={"submitted_to_broker": True}),
@@ -628,6 +631,7 @@ def test_retirement_acceptance_cross_checks_recent_and_retained():
     fill = dict(event, event_type="paper_fill_simulated", quantity=45)
     legacy = dict(missing, event_type="paper_fill_simulated", metrics={"fill_quantity": 45})
     check([fill], [legacy], 0)
+    check([fill], [dict(legacy, metrics={"fill_quantity": 46})], 1, "runtime_outcome")
     check([], [legacy], 77)
 
 
@@ -645,7 +649,10 @@ def test_retirement_acceptance_shares_one_snapshot_across_decisions():
     did = first["decision_id"]
     for key, value in list(records.items()):
         if key.startswith(did):
-            records[key.replace(did, "second")] = dict(value, decision_out=second["metadata"])
+            copied = dict(value)
+            if "decision_out" in copied:
+                copied.update(decision_id="second", decision_out=second["metadata"])
+            records[key.replace(did, "second")] = copied
     records[index_slot_id("rb-old", "2026-12-02", 1)] = {"decision_id": "second"}
     stores["rb-new"].completed_ids.add("sid2")
     history = Mock(return_value={first["signal_id"]: [first], "sid2": [second]})
