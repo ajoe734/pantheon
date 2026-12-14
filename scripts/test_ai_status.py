@@ -3498,6 +3498,265 @@ class SupervisorDispatchBatchTests(unittest.TestCase):
                         st_bad, [mut_bad], commands=commands, runtime_snapshot=rt_bad, config={}
                     )
 
+    def test_batch_authority_revalidation_enforces_logical_actor_and_role_agreement(
+        self,
+    ) -> None:
+        future_iso = (
+            (datetime.now(timezone.utc) + timedelta(minutes=20))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        slot_config = {
+            "agents": {
+                "codex": {"id": "codex", "display_name": "Codex", "provider": "codex"},
+                "codex2": {"id": "codex2", "display_name": "Codex2", "provider": "codex2"},
+                "codex1_1": {
+                    "id": "codex1_1",
+                    "display_name": "Codex",
+                    "provider": "codex1-1",
+                    "dispatch_slot_for": "codex",
+                },
+                "codex2_1": {
+                    "id": "codex2_1",
+                    "display_name": "Codex2",
+                    "provider": "codex2-1",
+                    "dispatch_slot_for": "codex2",
+                },
+            }
+        }
+
+        def _base_fixture():
+            st = deepcopy(self.state)
+            st["tasks"][0]["generation"] = 3
+            st["tasks"][0]["owner"] = "Codex"
+            st["tasks"][0]["reviewer"] = "Codex2"
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-one",
+                "status": "materialized",
+                "task_generation": 1,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+                "target_agent": "Codex",
+            }
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY] = {
+                "rcpt-one": {
+                    "receipt_id": "rcpt-one",
+                    "task_id": "BATCH-ONE",
+                    "task_generation": 1,
+                    "fence_generation": 2,
+                    "status": "materialized",
+                    "recovery_role": "owner",
+                    "replacement": {
+                        "task_generation": 3,
+                        "role": "owner",
+                        "agent": "Codex",
+                        "owner": "Codex",
+                        "reviewer": "Codex2",
+                        "queue_event_id": "evt-one",
+                        "worker_run_id": "run-one",
+                    },
+                }
+            }
+            mutation = {
+                **self.mutations[0],
+                "actor": "Codex",
+                "queue_event_id": "evt-one",
+                "task_generation": 3,
+                "recovery_receipt_id": "rcpt-one",
+            }
+            rt = {
+                "workers": {
+                    "run-one": {
+                        "run_id": "run-one",
+                        "task_id": "BATCH-ONE",
+                        "task_generation": 3,
+                        "queue_event_id": "evt-one",
+                        "agent_id": "codex",
+                        "logical_agent_id": "codex",
+                        "status": "running",
+                        "lease_expires_at": future_iso,
+                        "recovery_receipt_id": "rcpt-one",
+                        "request_snapshot": {
+                            "task_id": "BATCH-ONE",
+                            "task_generation": 3,
+                            "queue_event_id": "evt-one",
+                            "agent_id": "codex",
+                            "metadata": {
+                                "task_generation": 3,
+                                "queue_event_id": "evt-one",
+                                "recovery_receipt_id": "rcpt-one",
+                                "logical_agent_id": "codex",
+                            },
+                        },
+                    }
+                },
+                "queue": {
+                    "events": {
+                        "evt-one": {
+                            "status": "started",
+                            "run_id": "run-one",
+                            "lease_owner": "run-one",
+                            "lease_expires_at": future_iso,
+                            "recovery_receipt_id": "rcpt-one",
+                            "intent": {
+                                "event_id": "evt-one",
+                                "queue_event_id": "evt-one",
+                                "task_id": "BATCH-ONE",
+                                "task_generation": 3,
+                                "reason": "owned_ready_dispatch",
+                                "target_agent": "Codex",
+                                "target_display_name": "Codex",
+                                "delivery_endpoint_id": "codex",
+                                "recovery_receipt_id": "rcpt-one",
+                                "metadata": {
+                                    "task_generation": 3,
+                                    "queue_event_id": "evt-one",
+                                    "recovery_receipt_id": "rcpt-one",
+                                    "logical_agent_id": "codex",
+                                },
+                            },
+                        }
+                    }
+                },
+            }
+            return st, mutation, rt
+
+        commands = {"start": ai_status.command_start}
+
+        def _m_rep_agent(st, _m, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["agent"] = "Codex2"
+
+        def _m_rep_target(st, _m, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["target_agent"] = "Codex2"
+
+        def _m_rep_owner(st, _m, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["owner"] = "Codex2"
+
+        def _m_rep_role(st, _m, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"]["role"] = "reviewer"
+
+        def _m_rec_role(st, _m, _rt):
+            st[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["recovery_role"] = "reviewer"
+
+        def _m_ptr_target(st, _m, _rt):
+            st["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY]["target_agent"] = "Codex2"
+
+        def _m_intent_logical(st, _m, rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["metadata"]["logical_agent_id"] = "codex2"
+
+        def _m_intent_display(st, _m, rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["target_display_name"] = "Codex2"
+
+        def _m_intent_endpoint(st, _m, rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["delivery_endpoint_id"] = "codex2_1"
+
+        def _m_intent_reason(st, _m, rt):
+            rt["queue"]["events"]["evt-one"]["intent"]["reason"] = "review_ready_dispatch"
+
+        def _m_worker_logical(st, _m, rt):
+            rt["workers"]["run-one"]["logical_agent_id"] = "codex2"
+
+        def _m_worker_slot(st, _m, rt):
+            rt["workers"]["run-one"]["agent_id"] = "codex2_1"
+
+        def _m_worker_snap(st, _m, rt):
+            rt["workers"]["run-one"]["request_snapshot"]["agent_id"] = "codex2_1"
+
+        for label, mutator in (
+            ("replacement_agent_mismatch", _m_rep_agent),
+            ("replacement_target_agent_mismatch", _m_rep_target),
+            ("replacement_owner_mismatch", _m_rep_owner),
+            ("replacement_role_reviewer", _m_rep_role),
+            ("recovery_role_reviewer", _m_rec_role),
+            ("pointer_target_agent_mismatch", _m_ptr_target),
+            ("intent_meta_logical_agent_id_mismatch", _m_intent_logical),
+            ("intent_target_display_name_mismatch", _m_intent_display),
+            ("intent_delivery_endpoint_mismatch", _m_intent_endpoint),
+            ("intent_reason_review_ready", _m_intent_reason),
+            ("worker_logical_agent_id_mismatch", _m_worker_logical),
+            ("worker_slot_agent_id_mismatch", _m_worker_slot),
+            ("worker_request_snapshot_agent_mismatch", _m_worker_snap),
+        ):
+            with self.subTest(case=label):
+                st, mut, rt = _base_fixture()
+                mutator(st, mut, rt)
+                with (
+                    mock.patch.object(ai_status, "validate_active_status_command_lease"),
+                    mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    ai_status.run_supervisor_dispatch_batch(
+                        st,
+                        [mut],
+                        commands=commands,
+                        runtime_snapshot=rt,
+                        config=slot_config,
+                    )
+
+        # Valid physical slot mapping (codex1_1 -> codex) succeeds.
+        st_slot, mut_slot, rt_slot = _base_fixture()
+        rt_slot["workers"]["run-one"]["agent_id"] = "codex1_1"
+        rt_slot["workers"]["run-one"]["provider"] = "codex1-1"
+        rt_slot["workers"]["run-one"]["dispatch_slot_id"] = "codex1_1"
+        rt_slot["workers"]["run-one"]["request_snapshot"]["agent_id"] = "codex1_1"
+        rt_slot["workers"]["run-one"]["request_snapshot"]["metadata"]["dispatch_slot_id"] = "codex1_1"
+        rt_slot["queue"]["events"]["evt-one"]["intent"]["delivery_endpoint_id"] = "codex1_1"
+        rt_slot["queue"]["events"]["evt-one"]["intent"]["metadata"]["dispatch_slot_id"] = "codex1_1"
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_slot,
+                [mut_slot],
+                commands=commands,
+                runtime_snapshot=rt_slot,
+                config=slot_config,
+            )
+        self.assertEqual(ai_status.get_task(st_slot, "BATCH-ONE")["status"], "in_progress")
+
+        # Historical prior-generation materialized receipt with different prior owner succeeds.
+        st_hist, mut_hist, rt_hist = _base_fixture()
+        st_hist["tasks"][0]["generation"] = 4
+        st_hist["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY]["replacement_generation"] = 3
+        st_hist["tasks"][0][ai_status.WORKER_RECOVERY_TASK_KEY]["target_agent"] = "Codex2"
+        st_hist[ai_status.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-one"]["replacement"].update(
+            {
+                "task_generation": 3,
+                "agent": "Codex2",
+                "owner": "Codex2",
+                "reviewer": "Codex",
+                "queue_event_id": "evt-old-gen3",
+                "worker_run_id": "run-old-gen3",
+            }
+        )
+        mut_hist["task_generation"] = 4
+        mut_hist.pop("recovery_receipt_id", None)
+        w_hist = rt_hist["workers"]["run-one"]
+        w_hist["task_generation"] = 4
+        w_hist.pop("recovery_receipt_id", None)
+        w_hist["request_snapshot"]["task_generation"] = 4
+        w_hist["request_snapshot"]["metadata"]["task_generation"] = 4
+        w_hist["request_snapshot"]["metadata"].pop("recovery_receipt_id", None)
+        q_hist = rt_hist["queue"]["events"]["evt-one"]
+        q_hist.pop("recovery_receipt_id", None)
+        q_hist["intent"]["task_generation"] = 4
+        q_hist["intent"].pop("recovery_receipt_id", None)
+        q_hist["intent"]["metadata"]["task_generation"] = 4
+        q_hist["intent"]["metadata"].pop("recovery_receipt_id", None)
+        with (
+            mock.patch.object(ai_status, "validate_active_status_command_lease"),
+            mock.patch.object(ai_status, "validate_bound_status_command_task_authority"),
+        ):
+            ai_status.run_supervisor_dispatch_batch(
+                st_hist,
+                [mut_hist],
+                commands=commands,
+                runtime_snapshot=rt_hist,
+                config=slot_config,
+            )
+        self.assertEqual(ai_status.get_task(st_hist, "BATCH-ONE")["status"], "in_progress")
+
 
 class TerminalFactRepairTests(unittest.TestCase):
     def test_local_human_ops_records_missing_historical_terminal_dependency(self) -> None:

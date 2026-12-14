@@ -4641,12 +4641,7 @@ def _materialized_recovery_allows_successor_dispatch(
             return False
 
     def _norm_actor(raw_actor: Any) -> str:
-        text = str(raw_actor or "").strip()
-        if not text:
-            return ""
-        if isinstance(config, Mapping):
-            return normalize_agent_id(canonical_agent_name(dict(config), text))
-        return normalize_agent_id(text)
+        return _normalized_logical_actor(config, raw_actor)
 
     expected_actor_norm = _norm_actor(task.get(event_role))
     if not expected_actor_norm:
@@ -4963,6 +4958,343 @@ def _is_historical_materialized_recovery_pointer(
     return rep_gen is not None and 1 <= rep_gen < expected_generation
 
 
+def _normalized_logical_actor(
+    config: Mapping[str, Any] | None,
+    raw_actor: Any,
+) -> str:
+    """Resolve an agent display name, logical id, or dispatch slot to one logical id."""
+
+    if not isinstance(raw_actor, str):
+        return ""
+    trimmed = raw_actor.strip()
+    if not trimmed:
+        return ""
+    slot_id = trimmed.lower().replace("-", "_")
+    slot_match = re.fullmatch(r"codex([12])_[1-4]", slot_id)
+    if isinstance(config, Mapping):
+        agents = config.get("agents")
+        norm_id = normalize_agent_id(trimmed)
+        if isinstance(agents, Mapping) and norm_id in agents:
+            agent_cfg = agents.get(norm_id)
+            if isinstance(agent_cfg, Mapping):
+                slot_parent = normalize_agent_id(
+                    str(agent_cfg.get("dispatch_slot_for") or "")
+                )
+                if slot_parent:
+                    parent_display = display_name_for(dict(config), slot_parent)
+                    return normalize_agent_id(parent_display or slot_parent)
+                disp = display_name_for(dict(config), norm_id)
+                if disp:
+                    disp_norm = normalize_agent_id(disp)
+                    if not re.fullmatch(r"codex([12])_[1-4]", disp_norm):
+                        return disp_norm
+        if slot_match:
+            return "codex" if slot_match.group(1) == "1" else "codex2"
+        canon = canonical_agent_name(dict(config), trimmed)
+        if canon:
+            canon_norm = normalize_agent_id(canon)
+            canon_slot = re.fullmatch(r"codex([12])_[1-4]", canon_norm)
+            if canon_slot:
+                return "codex" if canon_slot.group(1) == "1" else "codex2"
+            return canon_norm
+    if slot_match:
+        return "codex" if slot_match.group(1) == "1" else "codex2"
+    return normalize_agent_id(trimmed)
+
+
+def _dispatch_reason_role(reason: Any) -> str:
+    if not isinstance(reason, str):
+        return ""
+    norm = reason.strip()
+    if norm == REASON_REVIEW_READY:
+        return "reviewer"
+    if norm in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS, REASON_OWNED_FINALIZE}:
+        return "owner"
+    return ""
+
+
+def _validated_event_logical_actor(
+    config: Mapping[str, Any] | None,
+    event: Mapping[str, Any] | None,
+    *,
+    record: Mapping[str, Any] | None = None,
+    require_actor: bool = False,
+) -> tuple[bool, str]:
+    """Validate logical actor agreement across queue event, intent, and metadata."""
+
+    actors: set[str] = set()
+    event_maps: list[Mapping[str, Any]] = []
+    if isinstance(event, Mapping):
+        event_maps.append(event)
+    if isinstance(record, Mapping):
+        rec_intent = record.get("intent")
+        if rec_intent is not None and not isinstance(rec_intent, Mapping):
+            return False, ""
+        if isinstance(rec_intent, Mapping):
+            event_maps.append(rec_intent)
+        for key in ("target_agent", "target_display_name", "delivery_endpoint_id"):
+            if key in record and record.get(key) is not None:
+                norm = _normalized_logical_actor(config, record.get(key))
+                if not norm:
+                    return False, ""
+                actors.add(norm)
+    for ev_map in event_maps:
+        for key in ("target_agent", "target_display_name", "delivery_endpoint_id"):
+            if key in ev_map and ev_map.get(key) is not None:
+                norm = _normalized_logical_actor(config, ev_map.get(key))
+                if not norm:
+                    return False, ""
+                actors.add(norm)
+        raw_meta = ev_map.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            return False, ""
+        if isinstance(raw_meta, Mapping):
+            for key in ("logical_agent_id", "target_display_name", "dispatch_slot_id"):
+                if key in raw_meta and raw_meta.get(key) is not None:
+                    norm = _normalized_logical_actor(config, raw_meta.get(key))
+                    if not norm:
+                        return False, ""
+                    actors.add(norm)
+    if len(actors) > 1:
+        return False, ""
+    if not actors:
+        return (False, "") if require_actor else (True, "")
+    return True, next(iter(actors))
+
+
+def _validated_worker_logical_actor(
+    config: Mapping[str, Any] | None,
+    worker: Mapping[str, Any] | None,
+    *,
+    require_actor: bool = False,
+) -> tuple[bool, str]:
+    """Validate logical actor agreement across worker record, request_snapshot, and metadata."""
+
+    if not isinstance(worker, Mapping):
+        return (False, "") if require_actor else (True, "")
+    raw_snap = worker.get("request_snapshot")
+    if raw_snap is not None and not isinstance(raw_snap, Mapping):
+        return False, ""
+    req_snap = raw_snap if isinstance(raw_snap, Mapping) else {}
+    raw_snap_meta = req_snap.get("metadata")
+    if raw_snap_meta is not None and not isinstance(raw_snap_meta, Mapping):
+        return False, ""
+    snap_meta = raw_snap_meta if isinstance(raw_snap_meta, Mapping) else {}
+    raw_worker_meta = worker.get("metadata")
+    if raw_worker_meta is not None and not isinstance(raw_worker_meta, Mapping):
+        return False, ""
+    worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
+
+    actors: set[str] = set()
+    for key in ("logical_agent_id", "agent_id", "dispatch_slot_id", "target_agent"):
+        if key in worker and worker.get(key) is not None:
+            norm = _normalized_logical_actor(config, worker.get(key))
+            if not norm:
+                return False, ""
+            actors.add(norm)
+    if "agent_id" in req_snap and req_snap.get("agent_id") is not None:
+        norm = _normalized_logical_actor(config, req_snap.get("agent_id"))
+        if not norm:
+            return False, ""
+        actors.add(norm)
+    for meta_map in (snap_meta, worker_meta):
+        for key in ("logical_agent_id", "dispatch_slot_id", "target_display_name"):
+            if key in meta_map and meta_map.get(key) is not None:
+                norm = _normalized_logical_actor(config, meta_map.get(key))
+                if not norm:
+                    return False, ""
+                actors.add(norm)
+    if not actors and "provider" in worker and worker.get("provider") is not None:
+        norm = _normalized_logical_actor(config, worker.get("provider"))
+        if not norm:
+            return False, ""
+        actors.add(norm)
+    if len(actors) > 1:
+        return False, ""
+    if not actors:
+        return (False, "") if require_actor else (True, "")
+    return True, next(iter(actors))
+
+
+def _validated_recovery_replacement_actor_and_role(
+    config: Mapping[str, Any] | None,
+    *,
+    task: Mapping[str, Any],
+    canonical_receipt: Mapping[str, Any],
+    replacement: Mapping[str, Any],
+    event: Mapping[str, Any] | None = None,
+    record: Mapping[str, Any] | None = None,
+    worker: Mapping[str, Any] | None = None,
+    expected_role: str | None = None,
+    expected_actor_norm: str | None = None,
+) -> tuple[bool, str, str]:
+    """Validate recovery role and normalized logical actor across receipt, task, queue, and worker."""
+
+    roles: set[str] = set()
+    raw_rec_role = canonical_receipt.get("recovery_role")
+    if raw_rec_role is not None:
+        rec_role = raw_rec_role.strip() if isinstance(raw_rec_role, str) else ""
+        if rec_role not in {"owner", "reviewer"}:
+            return False, "", ""
+        roles.add(rec_role)
+    raw_rep_role = replacement.get("role")
+    if raw_rep_role is not None:
+        rep_role = raw_rep_role.strip() if isinstance(raw_rep_role, str) else ""
+        if rep_role not in {"owner", "reviewer"}:
+            return False, "", ""
+        roles.add(rep_role)
+    if expected_role is not None:
+        norm_expected_role = expected_role.strip() if isinstance(expected_role, str) else ""
+        if norm_expected_role not in {"owner", "reviewer"}:
+            return False, "", ""
+        roles.add(norm_expected_role)
+
+    reason_sources: list[Any] = []
+    if isinstance(event, Mapping):
+        reason_sources.append(event.get("reason"))
+    if isinstance(record, Mapping):
+        reason_sources.append(record.get("reason"))
+        rec_intent = record.get("intent")
+        if isinstance(rec_intent, Mapping):
+            reason_sources.append(rec_intent.get("reason"))
+    if isinstance(worker, Mapping):
+        req_snap = worker.get("request_snapshot")
+        if isinstance(req_snap, Mapping):
+            reason_sources.append(req_snap.get("reason"))
+    for raw_reason in reason_sources:
+        if raw_reason is None:
+            continue
+        reason_role = _dispatch_reason_role(raw_reason)
+        if reason_role:
+            roles.add(reason_role)
+        elif isinstance(raw_reason, str) and is_execution_dispatch_reason(raw_reason.strip()):
+            return False, "", ""
+
+    if len(roles) > 1:
+        return False, "", ""
+
+    task_owner_norm = _normalized_logical_actor(config, task.get("owner"))
+    task_reviewer_norm = _normalized_logical_actor(config, task.get("reviewer"))
+    pointer = task.get(WORKER_RECOVERY_TASK_KEY)
+
+    if not roles:
+        if (
+            event is None
+            and record is None
+            and worker is None
+            and expected_role is None
+            and expected_actor_norm is None
+            and canonical_receipt.get("recovery_role") is None
+            and not any(k in replacement for k in ("agent", "owner", "reviewer"))
+            and "target_agent" in replacement
+            and replacement.get("target_agent") is not None
+        ):
+            legacy_target_norm = _normalized_logical_actor(
+                config, replacement.get("target_agent")
+            )
+            if not legacy_target_norm:
+                return False, "", ""
+            if (
+                isinstance(pointer, Mapping)
+                and "target_agent" in pointer
+                and pointer.get("target_agent") is not None
+                and _normalized_logical_actor(config, pointer.get("target_agent"))
+                != legacy_target_norm
+            ):
+                return False, "", ""
+            if legacy_target_norm == task_owner_norm:
+                return True, "owner", legacy_target_norm
+            if legacy_target_norm == task_reviewer_norm:
+                return True, "reviewer", legacy_target_norm
+            return False, "", ""
+        if isinstance(config, Mapping):
+            resolved_role = task_current_dispatch_responsibility(dict(config), dict(task))
+        else:
+            resolved_role = (
+                "reviewer"
+                if str(task.get("status") or "").strip().lower() == "review"
+                else "owner"
+            )
+        if resolved_role not in {"owner", "reviewer"}:
+            resolved_role = (
+                "reviewer"
+                if str(task.get("status") or "").strip().lower() == "review"
+                else "owner"
+            )
+    else:
+        resolved_role = next(iter(roles))
+
+    canonical_actor_norm = (
+        task_owner_norm if resolved_role == "owner" else task_reviewer_norm
+    )
+    if not canonical_actor_norm:
+        return False, "", ""
+
+    if expected_actor_norm is not None:
+        norm_expected = _normalized_logical_actor(config, expected_actor_norm)
+        if not norm_expected or norm_expected != canonical_actor_norm:
+            return False, "", ""
+
+    if "owner" in replacement and replacement.get("owner") is not None:
+        if _normalized_logical_actor(config, replacement.get("owner")) != task_owner_norm:
+            return False, "", ""
+    if "reviewer" in replacement and replacement.get("reviewer") is not None:
+        if (
+            _normalized_logical_actor(config, replacement.get("reviewer"))
+            != task_reviewer_norm
+        ):
+            return False, "", ""
+
+    has_agent = "agent" in replacement and replacement.get("agent") is not None
+    has_target_agent = (
+        "target_agent" in replacement and replacement.get("target_agent") is not None
+    )
+    if not has_agent and not has_target_agent:
+        return False, "", ""
+    if has_agent:
+        if _normalized_logical_actor(config, replacement.get("agent")) != canonical_actor_norm:
+            return False, "", ""
+    if has_target_agent:
+        if (
+            _normalized_logical_actor(config, replacement.get("target_agent"))
+            != canonical_actor_norm
+        ):
+            return False, "", ""
+
+    if (
+        isinstance(pointer, Mapping)
+        and "target_agent" in pointer
+        and pointer.get("target_agent") is not None
+        and _normalized_logical_actor(config, pointer.get("target_agent"))
+        != canonical_actor_norm
+    ):
+        return False, "", ""
+
+    has_event_or_intent = event is not None or (
+        isinstance(record, Mapping) and isinstance(record.get("intent"), Mapping)
+    )
+    if has_event_or_intent:
+        ev_ok, ev_actor_norm = _validated_event_logical_actor(
+            config,
+            event,
+            record=record,
+            require_actor=True,
+        )
+        if not ev_ok or ev_actor_norm != canonical_actor_norm:
+            return False, "", ""
+
+    if worker is not None:
+        w_ok, w_actor_norm = _validated_worker_logical_actor(
+            config,
+            worker,
+            require_actor=True,
+        )
+        if not w_ok or w_actor_norm != canonical_actor_norm:
+            return False, "", ""
+
+    return True, resolved_role, canonical_actor_norm
+
+
 def _validate_queue_launch_binding(
     *,
     record: Mapping[str, Any] | None,
@@ -5015,8 +5347,28 @@ def _validate_queue_launch_binding(
         )
         if not event_ok or event_receipt != validated_receipt:
             return False, ""
+        rec_intent = record_map.get("intent")
+        if isinstance(rec_intent, Mapping):
+            rec_reason = str(rec_intent.get("reason") or "").strip()
+            ev_reason = str(event.get("reason") or "").strip()
+            if rec_reason and ev_reason and rec_reason != ev_reason:
+                return False, ""
+
+    ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+        config,
+        event,
+        record=record_map,
+        require_actor=False,
+    )
+    if not ev_actor_ok:
+        return False, ""
 
     if isinstance(canonical_status, Mapping) and isinstance(task, Mapping):
+        ev_role = _dispatch_reason_role(event.get("reason"))
+        if ev_role:
+            task_role_actor_norm = _normalized_logical_actor(config, task.get(ev_role))
+            if not ev_actor_norm or not task_role_actor_norm or ev_actor_norm != task_role_actor_norm:
+                return False, ""
         canonical_receipt = _canonical_worker_recovery_receipt(
             dict(canonical_status), dict(task)
         )
@@ -5084,6 +5436,16 @@ def _validate_queue_launch_binding(
                             raw_rep_run_id or ""
                         ).strip():
                             return False, ""
+                        rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                            config,
+                            task=task,
+                            canonical_receipt=canonical_receipt,
+                            replacement=replacement,
+                            event=event,
+                            record=record_map,
+                        )
+                        if not rep_actor_ok:
+                            return False, ""
                     else:
                         rep_run_id = str(
                             replacement.get("worker_run_id") or ""
@@ -5100,6 +5462,16 @@ def _validate_queue_launch_binding(
                                 validated_receipt != receipt_id
                                 or rep_queue_id != norm_event_id
                             ):
+                                return False, ""
+                            rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                                config,
+                                task=task,
+                                canonical_receipt=canonical_receipt,
+                                replacement=replacement,
+                                event=event,
+                                record=record_map,
+                            )
+                            if not rep_actor_ok:
                                 return False, ""
                             if not queue_parent or not worker_retry_parent_matches_recovery_replacement(
                                 runtime_state,
@@ -5346,6 +5718,40 @@ def build_request(
     if raw_metadata is not None and not isinstance(raw_metadata, Mapping):
         raise ValueError("dispatch event metadata must be a mapping")
     metadata = dict(raw_metadata or {})
+    expected_logical_norm = _normalized_logical_actor(
+        config, str(logical_agent.get("id") or event.get("target_agent") or "")
+    )
+    if not expected_logical_norm:
+        raise ValueError("dispatch event target_agent must resolve to a logical actor")
+    for raw_actor_val, label in (
+        (agent.get("id"), "agent_id_override"),
+        (
+            event.get("target_display_name") if "target_display_name" in event else None,
+            "target_display_name",
+        ),
+        (
+            event.get("delivery_endpoint_id") if "delivery_endpoint_id" in event else None,
+            "delivery_endpoint_id",
+        ),
+        (
+            metadata.get("logical_agent_id") if "logical_agent_id" in metadata else None,
+            "metadata.logical_agent_id",
+        ),
+        (
+            metadata.get("target_display_name") if "target_display_name" in metadata else None,
+            "metadata.target_display_name",
+        ),
+        (
+            metadata.get("dispatch_slot_id") if "dispatch_slot_id" in metadata else None,
+            "metadata.dispatch_slot_id",
+        ),
+    ):
+        if raw_actor_val is None:
+            continue
+        if _normalized_logical_actor(config, raw_actor_val) != expected_logical_norm:
+            raise ValueError(
+                f"dispatch event {label} disagrees with target logical actor"
+            )
     # Only durable queue intents reach build_request, and their single writer,
     # ``_queue_delivery_event_locked``, stores the task under ``metadata.task``.
     event_task = metadata.get("task")
@@ -5391,7 +5797,14 @@ def build_request(
     model_preference = resolve_agent_model_preference(config, agent)
     if model_preference and "model_preference" not in metadata:
         metadata["model_preference"] = model_preference
-    logical_agent_id = normalize_agent_id(str(logical_agent.get("id") or event.get("target_agent") or ""))
+    logical_agent_id = normalize_agent_id(
+        str(
+            logical_agent.get("dispatch_slot_for")
+            or logical_agent.get("id")
+            or event.get("target_agent")
+            or ""
+        )
+    )
     if logical_agent_id and "logical_agent_id" not in metadata:
         metadata["logical_agent_id"] = logical_agent_id
     if agent_id_override:
@@ -6297,6 +6710,15 @@ def start_worker_for_request(
     if req_receipt and event_receipt and req_receipt != event_receipt:
         return False, INCONSISTENT_LAUNCH_BINDING_ERROR, None
 
+    req_actor_candidates: list[Any] = [getattr(request, "agent_id", None)]
+    for key in ("logical_agent_id", "dispatch_slot_id", "target_display_name"):
+        if key in req_meta and req_meta.get(key) is not None:
+            req_actor_candidates.append(req_meta.get(key))
+    req_actors = {_normalized_logical_actor(config, val) for val in req_actor_candidates}
+    if "" in req_actors or len(req_actors) != 1:
+        return False, INCONSISTENT_LAUNCH_BINDING_ERROR, None
+    req_actor_norm = next(iter(req_actors))
+
     enforce_queue_binding = False
     q_record: Any = None
     q_intent: Mapping[str, Any] | None = None
@@ -6346,6 +6768,14 @@ def start_worker_for_request(
             if (validated_receipt and req_receipt != validated_receipt) or (
                 req_receipt and q_intent is not None and not validated_receipt
             ):
+                return False, INCONSISTENT_LAUNCH_BINDING_ERROR, None
+            ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+                config,
+                dispatch_event,
+                record=q_record if isinstance(q_record, Mapping) else None,
+                require_actor=True,
+            )
+            if not ev_actor_ok or ev_actor_norm != req_actor_norm:
                 return False, INCONSISTENT_LAUNCH_BINDING_ERROR, None
 
     agent = agent_config_for(config, request.agent_id)
@@ -6400,6 +6830,7 @@ def start_worker_for_request(
             if stale_message:
                 raise StaleDispatchBeforeLaunch(stale_message)
             if enforce_queue_binding:
+                final_task = latest_task_map.get(expected_task_id)
                 final_binding_ok, final_validated_receipt = _validate_queue_launch_binding(
                     record=q_record if isinstance(q_record, Mapping) else {},
                     event=dispatch_event,
@@ -6407,13 +6838,21 @@ def start_worker_for_request(
                     task_id=expected_task_id,
                     expected_task_generation=expected_gen,
                     canonical_status=latest_status,
-                    task=latest_task_map.get(expected_task_id),
+                    task=final_task,
                     runtime_state=state,
                     parent_run_id=parent_run_id,
                     config=config,
                 )
+                ev_role = _dispatch_reason_role(dispatch_event.get("reason"))
+                final_role_actor_mismatch = bool(
+                    isinstance(final_task, Mapping)
+                    and ev_role
+                    and req_actor_norm
+                    != _normalized_logical_actor(config, final_task.get(ev_role))
+                )
                 if (
                     not final_binding_ok
+                    or final_role_actor_mismatch
                     or (
                         final_validated_receipt
                         and req_receipt != final_validated_receipt
@@ -6837,6 +7276,30 @@ def _active_worker_for_queue_reattach(
         return None
     if current_gen != event_gen:
         return None
+    ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+        config,
+        event,
+        record=record,
+        require_actor=True,
+    )
+    w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+        config,
+        active_worker,
+        require_actor=True,
+    )
+    if not ev_actor_ok or not w_actor_ok or ev_actor_norm != w_actor_norm:
+        return None
+    ev_role = _dispatch_reason_role(event.get("reason"))
+    w_req_snap = active_worker.get("request_snapshot")
+    w_reason = w_req_snap.get("reason") if isinstance(w_req_snap, Mapping) else None
+    w_role = _dispatch_reason_role(w_reason)
+    if ev_role and w_role and ev_role != w_role:
+        return None
+    resolved_reattach_role = ev_role or w_role
+    if resolved_reattach_role and ev_actor_norm != _normalized_logical_actor(
+        config, task.get(resolved_reattach_role)
+    ):
+        return None
     if task.get("review_decision_intent") not in (None, {}, []):
         target_agent = str(
             event.get("target_display_name") or event.get("target_agent") or ""
@@ -6882,6 +7345,17 @@ def _active_worker_for_queue_reattach(
                 return None
             if rep_run_id and rep_run_id != active_run_id:
                 return None
+            rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                config,
+                task=task,
+                canonical_receipt=canonical_receipt,
+                replacement=replacement,
+                event=event,
+                record=record,
+                worker=active_worker,
+            )
+            if not rep_actor_ok:
+                return None
         elif receipt_status == "materialized":
             replacement = canonical_receipt.get("replacement")
             if not isinstance(replacement, Mapping):
@@ -6902,6 +7376,17 @@ def _active_worker_for_queue_reattach(
                     return None
                 if intent_receipt_id or event_id == rep_queue_id:
                     if intent_receipt_id != receipt_id or rep_queue_id != event_id:
+                        return None
+                    rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                        config,
+                        task=task,
+                        canonical_receipt=canonical_receipt,
+                        replacement=replacement,
+                        event=event,
+                        record=record,
+                        worker=active_worker,
+                    )
+                    if not rep_actor_ok:
                         return None
                     if active_run_id != rep_run_id and not worker_run_matches_recovery_replacement(
                         state,
@@ -9990,8 +10475,35 @@ def prepare_dispatched_task_status_mutation(
         return None
     if task.get("review_decision_intent") not in (None, {}, []):
         return None
+    owner_norm = _normalized_logical_actor(config, task.get("owner"))
+    ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+        config,
+        event,
+        require_actor=True,
+    )
+    if (
+        not owner_norm
+        or not ev_actor_ok
+        or ev_actor_norm != owner_norm
+        or _normalized_logical_actor(config, target_agent) != owner_norm
+    ):
+        return None
     if str(task.get("owner") or "").strip() != target_agent:
         return None
+    lease_worker: Mapping[str, Any] | None = None
+    if lease_run_id and isinstance(runtime_state, Mapping):
+        workers_map = runtime_state.get("workers")
+        if isinstance(workers_map, Mapping):
+            cand_worker = workers_map.get(lease_run_id)
+            if isinstance(cand_worker, Mapping):
+                lease_worker = cand_worker
+                w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+                    config,
+                    lease_worker,
+                    require_actor=True,
+                )
+                if not w_actor_ok or w_actor_norm != owner_norm:
+                    return None
     if str(task.get("status") or "").lower() not in eligible_statuses:
         return None
     current_generation = task_generation(dict(task))
@@ -10081,6 +10593,18 @@ def prepare_dispatched_task_status_mutation(
                         return None
                 else:
                     if recovery_receipt_id and recovery_receipt_id != receipt_id:
+                        return None
+                    rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                        config,
+                        task=task,
+                        canonical_receipt=canonical_receipt,
+                        replacement=replacement,
+                        event=event,
+                        worker=lease_worker,
+                        expected_role="owner",
+                        expected_actor_norm=owner_norm,
+                    )
+                    if not rep_actor_ok:
                         return None
                     recovery_receipt_id = receipt_id
                     if queue_event_id and str(replacement.get("queue_event_id") or "").strip() != queue_event_id:
@@ -11983,6 +12507,23 @@ def _recover_runtime_phase_reservation(
                 task_generation=binding["task_generation"],
             )
             if not q_ok:
+                return False
+            ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+                config,
+                queue_record["intent"],
+                record=queue_record,
+                require_actor=False,
+            )
+            w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+                config,
+                adopted_worker,
+                require_actor=False,
+            )
+            if (
+                not ev_actor_ok
+                or not w_actor_ok
+                or (ev_actor_norm and w_actor_norm and ev_actor_norm != w_actor_norm)
+            ):
                 return False
         active_statuses = normalized_status_set(
             ready_dispatch_settings(config).get("active_worker_statuses"),
@@ -15656,6 +16197,14 @@ def _mark_worker_recovery_materialized_locked(
         task, expected_generation
     ):
         return False
+    rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+        config,
+        task=task,
+        canonical_receipt=receipt,
+        replacement=replacement,
+    )
+    if not rep_actor_ok:
+        return False
     prior_queue = str(replacement.get("queue_event_id") or "")
     prior_worker = str(replacement.get("worker_run_id") or "")
     if prior_queue and prior_queue != queue_event_id:
@@ -15802,6 +16351,16 @@ def _commit_worker_recovery_materializations(
                     task, expected_gen
                 ):
                     continue
+                rep_actor_ok, rep_role, rep_actor_norm = (
+                    _validated_recovery_replacement_actor_and_role(
+                        config,
+                        task=task,
+                        canonical_receipt=receipt,
+                        replacement=replacement,
+                    )
+                )
+                if not rep_actor_ok:
+                    continue
                 prior_queue = str(replacement.get("queue_event_id") or "")
                 prior_worker = str(replacement.get("worker_run_id") or "")
                 if prior_queue and prior_queue != queue_event_id:
@@ -15820,6 +16379,8 @@ def _commit_worker_recovery_materializations(
                         task_id=task_id,
                         generation=expected_gen,
                         allow_queued_adoption=not item.require_started_binding,
+                        expected_role=rep_role or None,
+                        expected_actor_norm=rep_actor_norm or None,
                     )
                     if ambiguous or matched != (queue_event_id, worker_run_id):
                         continue
@@ -19252,7 +19813,14 @@ def reserve_worker_recovery_replacement(
         or pointer_generation != generation
     ):
         return False
-    role = str(receipt.get("recovery_role") or "owner")
+    rep_actor_ok, role, _rep_actor_norm = _validated_recovery_replacement_actor_and_role(
+        config,
+        task=task,
+        canonical_receipt=receipt,
+        replacement=replacement,
+    )
+    if not rep_actor_ok:
+        return False
     target_agent = str(
         replacement.get("agent")
         or (
@@ -19907,6 +20475,8 @@ def _match_worker_recovery_backfill_candidate(
     task_id: str,
     generation: int,
     allow_queued_adoption: bool = True,
+    expected_role: str | None = None,
+    expected_actor_norm: str | None = None,
 ) -> tuple[tuple[str, str] | None, bool, bool]:
     """Resolve the unique active replacement queue/worker pair under runtime authority."""
 
@@ -19921,6 +20491,12 @@ def _match_worker_recovery_backfill_candidate(
         (state.get("queue") or {}).get("events")
         if isinstance(state.get("queue"), Mapping)
         else {}
+    )
+    norm_expected_role = str(expected_role or "").strip()
+    norm_expected_actor = (
+        _normalized_logical_actor(config, expected_actor_norm)
+        if expected_actor_norm is not None
+        else ""
     )
     started_matches: list[tuple[str, str]] = []
     queued_active_matches: list[tuple[str, str]] = []
@@ -19943,6 +20519,22 @@ def _match_worker_recovery_backfill_candidate(
             )
             if not intent_ok or intent_receipt_id != receipt_id:
                 continue
+            q_intent = queue_record.get("intent")
+            ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+                config,
+                q_intent if isinstance(q_intent, Mapping) else None,
+                record=queue_record,
+                require_actor=bool(norm_expected_actor),
+            )
+            if not ev_actor_ok:
+                continue
+            if norm_expected_actor and ev_actor_norm != norm_expected_actor:
+                continue
+            q_reason_role = _dispatch_reason_role(
+                q_intent.get("reason") if isinstance(q_intent, Mapping) else None
+            )
+            if norm_expected_role and q_reason_role and q_reason_role != norm_expected_role:
+                continue
 
             def _worker_matches(expected_run_id: str, candidate: Mapping[str, Any]) -> bool:
                 if (
@@ -19953,6 +20545,25 @@ def _match_worker_recovery_backfill_candidate(
                     or str(candidate.get("task_id") or "").strip() != task_id
                     or _strict_positive_int(candidate.get("task_generation")) != generation
                 ):
+                    return False
+                w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+                    config,
+                    candidate,
+                    require_actor=False,
+                )
+                if not w_actor_ok:
+                    return False
+                if norm_expected_actor and w_actor_norm and w_actor_norm != norm_expected_actor:
+                    return False
+                if ev_actor_norm and w_actor_norm and w_actor_norm != ev_actor_norm:
+                    return False
+                cand_snap = candidate.get("request_snapshot")
+                cand_reason_role = _dispatch_reason_role(
+                    cand_snap.get("reason") if isinstance(cand_snap, Mapping) else None
+                )
+                if norm_expected_role and cand_reason_role and cand_reason_role != norm_expected_role:
+                    return False
+                if q_reason_role and cand_reason_role and q_reason_role != cand_reason_role:
                     return False
                 if "lease_expires_at" in candidate and candidate.get("lease_expires_at") is not None:
                     w_exp = _parse_iso_utc(str(candidate.get("lease_expires_at") or ""))
@@ -20090,6 +20701,19 @@ def reconcile_pending_worker_recoveries(
                 task, generation
             ):
                 continue
+            replacement = receipt.get("replacement")
+            if not isinstance(replacement, Mapping):
+                continue
+            rep_actor_ok, rep_role, rep_actor_norm = (
+                _validated_recovery_replacement_actor_and_role(
+                    config,
+                    task=task,
+                    canonical_receipt=receipt,
+                    replacement=replacement,
+                )
+            )
+            if not rep_actor_ok:
+                continue
             matched_replacement, ambiguous_replacement, matched_from_started = (
                 _match_worker_recovery_backfill_candidate(
                     config,
@@ -20097,6 +20721,8 @@ def reconcile_pending_worker_recoveries(
                     receipt_id=receipt_id,
                     task_id=task_id,
                     generation=generation,
+                    expected_role=rep_role,
+                    expected_actor_norm=rep_actor_norm,
                 )
             )
             if matched_replacement is not None:
@@ -20228,7 +20854,17 @@ def reconcile_pending_worker_recoveries(
             # a generic assignment lane to mutate canonical authority.
             if replacement_has_capacity:
                 for _event_id, record in replacement_records:
-                    if str(record.get("status") or "") != "queued":
+                    rec_actor_ok, rec_actor_norm = _validated_event_logical_actor(
+                        config,
+                        record.get("intent") if isinstance(record.get("intent"), Mapping) else None,
+                        record=record,
+                        require_actor=True,
+                    )
+                    if (
+                        str(record.get("status") or "") != "queued"
+                        and rec_actor_ok
+                        and rec_actor_norm == rep_actor_norm
+                    ):
                         _reset_queue_record_for_redispatch(
                             record,
                             reason=(
@@ -20345,7 +20981,8 @@ def _collect_pending_dispatched_task_starts(
         if current_generation <= 0:
             continue
         expected_owner = str(task.get("owner") or "").strip()
-        if not expected_owner:
+        expected_owner_norm = _normalized_logical_actor(config, expected_owner)
+        if not expected_owner or not expected_owner_norm:
             continue
         intent_ok, intent_receipt_id = validated_queue_intent_binding(
             record,
@@ -20354,6 +20991,14 @@ def _collect_pending_dispatched_task_starts(
             task_generation=current_generation,
         )
         if not intent_ok:
+            continue
+        ev_actor_ok, ev_actor_norm = _validated_event_logical_actor(
+            config,
+            intent,
+            record=record,
+            require_actor=True,
+        )
+        if not ev_actor_ok or ev_actor_norm != expected_owner_norm:
             continue
         intent_target = str(
             intent.get("target_display_name")
@@ -20394,7 +21039,12 @@ def _collect_pending_dispatched_task_starts(
             config,
             str(worker.get("logical_agent_id") or worker.get("agent_id") or ""),
         ).strip()
-        if worker_actor != expected_owner:
+        w_actor_ok, w_actor_norm = _validated_worker_logical_actor(
+            config,
+            worker,
+            require_actor=True,
+        )
+        if worker_actor != expected_owner or not w_actor_ok or w_actor_norm != expected_owner_norm:
             continue
         nested_ok, nested_worker_receipt_id = validated_worker_nested_bindings(
             worker,
@@ -20473,6 +21123,19 @@ def _collect_pending_dispatched_task_starts(
                     if record_receipt_id and record_receipt_id != receipt_id:
                         continue
                     if str(replacement.get("queue_event_id") or "").strip() != event_id:
+                        continue
+                    rep_actor_ok, _, _ = _validated_recovery_replacement_actor_and_role(
+                        config,
+                        task=task,
+                        canonical_receipt=canonical_receipt,
+                        replacement=replacement,
+                        event=intent,
+                        record=record,
+                        worker=worker,
+                        expected_role="owner",
+                        expected_actor_norm=expected_owner_norm,
+                    )
+                    if not rep_actor_ok:
                         continue
                     replacement_run_id = str(replacement.get("worker_run_id") or "").strip()
                     if not worker_run_matches_recovery_replacement(

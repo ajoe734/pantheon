@@ -11672,16 +11672,52 @@ def _is_historical_materialized_recovery_pointer(
     return rep_gen is not None and 1 <= rep_gen < expected_generation
 
 
+def _normalize_logical_actor_for_config(
+    name: Any,
+    config: Mapping[str, Any] | None = None,
+) -> str:
+    if not isinstance(name, str):
+        return ""
+    trimmed = name.strip()
+    if not trimmed:
+        return ""
+    if isinstance(config, Mapping):
+        agents = config.get("agents")
+        norm_id = re.sub(r"[^a-z0-9]+", "_", trimmed.lower()).strip("_")
+        if isinstance(agents, Mapping) and norm_id in agents:
+            agent_cfg = agents.get(norm_id)
+            if isinstance(agent_cfg, Mapping):
+                slot_parent = str(agent_cfg.get("dispatch_slot_for") or "").strip()
+                if slot_parent:
+                    parent_norm = re.sub(r"[^a-z0-9]+", "_", slot_parent.lower()).strip("_")
+                    parent_cfg = agents.get(parent_norm) if parent_norm else None
+                    if isinstance(parent_cfg, Mapping) and parent_cfg.get("display_name"):
+                        return normalize_logical_actor(str(parent_cfg.get("display_name")))
+                    return normalize_logical_actor(slot_parent)
+                disp = str(agent_cfg.get("display_name") or "").strip()
+                if disp:
+                    return normalize_logical_actor(disp)
+    return normalize_logical_actor(trimmed)
+
+
 def _validate_supervisor_dispatch_batch_authority(
     state: Mapping[str, Any],
     task: Mapping[str, Any],
     mutation: Mapping[str, Any],
     runtime_snapshot: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
 ) -> None:
     """Revalidate exact queue, run, lease, generation, and recovery receipt authority."""
 
     task_id = str(mutation["task_id"])
     actor = str(mutation["actor"])
+    actor_norm = _normalize_logical_actor_for_config(actor, config)
+    if not actor_norm:
+        raise RuntimeError(
+            f"Supervisor dispatch batch invalid actor {actor!r} for {task_id}"
+        )
+    reviewer_norm = _normalize_logical_actor_for_config(task.get("reviewer"), config)
     expected_run_id = str(mutation["run_id"]).strip()
     current_generation = task_assignment_generation(dict(task))
     if "task_generation" in mutation:
@@ -11769,6 +11805,52 @@ def _validate_supervisor_dispatch_batch_authority(
             raise RuntimeError(
                 f"Supervisor dispatch batch worker nested binding conflict for {task_id}"
             )
+        raw_req_snap = worker.get("request_snapshot")
+        if raw_req_snap is not None and not isinstance(raw_req_snap, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch invalid worker request_snapshot for {task_id}"
+            )
+        req_snap = raw_req_snap if isinstance(raw_req_snap, Mapping) else {}
+        raw_req_meta = req_snap.get("metadata")
+        if raw_req_meta is not None and not isinstance(raw_req_meta, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch invalid worker request_snapshot.metadata for {task_id}"
+            )
+        req_meta = raw_req_meta if isinstance(raw_req_meta, Mapping) else {}
+        raw_worker_meta = worker.get("metadata")
+        if raw_worker_meta is not None and not isinstance(raw_worker_meta, Mapping):
+            raise RuntimeError(
+                f"Supervisor dispatch batch invalid worker metadata for {task_id}"
+            )
+        worker_meta = raw_worker_meta if isinstance(raw_worker_meta, Mapping) else {}
+
+        saw_worker_actor = False
+        for raw_w_actor in (
+            worker.get("logical_agent_id") if "logical_agent_id" in worker else None,
+            worker.get("agent_id") if "agent_id" in worker else None,
+            worker.get("dispatch_slot_id") if "dispatch_slot_id" in worker else None,
+            worker.get("target_agent") if "target_agent" in worker else None,
+            req_snap.get("agent_id") if "agent_id" in req_snap else None,
+            req_meta.get("logical_agent_id") if "logical_agent_id" in req_meta else None,
+            req_meta.get("dispatch_slot_id") if "dispatch_slot_id" in req_meta else None,
+            req_meta.get("target_display_name") if "target_display_name" in req_meta else None,
+            worker_meta.get("logical_agent_id") if "logical_agent_id" in worker_meta else None,
+            worker_meta.get("dispatch_slot_id") if "dispatch_slot_id" in worker_meta else None,
+            worker_meta.get("target_display_name") if "target_display_name" in worker_meta else None,
+        ):
+            if raw_w_actor is None:
+                continue
+            saw_worker_actor = True
+            if _normalize_logical_actor_for_config(raw_w_actor, config) != actor_norm:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch worker actor mismatch for {task_id}: "
+                    f"{raw_w_actor!r} != {actor!r}"
+                )
+        if not saw_worker_actor and "provider" in worker and worker.get("provider") is not None:
+            if _normalize_logical_actor_for_config(worker.get("provider"), config) != actor_norm:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch worker provider mismatch for {task_id}"
+                )
 
         queue_obj = runtime_snapshot.get("queue")
         queue_events_map = (
@@ -11812,13 +11894,42 @@ def _validate_supervisor_dispatch_batch_authority(
             raise RuntimeError(
                 f"Supervisor dispatch batch intent binding conflict for {task_id}"
             )
+        intent_meta = (
+            intent.get("metadata") if isinstance(intent.get("metadata"), Mapping) else {}
+        )
+        if (
+            str(intent.get("reason") or "").strip() == "review_ready_dispatch"
+            or str(queue_record.get("reason") or "").strip() == "review_ready_dispatch"
+            or str(req_snap.get("reason") or "").strip() == "review_ready_dispatch"
+        ):
+            raise RuntimeError(
+                f"Supervisor dispatch batch cannot use review_ready_dispatch for owner start on {task_id}"
+            )
         intent_target = str(
             intent.get("target_display_name") or intent.get("target_agent") or ""
         ).strip()
-        if not intent_target or normalize_logical_actor(intent_target) != normalize_logical_actor(actor):
+        if not intent_target:
             raise RuntimeError(
                 f"Supervisor dispatch batch intent actor mismatch for {task_id}"
             )
+        for raw_ev_actor in (
+            intent.get("target_agent") if "target_agent" in intent else None,
+            intent.get("target_display_name") if "target_display_name" in intent else None,
+            intent.get("delivery_endpoint_id") if "delivery_endpoint_id" in intent else None,
+            intent_meta.get("logical_agent_id") if "logical_agent_id" in intent_meta else None,
+            intent_meta.get("target_display_name") if "target_display_name" in intent_meta else None,
+            intent_meta.get("dispatch_slot_id") if "dispatch_slot_id" in intent_meta else None,
+            queue_record.get("target_agent") if "target_agent" in queue_record else None,
+            queue_record.get("target_display_name") if "target_display_name" in queue_record else None,
+            queue_record.get("delivery_endpoint_id") if "delivery_endpoint_id" in queue_record else None,
+        ):
+            if raw_ev_actor is None:
+                continue
+            if _normalize_logical_actor_for_config(raw_ev_actor, config) != actor_norm:
+                raise RuntimeError(
+                    f"Supervisor dispatch batch intent actor mismatch for {task_id}: "
+                    f"{raw_ev_actor!r} != {actor!r}"
+                )
 
         for other_id, other_record in queue_events_map.items():
             if str(other_id or "").strip() == queue_event_id or not isinstance(other_record, Mapping):
@@ -11910,6 +12021,57 @@ def _validate_supervisor_dispatch_batch_authority(
                         f"{rep_gen} != {current_generation}"
                     )
             else:
+                raw_rec_role = canonical_receipt.get("recovery_role")
+                if raw_rec_role is not None and (
+                    not isinstance(raw_rec_role, str) or raw_rec_role.strip() != "owner"
+                ):
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch recovery role mismatch for {task_id}: "
+                        f"{raw_rec_role!r} != 'owner'"
+                    )
+                raw_rep_role = replacement.get("role")
+                if raw_rep_role is not None and (
+                    not isinstance(raw_rep_role, str) or raw_rep_role.strip() != "owner"
+                ):
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch replacement role mismatch for {task_id}: "
+                        f"{raw_rep_role!r} != 'owner'"
+                    )
+                has_rep_agent = "agent" in replacement and replacement.get("agent") is not None
+                has_rep_target = (
+                    "target_agent" in replacement and replacement.get("target_agent") is not None
+                )
+                if not has_rep_agent and not has_rep_target:
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch replacement missing agent for {task_id}"
+                    )
+                for raw_rep_actor in (
+                    replacement.get("agent") if has_rep_agent else None,
+                    replacement.get("target_agent") if has_rep_target else None,
+                    replacement.get("owner") if "owner" in replacement else None,
+                    (
+                        pointer.get("target_agent")
+                        if isinstance(pointer, Mapping) and "target_agent" in pointer
+                        else None
+                    ),
+                ):
+                    if raw_rep_actor is None:
+                        continue
+                    if _normalize_logical_actor_for_config(raw_rep_actor, config) != actor_norm:
+                        raise RuntimeError(
+                            f"Supervisor dispatch batch replacement actor mismatch for {task_id}: "
+                            f"{raw_rep_actor!r} != {actor!r}"
+                        )
+                if (
+                    "reviewer" in replacement
+                    and replacement.get("reviewer") is not None
+                    and reviewer_norm
+                    and _normalize_logical_actor_for_config(replacement.get("reviewer"), config)
+                    != reviewer_norm
+                ):
+                    raise RuntimeError(
+                        f"Supervisor dispatch batch replacement reviewer mismatch for {task_id}"
+                    )
                 if mutation_receipt_id and mutation_receipt_id != receipt_id:
                     raise RuntimeError(
                         f"Supervisor dispatch batch mutation receipt mismatch for {task_id}: "
@@ -12006,6 +12168,7 @@ def run_supervisor_dispatch_batch(
                 task,
                 mutation,
                 runtime_snapshot,
+                config=config,
             )
             commands[command](state, command_args)
 

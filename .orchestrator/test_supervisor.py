@@ -38018,6 +38018,576 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
                 ["TASK-B", "TASK-A"],
             )
 
+    def test_p1_gen3_intent_logical_actor_mismatch_and_physical_slot_binding(self) -> None:
+        # Case 1a: Exact repro from review — mutate ONLY A's queue intent.metadata.logical_agent_id
+        # to "codex2" while owner/target/replacement.agent remain Codex.
+        # _validate_queue_launch_binding and build_request reject A; 3 run_once cycles
+        # make 0 deliveries of A and leave A todo + reassigned (not materialized),
+        # while B starts once. Repairing ONLY logical_agent_id -> "codex" launches,
+        # materializes, and starts A once.
+        def _make_cycle_runner(*, run_id_factory=None):
+            def _run() -> list[str]:
+                delivered: list[str] = []
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=run_id_factory)
+                with stack, self._real_ai_status_bridge() as real_drain:
+                    fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                    orig_deliver = fake_adapter.deliver
+
+                    def _spy_deliver(req, _orig=orig_deliver):
+                        delivered.append(str(req.task_id))
+                        return _orig(req)
+
+                    with (
+                        mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+                return delivered
+
+            return _run
+
+        with self.subTest(mode="intent_metadata_logical_agent_id_mismatch"):
+            self.setUp()
+            ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+            rt_bad = runtime_state.load_runtime_state(self.config)
+            rt_bad["queue"]["events"][ev_a]["intent"]["metadata"]["logical_agent_id"] = "codex2"
+            runtime_state.save_runtime_state(self.config, rt_bad)
+
+            st_init = supervisor.load_status(self.config)
+            task_a = next(t for t in st_init["tasks"] if t["id"] == "TASK-A")
+            bad_rec = rt_bad["queue"]["events"][ev_a]
+            bad_ok, _ = supervisor._validate_queue_launch_binding(
+                record=bad_rec,
+                event=bad_rec["intent"],
+                event_id=ev_a,
+                task_id="TASK-A",
+                expected_task_generation=3,
+                canonical_status=st_init,
+                task=task_a,
+                runtime_state=rt_bad,
+                config=self.config,
+            )
+            self.assertFalse(bad_ok)
+            with self.assertRaises(ValueError):
+                supervisor.build_request(self.config, bad_rec["intent"])
+
+            delivered_all: list[str] = []
+            for idx in range(1, 4):
+                delivered_all.extend(
+                    _make_cycle_runner(run_id_factory=lambda req, i=idx: f"run-{req.task_id}-c{i}")()
+                )
+                st_mid = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_mid["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_mid[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "reassigned",
+                )
+            self.assertEqual(delivered_all, ["TASK-B"])
+            rt_mid = runtime_state.load_runtime_state(self.config)
+            self._assert_no_poll_errors(rt_mid)
+            self.assertEqual(
+                [w for w in rt_mid["workers"].values() if w.get("task_id") == "TASK-A"],
+                [],
+            )
+            self.assertEqual(rt_mid["queue"]["events"][ev_a]["status"], "pending")
+            self.assertEqual(
+                rt_mid["queue"]["events"][ev_a].get("last_wait_reason"),
+                "inconsistent_queue_intent_binding",
+            )
+
+            # Repair ONLY A's intent.metadata.logical_agent_id -> "codex" and replay.
+            rt_fix = runtime_state.load_runtime_state(self.config)
+            rt_fix["queue"]["events"][ev_a]["intent"]["metadata"]["logical_agent_id"] = "codex"
+            runtime_state.save_runtime_state(self.config, rt_fix)
+            self.assertEqual(
+                _make_cycle_runner(run_id_factory=lambda req: f"run-{req.task_id}-fix")(),
+                ["TASK-A"],
+            )
+            self.assertEqual(
+                _make_cycle_runner(run_id_factory=lambda req: f"run-{req.task_id}-noop")(),
+                [],
+            )
+            st_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                "materialized",
+            )
+            events = [
+                json.loads(line)
+                for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"],
+                ["TASK-B", "TASK-A"],
+            )
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "start"],
+                ["TASK-B", "TASK-A"],
+            )
+
+        with self.subTest(mode="clean_control_and_physical_slot_mapping"):
+            self.setUp()
+            ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+            # Configure physical slots codex1_1 -> codex and codex2_1 -> codex2.
+            self.config["agents"]["codex"]["worker_slots"] = ["codex1_1"]
+            self.config["agents"]["codex1_1"] = {
+                "id": "codex1_1",
+                "display_name": "Codex",
+                "provider": "codex1-1",
+                "adapter": "codex",
+                "dispatch_slot_for": "codex",
+                "slot_id": "codex1-1",
+            }
+            self.config["providers"]["codex1-1"] = {
+                "delivery_mode": "codex",
+                "account": "codex_account",
+            }
+            self.config["agents"]["codex2"]["worker_slots"] = ["codex2_1"]
+            self.config["agents"]["codex2_1"] = {
+                "id": "codex2_1",
+                "display_name": "Codex2",
+                "provider": "codex2-1",
+                "adapter": "codex",
+                "dispatch_slot_for": "codex2",
+                "slot_id": "codex2-1",
+            }
+            self.config["providers"]["codex2-1"] = {
+                "delivery_mode": "codex",
+                "account": "codex2_account",
+            }
+            rt_slot = runtime_state.load_runtime_state(self.config)
+            ev_a_intent = dict(rt_slot["queue"]["events"][ev_a]["intent"])
+            ev_a_intent["delivery_endpoint_id"] = "codex2_1"
+            st_slot = supervisor.load_status(self.config)
+            task_a = next(t for t in st_slot["tasks"] if t["id"] == "TASK-A")
+            bad_slot_ok, _ = supervisor._validate_queue_launch_binding(
+                record={**rt_slot["queue"]["events"][ev_a], "intent": ev_a_intent},
+                event=ev_a_intent,
+                event_id=ev_a,
+                task_id="TASK-A",
+                expected_task_generation=3,
+                canonical_status=st_slot,
+                task=task_a,
+                runtime_state=rt_slot,
+                config=self.config,
+            )
+            self.assertFalse(bad_slot_ok)
+            with self.assertRaises(ValueError):
+                supervisor.build_request(
+                    self.config,
+                    rt_slot["queue"]["events"][ev_a]["intent"],
+                    agent_id_override="codex2_1",
+                )
+
+            # Valid physical slot codex1_1 launches, materializes, and starts A alongside clean B.
+            rt_slot["delivery_health"] = healthy_delivery_health(self.config)
+            rt_slot["queue"]["events"][ev_a]["intent"]["delivery_endpoint_id"] = "codex1_1"
+            rt_slot["queue"]["events"][ev_a]["intent"]["metadata"]["dispatch_slot_id"] = "codex1_1"
+            rt_slot["queue"]["events"][_ev_b]["intent"]["delivery_endpoint_id"] = "codex2_1"
+            rt_slot["queue"]["events"][_ev_b]["intent"]["metadata"]["dispatch_slot_id"] = "codex2_1"
+            runtime_state.save_runtime_state(self.config, rt_slot)
+            delivered_slot = _make_cycle_runner(
+                run_id_factory=lambda req: f"slot-{req.task_id}-c1"
+            )()
+            self.assertEqual(set(delivered_slot), {"TASK-A", "TASK-B"})
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"slot-{req.task_id}-c2")(), [])
+            st_slot_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_slot_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_slot_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                "materialized",
+            )
+            rt_slot_end = runtime_state.load_runtime_state(self.config)
+            w_a = rt_slot_end["workers"]["slot-TASK-A-c1"]
+            self.assertEqual(w_a["agent_id"], "codex1_1")
+            self.assertEqual(w_a["logical_agent_id"], "codex")
+
+    def test_p1_gen3_replacement_actor_role_mismatch_across_launch_reread_and_batch_cas(
+        self,
+    ) -> None:
+        def _make_cycle_runner(*, run_id_factory=None, before_batch_main=None):
+            def _run() -> list[str]:
+                delivered: list[str] = []
+                stack, _d, _b = self._run_cycle_patches(run_id_factory=run_id_factory)
+                with stack, self._real_ai_status_bridge(before_batch_main=before_batch_main) as real_drain:
+                    fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                    orig_deliver = fake_adapter.deliver
+
+                    def _spy_deliver(req, _orig=orig_deliver):
+                        delivered.append(str(req.task_id))
+                        return _orig(req)
+
+                    with (
+                        mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                        mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                    ):
+                        supervisor.run_once(self.config, quiet=True, once=True)
+                return delivered
+
+            return _run
+
+        with self.subTest(mode="replacement_agent_mismatch_before_launch"):
+            self.setUp()
+            ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+            st_bad = supervisor.load_status(self.config)
+            st_bad[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["agent"] = "Codex2"
+            self._seed_canonical(st_bad)
+
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"c1-{req.task_id}")(), ["TASK-B"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"c2-{req.task_id}")(), [])
+            st_mid = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_mid["tasks"]},
+                {"TASK-A": "todo", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_mid[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                "reassigned",
+            )
+
+            # Repair replacement.agent -> Codex and replay.
+            st_fix = supervisor.load_status(self.config)
+            st_fix[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["agent"] = "Codex"
+            self._seed_canonical(st_fix)
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"c3-{req.task_id}")(), ["TASK-A"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"c4-{req.task_id}")(), [])
+            st_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                "materialized",
+            )
+
+        with self.subTest(mode="replacement_agent_mismatch_in_final_locked_reread"):
+            self.setUp()
+            ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+            race_done = {"done": False}
+            real_persist = supervisor._persist_runtime_phase_launch_intent
+
+            def _inject_agent_mismatch(config, scratch, **kwargs):
+                real_persist(config, scratch, **kwargs)
+                req = kwargs.get("request")
+                if not race_done["done"] and req is not None and req.task_id == "TASK-A":
+                    race_done["done"] = True
+                    st_race = supervisor.load_status(config)
+                    st_race[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["agent"] = "Codex2"
+                    self._seed_canonical(st_race)
+
+            with mock.patch.object(
+                supervisor,
+                "_persist_runtime_phase_launch_intent",
+                side_effect=_inject_agent_mismatch,
+            ):
+                delivered = _make_cycle_runner(run_id_factory=lambda req: f"r1-{req.task_id}")()
+            self.assertTrue(race_done["done"])
+            self.assertEqual(delivered, ["TASK-B"])
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"r2-{req.task_id}")(), [])
+            st_hold = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_hold["tasks"]},
+                {"TASK-A": "todo", "TASK-B": "in_progress"},
+            )
+            self.assertEqual(
+                st_hold[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                "reassigned",
+            )
+            rt_hold = runtime_state.load_runtime_state(self.config)
+            self.assertEqual([w for w in rt_hold["workers"].values() if w.get("task_id") == "TASK-A"], [])
+            self.assertEqual(rt_hold["queue"]["events"][ev_a]["status"], "pending")
+            self.assertEqual(
+                rt_hold["queue"]["events"][ev_a].get("last_wait_reason"),
+                "inconsistent_queue_intent_binding",
+            )
+
+            # Repair and replay.
+            st_fix = supervisor.load_status(self.config)
+            st_fix[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["agent"] = "Codex"
+            self._seed_canonical(st_fix)
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"r3-{req.task_id}")(), ["TASK-A"])
+            self.assertEqual(
+                {t["id"]: t["status"] for t in supervisor.load_status(self.config)["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+
+        with self.subTest(mode="replacement_agent_mismatch_before_batch_cas"):
+            self.setUp()
+            self._seed_gen3_todo_recovery_board()
+            mutated_before_cas = {"done": False}
+
+            def _mutate_before_cas(mutations):
+                if not mutated_before_cas["done"] and any(m.get("task_id") == "TASK-A" for m in mutations):
+                    mutated_before_cas["done"] = True
+                    st_cas = supervisor.load_status(self.config)
+                    st_cas[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["agent"] = "Codex2"
+                    self._seed_canonical(st_cas)
+
+            delivered_cas = _make_cycle_runner(
+                run_id_factory=lambda req: f"cas-{req.task_id}",
+                before_batch_main=_mutate_before_cas,
+            )()
+            self.assertTrue(mutated_before_cas["done"])
+            self.assertEqual(set(delivered_cas), {"TASK-A", "TASK-B"})
+            # Next cycle while replacement.agent is still Codex2 must NOT start A.
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"cas2-{req.task_id}")(), [])
+            st_cas_hold = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_cas_hold["tasks"]},
+                {"TASK-A": "todo", "TASK-B": "in_progress"},
+            )
+            # Repair replacement.agent -> Codex; reconcile_pending_dispatched_task_starts commits A's start once.
+            st_cas_fix = supervisor.load_status(self.config)
+            st_cas_fix[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["agent"] = "Codex"
+            self._seed_canonical(st_cas_fix)
+            self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"cas3-{req.task_id}")(), [])
+            st_cas_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_cas_end["tasks"]},
+                {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+            )
+            events = [
+                json.loads(line)
+                for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [e.get("task_id") for e in events if e.get("type") == "start"],
+                ["TASK-B", "TASK-A"],
+            )
+
+        with self.subTest(mode="role_mismatch_rejected"):
+            for role_field in ("replacement_role", "recovery_role"):
+                self.setUp()
+                self._seed_gen3_todo_recovery_board()
+                st_role = supervisor.load_status(self.config)
+                if role_field == "replacement_role":
+                    st_role[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["role"] = "reviewer"
+                else:
+                    st_role[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["recovery_role"] = "reviewer"
+                self._seed_canonical(st_role)
+
+                self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"role1-{req.task_id}")(), ["TASK-B"])
+                st_role_mid = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_role_mid["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_role_mid[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "reassigned",
+                )
+                # Repair role -> owner; A launches, materializes, and starts once.
+                st_role_fix = supervisor.load_status(self.config)
+                st_role_fix[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["recovery_role"] = "owner"
+                st_role_fix[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["role"] = "owner"
+                self._seed_canonical(st_role_fix)
+                self.assertEqual(_make_cycle_runner(run_id_factory=lambda req: f"role2-{req.task_id}")(), ["TASK-A"])
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in supervisor.load_status(self.config)["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                )
+
+        with self.subTest(mode="historical_receipt_and_legitimate_successor_preserved"):
+            self.setUp()
+            self._seed_gen3_todo_recovery_board()
+            # First materialize and start TASK-A (Codex) and TASK-B (Codex2) cleanly.
+            self.assertEqual(
+                set(_make_cycle_runner(run_id_factory=lambda req: f"succ-{req.task_id}-1")()),
+                {"TASK-A", "TASK-B"},
+            )
+            # Mark TASK-A worker completed and transition TASK-A to review (reviewer Codex2).
+            rt_s = runtime_state.load_runtime_state(self.config)
+            w_a = rt_s["workers"]["succ-TASK-A-1"]
+            w_a["status"] = "completed"
+            self._mark_worker_exited(w_a)
+            supervisor.finalize_queue_event_record(self.config, rt_s, w_a, "completed")
+            runtime_state.save_runtime_state(self.config, rt_s)
+            st_s = supervisor.load_status(self.config)
+            for item in st_s["tasks"]:
+                if item["id"] == "TASK-A":
+                    item["status"] = "review"
+                    item["review_pr"] = 999
+                    item["review_head_sha"] = "b" * 40
+                    item["review_file"] = "docs/deployment/evidence/TASK-A/evidence.json"
+                    item["delivery_binding"] = {
+                        "kind": "pull_request",
+                        "pr": 999,
+                        "head_sha": "b" * 40,
+                        "head_branch": "task/TASK-A",
+                        "base": "dev",
+                        "base_sha": "0" * 40,
+                        "required_merge_method": "MERGE",
+                        "evidence_manifest": {
+                            "path": "docs/deployment/evidence/TASK-A/evidence.json",
+                            "blob_sha": "a" * 40,
+                        },
+                    }
+            st_s.setdefault("handoffs", []).append(
+                {
+                    "task_id": "TASK-A",
+                    "from": "Codex",
+                    "to": "Codex2",
+                    "message": "Ready for g3 independent review",
+                    "status": "pending",
+                    "created_at": "2026-12-13T00:15:00Z",
+                }
+            )
+            # Add a third task TASK-C at generation 4 with a historical gen-3 materialized pointer
+            # whose historical owner was Codex2, while current owner is Codex.
+            task_c = task_fixture("TASK-C", status="todo", owner="Codex", reviewer="Codex2")
+            task_c["generation"] = 4
+            task_c[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+                "receipt_id": "rcpt-hist-c",
+                "status": "materialized",
+                "task_generation": 2,
+                "fence_generation": 2,
+                "replacement_generation": 3,
+                "target_agent": "Codex2",
+            }
+            st_s["tasks"].append(task_c)
+            self._seed_canonical(st_s)
+            delivered_succ = _make_cycle_runner(run_id_factory=lambda req: f"succ-{req.task_id}-2")()
+            self.assertEqual(set(delivered_succ), {"TASK-A", "TASK-C"})
+            st_s_end = supervisor.load_status(self.config)
+            self.assertEqual(
+                {t["id"]: t["status"] for t in st_s_end["tasks"]},
+                {"TASK-A": "review", "TASK-B": "in_progress", "TASK-C": "in_progress"},
+            )
+
+    def test_p1_gen3_worker_actor_or_queue_target_mutated_before_materialization(
+        self,
+    ) -> None:
+        def _run_one_cycle(*, run_id_factory=None) -> list[str]:
+            delivered: list[str] = []
+            stack, _d, _b = self._run_cycle_patches(run_id_factory=run_id_factory)
+            with stack, self._real_ai_status_bridge() as real_drain:
+                fake_adapter = supervisor.build_adapter("codex", config=self.config)
+                orig_deliver = fake_adapter.deliver
+
+                def _spy_deliver(req, _orig=orig_deliver):
+                    delivered.append(str(req.task_id))
+                    return _orig(req)
+
+                with (
+                    mock.patch.object(fake_adapter, "deliver", side_effect=_spy_deliver),
+                    mock.patch.object(supervisor, "sync_status_pipeline", side_effect=real_drain),
+                ):
+                    supervisor.run_once(self.config, quiet=True, once=True)
+            return delivered
+
+        for mode in (
+            "worker_logical_agent_id_mutated_before_materialization",
+            "queue_target_mutated_before_materialization",
+        ):
+            with self.subTest(mode=mode):
+                self.setUp()
+                ev_a, _ev_b = self._seed_gen3_todo_recovery_board()
+                mutated = {"done": False, "run_a": None}
+                orig_commit = supervisor._commit_worker_recovery_materializations
+
+                def _raced_commit(config, materializations, **kwargs):
+                    item_a = next((m for m in materializations if m.task_id == "TASK-A"), None)
+                    if not mutated["done"] and item_a is not None:
+                        mutated["done"] = True
+                        mutated["run_a"] = item_a.worker_run_id
+                        with supervisor.runtime_state_lock(config):
+                            disk_rt = runtime_state.load_runtime_state(config)
+                            if mode == "worker_logical_agent_id_mutated_before_materialization":
+                                disk_rt["workers"][item_a.worker_run_id]["logical_agent_id"] = "codex2"
+                            else:
+                                q_intent = disk_rt["queue"]["events"][ev_a]["intent"]
+                                q_intent["target_agent"] = "Codex2"
+                                q_intent["target_display_name"] = "Codex2"
+                            runtime_state.save_runtime_state(config, disk_rt)
+                    return orig_commit(config, materializations, **kwargs)
+
+                with mock.patch.object(
+                    supervisor,
+                    "_commit_worker_recovery_materializations",
+                    side_effect=_raced_commit,
+                ):
+                    delivered_1 = _run_one_cycle(run_id_factory=lambda req: f"mat-{req.task_id}-1")
+
+                self.assertTrue(mutated["done"])
+                self.assertEqual(set(delivered_1), {"TASK-A", "TASK-B"})
+                st_1 = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_1["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "reassigned",
+                )
+                self.assertEqual(
+                    st_1[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-B"]["status"],
+                    "materialized",
+                )
+
+                # Cycle 2 while broken: A stays todo + reassigned, 0 duplicate deliveries.
+                self.assertEqual(_run_one_cycle(run_id_factory=lambda req: f"mat-{req.task_id}-2"), [])
+                st_2 = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_2["tasks"]},
+                    {"TASK-A": "todo", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_2[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "reassigned",
+                )
+
+                # Repair runtime actor/target -> next cycle backfills materialization and starts A once.
+                rt_rep = runtime_state.load_runtime_state(self.config)
+                if mode == "worker_logical_agent_id_mutated_before_materialization":
+                    rt_rep["workers"][mutated["run_a"]]["logical_agent_id"] = "codex"
+                else:
+                    q_intent_rep = rt_rep["queue"]["events"][ev_a]["intent"]
+                    q_intent_rep["target_agent"] = "Codex"
+                    q_intent_rep["target_display_name"] = "Codex"
+                runtime_state.save_runtime_state(self.config, rt_rep)
+
+                self.assertEqual(_run_one_cycle(run_id_factory=lambda req: f"mat-{req.task_id}-3"), [])
+                self.assertEqual(_run_one_cycle(run_id_factory=lambda req: f"mat-{req.task_id}-4"), [])
+                st_end = supervisor.load_status(self.config)
+                self.assertEqual(
+                    {t["id"]: t["status"] for t in st_end["tasks"]},
+                    {"TASK-A": "in_progress", "TASK-B": "in_progress"},
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["status"],
+                    "materialized",
+                )
+                self.assertEqual(
+                    st_end[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-A"]["replacement"]["worker_run_id"],
+                    mutated["run_a"],
+                )
+                events = [
+                    json.loads(line)
+                    for line in self.log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(
+                    [e.get("task_id") for e in events if e.get("type") == "worker_lost_lease_recovery_materialized"],
+                    ["TASK-B", "TASK-A"],
+                )
+                self.assertEqual(
+                    [e.get("task_id") for e in events if e.get("type") == "start"],
+                    ["TASK-B", "TASK-A"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
