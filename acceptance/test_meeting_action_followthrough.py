@@ -939,6 +939,81 @@ def test_named_ticket_missing_revision_or_checksum_fails_closed_and_probe_report
     assert not any("BFF:" in u for u in out["in_round_evidence"]["unavailable"])
 
 
+@pytest.mark.parametrize("arrived", [True, False, 1.0, 2.0, "1", 0, 3, -1, None, [1]])
+def test_in_round_abnormal_round_stamp_never_counts(arrived):
+    item = {**REQ, "received_after_round": arrived}
+    for r in (_named(_named_meeting([item], ["research:req"])),
+              _in_round(_bff_meeting(case_file_items=[item]))):
+        assert r["verdict"] == "pending" and r["in_round_item_ids"] == []
+        assert r.get("named_ticket", {}).get("status") != "used"
+
+
+@pytest.mark.parametrize("arrived", [1, 2])
+def test_named_ticket_integer_round_one_or_two_still_passes(arrived):
+    r = _named(_named_meeting([{**REQ, "received_after_round": arrived}], ["research:req"]))
+    assert r["passed"] and r["named_ticket"]["status"] == "used"
+
+
+@pytest.mark.parametrize("identity", [{}, {"item_id": None}, {"item_id": ""}, {"item_id": "  "}, {"item_id": 7}])
+def test_in_round_item_without_identity_cannot_pass_through_citation(identity):
+    item = {**{k: v for k, v in REQ.items() if k != "item_id"}, **identity}
+    cited = str(identity.get("item_id"))
+    meeting = _named_meeting([REQ], [cited, "research:req"])
+    meeting.update(new_evidence=[item], evidence_cutoff={"item_ids": [cited]})
+    for r in (_named(meeting), _in_round(_bff_meeting(case_file_items=[item]))):
+        assert r["verdict"] == "violation" and r["failed"] == ["in_round_item_identity_missing"]
+        assert r["in_round_item_ids"] == []
+        assert r.get("named_ticket", {}).get("status") != "used"
+
+
+@pytest.mark.parametrize("change", [
+    {"ticket_id": "rt-other"}, {"revision": 2}, {"revision": True}, {"revision": 1.0}, {"checksum": "c9"},
+    {"artifact_id": "a2"}, {"source_id": "s2"}, {"excerpt": "PRIVATE-BODY"},
+])
+@pytest.mark.parametrize("where", ["replay", "reversed", "case_file", "preloaded"])
+def test_same_item_id_with_conflicting_version_never_proves_named_use(change, where):
+    other = {**REQ, **change}
+    if where == "preloaded":
+        other.pop("received_after_round")
+    if where in {"replay", "reversed"}:
+        meeting = _named_meeting([REQ, other] if where == "replay" else [other, REQ], ["research:req"])
+    else:
+        meeting = _named_meeting([REQ], ["research:req"], case_file_items=[other])
+    r = _named(meeting, revision=1, checksum="c1")
+    assert r["verdict"] == "violation" and r["failed"] == ["in_round_item_identity_conflict"]
+    assert not r["passed"] and not r["named_ticket"]["passed"]
+    assert "PRIVATE-BODY" not in json.dumps(r)
+
+
+def test_exact_replay_and_case_file_copy_stay_legal_and_distinct_tickets_keep_their_own_ids():
+    later = {**REQ, "received_after_round": 2, "recorded_at": "2026-12-03T00:00:00Z"}
+    r = _named(_named_meeting([REQ, later], ["research:req"], case_file_items=[dict(REQ), {"item_id": "base"}]),
+               revision=1, checksum="c1")
+    assert r["passed"] and r["in_round_item_ids"] == ["research:req"]
+    r = _named(_named_meeting([REQ, OTHER], ["research:req", "research:other"]))
+    assert r["passed"] and r["named_ticket"]["cited_item_ids"] == ["research:req"]
+
+
+def test_formal_probe_rejects_conflicting_versions_without_printing_bodies(monkeypatch, capsys):
+    items = [{**REQ, "excerpt": "PRIVATE-BODY-A"}, {**REQ, "excerpt": "PRIVATE-BODY-B", "checksum": "c9"}]
+    meeting = _bff_meeting(case_file_items=items)
+    for key, value in {"M1": "mtg-1", "TENANT": SCOPE[0], "TYPE": SCOPE[1], "SUBJECT": SCOPE[2],
+                       "INROUND": "mtg-x", "INROUND_TICKET": "rt-req"}.items():
+        monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_" + key, value)
+    for role in ("VIEWER", "OPERATOR"):
+        monkeypatch.setenv(f"ACCEPTANCE_{role}_CLIENT_ID", "id")
+        monkeypatch.setenv(f"ACCEPTANCE_{role}_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "http://127.0.0.1:8080")
+    monkeypatch.setattr(probe, "_request",
+                        lambda req: {"access_token": "tok"} if req.get_method() == "POST" else {"data": meeting})
+    monkeypatch.setattr(probe, "observe",
+                        lambda *a, **k: {"passed": True, "pending": False, "failed": [], "unavailable": []})
+    assert probe.main() == 1
+    out = capsys.readouterr().out
+    assert "in_round_evidence:in_round_item_identity_conflict" in json.loads(out)["failed"]
+    assert "PRIVATE-BODY" not in out
+
+
 def return_source_chain():
     data = returned_chain()
     row = data[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
