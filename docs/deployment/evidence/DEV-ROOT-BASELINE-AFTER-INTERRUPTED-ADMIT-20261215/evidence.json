@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-ROOT-BASELINE-AFTER-INTERRUPTED-ADMIT-20261215",
+  "problem_register_class": "RC1 WP1.6",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": [
+    ".github/workflows/nonprod-deploy.yml",
+    "scripts/test_dev_environment_lease_deploy_contract.py",
+    "docs/deployment/evidence/DEV-ROOT-BASELINE-AFTER-INTERRUPTED-ADMIT-20261215/evidence.json"
+  ],
+  "incident_replay": {
+    "root_run_id": 49496560748,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/49496560748",
+    "deploy_attempt": 1,
+    "deploy_job": "success",
+    "switch_step": "success",
+    "admit_job": "cancelled",
+    "admit_steps": 0,
+    "artifact": "pantheon-dev-release-admission-49496560748-1",
+    "artifact_id": 16859407322,
+    "zip_sha256": "ace9a8d03de2b72181d0c69f0ac4d50093214ab120b98460c509afbc69b2c87b",
+    "method": "Read the run, jobs with filter=all, admission metadata and original ZIP via gh api. Replay these responses with _run_rollback_baseline_step using local FE and BFF HTTP fixtures from the incident and the test ancestry shim. Verify both backend SHAs separately with git merge-base --is-ancestor against origin/dev.",
+    "step_exit": 0,
+    "outputs": {
+      "sha": "5ce9db8c8cae619e6ef21e83af9f1f5947b89ad9",
+      "manifest_backend_sha": "7d28c554c789f58a5c3ae0c5f5a6697f80d3c837",
+      "frontend_sha": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+    }
+  },
+  "rule": {
+    "selection": "Inspect the latest 30 completed dev workflow_dispatch Roots in descending run ID order, excluding the current run. Stop at the first non-skipped backend switch. Require the latest such step in that run and its deploy job to succeed. Reject incomplete job history above the 100-job bound.",
+    "proof": "Use the deploy job run_attempt for the sealed admission. Match candidate_backend_sha to the served BFF on Pantheon dev and both previous_fe_manifest_backend_sha and previous_frontend_sha to the current FE manifest. Any non-skipped compensation across Admit attempts rejects drift. No controller outcome or Admit success is required.",
+    "bounds": "16 MiB ZIP and 2 MiB rollback-baseline.json. Missing, expired, ambiguous, malformed or mismatched evidence fails closed.",
+    "deployed_not_accepted_regression": "The test uses Root 48203338889's three identities with the current admission format and skipped compensation. Its historical artifact 16237318837 predates previous_fe_manifest_backend_sha. A separate negative test confirms previous_backend_sha alone cannot establish the FE manifest backend."
+  },
+  "reader_audit": {
+    "search": "git grep -nE 'baseline_source|deployed_not_accepted_run_id|rollback-baseline[.]json' on Pantheon dev and the task tree",
+    "workflow": "deploy-dev.rollback_baseline reads the shell variables to log the matched Root and serialize rollback-baseline.json. The DRIFT_PY reader checks schema and three SHAs only. No runtime reader consumes the two diagnostic JSON fields.",
+    "renames": {
+      "deployed_not_accepted_run_id": "backend_switch_run_id, null for a matched pair or unavailable BFF",
+      "baseline_source": "Keep the field and existing non-drift values. Replace +served_bff_after_deployed_not_accepted with +served_bff_after_backend_switch."
+    },
+    "test_readers_in_scripts/test_dev_environment_lease_deploy_contract.py": [
+      "test_rollback_baseline_uses_the_accepted_frontend_pair_manifest checks the workflow text",
+      "test_rollback_baseline_step_agree_matches_existing_behavior_without_api_calls checks both JSON diagnostics",
+      "_assert_drift_accepted checks both diagnostics for interrupted, absent, retried and deployed_not_accepted Admit cases, replacing the former direct assertions in test_rollback_baseline_step_accepts_served_bff_after_deployed_not_accepted_root"
+    ],
+    "other_hits": "Historical evidence contains snapshots. Reconciliation drift and evolution use unrelated baseline_source fields.",
+    "output_consumers": "deploy-dev.previous_backend_sha remains the served BFF for capture, restore and verification. coordinate-dev-release.frontend_release passes previous_fe_manifest_backend_sha as --predecessor-bff-sha. previous_frontend_sha remains the served FE commit."
+  },
+  "runtime": "No hosted changes, Root dispatch or rerun, lease changes, workflow inputs, schedules or new writers. The existing admission upload retains its 30-day policy.",
+  "verification": [
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py scripts/test_cross_repo_release_controller.py scripts/test_nonprod_deploy_pair_contract_precheck.py scripts/test_agora_compat_manifest.py --tb=short",
+      "result": "440 passed",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "delivery_checks": {
+    "branch_ci": "Verify Branch CI on the PR head and again on the merge commit.",
+    "merged": "Requires the approved PR to merge to dev.",
+    "deployed": "Requires the next Root dispatched from dev containing the merge to pass Capture exact hosted FE and BFF rollback baseline.",
+    "accepted": "Record that Root ID and verify its FE switch makes /deployment.json bffCommit equal /bff/version source_commit_sha. The incident replay supplies no hosted acceptance."
+  },
+  "residual_findings_outside_scope": [
+    "The existing Admit-only rerun uses its new attempt number for the prior admission upload. The task excludes changes to that download. This change only resolves the upload attempt for the next Root's baseline."
+  ]
+}

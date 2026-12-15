@@ -82,11 +82,78 @@ class StoreRules(unittest.TestCase):
                                            at="2026-12-04T01:00:30Z"))
         self.assertEqual(self.book()["revision"], 6)
 
-    def test_other_account_is_not_held_back_by_a_higher_revision(self):
-        current = {"ledger_book": {"revision": 99, "binding_id": "other", "account_facts": facts(99, binding_lineage=("other",))}}
-        rs._store_ledger_book(current, facts(3, binding_lineage=("rb",)), event_time="2026-12-04T01:00:00Z",
-                              binding_id="rb")
-        self.assertEqual(current["ledger_book"]["revision"], 3)
+    def test_other_account_or_unproven_binding_neither_replaces_nor_supersedes(self):
+        self.store.project_event(heartbeat(facts(99)))
+        original = copy.deepcopy(self.book())
+        account = paper_account_identity(IDENTITY)
+        for rev, lineage, pool in ((3, ("other",), "pool"), (100, ("other",), "pool"),
+                                   (100, None, "pool"), (100, ("rb", "other"), "wrong")):
+            with self.subTest(rev=rev, lineage=lineage, pool=pool):
+                incoming = {}
+                for target in (incoming, self.store._summaries[key_of(self.store)]):
+                    rs._store_ledger_book(target, facts(rev, binding_lineage=lineage),
+                                          event_time="2026-12-04T01:01:00Z", binding_id="other",
+                                          paper_account={**account, "capital_pool_id": pool})
+                self.assertEqual(self.book(), original)
+                self.assertFalse(rs._book_supersedes(incoming["ledger_book"], original))
+                # An independently started account still stores its own revision.
+                self.assertEqual(incoming["ledger_book"]["revision"], rev)
+
+    def test_revision_refusal_and_replay_survive_delta_and_full_reload(self):
+        def send(payload, second, revision, book_second, refused=False):
+            event = heartbeat(payload, n=second, at=f"2026-12-04T01:00:{second:02d}Z")
+            summary = self.store.project_event(event)
+            book = self.book()
+            self.assertEqual((book["revision"], book["event_time"]),
+                             (revision, f"2026-12-04T01:00:{book_second:02d}Z"))
+            self.assertEqual(book["refusal"], {"code": REFUSED["unavailable_reason"],
+                                               "at": "2026-12-04T01:00:20Z"} if refused else None)
+            self.assertEqual(summary.get("positions_unavailable_reason"),
+                             REFUSED["unavailable_reason"] if refused else None)
+            self.assertEqual(summary["position_count"], None if refused else 1)
+            if self.store._delta_persist_count:
+                # Simulate a restart before compaction, then a graceful close.
+                self.assertTrue(self.store._delta_path.exists())
+                self.store._close_delta_fd()
+                self.store = RuntimeSummaryProjectionStore(self.path)
+                self.assertEqual(self.store.get("rt"), summary)
+            self.store.close()
+            self.store = RuntimeSummaryProjectionStore(self.path)
+            self.assertEqual(self.store.get("rt"), summary)
+
+        send(facts(10), 10, 10, 10)
+        send(REFUSED, 20, 10, 10, True)
+        send(facts(10), 10, 10, 10, True)
+        send(facts(9), 30, 10, 10, True)
+        send(facts(11), 15, 11, 15, True)
+        send(facts(11), 15, 11, 15, True)
+        send(facts(11), 25, 11, 25)
+        send(facts(11), 15, 11, 25)
+        send(facts(11), 25, 11, 25)
+
+    def test_later_same_or_higher_revision_clears_refusal_after_replay(self):
+        for rev in (10, 11):
+            store = RuntimeSummaryProjectionStore(None)
+            first = heartbeat(facts(10))
+            store.project_event(first)
+            store.project_event(heartbeat(REFUSED, n=2, at="2026-12-04T01:00:15Z"))
+            self.assertEqual(store.project_event(first)["positions_status"], "unavailable")
+            fresh = heartbeat(facts(rev), n=3, at="2026-12-04T01:00:30Z")
+            out = store.project_event(fresh)
+            self.assertEqual((out["position_count"], out["ledger_book"]["refusal"]), (1, None))
+            self.assertEqual(store.project_event(fresh)["ledger_book"], out["ledger_book"])
+
+    def test_row_limit_publication_has_a_revision_and_never_reads_as_flat(self):
+        from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
+        rows = [dict(ROW_2330, instrument_id=f"eq:{i}", symbol=f"{i}.TW", normalised_underlying=str(i))
+                for i in range(2100, 2301)]
+        limited = dict(ledger_book_from_state({**facts(), "instrument_positions": rows}), ledger_revision=11)
+        self.store.project_event(heartbeat(facts(10)))
+        for n, payload in enumerate((limited, facts(10, rows=())), 2):
+            out = self.store.project_event(heartbeat(payload, n=n, at=f"2026-12-04T01:00:0{n}Z"))
+            self.assertEqual((self.book()["revision"], self.book()["refusal"]), (11, None))
+            self.assertEqual((out["positions_status"], out["position_count"], out["positions_unavailable_reason"]),
+                             ("unavailable", None, "paper_account_position_row_limit"))
 
     def test_refusal_is_recorded_next_to_the_book_and_cleared_by_a_later_book(self):
         self.store.project_event(heartbeat(facts(5)))

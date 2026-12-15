@@ -250,13 +250,17 @@ class DetectWorkerFailureNativeLogFallbackTests(unittest.TestCase):
 
 
 class AntigravityAuthProbeNativeLogBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"PANTHEON_STATUS_ROOT": str(self.root)}))
+
     def test_empty_output_probe_reclassifies_as_quota_from_native_log(self) -> None:
         import subprocess
 
         import provider_permissions
 
         config = {"providers": {"antigravity": {"antigravity": {"cli": "agy"}}}}
-        token = Path(os.path.expanduser("~/x-token"))
+        token = self.root / "x-token"
         silent = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="", stderr="")
 
         def fake_run_command(command, **kwargs):
@@ -285,7 +289,7 @@ class AntigravityAuthProbeNativeLogBindingTests(unittest.TestCase):
         import provider_permissions
 
         config = {"providers": {"antigravity": {"antigravity": {"cli": "agy"}}}}
-        token = Path(os.path.expanduser("~/x-token"))
+        token = self.root / "x-token"
         silent = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="", stderr="")
 
         def fake_run_command(command, **kwargs):
@@ -311,7 +315,7 @@ class AntigravityAuthProbeNativeLogBindingTests(unittest.TestCase):
         import provider_permissions
 
         config = {"providers": {"antigravity": {"antigravity": {"cli": "agy"}}}}
-        token = Path(os.path.expanduser("~/x-token"))
+        token = self.root / "x-token"
         ok = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="OK\n", stderr="")
 
         def fake_run_command(command, **kwargs):
@@ -369,7 +373,7 @@ class AntigravityAuthProbeNativeLogBindingTests(unittest.TestCase):
         import provider_permissions
 
         config = {"providers": {"antigravity": {"antigravity": {"cli": "agy"}}}}
-        token = Path(os.path.expanduser("~/x-token"))
+        token = self.root / "x-token"
         ok = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="OK\n", stderr="")
         captured_path: dict[str, Path] = {}
 
@@ -389,6 +393,7 @@ class AntigravityAuthProbeNativeLogBindingTests(unittest.TestCase):
         ):
             provider_permissions._antigravity_auth_probe(config, "antigravity", "/usr/bin/agy")
 
+        self.assertIn(self.root, captured_path["value"].parents)
         self.assertFalse(captured_path["value"].exists())
 
     def test_two_independent_provider_homes_bind_distinct_native_logs(self) -> None:
@@ -398,11 +403,11 @@ class AntigravityAuthProbeNativeLogBindingTests(unittest.TestCase):
 
         config = {
             "providers": {
-                "antigravity": {"antigravity": {"cli": "agy", "home": "/tmp/pantheon-test-agy-home-a"}},
-                "antigravity2": {"antigravity": {"cli": "agy", "home": "/tmp/pantheon-test-agy-home-b"}},
+                "antigravity": {"antigravity": {"cli": "agy", "home": str(self.root / "home-a")}},
+                "antigravity2": {"antigravity": {"cli": "agy", "home": str(self.root / "home-b")}},
             }
         }
-        token = Path(os.path.expanduser("~/x-token"))
+        token = self.root / "x-token"
         ok = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="OK\n", stderr="")
         seen_log_paths: list[str] = []
 

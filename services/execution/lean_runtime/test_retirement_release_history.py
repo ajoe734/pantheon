@@ -135,6 +135,7 @@ def test_multiple_cutovers_before_release_and_another_after_it(problem):
         worker.assert_not_called()
     else:
         assert result["exit_code"] == 0, result
+        assert "release_lineage_reason" not in result["decisions"][0]
         worker.assert_called_once_with("rt-qinghe", "rb-new")
         assert result["decisions"][0]["released_to_binding_id"] == "rb-new"
 
@@ -343,22 +344,16 @@ def test_cli_reads_release_signals_across_the_first_telemetry_batch(
         assert result["failures"] == failures, result
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_cli_fails_a_release_whose_signal_id_cannot_be_looked_up(monkeypatch, capsys, mixed):
-    """A recent event alone must not pass a release that the history read cannot cover."""
-    bindings, stores, runtime = _retirement_inputs(events=[_retained_order(reason_code="position_already_closed")])
-    records = stores["rb-old"].records
-    bad_did = "dec-invalid" if mixed else DID
-    if mixed:
-        for key, value in list(records.items()):
-            if key.startswith(DID):
-                records[bad_did + key[len(DID):]] = deepcopy(value)
-        records[psp.index_slot_id("rb-old", "2026-12-02", 1)] = {"decision_id": bad_did}
-        records[bad_did + psp.ENQUEUED_RECORD_SUFFIX]["decision_id"] = bad_did
-    records[bad_did + psp.PENDING_RECORD_SUFFIX]["decision_out"].update(signal_id=123, decision_id=bad_did)
-    stores["rb-new"].completed_ids.add(123)
-    bad_event = _retained_order(reason_code="position_already_closed", signal_id=123, decision_id=bad_did)
-    runtime["paper_state"]["recent_order_events"].append(dict(bad_event, event_id="bad-event"))
+def _copy_release(records, did, slot):
+    for key, value in list(records.items()):
+        if key.startswith(DID):
+            records[did + key[len(DID):]] = deepcopy(value)
+    records[psp.index_slot_id("rb-old", "2026-12-02", slot)] = {"decision_id": did}
+    records[did + psp.ENQUEUED_RECORD_SUFFIX]["decision_id"] = did
+    records[did + psp.PENDING_RECORD_SUFFIX]["decision_out"].update(signal_id="sig-" + did, decision_id=did)
+
+
+def _run_cli(monkeypatch, capsys, bindings, stores, runtime):
     scopes = []
 
     async def snapshot_signals(self, signal_ids):
@@ -379,7 +374,55 @@ def test_cli_fails_a_release_whose_signal_id_cannot_be_looked_up(monkeypatch, ca
     monkeypatch.setattr(psp, "fetch_eligible_paper_bindings", lambda *_, **__: bindings)
     monkeypatch.setattr(psp, "_retirement_runtime", lambda *_: runtime)
     monkeypatch.setattr(AsyncpgTelemetrySource, "snapshot_signals", snapshot_signals)
-    assert psp.retirement_acceptance_main() == 1
-    result = json.loads(capsys.readouterr().out)
+    status = psp.retirement_acceptance_main()
+    output = capsys.readouterr().out
+    assert "private-config" not in output
+    result = json.loads(output)
+    assert status == result["exit_code"]
+    return result, scopes
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cli_fails_a_release_whose_signal_id_cannot_be_looked_up(monkeypatch, capsys, mixed):
+    """A recent event alone must not pass a release that the history read cannot cover."""
+    bindings, stores, runtime = _retirement_inputs(events=[_retained_order(reason_code="position_already_closed")])
+    records = stores["rb-old"].records
+    bad_did = "dec-invalid" if mixed else DID
+    if mixed:
+        _copy_release(records, bad_did, 1)
+    records[bad_did + psp.PENDING_RECORD_SUFFIX]["decision_out"].update(signal_id=123, decision_id=bad_did)
+    stores["rb-new"].completed_ids.add(123)
+    bad_event = _retained_order(reason_code="position_already_closed", signal_id=123, decision_id=bad_did)
+    runtime["paper_state"]["recent_order_events"].append(dict(bad_event, event_id="bad-event"))
+    result, scopes = _run_cli(monkeypatch, capsys, bindings, stores, runtime)
+    assert result["exit_code"] == 1
     assert result["failures"] == ["invalid_signal_id:" + bad_did], result
     assert scopes == ([[SID]] if mixed else [])
+
+
+@pytest.mark.parametrize("missing_time", [False, True])
+def test_cli_lineage_failures_preserve_other_decisions_and_history_scope(monkeypatch, capsys, missing_time):
+    bindings, stores, runtime = _retirement_inputs(events=[_retained_order(reason_code="position_already_closed")])
+    records = stores["rb-old"].records
+    for slot, did in enumerate(("origin", "snapshot", "malformed"), 1):
+        _copy_release(records, did, slot)
+    records["origin" + psp.ENQUEUED_RECORD_SUFFIX]["decision_origin"] = {"binding_id": "private-config"}
+    records["snapshot" + psp.SETTLEMENT_RECORD_SUFFIX]["release_binding"]["artifact_version"] = "private-config"
+    records["malformed" + psp.ENQUEUED_RECORD_SUFFIX]["released_at"] = "private-config"
+    if missing_time:
+        del records[DID + psp.ENQUEUED_RECORD_SUFFIX]["released_at"]
+
+    result, scopes = _run_cli(monkeypatch, capsys, bindings, stores, runtime)
+    assert result["exit_code"] == 1
+    assert scopes == [[SID]]
+    assert result["waiting"] == (["release_time_missing:" + DID] if missing_time else [])
+    assert result["failures"] == ["release_lineage:origin", "release_lineage:snapshot", "release_lineage:malformed"]
+    normal, *failed = result["decisions"]
+    assert normal["decision_id"] == DID and "release_lineage_reason" not in normal
+    if missing_time:
+        assert normal["observed_quantity"] == 0 and "no_trade_reason" not in normal
+    else:
+        assert normal["quantity"] == 0 and normal["no_trade_reason"] == "position_already_closed"
+    assert [(r["decision_id"], r["release_lineage_reason"]) for r in failed] == [
+        ("origin", "inconsistent_release_records"), ("snapshot", "snapshot_mismatch"), ("malformed", "invalid_format"),
+    ]

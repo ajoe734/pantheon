@@ -1,0 +1,240 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3",
+  "development_for": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "delivery": {
+    "base": "3c3b4ba5b0 (dev, after #8915 and #8923)",
+    "scope": [
+      "acceptance/probes/paper-parked-operator-pause",
+      "services/execution/lean_runtime/test_parked_pause_legacy_release.py",
+      "docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3/evidence.json"
+    ],
+    "not_changed": "Product writers, trade data, the retirement acceptance report and its thresholds, runtime, hosted state.",
+    "review": "Independent review by Codex and required CI on the PR head containing this manifest are pending at authoring."
+  },
+  "writer_contract": {
+    "before": "dbe3117e1^ settle_pending_intraday wrote the #intraday-enqueued marker as exactly {decision_id, enqueued, released_to_binding_id}. No release clock, no decision_origin. Settlement records carry no settled_at.",
+    "after": "dbe3117e1 (author time 2026-12-02T23:11:46Z) added released_at=now_iso and decision_origin (may be null) to every marker. The probe's _outcome_times read marker['released_at'] unconditionally, so an old marker raised KeyError and check() reported invalid_outcome_evidence.",
+    "reads": "retirement_acceptance_report already treats a missing released_at as waiting release_time_missing (released=None). The probe now mirrors that: unknown release time waits instead of failing, and is never dated from the target bar or price_observed_at."
+  },
+  "reproduction": {
+    "method": "Real producer replay (world + tick) with the marker reduced to the old three-field shape, run through probe.check.",
+    "before": "Both standalone and replacement shapes returned exit_code 1 with invalid_outcome_evidence. New suite against the unchanged probe: 42 failed, 9 passed.",
+    "after": "Old marker with the destination closed no later than the clock start and no pause reaching its release window: exit 77, empty decisions, legacy ['pre_r2_release:<id>']. Without that era proof: waiting release_time_missing. A pause that partly reaches the window: waiting release_pause_unproven."
+  },
+  "design": {
+    "single_path": "One classification branch for the old marker key set. Current-shape markers (any extra key, including decision_origin null) keep the release-clock path, so a deleted or malformed released_at still fails and test_early_price_is_not_proof_of_early_release keeps its assertion.",
+    "era_proof": "The release went to a destination that was current, so the destination binding's own retired_at (runtime-manager record) is an exclusive upper bound on the release. retired_at <= 2026-12-02T23:11:46Z proves the old writer. Destination still current or closed later: waiting, never legacy. A recorded settled_at selects the destination current at that time, and every cutover on the chain bounds the release from below.",
+    "ownership": "Both settled paths (old and current marker) require the pending record and decision_out to carry the indexed decision_id and source binding_id, any recorded metadata decision_id or binding_id to agree, and the settlement to repeat them, plan and decision_out are identical, target day matches, no expired_at, fill clock consistent (target <= observed <= upper bound, settled_at when present), marker destination equals the walked destination, every edge is forward lineage with the parent id, replacement snapshot and retirement match through _destination_at. Every settled row, old, current or without a marker, shares one check: plan.target_day matches any settlement target_day, the target start is that day's session open, plan.decision_time equals the signal timestamp, is not after the target open and is not before the source binding took effect, and the price was not observed before the target session closed (the writer's bar availability rule). The source binding proves decision ownership: decision_out must carry its tenant_id, runtime_id and capital_pool_id (the parked writer always stamped all three), and no metadata copy of those or of persona_id may name another owner, even when pending and settlement agree with each other. The source binding also bounds the identity the writer copied from it: strategy_id, artifact_id and artifact_version must be proven by the source and stamped identically; persona_capital_binding_id must match when the source names one; artifact_registry_id, a pinned artifact_checksum, sponsor_persona_id and the paper environment may not be contradicted. decision_out.metadata must be an object, and a non-object decision_out fails its own row.",
+    "pause_checks": "settled_at inside a recorded pause fails settled_while_paused. Half-open pauses whose union covers the whole possible window [latest of the verified decision clock, binding records and any settled_at; upper bound] fails paused_enqueued. Partial overlap waits. Older pre-R2 pause history is not recorded, so legacy rows stay out of the pass count and legacy-only or waiting samples return 77.",
+    "contradictions": "A settled row carrying expired_at, reason, hold_reason or operator_pause_window fails invalid_outcome_evidence before any legacy or waiting verdict, for old, current and absent markers. On the legacy chain, each intermediate binding must not retire before it took effect or before the previous cutover.",
+    "settlement_consistency": "Every settlement record must repeat the pending record except status and fill. A fill must also carry the signal's symbol, the delayed_simulated mode and is_live_fill_evidence false; its direction must equal the signal's unless an expression closing leg (reason_code close_leg) rewrote it. For a closing leg the original direction is only checked between pending and settlement. A settled row must have a fill, and any fill must have exactly the writer's six keys, a finite positive numeric price and a null execution_latency_claim. The parked record itself must still be pending_settlement with a null fill, as the writer stored it; any other value fails that row, whether or not it has a settlement.",
+    "marker_checks": "Both marker shapes need a non-negative integer enqueued. Only the whole three-key old shape may omit decision_origin; every other marker must carry the released_at and decision_origin keys, and a recorded origin must carry the artifact_checksum and retired_at keys, even where the value is null. The parked record and every settlement must carry the fill key. A recorded origin must match the source binding's artifact_id and artifact_version and the frozen decision's artifact_checksum. A self-release origin must carry retired_at null, because only an active source releases to itself. Any non-null origin, including an empty object, is checked in full; only null means no origin. A self-release settlement may carry none of the writer's retirement context keys, whatever their value.",
+    "row_boundary": "One handler around each decision reports invalid_outcome_evidence for an unreadable record and keeps the other rows. Index and binding read failures remain fatal.",
+    "hop_checks": "Old-marker and current settled receipts share the per-hop check in _destination_at. Each hop's child must be the parent's only forward publication naming that parent, carry no rollback_parent and match the source's tenant, persona, runtime and pool in both the record and its metadata (the producer's _retirement_scope). No intermediate binding may retire before it took effect or before the previous cutover. A contradiction fails only the rows that cross that hop. Expiry rows are unchanged.",
+    "post_resume_exclusion": "A row leaves the sample as ordinary post-resume trading only after plan.target_day is the Taipei date of its target start in the writer's YYYY-MM-DD form, the target start is that session's open, plan.decision_time equals the signal timestamp and is not after the open, any settlement repeats the pending record and target day, and a settled fill was observed no earlier than that session's close. A contradiction fails that row as invalid_outcome_evidence and keeps the others. The excluded path does not read the enqueue marker or the day index, so a row rewritten consistently across pending and settlement, including its target and fill clocks, is still read as post-resume."
+  },
+  "tests": {
+    "file": "services/execution/lean_runtime/test_parked_pause_legacy_release.py",
+    "covers": [
+      "old shape waits without era proof",
+      "legacy at and just after the clock boundary",
+      "price and target never date a release",
+      "current shape missing, null or malformed released_at and null decision_origin still fail",
+      "marker identity, ownership and forward-lineage contradictions",
+      "contradictory fill clocks and official open",
+      "settled_at in a pause",
+      "whole-window paused enqueue",
+      "partial, adjacent and outside pauses at both boundaries",
+      "mixed old and current markers, pass and fail",
+      "empty sample",
+      "settlement clock before the destination cutover, alone and beside a passing current row",
+      "two-hop cutover bounds",
+      "decision clock and source validity",
+      "adjacent pauses covering the window and a 1us gap",
+      "expiry evidence on a fill: old, current and absent marker, alone and beside a passing row",
+      "intermediate binding lifetime, with legal and zero-length controls",
+      "decision ownership contradicting the source binding, alone and beside a passing row",
+      "source tenant recorded only in binding metadata",
+      "decision clock as release lower bound, with a 1us gap control",
+      "decision strategy, artifact, capital-binding, sponsor and environment identity contradicting or missing against the source",
+      "source missing a stamped identity",
+      "pinned source checksum, matching and contradicting",
+      "non-object decision_out or metadata, alone and beside a passing row",
+      "settlement symbol, direction or mode differing from the parked decision",
+      "fill claiming a live mode or live evidence",
+      "direction rewrite allowed only for a closing leg",
+      "current marker origin artifact identity from the real writer",
+      "current marker enqueued and origin shape",
+      "unreadable row alone and beside a passing row",
+      "current rows whose copies agree on another decision, binding or owner",
+      "self-release origin claiming a retirement",
+      "rollback, scope-metadata, parent, kind and forked-parent contradictions on the hop, for old, current, absent and mixed receipts",
+      "a contradiction on a later hop fails only the row crossing it, for old and current receipts",
+      "current receipt lifetime contradiction on an intermediate hop",
+      "fill price missing, negative, zero, boolean, null, text or non-finite; latency claim or key set differing; settled without fill",
+      "target day, target open and decision clock contradictions on old, current, markerless and mixed rows, including unmodified current-writer rows",
+      "price observed 1us before the session close, with the at-close control",
+      "compact and ISO-week spellings of the target day on old, current, markerless and mixed rows",
+      "signal clock moved to the resume, in the signal only, in pending only and in every copy, on old-shape and real current-writer rows",
+      "genuine post-resume trades still excluded, settled and unsettled, at and after the resume",
+      "post-resume exclusion refused on contradictory plan, settlement or fill clocks",
+      "parked record status or fill changed, on old, current, markerless, mixed and real current-writer rows",
+      "empty-object origin on a self-release, with the real writer's null origin as control, alone and beside a passing row",
+      "retirement context keys with empty or false values on a self-release settlement",
+      "a dropped fill, released_at, decision_origin or origin key where null is legal, alone and beside a passing row"
+    ]
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_legacy_release.py",
+      "exit_code": 0,
+      "passed": 541
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q test_parked_pause_legacy_release.py test_parked_pause_history_probe.py test_paper_parked_operator_pause.py",
+      "exit_code": 0,
+      "passed": 635,
+      "note": "541 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "passed": 429,
+      "batches": "The suite exceeds one 580 s run: the collected node ids ran as 214 passed and 215 passed, both exit 0",
+      "warnings": "one existing Starlette TestClient deprecation"
+    },
+    {
+      "command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause",
+      "exit_code": 77,
+      "result": "expected configuration skip"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing read-only acceptance invocation; no schedule, writer, store read or permission added.",
+    "cap": "45 day indexes and 2000 decisions per binding, unchanged.",
+    "persistent_count": 0,
+    "persistent_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "No persistent data."
+  },
+  "handoff": {
+    "owning_task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+    "reattach": "After review and deploy of the probe, rerun probe:paper-parked-operator-pause through scripts/dev_acceptance_stage.py on paper-signal-producer.",
+    "seven_old_markers": "Evidence boundary: they are judged only by shape, destination retirement, ownership and recorded pauses. Each yields legacy, release_time_missing or release_pause_unproven in the redacted readback. A legacy-only result is 77, not acceptance. No hosted read was performed here, so which of the three each marker takes is unverified.",
+    "three_release_time_missing": "The retirement report's three release_time_missing waits are the same missing-clock condition under the unchanged retirement_acceptance_report. This task neither changes nor resolves them and creates no release time for them.",
+    "left_to_existing_retirement_evidence_task": "25 release_lineage, four runtime_outcome and the history query duration remain with the existing retirement evidence task. No change to their verdicts or runtime; no hosted access."
+  },
+  "residual_findings": [],
+  "review_round_1": {
+    "reviewed_head": "cf213565b4b3a0049309f212f546d2644435adf3",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "old rows were judged only at the latest possible release time, ignoring settled_at, hop cutovers and the decision clock",
+      "consecutive pauses covering the whole release window were reported as waiting"
+    ],
+    "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 9 failed, 58 passed."
+  },
+  "review_round_2": {
+    "reviewed_head": "2c3effd70ebac2bcf00b3db9f76c293ccfc10ed7",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "the old-marker branch bypassed the operator_paused check, so a fill carrying expiry evidence was listed legacy",
+      "intermediate bindings on the chain were not required to have a possible lifetime"
+    ],
+    "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 20 failed, 82 passed."
+  },
+  "previous_owner": "Claude2",
+  "review_round_3": {
+    "reviewed_head": "c3d1a7f3bb96502cb4564794e7c7a253d7c8371a",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "decision tenant_id, runtime_id and capital_pool_id were never checked against the source binding, so consistently rewritten copies were listed legacy",
+      "the verified decision clock was not a release lower bound, so a fully paused window waited instead of failing"
+    ],
+    "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 31 failed, 104 passed."
+  },
+  "review_round_4": {
+    "reviewed_head": "85aaf6ead21798ad304f064af3f510cb7085ad5a",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "decision strategy_id, persona_capital_binding_id, artifact_id and artifact_version contradicting the source binding were listed legacy",
+      "a non-object decision_out.metadata raised an uncaught AttributeError and aborted check"
+    ],
+    "resolution": "Both fixed in the probe, including a non-object decision_out. The new suite against the reviewed probe: 48 failed, 137 passed."
+  },
+  "review_round_5": {
+    "reviewed_head": "d037b72e13b25304f217ffc3ce2da705da720ce0",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "an old row whose settlement changed symbol, direction or settlement_mode was listed legacy",
+      "a current marker with a wrong origin artifact identity or a negative or boolean enqueued passed",
+      "a list decision_origin or an unparsable signal timestamp aborted check and lost the other rows"
+    ],
+    "resolution": "Fixed in the probe. The new suite against the reviewed probe: 59 failed, 191 passed."
+  },
+  "review_round_6": {
+    "reviewed_head": "0584ea17bb0ad632d599ec5d9c861c7216ad120c",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "current-marker rows whose pending and settlement copies agreed on another decision_id, binding_id or owner passed",
+      "a consistently rewritten metadata.decision_id was listed pre_r2_release",
+      "a self-release origin with a bad or earlier retired_at passed"
+    ],
+    "resolution": "Both settled paths now share one original-decision check and a self-release origin must carry retired_at null. The new suite against the reviewed probe: 33 failed, 250 passed."
+  },
+  "review_round_7": {
+    "reviewed_head": "bd2f82fcf61d1810f346814e7f873a4298c23617",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "a destination with rollback_parent or metadata tenant_id contradicting the record was listed legacy and passed beside a current row",
+      "a current receipt whose destination named another parent or a rollback kind passed"
+    ],
+    "resolution": "Both settled shapes now share one per-hop check. The new suite against the reviewed probe: 39 failed, 294 passed."
+  },
+  "review_round_8": {
+    "reviewed_head": "b2b86eda6627c98cf65cbed78574b2cd854409d7",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "fill.price was never verified, so a missing, negative, boolean or non-finite price was listed legacy",
+      "target day, decision clock and source validity were checked only for old markers, so contradictory current rows passed"
+    ],
+    "resolution": "Both settled shapes now share these checks. The new suite against the reviewed probe: 94 failed, 352 passed."
+  },
+  "review_round_9": {
+    "reviewed_head": "d232c1947d334c8c1292d6f69e1fb8309b50bfba",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "a row was dropped from the sample on pending.decision_out.timestamp alone, before plan or settlement comparison",
+      "date.fromisoformat accepted compact and ISO-week target days that settle() never matches, so old rows were listed legacy"
+    ],
+    "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 27 failed, 454 passed."
+  },
+  "review_round_10": {
+    "reviewed_head": "7f152d76a9ea5d7b386cb9ed809b0c835161be5b",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "a parked record with a changed status or fill was listed legacy or passed, because both are excluded from the comparison with the settlement",
+      "an empty-object decision_origin on a self-release passed because it was read as absent"
+    ],
+    "resolution": "Both fixed in the probe. Owner also closed the same empty-value gap for retirement context on a self-release settlement. The new suite against the reviewed probe: 36 failed, 481 passed."
+  },
+  "review_round_11": {
+    "reviewed_head": "c2dd6af944cd432f1708e17614d571e1cd5c7de4",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "a current marker missing decision_origin was read as an explicit null self-release and passed",
+      "a parked record missing fill passed on the current writer and was listed pre_r2_release on the old shape"
+    ],
+    "resolution": "Both reads now require the key. Owner also closed the same gap for fill on an expired settlement and artifact_checksum on a decision origin. The new suite against the reviewed probe: 14 failed, 527 passed. Verified on the branch after merging dev with #8932."
+  }
+}
