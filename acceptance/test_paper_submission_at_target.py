@@ -183,6 +183,37 @@ def test_buy_to_close_exhausted_short_is_not_a_same_direction_submission(batch):
     check(batch)
 
 
+def test_paired_simulated_fill_fails_even_without_a_separate_book(batch):
+    event = add_row(batch, 111, "paper_order_simulated", paired="signal_id")["payload"]
+    event["metrics"]["fill_quantity"] = 45
+    assert "paired_paper_order_simulated:event-111" in check(batch, "failed")["failed"]
+    del event["metrics"]
+    check(batch)
+
+
+def test_publisher_fill_chain_uses_pre_trade_target_and_each_events_position(batch, tmp_path, monkeypatch):
+    from services.execution.lean_runtime.test_paper_submission_no_trade_status import produce_case
+
+    _, emitted, _, _ = produce_case("fill", tmp_path, monkeypatch)
+    chain = [e for e in emitted if e["event_type"] in audit.TYPES]
+    assert [e["event_type"] for e in chain] == ["order_submitted", "order_accepted", "paper_fill_simulated"]
+    for seq, event in enumerate(chain, 91):
+        # Re-key the fixed publisher IDs to avoid colliding with the witness.
+        row = add_row(batch, seq, event["event_type"])
+        row["payload"] = event
+        event["event_id"] = event["correlation_envelope"]["event_id"] = row["event_id"]
+        meta = event["metadata"]
+        meta["persona_id"] = event["authority_refs"]["persona_id"] = audit.PERSONAS[0]
+        pos = add_position(batch, event, meta["submission_sizing_evidence"]["dated_price"])
+        pos["position_quantity_before"] = meta["position_quantity_before"]
+    check(batch, "passed")
+    del batch["positions"]["event-92"]
+    check(batch)
+    target = chain[0]["metadata"]["pre_trade_sizing"]["target_notional"]
+    batch["positions"]["event-91"]["other_same_direction_exposure"] = target
+    assert check(batch, "failed")["first"]["event_type"] == "order_submitted"
+
+
 def test_fifth_rejection_on_second_page_even_when_another_read_is_missing(batch):
     for seq in range(101, 105):
         reject(batch, seq)
