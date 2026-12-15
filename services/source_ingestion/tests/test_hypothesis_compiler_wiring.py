@@ -468,3 +468,40 @@ def test_compiler_need_reaches_persona_open_demand_for_the_same_tenant_and_marke
     assert (method, service, path, tenant) == ("POST", "research", "/api/research/persona-demands", "test")
     assert body["missing_datasets"] == ["tw_tdcc_holders"]
     assert result["act"]["receipts"][0]["reasons"] == ["data_needs_excluded:universe_unrecognized"]
+
+
+@pytest.mark.parametrize("universe", ["台股與US股票", "TW and CRYPTO_SPOT", "TW and US equities", "台股與美股"])
+def test_mixed_market_card_never_reaches_a_tw_persona_open_demand(tmp_path, monkeypatch, universe):
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, PoolAutonomyCycle
+    from services.persona.test_pool_autonomy_cycle import LOW, PERSONA, Ports, member, observe, pool
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler
+
+    _install_fake_client(monkeypatch, {"outcome": "needs_data", "dataset": "tw_tdcc_holders", "reason": "x"},
+                         "testable")
+    monkeypatch.setenv(ENABLED, "1")
+    _, config = _tick(tmp_path, monkeypatch)
+    store_path = config.seed_store_path.with_name("hypothesis_compiler.sqlite")
+    HypothesisCompiler(lambda card, cat: {"outcome": "needs_data", "dataset": "mixed_data", "reason": "x"},
+                       CompilerStore(store_path)).compile({**_card(), "universe": universe}, tenant_id="test")
+
+    sent = []
+    real = HttpPoolCyclePorts(
+        lambda method, service, path, tenant, body=None: sent.append(body) or {"demand_id": "rd-1", "created": True},
+        data_needs_loader=lambda persona: read_discovery_summary(
+            queue_path=config.job_queue_path, tenant_id=persona["tenant_id"], compiler_store_path=store_path))
+
+    class Wired(Ports):
+        def missing_datasets(self, persona, pool):
+            out = real.missing_datasets(persona, pool)
+            self.last_missing_reasons = real.last_missing_reasons
+            return out
+
+        def open_demand(self, persona, body):
+            return real.open_demand(persona, body)
+
+    persona = {**PERSONA, "tenant_id": "test", "market_scope": ["TW"], "required_data_sources": []}
+    result = PoolAutonomyCycle(Wired(), now=lambda: "2026-12-15T00:00:00Z").run(persona, observe(pool(), LOW), "pk1")
+    assert result["status"] == "completed", result
+    assert all("mixed_data" not in (body.get("missing_datasets") or []) for body in sent)
+    assert "data_needs_excluded:market_ambiguous" in result["act"]["receipts"][0]["reasons"]

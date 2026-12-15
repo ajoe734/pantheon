@@ -1676,6 +1676,18 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     ("TW stocks", {}, ("TW", "")),
     ("TW-listed mid caps", {}, ("TW", "")),
     ("twice weekly rebalanced", {}, ("", "universe_unrecognized")),
+    # CJK neighbours, underscore joins and lower-case equity nouns are the same names as the spaced forms
+    ("台股與US股票", {}, ("", "market_ambiguous")),
+    ("台股與美股", {}, ("", "market_ambiguous")),
+    ("TW and CRYPTO_SPOT", {}, ("", "market_ambiguous")),
+    ("台股與BTC", {}, ("", "market_ambiguous")),
+    ("TW", {"market": "TW"}, ("TW", "")),
+    ("us stocks", {"market": "TW"}, ("", "market_conflict")),
+    ("us stocks", {}, ("US", "")),
+    ("US_EQUITY", {}, ("US", "")),
+    ("非US股票", {}, ("", "market_ambiguous")),
+    ("台股與china曝險", {}, ("", "market_ambiguous")),
+    ("let us trade", {}, ("", "universe_unrecognized")),
 ])
 def test_attribute_market(universe, metadata, expected):
     assert hc.attribute_market({"universe": universe}, metadata) == expected

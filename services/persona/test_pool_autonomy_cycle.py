@@ -1733,6 +1733,15 @@ class _ClientError(RuntimeError):
         self.status_code, self.error_code = status_code, error_code
 
 
+@pytest.mark.parametrize("code", ["seed_store_unconfigured", "seed_store_credential_unconfigured"])
+def test_unconfigured_owner_read_keeps_its_own_safe_code(code):
+    exc = RuntimeError(code)
+    exc.error_code = code  # as persona/main.py _source_read_unconfigured builds it
+    ports = _need_ports(exc)
+    ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
+    assert ports.last_missing_reasons == [f"data_needs_unavailable:RuntimeError:{code}"]
+
+
 @pytest.mark.parametrize("status,code,reason", [
     (0, "SOURCE_UNREACHABLE", "data_needs_unavailable:_ClientError:SOURCE_UNREACHABLE"),
     (401, "AUTH_REQUIRED", "data_needs_unavailable:_ClientError:AUTH_REQUIRED:http_401"),

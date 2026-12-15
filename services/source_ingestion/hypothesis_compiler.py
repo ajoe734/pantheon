@@ -52,17 +52,24 @@ DATA_NEEDS_TABLE = "needs_data_demand"
 DATA_NEEDS_RETENTION_SECONDS = 30 * 86400
 DATA_NEEDS_ROW_CAP = 50_000
 MARKETS = ("CRYPTO", "TW", "US")
-# Whole-word market names a card may declare in its own ``universe``.
+# Market names a card may declare in its own ``universe``. A name is bounded by anything that is
+# not an ASCII letter or digit, so CJK neighbours and ``_`` (CRYPTO_SPOT) never hide or fake a match.
+_L = r"(?<![A-Za-z0-9])"
+_R = r"(?![A-Za-z0-9])"
 _UNIVERSE_MARKETS = {
-    "TW": re.compile(r"\b(?:taiwan|twse|tpex|taiex|tw_equity)\b|台股|臺股|台灣|臺灣|(?<![A-Za-z0-9_])tw(?![A-Za-z0-9_])", re.I),
-    "US": re.compile(r"\b(?:us_equity|nasdaq|nyse|united states|american)\b|(?-i:\bUS\b|\bU\.S\.)|美股|^us$", re.I),
-    "CRYPTO": re.compile(r"\b(?:crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)\b|加密貨幣", re.I),
+    "TW": re.compile(_L + r"(?:taiwan|twse|tpex|taiex|tw)" + _R + r"|台股|臺股|台灣|臺灣", re.I),
+    "US": re.compile(
+        _L + r"(?:us_equity|nasdaq|nyse|united states|american)" + _R
+        + r"|" + _L + r"(?-i:US|U\.S\.)" + _R
+        + r"|" + _L + r"us(?=[ _-](?:stocks?|equity|equities|shares|listed|market))"
+        + r"|美股|美國|^us$", re.I),
+    "CRYPTO": re.compile(_L + r"(?:crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)" + _R + r"|加密貨幣|加密幣", re.I),
 }
-_UNIVERSE_EXCLUSION_RE = re.compile(r"\b(?:excluding|except|non|ex)\b|以外|除外", re.I)
+_UNIVERSE_EXCLUSION_RE = re.compile(_L + r"(?:excluding|except|non|ex)" + _R + r"|以外|除外|排除|不含|不包含|(?<![A-Za-z])非", re.I)
 # A market named beside another one's exposure or revenue does not say what is traded.
 _UNIVERSE_INDIRECT_RE = re.compile(
-    r"\b(?:exposure|exposed|revenue|sales to|linked to|related to|tied to|china|chinese|hong kong|japan|japanese"
-    r"|korea|korean|europe|european|global|asia)\b|曝險|營收|中國|陸股|港股|日股|韓股", re.I)
+    _L + r"(?:exposure|exposed|revenue|sales to|linked to|related to|tied to|china|chinese|hong kong|japan|japanese"
+    r"|korea|korean|europe|european|global|asia)" + _R + r"|曝險|營收|中國|陸股|港股|日股|韓股", re.I)
 
 
 def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[str, Any]] = None) -> tuple[str, str]:

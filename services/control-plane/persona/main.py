@@ -246,6 +246,12 @@ async def persona_lifespan(app):
         from services.control_plane.cron.persona_cron_registrar import PersonaCronRegistrar
         from services.persona.pool_autonomy_cycle import governed_discovery_loader
 
+        def _source_read_unconfigured(code):
+            # Bounded code the cycle can report (data_needs_unavailable:RuntimeError:<code>); no message text.
+            exc = RuntimeError(code)
+            exc.error_code = code
+            return exc
+
         def _source_ingest_read(persona, read, **client_options):
             # Background-safe owner read: no request is in flight, so the persona's tenant and the
             # persona service's own admitted source-ingest credential are bound for this read only.
@@ -254,12 +260,12 @@ async def persona_lifespan(app):
             from services.service_token_file import configured_service_token
             client = SourceManagementClient(**client_options)
             if not client.configured:
-                raise RuntimeError("seed_store_unconfigured")
+                raise _source_read_unconfigured("seed_store_unconfigured")
             token = configured_service_token("PERSONA_SOURCE_INGEST_SERVICE_TOKEN") or configured_service_token(
                 "PERSONA_POOL_SOURCE_READ_TOKEN"
             )
             if not token:
-                raise RuntimeError("seed_store_credential_unconfigured")
+                raise _source_read_unconfigured("seed_store_credential_unconfigured")
             auth_mark = authorization.set("Bearer " + token)
             tenant_mark = selected_tenant.set(persona["tenant_id"])
             try:
