@@ -4,11 +4,11 @@
   "owner": "Claude",
   "reviewer": "Codex",
   "base_sha": "7d28c554c789f58a5c3ae0c5f5a6697f80d3c837",
-  "tested_source_sha": "15fd14030484f2fcb2a1cbc81462d97a59576302",
+  "tested_source_sha": "ac573209225ae991ac78a03a3090d248b65db09d",
   "source_blobs": {
     "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
-    "scripts/acceptance/evolution-research-owner-readback": "f5f08034957a32f35624de9f6232b6cb8214219a",
-    "scripts/test_evolution_research_owner_readback.py": "7a6e3c6b93d7fb0d28a35695d50a232c5d02a8de"
+    "scripts/acceptance/evolution-research-owner-readback": "2e16d0db8cff3e54f68696f7ac5e3a5b020c209e",
+    "scripts/test_evolution_research_owner_readback.py": "9f0ad74f41e7cde5981123c01ceb11e66e7e6a11"
   },
   "reused_unchanged_blobs": {
     "scripts/verify_evolution_owner_recount.py": "6b6776da001e200bdd6a1d73f709ea0c46c2de85",
@@ -38,16 +38,10 @@
   ],
   "validations": [
     {
-      "command": "pytest -q scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
-      "at": "9eb34077894a791b848711a377111a4bb9d74c89",
+      "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
+      "at": "ac573209225ae991ac78a03a3090d248b65db09d",
       "exit": 0,
-      "passed": 368
-    },
-    {
-      "command": "pytest -q scripts/test_evolution_research_owner_readback.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py",
-      "at": "after merging base_sha",
-      "exit": 0,
-      "passed": 170
+      "passed": 392
     }
   ],
   "runtime_budget": {
@@ -57,5 +51,12 @@
     "daily_growth": "Under 2 KB per scheduled run.",
     "retention_and_cleanup": "Existing 30 day artifact retention; the probe writes no file or database."
   },
-  "rejoin": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 keeps hosted evidence. After release, read this probe's row in the state verdict, check servedPair and probeRevision, and each item's status and counts. Experiments row opening, alpha card tracing, draft reload, isolated stimulus, human approval and the real research terminal run remain with the operator."
+  "rejoin": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 keeps hosted evidence. After release, read this probe's row in the state verdict, check servedPair and probeRevision, and each item's status and counts. Experiments row opening, alpha card tracing, draft reload, isolated stimulus, human approval and the real research terminal run remain with the operator.",
+  "review_corrections": {
+    "reviewed_head": "0f96c044548c13818e11d72e24bf491e054956e1",
+    "http_status": "Every read must answer HTTP 200; any other status leaves the items missing with http_<status>.",
+    "diagnostic_codes": "verify_http failures emit only a first segment from a fixed list (else 'other'); verify_snapshot failures emit the field location without row positions. Counts are integers only.",
+    "needs": "An incomplete item names the absent owner sources and the source of the read that did not complete.",
+    "test_isolation": "Verifier samples are built in a child process; the new test imports no other test module."
+  }
 }
