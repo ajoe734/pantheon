@@ -796,7 +796,7 @@ _BOOK_HISTORY_KEYS = frozenset({"fills", "ledger_fills", "dates", "returns", "re
 _DECISION_TELEMETRY = frozenset({
     "runtime_id", "tenant_id", "persona_capital_binding_id", "binding_id", "capital_pool_id",
     "deployment_stage", "state", "collected_at", "health_summary", "broker_status", "connectivity_status",
-    "pool_observations", "pool_risk_snapshots", "member_virtual_books", "drawdown", "drawdown_at",
+    "pool_observations", "member_virtual_books", "drawdown", "drawdown_at",
     "positions", "positions_source", "position_count", "ledger_book", "ledger_cash", "ledger_cash_as_of",
     "ledger_cash_fill_count", "ledger_fill_count", "last_fill", "fill_rate", "fill_rate_at", "fill_rate_details",
     "executed_trade_count", "total_trades", "avg_slippage_bps", "avg_slippage_bps_at", "initial_cash",

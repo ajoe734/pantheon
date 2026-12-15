@@ -5166,7 +5166,12 @@ def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     assert not {"fills", "dates", "returns", "return_series", "underlyings", "net_of_costs"} & summary.keys()
     telemetry = view["telemetry"][0]
     assert telemetry["member_virtual_books"] == []
-    for key in ("pool_risk_snapshots", "positions", "ledger_book", "last_fill", "fill_rate_details",
+    assert "pool_risk_snapshots" not in telemetry
+    assert view["telemetry_omitted_fields"].count("pool_risk_snapshots") == 1
+    assert view["pool_health"] == obs["pool_health"]
+    assert telemetry["pool_observations"] == {"observe_ref": "Observe.observations[-1:]"}
+    assert view["observations"][-1:] == obs["telemetry"][0]["pool_observations"]
+    for key in ("drawdown", "drawdown_at", "positions", "ledger_book", "last_fill", "fill_rate_details",
                 "instrument_counterfactuals"):
         assert telemetry[key] == obs["telemetry"][0][key]
     assert telemetry["quarter_equity_observations_elided"]["latest_valued"] == (
