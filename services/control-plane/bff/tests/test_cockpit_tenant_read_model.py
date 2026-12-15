@@ -6,6 +6,7 @@ telemetry rows), not on toy rows. No main imports.
 """
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -792,3 +793,30 @@ def test_stored_copies_keep_degraded_contributors_and_capital_reasons(calibrated
     again = get(client)  # the warm read serves the stored copy
     assert surfaces(again)["management_cockpit"]["degraded_contributors"] == contributors
     assert "reason" not in surfaces(again)["capital_snapshot"]
+
+
+def test_warm_stored_copy_keeps_capital_degraded_reasons(calibrated_control_room_client, monkeypatch):
+    """BFF-COCKPIT-PNL-TODAY-REASONS-20261215: the stored capital_snapshot copy keeps degraded_reasons, not only no reason."""
+    from services.control_plane.bff.pm12 import service as pm12_service
+
+    client, server = calibrated_control_room_client
+    original = pm12_service._control_room_capital_snapshot
+    degraded_reasons = [{"field": "totalNav", "reason": "no_nav", "members": [
+        {"persona_id": "persona-a", "persona_name": "A", "reason": "no_nav"},
+        {"persona_id": "persona-b", "persona_name": "B", "reason": "missing_currency"}]}]
+
+    def degraded_capital(*args, **kwargs):
+        value = original(*args, **kwargs)
+        value["meta"]["surfaces"]["capital_snapshot"].update(
+            status="degraded", degraded_reasons=copy.deepcopy(degraded_reasons))
+        return value
+
+    monkeypatch.setattr(pm12_service, "_control_room_capital_snapshot", degraded_capital)
+    hs._clear_all_caches(server)
+    served = get(client)
+    assert surfaces(served)["capital_snapshot"]["degraded_reasons"] == degraded_reasons
+    again = get(client)  # the warm read serves the stored copy
+    capital = surfaces(again)["capital_snapshot"]
+    assert capital["status"] == "degraded"
+    assert capital["degraded_reasons"] == degraded_reasons
+    assert "reason" not in capital

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import math
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +17,7 @@ from services.control_plane.bff.management_read_models.service import Management
 from services.control_plane.bff.management_read_models.trading_performance import (
     compute_trading_portfolio_totals,
     extract_binding_ledger_performance,
+    taiwan_session_state,
 )
 from services.control_plane.bff.pm12 import service as pm12
 from services.control_plane.bff.ports import create_in_memory_read_surface_ports
@@ -172,10 +174,20 @@ def test_closed_day_and_before_open_use_their_own_codes(snapshot_at, code, mutat
     assert compute_trading_portfolio_totals(rows)["unavailable_reasons"]["pnlToday"] == code
 
 
-def test_official_holiday_uses_not_a_trading_day(monkeypatch):
-    from services.execution import market_snapshot_admission as admission
-    monkeypatch.setattr(admission, "lookup_official_tw_holiday", lambda day: {"is_holiday": True}, raising=False)
-    assert {row["unavailable_reasons"]["pnl_today"] for row in _rows()} == {"not_a_trading_day"}
+@pytest.mark.parametrize("holiday", ["2026-10-09", "2026-10-23", "2026-12-25", "2027-01-01"])
+def test_official_holiday_uses_not_a_trading_day(holiday):
+    """Real governed TWSE holiday dates (weekday, 16:21 Taipei), no monkeypatching of the calendar."""
+    snapshot_at = f"{holiday}T08:21:00Z"
+    assert datetime.fromisoformat(holiday).weekday() < 5
+    assert taiwan_session_state(snapshot_at)["is_trading_day"] is False
+    rows = _rows(snapshot_at)
+    assert all(row["pnl_today"] is None for row in rows)
+    assert {row["unavailable_reasons"]["pnl_today"] for row in rows} == {"not_a_trading_day"}
+    assert compute_trading_portfolio_totals(rows)["unavailable_reasons"]["pnlToday"] == "not_a_trading_day"
+
+
+def test_ordinary_weekday_is_a_trading_day():
+    assert taiwan_session_state(SNAP)["is_trading_day"] is True
 
 
 def test_no_series_on_closed_day_is_still_the_expected_code():
@@ -225,6 +237,7 @@ def test_aggregate_names_lowest_contributor_with_own_or_fixed_reason():
 
 HEALTH_GROUPS = {
     "runtime": "list_runtime_bindings", "telemetry": "list_telemetry_summaries", "kill_switch": "get_kill_switch_status",
+    "governance": "list_approval_queue_items", "incident": "list_incidents",
 }
 
 
@@ -259,12 +272,13 @@ def test_health_group_failure_is_named_on_health_and_on_cockpit(group):
 
     def boom(*args, **kwargs):
         raise RuntimeError("down")
+    assert hasattr(store, HEALTH_GROUPS[group])
     setattr(store, HEALTH_GROUPS[group], boom)
     health = _service(store).get_operator_health_status(snapshot_at=SNAP)
     surface = health["meta"]["surfaces"]["health_status"]
     named = {entry["surface"]: entry for entry in surface["degraded_contributors"]}
     assert named[group] == {"surface": group, "status": "unavailable", "reason": "read_error"}
-    ok_groups = [g for g in ("runtime", "telemetry", "governance", "kill_switch") if g != group]
+    ok_groups = [g for g in ("runtime", "telemetry", "incident", "governance", "kill_switch") if g != group]
     assert all(g not in named for g in ok_groups if health["meta"]["surfaces"][g]["status"] == "ok")
     cockpit = _service(store).compose_management_cockpit_sections(
         {"runtime_health": health}, snapshot_at=SNAP, view="overview")["meta"]["surfaces"]
@@ -294,6 +308,21 @@ def test_trading_pulse_dataset_failure_is_named_on_pulse_and_cockpit(monkeypatch
         {"trading_pulse": pulse}, snapshot_at=SNAP, view="overview")["meta"]["surfaces"]
     for name in ("management_cockpit", "trading_pulse", "management_trading_pulse"):
         assert dataset in {e["surface"] for e in cockpit[name]["degraded_contributors"]}, name
+
+
+def test_trading_pulse_row_health_failure_is_named_on_pulse_and_cockpit(monkeypatch):
+    store = _build_hosted_dev_store()
+    monkeypatch.setattr(mrs, "_trading_pulse_row_health_status", lambda row: "degraded")
+    client = _build_client(monkeypatch, store, snapshot_at=SNAP)
+    response = client.get("/bff/management/trading-pulse", headers=OPERATOR_HEADERS)
+    assert response.status_code == 200, response.text
+    pulse = response.json()
+    surface = pulse["meta"]["surfaces"]["management_trading_pulse"]
+    assert "trading_pulse_row_health" in {e["surface"] for e in surface["degraded_contributors"]}
+    cockpit = ManagementService(read_store=store, utc_now=lambda: SNAP).compose_management_cockpit_sections(
+        {"trading_pulse": pulse}, snapshot_at=SNAP, view="overview")["meta"]["surfaces"]
+    for name in ("management_cockpit", "trading_pulse", "management_trading_pulse"):
+        assert "trading_pulse_row_health" in {e["surface"] for e in cockpit[name]["degraded_contributors"]}, name
 
 
 @pytest.mark.parametrize("name,surface_key", [("today", "today"), ("attention", "attention")])

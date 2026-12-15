@@ -26,10 +26,12 @@
   "verification": [
     "pytest: acceptance/test_cockpit_roster_under_concurrent_reads.py, test_cockpit_pnl_today_reasons, test_cockpit_tenant_read_model, test_cockpit_trading_overview, test_portfolio_book_flat_exposure, test_bff_b3_trading_pulse, test_bff_management_cockpit, test_bff_test_architecture, test_trading_performance_ledger_book, test_trading_performance_account_lineage, test_pkt011, test_pkt014, test_cockpit_directory_timeout_roster: 384 passed",
     "test_control_room_slim_views.py: 20 passed, 1 opt-in measurement skipped",
-    "No hosted call was made; hosted acceptance (acceptance 12) is the coordinator's read-only check after release"
+    "No hosted call was made; hosted acceptance (acceptance 12) is the coordinator's read-only check after release",
+    "Review reopen fixes: taiwan_session_state now uses services.execution.lean_runtime.instrument_candidates.governed_twse_holidays (no swallowed ImportError); test_official_holiday_uses_not_a_trading_day runs on real governed holidays 2026-10-09, 2026-10-23, 2026-12-25, 2027-01-01 without monkeypatching",
+    "Table-driven contributor test now covers health groups runtime, telemetry, incident, governance, kill_switch plus trading_pulse_row_health; test_warm_stored_copy_keeps_capital_degraded_reasons asserts the warm stored copy keeps degraded_reasons. pnl_today_reasons 41 passed; tenant_read_model 44 passed; flat_exposure+slim_views+trading_overview 40 passed 1 skipped",
+    "No writer, job or thread added by the review fixes"
   ],
   "residual_findings": [
-    "trading_performance.taiwan_session_state imports lookup_official_tw_holiday from services.execution.market_snapshot_admission, but that function does not exist; the ImportError is swallowed, so official weekday holidays are never detected on any environment. Weekends work. The holiday branch is proven in the new test by injecting the function. A real holiday source (for example the governed calendar or deploy/collector tw_exchange_holidays.json) is needed in a separate task; until then a flat book on a weekday holiday serves 0.0 (true value) instead of not_a_trading_day.",
     "services/control-plane/bff/test_pathreon_market_persona_fleet_contract.py fails 10 tests on unmodified dev (for example test_real_paper_runtime_identity_drives_formal_persona_attribution_and_fleet) and test_fleet_overlaps_strategy_spec_and_source_registry_reads is timing-flaky; not caused by this task.",
     "Degraded surfaces built from a dataset (runtime_bindings, telemetry_summaries, monitoring, drift) have no reason field of their own, so they are named with reason_not_reported; giving them real codes is a follow-up."
   ]

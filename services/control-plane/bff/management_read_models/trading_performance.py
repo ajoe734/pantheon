@@ -444,14 +444,9 @@ def taiwan_session_state(snapshot_at: Optional[Any] = None) -> Dict[str, Any]:
 
     is_holiday = False
     try:
-        from services.execution.market_snapshot_admission import lookup_official_tw_holiday
+        from services.execution.lean_runtime.instrument_candidates import governed_twse_holidays
 
-        holiday_info = lookup_official_tw_holiday(local_date)
-        if holiday_info is not None and holiday_info is not False:
-            if isinstance(holiday_info, Mapping):
-                is_holiday = bool(holiday_info.get("is_holiday", True))
-            else:
-                is_holiday = bool(holiday_info)
+        is_holiday = local_date in governed_twse_holidays(local_date)
     except Exception:
         is_holiday = False
 
