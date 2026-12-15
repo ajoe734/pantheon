@@ -22,6 +22,13 @@
     "persistent_bytes_per_day": 0,
     "cleanup": "Process exit. No persistent storage or cleanup job."
   },
+  "ci_return": {
+    "pr": 8952,
+    "previous_head": "7b776f85090aff58b58f16fe82287d1f120f2fab",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/49498531026",
+    "diagnosis": "Three jobs succeeded. All ten jobs cited in the return were cancelled at 09:22:02Z on 2026-12-15. Each check annotation reported an internal GitHub Actions error. None reported a failed test step.",
+    "revalidation": "Merged dev 5b593f27ce2e140874e12f4acc128b0cbc8a4039 into the task branch and provisioned the checkout. Repeated the two successful focused batches below with the same results. The probe and its tests are unchanged from the previous head."
+  },
   "verification": [
     {
       "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_pool_drawdown_ladder.py --tb=short",
@@ -43,8 +50,20 @@
       "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k 'probe_directory_holds_only_owned_executable_probes or replay_root_44247825979 or compose_service_header_parsing or real_probe_exit_codes_and_verdict or probe_output_is_redacted or container_probe_exit_mapping or real_hosted_input_probes_execute_via_stdin'",
       "exit": 0,
       "result": "8 passed, 421 deselected"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py",
+      "exit": 0,
+      "result": "20 passed"
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit": 0,
+      "result": "test inventory ok"
     }
   ],
   "hosted_acceptance": "After deployment, run the GET-only probe on a trading day from 05:31Z until the official valuation arrives. Require exit 0 with the Agora holding pool counted and listed under pending_valuation for that date. Repeat after valuation and require exit 0 with pending_valuation empty.",
-  "residual_findings": []
+  "residual_findings": [
+    "GitHub Actions cancelled ten jobs on the previous head. The coordinator should track any recurrence on the new run with the CI owner. Local tests do not establish the remote CI result."
+  ]
 }
