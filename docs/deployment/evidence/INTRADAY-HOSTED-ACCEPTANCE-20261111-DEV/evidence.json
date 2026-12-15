@@ -44,8 +44,8 @@
     "duplicate JSON keys"
   ],
   "verification": {
-    "command": "pytest acceptance/test_intraday_hosted.py -n 8",
-    "result": "99 passed in 122s; isolated fixtures only, not hosted evidence; offline, no live connection"
+    "command": "pytest acceptance/test_intraday_hosted.py (serial, three bounded batches)",
+    "result": "125 passed; isolated fixtures only, not hosted evidence; offline, no live connection"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -93,5 +93,12 @@
     "persona_id and persona_capital_binding_id compared field by field across decision top level, metadata, decision_out and grade/pending/settlement (identity_conflict); persona and binding never substituted",
     "missing originals named: raw _envelope.fetched_at, decision metadata persona fields, decision_out persona fields",
     "non-object minute manifest on a quarantine day is reported as unproven (unreadable_minute_manifest) instead of raising"
+  ],
+  "round8_rejected": [
+    "decision/decision_out identity: at least one same-named non-empty persona_id or persona_capital_binding_id must match (decision_out_persona); both layers carrying only the native PCB still pass",
+    "environment=replay in decision or either decision_out (top level or metadata) rejected (replay_not_evidence); non-paper environment rejected (environment_not_paper); decision_out settlement_status other than pending rejected (decision_out_already_settled)",
+    "reconciliation record source_refs, official_row_hash, source_refs.official.path/line_sha256 and source_refs.minute raw_response_hash/shard_sha256/content_hash required for D, D+1 and every counted day (missing_native_source_refs lists each path); official hash must be 64-hex, non-zero and equal official_row_hash (official_source_hash_mismatch); minute hashes must equal the manifest entry (minute_source_hash_mismatch)",
+    "quarantine quarantined_at and mount measured_at later than now rejected; mount measured_path must be a non-root ancestor of the store path within df_mount; df_error rejected (mount_df_unavailable); test store clock fixed",
+    "identity: both identity/deployment.json and identity/version.json listed when absent"
   ]
 }

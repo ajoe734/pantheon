@@ -1,4 +1,5 @@
 """Isolated fixtures built with the real store and reconciler. Nothing here is hosted evidence."""
+import hashlib
 import json
 import shutil
 from datetime import date, datetime, timedelta, timezone
@@ -21,6 +22,7 @@ SYMBOL = "2330"
 D, T = "2026-11-10", "2026-11-11"
 HOST, STORE_PATH = "pantheon-dev-deploy", "/mnt/intraday/store"
 NOW_TS = datetime(2026, 12, 1, tzinfo=timezone.utc)
+STORE_CLOCK = lambda: datetime(2026, 11, 30, tzinfo=timezone.utc)  # fixed: quarantined_at never depends on today
 
 
 def bars(symbol, day):
@@ -36,7 +38,7 @@ def bars(symbol, day):
 
 
 def official(symbol, day):
-    ref = {"path": "p.jsonl", "line": 1, "line_sha256": f"sha-{symbol}-{day}"}
+    ref = {"path": "p.jsonl", "line": 1, "line_sha256": hashlib.sha256(f"{symbol}-{day}".encode()).hexdigest()}
     return OfficialRow(symbol, day, *(Decimal(str(x)) for x in (100.0, 110.0, 95.0, 104.0, 271 * 100 * 1000)),
                        datetime.fromisoformat(f"{day}T06:30:00+00:00"), ref)
 
@@ -75,7 +77,7 @@ LIVE_OBS = {"source_ref": "paper-signal-producer log 2026-11-11T10:00:00+08:00",
 
 
 def build(root):
-    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13))
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
     days, day = [], date(2026, 10, 12)
     while len(days) < 20:
         if is_trading_day(day):
@@ -93,7 +95,7 @@ def build(root):
                                                   "bffCommit": "b" * 40, "frontendSha": "f" * 40})
     write(root / "identity" / "version.json", {"source_commit_sha": "b" * 40})
     write(root / "mount.json", {"df_source": "/dev/sdb", "df_mount": "/mnt/intraday", "hostname": HOST,
-                                "path": STORE_PATH, "measured_at": "2026-11-30T00:00:00Z",
+                                "path": STORE_PATH, "measured_path": "/mnt/intraday/store", "measured_at": "2026-11-30T00:00:00Z",
                                 "df_size_bytes": 100 * 10**9, "df_avail_bytes": 60 * 10**9})
     d_rows = read_reconciled_rows(store, SYMBOL, D)
     last = d_rows[-1]
@@ -882,3 +884,80 @@ def test_non_object_quarantine_day_manifest_is_structured_unproven(root):
     report = run(root)
     assert report["verdict"] == "unproven"
     assert any(b.get("quarantine") or b["date"] == "2026-10-12" for b in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+# ---- review round 8 regressions
+def test_persona_identity_needs_a_shared_same_named_field(root):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id"))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].pop("persona_id"))
+    assert reason(run(root))["reason"] == "decision_out_persona"  # persona_id vs persona_capital_binding_id only
+
+
+def test_both_layers_with_only_native_pcb_pass(root):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].pop("persona_id"))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].pop("persona_id"))
+    assert reason(run(root))["status"] == "passed"
+
+
+@pytest.mark.parametrize("where", ["top", "meta"])
+def test_environment_replay_or_non_paper_is_rejected(root, where):
+    def mark(v):
+        (v if where == "top" else v["metadata"]).update(environment="replay")
+    chain_edit(root, "decision.json", mark)
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: mark(v["decision_out"]))
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def test_decision_out_already_settled_is_rejected(root):
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(
+            settlement_status="settled", price_observed_at="2026-11-10T18:00:00+08:00"))
+    assert reason(run(root))["reason"] == "decision_out_already_settled"
+
+
+@pytest.mark.parametrize("edit_fn,why", [
+    (lambda r: r.pop("source_refs"), "missing_native_source_refs"),
+    (lambda r: r.pop("official_row_hash"), "missing_native_source_refs"),
+    (lambda r: (r.__setitem__("official_row_hash", "0" * 64), r["source_refs"]["official"].__setitem__("line_sha256", "0" * 64)),
+     "official_source_hash_mismatch"),
+    (lambda r: r["source_refs"]["official"].__setitem__("line_sha256", "0" * 64), "official_source_hash_mismatch"),
+    (lambda r: r["source_refs"]["minute"].__setitem__("raw_response_hash", "0" * 64), "minute_source_hash_mismatch"),
+])
+@pytest.mark.parametrize("day", [D, T])
+def test_source_refs_and_hashes_are_checked_for_both_days(root, day, edit_fn, why):
+    path = root / RECDIR / day / (SYMBOL + ".json")
+    rec = json.loads(path.read_text())
+    edit_fn(rec)
+    write(path, rec)
+    report = run(root)
+    assert reason(report)["status"] == "unproven" and reason(report)["reason"] == why and report["verdict"] == "unproven"
+    if why == "missing_native_source_refs":
+        assert any(day in m and "source_refs" in m or "official_row_hash" in m for m in report["missing"])
+
+
+def test_future_quarantine_record_is_not_evidence(root):
+    for path in (root / "store" / "normalized" / "tw_price_1m_quarantine").glob("*/*.json"):
+        edit(path, quarantined_at="2099-01-01T00:00:00Z")
+    report = run(root)
+    assert not report["checks"]["sessions"]["quarantined"] and report["verdict"] == "unproven"
+    assert any(b["reason"] == "quarantine_not_yet_recorded" for b in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+@pytest.mark.parametrize("changes,why", [
+    ({"measured_at": "2099-01-01T00:00:00Z"}, "future_time"),
+    ({"measured_path": "/"}, "mount_unrelated_to_store"),
+    ({"df_error": "df_unavailable"}, "mount_df_unavailable"),
+])
+def test_mount_measurement_must_be_real_and_consistent(root, changes, why):
+    edit(root / "mount.json", **changes)
+    assert run(root)["checks"]["mount"]["reason"] == why
+
+
+def test_both_identity_originals_are_listed_when_absent(root):
+    for n in ("deployment", "version"):
+        (root / "identity" / (n + ".json")).unlink()
+    report = run(root)
+    assert {"identity/deployment.json", "identity/version.json"} <= set(report["missing"])

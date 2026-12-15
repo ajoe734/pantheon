@@ -121,8 +121,14 @@ def not_replay(*records):
         meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
         for mark in REPLAY_MARKS:
             need(not record.get(mark) and not meta.get(mark), "replay_not_evidence")
-        for key in ("mode", "run_mode", "label", "evidence_mode"):
+        for key in ("mode", "run_mode", "label", "evidence_mode", "environment"):
             need("replay" not in (str(record.get(key)), str(meta.get(key))), "replay_not_evidence")
+        # paper_signal_producer stamps binding.environment (paper); anything else is not paper evidence
+        need(record.get("environment") in (None, "paper") and meta.get("environment") in (None, "paper"),
+             "environment_not_paper")
+        # a parked decision_out is still pending: no settled status on it
+        need(meta.get("settlement_status") in (None, STATUS_PENDING) and record.get("settlement_status") in (None, STATUS_PENDING),
+             "decision_out_already_settled")
         # native paper_signal_producer metadata field: replay is never evidence, nothing else may contradict the mode
         need(meta.get("settlement_mode") != "replay", "replay_not_evidence")
         need(meta.get("settlement_mode") in (None, SETTLEMENT_MODE), "settlement_mode_conflict")
@@ -147,6 +153,9 @@ def sha_of(manifest, keys, nested, code):
 
 
 def check_identity(root, expected_backend=None, expected_frontend=None):
+    absent = [f"identity/{n}.json" for n in ("deployment", "version") if not (root / "identity" / (n + ".json")).is_file()]
+    if absent:
+        raise Unproven("missing_original", absent)
     manifest = read_json(root / "identity" / "deployment.json", "identity/deployment.json")
     version = read_json(root / "identity" / "version.json", "identity/version.json")
     need(manifest.get("schemaVersion") == 1 and manifest.get("app") == "execute-plans"
@@ -162,17 +171,20 @@ def check_identity(root, expected_backend=None, expected_frontend=None):
     return {"backend_sha": backend, "frontend_sha": frontend}
 
 
-def check_mount(root, expected_host=None, expected_store_path=None):
+def check_mount(root, expected_host=None, expected_store_path=None, now=None):
     mount = read_json(root / "mount.json", "mount.json")
-    for key in ("df_source", "df_mount", "hostname", "path", "measured_at"):
+    for key in ("df_source", "df_mount", "hostname", "path", "measured_path", "measured_at"):
         text(mount.get(key), "mount_missing_" + key)
+    need("df_error" not in mount, "mount_df_unavailable")  # native measure_mount stamps df_error when df failed
     size, avail = mount.get("df_size_bytes"), mount.get("df_avail_bytes")
     need(all(type(v) is int and v > 0 for v in (size, avail)) and avail <= size, "mount_capacity_invalid")
-    ts(mount["measured_at"])
+    need(now is None or ts(mount["measured_at"]) <= now, "future_time")
     need(expected_host and expected_store_path, "host_or_store_path_not_pinned")
     need(mount["hostname"] == expected_host, "mount_other_host")
     need(mount["df_mount"] != "/" and Path(mount["df_mount"]).is_absolute()
-         and Path(mount["path"]).is_relative_to(mount["df_mount"]), "mount_unrelated_to_store")
+         and Path(mount["path"]).is_relative_to(mount["df_mount"]) and Path(mount["measured_path"]).is_absolute()
+         and mount["measured_path"] != "/" and Path(mount["path"]).is_relative_to(mount["measured_path"])
+         and Path(mount["measured_path"]).is_relative_to(mount["df_mount"]), "mount_unrelated_to_store")
     need(mount["path"] == expected_store_path, "mount_other_store_path")
     return {"hostname": mount["hostname"], "df_mount": mount["df_mount"],
             "df_size_bytes": size, "df_avail_bytes": avail}
@@ -279,6 +291,32 @@ def check_store_origin(store, symbol, day, fetched):
     # Each stored row is stamped by the response that actually supplied that minute.
     for row in store.read_rows(symbol, day):
         need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
+    return entry
+
+
+HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def check_source_refs(rec, entry, day, symbol):
+    """The reconciliation record's own official and minute source refs, each hash tied to its original."""
+    label = f"reconciliation record {day}/{symbol}.json"
+    refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
+    official = refs.get("official") if isinstance(refs.get("official"), dict) else {}
+    minute = refs.get("minute") if isinstance(refs.get("minute"), dict) else {}
+    wanted = {"official_row_hash": rec.get("official_row_hash"),
+              "source_refs.official.path": official.get("path"),
+              "source_refs.official.line_sha256": official.get("line_sha256"),
+              "source_refs.minute.raw_response_hash": minute.get("raw_response_hash"),
+              "source_refs.minute.shard_sha256": minute.get("shard_sha256"),
+              "source_refs.minute.content_hash": minute.get("content_hash")}
+    gaps = [f"{label}:{k}" for k, v in wanted.items() if not isinstance(v, str) or not v.strip()]
+    if gaps:
+        raise Unproven("missing_native_source_refs", gaps)
+    line = wanted["source_refs.official.line_sha256"]
+    need(HEX64.fullmatch(line) and line.strip("0") and line == wanted["official_row_hash"], "official_source_hash_mismatch")
+    need(minute["raw_response_hash"] == entry.get("raw_response_hash"), "minute_source_hash_mismatch")
+    need(minute["shard_sha256"] == entry.get("shard_sha256") and minute["content_hash"] == entry.get("content_hash"),
+         "minute_source_hash_mismatch")
 
 
 def day_rows(store, symbol, day, now=None):
@@ -287,7 +325,7 @@ def day_rows(store, symbol, day, now=None):
     rec = read_original_record(store.root, day, code)
     need(rec.get("outcome") == "pass" and not rec.get("waived") and rec.get("kind") == "reconciled", "reconciliation_not_pass")
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
-    check_store_origin(store, code, day, fetched)
+    check_source_refs(rec, check_store_origin(store, code, day, fetched), day, code)
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
@@ -332,7 +370,7 @@ def check_sessions(store_root, now=None):
                  "quarantine_identity_mismatch")
             need(date.fromisoformat(path.parent.name).isoformat() == path.parent.name
                  and is_trading_day(path.parent.name), "quarantine_not_trading_day")
-            ts(rec.get("quarantined_at"))
+            need(now is None or ts(rec.get("quarantined_at")) <= now, "quarantine_not_yet_recorded")
             manifest = store.read_manifest(path.parent.name)
             label = f"normalized/tw_price_1m/{path.parent.name}/manifest.json"
             if manifest is None:
@@ -412,13 +450,14 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     out_meta, dmeta = meta_of(out), meta_of(decision)
     need(out["decision_id"] == did and native(out["symbol"]) == native(decision["symbol"]), "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
-    for key in ("persona_id", "persona_capital_binding_id"):
+    keys = ("persona_id", "persona_capital_binding_id")
+    for key in keys:
         need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
              "decision_out_persona")
-    if ids("persona_id", out) is None and ids("persona_capital_binding_id", out) is None:
-        raise Unproven("missing_persona_identity", [f"{chain.name}/pending.json:decision_out.metadata.{k}"
-                                                    for k in ("persona_id", "persona_capital_binding_id")])
-    need((ids("persona_id", out) or ids("persona_capital_binding_id", out)) == persona, "decision_out_persona")
+    if all(ids(k, out) is None for k in keys):
+        raise Unproven("missing_persona_identity", [f"{chain.name}/pending.json:decision_out.metadata.{k}" for k in keys])
+    # at least one same-named, non-empty identity field must be carried by both layers
+    need(any(ids(k, out) and ids(k, out) == ids(k, decision) for k in keys), "decision_out_persona")
     bound = [v for v in (decision["binding_id"], dmeta.get("binding_id"), out["binding_id"], out_meta.get("binding_id"))
              if v is not None]
     need(all(v == pending["binding_id"] for v in bound), "decision_binding_mismatch")
@@ -605,7 +644,7 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
     now = now or datetime.now(TAIPEI_TZ)
     report = {"checks": {}, "missing": []}
     section(report, "identity", check_identity, root, expected_backend, expected_frontend)
-    section(report, "mount", check_mount, root, expected_host, expected_store_path)
+    section(report, "mount", check_mount, root, expected_host, expected_store_path, now)
     store_root = root / "store"
     if not store_root.is_dir():
         report["checks"]["sessions"] = {"status": "unproven", "reason": "missing_original"}
