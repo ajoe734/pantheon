@@ -5767,6 +5767,7 @@ def _parse_tp_positions(
     if not isinstance(raw_positions, list):
         raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
     parsed = {}
+    seen_symbols = set()  # includes zero rows, which never reach ``parsed``
     for entry in raw_positions:
         if not isinstance(entry, dict):
             raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
@@ -5816,8 +5817,9 @@ def _parse_tp_positions(
         if not isinstance(sym, str) or not sym.strip() or not _is_finite_number(qty):
             raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
         sym = sym.strip()
-        if sym in parsed:
+        if sym in seen_symbols:
             raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
+        seen_symbols.add(sym)
         if expected_book_by_symbol and sym in expected_book_by_symbol:
             _verify_position_instrument_attrs(
                 entry, expected_book_by_symbol[sym], error_code="bff_trading_pulse_positions_mismatch",
@@ -7903,6 +7905,8 @@ def _verify_bff_readbacks(
                 _cand_ledger, cand_holdings, cand_book, _cand_last_ts, _cand_last_bid, _cand_last_events,
             ):
                 bff_holdings = {}
+                seen_symbols = set()  # includes zero rows, which never reach ``bff_holdings``
+                seen_holding_ids = set()
                 missing_runtime_id_for_target = False
                 unattributed_holding_for_target = False
                 predecessor_holding_seen = False
@@ -7944,8 +7948,13 @@ def _verify_bff_readbacks(
                     qty = item.get("quantity")
                     if not isinstance(symbol, str) or not symbol.strip() or not _is_finite_number(qty):
                         raise _ContinuityUnverifiable("bff_surface_unavailable")
-                    if symbol in bff_holdings:
+                    symbol = symbol.strip()
+                    holding_id = item.get("holding_id") or item.get("id")
+                    if symbol in seen_symbols or holding_id in seen_holding_ids:
                         raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
+                    seen_symbols.add(symbol)
+                    if holding_id:
+                        seen_holding_ids.add(holding_id)
                     if symbol in cand_book:
                         _verify_position_instrument_attrs(
                             item, cand_book[symbol], error_code="bff_portfolio_book_holdings_mismatch",

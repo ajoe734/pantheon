@@ -12482,3 +12482,73 @@ def test_paper_ledger_replacement_continuity_never_infers_runtime_id_from_holdin
     assert res.returncode == 77, res.stdout + res.stderr
     by_rt = {a["runtime_id"]: a for a in json.loads(res.stdout)["accounts"]}
     assert by_rt["rt-3b65a843"]["code"] == "attribution_missing"
+
+
+def _cover_extra_holding_row(pbh, runtime_id):
+    """Recount coverage after adding one row, as PM12 does (n rows each report n sources)."""
+    rows = sum(1 for item in pbh["data"]["items"] if item.get("runtime_id") == runtime_id)
+    pbh["page_info"]["total"] += 1
+    summary = pbh["data"]["summary"]
+    summary["holding_count"] += 1
+    for counts in (summary, summary["source_coverage"]):
+        counts["source_row_count"] += rows ** 2 - (rows - 1) ** 2
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("surface", ["runtime_rows", "telemetry_summary", "holdings"])
+@pytest.mark.parametrize("zero_first", [True, False])
+def test_paper_ledger_replacement_continuity_rejects_zero_duplicate_position(tmp_path, side, surface, zero_first):
+    """PR #8916: a zero row beside the held row of one position contradicts it in either order."""
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    snap = sc[f"{side}_snapshot"]
+    if surface == "holdings":
+        pbh = snap["portfolio_book_holdings"]
+        rows = pbh["data"]["items"]
+    else:
+        row = snap["trading_pulse"]["data"]["runtime_rows"][0]
+        assert row["runtime_id"] == "rt-3b65a843"
+        rows = (row if surface == "runtime_rows" else row["telemetry_summary"])["positions"]
+    held = next(r for r in rows if r.get("symbol") == "0050.TWSE")
+    assert held["quantity"] != 0
+    at = rows.index(held)
+    rows.insert(at if zero_first else at + 1, {**held, "quantity": 0})
+    if surface == "holdings":
+        # PM12 counts the extra row in its coverage totals.
+        _cover_extra_holding_row(pbh, held["runtime_id"])
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == 1, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["complete_proof"] is False
+    by_rt = {a["runtime_id"]: a for a in report["accounts"]}
+    expected_code = (
+        "bff_portfolio_book_holdings_mismatch" if surface == "holdings" else "bff_trading_pulse_positions_mismatch"
+    )
+    assert by_rt["rt-3b65a843"]["code"] == expected_code, report
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_paper_ledger_replacement_continuity_rejects_reused_holding_id(tmp_path, side):
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    pbh = sc[f"{side}_snapshot"]["portfolio_book_holdings"]
+    rows = pbh["data"]["items"]
+    held = rows[0]
+    assert held["holding_id"].startswith("rt-3b65a843:")
+    rows.insert(0, {**held, "symbol": "2454.TWSE", "quantity": 0})
+    _cover_extra_holding_row(pbh, held["runtime_id"])
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == 1, res.stdout + res.stderr
+    by_rt = {a["runtime_id"]: a for a in json.loads(res.stdout)["accounts"]}
+    assert by_rt["rt-3b65a843"]["code"] == "bff_portfolio_book_holdings_mismatch"
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_paper_ledger_replacement_continuity_allows_single_zero_position_row(tmp_path, side):
+    """A lone zero row for a symbol the account no longer holds stays a normal flat row."""
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    row = sc[f"{side}_snapshot"]["trading_pulse"]["data"]["runtime_rows"][0]
+    for holder in (row, row["telemetry_summary"]):
+        # The fixture may share one list between both fields, so assign fresh ones.
+        holder["positions"] = [{"symbol": "2454.TWSE", "quantity": 0}, *[dict(p) for p in holder["positions"] if p["quantity"] != 0]]
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["complete_proof"] is True
