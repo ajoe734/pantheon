@@ -16,7 +16,7 @@
   "refreshed": [
    "2026-12-15 about 09:40Z: items L03, L04, L07 and L10",
    "2026-12-15 about 12:55Z: item L05 after the operator decision and the ledger owner ruling; L03 after #8955 merged; L10 after the first minute-bar intake; #8890 closed",
-   "2026-12-15 about 14:15Z: every item compared with all live tasks and with tasks archived since 2026-12-14 12:00Z by artifact path; every quoted task and pull request state compared with the task records and GitHub; items P01-P04, P07-P09, F02, F04, F06, L01, L02, L04-L06, L10, L12 and L15 corrected"
+   "2026-12-15 between 14:03Z and 14:10Z: every item compared with all live tasks and with tasks archived since 2026-12-14 12:00Z by artifact path; every quoted task and pull request state compared with the task records and GitHub; items P01-P04, P07-P09, F02, F04, F06, L01, L02, L04-L06, L10, L12 and L15 corrected"
   ]
  },
  "items": {
@@ -44,7 +44,7 @@
    "result": "36 of 36"
   },
   {
-   "check": "quoted task states and pull request states against the task records and GitHub at 14:15Z",
+   "check": "quoted task states and pull request states against the task records and GitHub, last run between 14:06Z and 14:10Z",
    "result": "no mismatch; no task id without a record"
   },
   {

@@ -88,7 +88,7 @@
 
 ## 查證範圍
 
-- 程式碼基準：Pantheon `dev` `3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad`，並在 `ec258f0cd7` 重讀所引用的位置，2026-12-15 14:00Z 再以 `548c6c9833` 核對期間的合併與所有引用的任務、PR 狀態；execute-plans `dev` `ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b`。
+- 程式碼基準：Pantheon `dev` `3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad`，並在 `ec258f0cd7` 重讀所引用的位置，2026-12-15 14:03Z 到 14:10Z 再以 `548c6c9833` 核對期間的合併與所有引用的任務、PR 狀態；execute-plans `dev` `ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b`。
 - 缺口由靜態閱讀、任務紀錄、GitHub Actions 的 run 與 artifact 確認。沒有登入 hosted 主機，也沒有執行 hosted 驗收。
 - 盤點背景：[2026-12-14 全系統盤點（PR #8890，已關閉、未合併）](https://github.com/ajoe734/pantheon/blob/c8d2b94f162492b1788dd8447493bd883ae6f8bf/docs/04/PANTHEON_SYSTEM_WIDE_REAUDIT_2026-12-14.md)。本文件可以單獨閱讀；仍有效的剩餘工作已收進各項目。
 - 本文件沒有派工，也沒有改動任何任務狀態。
