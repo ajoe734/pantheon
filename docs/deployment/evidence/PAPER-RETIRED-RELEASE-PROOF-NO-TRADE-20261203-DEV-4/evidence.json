@@ -1,0 +1,116 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-4",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "development_for": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+  "previous_delivery": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-3",
+  "base_dev": "7d28c554c7 (contains 530b5159004eeb1ea9192e04b77ab753138440a8)",
+  "stage": "ready for independent review",
+  "delivered": "AsyncpgTelemetrySource.snapshot_signals now issues one statement (_SIGNAL_SNAPSHOT_SQL) in the existing read-only repeatable-read transaction. A MATERIALIZED, unordered candidate set filters the signal scope once and stops at row_limit+1; server-side COUNT and SUM(OCTET_LENGTH(payload::text)) come from that set; rows are joined back only when count <= row_limit and bytes <= 32 MiB, otherwise the single result row has only the two statistics and null columns. The outer query keeps ORDER BY ingested_seq ASC. The candidate set is deliberately not ordered: ordering before LIMIT lets the planner walk idx_telemetry_events_ingested_seq (measured below as the old row query's plan).",
+  "unchanged": {
+    "signal_ids": 2000,
+    "row_limit": "caller row_limit",
+    "payload_text_bytes": 33554432,
+    "timeout_seconds": 20,
+    "kept": "empty scope, non-object payload selected and rejected by the decoder, top-level and metadata signal_id, event_id/event_type identity checks, read-only repeatable-read transaction, wait_for timeout, redacted ProbeError codes. No runtime verdict, timeout or old-data handling changed.",
+    "not_touched": "paper_signal_producer.py, retirement_acceptance_report, the original card and its candidates; no hosted access; no schedule or persistent write."
+  },
+  "measurement": {
+    "setup": "disposable postgres:16-alpine; telemetry_events with the production indexes from scripts/db_migrate.sh (incl. GIN on payload); 300025 rows, ~1.2 KB payloads, 1/3 in the three queried event types and 2/3 unrelated telemetry; six target signals with 25 rows (top-level and metadata signal_id); VACUUM ANALYZE; 2000-row limit. Script was run from outside the repo and is not committed.",
+    "equivalence": {
+      "rows": 25,
+      "identical_rows_and_order": true,
+      "row_count": 25,
+      "payload_bytes": 7527
+    },
+    "old_count_sum": {
+      "execution_ms": 409.625,
+      "planning_ms": 4.159,
+      "shared_hit": 5,
+      "shared_read": 60133,
+      "temp_written": 0,
+      "root_node": "Aggregate",
+      "scans": [
+        {
+          "node": "Bitmap Heap Scan",
+          "loops": 3,
+          "rows_removed": 50000
+        }
+      ]
+    },
+    "old_fetch_rows": {
+      "execution_ms": 441.256,
+      "planning_ms": 0.851,
+      "shared_hit": 12,
+      "shared_read": 60822,
+      "temp_written": 0,
+      "root_node": "Limit",
+      "scans": [
+        {
+          "node": "Index Scan",
+          "loops": 1,
+          "rows_removed": 300000
+        }
+      ]
+    },
+    "new_single": {
+      "execution_ms": 366.672,
+      "planning_ms": 0.628,
+      "shared_hit": 16118,
+      "shared_read": 43885,
+      "temp_written": 0,
+      "root_node": "Sort",
+      "scans": [
+        {
+          "node": "Seq Scan",
+          "loops": 1,
+          "rows_removed": 300000
+        }
+      ]
+    },
+    "shared_buffers_old_total": 120972,
+    "shared_buffers_new": 60003,
+    "timing_old_two_queries": {
+      "runs": 15,
+      "median_ms": 1119.3,
+      "min_ms": 1049.6,
+      "max_ms": 1288.0
+    },
+    "timing_new_one_query": {
+      "runs": 15,
+      "median_ms": 409.2,
+      "min_ms": 370.0,
+      "max_ms": 475.7
+    },
+    "reading": "Old: COUNT/SUM (parallel bitmap heap scan, 3 loops) plus row fetch (ingested_seq index scan that removed 300000 rows) = two passes over the table. New: one scan of telemetry_events, loops=1. Buffers halve; end-to-end median 1119 ms -> 409 ms (15 runs each, warm connection per run, includes connect and transaction). The new plan is a serial seq scan, so per-pass cost is similar to one old pass; there is still no signal_id index, so the cost is O(table) and bounded only by the 20 s limit. Cold-cache (shared_read) figures are in the plan stats.",
+    "plans_text": {
+      "old_count_sum": "Finalize Aggregate (actual rows=1 loops=1)\n  Buffers: shared hit=5 read=60133\n  ->  Gather (actual rows=3 loops=1)\n        Workers Planned: 2\n        Workers Launched: 2\n        Buffers: shared hit=5 read=60133\n        ->  Partial Aggregate (actual rows=1 loops=3)\n              Buffers: shared hit=5 read=60133\n              ->  Parallel Bitmap Heap Scan on telemetry_events (actual rows=8 loops=3)\n                    Recheck Cond: (event_type = ANY ('{paper_order_simulated,paper_fill_simulated,order_rejection}'::text[]))\n                    Filter: (((payload ->> 'signal_id'::text) = ANY ('{target-0,target-1,target-2,target-3,target-4,target-5}'::text[])) OR (((payload -> 'metadata'::text) ->> 'signal_id'::text) = ANY ('{target-0,target-1,target-2,target-3,target-4,target-5}'::text[])) OR (jsonb_typeof(payload) <> 'object'::text))\n                    Rows Removed by Filter: 50000\n                    Heap Blocks: exact=25903\n                    Buffers: shared hit=5 read=60133\n                    ->  Bitmap Index Scan on idx_telemetry_events_event_type (actual rows=150025 loops=1)\n                          Index Cond: (event_type = ANY ('{paper_order_simulated,paper_fill_simulated,order_rejection}'::text[]))\n                          Buffers: shared hit=5 read=133\nPlanning Time: 0.221 ms\nExecution Time: 369.213 ms",
+      "old_fetch_rows": "Limit (actual rows=25 loops=1)\n  Buffers: shared hit=12 read=60822\n  ->  Index Scan using idx_telemetry_events_ingested_seq on telemetry_events (actual rows=25 loops=1)\n        Filter: ((event_type = ANY ('{paper_order_simulated,paper_fill_simulated,order_rejection}'::text[])) AND (((payload ->> 'signal_id'::text) = ANY ('{target-0,target-1,target-2,target-3,target-4,target-5}'::text[])) OR (((payload -> 'metadata'::text) ->> 'signal_id'::text) = ANY ('{target-0,target-1,target-2,target-3,target-4,target-5}'::text[])) OR (jsonb_typeof(payload) <> 'object'::text)))\n        Rows Removed by Filter: 300000\n        Buffers: shared hit=12 read=60822\nPlanning Time: 0.285 ms\nExecution Time: 467.914 ms",
+      "new_single": "Sort (actual rows=25 loops=1)\n  Sort Key: scoped.ingested_seq\n  Sort Method: quicksort  Memory: 34kB\n  Buffers: shared hit=16132 read=43868\n  CTE scoped\n    ->  Limit (actual rows=25 loops=1)\n          Buffers: shared hit=16132 read=43868\n          ->  Seq Scan on telemetry_events (actual rows=25 loops=1)\n                Filter: ((event_type = ANY ('{paper_order_simulated,paper_fill_simulated,order_rejection}'::text[])) AND (((payload ->> 'signal_id'::text) = ANY ('{target-0,target-1,target-2,target-3,target-4,target-5}'::text[])) OR (((payload -> 'metadata'::text) ->> 'signal_id'::text) = ANY ('{target-0,target-1,target-2,target-3,target-4,target-5}'::text[])) OR (jsonb_typeof(payload) <> 'object'::text)))\n                Rows Removed by Filter: 300000\n                Buffers: shared hit=16132 read=43868\n  ->  Nested Loop Left Join (actual rows=25 loops=1)\n        Join Filter: (((count(*)) <= '2000'::bigint) AND ((COALESCE(sum(octet_length(scoped_1.payload)), '0'::bigint)) <= '33554432'::bigint))\n        Buffers: shared hit=16132 read=43868\n        ->  Aggregate (actual rows=1 loops=1)\n              Buffers: shared hit=16132 read=43868\n              ->  CTE Scan on scoped scoped_1 (actual rows=25 loops=1)\n                    Buffers: shared hit=16132 read=43868\n        ->  CTE Scan on scoped (actual rows=25 loops=1)\nPlanning Time: 0.439 ms\nExecution Time: 380.630 ms"
+    }
+  },
+  "tests": {
+    "new": "services/trade_journey/test_signal_snapshot_query_plan.py: EXPLAIN (ANALYZE, FORMAT JSON) asserts exactly one telemetry_events scan with Actual Loops 1 for normal, empty, row-overflow and byte-overflow cases; the entry point issues exactly one statement; exact row and byte boundaries (limit and limit-1) and that overflow returns one statistics row with no payload; non-object payload reaches the decoder.",
+    "replaced": "test_signal_snapshot_reads_one_readonly_snapshot no longer relies on fetchrow's two-stage behaviour: an advisory lock holds the single statement after its statistics are computed, a writer commits a new sig-a row, and the result still excludes it; isolation is repeatable read and read-only.",
+    "kept_unchanged": "empty set, duplicate signal, late events, row/byte overflow, identity conflicts and non-object payload cases in test_hosted_lifecycle_probe.py"
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_retirement_release_history.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/trade_journey/test_hosted_lifecycle_probe.py services/trade_journey/test_signal_snapshot_query_plan.py",
+      "exit_code": 0,
+      "result": "319 passed, 1 skipped (opt-in case-source PostgreSQL test; signal tests ran on disposable postgres)"
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_pool_market_inputs_integration.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py services/telemetry/test_heartbeat_retention.py",
+      "exit_code": 0,
+      "result": "first run 485 passed, 4 skipped, 1 failed because the local venv lacked psycopg; after installing it test_heartbeat_retention.py passed 31/31. The other five files passed in the first run."
+    }
+  ],
+  "handback": {
+    "original_card": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203 keeps its delivery and external acceptance; this card does not run it.",
+    "reattach_at": "After this merges and is deployed to hosted dev, rerun on the original card: ACCEPTANCE_RETIREMENTS_SINCE=2026-12-02T10:00:00Z python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+    "still_open_on_original_card": "Row-by-row check of the 25 lineage rows, four runtime outcomes, historical release times, workers, admissions and quantities. hold_signal is not one of the three reasons AC1 allows. None of this was done or fabricated here."
+  },
+  "evidence_limits": "Offline, synthetic data on a disposable database. Hosted query time is unmeasured; if the hosted table is much larger than 300k rows the single O(table) scan can still reach the 20 s limit and then fails closed with source_query_error (no timeout was raised). CI and independent review had not run when this file was written."
+}
