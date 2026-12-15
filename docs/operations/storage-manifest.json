@@ -6998,6 +6998,21 @@
    "writer": "services/research/research_demand.py ResearchDemandStore.record_template_search (one atomic rewrite of the file per recorded receipt)"
   },
   {
+   "bound_proof": {
+    "contains": "def _drop_data_need_mark",
+    "file": "services/research/research_demand.py"
+   },
+   "cadence": "once per demand open; at most one open demand per (tenant, persona, short_measure) and a new one only after it is satisfied or expires (DEMAND_TTL 30 days)",
+   "cap": "evidence_ref data_need list: at most 20 datasets per market x 3 markets x 80 characters = 4,870 B worst case per demand; at most about 4.9 KB per persona per 30 days",
+   "cleanup": "ResearchDemandStore._drop_data_need_mark removes the #data_need= list from a closed demand 60 days after expiry (CLOSED_COMPACT_AFTER), with the attempt compaction",
+   "name": "research_demands.json evidence_ref data_need list (compiler-added datasets)",
+   "owner": "research",
+   "register_class": "RC2",
+   "size": "measured with demand_evidence_ref: 31 B for one 20-character name, 1,630 B for 20 names of 80 characters, 4,870 B worst case; typical under 0.5 KB",
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+   "writer": "HttpPoolCyclePorts.last_data_need_only -> ResearchDemandStore.open (existing evidence_ref field; no new file, store, schedule or writer)"
+  },
+  {
    "name": "research_demands.json case file (research-orchestrator-svc: /data/research-orchestrator/research_demands.json)",
    "owner": "research-orchestrator-svc (services/research/research_demand.py ResearchDemandStore._attach_case_file)",
    "writer": "ResearchDemandStore.open: one case_file + retrieval_influence snapshot attached per created demand, whole-file atomic rewrite (_save); duplicate opens and every list/reconcile read compose nothing and rewrite no case file",
