@@ -424,3 +424,72 @@ def test_empty_sample_is_not_a_pass():
     records.clear()
     assert run(bindings, stores) == {"exit_code": 77, "decisions": [], "failures": [],
                                      "waiting": [], "legacy": []}
+
+
+def add_current_sample(stores, records, did, bindings, destination):
+    """A current-shape decision that passes on its own."""
+    current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
+    records[current + "#intraday-enqueued"].update(
+        released_at="2026-12-02T12:00:00Z", decision_origin={
+            "binding_id": bindings[0]["binding_id"],
+            "replacement_binding_id": destination["binding_id"],
+            "retired_at": bindings[0]["retired_at"],
+            "decision_time": records[current + "#intraday-pending"]["decision_out"]["timestamp"],
+        })
+    return current
+
+
+@pytest.mark.parametrize("field,value", [
+    ("reason", "operator_paused"),
+    ("reason", "target_session_not_reconciled_by_expiry"),
+    ("operator_pause_window", {"reason_code": "operator_requested_pause"}),
+    ("hold_reason", "another-hold"),
+    ("expired_at", "2026-12-02T12:00:00Z"),
+])
+@pytest.mark.parametrize("shape", ["old", "current", "no_marker"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_expiry_evidence_on_a_fill_fails_that_row(field, value, shape, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+    if mixed:
+        current = add_current_sample(stores, records, did, bindings, destination)
+        assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-settlement"][field] = value
+    if shape == "current":
+        records[did + "#intraday-enqueued"].update(
+            released_at="2026-12-02T12:00:00Z", decision_origin=None)
+    elif shape == "no_marker":
+        del records[did + "#intraday-enqueued"]
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    assert report["waiting"] == []
+    if mixed:
+        assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("effective_at,retired_at,legacy", [
+    ("2026-12-02T10:00:00Z", "2026-12-02T11:00:00Z", True),
+    ("2026-12-02T10:00:00Z", "2026-12-02T10:00:00Z", True),  # empty but not contradictory
+    ("2026-12-02T10:00:00Z", "2026-12-02T09:30:00Z", False),
+    ("2026-12-02T11:30:00Z", "2026-12-02T11:00:00Z", False),  # retired before effective
+    (None, "2026-12-02T09:30:00Z", False),  # retired before the previous cutover
+])
+def test_every_intermediate_binding_needs_a_possible_lifetime(effective_at, retired_at, legacy):
+    bindings, stores, records, did, middle = cut_over_world()
+    final = bindings[-1]
+    middle["retired_at"] = final["effective_at"] = retired_at
+    if effective_at is None:
+        middle.pop("effective_at")
+    else:
+        middle["effective_at"] = effective_at
+    retire_destination(bindings, child="rb-third")
+    settlement = records[did + "#intraday-settlement"]
+    settlement["replacement_binding_id"] = final["binding_id"]
+    settlement["release_binding"] = load_probe(
+        "paper-parked-operator-pause").PaperSignalProducer._lifecycle_binding(final)
+    records[did + "#intraday-enqueued"]["released_to_binding_id"] = final["binding_id"]
+    report = run(bindings, stores)
+    if legacy:
+        assert_legacy_only(report, did)
+    else:
+        assert_failed(report, "invalid_outcome_evidence", did)

@@ -195,6 +195,7 @@ def _is_legacy_pre_r2_superseded(binding, by_id, did, pending, settled, marker, 
 # earlier than that source commit cannot have come from the current writer.
 R2_RELEASE_CLOCK_START = parse_ts("2026-12-02T23:11:46Z")
 PRE_R2_MARKER_KEYS = {"decision_id", "enqueued", "released_to_binding_id"}
+EXPIRY_ONLY_KEYS = {"expired_at", "reason", "hold_reason", "operator_pause_window"}
 
 
 def _paused_throughout(intervals, first, last):
@@ -226,8 +227,7 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
                    for record in (pending, out, settled))
             or settled["plan"] != plan or settled["decision_out"] != out
             or settled.get("target_day", plan["target_day"]) != plan["target_day"]
-            or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()
-            or settled.get("expired_at")):
+            or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()):
         raise ValueError("incomplete ownership")
     decided = parse_ts(out["timestamp"])
     if (parse_ts(plan["decision_time"]) != decided or not decided <= target
@@ -238,15 +238,19 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
     destination = _destination_at(binding, by_id, settled_at or latest, None, settled, marker, pending)
     # Lower bounds come from binding records and a recorded settlement clock only.
     lower = [parse_ts(destination["effective_at"])] if destination.get("effective_at") else []
-    step = binding
+    step, previous = binding, None
     while step is not destination:
         child = by_id[step["replacement_binding_id"]]
         metadata = child.get("metadata") or {}
         if (metadata.get("replacement_kind") != "forward"
                 or metadata.get("replacement_parent_binding_id") != step["binding_id"]):
             raise ValueError("unproven forward lineage")
-        lower.append(parse_ts(step["retired_at"]))
-        step = child
+        cutover = parse_ts(step["retired_at"])
+        if ((step.get("effective_at") and cutover < parse_ts(step["effective_at"]))
+                or (previous and cutover < previous)):
+            raise ValueError("contradictory lineage clocks")
+        lower.append(cutover)
+        step, previous = child, cutover
     observed = parse_ts(fill["price_observed_at"])
     if (not target <= observed <= latest
             or (settled_at and not observed <= settled_at <= latest)):
@@ -375,6 +379,10 @@ def check(bindings, store_for, *, now):
             if settled.get("status") == "settled":
                 if covered:
                     failures.append("operator_expiry:" + did)
+                    continue
+                # The writer never puts expiry evidence on a fill, whatever the marker shape.
+                if EXPIRY_ONLY_KEYS & set(settled):
+                    failures.append("invalid_outcome_evidence:" + did)
                     continue
                 if marker is None:
                     waiting.append("release_pending:" + did)
