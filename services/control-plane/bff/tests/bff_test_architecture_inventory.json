@@ -3042,6 +3042,13 @@
       "rationale": "Risk runtime classification and shared code capability catalog with real domain routers."
     },
     {
+      "file": "tests/test_cockpit_cause_codes.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Forced-cause tests for named degraded contributors, members and the governed holiday calendar on the management read model with zero main.py imports."
+    },
+    {
       "file": "tests/test_cockpit_pnl_today_reasons.py",
       "layer": "application",
       "imports_main": false,
