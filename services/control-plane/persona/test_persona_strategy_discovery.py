@@ -299,6 +299,19 @@ def test_stored_empty_pool_demand_skips_dataset_filter_and_preserves_scorer_back
     assert demand["missing_datasets"] == ["tw_broker_top", "tw_price_daily"]
 
 
+def test_empty_pool_keeps_the_scorers_ranking_scores_and_actions() -> None:
+    persona = _persona()
+    inputs = {
+        "strategy_seeds": [_seed(), _seed(seed_id="other", required_data=["order book"])],
+        "strategy_specs": [_admitted_spec("spec")],
+        "created_at": "2026-12-15T00:00:00Z",
+        "discovery_session_id": "test-demand",
+    }
+    expected = PersonaStrategyDiscoveryService().match_candidates(extract_persona_strategy_profile(persona), **inputs)
+    demand = {"short_measure": "no_live_members", "missing_datasets": ["tw_price_daily"]}
+    assert discover_for_demand(persona, demand, **inputs)["matches"] == [m.to_dict() for m in expected]
+
+
 def test_live_pool_compares_dataset_ids_on_both_sides() -> None:
     demand = {"short_measure": "effective_bets", "missing_datasets": ["dataset:tw_price_daily.open"]}
     result = discover_for_demand(

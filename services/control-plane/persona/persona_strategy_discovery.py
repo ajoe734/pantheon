@@ -530,6 +530,20 @@ class PersonaStrategyDiscoveryService:
             _candidate_from_strategy_spec(spec)
             for spec in strategy_specs
         ]
+        return self._rank_candidates(
+            profile, candidates, timestamp=timestamp,
+            discovery_session_id=discovery_session_id, include_blocked=include_blocked,
+        )
+
+    def _rank_candidates(
+        self,
+        profile: PersonaStrategyProfile,
+        candidates: Sequence[StrategyCandidate],
+        *,
+        timestamp: str,
+        discovery_session_id: str | None,
+        include_blocked: bool,
+    ) -> list[PersonaStrategyMatch]:
         matches = [
             self._score_candidate(
                 profile,
@@ -1367,8 +1381,9 @@ def _dataset_id(ref: str) -> str:
 def _is_test_or_provisioning(candidate: StrategyCandidate, raw: Mapping[str, Any]) -> bool:
     # Seed source_ids and spec provenance are projected into candidate.source_refs.
     # Raw notes retain punctuation that the scorer strips from risk terms.
-    refs = _flatten_strings([raw.get("source_refs"), _mapping(raw.get("provenance")).get("source_refs"),
-                             candidate.metadata.get("source_refs")])
+    refs = _flatten_strings(candidate.metadata.get("source_refs"))
+    if candidate.matched_object_type == "strategy_spec_seed":
+        refs.extend(_flatten_strings([raw.get("source_refs"), _mapping(raw.get("provenance")).get("source_refs")]))
     if any(ref.lower().startswith(_NON_MARKET_SOURCE_PREFIXES) for ref in (*candidate.source_refs, *refs)):
         return True
     notes = _flatten_strings([raw.get("risk_notes"), candidate.metadata.get("risk_notes")])
@@ -1409,11 +1424,11 @@ def discover_for_demand(
     # supplies it. Ignore that list for both filtering and demand-level backfill.
     missing = [] if demand.get("short_measure") == "no_live_members" else demand.get("missing_datasets") or []
     wanted = {_dataset_id(d) for d in missing if d}
-    kept_seeds: list[Any] = []
-    kept_specs: list[Any] = []
+    # Reuse the parsed candidates. An empty pool can send the whole page to scoring.
+    kept: list[StrategyCandidate] = []
     excluded: list[dict[str, str]] = []
     considered = 0
-    for kind, rows, bucket in (("seed", strategy_seeds, kept_seeds), ("spec", strategy_specs, kept_specs)):
+    for kind, rows in (("seed", strategy_seeds), ("spec", strategy_specs)):
         for raw in rows:
             considered += 1
             record = _to_mapping(raw)
@@ -1430,9 +1445,9 @@ def discover_for_demand(
             if reason:
                 excluded.append({"matched_object_id": candidate.matched_object_id, "reason": reason})
             else:
-                bucket.append(raw)
-    scored = PersonaStrategyDiscoveryService().match_candidates(
-        profile, strategy_seeds=kept_seeds, strategy_specs=kept_specs, created_at=created_at,
+                kept.append(candidate)
+    scored = PersonaStrategyDiscoveryService()._rank_candidates(
+        profile, kept, timestamp=created_at or _utc_now(),
         discovery_session_id=discovery_session_id, include_blocked=True)
     usable = [m for m in scored if m.status != "ignored"][:max(0, max_matches)]
     matches = [m.to_dict() for m in usable]
