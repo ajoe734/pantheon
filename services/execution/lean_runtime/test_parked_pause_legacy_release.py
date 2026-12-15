@@ -899,3 +899,120 @@ def test_current_receipt_needs_a_possible_lifetime_on_every_hop(patch):
     assert run(bindings, stores)["exit_code"] == 0
     bindings[1].update(patch)
     assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def settled_rows(shape):
+    """A cut-over row in each settled shape, alone or with a passing current row."""
+    bindings, stores, records, did, destination = cut_over_world()
+    bindings[0]["effective_at"] = "2026-12-01T00:00:00Z"
+    other = None
+    if shape.startswith("mixed"):
+        other = add_current_sample(stores, records, did, bindings, destination)
+        if shape == "mixed_current":  # damage the current row and keep the legacy one
+            did, other = other, did
+    elif shape == "current":
+        records[did + "#intraday-enqueued"].update(
+            released_at="2026-12-02T12:00:00Z", decision_origin=writer_origin(
+                records[did + "#intraday-pending"], bindings, destination))
+    elif shape == "no_marker":
+        del records[did + "#intraday-enqueued"]
+    assert run(bindings, stores)["failures"] == []
+    return bindings, stores, records, did, other
+
+
+SETTLED_SHAPES = ["old", "current", "no_marker", "mixed_old", "mixed_current"]
+
+
+def assert_one_row_rejected(bindings, stores, did, other):
+    report = run(bindings, stores)
+    assert report["exit_code"] == 1
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    kept = [row["decision_id"] for row in report["decisions"]] + [
+        item.split(":", 1)[1] for item in report["legacy"]]
+    assert "pre_r2_release:" + did not in report["legacy"]
+    assert other is None or other in kept
+
+
+def fill_patch(**values):
+    return lambda fill: fill.update(values)
+
+
+@pytest.mark.parametrize("damage", [
+    lambda fill: fill.pop("price"),
+    *[fill_patch(price=value) for value in (
+        -1, 0, True, None, "100", float("nan"), float("inf"), float("-inf"))],
+    lambda fill: fill.pop("execution_latency_claim"),
+    fill_patch(execution_latency_claim=1),
+    fill_patch(unwritten_key=1),
+], ids=["no-price", "negative", "zero", "bool", "null", "text", "nan", "inf", "-inf",
+        "no-latency-claim", "latency-claim", "extra-key"])
+@pytest.mark.parametrize("shape", SETTLED_SHAPES)
+def test_settled_fill_must_be_the_one_the_writer_wrote(damage, shape):
+    bindings, stores, records, did, other = settled_rows(shape)
+    damage(records[did + "#intraday-settlement"]["fill"])
+    assert_one_row_rejected(bindings, stores, did, other)
+
+
+@pytest.mark.parametrize("shape", SETTLED_SHAPES)
+def test_settled_row_without_a_fill_fails(shape):
+    bindings, stores, records, did, other = settled_rows(shape)
+    records[did + "#intraday-settlement"]["fill"] = None
+    assert_one_row_rejected(bindings, stores, did, other)
+
+
+def rewrite_row(records, did, *, plan=None, decided=None):
+    """Change every copy consistently so that only the named fact is contradictory."""
+    for name in ("#intraday-pending", "#intraday-settlement"):
+        records[did + name] = deepcopy(records[did + name])
+        records[did + name]["plan"].update(plan or {})
+        if decided:
+            records[did + name]["plan"]["decision_time"] = decided
+            records[did + name]["decision_out"]["timestamp"] = decided
+    if "target_day" in records[did + "#intraday-settlement"]:
+        records[did + "#intraday-settlement"]["target_day"] = (
+            records[did + "#intraday-settlement"]["plan"]["target_day"])
+    origin = (records.get(did + "#intraday-enqueued") or {}).get("decision_origin")
+    if decided and origin:
+        records[did + "#intraday-enqueued"]["decision_origin"] = {**origin, "decision_time": decided}
+
+
+@pytest.mark.parametrize("edit", [
+    {"plan": {"target_day": "2026-12-03"}},
+    {"plan": {"decision_time": "2026-12-03T03:00:00Z"}},  # after any release
+    {"plan": {"decision_time": "2026-12-01T06:00:00Z"}},  # not the signal clock
+    {"decided": "2026-12-02T08:00:00Z"},  # after the target open
+    {"decided": "2026-11-30T07:00:00Z"},  # before the source took effect
+    {"plan": {"execution_target_bar_start": "2026-12-02T00:59:00Z"}},  # not the session open
+], ids=["target-day", "late-plan-clock", "plan-clock", "after-open", "before-source", "open"])
+@pytest.mark.parametrize("shape", SETTLED_SHAPES)
+def test_every_settled_shape_checks_target_day_and_decision_clock(edit, shape):
+    bindings, stores, records, did, other = settled_rows(shape)
+    rewrite_row(records, did, **edit)
+    assert_one_row_rejected(bindings, stores, did, other)
+
+
+@pytest.mark.parametrize("observed,valid", [
+    ("2026-12-02T05:30:00Z", True), ("2026-12-02T05:29:59.999999Z", False),
+])
+@pytest.mark.parametrize("shape", SETTLED_SHAPES)
+def test_price_cannot_be_observed_before_the_session_closed(observed, valid, shape):
+    bindings, stores, records, did, other = settled_rows(shape)
+    records[did + "#intraday-settlement"]["fill"]["price_observed_at"] = observed
+    if valid:
+        assert run(bindings, stores)["failures"] == []
+    else:
+        assert_one_row_rejected(bindings, stores, did, other)
+
+
+@pytest.mark.parametrize("edit", [
+    {"plan": {"decision_time": "2026-12-03T03:00:00Z"}},
+    {"plan": {"target_day": "2026-12-03"}},
+])
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_real_current_writer_row_cannot_contradict_its_decision(edit, replacement, mixed):
+    bindings, stores, records, did = current_world(replacement)
+    other = add_sample(stores, records, did, bindings[0]["binding_id"], "-current") if mixed else None
+    assert run(bindings, stores)["exit_code"] == 0
+    rewrite_row(records, did, **edit)
+    assert_one_row_rejected(bindings, stores, did, other)

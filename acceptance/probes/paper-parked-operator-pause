@@ -25,8 +25,9 @@ destination current at that time, and pauses that together cover the whole windo
 fail. Otherwise it waits or fails. The target
 day and price observation never date a release.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -35,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.execution.lean_runtime.intraday_settlement import (
     PENDING_DISCOVERY_DAYS, SETTLEMENT_MODE, index_slot_id, operator_pause_covers_target, parse_ts,
 )
-from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ
+from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ, session_bounds
 from services.execution.lean_runtime.paper_signal_producer import (
     PaperSignalProducer, _retirement_scope, fetch_eligible_paper_bindings,
 )
@@ -268,14 +269,25 @@ def _require_source_ownership(binding, out):
         raise ValueError("contradictory artifact or environment")
 
 
-def _require_original_decision(binding, did, pending):
-    """Both settled paths: matching copies must also be this source's indexed decision."""
-    out = pending["decision_out"]
+def _require_original_decision(binding, did, pending, settled, target):
+    """Both settled paths: this source's indexed decision, admitted before its target open."""
+    out, plan = pending["decision_out"], pending["plan"]
     _require_source_ownership(binding, out)
     for part, required in ((pending, True), (out, True), (out["metadata"], False)):
         for key, value in (("decision_id", did), ("binding_id", binding["binding_id"])):
             if (required or key in part) and part.get(key) != value:
                 raise ValueError("decision identity not proven")
+    day = plan["target_day"]
+    opened, closed = session_bounds(date.fromisoformat(day))
+    if settled.get("target_day", day) != day or target != opened:
+        raise ValueError("inconsistent target day")
+    decided = parse_ts(out["timestamp"])
+    if (parse_ts(plan["decision_time"]) != decided or not decided <= target
+            or (binding.get("effective_at") and parse_ts(binding["effective_at"]) > decided)):
+        raise ValueError("inconsistent decision clock")
+    # The writer only fills from a bar reconciled after the target session closed.
+    if parse_ts(settled["fill"]["price_observed_at"]) < closed:
+        raise ValueError("price observed before the session closed")
 
 
 def _judge_pre_r2_release(binding, by_id, pending, settled, marker, target, intervals, now):
@@ -289,14 +301,8 @@ def _judge_pre_r2_release(binding, by_id, pending, settled, marker, target, inte
     # A binding takes releases only while current, so its retirement is an
     # exclusive upper bound written independently of the settlement records.
     latest = min(now, closed - timedelta(microseconds=1)) if closed else now
-    out, plan, fill = pending["decision_out"], pending["plan"], settled["fill"]
-    if (settled.get("target_day", plan["target_day"]) != plan["target_day"]
-            or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()):
-        raise ValueError("inconsistent target day")
-    decided = parse_ts(out["timestamp"])
-    if (parse_ts(plan["decision_time"]) != decided or not decided <= target
-            or (binding.get("effective_at") and parse_ts(binding["effective_at"]) > decided)):
-        raise ValueError("inconsistent decision clock")
+    plan, fill = pending["plan"], settled["fill"]
+    decided = parse_ts(pending["decision_out"]["timestamp"])
     settled_at = parse_ts(settled["settled_at"]) if "settled_at" in settled else None
     # A recorded settlement clock fixes which destination was current when it was written.
     destination, cutover = _destination_at(binding, by_id, settled_at or latest, None, settled, marker, pending)
@@ -331,6 +337,10 @@ def _judge_pre_r2_release(binding, by_id, pending, settled, marker, target, inte
     return "legacy"
 
 
+FILL_KEYS = {"price", "bar_start", "price_observed_at", "settlement_mode",
+             "is_live_fill_evidence", "execution_latency_claim"}
+
+
 def _require_same_decision(pending, settled):
     """Every settlement writer spreads the pending record and changes only status and fill."""
     if (any(settled.get(key) != value for key, value in pending.items() if key not in {"status", "fill"})
@@ -338,7 +348,13 @@ def _require_same_decision(pending, settled):
         raise ValueError("settlement contradicts the parked decision")
     fill = settled.get("fill")
     if fill is None:
+        if settled.get("status") == "settled":
+            raise ValueError("settled without a fill")
         return
+    price = fill.get("price")
+    if (set(fill) != FILL_KEYS or fill["execution_latency_claim"] is not None
+            or type(price) not in (int, float) or not 0 < price < math.inf):
+        raise ValueError("incomplete or contradictory fill")
     out = pending["decision_out"]
     # Only an expression closing leg rewrites a parked signal's direction; none rewrites its symbol.
     expression = (out.get("metadata") or {}).get("expression_decision") or {}
@@ -462,7 +478,7 @@ def check(bindings, store_for, *, now):
                     if EXPIRY_ONLY_KEYS & set(settled):
                         failures.append("invalid_outcome_evidence:" + did)
                         continue
-                    _require_original_decision(binding, did, pending)
+                    _require_original_decision(binding, did, pending, settled, target)
                     if marker is None:
                         waiting.append("release_pending:" + did)
                         if "settled_at" not in settled:
