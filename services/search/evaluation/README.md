@@ -112,6 +112,21 @@ and the keep or switch decision remain with
 `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`, measured on the dev host.
 Offline tests are wiring checks, not retrieval-quality or hosted evidence.
 
+### Tests
+
+`services/search/tests/test_retrieval_eval_replay.py` has two kinds of test.
+The offline ones use a stand-in for the PostgreSQL backend and check wiring and
+admission only. The three `test_pg_*` tests run the real lexical, dense, hybrid
+and second-stage rankings, the read-only session and the CLI against a throwaway
+container of the image `docker-compose.yml` pins for `retrieval-postgres`
+(`PGVECTOR_IMAGE` in `test_index_one_active_row_per_page.py`). The container
+carries the `scripts/disposable_container.py` labels, listens on localhost only
+and is removed when the module finishes. No DSN is needed and no product
+database is touched. They skip only when Docker is unavailable, and a skip is
+not a pass. They use fixed test vectors and whitespace tokens, so they say
+nothing about retrieval quality. They need `ranx` from
+`services/search/requirements.lock`.
+
 ## Historical manifest
 
 `retrieval_manifest.json` comes from a withdrawn evaluation built on fixtures and

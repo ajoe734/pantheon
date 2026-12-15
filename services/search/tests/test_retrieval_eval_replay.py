@@ -3,7 +3,8 @@
 The offline tests use a stand-in for the PostgreSQL backend: they exercise the
 real gateway, KeywordRetriever and BM25 second stage, but say nothing about the
 PostgreSQL lexical, dense or hybrid rankings. Only the test_pg_* tests do, and
-they need PANTHEON_RETRIEVAL_INTEGRATION_DSN. Their vectors are fixed test
+they run on the throwaway pgvector container of test_index_one_active_row_per_page and skip
+only when Docker is unavailable. Their vectors are fixed test
 vectors, so no test here measures retrieval quality.
 """
 from __future__ import annotations
@@ -12,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from itertools import permutations
 import json
 import math
-import os
 from types import SimpleNamespace
 import uuid
 
@@ -22,6 +22,7 @@ from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, Jso
 from services.knowledge.evidence.models import KnowledgeObject
 from services.search.evaluation import replay_rankings, run_retrieval_eval as runner
 from services.search.filters import SearchAccessContext
+from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
 from services.source_ingestion.connectors import SourceRecord
 
 NOW = datetime.now(timezone.utc)
@@ -307,15 +308,18 @@ class _FixedVectors:
 
 
 @pytest.fixture
-def pg_corpus(tmp_path, monkeypatch):
-    dsn = os.getenv("PANTHEON_RETRIEVAL_INTEGRATION_DSN")
-    if not dsn:
-        pytest.skip("Set PANTHEON_RETRIEVAL_INTEGRATION_DSN for isolated pgvector integration")
+def pg_corpus(tmp_path, monkeypatch, pgvector_dsn):
+    dsn = pgvector_dsn
     pytest.importorskip("ranx")
     from services.search import pg_retrieval
     from services.search.index_pipeline import _knowledge_object_to_retrieval_record
 
     monkeypatch.setattr(pg_retrieval, "LocalEmbeddingEngine", _FixedVectors)
+    # The corpus is already space separated. A segmentation dictionary would change what
+    # "營收" is (jieba's bundled one cuts it into single characters that BM25 drops), and
+    # this test is about the rankers, not the dictionary.
+    monkeypatch.setattr(pg_retrieval, "lexical_text", str)
+    monkeypatch.setattr(replay_rankings, "lexical_text", str)
     tenant = f"replay-{uuid.uuid4().hex[:10]}"
     store = tmp_path / "e.jsonl"
     repository = _corpus(store, tenant)

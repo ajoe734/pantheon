@@ -16,22 +16,42 @@
   },
   "second_stage_assets": "FullTextRetriever BM25 is packaged with Search and was reused. The pinned bge-reranker-v2-m3 cross-encoder is packaged only in deploy/hindsight, and docker-compose.yml runs that service with the rrf reranker because the cross-encoder took 5-10 s per recall",
   "verification": {
-    "environment": "Python 3.12.3, ranx 0.3.21, psycopg 3.3.6, pgvector client 0.5.0, jieba 0.42.1, pytest 9.2.0; existing local venv; no pgvector server",
+    "environment": "Python 3.12.3, ranx 0.3.21, jieba 0.42.1, qdrant-client 1.19.0 installed from services/search/requirements.lock into a /tmp venv layered over .venv-pantheon via PYTHONPATH; Docker 29.7.2; image digest a132765ec351 present locally",
+    "reproduced_before_change": "without PANTHEON_RETRIEVAL_INTEGRATION_DSN: 3 skipped (test_pg_*)",
     "runs": [
-      {"scope": "tests/test_retrieval_eval_replay.py", "passed": 22, "skipped": 3, "failed": 0},
-      {"scope": "tests/test_retrieval_query_log.py", "passed": 53, "skipped": 6, "failed": 0},
-      {"scope": "tests/test_retrieval_activation.py", "passed": 18, "skipped": 2, "failed": 0},
-      {"scope": "tests/test_local_retrieval_isolation.py", "passed": 2, "skipped": 5, "failed": 0},
-      {"scope": "pytest services/search", "passed": 447, "skipped": 43, "failed": 1},
-      {"scope": "tests/test_search_memory_bound.py alone", "passed": 16, "skipped": 0, "failed": 0}
+      {
+        "scope": "test_retrieval_eval_replay.py -k test_pg_",
+        "passed": 3,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "scope": "test_retrieval_eval_replay.py + test_index_one_active_row_per_page.py + test_retrieval_schema_on_start.py + test_retrieval_activation.py",
+        "passed": 64,
+        "skipped": 2,
+        "failed": 0,
+        "skip_reason": "test_retrieval_activation.py two tests still need a manual DSN; untouched by this task"
+      },
+      {
+        "scope": "test_retrieval_query_log.py on a labelled disposable container with manual DSN and jieba bundled dictionary",
+        "passed": 59,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "scope": "pytest services/search (no DSN)",
+        "passed": 450,
+        "skipped": 40,
+        "failed": 1
+      }
     ],
-    "known_failure": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count fails in the whole-suite run and passes when its file runs alone; the #8933 evidence records the same on its base"
+    "known_failure": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count fails in the whole-suite run and passes alone (16 passed in test_search_memory_bound.py); the #8933 evidence records the same",
+    "cleanup": "no pantheon.disposable.purpose container remained after any run"
   },
   "not_verified": [
-    "No test against PostgreSQL or pgvector ran: starting the isolated container needed an approval this worker did not receive, and no local server with pgvector exists",
-    "The three test_pg_* tests in test_retrieval_eval_replay.py have never been executed, so the real lexical, dense and hybrid rankings, the read-only session and the candidate scope query are unverified (acceptance 2, 3 and 6)",
-    "The multilingual-e5-large model was not loaded; the replay tests use fixed test vectors",
-    "branch-ci runs services/search without pgvector and without ranx, so CI does not close these gaps"
+    "The multilingual-e5-large model was not loaded; the pg tests use fixed test vectors",
+    "branch-ci runs services/search without ranx; whether CI has Docker for the test_pg_* tests was not checked, so it may skip them there",
+    "test_retrieval_query_log.py run needed a manual DSN and SEARCH_JIEBA_DICTIONARY; its six DSN tests are not on the shared fixture"
   ],
   "offline_only": "Offline replay tests use a stand-in for the PostgreSQL backend; they check wiring and admission, not retrieval quality or hosted coverage",
   "capability_gaps_for_real_data": [
@@ -39,5 +59,7 @@
     "PostgresStreamingEvidenceRepository refuses to list more than 2000 objects, so keyword_fallback cannot run over a larger corpus",
     "A stated replay context cannot be verified against the original request"
   ],
-  "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements and the keep or switch decision"
+  "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements and the keep or switch decision",
+  "fixture_commit_note": "pgvector fixture image aligned to docker-compose.yml retrieval-postgres (pgvector/pgvector:0.8.0-pg16@sha256:a132765e...); test_pg_* reuse the dsn fixture of test_index_one_active_row_per_page.py",
+  "finding_fixed": "First real run of test_pg_rankers_are_independent_and_scoped failed: jieba's bundled dictionary cuts the query term into single characters that FullTextRetriever drops, so hybrid-bm25-rerank-v1 did not reorder. The test corpus is already space separated, so the test now uses whitespace tokens for pg_retrieval and replay_rankings instead of depending on the environment's dictionary. Production code unchanged."
 }
