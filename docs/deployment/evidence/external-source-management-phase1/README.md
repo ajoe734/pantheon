@@ -77,3 +77,18 @@ must exit non-zero even though `--functional-only` passes:
 python3 scripts/verify_external_source_management_acceptance.py --offline-only
 python3 scripts/verify_external_source_management_acceptance.py
 ```
+
+## The browser-evidence producer is retired
+
+Contract item 1 accepts provenance only from the execute-plans workflow
+`srcm-p1-mgmt-ui-hosted-acceptance.yml` (`_verify_browser_provenance` in
+`scripts/verify_external_source_management_acceptance.py`). That workflow
+accepted only the retired host `35.201.204.12`, ran one read-only hosted case,
+and never wrote a v2 browser manifest, a HAR file or the ten journey receipts.
+`FE-DEAD-CODE-CLEANUP-R2-20261215` removes it from execute-plans.
+
+Full verification therefore has no producer. It exited non-zero before the
+removal and still does. The verifier is unchanged and stays fail-closed:
+whoever builds a producer for these ten journeys changes the pinned workflow
+name, its test and this section in the same change. The obligation is tracked
+as F04 in `docs/04/pantheon_delivery_work_packages_2026-12-15/`.

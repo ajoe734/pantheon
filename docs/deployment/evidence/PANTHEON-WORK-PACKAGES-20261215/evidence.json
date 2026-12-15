@@ -1,0 +1,44 @@
+{
+ "task_id": "PANTHEON-WORK-PACKAGES-20261215",
+ "repository": "ajoe734/pantheon",
+ "base_branch": "dev",
+ "change_type": "documentation only; no code, workflow, configuration or task state changes",
+ "source": {
+  "pull_request": "https://github.com/ajoe734/pantheon/pull/8928",
+  "head_sha": "f76facbdab744cf2b30ded9d97d9cd02189c73c5",
+  "note": "First version of the specifications, written by ChatGPT. Every item was re-read against the code, the task records and the workflow runs, and corrected in place. The structured copy (work_items.json) is not carried over, so there is one source for each item."
+ },
+ "read_at": {
+  "date": "2026-12-15",
+  "pantheon_dev": "ec258f0cd7a2507d81dc4c2cb333f4e5ab4e23ef",
+  "execute_plans_dev": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+  "task_records": "live TaskStore and archive, read only"
+ },
+ "items": {
+  "total": 36,
+  "new_task_needed": 18,
+  "continues_existing_task": 7,
+  "no_new_task": 7,
+  "roadmap": 4
+ },
+ "register": {
+  "pull_request": "https://github.com/ajoe734/pantheon/pull/8945",
+  "note": "Defects confirmed here that had no row are recorded there, so each item that needs a new task points to an existing register row."
+ },
+ "checks": [
+  {"check": "relative links and anchors in the work-package folder", "result": "0 broken"},
+  {"check": "every item has a priority, a disposition and a register line; the index is generated from the item files", "result": "36 of 36"},
+  {"check": "Markdown table column counts", "result": "consistent"},
+  {"check": "git diff --check", "result": "clean"}
+ ],
+ "limits": [
+  "Hosted was not accessed; hosted statements come from workflow artifacts, task records and the problem register.",
+  "Task states are a 2026-12-15 reading and go out of date.",
+  "Resource fields marked as to be measured have no number yet.",
+  "Findings that could not be confirmed are marked as open inside the item."
+ ],
+ "residual_findings": [
+  "Open operator decision: whether replacing a binding that holds positions must be proven on hosted, and at what scope (item L05).",
+  "Open operator decision: whether pull request 8890 (2026-12-14 system audit) is merged or closed; these documents do not depend on it."
+ ]
+}
