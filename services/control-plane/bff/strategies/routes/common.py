@@ -729,10 +729,10 @@ class StrategyRouteContext:
         return read_strategy_bindings(self.get_read_store_port())
 
     def read_strategy_telemetry(self) -> Any:
-        """Telemetry summaries owner read alone; None when unavailable."""
+        """Telemetry summaries owner read alone; None when unavailable, owner failures raise."""
         from services.control_plane.bff.management_read_models.service import read_strategy_telemetry
 
-        return read_strategy_telemetry(self.get_read_store_port())
+        return read_strategy_telemetry(self.get_read_store_port(), raise_errors=True)
 
     def select_strategy_paper_account(
         self, bindings: Any, strategy_id: str, persona_lookup: Optional[PersonaStateLookup] = None

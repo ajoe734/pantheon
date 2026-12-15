@@ -191,7 +191,7 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
             if error is None and reason is None:
                 return {"status": "ok", "source": source}
             return {"status": "unavailable", "source": source,
-                    "reason": reason or getattr(error, "reason", None) or f"owner_read_failed:{type(error).__name__}"}
+                    "reason": reason or paper_results.owner_error_reason(error)}
 
         data: Dict[str, Any] = {
             "strategy_id": strategy_id, "status": "ok", "reason": None,
@@ -248,8 +248,9 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                         if not isinstance(summary, dict):
                             summary_error = "runtime_summary_not_current"
                 except Exception as exc:  # noqa: BLE001
-                    summary_error = getattr(exc, "reason", None) or f"owner_read_failed:{type(exc).__name__}"
+                    summary_error = paper_results.owner_error_reason(exc)
                 facts = paper_results.ledger_facts(summary) if summary_error is None else None
+                refusal = paper_results.current_ledger_refusal(summary) if summary_error is None else None
                 currency = None
                 if history is not None:
                     fills_all = paper_results.project_fills(history)
@@ -273,7 +274,7 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                         data["account"] = paper_results.project_account(summary, currency)
                     else:
                         surfaces["paper_ledger_facts"] = _surface(
-                            "telemetry_runtime_summaries", reason="ledger_account_facts_missing")
+                            "telemetry_runtime_summaries", reason=refusal or "ledger_account_facts_missing")
                     if isinstance(summary.get("pool_risk_snapshots"), list):
                         data["equity"] = paper_results.project_equity(summary)
                     else:

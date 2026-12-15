@@ -2263,13 +2263,19 @@ def read_strategy_bindings(store: Any) -> Optional[List[Any]]:
         return None
 
 
-def read_strategy_telemetry(store: Any) -> Optional[List[Any]]:
-    """The Telemetry summaries owner read; None when unavailable."""
+def read_strategy_telemetry(store: Any, *, raise_errors: bool = False) -> Optional[List[Any]]:
+    """The Telemetry summaries owner read; None when unavailable.
+
+    ``raise_errors`` keeps the owner's typed failure (timeout, refusal) for a
+    caller that reports the reason instead of a bare "unavailable".
+    """
     if store is None or not hasattr(store, "list_telemetry_summaries"):
         return None
     try:
         res = store.list_telemetry_summaries() or []
     except Exception:
+        if raise_errors:
+            raise
         return None
     return list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
 

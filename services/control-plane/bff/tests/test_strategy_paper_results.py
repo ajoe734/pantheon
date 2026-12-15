@@ -497,3 +497,81 @@ def test_paper_results_never_reads_the_slippage_metric(monkeypatch) -> None:
     data = _get(client, RT_0050).json()["data"]
     assert data["slippage"]["status"] == "not_modeled" and data["slippage"]["value_bps"] is None
     assert read == []
+
+
+# -- review r3: current ledger refusal, wrapped transport errors --------------------------
+
+def _refused(account=RT_0050):
+    acct = copy.deepcopy(ACCOUNTS[account])
+    book = acct["summary"]["ledger_book"]
+    book["refusal"] = {"code": "paper_ledger_persist_error", "at": "2026-12-15T08:21:00Z"}
+    book["event_time"] = "2026-12-15T08:20:00Z"
+    return {account: acct}
+
+
+def test_current_ledger_refusal_hides_the_old_account_facts(monkeypatch) -> None:
+    accounts = _refused()
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_0050).json()
+    data, surfaces = body["data"], body["meta"]["surfaces"]
+    assert data["status"] == "partial" and data["reason"] == "paper_ledger_facts_unavailable"
+    assert data["account"] is None and data["costs"]["matches_ledger"] is None
+    assert surfaces["paper_ledger_facts"]["status"] == "unavailable"
+    assert surfaces["paper_ledger_facts"]["reason"] == "paper_ledger_persist_error"
+    assert len(data["fills"]) == 8 and len(data["equity"]["series"]) > 0
+    assert data["costs"]["cost_total"] == pytest.approx(159.57, abs=0.01)
+
+
+def test_ledger_refusal_recovers_when_a_newer_book_is_stored(monkeypatch) -> None:
+    accounts = _refused()
+    book = accounts[RT_0050]["summary"]["ledger_book"]
+    book["event_time"] = "2026-12-15T08:22:00Z"  # a book published after the refusal
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_0050).json()
+    assert body["data"]["status"] == "ok" and body["data"]["account"]["fill_count"] == 8
+    assert body["data"]["costs"]["matches_ledger"] is True
+    assert "paper_ledger_facts" not in body["meta"]["surfaces"]
+
+
+def test_refusal_together_with_history_failure_is_not_a_success(monkeypatch) -> None:
+    accounts = _refused()
+    client = _client(_Store(accounts), _History(accounts, refuse={RT_0050}), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["status"] == "partial" and data["fills"] is None and data["account"] is None
+    assert len(data["equity"]["series"]) > 0
+
+
+def test_wrapped_transport_timeout_is_a_nonempty_string_reason(monkeypatch) -> None:
+    import urllib.error
+
+    def wrapped(runtime_id, binding_id):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    client = _client(_Store(ACCOUNTS), wrapped, monkeypatch)
+    body = _get(client, RT_0050).json()
+    reason = body["meta"]["surfaces"]["paper_account_history"]["reason"]
+    assert reason == "owner_read_failed:TimeoutError"
+
+
+def test_summary_read_exception_keeps_its_reason(monkeypatch) -> None:
+    import urllib.error
+
+    class Typed(RuntimeError):
+        reason = "telemetry_summaries_refused"
+
+    store = _Store(ACCOUNTS)
+
+    def boom():
+        raise Typed("x")
+
+    store.list_telemetry_summaries = boom
+    body = _get(_client(store, _History(ACCOUNTS), monkeypatch), RT_0050).json()
+    assert body["meta"]["surfaces"]["paper_runtime_summary"]["reason"] == "telemetry_summaries_refused"
+
+    def wrapped():
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    store.list_telemetry_summaries = wrapped
+    body = _get(_client(store, _History(ACCOUNTS), monkeypatch), RT_0050).json()
+    assert body["meta"]["surfaces"]["paper_runtime_summary"]["reason"] == "owner_read_failed:TimeoutError"
+    assert len(body["data"]["fills"]) == 8

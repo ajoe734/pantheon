@@ -128,6 +128,37 @@ def project_costs(fills: List[Dict[str, Any]], account_facts: Optional[Dict[str,
     }
 
 
+def owner_error_reason(error: Optional[BaseException]) -> str:
+    """A safe, non-empty string code for an owner read failure (never an exception object).
+
+    A typed owner reason (a string) is kept; a transport error that wraps another
+    exception (``URLError(TimeoutError)``) is named after the wrapped one.
+    """
+    exc: Any = error
+    for _ in range(6):
+        if not isinstance(exc, BaseException):
+            break
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+        if not isinstance(reason, BaseException) or reason is exc:
+            break
+        exc = reason
+    name = type(exc).__name__ if isinstance(exc, BaseException) else "unknown"
+    return f"owner_read_failed:{name}"
+
+
+def current_ledger_refusal(summary: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The owner code of a refusal newer than the stored book, else None."""
+    book = summary.get("ledger_book") if isinstance(summary, dict) else None
+    refusal = book.get("refusal") if isinstance(book, dict) else None
+    if not isinstance(refusal, dict) or not refusal.get("code"):
+        return None
+    at, stored = _parse(refusal.get("at")), _parse(book.get("event_time"))
+    later = at > stored if at is not None and stored is not None else str(refusal.get("at")) > str(book.get("event_time"))
+    return str(refusal["code"]) if later else None
+
+
 def project_slippage() -> Dict[str, Any]:
     """The paper runtime fills at the reference price; no owner models slippage."""
     return {"status": "not_modeled", "value_bps": None,
@@ -148,6 +179,9 @@ def project_account(summary: Dict[str, Any], currency: Optional[str]) -> Dict[st
 
 
 def ledger_facts(summary: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Account facts of the published book; None when absent or a current refusal supersedes it."""
+    if current_ledger_refusal(summary):
+        return None
     book = summary.get("ledger_book") if isinstance(summary, dict) else None
     facts = book.get("account_facts") if isinstance(book, dict) else None
     return facts if isinstance(facts, dict) and facts else None
