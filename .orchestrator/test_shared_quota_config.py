@@ -58,7 +58,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
                     observed_at=self.now, valid_for_seconds=3600)
         return {"workers": {}, "queue": {"events": {}}, "delivery_health": snapshot}
 
-    def decision(self, state, lane, **reservations):
+    def decision(self, state, lane, *, requested_endpoint_id=None, **reservations):
         snapshot = admission.AdmissionSnapshot(
             now=self.now,
             endpoint_health=supervisor._admission_health_records(state["delivery_health"], "endpoints"),
@@ -67,7 +67,8 @@ class SharedQuotaConfigTests(unittest.TestCase):
             **reservations)
         return admission.evaluate_dispatch_intent(
             admission.TaskIntent("QUOTA-TEST", "in_progress", lane.assignment_identity,
-                                 "Codex2", True), lane, snapshot)
+                                 "Codex2", True), lane, snapshot,
+            requested_endpoint_id=requested_endpoint_id)
 
     def fail_quota(self, state, lane, retry_at=None):
         self.assertTrue(supervisor.record_delivery_health_failure(
@@ -188,10 +189,8 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertEqual(len(set(homes.values())), len(homes),
                              "Different accounts share a Codex home")
 
-    def test_source_codex_slots_use_the_registered_profile_and_account_cap(self):
-        self.config = self.source_config
+    def _codex_slot_lanes(self):
         providers = self.config["providers"]
-        covered = 0
         for name, agent in self.config["agents"].items():
             provider = providers.get(agent.get("provider"), {})
             slots = supervisor.logical_worker_slot_ids(self.config, name)
@@ -200,6 +199,13 @@ class SharedQuotaConfigTests(unittest.TestCase):
             lane = supervisor.delivery_lane_for_agent(self.config, name)
             account = supervisor.agent_account_id(self.config, name)
             cap = self.config["ready_dispatcher"]["max_concurrent_per_account"][account]
+            yield name, provider, slots, lane, account, cap
+
+    def test_source_codex_slots_use_the_registered_profile_and_account_cap(self):
+        self.config = self.source_config
+        providers = self.config["providers"]
+        covered = 0
+        for name, provider, slots, lane, account, cap in self._codex_slot_lanes():
             with self.subTest(lane=name):
                 self.assertEqual({e.endpoint_id for e in lane.endpoints}, set(slots))
                 for endpoint in lane.endpoints:
@@ -212,6 +218,70 @@ class SharedQuotaConfigTests(unittest.TestCase):
                     self.assertEqual(at_cap.reason, admission.DispatchBlockReason.ACCOUNT_CAPACITY_REACHED)
                     covered += 1
         self.assertGreater(covered, 0, "Expected a lane with more slots than account capacity")
+
+    def test_codex_slot_auth_recovery_respects_exact_dispatch_and_account_gates(self):
+        self.config = self.source_config
+        covered = 0
+        for name, _, slots, lane, account, cap in self._codex_slot_lanes():
+            if not 0 < cap < len(slots) or len(slots) < 3:
+                continue
+            with self.subTest(lane=name):
+                self._check_slot_auth_recovery(lane, slots, account, cap)
+                covered += 1
+        self.assertGreater(covered, 0, "Expected shared slots with a binding account cap")
+
+    def _check_slot_auth_recovery(self, lane, slots, account, cap):
+        state = self.healthy((lane.lane_id,))
+        target, sibling, peer = slots[:3]
+
+        def exact(slot, reserved=0):
+            return self.decision(state, lane, requested_endpoint_id=slot,
+                                 account_reserved={account: reserved})
+
+        def assert_blocked(slot, reason, reserved=0):
+            decision = exact(slot, reserved)
+            self.assertFalse(decision.eligible)
+            self.assertEqual(decision.reason, reason)
+
+        def observe(slot, source="live", **probe):
+            return supervisor.apply_delivery_health_observations(self.config, state, [{
+                "endpoint_id": slot, "account_id": account,
+                "probe": {"source": source, "ready": True,
+                          "checked_at": self.now.isoformat(), **probe},
+            }])
+
+        for slot in (target, sibling):
+            self.assertTrue(exact(slot).eligible)
+            self.assertTrue(supervisor.record_delivery_health_failure(
+                self.config, state, agent_id=slot, failure_kind="auth"))
+        failed_at = self.now
+        self.now += timedelta(seconds=1)
+        self.assertTrue(observe(peer))
+        self.assertTrue(exact(peer).eligible)
+        self.assertFalse(observe(target, source="cached"))
+        self.assertFalse(supervisor.record_delivery_health_worker_progress(
+            self.config, state, {"agent_id": target,
+                                 "last_work_progress_at": failed_at.isoformat()}))
+        for slot in (target, sibling):
+            assert_blocked(slot, admission.DispatchBlockReason.ENDPOINT_HEALTH_UNAVAILABLE)
+
+        self.assertTrue(observe(target))
+        recovered = exact(target, cap - 1)
+        self.assertTrue(recovered.eligible)
+        self.assertEqual(recovered.endpoint_id, target)
+        assert_blocked(sibling, admission.DispatchBlockReason.ENDPOINT_HEALTH_UNAVAILABLE)
+        assert_blocked(target, admission.DispatchBlockReason.ACCOUNT_CAPACITY_REACHED, reserved=cap)
+
+        # Credential evidence can repair the sibling while the account
+        # is cooling down, but cannot attest to available capacity.
+        self.assertTrue(supervisor.record_delivery_health_failure(
+            self.config, state, agent_id=peer, failure_kind="quota_terminal"))
+        self.now += timedelta(seconds=1)
+        self.assertTrue(observe(sibling, probe_kind="auth"))
+        self.assertEqual(health.endpoint_health_entry(
+            state["delivery_health"], sibling)["state"], "healthy")
+        for slot in (target, sibling, peer):
+            assert_blocked(slot, admission.DispatchBlockReason.ACCOUNT_RETRY_AFTER)
 
     def test_auth_failure_remains_endpoint_local(self):
         for failed_lane, peer in (self.lanes, self.lanes[::-1]):
