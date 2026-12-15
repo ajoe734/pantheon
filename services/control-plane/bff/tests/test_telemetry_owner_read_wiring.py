@@ -25,13 +25,24 @@ def telemetry_owner(monkeypatch):
     summaries = [
         {"runtime_id": "runtime-a", "tenant_id": "tenant-a", "total_trades": 4},
         {"runtime_id": "runtime-b", "tenant_id": "tenant-b", "total_trades": 8},
+        {"runtime_id": "runtime-a-retired", "tenant_id": "tenant-a", "total_trades": 1, "retired": True},
     ]
-    calls = []
+
+    class Calls(list):
+        retired_flags: list
+
+    calls = Calls()
+    calls.retired_flags = []
 
     class SummaryService:
-        def list_runtime_summaries(self, *, tenant_id):
+        def list_runtime_summaries(self, *, tenant_id=None, include_retired=False):
             calls.append(tenant_id)
-            return [row for row in summaries if row["tenant_id"] == tenant_id]
+            calls.retired_flags.append(include_retired)
+            return [
+                row for row in summaries
+                if row["tenant_id"] == tenant_id
+                and (include_retired or row.get("retired") is not True)
+            ]
 
     monkeypatch.setattr(telemetry_main, "_get_service", lambda: SummaryService())
     token = encode_jwt_hs256(
@@ -80,6 +91,7 @@ def test_production_factory_reads_real_telemetry_route_with_caller_and_selected_
         assert summaries == [{"runtime_id": "runtime-b", "tenant_id": "tenant-b", "total_trades": 8}]
         assert ports.get_telemetry_summary("runtime-b")["tenant_id"] == "tenant-b"
         assert calls == ["tenant-b", "tenant-b"]
+        assert calls.retired_flags == [False, False]
         assert ports.dataset_source("telemetry_summaries") == "service"
     finally:
         _reset_request(context)
@@ -107,6 +119,7 @@ def test_cookie_session_context_reaches_telemetry_owner_when_authorization_heade
     assert response.status_code == 200, response.text
     assert response.json()["items"] == [{"runtime_id": "runtime-a", "tenant_id": "tenant-a", "total_trades": 4}]
     assert calls == ["tenant-a"]
+    assert calls.retired_flags == [False]
 
 
 def test_owner_summary_reads_require_request_authorization(telemetry_owner):
