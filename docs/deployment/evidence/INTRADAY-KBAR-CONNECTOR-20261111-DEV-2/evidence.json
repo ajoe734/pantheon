@@ -1,0 +1,37 @@
+{
+  "task_id": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "development_for": "INTRADAY-KBAR-CONNECTOR-20261111",
+  "resume_point": "After merge, the original receipt collector for INTRADAY-KBAR-CONNECTOR-20261111 reads `dev_builder_cache_cap` from the next normal Dev build, then compares it with the WP3.3 same-mount capacity (INTRADAY-KBAR-CONNECTOR-20261111-DEV) and the KBar schedule result. The original card and its candidate are unchanged.",
+  "base_sha": "bd2f7a3a503c02b354aaec4a95ae7a2cb99da3a0",
+  "problem": {
+    "runs": "49233176179 job 151461690062 and 49248562343 job 151512577819",
+    "observed": "Both after_build reads of both builds (4) hit rc124 at 45s: status=not_done reason=cache_size_unverifiable cap=16GB before_bytes=unknown after_bytes=unknown (Human/Ops readback 2026-12-14; job 151512577819 log re-read by the owner).",
+    "relation_to_8429": "#8429 bounded dev_docker_builder_cache_bytes with the timeout but kept the global `docker system df` walk."
+  },
+  "builder_and_statistics_facts": {
+    "hosted_has_no_buildx": "Job 151512577819 log prints the CLI warning `Install the buildx component to build images with BuildKit` around the `docker builder prune` calls. `docker builder du` / `docker buildx du` exist only in the buildx plugin, so neither is usable there.",
+    "same_builder": "Without buildx, `docker builder prune` is the engine prune API of the daemon's embedded BuildKit; `docker system df` reports that same builder. The new query goes to the unix socket of the endpoint the docker CLI itself uses.",
+    "same_statistic": "moby docker-v29.1.3 daemon/server/router/system/system_routes.go: `type=build-cache` calls only s.builder.DiskUsage, the same call the unfiltered request makes; daemon/internal/builder-next/builder.go sets TotalSize = sum of every record size. docker/cli v29.1.3 cli/command/system/df.go formats the Build Cache row from that BuildCache usage.",
+    "unit": "Exact bytes. The CLI row was the same number rounded to 4 significant decimal digits. The cap is still parsed as binary units.",
+    "local_check": "Read-only on the development host (Docker 29.7.2): the new function returned 7507044522 while `docker system df` printed `Build Cache|7.507GB`; the sum of all item sizes was 7507044522 and the sum of non-shared items 1060168842.",
+    "cap_scope_note": "BuildKit v0.33.0 cache/manager.go prune excludes Shared records when applying keep-storage, while the reported total (before and after this change) includes them. total >= non-shared, so this can report still_over_cap too often but cannot pass falsely. Unchanged by this task."
+  },
+  "change": {
+    "scripts/deploy_nonprod_vm.sh": "dev_docker_builder_cache_bytes replaces `docker system df` with GET /v1.52/system/df?type=build-cache under the same single timeout; exit 65 and unknown for a non-unix endpoint or a BUILDX_BUILDER naming another builder; unknown for command failure or an untrusted response. before_read/after_read messages say `build-cache query`. docker_storage_diagnostics, prune commands, call counts, the cap, image protection, rollback and health gates are unchanged.",
+    "scripts/test_deploy_nonprod_vm.py": "Cache cap stubs answer the context lookup and the query while `system df` stalls. Adds two consecutive builds, zero / at-cap / over-cap, malformed responses, command failure, identity mismatch and a response larger than the argv limit."
+  },
+  "verification": {
+    "reproduction": "Same stub (`docker system df` stalls, query answers), cap_dev_docker_builder_cache_after_build run twice with timeout=1: base script made 4 system df calls, all rc124, both builds not_done cache_size_unverifiable; new script made 0 system df calls and 4 queries, both builds status=done with numeric before/after.",
+    "bash_n": "bash -n scripts/deploy_nonprod_vm.sh passed",
+    "deploy_vm_tests": "scripts/test_deploy_nonprod_vm.py full run before installing requirements.txt: 293 passed, 6 skipped, 18 failed (missing modules such as fastapi). After installing: -k 'finmind or paper_signal or preflight_and_readback' 42 passed, which includes those 18.",
+    "adjacent_tests": "telemetry_prune, management_ai_postgres_bootstrap, deploy bootstrap, env parity, source_ingest diagnostics, runtime state, compensation, release gate and measure_hosted_storage tests: 247 passed, 16 skipped, 8 failed.",
+    "pre_existing_failures": "The same 8 test ids (3 bootstrap_contract, 3 env_parity, 2 source_ingest_deploy_diagnostics) fail on an export of the base SHA in the same venv."
+  },
+  "not_proven": [
+    "Hosted duration of the build-cache query. The stubs cannot measure it; if it exceeds the timeout the result stays unknown / not_done.",
+    "Hosted result itself: needs the receipt from a normal build after merge. No hosted operation or manual build was performed.",
+    "Source capacity recovery: a working cache read does not show that disk_budget_exhausted is resolved."
+  ]
+}
