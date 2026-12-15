@@ -67,7 +67,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             **reservations)
         return admission.evaluate_dispatch_intent(
             admission.TaskIntent("QUOTA-TEST", "in_progress", lane.assignment_identity,
-                                 "Codex2", True), lane, snapshot,
+                                 "synthetic-reviewer", True), lane, snapshot,
             requested_endpoint_id=requested_endpoint_id)
 
     def fail_quota(self, state, lane, retry_at=None):
@@ -254,10 +254,13 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertTrue(exact(slot).eligible)
             self.assertTrue(supervisor.record_delivery_health_failure(
                 self.config, state, agent_id=slot, failure_kind="auth"))
+            assert_blocked(slot, admission.DispatchBlockReason.ENDPOINT_HEALTH_UNAVAILABLE)
         failed_at = self.now
         self.now += timedelta(seconds=1)
         self.assertTrue(observe(peer))
         self.assertTrue(exact(peer).eligible)
+        for slot in (target, sibling):
+            assert_blocked(slot, admission.DispatchBlockReason.ENDPOINT_HEALTH_UNAVAILABLE)
         self.assertFalse(observe(target, source="cached"))
         self.assertFalse(supervisor.record_delivery_health_worker_progress(
             self.config, state, {"agent_id": target,
@@ -269,6 +272,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         recovered = exact(target, cap - 1)
         self.assertTrue(recovered.eligible)
         self.assertEqual(recovered.endpoint_id, target)
+        self.assertEqual(recovered.account_id, account)
         assert_blocked(sibling, admission.DispatchBlockReason.ENDPOINT_HEALTH_UNAVAILABLE)
         assert_blocked(target, admission.DispatchBlockReason.ACCOUNT_CAPACITY_REACHED, reserved=cap)
 
@@ -276,6 +280,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         # is cooling down, but cannot attest to available capacity.
         self.assertTrue(supervisor.record_delivery_health_failure(
             self.config, state, agent_id=peer, failure_kind="quota_terminal"))
+        assert_blocked(target, admission.DispatchBlockReason.ACCOUNT_RETRY_AFTER)
         self.now += timedelta(seconds=1)
         self.assertTrue(observe(sibling, probe_kind="auth"))
         self.assertEqual(health.endpoint_health_entry(
