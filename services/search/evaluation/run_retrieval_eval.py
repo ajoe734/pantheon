@@ -1472,6 +1472,33 @@ def _recover_for_evolution_child(
     return refs, None
 
 
+def _ineligible_reason(row: Mapping[str, Any], tenant_id: str, authorized_personas: set[str]) -> str | None:
+    """Why a logged request is not an eligible query at all, labelled or not."""
+    # 1. Live request origin check.
+    if str(row.get("origin") or "") != "live_request":
+        return "non_live_origin"
+
+    # 2. Strict tenant + authorized persona scope check.
+    row_persona = str(row.get("persona_id") or "").strip()
+    if not tenant_id or str(row.get("tenant_id") or "").strip() != tenant_id:
+        return "unverified_scope"
+    if bool(row.get("persona_private")) and not row_persona:
+        return "unverified_scope"
+    if row_persona and row_persona not in authorized_personas:
+        return "unverified_scope"
+
+    # 3. Synthetic request check (never promote synthetic/probe/smoke requests into labels).
+    req_id = str(row.get("request_id") or "").strip()
+    if (
+        not req_id
+        or _is_synthetic_identifier(req_id)
+        or _is_synthetic_identifier(row.get("source_event_id"))
+        or _is_synthetic_identifier(row.get("caller_decision_type"))
+    ):
+        return "synthetic_request"
+    return None
+
+
 def recover_owner_labels(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -1529,37 +1556,14 @@ def recover_owner_labels(
             bucket["excluded"] += 1
             bucket["excluded_by_reason"][reason] += 1
 
-        # 1. Live request origin check.
-        if str(row.get("origin") or "") != "live_request":
-            _exclude("non_live_origin")
+        # 1-3. Only a live, in-scope, non-synthetic request is an eligible query.
+        ineligible = _ineligible_reason(row, eff_tenant, authorized_personas)
+        if ineligible:
+            _exclude(ineligible)
             continue
-
-        # 2. Strict tenant + authorized persona scope check.
         row_tenant = str(row.get("tenant_id") or "").strip()
-        row_persona = str(row.get("persona_id") or "").strip()
-        persona_private = bool(row.get("persona_private"))
-        if not eff_tenant or row_tenant != eff_tenant:
-            _exclude("unverified_scope")
-            continue
-        if persona_private and (not row_persona or row_persona not in authorized_personas):
-            _exclude("unverified_scope")
-            continue
-        if row_persona and row_persona not in authorized_personas:
-            _exclude("unverified_scope")
-            continue
-
-        # 3. Synthetic request check (never promote synthetic/probe/smoke requests into labels).
         req_id = str(row.get("request_id") or "").strip()
         source_event_id = str(row.get("source_event_id") or "").strip()
-        decision_type = str(row.get("caller_decision_type") or "").strip()
-        if (
-            not req_id
-            or _is_synthetic_identifier(req_id)
-            or _is_synthetic_identifier(source_event_id)
-            or _is_synthetic_identifier(decision_type)
-        ):
-            _exclude("synthetic_request")
-            continue
 
         # 4. Existing explicit DB label (already RLS-filtered by load_recorded_cohort), intersected with returned items.
         direct_returned, id_to_returned = _build_returned_resolver(row)
@@ -1902,6 +1906,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["label_recovery"] = recovery
         truncated = cohort_meta["queries_truncated"]
+        # An excluded request is not coverage; an eligible unlabelled one still shows as a mismatch.
+        personas = set(recovery["authorized_personas"])
+        rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
         # Listed even when scoring is refused below the threshold.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
         report.update(score(rows, labels, cohort_truncated=truncated))
@@ -1914,6 +1921,9 @@ def main(argv: list[str] | None = None) -> int:
             code = 2
     except Exception as exc:  # unavailable is a recorded reason, never a silent pass
         report.update(status="unavailable", reason=str(exc))
+        if "comparison" in report:  # coverage alone is not a comparison without scores
+            report["comparison"]["status"] = "incomplete"
+            report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": str(exc)})
         code = 2
     raw = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.report:

@@ -1962,3 +1962,71 @@ def test_pg_cli_single_mode_above_threshold_is_comparison_incomplete(monkeypatch
     assert report["group_diagnostics"][0]["mode"] == "hybrid"
     assert report["comparison"]["batch_queries"] == 150
     assert ("dense", "no_recorded_sample") in _reasons(report["comparison"])
+
+
+def _run_cli(runner, monkeypatch, capsys, rows, labels):
+    """Formal CLI path with only the database read replaced."""
+    import json
+
+    for index, row in enumerate(rows):
+        row.setdefault("origin", "live_request")
+        row.setdefault("persona_private", False)
+        row.setdefault("request_id", f"r-{index}")
+    meta = {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []}
+    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (rows, labels, meta))
+    code = runner.main(["--dsn", "postgresql://unused/unused"])
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("probe_mode", ["semantic", "hybrid"])
+@pytest.mark.parametrize("ineligible", [
+    {"request_id": "probe-{i}"},
+    {"origin": "backfill"},
+    {"tenant_id": "other"},
+    {"persona_id": "unauthorized", "persona_private": True},
+])
+def test_cli_ineligible_requests_are_not_mode_coverage(fixture_reranker, monkeypatch, capsys, ineligible, probe_mode):
+    pytest.importorskip("ranx")
+    rows = _mode_rows("hybrid", None)
+    labels = {r["query_log_id"]: {r["returned_source_event_ids"][0]} for r in rows}
+    for i, row in enumerate(_mode_rows(probe_mode, None)):
+        row["query_log_id"] = f"excluded-{i}"
+        row.update({k: v.format(i=i) if isinstance(v, str) else v for k, v in ineligible.items()})
+        rows.append(row)
+    code, report = _run_cli(fixture_reranker, monkeypatch, capsys, rows, labels)
+    assert code == 2 and report["status"] == "comparison_incomplete"
+    assert report["label_recovery"]["totals"]["excluded"] == 150
+    comparison = report["comparison"]
+    assert comparison["modes"]["dense"]["queries"] == 0
+    assert comparison["modes"]["hybrid"]["queries"] == 150
+    assert ("dense", "no_recorded_sample") in _reasons(comparison)
+    assert not {"duplicate_samples", "label_mismatch"} & {reason for _, reason in _reasons(comparison)}
+
+
+def test_cli_eligible_unlabelled_requests_stay_a_mismatch_diagnostic(fixture_reranker, monkeypatch, capsys):
+    pytest.importorskip("ranx")
+    rows = _mode_rows("hybrid", None)
+    labels = {r["query_log_id"]: {r["returned_source_event_ids"][0]} for r in rows}
+    rows += _mode_rows("semantic", None)
+    code, report = _run_cli(fixture_reranker, monkeypatch, capsys, rows, labels)
+    assert code == 2
+    assert report["comparison"]["modes"]["dense"]["queries"] == 150
+    assert (None, "label_mismatch") in _reasons(report["comparison"])
+
+
+@pytest.mark.parametrize("failure", ["templated", "scoring_error"])
+def test_cli_never_reports_complete_when_scoring_fails(fixture_reranker, monkeypatch, capsys, failure):
+    rows, labels = _five_mode_batch()
+    if failure == "templated":
+        for index, row in enumerate(rows):
+            row["query_text"] = f"台積電 {index % 150} 營收"
+    else:
+        def _boom(samples):
+            raise RuntimeError("ranx failed")
+
+        monkeypatch.setattr(fixture_reranker, "_evaluate", _boom)
+    code, report = _run_cli(fixture_reranker, monkeypatch, capsys, rows, labels)
+    assert code == 2 and report["status"] == "unavailable"
+    comparison = report["comparison"]
+    assert comparison["status"] == "incomplete" and comparison["metrics"] == []
+    assert comparison["missing"] == [{"reason": "scoring_unavailable", "detail": report["reason"]}]

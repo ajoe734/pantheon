@@ -26,7 +26,7 @@ Persona-private rows are read only under an explicit `--persona` scope with RLS.
 | Field | Meaning |
 | --- | --- |
 | `group_diagnostics` | recall@10, nDCG@10 and p95 per (model, logged mode). Each group covers its own queries, so groups are not comparable with each other. |
-| `comparison.status` | `complete` or `incomplete` |
+| `comparison.status` | `complete` or `incomplete`; never `complete` when scoring is refused or fails (`scoring_unavailable` in `missing`) |
 | `comparison.missing` | reason, mode, affected query count and up to 20 `query_log_id`s |
 | `comparison.metrics` | one row per mode, filled only when `complete` |
 
@@ -43,7 +43,10 @@ several modes counts once towards 150.
 
 The five modes are `keyword_fallback`, `lexical`, `dense`, `hybrid` and
 `hybrid_rerank`. A query is identified by tenant, persona, workspace and exact
-query text. The batch is every such query with a label in any mode. It is
+query text. Requests that are not live, not in the authorized scope or synthetic
+are ignored; `label_recovery` counts them. An eligible request without a label
+still counts, and shows as a `label_mismatch` against a labelled one. The batch
+is every such query with a label in any mode. It is
 complete only if each mode has exactly one sample for every batch query, all
 samples of a query carry the same labels, every sample has a measured latency,
 `dense`, `hybrid` and `hybrid_rerank` name one embedding model, the batch has at
