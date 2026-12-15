@@ -1,0 +1,200 @@
+"""Only synthetic reads. DEV-4's fixture builds the DEV-3 sample in a child process."""
+from copy import deepcopy
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from scripts import build_research_alpha_owner_export as builder
+from scripts import test_evolution_research_owner_readback as probe
+from scripts.test_evolution_research_owner_readback import served  # noqa: F401
+from scripts.verify_research_alpha_owner_reads import verify_snapshot
+
+
+def _raw(snapshot):
+    # Start with only the owner facts, restore the rows excluded by DEV-3,
+    # and supply independent capture counts. No viewer row enters the input.
+    raw = {k: deepcopy(snapshot[k]) for k in ("tasks", "runs", "entries", "personas")}
+    for name, capture in raw.items():
+        capture["source"] = builder.SOURCES[name]
+    tasks = raw["tasks"]
+    del tasks["excluded_unscoped_count"]
+    tasks.update(total=9, export_total=7)
+    tasks["body"].extend([{"task_id": "unscoped", "constraints": {}},
+                          {"task_id": "external", "tenant_id": "other"}])
+    tasks["body"][0].update(objective="private", title="private")
+    tasks["body"][2]["title"] = "  Acceptance Test private"
+    tasks["body"][1]["constraints"]["input"] = "private"
+    raw["runs"].update(total=4, export_total=3)
+    raw["runs"]["body"].append({"run_id": "outside", "task_id": "external"})
+    raw["runs"]["body"][0]["metadata"]["replication_gate"]["notes"] = "private"
+    raw["runs"]["body"][1].update(tenant_id=None, parameters={"payload": "private"})
+    raw["entries"]["body"][0].update(approver="private", last_error="private")
+    tenant = tasks["tenant_id"]
+    raw["personas"]["body"] = [
+        dict(tenant_id=tenant, persona_id="probe",
+             metadata={"display_name": "Pantheon Dev Paper Release private Attempt 2"}),
+        dict(tenant_id=tenant, persona_id="test", display_name="private", metadata={"is_test": True}),
+    ]
+    return raw
+
+
+@pytest.fixture
+def snapshot():
+    sample = json.loads(probe._samples())["research"]
+    return probe._retime(sample, {"2026-12-01T00:00:01Z": probe._stamp(1),
+                                  "2026-12-01T00:00:00Z": probe._stamp(2)})
+
+
+@pytest.fixture
+def raw(snapshot):
+    return _raw(snapshot)
+
+
+def _cli(raw, cwd, *, authorized=True):
+    cmd = [sys.executable, str(Path(builder.__file__).resolve()), "--tenant-id", raw["tasks"]["tenant_id"]]
+    if authorized:
+        cmd.append("--authorized")
+    return subprocess.run(cmd, input=json.dumps(raw), text=True, cwd=cwd, timeout=35, capture_output=True,
+                          env={"BFF_DATA_DIR": str(cwd / "unused")})
+
+
+def test_formal_probe_without_then_with_stdout_on_the_same_reads(served, tmp_path):
+    world, url = served
+    env = probe._env(url, world, tmp_path, research=False)
+    _, row, before = probe._run(url, env)
+    assert row["exit_code"] == 1
+    for name in ("AC1", "AC2"):
+        assert before["items"][name]["status"] == "missing"
+        assert before["items"][name]["needs"] == ["research_export"]
+    result = _cli(_raw(world.research), tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not list(tmp_path.iterdir())
+    assert "private" not in result.stdout and "outside" not in result.stdout
+    path = tmp_path / "owner.json"
+    path.write_text(result.stdout, encoding="utf-8")
+    env["RESEARCH_ALPHA_OWNER_EXPORT"] = str(path)
+    _, row, after = probe._run(url, env)
+    assert row["exit_code"] == 0, after
+    ac1, ac2 = (after["items"][k] for k in ("AC1", "AC2"))
+    assert ac1["status"] == ac2["status"] == "passed"
+    assert ac1["counts"] == dict(owner_tasks=7, visible_tasks=2, visible_runs=2, listed=2, detail_runs=2)
+    assert ac2["counts"] == dict(entries=3, expected_replicated=1, replicated=1, admission_cards=3)
+
+
+def test_two_pages_match_without_changing_raw_inputs(raw, snapshot):
+    tenant = raw["tasks"]["tenant_id"]
+    raw["runs"]["captured_at"] = probe._stamp(10)
+    original = deepcopy(raw)
+    out = builder.build_export(raw, tenant)
+    assert raw == original
+    assert set(out) == {"tasks", "runs", "entries", "personas"}
+    for name, section in out.items():
+        assert section["captured_at"] == raw[name]["captured_at"]
+        assert section["http_status"] == raw[name]["http_status"]
+    assert out["personas"] == snapshot["personas"]
+    assert out["entries"] == snapshot["entries"]
+    assert "tenant_id" not in out["runs"]["body"][1]
+    report = verify_snapshot({**snapshot, **out}, tenant)
+    assert report["passed"], report
+    counts = report["counts"]
+    assert counts["research_pages"] == counts["alpha_pages"] == 2
+    assert counts["excluded_unscoped"] == counts["alpha_runs_used"] == 1
+    assert counts["hidden"] == 4
+
+
+@pytest.mark.parametrize("section", ["tasks", "runs", "entries", "personas"])
+@pytest.mark.parametrize("field,value", [
+    ("total", None), ("total", 1), ("total", True), ("tenant_id", "other"),
+    ("request", {"limit": 200}), ("next_cursor", "more"), ("body", {"items": []}),
+    ("captured_at", "2001-01-01T00:00:00Z"), ("captured_at", None), ("http_status", 403),
+    ("source", "/bff/research-tasks"),
+])
+def test_incomplete_or_unproven_read(raw, section, field, value):
+    if value is None:
+        del raw[section][field]
+    else:
+        raw[section][field] = value
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+
+
+@pytest.mark.parametrize("section", ["tasks", "runs", "entries", "personas"])
+def test_absent_or_empty_source(raw, section):
+    capture = raw.pop(section)
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+    capture.update(body=[], total=0)
+    if "export_total" in capture:
+        capture["export_total"] = 0
+    raw[section] = capture
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+
+
+@pytest.mark.parametrize("section,index,changes", [
+    ("tasks", -1, {"task_id": "b"}), ("tasks", -2, {"task_id": "b"}),
+    ("tasks", 0, {"constraints": {"tenant_id": "other"}}),
+    ("tasks", 0, {"id": "conflict"}), ("tasks", 0, {"latest_run": None}),
+    ("runs", 1, {"task_id": "unknown"}), ("runs", 1, {"task_id": "unscoped"}),
+    ("runs", 1, {"tenant_id": "other"}), ("runs", 1, {"parameters": {"tenant_id": "other"}}),
+    ("runs", -1, {"tenant_id": "tenant-a"}), ("runs", -1, {"run_id": "run-b"}),
+    ("entries", 0, {"tenant_id": "other"}), ("entries", 1, {"strategy_spec_id": "spec:x:y"}),
+    ("personas", 0, {"tenant_id": "other"}), ("personas", 1, {"persona_id": "different"}),
+])
+def test_ambiguous_or_wrong_owner(raw, section, index, changes):
+    raw[section]["body"][index].update(changes)
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+
+
+@pytest.mark.parametrize("section", ["tasks", "runs"])
+def test_export_total_must_be_supplied_and_match_selected_rows(raw, section):
+    raw[section]["export_total"] -= 1
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+    del raw[section]["export_total"]
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+
+
+def test_complete_entries_and_lineage(raw):
+    entry = raw["entries"]["body"][0]
+    entry.update(replication_gate={"passed": True, "notes": "private"}, authority_run_ids=[])
+    run = raw["runs"]["body"][0]
+    run["metadata"]["dataset_lineage"] = {"persona_id": "regular", "notes": "private"}
+    with pytest.raises(ValueError, match="missing_lineage"):
+        builder.build_export(raw, "tenant-a")
+    raw["personas"]["total"] += 1
+    raw["personas"]["body"].append(dict(id="regular", tenant_id="tenant-a", data_scope="regular"))
+    out = builder.build_export(raw, "tenant-a")
+    assert out["entries"]["body"][0]["authority_run_ids"] == []
+    assert out["entries"]["body"][0]["replication_gate"] == {"passed": True}
+    assert out["runs"]["body"][0]["metadata"]["dataset_lineage"] == {"persona_id": "regular"}
+    del entry["authority_run_ids"]
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+
+
+def test_optional_directory_and_fallback_ids(raw):
+    del raw["personas"]
+    task = raw["tasks"]["body"][6]
+    del task["dataset_lineage"]
+    task["id"] = task.pop("task_id")
+    run = raw["runs"]["body"][1]
+    run["id"] = run.pop("run_id")
+    out = builder.build_export(raw, "tenant-a")
+    assert "personas" not in out
+    assert "task_id" not in out["tasks"]["body"][6]
+    assert "run_id" not in out["runs"]["body"][1]
+
+
+def test_cli_rejects_unconfirmed_or_invalid_without_partial_output(raw, tmp_path):
+    denied = _cli(raw, tmp_path, authorized=False)
+    assert denied.returncode and not denied.stdout
+    raw["runs"]["body"][1]["task_id"] = "private"
+    invalid = _cli(raw, tmp_path)
+    assert invalid.returncode == 1 and not invalid.stdout
+    assert "private" not in invalid.stderr
