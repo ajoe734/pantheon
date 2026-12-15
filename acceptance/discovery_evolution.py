@@ -260,13 +260,14 @@ class Snapshot:
               approval_decision_id=identifier(after["approval_decision_id"]),
               **{k: after[k] for k in ("pool_version", "pool_digest", "envelope_artifact_id",
                                         "envelope_version", "status", "members")})
-        if "persona_id" in receipt or "previous_envelope_id" in receipt:
-            match(receipt, persona_id=self.pool["persona_id"], previous_envelope_id=self.before["envelope_artifact_id"])
-        else:
+        if "previous" in receipt or "published_at" in receipt:
             # _confirm_dispatched returns the published history entry itself.
             # Only a retry can use its nested previous instead of the flat IDs.
+            require("persona_id" not in receipt and "previous_envelope_id" not in receipt, "mixed_publication_receipt")
             match(receipt, already_removed=True, idempotent_replay=True,
                   previous=after["previous"], published_at=after["published_at"])
+        else:
+            match(receipt, persona_id=self.pool["persona_id"], previous_envelope_id=self.before["envelope_artifact_id"])
 
     def research_run(self):
         d = self.decision

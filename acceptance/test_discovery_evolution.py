@@ -345,6 +345,21 @@ def test_retirement_confirmed_after_dispatch(tmp_path, retried_retirement):
     assert result["published_version"] == 2
 
 
+@pytest.mark.parametrize("field", ["previous", "published_at", "already_removed", "idempotent_replay"])
+def test_partial_confirmation_is_pending(tmp_path, retried_retirement, field):
+    del retried_retirement["events.jsonl"][2]["receipt"][field]
+    root = export(tmp_path, retried_retirement)
+    assert probe.evaluate(root, TENANT, PERSONA, True, pool_writer="pool-worker")["status"] == "pending"
+
+
+def test_mixed_confirmation_cannot_hide_conflicting_previous(tmp_path, retried_retirement):
+    receipt = retried_retirement["events.jsonl"][2]["receipt"]
+    receipt.update(persona_id=PERSONA, previous_envelope_id="env-1")
+    receipt["previous"]["artifact_id"] = "wrong"
+    root = export(tmp_path, retried_retirement)
+    assert probe.evaluate(root, TENANT, PERSONA, True, pool_writer="pool-worker")["status"] == "pending"
+
+
 @pytest.mark.parametrize("path,bad", [
     ("events.jsonl/2/receipt/already_removed", False),
     ("events.jsonl/2/receipt/idempotent_replay", False),
@@ -391,8 +406,14 @@ def test_first_removal_cannot_be_replaced_by_later_replays(tmp_path):
     replay["at"] = at(10)
     first["receipt"]["pool_version"] = 3
     assert status() == "pending"
-    files["events.jsonl"].remove(first)
-    assert status() == "passed"
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_first_success_can_be_a_full_publish_after_retry(tmp_path, replay):
+    files = sample("retire")
+    files["events.jsonl"][2]["receipt"].update(already_removed=True, idempotent_replay=replay)
+    root = export(tmp_path, files)
+    assert probe.evaluate(root, TENANT, PERSONA, True, pool_writer="pool-worker")["status"] == "passed"
 
 
 @pytest.mark.parametrize("problem", ["short", "no_built", "no_verdict", "version", "wrong_parent", "missing_write"])
