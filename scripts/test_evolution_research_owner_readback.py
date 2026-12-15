@@ -85,7 +85,7 @@ class World:
 
     def export(self, path: Path) -> Path:
         # A BFF section smuggled into the export must be ignored.
-        document = {k: self.research[k] for k in ("tasks", "runs", "entries", "personas")}
+        document = {k: self.research[k] for k in ("tasks", "runs", "entries", "personas") if k in self.research}
         document["research_pages"] = self.research["research_pages"]
         path.write_text(json.dumps(document), encoding="utf-8")
         return path
@@ -252,6 +252,78 @@ def test_one_missing_owner_holds_back_the_evolution_items(served, tmp_path, miss
     assert _statuses(report) == {"AC1": "passed", "AC2": "passed", "AC3": "missing", "AC4": "missing",
                                  "AC6": "missing"}
     assert row["exit_code"] == 1
+
+
+@pytest.mark.parametrize("slashed", [("evolution_owner",), ("postmortem_owner",),
+                                     ("evolution_owner", "postmortem_owner")], ids="+".join)
+def test_slash_only_owner_url_is_absent_and_the_bff_never_stands_in(served, tmp_path, slashed):
+    world, url = served
+    variables = {"evolution_owner": ("EVOLUTION_RECOUNT_OWNER_URL", "/evo/"),
+                 "postmortem_owner": ("EVOLUTION_RECOUNT_POSTMORTEMS_URL", "/pm/")}
+    env = _env(url, world, tmp_path)
+    env.update({variables[need][0]: "/" for need in slashed})
+    outcome, row, report = _run(url, env)
+    assert (outcome["status"], row["exit_code"]) == ("failed", 1)
+    for name in ("AC3", "AC4", "AC6"):
+        assert (report["items"][name]["status"], report["items"][name]["needs"]) == ("missing", list(slashed)), report
+    assert report["items"]["AC1"]["status"] == report["items"]["AC2"]["status"] == "passed"
+    assert not any(path.startswith(variables[need][1]) for need in slashed for _, path in world.calls)
+
+
+def _lineage_task(world):
+    world.research["tasks"]["body"][0].update(
+        task_type="rapid_eval", metadata={"dataset_lineage": {"persona_ids": ["persona-absent"]}})
+
+
+@pytest.mark.parametrize("section,code", [
+    ("tasks", "sources"), ("runs", "sources"), ("entries", "sources"),
+    ("personas", "personas.missing_lineage"), (None, "personas.missing_lineage"),
+], ids=["tasks", "runs", "entries", "personas", "persona_row"])
+def test_incomplete_export_is_missing_and_names_the_export(served, tmp_path, section, code):
+    world, url = served
+    if code == "personas.missing_lineage":
+        _lineage_task(world)
+    if section:
+        del world.research[section]
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert row["exit_code"] == 1
+    for name in ("AC1", "AC2"):
+        result = report["items"][name]
+        assert (result["status"], result["needs"], result["codes"]) == ("missing", ["research_export"], [code]), report
+    assert set(report["needs"]) == {"research_export"}
+
+
+def test_difference_in_exported_data_is_failed_without_needs(served, tmp_path):
+    world, url = served
+    _empty_replicated(world)
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    assert report["items"]["AC2"]["status"] == "failed" and "needs" not in report["items"]["AC2"], report
+    assert report["needs"] == {}
+
+
+@pytest.mark.parametrize("path,items", [
+    ("/bff/research-tasks", ("AC1", "AC2")),
+    ("/bff/alpha-factory", ("AC1", "AC2")),
+    ("/api/v1/evolution-decisions", ("AC3", "AC4", "AC6")),
+])
+def test_page_cap_is_missing_and_names_the_viewer(served, tmp_path, path, items):
+    world, url = served
+    original, pages = world.answer, []
+
+    def endless(requested, query):
+        body = original(requested, query)
+        if requested != path:
+            return body
+        pages.append(requested)
+        token = str(len(pages) * len(body.get("items") or [1]))
+        info = {**body["page_info"], "next_page_token": token, "total": 10_000}
+        return {**body, "page_info": info, **({"next_page_token": token} if "next_page_token" in body else {})}
+
+    world.answer = endless
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert row["exit_code"] == 1 and len(pages) == 25
+    for name in items:
+        assert (report["items"][name]["status"], report["items"][name].get("needs")) == ("missing", ["viewer"]), report
 
 
 @pytest.mark.parametrize("path,code,items,need", [
