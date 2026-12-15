@@ -356,7 +356,8 @@ def _fundamental_universe(symbols: Collection[str], store_path: Path) -> dict[st
     try:
         state = ListingState.load(store_path.parent / HOSTED_STATE_FILENAME)
         fresh = state.status(_taipei_today()) == "fresh"
-    except (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError) as exc:
+        _LOGGER.warning("Security listing unavailable for card fundamentals (%s)", type(exc).__name__)
         fresh = False
     if not fresh:
         return {"listing_date": None, "filers": [], "non_filers": [], "unknown_symbols": ordered}
@@ -715,13 +716,15 @@ def gate_market_fundamental_coverage_gaps(
         universe = market.get("fundamental_universe") if isinstance(market, Mapping) else None
         if not isinstance(universe, Mapping) or not universe.get("listing_date"):
             return [{"dataset": "instrument_type", "reason": "needs_data:instrument_type:listing_unavailable"}]
-        filers = set(universe.get("filers") or ())
-        non_filers = set(universe.get("non_filers") or ())
         # A subset or inconsistent inline market cannot silently shrink the records boundary.
-        unknown = set(boundary) - (filers ^ non_filers)
+        groups = [universe.get(key) for key in ("filers", "non_filers", "unknown_symbols")]
+        if not all(isinstance(group, list) and all(isinstance(s, str) for s in group) for group in groups):
+            return [{"dataset": "instrument_type", "reason": "needs_data:instrument_type:listing_unavailable"}]
+        filers, non_filers, unclassified = map(set, groups)
+        unknown = [s for s in boundary if s in unclassified or (s in filers) == (s in non_filers)]
         if unknown:
             return [{"dataset": "instrument_type", "reason": f"needs_data:instrument_type:{symbol}"}
-                    for symbol in sorted(unknown)]
+                    for symbol in unknown]
         boundary = [symbol for symbol in boundary if symbol in filers]
     boundary_count = len(boundary)
     records_ok = (not has_records) or (bool(record_symbols) and record_first_day is not None)
@@ -805,17 +808,20 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     The source owner attests the exact sessions carried by this payload once,
     before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
-    Template search opts into non-traded code projection; other shared callers
-    retain the full owner response by default.
+    Card markets classify the whole boundary once. Template search keeps
+    its original unclassified market and projects only non-traded codes.
     """
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("invalid_survivorship_read_timeout")
     symbols: dict[str, dict] = {}
     sessions: set[str] = set()
+    skipped_symbols: set[str] = set()
     for r in dataset.get("records") or []:
         close, available = r.get("close"), r.get("available_time")
         if not isinstance(available, str) or not isinstance(close, (int, float)) or isinstance(close, bool) \
                 or not math.isfinite(close) or close <= 0:
+            if classify_filers and (symbol := _canonical_boundary_symbol(r.get("instrument"))):
+                skipped_symbols.add(symbol)
             continue
         bar: dict[str, Any] = {"event_time": f"{r['date']}T13:30:00+08:00", "available_time": available, "close": close}
         for field in ("open", "high", "low", "volume", "traded_value"):
@@ -837,7 +843,7 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     attestation, measurement = _read_survivorship(
         store_path, ordered, timeout_seconds,
         symbols=sorted(symbols) if project_non_traded else None)
-    universe = _fundamental_universe(symbols, store_path) if classify_filers else None
+    universe = _fundamental_universe(symbols.keys() | skipped_symbols, store_path) if classify_filers else None
     fundamentals_meta, extra_source_refs = _attach_market_fundamentals(
         symbols, ordered, store_path, universe["filers"] if universe is not None else symbols)
     source_refs = list(dataset["source_dataset_refs"])

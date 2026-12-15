@@ -960,12 +960,13 @@ def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
     assert universe["non_filers"] == ["0050.TW"]
     assert universe["filers"] == sorted(symbols[:-1])
     assert "0050.TW" not in report_held["cards"][0]["reason"]
-    assert report_held["datasets"][MONTHLY]["coverage"] == "2/59"
+    n_filers = len(symbols) - 1
+    assert report_held["datasets"][MONTHLY]["coverage"] == f"2/{n_filers}"
     assert report_held["datasets"][MONTHLY]["first_available_time"] == "2026-05-10T10:00:00Z"
     assert report_held["datasets"][MONTHLY]["value_revision"] == REVISION
     assert len(report_held["cards"]) == 1  # daily-price-only card excluded from fundamentals list
     assert report_held["cards"][0]["verdict"] == "held"
-    assert report_held["cards"][0]["reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/59:uncovered=")
+    assert report_held["cards"][0]["reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/{n_filers}:uncovered=")
 
     # Even a spurious ETF observation cannot increase the coverage count -> same probe reports served and exits 0.
     _write(
@@ -979,7 +980,7 @@ def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
     with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
         rc_served, report_served = probe.run_probe(store_root=store_dir, cards_file=cards_file)
     assert rc_served == 0
-    assert report_served["datasets"][MONTHLY]["coverage"] == "59/59"
+    assert report_served["datasets"][MONTHLY]["coverage"] == f"{n_filers}/{n_filers}"
     assert report_served["cards"][0] == {
         "registry_id": "reg-rev",
         "strategy_id": "strat-rev",
@@ -3019,8 +3020,13 @@ def test_price_only_etf_screen_same_pool_trades_metrics_and_verdict(tmp_path):
         bt = request.backtest_evaluation
         bundle = bt["artifact_bundle"]
         assert bundle["per_instrument_metrics"]["0050.TW"]["trade_count"] == 21
+        # Window run identifiers are minted independently on every execution.
+        windows = [{k: v for k, v in window.items() if k != "run_id"}
+                   for window in (bt["in_sample"], bt["out_of_sample"], *bt["walk_forward_folds"])]
+        # Compare the same undefined Sharpe (NaN) as equal on no-trade folds.
         results.append((bundle["candidate_pool_snapshots"], bundle["per_instrument_metrics"],
-                        bundle["aggregate_metrics"], bt["benchmarks"], verdict.admission_status,
+                        bundle["aggregate_metrics"], json.dumps(windows, sort_keys=True),
+                        bt["benchmarks"], verdict.admission_status,
                         [(r.criterion_id, r.passed) for r in verdict.results]))
     assert results[0] == results[1]
 
