@@ -170,7 +170,7 @@ class Snapshot:
             body["metadata"].update(self.decay())
         # Scheduler emits this only after proposal creation succeeds. Evolution
         # expands EvidenceRef with storage_ref/note in its GET representation.
-        require(len(self.events) == (3 if retirement else 2), "incomplete_consumer_events")
+        require(len(self.events) >= 3 if retirement else len(self.events) == 2, "incomplete_consumer_events")
         match(self.events[0], event="pool_evolution_proposed")
         require(canonical_digest(self.events[0]["proposal"]) == canonical_digest(body), "wrong_proposal")
         refs = body.pop("evidence_refs")
@@ -237,17 +237,36 @@ class Snapshot:
         match(removed, **dict(self.member, stage="removed", risk_weight=removed["risk_weight"],
                              removed_at=removed["removed_at"], removal_reason=reason))
         require(number(removed["risk_weight"]) == 0, "removed_weight")
-        event = self.events[2]
-        match(event, event="pool_member_removed", decision_id=self.did, tenant_id=self.pool["tenant_id"],
-              governance_decision_id=self.approval)
-        match(event["receipt"], removed=self.ref, already_removed=False, persona_id=self.pool["persona_id"],
-              previous_envelope_id=self.before["envelope_artifact_id"],
+        match(after["previous"], artifact_id=self.before["envelope_artifact_id"], version=self.before["envelope_version"])
+        require(self.approved <= instant(removed["removed_at"]) <= instant(pool["created_at"]), "removal_time")
+        # The first recorded removal must prove v+1. Later approved ticks can
+        # only corroborate it, never replace an invalid or missing link.
+        previous = instant(after["published_at"])
+        for index, event in enumerate(self.events[2:]):
+            match(event, event="pool_member_removed", decision_id=self.did, tenant_id=self.pool["tenant_id"],
+                  governance_decision_id=self.approval)
+            receipt = event["receipt"]
+            self.check_removal_receipt(receipt, after)
+            require(not index or receipt["already_removed"], "repeated_removal")
+            stamp = instant(event["at"])
+            require(previous <= stamp, "removal_time")
+            previous = stamp
+        return dict(removed=self.ref, published_version=self.version + 1)
+
+    def check_removal_receipt(self, receipt, after):
+        require(type(receipt["already_removed"]) is bool and type(receipt["idempotent_replay"]) is bool,
+                "invalid_publication_flags")
+        match(receipt, removed=self.ref, deployment_plan_id=identifier(after["deployment_plan_id"]),
+              approval_decision_id=identifier(after["approval_decision_id"]),
               **{k: after[k] for k in ("pool_version", "pool_digest", "envelope_artifact_id",
                                         "envelope_version", "status", "members")})
-        match(after["previous"], artifact_id=self.before["envelope_artifact_id"], version=self.before["envelope_version"])
-        require(self.approved <= instant(removed["removed_at"]) <= instant(pool["created_at"])
-                and instant(after["published_at"]) <= instant(event["at"]), "removal_time")
-        return dict(removed=self.ref, published_version=self.version + 1)
+        if "persona_id" in receipt or "previous_envelope_id" in receipt:
+            match(receipt, persona_id=self.pool["persona_id"], previous_envelope_id=self.before["envelope_artifact_id"])
+        else:
+            # _confirm_dispatched returns the published history entry itself.
+            # Only a retry can use its nested previous instead of the flat IDs.
+            match(receipt, already_removed=True, idempotent_replay=True,
+                  previous=after["previous"], published_at=after["published_at"])
 
     def research_run(self):
         d = self.decision

@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from acceptance import discovery_evolution as probe
+from services.control_plane.bff.persona_pool_publisher import PersonaPoolPublisher
 from services.evolution import auto_consumer as auto
+from services.evolution.auto_consumer_runtime import PoolOwner
 from services.evolution.dispatch_outbox import build_execution_approval_body, immutable_decision_fingerprint
 from services.evolution.pool_evolution_scheduler import proposal
 from services.execution.lean_runtime.member_virtual_book import FILL_CONVENTION
@@ -49,6 +51,7 @@ def pool_and_publication(member, version, previous=None):
     pool["digest"] = probe.canonical_digest(pool)
     pins = [] if previous else [dict(member, virtual_only=False, version="1.0.0")]
     pub = dict(pool_version=version, pool_digest=probe.canonical_digest(pool), members=pins,
+               deployment_plan_id=f"plan-{version}", approval_decision_id=f"publish-{version}",
                status="published", envelope_artifact_id=f"env-{version}", envelope_version=f"1.{version}.0",
                published_at=at(8 if previous else 1), previous=dict(artifact_id="env-1", version="1.1.0"))
     return pool, pub
@@ -92,7 +95,9 @@ def sample(action="retrain", passed=False):
         removed = dict(member, stage="removed", risk_weight=0, removed_at=at(6), removal_reason="evolution:" + did)
         files["removed.json"], after = pool_and_publication(removed, 2, pool)
         history["published"]["2"] = after
-        receipt = dict(after, previous_envelope_id="env-1", persona_id=PERSONA, already_removed=False, removed="parent")
+        receipt = dict(after, previous_envelope_id="env-1", persona_id=PERSONA, already_removed=False,
+                       idempotent_replay=False, removed="parent")
+        del receipt["previous"], receipt["published_at"]
         events.append(dict(event="pool_member_removed", decision_id=did, tenant_id=TENANT, at=at(9),
                            governance_decision_id=approval, receipt=receipt))
     else:
@@ -246,7 +251,9 @@ def change(files, path, bad):
     ("decision.json/metadata/decay_reasons", []),
     ("decision.json/review_chain/1/actor_role", "operator"),
     ("decision.json/decision_state", "reviewed"),
-    ("events.jsonl/2/receipt/already_removed", True),
+    ("events.jsonl/2/receipt/already_removed", 1),
+    ("events.jsonl/2/receipt/persona_id", "other"),
+    ("events.jsonl/2/receipt/previous_envelope_id", "other"),
     ("events.jsonl/2/receipt/removed", "sibling"),
     ("events.jsonl/2/receipt/pool_version", 3),
     ("events.jsonl/2/receipt/status", "retired"),
@@ -272,6 +279,120 @@ def test_retirement_needs_same_decayed_member_and_publication(tmp_path, path, ba
         files["history.json"]["data"]["published"]["2"]["pool_digest"] = digest
         files["events.jsonl"][2]["receipt"]["pool_digest"] = digest
     assert probe.evaluate(export(tmp_path, files), TENANT, PERSONA, True, pool_writer="pool-worker")["status"] == "pending"
+
+
+@pytest.fixture
+def retried_retirement():
+    """Run the real consumer and PoolOwner against isolated owner transports."""
+    files = sample("retire")
+    files["events.jsonl"].pop()
+    current = files["pool.json"]
+    publisher = PersonaPoolPublisher(coordinator=None, pool_store=None)
+    decision = files["decision.json"]
+    sink = auto.ListEvidenceSink()
+    dispatched = False
+
+    def transport(method, url, headers, body):
+        nonlocal current, dispatched
+        if method == "GET":
+            if url.endswith("/strategy-pool"):
+                return 200, current
+            if url.endswith("/strategy-artifacts/parent"):
+                return 200, files["parent.json"]
+            assert url.endswith("/" + PERSONA)
+            return 200, dict(WHO, lifecycle_state="paper_owner")
+        if url.endswith("/versions"):
+            assert body["expected_version"] == current["pool_version"] == 1
+            member = body["members"][0]
+            current, pending = pool_and_publication(member, 2, current)
+            current.update(created_at=member["removed_at"], change_reason=body["change_reason"])
+            del current["digest"]
+            current["digest"] = probe.canonical_digest(current)
+            pending.update(status="dispatched", published_at=current["created_at"],
+                           pool_digest=probe.canonical_digest(current))
+            publisher._save(TENANT, PERSONA, lambda h: h["published"].update({"2": pending}))
+            return 200, current
+        assert url.endswith("/publish") and body == {"pool_version": 2, "stage": "paper"}
+        if not dispatched:
+            dispatched = True
+            return 200, {"data": {"status": "dispatched"}}
+        pending = publisher.history(TENANT, PERSONA)["published"]["2"]
+        return 200, {"data": publisher._confirm_dispatched(TENANT, PERSONA, pending)}
+
+    env = {"EVOLUTION_SCHEDULER_TENANT_ID": TENANT}
+    for name in ("BFF", "PERSONA", "REGISTRY"):
+        env[f"AUTO_CONSUMER_{name}_URL"] = "https://isolated.invalid"
+        env[f"AUTO_CONSUMER_{name}_TOKEN"] = "fixture"
+    owner = PoolOwner(env, transport)
+    queue = SimpleNamespace(list_by_state=lambda state: [decision] if state == "approved" else [])
+    consumer = auto.AutoConsumer(decisions=queue, scope=owner, pool_actions=owner, evidence=sink)
+    assert "publication is not confirmed" in consumer.tick().errors[decision["decision_id"]]
+    assert not sink.entries
+    assert not consumer.tick().errors
+    event, = sink.entries
+    assert event["receipt"]["already_removed"] is True
+    assert {"persona_id", "previous_envelope_id"}.isdisjoint(event["receipt"])
+    files["events.jsonl"].append(event)
+    files["removed.json"] = current
+    files["history.json"]["data"]["published"].update(publisher.history(TENANT, PERSONA)["published"])
+    return files
+
+
+def test_retirement_confirmed_after_dispatch(tmp_path, retried_retirement):
+    files = retried_retirement
+    result = probe.evaluate(export(tmp_path, files), TENANT, PERSONA, True, pool_writer="pool-worker")
+    assert result["status"] == "passed", result
+    assert result["published_version"] == 2
+
+
+@pytest.mark.parametrize("path,bad", [
+    ("events.jsonl/2/receipt/already_removed", False),
+    ("events.jsonl/2/receipt/idempotent_replay", False),
+    ("events.jsonl/2/receipt/persona_id", "foreign"),
+    ("events.jsonl/2/receipt/previous_envelope_id", "wrong"),
+    ("events.jsonl/2/receipt/previous", None),
+    ("events.jsonl/2/receipt/previous/version", "wrong"),
+    ("events.jsonl/2/receipt/published_at", at(0)),
+    ("events.jsonl/2/receipt/deployment_plan_id", "other"),
+    ("events.jsonl/2/receipt/approval_decision_id", "other"),
+    ("events.jsonl/2/receipt/pool_version", 3),
+    ("events.jsonl/2/receipt/pool_digest", "other"),
+    ("events.jsonl/2/receipt/removed", "sibling"),
+    ("events.jsonl/2/decision_id", "unrelated"),
+    ("events.jsonl/2/tenant_id", "foreign"),
+    ("events.jsonl/2/governance_decision_id", "unrelated"),
+    ("history.json/data/persona_id", "other"),
+    ("history.json/data/published/2/status", "dispatched"),
+    ("history.json/data/published/2/previous/version", "wrong"),
+])
+def test_dispatch_confirmation_requires_same_publication(tmp_path, retried_retirement, path, bad):
+    change(retried_retirement, path, bad)
+    root = export(tmp_path, retried_retirement)
+    assert probe.evaluate(root, TENANT, PERSONA, True, pool_writer="pool-worker")["status"] == "pending"
+
+
+def test_first_removal_cannot_be_replaced_by_later_replays(tmp_path):
+    files = sample("retire")
+    first = files["events.jsonl"][2]
+    replay = deepcopy(first)
+    replay["receipt"].update(already_removed=True, idempotent_replay=True)
+    replay["at"] = at(10)
+    files["events.jsonl"].append(replay)
+
+    def status():
+        return probe.evaluate(export(tmp_path, files), TENANT, PERSONA, True, pool_writer="pool-worker")["status"]
+
+    assert status() == "passed"
+    replay["receipt"]["already_removed"] = False
+    assert status() == "pending"
+    replay["receipt"]["already_removed"] = True
+    replay["at"] = at(8)
+    assert status() == "pending"
+    replay["at"] = at(10)
+    first["receipt"]["pool_version"] = 3
+    assert status() == "pending"
+    files["events.jsonl"].remove(first)
+    assert status() == "passed"
 
 
 @pytest.mark.parametrize("problem", ["short", "no_built", "no_verdict", "version", "wrong_parent", "missing_write"])
