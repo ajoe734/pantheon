@@ -33,3 +33,7 @@
 - Qlib/vectorbt/statsmodels/QuantLib 等有 adapter/worker，但多個 worker 在 Gateway registry 為 deferred；不得當成已啟用。
 - P2 的首要任務是薄 wrapper / facade 映射既有 owner APIs，逐項遵守 OSS activation gate。
 - TOOL-DEV-A/B 僅在缺 reusable facade/adapter/OSS capability 時啟動，不取代既有 OSS integration。
+
+## 剩餘工作（2026-12-15）
+
+本規格尚未完成的接線與各項的負責任務，見[工作項目](../pantheon_delivery_work_packages_2026-12-15/01_PERSONA_RESEARCH_TASKS.md)的 P01–P05。該清單不改變本規格的契約。

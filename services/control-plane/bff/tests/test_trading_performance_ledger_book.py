@@ -8,6 +8,7 @@ is synthetic (only the net is exact in every ledger).
 from __future__ import annotations
 
 import copy
+import math
 
 import pytest
 
@@ -70,34 +71,52 @@ def _perf(runtime_id, raw):
     return extract_binding_ledger_performance(_binding(runtime_id), raw, snapshot_at=SNAP)
 
 
-def _before(raw):
-    """The same summary as telemetry served it before this change: no source key, so today's order."""
-    return {k: v for k, v in raw.items() if k != "positions_source"}
+@pytest.mark.parametrize("legacy_data", [False, True])
+def test_four_hosted_accounts_and_their_sums_use_the_published_book(legacy_data):
+    rows = []
+    for runtime_id in ACCOUNTS:
+        raw = _summary(runtime_id)
+        assert raw["positions_source"] == "ledger_book"
+        if runtime_id == PERSONA_RT:
+            assert raw["positions"][0]["quantity"] == ROW_2330["quantity"]
+        if legacy_data:
+            raw["realized_pnl"] = 999.0
+        else:
+            raw.pop("_cost_by_symbol")
+        row = _perf(runtime_id, raw)
+        assert row["realized_pnl"] == pytest.approx(ACCOUNTS[runtime_id][2], abs=1e-6), runtime_id
+        assert row["unrealized_pnl"] == pytest.approx(UNREALIZED[runtime_id], abs=1e-6), runtime_id
+        rows.append(row)
+    totals = compute_trading_portfolio_totals(rows)
+    assert totals["unrealizedPnl"] == pytest.approx(100.0, abs=1e-6)
+    assert totals["total_pnl"] == pytest.approx(17841.311633, abs=1e-6)
+    pools = {}
+    for pool_id in ("pool-a", "pool-b"):
+        pools[pool_id] = _capital_pool_totals([r for r in rows if r["capital_pool_id"] == pool_id])
+    assert pools["pool-a"]["realized_pnl"] == pytest.approx(1316.522437, abs=1e-6)
+    assert pools["pool-a"]["unrealized_pnl"] == pytest.approx(0.0, abs=1e-6)
+    assert pools["pool-b"]["realized_pnl"] == pytest.approx(16424.789196, abs=1e-6)
+    assert pools["pool-b"]["unrealized_pnl"] == pytest.approx(100.0, abs=1e-6)
 
 
-def test_four_hosted_accounts_and_their_sums_are_the_same_before_and_after():
-    results = {}
-    for name, shape in (("before", _before), ("after", lambda raw: raw)):
-        rows = []
-        for runtime_id in ACCOUNTS:
-            raw = _summary(runtime_id)
-            assert raw["positions_source"] == "ledger_book"
-            rows.append(_perf(runtime_id, shape(raw)))
-        for runtime_id, row in zip(ACCOUNTS, rows):
-            assert row["realized_pnl"] == pytest.approx(ACCOUNTS[runtime_id][2], abs=1e-6), (name, runtime_id)
-            assert row["unrealized_pnl"] == pytest.approx(UNREALIZED[runtime_id], abs=1e-6), (name, runtime_id)
-        totals = compute_trading_portfolio_totals(rows)
-        assert totals["unrealizedPnl"] == pytest.approx(100.0, abs=1e-6), name
-        assert totals["total_pnl"] == pytest.approx(17841.311633, abs=1e-6), name
-        pools = {}
-        for pool_id in ("pool-a", "pool-b"):
-            pools[pool_id] = _capital_pool_totals([r for r in rows if r["capital_pool_id"] == pool_id])
-        results[name] = pools
-    for name, pools in results.items():
-        assert pools["pool-a"]["realized_pnl"] == pytest.approx(1316.522437, abs=1e-6), name
-        assert pools["pool-a"]["unrealized_pnl"] == pytest.approx(0.0, abs=1e-6), name
-        assert pools["pool-b"]["realized_pnl"] == pytest.approx(16424.789196, abs=1e-6), name
-        assert pools["pool-b"]["unrealized_pnl"] == pytest.approx(100.0, abs=1e-6), name
+def test_missing_source_with_stored_books_keeps_valuation_but_no_pnl_split():
+    rows = []
+    for runtime_id in ACCOUNTS:
+        raw = _summary(runtime_id)
+        raw.pop("positions_source")
+        row = _perf(runtime_id, raw)
+        assert row["pnl"] == pytest.approx(ACCOUNTS[runtime_id][1], abs=1e-6)
+        assert row["realized_pnl"] is None
+        assert row["unrealized_pnl"] is None
+        assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
+        rows.append(row)
+    totals = compute_trading_portfolio_totals(rows)
+    assert totals["total_pnl"] == pytest.approx(17841.311633, abs=1e-6)
+    assert totals["unrealizedPnl"] is None
+    assert totals["unavailable_reasons"]["unrealizedPnl"] == "ledger_book_unavailable"
+    for item in totals["persona_breakdown"]:
+        assert item["realized_pnl"] is None
+        assert item["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
 
 
 @pytest.mark.parametrize("damage", [
@@ -144,26 +163,80 @@ def test_refused_or_null_positions_book_gives_no_realized_pnl_and_names_the_book
         assert row["unavailable_reasons"]["unrealized_pnl"] == "ledger_book_unavailable"
 
 
-def test_a_used_book_without_totals_gives_no_value_instead_of_the_recompute():
+@pytest.mark.parametrize("field", ["realized_pnl", "total_costs"])
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), -float("inf"), True, "invalid"])
+def test_invalid_book_totals_never_use_legacy_values(field, value):
+    raw = _summary(PERSONA_RT)
+    raw["ledger_book"]["account_facts"][field] = value
+    raw["realized_pnl"] = 999.0
+    row = _perf(PERSONA_RT, raw)
+    assert row["realized_pnl"] is None
+    assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_realized_pnl_unavailable"
+
+
+@pytest.mark.parametrize("field", ["ledger_book", "account_facts", "realized_pnl", "total_costs"])
+def test_missing_book_data_never_uses_legacy_values(field):
     raw = _summary("rt-ad81501b")
-    raw["ledger_book"]["account_facts"]["total_costs"] = None
+    book = raw["ledger_book"]
+    if field == "ledger_book":
+        del raw[field]
+    elif field == "account_facts":
+        del book[field]
+    else:
+        del book["account_facts"][field]
+    raw["realized_pnl"] = 999.0
     row = _perf("rt-ad81501b", raw)
     assert row["realized_pnl"] is None
     assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_realized_pnl_unavailable"
 
 
-@pytest.mark.parametrize("source", ["recompute", None])
-def test_recompute_or_a_missing_key_keeps_todays_order(source):
+@pytest.mark.parametrize("source", ["recompute", None, "unknown", "ledger_book_superseded"])
+def test_non_book_or_missing_source_rejects_every_legacy_value(source):
     raw = _summary("rt-ad81501b")
-    raw["ledger_book"]["account_facts"].update(realized_pnl=5000.0, total_costs=1.0)  # must be ignored
-    raw.pop("positions_source")
-    if source:
+    raw["ledger_book"]["account_facts"].update(realized_pnl=5000.0, total_costs=1.0)
+    if source is None:
+        raw.pop("positions_source")
+    else:
         raw["positions_source"] = source
-    assert _perf("rt-ad81501b", {**raw, "realized_pnl": 12.5})["realized_pnl"] == 12.5
-    assert _perf("rt-ad81501b", raw)["realized_pnl"] == pytest.approx(1905.277125, abs=1e-6)
+
+    def assert_unavailable(summary):
+        row = _perf("rt-ad81501b", summary)
+        assert row["realized_pnl"] is None
+        assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
+
+    assert_unavailable({**raw, "realized_pnl": 12.5})
+    assert_unavailable(raw)  # _cost_by_symbol alone used to yield 1905.277125
     raw.pop("_cost_by_symbol")
     raw.update(positions=[{"symbol": "2330.TW", "quantity": 1.0, "realized_pnl": 3.0}], positions_status=None)
-    assert _perf("rt-ad81501b", raw)["realized_pnl"] == 3.0
+    assert_unavailable(raw)
+    raw.pop("ledger_book")
+    raw.update(positions=[], position_count=0, ledger_fill_count=0, executed_trade_count=0)
+    assert_unavailable(raw)
+
+
+def test_newer_book_supersedes_a_stored_book_even_when_its_totals_are_finite():
+    store = RuntimeSummaryProjectionStore(None)
+    old = "rt-ad81501b"
+    old_binding = "rb-" + old
+    first = heartbeat(facts(5, binding_lineage=(old_binding,)), binding=old_binding)
+    store.project_event({**first, "runtime_id": old})
+    newer = heartbeat(facts(6, binding_lineage=(old_binding, "rb-new")), binding="rb-new", n=2,
+                      at="2026-12-04T01:00:15Z")
+    store.project_event({**newer, "runtime_id": "rt-new"})
+    raw = next(item for item in store._summaries.values() if item["runtime_id"] == old)
+    assert raw["positions_source"] == "recompute"
+    assert raw["ledger_book"]["account_facts"]["total_costs"] == 30.495
+    row = _perf(old, {**raw, "realized_pnl": 12.5})
+    assert row["realized_pnl"] is None
+    assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
+
+
+def test_published_tiny_negative_net_is_normalized_to_positive_zero():
+    raw = _summary("rt-ad81501b")
+    raw["ledger_book"]["account_facts"].update(realized_pnl=0.0, total_costs=1e-9)
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] == 0.0
+    assert math.copysign(1, row["realized_pnl"]) == 1
 
 
 @pytest.mark.parametrize("source", [None, "unknown"])
@@ -176,3 +249,15 @@ def test_a_present_null_or_unknown_source_gives_no_value_instead_of_the_recomput
     row = _perf("rt-ad81501b", raw)
     assert row["realized_pnl"] is None
     assert row["unavailable_reasons"]["realized_pnl"] == "ledger_book_unavailable"
+
+
+@pytest.mark.parametrize("raw, reason", [
+    (None, "telemetry_unavailable"),
+    ({}, "telemetry_unavailable"),
+    ({"runtime_binding_id": "other"}, "binding_mismatch"),
+    ({"pnl_binding_id": "other"}, "binding_mismatch"),
+])
+def test_early_valuation_refusals_also_explain_missing_realized_pnl(raw, reason):
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] is None
+    assert row["unavailable_reasons"]["realized_pnl"] == reason

@@ -3804,7 +3804,8 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
 
     Runs at the orphan-prune cadence.  Covers the dirty-worktree archive root,
     worker temp entries that are not per-run dirs (those belong to
-    ``prune_orphan_worker_temp``), and Antigravity CLI history.
+    ``prune_orphan_worker_temp``), Antigravity CLI history, and idle one-off
+    entries that task commands leave directly under ``host_temp_root``.
     """
 
     settings = host_storage.host_storage_settings(config)
@@ -3815,6 +3816,7 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
             "archive_max_total_gb",
             "worker_temp_idle_hours",
             "antigravity_cli_retention_days",
+            "host_temp_idle_hours",
         )
     ):
         return {}
@@ -3824,7 +3826,14 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
     cli_roots = (
         antigravity_cli_roots(config) if settings["antigravity_cli_retention_days"] > 0 else []
     )
-    references = host_storage.live_path_references([temp_root, *cli_roots])
+    cleanup = config.get("worker_worktree_cleanup")
+    cleanup = cleanup if isinstance(cleanup, Mapping) else {}
+    host_temp_roots = (
+        [Path(os.path.expanduser(str(cleanup.get("host_temp_root") or "/tmp")))]
+        if settings["host_temp_idle_hours"] > 0
+        else []
+    )
+    references = host_storage.live_path_references([temp_root, *cli_roots, *host_temp_roots])
     archives = host_storage.sweep_worktree_archives(
         _worktree_archive_root(config),
         retention_seconds=settings["archive_retention_days"] * 86400,
@@ -3851,16 +3860,40 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
         )
         antigravity["removed"] += result["removed"]
         antigravity["freed_bytes"] += result["freed_bytes"]
+    host_temp: dict[str, Any] = {"removed": [], "failed": [], "linked_worktrees": [], "freed_bytes": 0}
+    for host_temp_root in host_temp_roots:
+        host_temp = host_storage.sweep_host_temp(
+            host_temp_root,
+            idle_seconds=settings["host_temp_idle_hours"] * 3600,
+            references=references,
+            protected=[
+                _worker_worktree_base_root(config, worker_worktree_settings(config)),
+                _worktree_archive_root(config),
+                temp_root,
+                config_path(config, "status_file").parents[0],
+                *cli_roots,
+            ],
+            now=now,
+            max_deletions=limit,
+        )
     summary = {
         "at": utc_now(),
         "archives_removed": len(archives["removed"]),
         "archives_kept_bytes": archives["kept_bytes"],
         "worker_temp_removed": temp["removed"][:50],
         "antigravity_history_removed": antigravity["removed"],
-        "freed_bytes": archives["freed_bytes"] + temp["freed_bytes"] + antigravity["freed_bytes"],
+        "host_temp_removed": len(host_temp["removed"]),
+        "host_temp_removed_names": host_temp["removed"][:50],
+        "host_temp_failed": host_temp["failed"][:20],
+        "host_temp_linked_worktrees": host_temp["linked_worktrees"][:20],
+        "freed_bytes": sum(
+            part["freed_bytes"] for part in (archives, temp, antigravity, host_temp)
+        ),
     }
     state.setdefault("worker_worktree_cleanup", {})["host_storage_sweep"] = summary
-    if summary["freed_bytes"] or archives["removed"] or temp["removed"] or antigravity["removed"]:
+    if any(
+        (summary["freed_bytes"], archives["removed"], temp["removed"], antigravity["removed"], host_temp["removed"])
+    ):
         write_activity_log(
             config,
             {
@@ -3869,7 +3902,8 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
                     f"Host storage caps freed {summary['freed_bytes'] / host_storage.GIB:.2f} GiB: "
                     f"{summary['archives_removed']} worktree archive(s), "
                     f"{len(temp['removed'])} idle worker temp entr(ies), "
-                    f"{antigravity['removed']} Antigravity history entr(ies)."
+                    f"{antigravity['removed']} Antigravity history entr(ies), "
+                    f"{len(host_temp['removed'])} idle host temp entr(ies)."
                 ),
                 **summary,
             },

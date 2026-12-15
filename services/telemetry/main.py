@@ -1327,7 +1327,7 @@ def runtime_summary(runtime_id: str):
 
 
 @app.route("/api/telemetry/paper-accounts/<runtime_id>/history", methods=["GET"])
-@require_telemetry_authority(("service", "operator", "reviewer", "admin"))
+@require_telemetry_authority(("service", "operator", "reviewer", "admin", "viewer"))
 def paper_account_history(runtime_id: str):
     """Read a complete durable account snapshot, or a typed refusal with no rows."""
     from services.execution.lean_runtime.paper_runtime import paper_account_identity

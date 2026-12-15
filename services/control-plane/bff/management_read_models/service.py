@@ -2253,22 +2253,82 @@ def _strategy_runtime_status(binding: Dict[str, Any]) -> Tuple[str, Optional[str
     return "unknown", f"binding_status_{status or 'missing'}"
 
 
+def read_strategy_bindings(store: Any) -> Optional[List[Any]]:
+    """The RuntimeBinding owner read; None when unavailable (never an empty success)."""
+    if store is None or not hasattr(store, "list_runtime_bindings"):
+        return None
+    try:
+        return list(store.list_runtime_bindings() or [])
+    except Exception:
+        return None
+
+
+def read_strategy_telemetry(store: Any, *, raise_errors: bool = False) -> Optional[List[Any]]:
+    """The Telemetry summaries owner read; None when unavailable.
+
+    ``raise_errors`` keeps the owner's typed failure (timeout, refusal) for a
+    caller that reports the reason instead of a bare "unavailable".
+    """
+    if store is None or not hasattr(store, "list_telemetry_summaries"):
+        return None
+    try:
+        res = store.list_telemetry_summaries() or []
+    except Exception:
+        if raise_errors:
+            raise
+        return None
+    return list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
+
+
 def read_strategy_runtime_truth_inputs(store: Any) -> Tuple[Optional[List[Any]], List[Any]]:
     """The two owner reads behind runtime truth: bindings (None when unavailable) and telemetry."""
-    if store is None or not hasattr(store, "list_runtime_bindings"):
+    bindings = read_strategy_bindings(store)
+    if bindings is None:
         return None, []
-    try:
-        bindings = store.list_runtime_bindings() or []
-    except Exception:
-        return None, []
-    telemetry: List[Any] = []
-    if hasattr(store, "list_telemetry_summaries"):
-        try:
-            res = store.list_telemetry_summaries() or []
-            telemetry = list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
-        except Exception:
-            telemetry = []
-    return list(bindings), telemetry
+    return bindings, read_strategy_telemetry(store) or []
+
+
+def _admitted_strategy_bindings(
+    store: Any, bindings: List[Any], persona_directory: Optional[Any]
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """The one admitted-binding selection (oldest first; the latest per strategy wins)."""
+    admitted, _personas, scope = _pulse_operator_scope(
+        store, [b for b in bindings if isinstance(b, dict)],
+        list(persona_directory) if persona_directory is not None else None)
+    if scope.get("status") == "unavailable":
+        return None, scope.get("reason") or "scope_unavailable"
+    return sorted(admitted, key=lambda b: str(b.get("activated_at") or b.get("created_at") or "")), None
+
+
+def select_strategy_paper_account(
+    store: Any, bindings: Optional[List[Any]], strategy_id: str, persona_directory: Optional[Any] = None
+) -> Dict[str, Any]:
+    """The admitted binding of one strategy, with no telemetry and no metric read.
+
+    Same selection as ``read_strategy_runtime_truth``; used by the lazy
+    paper-results route so the account history read can start before telemetry.
+    Returns {"status": "ok"|"unavailable", "reason", "binding": {...}|None}.
+    """
+    if bindings is None:
+        return {"status": "unavailable", "reason": "runtime_bindings_unavailable", "binding": None}
+    admitted, reason = _admitted_strategy_bindings(store, bindings, persona_directory)
+    if admitted is None:
+        return {"status": "unavailable", "reason": reason, "binding": None}
+    chosen = None
+    for binding in admitted:
+        if binding.get("strategy_id") == strategy_id:
+            chosen = binding  # latest admitted binding wins
+    if chosen is None:
+        return {"status": "ok", "reason": None, "binding": None}
+    return {"status": "ok", "reason": None, "binding": chosen,
+            "account": {"runtime_id": _trading_pulse_runtime_id(chosen) or None,
+                        "binding_id": _trading_pulse_binding_id(chosen) or str(chosen.get("id") or "") or None,
+                        "stage": _trading_pulse_stage(chosen)}}
+
+
+def select_binding_summary(binding: Dict[str, Any], telemetry: List[Any], snapshot_at: str) -> Optional[Dict[str, Any]]:
+    """The strategy list's binding/telemetry join for one binding (no metric projection)."""
+    return _pulse_binding_telemetry(binding, _pulse_telemetry_index(telemetry), snapshot_at)
 
 
 def read_strategy_runtime_truth(
@@ -2293,14 +2353,12 @@ def read_strategy_runtime_truth(
     )
     if bindings is None:
         return {"status": "unavailable", "reason": "runtime_bindings_unavailable", "by_strategy": {}}
-    admitted, _personas, scope = _pulse_operator_scope(
-        store, [b for b in bindings if isinstance(b, dict)],
-        list(persona_directory) if persona_directory is not None else None)
-    if scope.get("status") == "unavailable":
-        return {"status": "unavailable", "reason": scope.get("reason") or "scope_unavailable", "by_strategy": {}}
+    admitted, scope_reason = _admitted_strategy_bindings(store, bindings, persona_directory)
+    if admitted is None:
+        return {"status": "unavailable", "reason": scope_reason, "by_strategy": {}}
     index = _pulse_telemetry_index(telemetry)
     by_strategy: Dict[str, Dict[str, Any]] = {}
-    for binding in sorted(admitted, key=lambda b: str(b.get("activated_at") or b.get("created_at") or "")):
+    for binding in admitted:
         sid = binding.get("strategy_id")
         if not isinstance(sid, str) or not sid.strip():
             continue
@@ -2320,6 +2378,15 @@ def read_strategy_runtime_truth(
             else "missing" if pnl is None else "stale" if stale else "fresh",
             "metricsReason": None if pnl is not None else reasons.get("pnl") or "not_observed",
             "runtimeStatus": runtime_status, "runtimeStatusReason": runtime_reason,
+            # The admitted binding's account identity and its own telemetry
+            # record, for the lazy paper-results route. Not a DTO field: the
+            # strategy DTO copies named keys only.
+            "paperAccount": {
+                "runtime_id": _trading_pulse_runtime_id(binding) or None,
+                "binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or "") or None,
+                "stage": _trading_pulse_stage(binding),
+                "summary": raw,
+            },
         }
     return {"status": "ok", "reason": None, "by_strategy": by_strategy}
 

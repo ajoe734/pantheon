@@ -31,10 +31,7 @@ BODY = dict(persona_id='persona-template', mandate='TW equity', missing_datasets
             short_measure='effective_bets', pool_version=0)
 
 
-@pytest.fixture(autouse=True)
-def isolated_search_memory(monkeypatch):
-    from services.research import template_demand_search as search_module
-    monkeypatch.setattr(search_module, '_SEARCH_MEMORY', search_module._SearchMemory())
+pytestmark = pytest.mark.usefixtures("isolated_search_memory")
 
 
 @pytest.fixture
@@ -1267,7 +1264,8 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(search_module.TemplateDemandSearch, 'run',
-                        lambda self, demand: {'discovery': {'template_search': result}})
+                        lambda self, demand: self.store.record_template_search(
+                            demand['tenant_id'], demand['demand_id'], result))
     demand = module.research_demand_store.open('tenant-a', BODY)
     module._search_demand_templates([demand])
     run_id = module.store.list_runs()[0]['run_id']
