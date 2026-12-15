@@ -617,8 +617,9 @@ jobs:
               items = payload.get(key) if isinstance(payload, dict) else None
               if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                   reject(f"invalid GitHub {key} list.")
-              if key == "jobs" and payload.get("total_count", len(items)) != len(items):
-                  reject("incomplete job history across attempts.")
+              if key == "jobs":
+                  if payload.get("total_count", len(items)) != len(items) or any(not j.get("name") for j in items):
+                      reject("incomplete job history across attempts.")
               return items
 
           def steps(job):
@@ -631,7 +632,9 @@ jobs:
               "workflows/nonprod-deploy.yml/runs?branch=dev&event=workflow_dispatch&status=completed&per_page=30",
               "workflow_runs",
           )
-          switch_step_name = "Deploy dev VM stack " "under lease"
+          if any(type(r.get("id")) is not int or r.get("status") != "completed" for r in runs):
+              reject("invalid completed Root history.")
+          switch_step_name = " ".join(("Deploy", "dev", "VM", "stack", "under", "lease"))
           for run in sorted(runs, key=lambda r: r["id"], reverse=True):
               run_id = str(run["id"])
               if run_id == current_run_id:
@@ -669,17 +672,26 @@ jobs:
           name = f"pantheon-dev-release-admission-{run_id}-{deploy_attempt}"
           artifacts = api_list(f"runs/{run_id}/artifacts?per_page=100&name={name}", "artifacts")
           matches = [a for a in artifacts if a.get("name") == name]
-          if len(matches) != 1 or not matches[0].get("id"):
+          if len(matches) != 1 or type(matches[0].get("id")) is not int or matches[0]["id"] <= 0:
               reject(f"missing or ambiguous admission artifact {name}.")
           artifact = matches[0]
           if artifact.get("expired") is not False:
               reject(f"expired admission artifact {name}.")
           archive_limit = 16 * 1024 * 1024
-          if artifact.get("size_in_bytes", 0) > archive_limit:
+          size = artifact.get("size_in_bytes", 0)
+          if type(size) is not int or size < 0:
+              reject(f"invalid size for admission artifact {name}.")
+          if size > archive_limit:
               reject(f"admission artifact {name} exceeds size bound.")
           archive = fetch_bytes(
               f"{api_base}/repos/{repo}/actions/artifacts/{artifact['id']}/zip", max_bytes=archive_limit,
           )
+          def unique_fields(pairs):
+              fields = dict(pairs)
+              if len(fields) != len(pairs):
+                  reject("duplicate field in rollback-baseline.json.")
+              return fields
+
           try:
               with zipfile.ZipFile(io.BytesIO(archive)) as zf:
                   if zf.namelist().count("rollback-baseline.json") != 1:
@@ -687,7 +699,7 @@ jobs:
                   info = zf.getinfo("rollback-baseline.json")
                   if info.file_size > 2 * 1024 * 1024:
                       reject("rollback-baseline.json exceeds size bound.")
-                  baseline = json.loads(zf.read(info).decode("utf-8"))
+                  baseline = json.loads(zf.read(info).decode("utf-8"), object_pairs_hook=unique_fields)
           except Exception as err:
               reject(f"malformed {name} or rollback-baseline.json ({type(err).__name__}).")
 
