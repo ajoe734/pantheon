@@ -4618,6 +4618,12 @@ def test_build_cache_cap_compares_exact_bytes_with_binary_cap(
         {"response": '{"BuildCacheUsage": {"TotalCount": 1, "Items": [{"Size": 0, "size": 20000000000}]}}'},
         {"response": '{"BuildCacheUsage": {}, "buildCache": [{"Size": 20000000000}]}'},
         {"response": '{"BuildCacheUsage": {"Total_Size": 20000000000}, "BuildCache": []}'},
+        # Fields at the wrong level, unknown fields, and a raw NUL inside a number.
+        {"response": '{"BuildCacheUsage":{},"TotalSize":20000000000,"TotalCount":1}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"TotalSize":1,"BuildCache":[{"Size":20000000000}]}}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"Total_Size":20000000000,"Items":[{"Size":0}]}}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"TotalSize":1,"Items":[{"Size":1,"TotalSize":20000000000}]}}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"TotalSize":1\x002}}'},
         {"curl_exit": 22},
         {"docker_host": "tcp://10.0.0.2:2375"},
         {"buildx_builder": "some-container-builder"},

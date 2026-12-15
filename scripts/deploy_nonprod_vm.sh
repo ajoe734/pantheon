@@ -8048,6 +8048,12 @@ dev_docker_builder_cache_bytes() {
   if ! command -v timeout >/dev/null 2>&1; then
     return 127
   fi
+  # The raw response is piped to the parser (a Bash variable drops NUL bytes).
+  # Docker omits a zero TotalSize, so its absence is zero only for an empty cache
+  # or when complete records add up to zero; every record carries Size. Duplicate,
+  # unknown or misplaced fields, mistyped, contradictory or beyond-int64 (Bash
+  # arithmetic) usage is unknown, as are record lists that disagree with the
+  # totals. An empty record list proves no zero.
   local usage="" rc=0
   usage="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" bash -c '
     context="$(docker context show)" || exit
@@ -8055,34 +8061,29 @@ dev_docker_builder_cache_bytes() {
     host="$(docker context inspect --format "{{.Endpoints.docker.Host}}")" || exit
     [[ "${host}" == unix:///* ]] || exit 65
     exec curl --fail --silent --unix-socket "${host#unix://}" "http://localhost/v1.52/system/df?type=build-cache"
-  ' 2>/dev/null)" || rc=$?
-  if (( rc != 0 )); then
-    return "${rc}"
-  fi
-  # On stdin: the response lists every record and can exceed the argv limit.
-  # Docker omits a zero TotalSize, so its absence is zero only for an empty cache
-  # or when complete records add up to zero; every record carries Size.
-  # Duplicate or wrong-case field names, mistyped, contradictory or beyond-int64
-  # (Bash arithmetic) usage is unknown, as are record lists that disagree with the
-  # totals. An empty record list proves no zero.
-  printf '%s' "${usage}" | python3 -c '
+  ' 2>/dev/null | python3 -c '
 import json, sys
-names = "BuildCacheUsage BuildCache TotalSize TotalCount ActiveCount Reclaimable Items Size".split()
-canonical = {k.casefold(): k for k in names}
-def strict_keys(pairs):
+# The closed v1.52 shape, level by level (" Parents" is the upstream JSON tag).
+top = {"BuildCacheUsage", "BuildCache"}
+counts = ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")
+record = {"ID", " Parents", "Type", "Description", "InUse", "Shared", "Size",
+          "CreatedAt", "LastUsedAt", "UsageCount"}
+def unique_keys(pairs):
     d = dict(pairs)
-    if len(d) != len(pairs) or any(canonical.get(k.casefold(), k) != k for k in d):
-        raise ValueError("ambiguous key")
+    if len(d) != len(pairs):
+        raise ValueError("duplicate key")
     return d
 
 try:
-    r = json.load(sys.stdin, object_pairs_hook=strict_keys)
+    r = json.load(sys.stdin, object_pairs_hook=unique_keys)
     u = r["BuildCacheUsage"]
-    n = [u.get(k, 0) for k in ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")]
+    n = [u.get(k, 0) for k in counts]
     size, count, active, reclaimable = n
     details = [d for d in (u.get("Items"), r.get("BuildCache")) if d is not None]
     ok = (
-        all(type(v) is int and 0 <= v < 2**63 for v in n)
+        r.keys() <= top
+        and u.keys() <= {*counts, "Items"}
+        and all(type(v) is int and 0 <= v < 2**63 for v in n)
         and reclaimable <= size
         and active <= count
         and (count > 0 or size == 0)
@@ -8090,7 +8091,7 @@ try:
         and all(
             type(d) is list
             and len(d) == count
-            and all(type(i) is dict and type(i.get("Size")) is int and i["Size"] >= 0 for i in d)
+            and all(type(i) is dict and i.keys() <= record and type(i.get("Size")) is int and i["Size"] >= 0 for i in d)
             and sum(i["Size"] for i in d) == size
             for d in details
         )
@@ -8098,7 +8099,11 @@ try:
     print(size if ok else "unknown")
 except Exception:
     print("unknown")
-'
+')" || rc=$?
+  if (( rc != 0 )); then
+    return "${rc}"
+  fi
+  printf '%s\n' "${usage}"
 }
 
 dev_docker_size_to_bytes() {
