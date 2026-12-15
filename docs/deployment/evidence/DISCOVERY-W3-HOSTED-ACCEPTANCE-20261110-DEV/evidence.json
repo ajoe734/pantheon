@@ -61,7 +61,7 @@
  ],
  "review_round_2_fixes": {
   "tw_term": "hypothesis_compiler._UNIVERSE_MARKETS recognises a standalone TW word; mixed (TW and US) is market_ambiguous, TW against source market US is market_conflict (test_attribute_market)",
-  "demand_record": "research_demand.v1 gains optional data_need_datasets (subset of missing_datasets the persona did not require when opened, written by HttpPoolCyclePorts.last_data_need_only). required_data_demand drops only those; older demands without the field keep their original verdict. Size: a short id list on a record that already holds missing_datasets, one open demand per persona and short measure, 30 day TTL; no new store, schedule or writer.",
+  "demand_record": "No schema or research-owner change: the compiler-added datasets ride in the existing demand evidence_ref as ooda://<packet>#data_need=a,b (written from HttpPoolCyclePorts.last_data_need_only). required_data_demand drops only those; older demands without the mark keep their original verdict. Adds under 100 bytes to a record that already holds missing_datasets; one open demand per persona and short measure, 30 day TTL; no new store, schedule or writer.",
   "reason_codes": "summary_scope_mismatch is a named reason; client failures give data_needs_unavailable:<Type>:<error_code>[:http_<status>] with no message or payload",
   "tests": [
    "services/persona/test_pool_autonomy_cycle.py",

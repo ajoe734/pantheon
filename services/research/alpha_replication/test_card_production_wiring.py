@@ -213,7 +213,7 @@ def test_matcher_keeps_data_needs_out_of_the_candidate_filter(tmp_path, monkeypa
     _matcher_world(monkeypatch, persona, None)
     match = build_matcher(_env(tmp_path), catalog_factory=_catalog())
     missing = required + ["tw_tdcc_holders"]
-    demand = {**DEMAND, "missing_datasets": missing, "data_need_datasets": ["tw_tdcc_holders"]}
+    demand = {**DEMAND, "missing_datasets": missing, "evidence_ref": "ooda://p#data_need=tw_tdcc_holders"}
     assert match(entry, {**DEMAND, "missing_datasets": required}) is fits
     assert match(entry, demand) is fits
     assert demand["missing_datasets"] == missing  # the research demand itself is untouched
@@ -230,7 +230,7 @@ def test_matcher_keeps_the_required_gap_an_older_demand_was_opened_with(tmp_path
     assert match(entry, {**DEMAND, "missing_datasets": ["tw_monthly_revenue"]}) is False
     # only what the compiler recorded as its own addition is dropped
     assert match(entry, {**DEMAND, "missing_datasets": ["tw_monthly_revenue", "x"],
-                         "data_need_datasets": ["x"]}) is False
+                         "evidence_ref": "ooda://p#data_need=x"}) is False
 
 
 def test_matcher_resolves_a_referenced_route_policy_and_snapshot_from_their_owners(tmp_path, monkeypatch):

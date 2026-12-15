@@ -105,6 +105,22 @@ def persona_markets(persona: Mapping[str, Any], reasons: list[str] | None = None
     return found
 
 
+_DATA_NEED_MARK = "#data_need="
+
+
+def recorded_data_needs(evidence_ref: Any) -> list[str]:
+    """Datasets the compiler added when the demand was opened, as its evidence_ref records them."""
+    text = evidence_ref if isinstance(evidence_ref, str) else ""
+    _, mark, tail = text.partition(_DATA_NEED_MARK)
+    return sorted({d for d in tail.split(",") if d}) if mark else []
+
+
+def demand_evidence_ref(packet_id: str, data_need_only: Any) -> str:
+    """The OODA evidence ref, carrying the compiler-added datasets inside the existing field (no schema change)."""
+    added = sorted({str(d) for d in data_need_only or () if d and "," not in str(d)})
+    return f"ooda://{packet_id}" + (_DATA_NEED_MARK + ",".join(added) if added else "")
+
+
 def required_data_demand(persona: Mapping[str, Any], demand: Mapping[str, Any]) -> Mapping[str, Any]:
     """The demand as a candidate filter sees it: only datasets the persona itself requires.
 
@@ -113,7 +129,7 @@ def required_data_demand(persona: Mapping[str, Any], demand: Mapping[str, Any]) 
     """
     # Only datasets recorded as compiler-added when the demand was opened are dropped; older demands
     # (no record) and required differences keep their original verdict whatever the persona requires now.
-    added = {str(d) for d in demand.get("data_need_datasets") or []}
+    added = set(recorded_data_needs(demand.get("evidence_ref")))
     return {**demand, "missing_datasets": [d for d in demand.get("missing_datasets") or [] if d not in added]}
 
 
@@ -524,9 +540,9 @@ class PoolAutonomyCycle:
         if kind == "open_demand":
             body = {"persona_id": persona["persona_id"], "mandate": persona.get("mandate") or persona.get("name") or persona["persona_id"],
                     "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}),
-                    "data_need_datasets": sorted(getattr(ports, "last_data_need_only", None) or ()), "tried_families": tried,
+                    "tried_families": tried,
                     "short_measure": decision["short_measure"], "pool_version": pool["pool_version"],
-                    "evidence_ref": f"ooda://{packet_id}"}
+                    "evidence_ref": demand_evidence_ref(packet_id, getattr(ports, "last_data_need_only", None))}
             result = ports.open_demand(persona, body)
             receipts.append({"route": "research:persona-demands", "demand_id": result["demand_id"], "created": result.get("created", True),
                              **({"reasons": list(skipped)} if (skipped := getattr(ports, "last_missing_reasons", None)) else {})})

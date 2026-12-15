@@ -1713,7 +1713,7 @@ def test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill(mon
     monkeypatch.setattr(module, "discover_for_demand", fake)
     ports = _need_ports(_needs(TW=["tdcc"]), discovery_loader=lambda persona: {"specs": []})
     ports.discover_for_demand({**PERSONA, "required_data_sources": ["req"]},
-                              {"demand_id": "d1", "missing_datasets": ["req", "tdcc"], "data_need_datasets": ["tdcc"]})
+                              {"demand_id": "d1", "missing_datasets": ["req", "tdcc"], "evidence_ref": "ooda://p#data_need=tdcc"})
     # an older demand without the record keeps every dataset it was opened with
     ports.discover_for_demand({**PERSONA, "required_data_sources": []},
                               {"demand_id": "d2", "missing_datasets": ["req"]})
@@ -1741,3 +1741,12 @@ def test_client_failures_stay_distinguishable_without_leaking_the_message(status
     ports = _need_ports(_ClientError(status, code))
     ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
     assert ports.last_missing_reasons == [reason]
+
+
+def test_demand_evidence_ref_round_trips_the_compiler_added_datasets():
+    from services.persona.pool_autonomy_cycle import demand_evidence_ref, recorded_data_needs
+
+    ref = demand_evidence_ref("pk1", ["b", "a", "a"])
+    assert ref == "ooda://pk1#data_need=a,b" and recorded_data_needs(ref) == ["a", "b"]
+    assert demand_evidence_ref("pk1", []) == "ooda://pk1" and recorded_data_needs("ooda://pk1") == []
+    assert recorded_data_needs(None) == []
