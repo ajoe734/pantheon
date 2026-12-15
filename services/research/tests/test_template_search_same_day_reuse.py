@@ -10,7 +10,6 @@ from scripts.probe_template_search_same_day_reuse import audit
 from services.registry.alpha_template import alpha_template_definition_checksum
 from services.research import template_demand_search as search_module
 from services.research.alpha_replication import admission
-from services.research.tests.conftest import run_search_inline
 from services.research.tests.test_template_demand_search import BODY, entries, setup_search
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 
@@ -166,7 +165,6 @@ def test_readers_and_utc_probe(pair, tmp_path, monkeypatch):
     original = search.run(first)
     monkeypatch.setenv("ALPHA_REPLICATION_DATA_DIR", str(tmp_path / "alpha"))
     module = _load_service_module(data_dir=str(tmp_path / "service"))
-    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, "research_demand_store", search.store)
     monkeypatch.setattr(module, "_template_search_context", lambda _: context)
     params = {"action_type": "template_search", "demand_id": other["demand_id"],

@@ -21,6 +21,8 @@ def _load_service_module(
     production_adapters_enabled: str = "false",
     offline_gate: str = "false",
     data_dir: str | None = None,
+    *,
+    real_search_process: bool = False,
 ):
     with mock.patch.dict(
         "os.environ",
@@ -41,6 +43,12 @@ def _load_service_module(
             module = importlib.util.module_from_spec(spec)
             sys.modules["research_orchestrator_test_main"] = module
             spec.loader.exec_module(module)
+            # This loader restores the environment on return. Keep its temporary
+            # store and in-memory owner transports together unless the caller
+            # supplies a child environment for a process integration test.
+            if not real_search_process:
+                module._launch_template_search = lambda request: module._run_template_search_body(
+                    request, service_statm_path=None)
             return module
         finally:
             sys.modules.pop("store", None)

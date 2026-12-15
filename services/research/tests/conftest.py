@@ -22,9 +22,3 @@ def isolated_search_memory(request):
     # The statm test needs the real reader for its files and live RSS check.
     if "live_process_rss" not in request.fixturenames:
         request.getfixturevalue("template_search_memory")
-
-
-def run_search_inline(module, monkeypatch):
-    """Keep existing owner mocks and spies local. Process tests use the real launcher."""
-    monkeypatch.setattr(module, "_launch_template_search",
-                        lambda request: module._run_template_search_body(request, service_statm_path=None))
