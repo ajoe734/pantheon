@@ -377,6 +377,7 @@ def add_sample(stores, records, did, bid, suffix):
         record["decision_id"] = new_did
         if "decision_out" in record:
             record["decision_out"]["decision_id"] = new_did
+            record["decision_out"]["metadata"]["decision_id"] = new_did
         records[new_did + name] = record
     records[index_slot_id(bid, "2026-12-01", 1)] = {"decision_id": new_did}
     return new_did
@@ -766,3 +767,55 @@ def test_pending_and_settlement_agreeing_cannot_replace_the_signal(field, value)
     bindings, stores, records, did, _ = cut_over_world()
     edit_decision(records, did, lambda record: record.update({field: value}))
     assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("part", ["out", "metadata"])
+@pytest.mark.parametrize("field", ["decision_id", "binding_id", "tenant_id", "runtime_id", "capital_pool_id"])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_current_row_cannot_agree_on_another_decision_or_source(part, field, replacement):
+    bindings, stores, records, did = current_world(replacement)
+    assert run(bindings, stores)["exit_code"] == 0
+
+    def edit(record):
+        out = record["decision_out"]
+        (out if part == "out" else out["metadata"])[field] = "other"
+
+    edit_decision(records, did, edit)
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+
+
+@pytest.mark.parametrize("field", ["decision_id", "binding_id"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_old_row_recorded_metadata_identity_must_match(field, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+    assert_only_row_failed(bindings, stores, records, did, destination,
+        lambda record: record["decision_out"]["metadata"].update({field: "other"}), mixed)
+
+
+def test_unreleased_settlement_still_needs_the_original_decision():
+    bindings, stores, records, did, _ = cut_over_world()
+    del records[did + "#intraday-enqueued"]
+    edit_decision(records, did, lambda record: record["decision_out"].update(decision_id="other"))
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("retired_at", ["bad", SOURCE_RETIRED, "", "missing"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_self_release_origin_cannot_claim_a_retirement(retired_at, mixed):
+    bindings, stores, records, did = current_world(False)
+    if mixed:
+        current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
+    assert run(bindings, stores)["exit_code"] == 0
+    origin = records[did + "#intraday-enqueued"]["decision_origin"] = deepcopy(
+        records[did + "#intraday-enqueued"]["decision_origin"])
+    if retired_at == "missing":
+        del origin["retired_at"]
+    else:
+        origin["retired_at"] = retired_at
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    if mixed:
+        assert current in [row["decision_id"] for row in report["decisions"]]
