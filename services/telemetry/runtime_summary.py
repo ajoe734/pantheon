@@ -393,13 +393,34 @@ def _later_than(a: Any, b: Any) -> bool:
     return pa > pb if pa is not None and pb is not None else str(a) > str(b)
 
 
+def _book_is_newer(candidate: dict[str, Any], stored: dict[str, Any], *, cross_summary: bool = False) -> bool:
+    """Order publications within a binding or its proven forward lineage."""
+    binding, previous = candidate.get("binding_id"), stored.get("binding_id")
+    if not binding or not previous:
+        return False
+    if binding != previous:
+        lineage = (candidate.get("account_facts") or {}).get("binding_lineage")
+        if not isinstance(lineage, (list, tuple)) or not lineage or lineage[-1] != binding or previous not in lineage:
+            return False
+    account, prior = candidate.get("paper_account"), stored.get("paper_account")
+    if account and prior:
+        # A forward lineage can span runtime summaries, never tenants or pools.
+        for key in _PAPER_ACCOUNT_IDENTITY_KEYS:
+            if key == "runtime_id" and cross_summary:
+                continue
+            if account.get(key) != prior.get(key):
+                return False
+    revision, old_revision = candidate.get("revision"), stored.get("revision")
+    if type(revision) is not int or type(old_revision) is not int:
+        return False
+    if revision != old_revision:
+        return revision > old_revision
+    return _later_than(candidate.get("event_time"), stored.get("event_time"))
+
+
 def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_time: str,
                        binding_id: str, paper_account: Any = None) -> None:
-    """Keep the newest published runtime ledger book; nothing reads it yet.
-
-    A book replaces the stored one unless it is a lower revision of the same
-    paper account; a refusal (no revision) is only recorded next to the book.
-    """
+    """Keep the latest book and any refusal still newer than its publication."""
     if "ledger_revision" not in facts:
         return  # an older runtime that publishes no book
     revision = facts.get("ledger_revision")
@@ -416,17 +437,7 @@ def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_
         ):
             current["ledger_book"] = {**stored, "refusal": {"code": code, "at": event_time}}
         return
-    if stored is not None:
-        old = stored.get("account_facts") or {}
-        lineage = facts.get("binding_lineage") or []
-        same_account = (
-            stored.get("binding_id") == binding_id
-            or stored.get("binding_id") in lineage
-            or binding_id in (old.get("binding_lineage") or [])
-        )
-        if same_account and isinstance(stored.get("revision"), int) and revision < stored["revision"]:
-            return
-    current["ledger_book"] = {
+    candidate = {
         "revision": revision,
         "event_time": event_time,
         "binding_id": binding_id,
@@ -434,6 +445,13 @@ def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_
         "account_facts": {key: facts.get(key) for key in _LEDGER_BOOK_KEYS},
         "refusal": None,
     }
+    if stored is not None:
+        if not _book_is_newer(candidate, stored):
+            return
+        refused = stored.get("refusal")
+        if isinstance(refused, dict) and _later_than(refused.get("at"), event_time):
+            candidate["refusal"] = refused
+    current["ledger_book"] = candidate
 
 
 _PAPER_ACCOUNT_RETRY_FIRST_SECONDS = 60.0
@@ -1347,7 +1365,7 @@ def _book_signature(current: Optional[dict[str, Any]]) -> Any:
     if not isinstance(stored, dict):
         return None
     refusal = stored.get("refusal")
-    return (stored.get("revision"), stored.get("binding_id"),
+    return (stored.get("revision"), stored.get("binding_id"), stored.get("event_time"),
             refusal.get("code") if isinstance(refusal, dict) else None,
             refusal.get("at") if isinstance(refusal, dict) else None)
 
@@ -1356,12 +1374,7 @@ def _book_supersedes(newer: dict[str, Any], older: dict[str, Any]) -> bool:
     """``newer`` (another summary's stored book) replaces ``older`` for the same account."""
     if not isinstance(newer, dict) or not isinstance(older, dict):
         return False
-    lineage = (newer.get("account_facts") or {}).get("binding_lineage") or []
-    if older.get("binding_id") not in lineage or newer.get("binding_id") == older.get("binding_id"):
-        return False
-    higher = (isinstance(newer.get("revision"), int) and isinstance(older.get("revision"), int)
-              and newer["revision"] > older["revision"])
-    return higher or _later_than(newer.get("event_time"), older.get("event_time"))
+    return newer.get("binding_id") != older.get("binding_id") and _book_is_newer(newer, older, cross_summary=True)
 
 
 def _rebuild_positions(
@@ -1400,6 +1413,8 @@ def _rebuild_positions(
     if book is not None:
         if isinstance(book.get("lineage"), list):
             current["paper_account_lineage_binding_ids"] = list(book["lineage"])
+        else:
+            current.pop("paper_account_lineage_binding_ids", None)
         if book["unavailable"]:
             current.update(positions=[], position_count=None, positions_status="unavailable",
                            positions_unavailable_reason=book["unavailable"])
@@ -3330,9 +3345,14 @@ class RuntimeSummaryProjectionStore:
                     current[_BINDING_SWITCH_KEY] = switch
                 rebuild_positions_needed = True
             if event_type in _STATE_CARRIER_EVENT_TYPES and isinstance(account_facts, dict):
+                account = {
+                    "tenant_id": incoming_tenant_id, "runtime_id": runtime_id,
+                    "capital_pool_id": str(event.get("capital_pool_id") or "").strip(),
+                    "deployment_mode": stage,
+                }
                 _store_ledger_book(
                     current, account_facts, event_time=event_time, binding_id=binding_id,
-                    paper_account=current.get("_paper_account"),
+                    paper_account=account if stage == "paper" and all(account.values()) else None,
                 )
                 af_fill_count = account_facts.get("fill_count")
                 if (
@@ -3451,6 +3471,7 @@ class RuntimeSummaryProjectionStore:
                     ref_symbol = ref.get("symbol")
                     price = _finite_number(ref.get("price"))
                     source_ref = ref.get("source_ref")
+                    action_ids = ref.get("adjusted_action_ids", [])
                     ref_as_of_text, ref_as_of = _strict_rfc3339(ref.get("as_of"))
                     if (
                         not isinstance(ref_symbol, str)
@@ -3460,8 +3481,13 @@ class RuntimeSummaryProjectionStore:
                         or not isinstance(source_ref, str)
                         or not source_ref.strip()
                         or ref_as_of is None
+                        or not isinstance(action_ids, list)
+                        or any(not isinstance(aid, str) or not aid.strip() for aid in action_ids)
                     ):
                         continue
+                    # Both the runtime and the local corporate action replay use
+                    # the same per-quote record of units already applied.
+                    adjusted = dict.fromkeys(action_ids)
                     (
                         obs_text,
                         obs_dt,
@@ -3482,12 +3508,18 @@ class RuntimeSummaryProjectionStore:
                             if ref_as_of < previous_as_of:
                                 continue
                             if ref_as_of == previous_as_of:
+                                prior_ids = set(previous.get("_adjusted_action_ids") or [])
+                                # At one quote time only a strict extension of
+                                # the applied actions justifies another price.
+                                if not prior_ids.issubset(adjusted):
+                                    continue
+                                new_units = len(adjusted) > len(prior_ids)
                                 prev_price = _finite_number(previous.get("price"))
                                 prev_source_ref = str(previous.get("source_ref") or "").strip()
                                 prev_currency = str(previous.get("quote_currency") or "").strip()
                                 if (
                                     prev_price is None
-                                    or round(price, 8) != round(prev_price, 8)
+                                    or (not new_units and round(price, 8) != round(prev_price, 8))
                                     or source_ref.strip() != prev_source_ref
                                     or (
                                         prev_currency
@@ -3539,6 +3571,9 @@ class RuntimeSummaryProjectionStore:
                                     continue
                                 enriched = dict(previous)
                                 enriched.pop("provenance_invalid", None)
+                                if new_units:
+                                    enriched["price"] = price
+                                    enriched["_adjusted_action_ids"] = list(adjusted)
                                 if cand_currency and not prev_currency:
                                     enriched["quote_currency"] = cand_currency
                                 if obs_text is not None:
@@ -3580,7 +3615,6 @@ class RuntimeSummaryProjectionStore:
                         )
 
                         mark_day = str(ref_as_of_text or "")[:10]
-                        adj_marks: list[str] = []
                         for aid_m, ca_m in sorted(
                             ca_log_for_marks.items(),
                             key=lambda item: (
@@ -3588,7 +3622,7 @@ class RuntimeSummaryProjectionStore:
                                 item[0],
                             ),
                         ):
-                            if aid_m not in applied_for_marks:
+                            if aid_m in adjusted or aid_m not in applied_for_marks:
                                 continue
                             v_ca = ca_m.get("validated") if isinstance(ca_m, dict) else None
                             if (
@@ -3598,9 +3632,9 @@ class RuntimeSummaryProjectionStore:
                                 and symbol_matches_corporate_action(ref_symbol, v_ca)
                             ):
                                 entry["price"] = float(entry["price"]) * float(v_ca["price_factor"])
-                                adj_marks.append(aid_m)
-                        if adj_marks:
-                            entry["_adjusted_action_ids"] = adj_marks
+                                adjusted[aid_m] = None
+                    if adjusted:
+                        entry["_adjusted_action_ids"] = list(adjusted)
                     marks[ref_symbol] = entry
                     changed = True
                     valid_ref_seen = True
@@ -3643,7 +3677,7 @@ class RuntimeSummaryProjectionStore:
 
             _sync_ledger_cash_from_book(current)
 
-            if book_changed and isinstance(current.get("ledger_book"), dict):
+            if book_changed:
                 self._rebuild_superseded_books(summary_key, current)
 
             if bridge_repo is not None:
@@ -4305,14 +4339,15 @@ class RuntimeSummaryProjectionStore:
             "broker": broker_status if broker_status in {"ok", "degraded", "unavailable"} else "not_applicable",
         }
 
-    def _book_superseded(self, current: dict[str, Any]) -> bool:
+    def _book_superseded(self, current: dict[str, Any], *, exclude_key: Optional[str] = None) -> bool:
         """Another summary of this tenant stores a newer book of the same account."""
         book = current.get("ledger_book")
         if not isinstance(book, dict):
             return False
-        for other in self._summaries.values():
+        for key, other in self._summaries.items():
             if (
-                other.get("runtime_id") != current.get("runtime_id")
+                key != exclude_key
+                and other.get("runtime_id") != current.get("runtime_id")
                 and other.get("tenant_id") == current.get("tenant_id")
                 and _book_supersedes(other.get("ledger_book"), book)
             ):
@@ -4320,18 +4355,24 @@ class RuntimeSummaryProjectionStore:
         return False
 
     def _rebuild_superseded_books(self, summary_key: str, current: dict[str, Any]) -> None:
-        """A newly stored book supersedes the older summaries of its account: rebuild them."""
-        newer = current["ledger_book"]
+        """Update predecessors when a publication supplies or withdraws lineage proof."""
+        previous = self._summaries.get(summary_key, {}).get("ledger_book")
+        newer = current.get("ledger_book")
         for key, other in list(self._summaries.items()):
-            if (
-                key != summary_key
-                and other.get("tenant_id") == current.get("tenant_id")
-                and _book_supersedes(newer, other.get("ledger_book"))
-            ):
-                rebuilt = dict(other)
-                _rebuild_positions(rebuilt, book_superseded=True)
-                self._summaries[key] = rebuilt
-                self._persist_summary_change(key, other, rebuilt)
+            if key == summary_key or other.get("tenant_id") != current.get("tenant_id"):
+                continue
+            book = other.get("ledger_book")
+            superseded = _book_supersedes(newer, book)
+            if superseded == _book_supersedes(previous, book):
+                continue
+            # The old publication is still in the store until project_event commits.
+            if not superseded and self._book_superseded(other, exclude_key=summary_key):
+                continue
+            rebuilt = dict(other)
+            _rebuild_positions(rebuilt, book_superseded=superseded)
+            _sync_ledger_cash_from_book(rebuilt)
+            self._summaries[key] = rebuilt
+            self._persist_summary_change(key, other, rebuilt)
 
     def _apply_staleness(
         self,

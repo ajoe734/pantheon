@@ -1,0 +1,54 @@
+{
+  "task": "STATE-PROBES-AFTER-DEPLOY-20261215",
+  "work_package": "RC1 WP1.2",
+  "scope": "Repository workflow and local verification. No hosted calls, SSH sessions or deployment runs were performed.",
+  "workflow": ".github/workflows/dev-state-probes-acceptance.yml",
+  "verification": [
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_acceptance_workflows_truthful.py",
+      "passed": 9,
+      "exit": 0
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_paper_risk_journey_daily_workflow.py",
+      "passed": 4,
+      "exit": 0
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_nonprod_dev_artifact_workflow.py",
+      "passed": 184,
+      "exit": 0
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k 'state_mode or pinned_state'",
+      "passed": 15,
+      "deselected": 414,
+      "exit": 0,
+      "coverage": "Includes pending on identity drift with probes pinned to the served backend revision."
+    }
+  ],
+  "comparison": [
+    "Compared parsed YAML with the original persona-day-acceptance.yml. Removing the state job from the original reproduced the entire remaining persona workflow. Removing only the new job condition reproduced the original state job, including credentials, steps, 60-minute timeout and artifact settings.",
+    "Only dev-state-probes-acceptance.yml defines state-probes. It uses contents read and a separate concurrency group. A failed or cancelled deploy skips the entire job including upload.",
+    "git diff --exit-code origin/dev -- .github/workflows/nonprod-deploy.yml scripts/dev_acceptance_stage.py acceptance/state_probes.json returned 0.",
+    "Nine in-memory negative cases triggered assertion failures as expected. They removed each of the three deploy checks individually, removed the display title, changed the deploy name, restored workflow_run or state-probes to persona-day, shared its concurrency group or enabled cancellation."
+  ],
+  "assertion_changes": [
+    "Both state tests now read the new workflow. All existing command, exit, credential, environment, timeout, retention, lease, checkout and source pin checks remain.",
+    "The persona workflow now requires exactly the viewer secret. The state workflow requires the previous exact set of viewer and SSH secrets. Both reject the phantom token, lease flag and persist-credentials setting. Both files remain covered by the pipefail guard."
+  ],
+  "runtime_budget": {
+    "cadence": "One GitHub job per successful Pantheon Nonprod Deploy workflow_dispatch on dev, plus the existing weekday 11:30 UTC schedule and manual dispatch.",
+    "estimate_source": "Task brief, run 49435652785 and deployment counts for 2026-12-13 and 2026-12-14.",
+    "cost": "About 4 min 7 s per job. At 7 to 8 successful deploys per day, about 30 to 35 additional runner minutes per day.",
+    "concurrency": "dev-state-probes-acceptance permits one running and one waiting run. A newer run can replace a waiting state run. It cannot replace a waiting persona-day run.",
+    "growth": "One acceptance-state-verdict-<run>-<attempt> artifact of about 35 KB per job. Up to about 9 per weekday or 315 KB/day at that cadence before manual runs and retries.",
+    "retention": "GitHub deletes artifacts after 30 days. Allow about 270 artifacts or 10 MB at that rate. The runner removes temporary credentials and command links on cleanup.",
+    "hosted_writes": 0
+  },
+  "delivery": {
+    "merged": "The workflow takes effect when the PR merges to dev.",
+    "acceptance": "The coordinator records two consecutive successful post-merge dev deploys and both automatic state run IDs. Each deploy must start exactly one run whose verdict artifact servedPair matches the pair it switched to. A pending run due to the next deploy does not count. Workflow conclusions cannot establish probe results."
+  },
+  "residual_findings": []
+}

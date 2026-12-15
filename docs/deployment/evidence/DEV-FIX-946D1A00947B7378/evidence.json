@@ -1,0 +1,47 @@
+{
+  "task_id": "DEV-FIX-946D1A00947B7378",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "Local BFF regression fixtures only. No changes to readers, assertions, holdings, valuations, history or missing-data cases.",
+  "baseline": {
+    "origin_dev": "5b593f27ce2e140874e12f4acc128b0cbc8a4039",
+    "includes_prs": [8840, 8876],
+    "observation": "Both files already passed. Without positions_source, the reader still accepts summary realized_pnl or sums positions.",
+    "runs": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -ra --tb=short services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py",
+        "passed": 9, "failed": 0, "skipped": 0, "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -ra --tb=short services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+        "passed": 11, "failed": 0, "skipped": 0, "exit_code": 0
+      }
+    ]
+  },
+  "verification": {
+    "fixture_commit": "bd30bfee5c99114e62b3c959636eed710d4f8164",
+    "runs": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -ra --tb=short services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py::test_realized_pnl_negative_residue_is_served_as_positive_zero services/control-plane/bff/tests/test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons",
+        "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -ra --tb=short services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+        "passed": 20, "failed": 0, "skipped": 0, "exit_code": 0
+      }
+    ],
+    "ledger_only_probe": {
+      "method": "Reran the two focused cases with an in-memory wrapper around _extract_fill_ledger_realized_pnl. Checked positions_source and gross minus total_costs before rounding, then passed only positions_source and ledger_book to the original function.",
+      "positions_source": "ledger_book",
+      "net_before_rounding": {"flat": -1e-9, "衡岳": 0.0, "澄川": 0.0, "青禾": 0.0},
+      "observed": "Positive zero survived serialization. Cockpit unrealizedPnl remained 1403.22 with the existing counts and missing-session reason.",
+      "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0
+    }
+  },
+  "handoff": {
+    "original_task": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215-DEV",
+    "return_to": "https://github.com/ajoe734/pantheon/pull/8958",
+    "after_merge": "Report the full dev merge SHA and results to #8958. The original owner syncs from its own branch and reruns focused, PM12, expanded regression and Service suites sweeps 0 and 1. External acceptance stays with the original task.",
+    "residual_findings": []
+  }
+}
