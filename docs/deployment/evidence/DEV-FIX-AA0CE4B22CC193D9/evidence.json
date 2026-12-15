@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-AA0CE4B22CC193D9",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "domain": "Development tooling (docs/operations/problem-register.md)",
+  "origin_task": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+  "integration_point": "Resume the supervisor integration regression for the issued command runtime and authoritative journal binding. The original task retains its candidate, delivery and hosted proof.",
+  "scope": [
+    "Use a temporary status/ai-status.json projection and separate runtime journal. Reject the relative template at event_log validation and verify the rendered canonical identity.",
+    "Probe ai_status-first import and reload, then projection-first lazy resolution in separate isolated Python interpreters. Keep standalone rendering checks local.",
+    "Tests and review evidence only. No runtime, shared harness, access policy, CI, hosted operation or persistent writer changes."
+  ],
+  "validation_environment": "Project Python 3.12, repository root, temporary HOME and no inherited worker or journal bindings. No PYTHONPATH for focused or adjacent runs.",
+  "validation": [
+    {
+      "command": "python -B -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_{task_state_runtime_env,status_projection}.py",
+      "before": "4 failed, 6 passed",
+      "after": "10 passed"
+    },
+    {
+      "command": "python -B -m unittest discover -s .orchestrator/rewrite -p test_status_projection.py -v",
+      "result": "4 passed"
+    },
+    {
+      "command": "python -B -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_{task_state_runtime_env,status_projection,task_authority_helper_identity,task_state_store}.py",
+      "result": "68 passed, 30 subtests passed"
+    },
+    {
+      "command": "PYTHONPATH=.orchestrator python -B -m pytest -q -p no:cacheprovider .orchestrator/rewrite",
+      "result": "603 passed, 6 existing skips, 186 subtests passed. No scoped cases skipped."
+    },
+    {
+      "check": "Preload rewrite, load test_status_projection by file and run its unittest suite twice in one process.",
+      "result": "Both runs passed. sys.path, sys.dont_write_bytecode, the ai_status, status_projection and rewrite.status_projection module entries and the rewrite.status_projection package attribute remained unchanged."
+    },
+    {
+      "command": "PYTHONPATH=.orchestrator python -B -m pytest -q -p no:cacheprovider --tb=line .orchestrator/test_{approval_queue,auth_loader,auto_commit_archive,antigravity_error_observability,provider_permissions}.py .orchestrator/rewrite/test_{task_state_runtime_env,status_projection}.py",
+      "before": "Clean a130a996d9cd4b42993d6e8b3214c2d06edb71f3 clone, 169 passed, 19 failed, 50 subtests passed",
+      "after": "173 passed, 15 failed, 50 subtests passed. Only the four scoped failures disappeared. No new failures."
+    },
+    {
+      "command": "PYTHONPATH=.orchestrator python -B -m pytest -q -p no:cacheprovider .orchestrator",
+      "result": "Incomplete. Exit 124 at the 420 second limit after reaching 85%. Failures seen before timeout are covered by the comparison above."
+    }
+  ],
+  "residual_findings": [
+    "With PYTHONPATH unset, python -B -m pytest -q -p no:cacheprovider .orchestrator stops during collection in five development_bridge test modules missing dispatch_policy. The same five errors reproduce with --collect-only in a clean clone of a130a996d9cd4b42993d6e8b3214c2d06edb71f3. Route to the development tooling coordinator. The tooling CI workflow supplies PYTHONPATH=.orchestrator.",
+    "In an isolated environment without PANTHEON_STATUS_ROOT, 5 test_antigravity_error_observability.py and 9 test_provider_permissions.py cases lack paths.status_file for runtime_sidecar_dir. All 14 also failed on the base. Route to development tooling for fixture isolation.",
+    "test_auto_commit_archive.py::test_backfill_refuses_directory_scope_before_copy2 tries to create a sibling worktree in a read-only worker directory (errno 30). Reproduced on the base. Route to development tooling for a temporary worktree fixture."
+  ]
+}
