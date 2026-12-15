@@ -18,6 +18,7 @@ from services.source_ingestion.intraday_store import IntradayStore
 CFG = load_config()
 SYMBOL = "2330"
 D, T = "2026-11-10", "2026-11-11"
+HOST, STORE_PATH = "pantheon-dev-deploy", "/mnt/intraday/store"
 NOW_TS = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 
@@ -67,26 +68,33 @@ def build(root):
             if d not in days:
                 add_day(store, sym, d)
     add_day(store, "2317", days[0], quarantine=True)
-    write(root / "identity" / "deployment.json", {"deploymentState": "accepted", "bffCommit": "b" * 40, "frontendSha": "f" * 40})
+    write(root / "identity" / "deployment.json", {"schemaVersion": 1, "app": "execute-plans", "repository": "ajoe734/execute-plans",
+                                                  "sourceBranch": "dev", "deploymentState": "accepted", "bffCommitEvidence": True,
+                                                  "bffCommit": "b" * 40, "frontendSha": "f" * 40})
     write(root / "identity" / "version.json", {"source_commit_sha": "b" * 40})
-    write(root / "mount.json", {"df_source": "/dev/sdb", "df_mount": "/mnt/intraday", "hostname": "pantheon-dev-deploy",
-                                "path": "/mnt/intraday/store", "measured_at": "2026-11-30T00:00:00Z",
+    write(root / "mount.json", {"df_source": "/dev/sdb", "df_mount": "/mnt/intraday", "hostname": HOST,
+                                "path": STORE_PATH, "measured_at": "2026-11-30T00:00:00Z",
                                 "df_size_bytes": 100 * 10**9, "df_avail_bytes": 60 * 10**9})
     d_rows = read_reconciled_rows(store, SYMBOL, D)
     last = d_rows[-1]
     plan = st.plan_next_session_decision(event_time=last["bar_end"], bar_availability_ts=last["bar_availability_ts"],
                                          decision_time="2026-11-10T18:00:00+08:00", bar_frequency="1m", horizon_bars=5)
     pending = st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG")
+    out = {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A", "timestamp": plan.decision_time,
+           "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "market_input_bar_frequency": "1m"}}
+    pending = {**pending, "binding_id": "bind-1", "decision_out": out}
     t_rows = read_reconciled_rows(store, SYMBOL, T)
     settled = st.settle(pending, t_rows, now="2026-11-11T18:00:00+08:00")
     graded = st.grade(settled, t_rows, now="2026-11-11T18:00:00+08:00")
     chain = root / "chains" / "c1"
     write(chain / "decision.json", {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A",
-                                    "timestamp": plan.decision_time, "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A"}})
+                                    "timestamp": plan.decision_time,
+                                    "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "market_input_bar_frequency": "1m"}})
     write(chain / "pending.json", pending)
     write(chain / "settlement.json", settled)
     write(chain / "grade.json", graded)
-    write(root / "live_intraday.json", {"reason": "no_live_intraday_feed", "decision_time": "2026-11-11T10:00:00+08:00", "fill": None})
+    write(root / "live_intraday.json", {"reason": "no_live_intraday_feed", "status": "unavailable",
+                                  "decision_time": "2026-11-11T10:00:00+08:00", "fill": None})
     return root
 
 
@@ -103,7 +111,7 @@ def root(base, tmp_path):
 
 
 def run(root):
-    return probe.evaluate(root, now=NOW_TS)
+    return probe.evaluate(root, now=NOW_TS, expected_host=HOST, expected_store_path=STORE_PATH)
 
 
 def edit(path, **changes):
@@ -250,3 +258,139 @@ def test_live_intraday_must_be_unavailable(root):
 def test_duplicate_json_key_is_rejected(root):
     (root / "mount.json").write_text('{"df_source": "a", "df_source": "b"}')
     assert run(root)["checks"]["mount"]["reason"] == "duplicate_key"
+
+
+RECON = "tw_price_1m_reconciled"
+
+
+def test_alias_directory_copy_does_not_add_a_session(root):
+    base_dir = root / "store" / "normalized" / RECON
+    shutil.rmtree(base_dir / "2026-10-12")
+    shutil.copytree(base_dir / "2026-10-13", base_dir / "20261013")  # 20 canonical dates remain; the alias adds none
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] == 20 and "20261013" not in report["checks"]["sessions"]["sessions"]
+    assert any(b["reason"] == "noncanonical_date_dir" for b in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_record_without_availability_stamp_lists_missing_original(root):
+    for path in (root / "store" / "normalized" / RECON).glob("*/*.json"):
+        rec = json.loads(path.read_text())
+        rec["bar_availability_ts"] = None
+        write(path, rec)
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] == 0 and report["verdict"] == "unproven"
+    assert any(m.endswith(":bar_availability_ts") for m in report["missing"])
+
+
+def test_record_identity_must_match_path(root):
+    path = root / "store" / "normalized" / RECON / "2026-10-13" / (SYMBOL + ".json")
+    edit(path, session_date="2026-10-14")
+    assert run(root)["checks"]["sessions"]["session_count"] == 20
+
+
+@pytest.mark.parametrize("field,value", [("binding_id", "bind-2")])
+def test_binding_mismatch_between_pending_and_settlement(root, field, value):
+    edit(root / "chains" / "c1" / "settlement.json", **{field: value})
+    assert run(root)["checks"]["chain:c1"]["reason"] == "binding_id_mismatch"
+
+
+def test_decision_out_persona_or_tenant_mismatch(root):
+    for name in ("pending.json", "settlement.json"):
+        value = json.loads((root / "chains" / "c1" / name).read_text())
+        value["decision_out"]["metadata"]["persona_id"] = "persona-B"
+        write(root / "chains" / "c1" / name, value)
+    assert run(root)["checks"]["chain:c1"]["reason"] == "decision_out_persona"
+
+
+def test_missing_binding_original_is_unproven_and_named(root):
+    value = json.loads((root / "chains" / "c1" / "pending.json").read_text())
+    del value["binding_id"]
+    write(root / "chains" / "c1" / "pending.json", value)
+    report = run(root)
+    assert report["verdict"] == "unproven" and "c1/pending.json:binding_id" in report["missing"]
+
+
+def test_daily_frequency_conflict_is_rejected(root):
+    for name in ("pending.json", "settlement.json"):
+        value = json.loads((root / "chains" / "c1" / name).read_text())
+        value["decision_out"]["metadata"]["market_input_bar_frequency"] = "1d"
+        write(root / "chains" / "c1" / name, value)
+    assert run(root)["checks"]["chain:c1"]["reason"] == "decision_frequency_conflict"
+
+
+def test_grade_horizon_conflict_is_rejected(root):
+    edit(root / "chains" / "c1" / "grade.json", horizon_bars=100)
+    assert run(root)["checks"]["chain:c1"]["reason"] == "grade_plan_conflict"
+
+
+def test_formal_suffixed_symbol_resolves_native_shard(root):
+    for name in ("decision.json", "pending.json", "settlement.json", "grade.json"):
+        path = root / "chains" / "c1" / name
+        if name != "grade.json":
+            edit(path, symbol="2330.TW")
+    value = json.loads((root / "chains" / "c1" / "pending.json").read_text())
+    value["decision_out"]["symbol"] = "2330.TW"
+    write(root / "chains" / "c1" / "pending.json", value)
+    settled = json.loads((root / "chains" / "c1" / "settlement.json").read_text())
+    settled["decision_out"]["symbol"] = "2330.TW"
+    write(root / "chains" / "c1" / "settlement.json", settled)
+    assert run(root)["checks"]["chain:c1"]["status"] == "passed"
+
+
+def five_minute_chain(root):
+    store = IntradayStore(root / "store")
+    d_agg = probe.session_bars(read_reconciled_rows(store, SYMBOL, D), "5m", SYMBOL, D)
+    t_rows = read_reconciled_rows(store, SYMBOL, T)
+    t_bars = probe.session_bars(t_rows, "5m", SYMBOL, T)
+    last = d_agg[-1]
+    plan = st.plan_next_session_decision(event_time=last["bar_end"], bar_availability_ts=last["bar_availability_ts"],
+                                         decision_time="2026-11-10T18:00:00+08:00", bar_frequency="5m", horizon_bars=54)
+    chain = root / "chains" / "c1"
+    old = json.loads((chain / "pending.json").read_text())
+    pending = {**st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG"),
+               "binding_id": "bind-1", "decision_out": old["decision_out"]}
+    pending["decision_out"]["metadata"]["market_input_bar_frequency"] = "5m"
+    settled = st.settle(pending, t_bars, now="2026-11-11T18:00:00+08:00")
+    graded = st.grade(settled, t_bars, now="2026-11-11T18:00:00+08:00")
+    edit(chain / "decision.json", metadata={"tenant_id": "tenant-A", "persona_id": "persona-A", "market_input_bar_frequency": "5m"})
+    for name, value in (("pending", pending), ("settlement", settled), ("grade", graded)):
+        write(chain / (name + ".json"), value)
+    return graded
+
+
+def test_five_minute_aggregated_bucket_chain_passes(root):
+    graded = five_minute_chain(root)
+    assert graded["exit_close"] == 104.0 and graded["horizon_bar_start"].endswith("13:25:00+08:00")
+    assert run(root)["checks"]["chain:c1"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("frontendSha", "unknown", "missing_or_ambiguous_frontend_sha"),
+    ("bffCommitEvidence", False, "bff_commit_evidence_missing"),
+    ("commit", "e" * 40, "missing_or_ambiguous_frontend_sha"),
+    ("sourceBranch", "main", "manifest_not_formal_dev"),
+])
+def test_manifest_must_be_formal_and_unambiguous(root, field, value, reason):
+    edit(root / "identity" / "deployment.json", **{field: value})
+    assert run(root)["checks"]["identity"]["reason"] == reason
+
+
+def test_other_host_or_unrelated_mount_is_rejected(root):
+    edit(root / "mount.json", hostname="elsewhere")
+    assert run(root)["checks"]["mount"]["reason"] == "mount_other_host"
+    edit(root / "mount.json", hostname=HOST, df_mount="/")
+    assert run(root)["checks"]["mount"]["reason"] == "mount_unrelated_to_store"
+    value = json.loads((root / "mount.json").read_text())
+    write(root / "mount.json", {**value, "df_mount": "/mnt/intraday", "path": "/mnt/other/store"})
+    assert run(root)["checks"]["mount"]["reason"] == "mount_unrelated_to_store"
+
+
+def test_unpinned_host_is_unproven(root):
+    assert probe.evaluate(root, now=NOW_TS)["checks"]["mount"]["reason"] == "host_or_store_path_not_pinned"
+
+
+def test_live_available_or_replay_is_rejected(root):
+    edit(root / "live_intraday.json", status="available")
+    assert run(root)["checks"]["live_intraday"]["reason"] == "live_status_not_unavailable"
+    edit(root / "live_intraday.json", status="unavailable", replay=True)
+    assert run(root)["checks"]["live_intraday"]["reason"] == "replay_not_evidence"
