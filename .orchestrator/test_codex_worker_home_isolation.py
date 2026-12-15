@@ -60,6 +60,41 @@ class TestCodexWorkerHomeIsolation(unittest.TestCase):
             self.assertFalse((actual_home / "models_cache.json").exists())
             self.assertTrue((source_home / "models_cache.json").exists())
 
+    def test_login_refreshed_by_one_run_is_shared_with_every_run(self) -> None:
+        # A refresh token works once. Codex replaces the resolved auth.json
+        # atomically, so the save must land in the configured home.
+        refresh = (
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            'target="$(realpath "$CODEX_HOME/auth.json")"\n'
+            "if [[ \"$2\" == refresh ]]; then\n"
+            "  printf 'refreshed\\n' > \"$target.new\"\n"
+            '  mv "$target.new" "$target"\n'
+            "fi\n"
+            'cat "$CODEX_HOME/auth.json"\n'
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home, source_home = self._make_home(Path(temp_dir))
+            (home / ".npm-global" / "bin" / "codex").write_text(refresh, encoding="utf-8")
+
+            def run(run_id: str, action: str) -> str:
+                env = os.environ | {
+                    "HOME": str(home),
+                    "CODEX_HOME": str(source_home),
+                    "ORCH_RUN_ID": run_id,
+                }
+                env.pop("PANTHEON_CODEX_WORKER_HOME_ROOT", None)
+                return subprocess.run(
+                    [str(WRAPPER), "exec", action],
+                    text=True, capture_output=True, env=env, check=True,
+                ).stdout
+
+            self.assertEqual(run("codex-running", "read"), '{"account":"worker"}\n')
+            self.assertEqual(run("codex-refreshing", "refresh"), "refreshed\n")
+
+            self.assertEqual((source_home / "auth.json").read_text(encoding="utf-8"), "refreshed\n")
+            self.assertEqual(run("codex-running", "read"), "refreshed\n")
+            self.assertEqual(run("codex-later", "read"), "refreshed\n")
+
     def test_interactive_invocation_keeps_configured_home(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             home, source_home = self._make_home(Path(temp_dir))

@@ -19,6 +19,10 @@ PACKET_PATH = "/bff/ooda/packets/{}"
 MAX_ACTIONS, MAX_PACKETS = 24, 12
 EVIDENCE_STATES = {"submitted", "accepted", "returned"}
 OPEN_STATES = {"open", "in_progress", "waiting_for_input", "returned"}
+# Provenance the Consultation owner compares when one item_id is recorded again.
+EVIDENCE_PROVENANCE_KEYS = ("ticket_id", "origin_meeting_id", "tenant_id", "source_context",
+                            "visibility_scope", "relevance_scope", "source_ref", "source_url",
+                            "evidence_bundle_id", "source_kind", "revision", "artifact_id", "checksum")
 Fetch = Callable[[str], Any]
 
 
@@ -1053,11 +1057,35 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     return finish()
 
 
+def _item_id(item):
+    value = item.get("item_id")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _alias_id(item):
+    return str(item.get("item_id") or item.get("id") or "")
+
+
+def _identity(item, chair):
+    # Same defaults as services/consultation/meetings.py::_evidence_body, so arrival stamps
+    # are ignored. Digest, not ==, so that revision 1, 1.0 and true remain different.
+    item_id = _alias_id(item)
+    return _digest({
+        "kind": str(item.get("kind") or "chair_new_evidence"),
+        "source_owner": str(item.get("source_owner") or chair),
+        "excerpt": str(item.get("excerpt") or item.get("claim") or item_id),
+        "source_id": str(item.get("source_id") or item_id),
+        "subject_fields": item.get("subject_fields") or {},
+        **{k: item[k] for k in EVIDENCE_PROVENANCE_KEYS if item.get(k) not in (None, "", {}, [])},
+    })
+
+
 def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_scope: tuple | None = None,
                             expected_ticket: Mapping[str, Any] | None = None) -> dict:
     """GET-only: did a chair return recorded DURING rounds 1-2 reach round 3 of the same meeting?
 
-    Only an item stamped received_after_round in {1, 2}, listed in the owner-frozen
+    Only an item with a non-blank string item_id, one consistent version under that id and an
+    integer received_after_round of 1 or 2, listed in the owner-frozen
     evidence_cutoff, with a recorded round 3 and no not_used outcome counts as used.
     Preloaded (no stamp) items, a missing meeting field or an unreadable owner never pass.
     Bodies are never output; only item ids and counts.
@@ -1118,9 +1146,21 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
     # but not owner-only new_evidence/evidence_cutoff/evidence_outcome; read either shape.
     owner_items = _rows(m.get("new_evidence"))
     items = owner_items or [i for i in _rows(m.get("case_file_items")) if "received_after_round" in i]
-    inround = [i for i in items if i.get("received_after_round") in (1, 2)]
-    report["in_round_item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in inround))
-    report["preloaded_item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in items if i not in inround))
+    inround = [i for i in items if type(i.get("received_after_round")) is int
+               and i["received_after_round"] in (1, 2)]
+    report["in_round_item_ids"] = list(dict.fromkeys(filter(None, map(_item_id, inround))))
+    report["preloaded_item_ids"] = list(dict.fromkeys(
+        x for x in map(_item_id, items) if x and x not in report["in_round_item_ids"]))
+    if any(_item_id(i) is None for i in inround):
+        fails.append("in_round_item_identity_missing")
+        return finish()
+    versions = {}
+    for i in _rows(m.get("new_evidence")) + _rows(m.get("case_file_items")):
+        if _alias_id(i) in report["in_round_item_ids"]:  # preloaded items may carry only "id"
+            versions.setdefault(_alias_id(i), set()).add(_identity(i, m.get("chair_persona_id") or ""))
+    if any(len(v) > 1 for v in versions.values()):
+        fails.append("in_round_item_identity_conflict")
+        return finish()
     if named is not None:
         exp_rev = expected_ticket.get("revision")
         if exp_rev is not None and (type(exp_rev) is not int or exp_rev < 0):
@@ -1145,7 +1185,7 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
             return True
 
         mine = [i for i in inround if _same(i)]
-        named["item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in mine))
+        named["item_ids"] = list(dict.fromkeys(i["item_id"] for i in mine))
         if any(i.get("ticket_id") == named["ticket_id"] for i in inround) and not mine:
             fails.append("named_ticket_version_or_checksum_mismatch")
             return finish()

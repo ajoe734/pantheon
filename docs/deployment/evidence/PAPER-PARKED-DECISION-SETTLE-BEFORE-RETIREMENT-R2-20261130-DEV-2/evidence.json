@@ -1,0 +1,49 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-2",
+  "development_for": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC2 paper pause lifecycle",
+  "delivery": {
+    "branch": "task/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-2",
+    "base": "530b5159004eeb1ea9192e04b77ab753138440a8",
+    "implementation_commit": "74e80823d11d154e7cd7515eb4f485e6428a3991",
+    "previous_delivery": "#8915 (3f3aba83ce086e6c7be4bb41eee5bc9cb9d73c35)",
+    "scope": ["acceptance/probes/paper-parked-operator-pause", "services/execution/lean_runtime/test_paper_parked_operator_pause.py", "docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-2/evidence.json"],
+    "review": "Independent review and required CI on the PR head containing this manifest are pending at authoring. Verify the unchanged December 2 failure and single legacy path."
+  },
+  "history": {
+    "field_introduction": "git log -S'\u0022target_open_before_retirement\u0022' -- services/execution/lean_runtime/intraday_settlement.py identifies c074b361981476ffcff5df8f9889be063008f3f0. Its parent copies the pending envelope and sets expired_at to retired_at. The commit adds a boolean on every new supersession. Existing settlements are immutable.",
+    "boundary": "Use the source commit time 2026-11-30T15:40:48Z as an exclusive upper bound on the retirement event. PR #8124 merged later at 2026-11-30T19:30:29Z (1a245a5ab60cb0a36406088d2dafc9a7dbc47c21). Neither time proves deployment or the physical write time.",
+    "sample_scope": "92f82625d77f837dd2225d05938b48a4ffe1507c established pre_r2_superseded isolation and the _hosted_20261208_pause_chain replay.",
+    "proof": "Require a retired source, matching indexed decision and binding across the pending envelope, decision output and settlement, matching plan and target, explicit null fill, no enqueue or release, no R2 flag, matching retirement and expiry, and an immediate forward child effective at that instant. Ambiguous cutovers fail conservatively. Check the historical pause intervals before excluding the row. The final successor status only distinguishes failure codes for rejected supersessions."
+  },
+  "local_replay": {
+    "scenario": "One November 17 decision targets the November 18 open. Source retirement and expiry are November 18 07:00:02Z. Its direct replacement retires November 25. The latest binding resumes on December 8 at 01:10:31.173542Z and then pauses for market_input_stale at 08:00Z. Check at 09:10Z with identical in-memory stores.",
+    "before": "At 530b515900 with the first regression cases added, active returned 77 with one legacy entry. The later market pause returned 1 with pre_retirement_superseded. Initial two-suite run had 17 failures and 73 passes, including false exclusions of contradictory records while active.",
+    "after": "Both states return 77 with the same single legacy entry, empty decisions, failures and waiting, and unchanged stores. December 2 still returns 1 with pre_retirement_superseded. Missing flags at and after the source boundary, present flags including null, conflicting identity or clocks, enqueues and cutover inside a market pause all fail."
+  },
+  "validation": [
+    {"command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_parked_operator_pause.py services/execution/lean_runtime/test_parked_pause_history_probe.py --tb=short", "exit_code": 0, "passed": 94},
+    {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short", "exit_code": 0, "passed": 129, "warnings": "One existing Starlette TestClient httpx deprecation"},
+    {"command": "timeout 30 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_parked_operator_pause.py::test_probe_paused_successor_chain_unaffected_by_resumed_operator_window --tb=short", "exit_code": 0, "passed": 1},
+    {"check": "Original test module at 530b515900 is a byte-identical prefix. Python AST has one _is_legacy_pre_r2_superseded call and one legacy.append call.", "exit_code": 0},
+    {"command": "timeout 20 env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause", "exit_code": 77, "result": "Expected configuration skip"},
+    {"command": "git diff --check origin/dev", "exit_code": 0}
+  ],
+  "runtime_budget": {
+    "cadence": "Existing read-only acceptance invocation. No added schedule, emitter, permission, writer or store reads.",
+    "cap": "45 day indexes and 2000 indexed decisions per binding. Existing bound unchanged.",
+    "persistent_count": 0,
+    "persistent_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "No new persistent data."
+  },
+  "handoff": {
+    "owning_task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+    "artifact": "16774011033",
+    "match": "Unknown. No hosted access or artifact inspection in this development task. Local replay does not diagnose the hosted failure.",
+    "next": "The original R2 task retains its candidate, natural replacement and hosted revalidation. Compare the redacted failures or exception class in the formal artifact with this replay. Recheck probe:paper-parked-operator-pause through scripts/dev_acceptance_stage.py on paper-signal-producer when the reviewed version is served. A legacy-only skip cannot prove acceptance."
+  },
+  "residual_findings": []
+}
