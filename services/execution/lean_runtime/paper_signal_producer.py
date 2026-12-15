@@ -4101,6 +4101,14 @@ def _retirement_history(signal_ids):
     return by_signal
 
 
+class _ReleaseLineageError(ValueError):
+    """Only fixed report codes belong here. Never include binding or parser data."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 def _retirement_scope(binding):
     """RuntimeBinding detail carries tenant/persona in metadata on hosted."""
     meta = binding.get("metadata") or {}
@@ -4109,13 +4117,15 @@ def _retirement_scope(binding):
         value = binding.get(field)
         if field in ("tenant_id", "persona_id"):
             value = value or meta.get(field)
-        if not value or any(part.get(field, value) != value for part in (binding, meta)):
-            raise ValueError("inconsistent binding scope")
+        if not value:
+            raise _ReleaseLineageError("missing_required_field")
+        if any(part.get(field, value) != value for part in (binding, meta)):
+            raise _ReleaseLineageError("inconsistent_binding_scope")
         scope.append(value)
     if (binding.get("deployment_mode") != "paper" or binding.get("execution_mode", "paper") != "paper"
             or binding.get("deployment_stage", "paper") != "paper" or meta.get("deployment_mode", "paper") != "paper"
             or not binding.get("artifact_version") or _is_trader_servant_paper_book_binding(binding)):
-        raise ValueError("invalid paper binding")
+        raise _ReleaseLineageError("invalid_paper_binding")
     return scope
 
 
@@ -4124,34 +4134,48 @@ def _release_destination(source, by_id, children, settled, marker, released, did
     dest_id = marker.get("released_to_binding_id")
     snapshot = settled.get("release_binding")
     origin = marker.get("decision_origin") or {}
-    if (not dest_id or dest_id == source["binding_id"] or marker.get("decision_id") != did
-            or settled.get("decision_id", did) != did or settled.get("replacement_binding_id") != dest_id
+    if not dest_id or dest_id not in by_id:
+        raise _ReleaseLineageError("missing_destination")
+    # Missing required keys have a separate diagnostic. Older records can
+    # legitimately omit the settlement decision ID and the origin projection.
+    if (dest_id == source["binding_id"] or marker["decision_id"] != did
+            or settled.get("decision_id", did) != did or settled["replacement_binding_id"] != dest_id
             or origin.get("replacement_binding_id", dest_id) != dest_id
-            or settled.get("target_open_before_retirement") is not True
+            or settled["target_open_before_retirement"] is not True
             or parse_ts(settled["retired_at"]) != parse_ts(source["retired_at"])
             or any(origin.get(k, source.get(k)) != source.get(k)
                    for k in ("binding_id", "artifact_id", "artifact_version", "retired_at"))):
-        raise ValueError("inconsistent release records")
+        raise _ReleaseLineageError("inconsistent_release_records")
 
     scope = _retirement_scope(source)
+
+    def check_chain(binding):
+        if _retirement_scope(binding) != scope or binding.get("rollback_parent"):
+            raise _ReleaseLineageError("cross_chain")
+
     seen = {source["binding_id"]}
     parent = source
     # deploy() timestamps a child just before atomic cutover(). Both the
     # effective time and its parent's retirement must have been reached.
     start = parse_ts(source["effective_at"])
     while True:
+        if parent.get("status") != "retired":
+            # The chain ended before the recorded destination. An active or
+            # paused tail has no retirement timestamp to parse.
+            check_chain(by_id[dest_id])
+            raise _ReleaseLineageError("invalid_forward_cutover")
         cutover = parse_ts(parent["retired_at"])
         child_id = parent["replacement_binding_id"]
-        if (parent.get("status") != "retired" or child_id in seen
-                or children.get(parent["binding_id"]) != [child_id]
+        if (child_id in seen or children.get(parent["binding_id"]) != [child_id]
                 or cutover <= start or (released and cutover > released)):
-            raise ValueError("invalid forward cutover")
+            if child_id and child_id not in by_id:
+                raise _ReleaseLineageError("missing_destination")
+            raise _ReleaseLineageError("invalid_forward_cutover")
         child = by_id[child_id]
-        if _retirement_scope(child) != scope or child.get("rollback_parent"):
-            raise ValueError("cross-chain release")
+        check_chain(child)
         effective = parse_ts(child["effective_at"])
         if effective < start or (released and effective > released):
-            raise ValueError("invalid effective time")
+            raise _ReleaseLineageError("invalid_effective_time")
         start = max(effective, cutover)
         if child_id == dest_id:
             break
@@ -4161,9 +4185,9 @@ def _release_destination(source, by_id, children, settled, marker, released, did
     if child.get("status") == "retired":
         end = parse_ts(child["retired_at"])
         if end <= start or (released and released >= end) or child.get("replacement_binding_id") in seen:
-            raise ValueError("destination already retired")
+            raise _ReleaseLineageError("destination_already_retired")
     elif child.get("status") not in ("active", "paused") or child.get("retired_at"):
-        raise ValueError("invalid destination interval")
+        raise _ReleaseLineageError("invalid_destination_interval")
 
     # The snapshot is an identity projection. In particular, hosted tenant_id
     # in metadata is checked on every edge above but is absent from this projection.
@@ -4172,7 +4196,7 @@ def _release_destination(source, by_id, children, settled, marker, released, did
         actual = dict(snapshot)
         if (parse_ts(actual.pop("effective_at")) != parse_ts(expected.pop("effective_at"))
                 or actual != expected):
-            raise ValueError("release snapshot mismatch")
+            raise _ReleaseLineageError("snapshot_mismatch")
     return child
 
 
@@ -4339,8 +4363,14 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     released = parse_ts(marker["released_at"]) if marker.get("released_at") else None
                     destination = _release_destination(binding, by_id, children, settled, marker, released, did)
                     if released and released > now:
-                        raise ValueError("future release")
-                except (KeyError, TypeError, ValueError, AttributeError):
+                        raise _ReleaseLineageError("future_release")
+                except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                    if isinstance(exc, _ReleaseLineageError):
+                        row["release_lineage_reason"] = exc.code
+                    elif isinstance(exc, KeyError):
+                        row["release_lineage_reason"] = "missing_required_field"
+                    else:
+                        row["release_lineage_reason"] = "invalid_format"
                     failures.append("release_lineage:" + did)
                     continue
                 dest_id = destination["binding_id"]
