@@ -444,14 +444,9 @@ def taiwan_session_state(snapshot_at: Optional[Any] = None) -> Dict[str, Any]:
 
     is_holiday = False
     try:
-        from services.execution.market_snapshot_admission import lookup_official_tw_holiday
+        from services.execution.lean_runtime.instrument_candidates import governed_twse_holidays
 
-        holiday_info = lookup_official_tw_holiday(local_date)
-        if holiday_info is not None and holiday_info is not False:
-            if isinstance(holiday_info, Mapping):
-                is_holiday = bool(holiday_info.get("is_holiday", True))
-            else:
-                is_holiday = bool(holiday_info)
+        is_holiday = local_date in governed_twse_holidays(local_date)
     except Exception:
         is_holiday = False
 
@@ -634,6 +629,57 @@ def raw_last_fill_at(raw: Mapping[str, Any]) -> Optional[str]:
     return last_fill.get("at") or last_fill.get("occurred_at") or last_fill.get("filled_at") or last_fill.get("created_at")
 
 
+def _expected_session_gap(session: Mapping[str, Any]) -> Optional[str]:
+    """Reason code when no valuation can exist yet: a closed day or a trading day before the open."""
+    if not session.get("is_trading_day"):
+        return "not_a_trading_day"
+    if session.get("reason") == "before_open":
+        return "session_not_open"
+    return None
+
+
+_FLAT_BOOK_MAX_EVENT_AGE = timedelta(minutes=30)
+
+
+def _flat_book_has_no_session_activity(
+    raw: Mapping[str, Any],
+    latest_obs: Mapping[str, Any],
+    *,
+    session_open_dt: datetime,
+    snapshot_dt: datetime,
+    explicit_stale: bool,
+) -> bool:
+    """True only when a confirmed-current, empty ledger book proves nothing changed since the last valuation.
+
+    An all-cash book is valued only when it trades, so its latest sample stays at the last fill.
+    Every condition must hold; any doubt keeps today's PnL unknown rather than guessed as 0.
+    """
+    if explicit_stale or raw.get("positions_source") != "ledger_book":
+        return False
+    book = raw.get("ledger_book")
+    if not isinstance(book, Mapping) or book.get("refusal") is not None:
+        return False
+    facts = book.get("account_facts")
+    if not isinstance(facts, Mapping) or facts.get("unavailable_reason") is not None:
+        return False
+    book_positions = facts.get("positions", book.get("positions"))
+    if not isinstance(book_positions, list) or book_positions:
+        return False
+    raw_positions = raw.get("positions")
+    if raw_positions is not None and (not isinstance(raw_positions, list) or raw_positions):
+        return False
+    event_dt = parse_rfc3339(book.get("event_time"))
+    if event_dt is None or not (event_dt >= session_open_dt or snapshot_dt - event_dt <= _FLAT_BOOK_MAX_EVENT_AGE):
+        return False
+    book_fills = facts.get("fill_count", book.get("fill_count"))
+    sample_fills = latest_obs.get("fill_count")
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in (book_fills, sample_fills)) or book_fills != sample_fills:
+        return False
+    book_cash = finite_number(facts.get("cash"))
+    sample_equity = finite_number(latest_obs.get("equity"))
+    return book_cash is not None and sample_equity is not None and abs(book_cash - sample_equity) <= 1e-5
+
+
 def extract_binding_ledger_performance(
     binding: Mapping[str, Any],
     raw: Optional[Mapping[str, Any]],
@@ -803,9 +849,17 @@ def extract_binding_ledger_performance(
     pnl_today: Optional[float] = None
     session = taiwan_session_state(snapshot_dt)
     session_open_dt = parse_rfc3339(session["session_open_utc"])
+    expected_gap = _expected_session_gap(session)
     if known_obs and latest_at is not None and latest_obs is not None and session_open_dt is not None:
-        if not session["is_trading_day"] or latest_at < session_open_dt:
-            reasons["pnl_today"] = "no_current_session_valuation"
+        if expected_gap:
+            reasons["pnl_today"] = expected_gap
+        elif latest_at < session_open_dt:
+            if _flat_book_has_no_session_activity(
+                raw, latest_obs, session_open_dt=session_open_dt, snapshot_dt=snapshot_dt, explicit_stale=explicit_stale,
+            ):
+                pnl_today = 0.0
+            else:
+                reasons["pnl_today"] = "no_current_session_valuation"
         else:
             prior_samples = [(at, obs) for at, obs in known_obs if at < session_open_dt]
             if prior_samples:
@@ -821,6 +875,8 @@ def extract_binding_ledger_performance(
         explicit_daily = finite_number(raw.get("pnl_today") if raw.get("pnl_today") is not None else raw.get("daily_pnl"))
         if explicit_daily is not None:
             pnl_today = normalize_zero(round(explicit_daily, 6))
+        elif expected_gap:
+            reasons["pnl_today"] = expected_gap
         else:
             reasons["pnl_today"] = "missing_session_valuation_series"
 
