@@ -6,7 +6,7 @@
   "reviewer": "Codex",
   "register_class": "RC2 binding replacement",
   "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "validated_source": "08847ab9f70ec3ba114fc37a47fd32e7c829d8db",
+  "validated_source": "d35ef05af5e681cc6beb758302ef7d2582f7e56b",
   "delivery": {
     "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
     "hosted_operations": false,
@@ -60,7 +60,8 @@
       "09f5d8a5721b9575e1225653879650fd6f3425fc",
       "527da2659384d98a299115cd82196621de2fcdef",
       "d69520620711b6ebd3f268c5331a5330c8d643bd",
-      "6aea7afce749fee216a147004604cf0b5371c9b8"
+      "6aea7afce749fee216a147004604cf0b5371c9b8",
+      "29d3e8fa235b135e903843671d2ae599286e657b"
     ],
     "fixes": [
       "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
@@ -137,7 +138,8 @@
       "30_split_proof: each raw owner corporate_actions row's declared tenant/runtime/pool/paper, paper_account, binding aliases and governance identity are admitted before use (exit 1), and persona_binding_id counts as a binding claim; a BFF readback stamped equal to the owner capture no longer orders a fill or a booking (77, or 1 when both sides contradict); retained applied_corporate_action_units.pre_quantities must be produced by the replayed ex-date order or a live booking order inside each action's window, including late-fill adjustment, while omitted units or symbols stay valid.",
       "31_split_proof: an unknown booking window's upper bound no longer orders a readback stamped in that second (77); fills stamped within a readback's second (owner times are truncated) are tried as every booked prefix and boundary corporate actions as every visible subset, so a feasible but unordered state exits 77 and only a state contradicting all of them exits 1. Two existing split carry cases now record applied_at, since they had relied on the equal-stamp bound.",
       "32_same_second_reads: a predecessor fill stamped in the before capture's second no longer counts as missing from the before history (77); a truncated owner second is not treated as earlier than a sub-second valuation; checkpoints and pending pairs replay the fill-count prefix (every prefix when uncounted), so wrong cash still exits 1; a trading-pulse/portfolio-book total difference no larger than the fills sharing the equal read stamp's second is unordered (77), otherwise exit 1.",
-      "75_r33_holding_row_identity: _verify_holding_row_identity runs on every portfolio-book/holdings row before dispatch or skip; provided id and holding_id must be strings, equal each other, and start with '<runtime_id>:' when runtime_id is explicit (exit 1 bff_attribution_mismatch). A missing runtime_id is never inferred from the key."
+      "75_r33_holding_row_identity: _verify_holding_row_identity runs on every portfolio-book/holdings row before dispatch or skip; provided id and holding_id must be strings, equal each other, and start with '<runtime_id>:' when runtime_id is explicit (exit 1 bff_attribution_mismatch). A missing runtime_id is never inferred from the key.",
+      "76_r34_zero_duplicate_positions: trading-pulse positions, telemetry_summary.positions and portfolio-book/holdings record every seen symbol before zero rows are skipped, so a quantity=0 copy of a held position exits 1 in either order; holdings rows may not reuse a holding_id. A lone zero row stays valid. As before, one row per symbol is assumed."
     ]
   },
   "counterexample_reproduction": {
@@ -153,14 +155,9 @@
   },
   "validation": [
     {
-      "command": "timeout 590 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k 'paper_ledger_replacement'",
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py (414 collected ids split into 8 parallel batches, one timeout 590)",
       "exit_code": 0,
-      "result": "263 passed, 135 deselected."
-    },
-    {
-      "command": "timeout 590 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k 'not paper_ledger_replacement'",
-      "exit_code": 0,
-      "result": "135 passed, 263 deselected, 1 warning."
+      "result": "414 passed across 8 batches, each exit 0, 1 warning per batch."
     },
     {
       "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'PaperAccountCarry or probe'",
@@ -195,7 +192,7 @@
       "exit_code": 0
     }
   ],
-  "independent_review": "Codex to verify exact-head remediation of the 6aea7afc finding (id/holding_id versus explicit runtime_id on holdings rows, both snapshots), preserved PM12 omission of runtime_binding_id and keys containing colons, and absence of out-of-scope edits.",
+  "independent_review": "Codex to verify exact-head remediation of the 29d3e8fa finding (zero-quantity duplicate of a held position in either order, both snapshots, all three BFF position lists), a lone zero row still passing, and absence of out-of-scope edits.",
   "residual_findings": [
     {
       "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
