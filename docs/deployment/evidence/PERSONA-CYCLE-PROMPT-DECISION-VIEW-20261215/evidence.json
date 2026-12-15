@@ -11,7 +11,8 @@
     "revision": "Local second-turn simulation on each real packet. One no_action draft cites the first fact and a copy of the cycle case gains a distinct proposal-only search item with 600 UTF-8 bytes. The draft and extra item match test_neutral_turn_decision_view_and_floor. These are not hosted revision turns.",
     "growth": "For each 23-session packet extend nonempty fills, dates, returns, return_series and source_ref by 230 copies of the last element on both books and telemetry copies, including net_of_costs and underlyings. Keep all other state unchanged. Maximum absolute initial and revision floor changes are both 208 bytes.",
     "membership": "Eight removed, one active. Membership is read from the packet pool. The Dec 11 active book is preserved.",
-    "fixtures": "_neutral_turn reconstructs the two largest raw inputs using neutral text, byte-sized opaque objects, real field widths and list lengths. Initial raw sizes are 115365 and 115580 bytes, including 32592 and 32434 byte case files."
+    "fixtures": "_neutral_turn reconstructs the two largest raw inputs using neutral text, byte-sized opaque objects, real field widths and list lengths. Initial raw sizes are 115365 and 115580 bytes, including 32592 and 32434 byte case files.",
+    "risk_state": "Use pool_health, pool_observations and drawdown where supplied. Keep measurement-only risk snapshots out of projected telemetry and report the field name once in telemetry_omitted_fields. The original 65,536-byte fast path is unchanged."
   },
   "replay": [
     {
@@ -21,17 +22,17 @@
       "recorded": 92937,
       "initial": {
         "raw": 115365,
-        "projected": 70409,
+        "projected": 68736,
         "final": 65536,
-        "smallest": 57411,
-        "smallest_at_253": 57411
+        "smallest": 55738,
+        "smallest_at_253": 55738
       },
       "revision": {
         "raw": 149482,
-        "projected": 76115,
-        "final": 65536,
-        "smallest": 62540,
-        "smallest_at_253": 62540
+        "projected": 74442,
+        "final": 64865,
+        "smallest": 60867,
+        "smallest_at_253": 60867
       },
       "previous_initial_floor": 85496
     },
@@ -42,17 +43,17 @@
       "recorded": 90983,
       "initial": {
         "raw": 113253,
-        "projected": 68476,
+        "projected": 66819,
         "final": 65536,
-        "smallest": 57725,
-        "smallest_at_253": 57725
+        "smallest": 56068,
+        "smallest_at_253": 56068
       },
       "revision": {
         "raw": 146034,
-        "projected": 74180,
-        "final": 65536,
-        "smallest": 62852,
-        "smallest_at_253": 62852
+        "projected": 72523,
+        "final": 65532,
+        "smallest": 61195,
+        "smallest_at_253": 61195
       },
       "previous_initial_floor": 84680
     },
@@ -63,17 +64,17 @@
       "recorded": 65536,
       "initial": {
         "raw": 80918,
-        "projected": 55042,
-        "final": 55042,
-        "smallest": 48242,
-        "smallest_at_253": 48450
+        "projected": 53385,
+        "final": 53385,
+        "smallest": 46585,
+        "smallest_at_253": 46793
       },
       "revision": {
         "raw": 101012,
-        "projected": 60502,
-        "final": 60502,
-        "smallest": 53125,
-        "smallest_at_253": 53333
+        "projected": 58845,
+        "final": 58845,
+        "smallest": 51468,
+        "smallest_at_253": 51676
       },
       "previous_initial_floor": 58153
     },
@@ -84,15 +85,15 @@
       "recorded": 87508,
       "initial": {
         "raw": 108692,
-        "projected": 62913,
-        "final": 62913,
-        "smallest": 53336
+        "projected": 61240,
+        "final": 61240,
+        "smallest": 51663
       },
       "revision": {
         "raw": 134943,
-        "projected": 68042,
-        "final": 64730,
-        "smallest": 57888
+        "projected": 66369,
+        "final": 65535,
+        "smallest": 56215
       },
       "previous_initial_floor": 78518
     },
@@ -103,15 +104,15 @@
       "recorded": 94521,
       "initial": {
         "raw": 115580,
-        "projected": 69828,
-        "final": 65535,
-        "smallest": 58746
+        "projected": 68171,
+        "final": 65536,
+        "smallest": 57089
       },
       "revision": {
         "raw": 149539,
-        "projected": 75681,
-        "final": 65533,
-        "smallest": 64022
+        "projected": 74024,
+        "final": 65535,
+        "smallest": 62365
       },
       "previous_initial_floor": 86776
     },
@@ -122,15 +123,15 @@
       "recorded": 62769,
       "initial": {
         "raw": 82364,
-        "projected": 49182,
-        "final": 49182,
-        "smallest": 40624
+        "projected": 47525,
+        "final": 47525,
+        "smallest": 38967
       },
       "revision": {
         "raw": 103330,
-        "projected": 54590,
-        "final": 54590,
-        "smallest": 45455
+        "projected": 52933,
+        "final": 52933,
+        "smallest": 43798
       },
       "previous_initial_floor": 59362
     },
@@ -141,15 +142,15 @@
       "recorded": 86287,
       "initial": {
         "raw": 107609,
-        "projected": 62614,
-        "final": 62614,
-        "smallest": 53037
+        "projected": 60941,
+        "final": 60941,
+        "smallest": 51364
       },
       "revision": {
         "raw": 134412,
-        "projected": 67892,
-        "final": 64580,
-        "smallest": 57738
+        "projected": 66219,
+        "final": 65536,
+        "smallest": 56065
       },
       "previous_initial_floor": 77297
     },
@@ -160,15 +161,15 @@
       "recorded": 85624,
       "initial": {
         "raw": 106828,
-        "projected": 62050,
-        "final": 62050,
-        "smallest": 53724
+        "projected": 60393,
+        "final": 60393,
+        "smallest": 52067
       },
       "revision": {
         "raw": 133415,
-        "projected": 67326,
+        "projected": 65669,
         "final": 65536,
-        "smallest": 58423
+        "smallest": 56766
       },
       "previous_initial_floor": 77879
     },
@@ -179,15 +180,15 @@
       "recorded": 64141,
       "initial": {
         "raw": 83963,
-        "projected": 49833,
-        "final": 49833,
-        "smallest": 41275
+        "projected": 48176,
+        "final": 48176,
+        "smallest": 39618
       },
       "revision": {
         "raw": 105481,
-        "projected": 55390,
-        "final": 55390,
-        "smallest": 46255
+        "projected": 53733,
+        "final": 53733,
+        "smallest": 44598
       },
       "previous_initial_floor": 60734
     }
@@ -198,14 +199,22 @@
       "result": "Verified checkout-scoped interpreter"
     },
     {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short services/telemetry/test_pool_risk_snapshot.py",
+      "result": "34 passed, exit 0. Reproduced the reader guard failure from PR #8967 job 152505884136 before the fix. The guard passes unchanged."
+    },
+    {
       "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py",
-      "execution": "Collect first and split the ordered test node IDs into six foreground batches using nodes[i::6]. The previous serial run timed out at 150s and is excluded. The first split run revealed string-only pool members, which are now preserved.",
+      "execution": "Collect first and split the ordered test node IDs into six foreground batches using nodes[i::6]. Reran all six after the telemetry fix.",
       "result": "352 collected, 351 passed and 1 skipped for isolated database. All six final exit statuses 0."
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py::test_owner_retirement_preserves_natural_original_correction_and_independent_work --tb=short --disable-warnings",
       "execution": "Set RESEARCH_MEETING_TEST_DSN to a disposable local PostgreSQL 16 database started through scripts/disposable_container.py and stopped after the test.",
       "result": "1 passed, exit 0. All 352 unique tests passed across these runs."
+    },
+    {
+      "execution": "Replayed the nine real packets using the method above after the telemetry fix. Checked that pool health and the presence and value of drawdown match the originals, the snapshot payload is absent and its field name occurs once in the omitted list. Checked case files and Observe against pre-render copies.",
+      "result": "18 of 18 prompts fit, exit 0. Largest initial floor 57089 bytes, largest simulated revision floor 62365 bytes."
     },
     {
       "command": "git diff --check origin/dev",
