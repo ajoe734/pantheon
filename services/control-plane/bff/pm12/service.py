@@ -2042,6 +2042,45 @@ def _management_trading_capital_snapshot(
     return trading_scope, trading_totals, admitted_telemetry_records
 
 
+def _capital_degraded_reasons(totals: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Keep member causes that the portfolio's first-reason summary cannot show."""
+    member_fields = {
+        "totalNav": ("nav", "portfolio_value"),
+        "totalCash": ("cash",),
+        "grossExposure": ("gross_exposure",),
+        "unrealizedPnl": ("unrealized_pnl",),
+        "pnlToday": ("pnl_today",),
+        "total_pnl": ("pnl",),
+        "leverage": ("gross_exposure", "nav", "portfolio_value"),
+    }
+    expected_pnl = {"not_a_trading_day", "session_not_open"}
+    rows = totals["persona_breakdown"]
+    mixed_currencies = len({row["currency"] for row in rows if row.get("currency")}) > 1
+    degraded = []
+    for field, summary in totals["unavailable_reasons"].items():
+        members = []
+        keys = (*member_fields.get(field, ()), field)
+        for row in rows:
+            reasons = row["unavailable_reasons"]
+            cause = next((reasons[key] for key in keys if reasons.get(key)), None)
+            if field == "pnlToday" and cause in expected_pnl:
+                cause = None
+            # Currency verification gates every sum, including otherwise valued rows.
+            if summary in {"missing_currency", "mixed_currency_without_fx"}:
+                if not row.get("currency") or mixed_currencies:
+                    cause = cause or reasons.get("currency") or summary
+            if not cause:
+                continue
+            members.append({"persona_id": row["persona_id"], "persona_name": row["persona_name"], "reason": cause})
+        if field == "pnlToday" and summary in expected_pnl:
+            if not members:
+                continue
+            # An expected first gap can hide a later member's real failure.
+            summary = members[0]["reason"]
+        degraded.append({"field": field, "reason": summary, "members": members})
+    return degraded
+
+
 def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict[str, Any]:
     """Read only inputs used by the capital card; share portfolio-book valuation."""
     from ..core.owner_reads import (
@@ -2058,6 +2097,7 @@ def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict
     _, totals, _ = _management_trading_capital_snapshot(
         personas or [], runtimes, raw, telemetry, caller_tenant=tenant, snapshot_at=snapshot_at,
     )
+    degraded = _capital_degraded_reasons(totals)
     fields = ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl",
               "currency", "as_of", "last_fill_at", "unavailable_reasons", "persona_breakdown")
     data = {key: totals[key] for key in fields}
@@ -2065,10 +2105,13 @@ def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict
         {key: row.get(key) for key in ("persona_id", "persona_name", "nav", "cash", "gross_exposure", "pnl", "pnl_today")}
         for row in totals["persona_breakdown"]
     ]
-    return {"data": data, "meta": {"surfaces": {"capital_snapshot": {
-        "status": "degraded" if totals["unavailable_reasons"] else "ok",
+    surface: Dict[str, Any] = {
+        "status": "degraded" if degraded else "ok",
         "source": "portfolio_book_valuation", "snapshot_at": snapshot_at,
-    }}}}
+    }
+    if degraded:
+        surface["degraded_reasons"] = degraded
+    return {"data": data, "meta": {"surfaces": {"capital_snapshot": surface}}}
 
 
 def _pm12_portfolio_book_response(
