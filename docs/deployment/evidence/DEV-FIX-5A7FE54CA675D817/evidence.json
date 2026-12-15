@@ -1,0 +1,34 @@
+{
+  "task_id": "DEV-FIX-5A7FE54CA675D817",
+  "problem_register": "docs/operations/problem-register.md",
+  "classification": "RC4 WP4.3 — execution identity and dispatch consistency. One account used divergent Codex CLI homes, with HTTP 401 reported on three slots.",
+  "scope": "Development tooling source configuration and regression test only",
+  "verification_base": "bd2f7a3a503c02b354aaec4a95ae7a2cb99da3a0",
+  "source_commit": "edc09c4e0c9c4195f03ab5cb775c41ddc8d8e126",
+  "findings": [
+    "The Codex adapter takes CODEX_HOME from the selected provider. One logical provider and three slots now use the existing primary home for their registered account and CLI.",
+    "Compared parsed configuration against the verification base. Restoring just those four codex_home values reproduces the base. The other account's dedicated slot, account assignments, limits, role and reviewer policies, API key settings and health configuration are unchanged."
+  ],
+  "validation": [
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_shared_quota_config.py -k source_codex_home --tb=short",
+      "before": "Exit 1 with the new test on the base config. Same Codex CLI and account use different homes.",
+      "after": "Exit 0, 1 passed"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py .orchestrator/test_dispatch_policy.py .orchestrator/rewrite/test_dispatch_admission.py .orchestrator/rewrite/test_provider_health.py .orchestrator/test_adapter_delivery_policy.py .orchestrator/test_supervisor.py::RuntimeConfigurationContractTests .orchestrator/test_supervisor.py::SharedPlannerContractTests .orchestrator/test_supervisor.py::ShippedReviewerFallbackPolicyTests",
+      "result": "Exit 0, 228 passed, 134 subtests passed"
+    },
+    {
+      "check": "For each registered Codex provider in memory, substitute a different account's home on the same CLI, run the new test and restore the original value.",
+      "result": "All 10 substitutions were rejected. The restored config passed."
+    }
+  ],
+  "runtime_budget": "No new or changed job, emitter or persistent writer. No additional storage or concurrency.",
+  "return_to": {
+    "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+    "next": "After merge the coordinator verifies the affected slots via the existing native health and dispatch path. Resume the original task at its existing delivery and external acceptance step, retaining its candidate."
+  },
+  "limitations": "The reported HTTP 401 and primary profile health come from the task brief. No live authentication or service changes were performed.",
+  "residual_findings": []
+}
