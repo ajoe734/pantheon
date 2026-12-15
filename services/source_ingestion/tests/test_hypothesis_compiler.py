@@ -1670,6 +1670,12 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     ("Chinese firms with revenue from Taiwan", {}, ("", "market_ambiguous")),
     ("China A-shares", {"market": "TW"}, ("", "market_ambiguous")),
     ("Taiwan-listed NVIDIA supply-chain stocks", {}, ("TW", "")),
+    ("TW and US equities", {}, ("", "market_ambiguous")),
+    ("TW and US equities", {"market": "TW"}, ("", "market_ambiguous")),
+    ("TW stocks", {"market": "US"}, ("", "market_conflict")),
+    ("TW stocks", {}, ("TW", "")),
+    ("TW-listed mid caps", {}, ("TW", "")),
+    ("twice weekly rebalanced", {}, ("", "universe_unrecognized")),
 ])
 def test_attribute_market(universe, metadata, expected):
     assert hc.attribute_market({"universe": universe}, metadata) == expected

@@ -1671,7 +1671,7 @@ def test_data_needs_join_the_required_gap_for_declared_markets_only():
 @pytest.mark.parametrize("summary,persona_extra,reason", [
     (_needs(TW=["x"]), {}, "data_needs_skipped:persona_market_unattributed"),
     (RuntimeError("down"), {"market": "TW"}, "data_needs_unavailable:RuntimeError"),
-    (_needs("t2", TW=["x"]), {"market": "TW"}, "data_needs_unavailable:ValueError"),
+    (_needs("t2", TW=["x"]), {"market": "TW"}, "data_needs_unavailable:summary_scope_mismatch"),
     ({"tenant_id": "t1", "data_needs": {"status": "unavailable", "reason": "compiler_store_missing"}},
      {"market": "TW"}, "data_needs_unavailable:compiler_store_missing"),
 ])
@@ -1713,5 +1713,31 @@ def test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill(mon
     monkeypatch.setattr(module, "discover_for_demand", fake)
     ports = _need_ports(_needs(TW=["tdcc"]), discovery_loader=lambda persona: {"specs": []})
     ports.discover_for_demand({**PERSONA, "required_data_sources": ["req"]},
-                              {"demand_id": "d1", "missing_datasets": ["req", "tdcc"]})
-    assert seen == [["req"]]
+                              {"demand_id": "d1", "missing_datasets": ["req", "tdcc"], "data_need_datasets": ["tdcc"]})
+    # an older demand without the record keeps every dataset it was opened with
+    ports.discover_for_demand({**PERSONA, "required_data_sources": []},
+                              {"demand_id": "d2", "missing_datasets": ["req"]})
+    assert seen == [["req"], ["req"]]
+
+
+def test_data_need_only_datasets_are_recorded_for_the_demand():
+    ports = _need_ports(_needs(TW=["tdcc", "req"]))
+    persona = {**PERSONA, "market": "TW", "required_data_sources": ["req"]}
+    assert ports.missing_datasets(persona, pool(member("a"))) == ["req", "tdcc"]
+    assert ports.last_data_need_only == ["tdcc"]
+
+
+class _ClientError(RuntimeError):
+    def __init__(self, status_code, error_code):
+        super().__init__("secret token=abc leaked")
+        self.status_code, self.error_code = status_code, error_code
+
+
+@pytest.mark.parametrize("status,code,reason", [
+    (0, "SOURCE_UNREACHABLE", "data_needs_unavailable:_ClientError:SOURCE_UNREACHABLE"),
+    (401, "AUTH_REQUIRED", "data_needs_unavailable:_ClientError:AUTH_REQUIRED:http_401"),
+])
+def test_client_failures_stay_distinguishable_without_leaking_the_message(status, code, reason):
+    ports = _need_ports(_ClientError(status, code))
+    ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
+    assert ports.last_missing_reasons == [reason]

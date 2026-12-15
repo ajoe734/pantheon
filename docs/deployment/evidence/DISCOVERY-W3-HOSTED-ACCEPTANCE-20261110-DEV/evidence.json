@@ -58,5 +58,22 @@
  "hosted_evidence": "none in this task; hosted proof stays with DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
  "residuals": [
   "pre-existing, unchanged: the compile cache key has no tenant or testability, so an identical card (same source record id) of another scope still gets the cached compile outcome, including its dataset name; this change only keeps it out of the attributed statistics"
- ]
+ ],
+ "review_round_2_fixes": {
+  "tw_term": "hypothesis_compiler._UNIVERSE_MARKETS recognises a standalone TW word; mixed (TW and US) is market_ambiguous, TW against source market US is market_conflict (test_attribute_market)",
+  "demand_record": "research_demand.v1 gains optional data_need_datasets (subset of missing_datasets the persona did not require when opened, written by HttpPoolCyclePorts.last_data_need_only). required_data_demand drops only those; older demands without the field keep their original verdict. Size: a short id list on a record that already holds missing_datasets, one open demand per persona and short measure, 30 day TTL; no new store, schedule or writer.",
+  "reason_codes": "summary_scope_mismatch is a named reason; client failures give data_needs_unavailable:<Type>:<error_code>[:http_<status>] with no message or payload",
+  "tests": [
+   "services/persona/test_pool_autonomy_cycle.py",
+   "services/research/alpha_replication/test_card_production_wiring.py",
+   "services/source_ingestion/tests/test_hypothesis_compiler.py",
+   "services/source_ingestion/tests/test_discovery_summary.py",
+   "services/source_ingestion/tests/test_hypothesis_compiler_wiring.py",
+   "services/source_ingestion/tests/test_distillation_worker.py",
+   "services/control-plane/bff/tests/test_bff_alpha_factory_contract.py",
+   "services/research/tests/test_persona_cycle_demand_integration.py",
+   "services/research/test_research_demand_case_file_search.py"
+  ],
+  "result": "all passed in bounded batches (221, 174, 43, 9 passed)"
+ }
 }

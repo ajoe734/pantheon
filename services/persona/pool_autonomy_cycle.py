@@ -111,8 +111,10 @@ def required_data_demand(persona: Mapping[str, Any], demand: Mapping[str, Any]) 
     Data needs describe research to do, not what a candidate must provide, so every
     candidate path applies this before the discovery scorer.
     """
-    required = dataset_ids(persona.get("required_data_sources"))
-    return {**demand, "missing_datasets": [d for d in demand.get("missing_datasets") or [] if d in required]}
+    # Only datasets recorded as compiler-added when the demand was opened are dropped; older demands
+    # (no record) and required differences keep their original verdict whatever the persona requires now.
+    added = {str(d) for d in demand.get("data_need_datasets") or []}
+    return {**demand, "missing_datasets": [d for d in demand.get("missing_datasets") or [] if d not in added]}
 
 
 def _now() -> str:
@@ -521,7 +523,8 @@ class PoolAutonomyCycle:
         learned: list[dict[str, Any]] = []
         if kind == "open_demand":
             body = {"persona_id": persona["persona_id"], "mandate": persona.get("mandate") or persona.get("name") or persona["persona_id"],
-                    "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}), "tried_families": tried,
+                    "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}),
+                    "data_need_datasets": sorted(getattr(ports, "last_data_need_only", None) or ()), "tried_families": tried,
                     "short_measure": decision["short_measure"], "pool_version": pool["pool_version"],
                     "evidence_ref": f"ooda://{packet_id}"}
             result = ports.open_demand(persona, body)
@@ -1049,6 +1052,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         required = dataset_ids(persona.get("required_data_sources"), reasons)
         needed = self._data_needs(persona, reasons)
         self.last_missing_reasons = sorted(set(reasons))
+        self.last_data_need_only = sorted((needed - required) - have)
         return sorted((required | needed) - have)
 
     def _data_needs(self, persona, reasons: list[str]) -> set[str]:
@@ -1065,7 +1069,8 @@ class HttpPoolCyclePorts(PoolPublishPort):
         try:
             summary = self.data_needs_loader(persona)
             if summary.get("tenant_id") != persona["tenant_id"]:
-                raise ValueError("summary_scope_mismatch")
+                reasons.append("data_needs_unavailable:summary_scope_mismatch")
+                return set()
             section = summary.get("data_needs") or {}
             if section.get("status") != "ok":
                 reasons.append("data_needs_unavailable:" + str(section.get("reason") or "section_missing"))
@@ -1075,7 +1080,15 @@ class HttpPoolCyclePorts(PoolPublishPort):
             return {row["dataset"] for market in sorted(markets)
                     for row in (section["by_market"].get(market) or {}).get("datasets", [])}
         except Exception as exc:  # noqa: BLE001 - an unreadable owner adds no demand
-            reasons.append(f"data_needs_unavailable:{type(exc).__name__}")
+            # Connection and authorization failures stay distinguishable: the client's own bounded code
+            # and HTTP status, never its message or payload.
+            code = str(getattr(exc, "error_code", "") or "")
+            status = getattr(exc, "status_code", None)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "", code)[:40]
+            detail = f"{type(exc).__name__}:{safe}" if safe else type(exc).__name__
+            if isinstance(status, int) and status:
+                detail += f":http_{status}"
+            reasons.append(f"data_needs_unavailable:{detail}")
             return set()
 
     def admission_dataset(self, persona, candidate):

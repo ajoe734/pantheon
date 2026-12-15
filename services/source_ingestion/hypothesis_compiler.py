@@ -54,7 +54,7 @@ DATA_NEEDS_ROW_CAP = 50_000
 MARKETS = ("CRYPTO", "TW", "US")
 # Whole-word market names a card may declare in its own ``universe``.
 _UNIVERSE_MARKETS = {
-    "TW": re.compile(r"\b(?:taiwan|twse|tpex|taiex|tw_equity)\b|台股|臺股|台灣|臺灣|^tw$", re.I),
+    "TW": re.compile(r"\b(?:taiwan|twse|tpex|taiex|tw_equity)\b|台股|臺股|台灣|臺灣|(?<![A-Za-z0-9_])tw(?![A-Za-z0-9_])", re.I),
     "US": re.compile(r"\b(?:us_equity|nasdaq|nyse|united states|american)\b|(?-i:\bUS\b|\bU\.S\.)|美股|^us$", re.I),
     "CRYPTO": re.compile(r"\b(?:crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)\b|加密貨幣", re.I),
 }

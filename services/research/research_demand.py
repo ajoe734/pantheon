@@ -158,6 +158,7 @@ class ResearchDemandStore:
             "schema_version": "research_demand.v1", "demand_id": "rd-" + digest,
             "tenant_id": tenant_id, "persona_id": persona_id,
             "mandate": body.get("mandate"), "missing_datasets": list(body.get("missing_datasets") or []),
+            "data_need_datasets": sorted(set(body.get("data_need_datasets") or [])),
             "tried_families": sorted(set(body.get("tried_families") or [])),
             "short_measure": measure, "pool_version": body.get("pool_version"),
             "evidence_ref": body.get("evidence_ref"), "status": "open",
