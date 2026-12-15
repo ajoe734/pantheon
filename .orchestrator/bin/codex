@@ -36,15 +36,19 @@ if [[ -n "${ORCH_RUN_ID:-}" ]]; then
   worker_codex_home="${worker_home_root}/${safe_run_id}"
   mkdir -p "${worker_codex_home}"
 
-  # Copy once so a refresh performed by a worker remains private to that run.
   # auth.json/config.toml are the only Codex-home files needed to establish
   # its configured account and settings; models_cache.json must always be
   # fetched by the CLI version that will consume it.
-  for seed_file in auth.json config.toml; do
-    if [[ -f "${source_codex_home}/${seed_file}" && ! -e "${worker_codex_home}/${seed_file}" ]]; then
-      cp "${source_codex_home}/${seed_file}" "${worker_codex_home}/${seed_file}"
-    fi
-  done
+  if [[ -f "${source_codex_home}/config.toml" && ! -e "${worker_codex_home}/config.toml" ]]; then
+    cp "${source_codex_home}/config.toml" "${worker_codex_home}/config.toml"
+  fi
+  # Link the login, never copy it. A refresh token works once: a refresh saved
+  # only in a private copy leaves the shared login with a used token, and every
+  # later run fails with 401 until someone signs in again. Codex saves through
+  # the link and rereads the file before it refreshes.
+  if [[ -f "${source_codex_home}/auth.json" && ! -e "${worker_codex_home}/auth.json" ]]; then
+    ln -sfn "$(realpath "${source_codex_home}/auth.json")" "${worker_codex_home}/auth.json"
+  fi
 
   export CODEX_HOME="${worker_codex_home}"
 fi
