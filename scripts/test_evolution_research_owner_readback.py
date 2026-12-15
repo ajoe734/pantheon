@@ -448,6 +448,48 @@ def test_oversized_differences_stay_under_the_detail_limit(served, tmp_path):
     assert len(report["items"]["AC1"]["codes"]) <= 3 < report["items"]["AC1"]["diffs"]
 
 
+@pytest.mark.parametrize("export_age,status", [(200, "failed"), (100, "passed")], ids=["over", "within"])
+def test_both_verifiers_share_one_observation_window(served, tmp_path, export_age, status):
+    """Each half is inside its own 300 s window; only the two together can exceed it."""
+    world, url = served
+    for key in ("tasks", "runs", "entries", "personas"):
+        world.research[key]["captured_at"] = _stamp(export_age)
+    original = world.answer
+
+    def later(path, query):
+        body = original(path, query)
+        return {**body, "meta": {"snapshot_at": _stamp(-150)}} if path == "/api/v1/evolution-decisions" else body
+
+    world.answer = later
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert _statuses(report) == dict.fromkeys(ITEMS, status), report
+    assert row["exit_code"] == (0 if status == "passed" else 1)
+    for name in ITEMS:
+        assert report["items"][name].get("codes") == (None if status == "passed" else ["shared_window"]), report
+
+
+@pytest.mark.parametrize("section,items", [
+    ("tasks", ("AC1", "AC2")), ("runs", ("AC1", "AC2")), ("personas", ("AC1", "AC2")), ("entries", ("AC2",)),
+])
+def test_denied_owner_read_in_the_export_is_missing(served, tmp_path, section, items):
+    world, url = served
+    world.research[section]["http_status"] = 403
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert row["exit_code"] == 1
+    for name in ITEMS:
+        expected = ("missing", ["research_export"]) if name in items else ("passed", None)
+        assert (report["items"][name]["status"], report["items"][name].get("needs")) == expected, report
+
+
+def test_denied_owner_read_keeps_a_read_data_difference_failed(served, tmp_path):
+    world, url = served
+    world.research["entries"]["http_status"] = 403
+    _pairing_drift(world)
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    assert report["items"]["AC1"]["status"] == "failed" and "needs" not in report["items"]["AC1"], report
+    assert report["items"]["AC2"]["status"] == "missing", report
+
+
 def test_served_revision_supplies_the_probe_and_its_verifiers(served, tmp_path):
     """Workflow checkout and served backend differ: the served verifiers judge."""
     world, url = served

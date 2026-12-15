@@ -19,7 +19,10 @@ Sources:
     Any BFF section in the file is ignored; the probe reads those itself.
 An absent owner source makes its items "missing", which is never a pass.
 
-Only HTTP 200 reads count. An item that could not be completed (absent or slash-only URL,
+Each verifier bounds only its own half, so the probe also requires the read times and
+every observation stamp either verifier collects to fit one shared WINDOW_SECONDS window.
+
+Only HTTP 200 reads count, including the owner reads recorded in the export. An item that could not be completed (absent or slash-only URL,
 absent export section or lineage persona, unread or page-capped read) is "missing" and names
 the sources it still needs; a difference in data that was read is "failed".
 
@@ -51,6 +54,7 @@ MAX_PAGES = 25
 REQUEST_TIMEOUT = 30
 DEADLINE_SECONDS = 240  # under the stage's 300 s per probe, so a verdict is still printed
 MAX_CODES = 3
+WINDOW_SECONDS = 300  # the window both verifiers apply, here to their evidence together
 NEEDS = {
     "viewer": "ACCEPTANCE_BFF_URL + viewer dev-login with a tenant_id",
     "evolution_owner": "EVOLUTION_RECOUNT_OWNER_URL/_TOKEN (Evolution owner GET)",
@@ -106,6 +110,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class Reader:
     def __init__(self):
         self.requests = 0
+        self.observed: list[datetime] = []  # read times and verifier stamps of the whole run
         self.deadline = time.monotonic() + DEADLINE_SECONDS
         self.opener = urllib.request.build_opener(_NoRedirect)
 
@@ -136,7 +141,9 @@ class Reader:
         headers = {"Accept": "application/json", "X-Tenant-Id": tenant}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        return self.open(urllib.request.Request(base + path, headers=headers, method="GET"))
+        body = self.open(urllib.request.Request(base + path, headers=headers, method="GET"))
+        self.observed.append(datetime.now(timezone.utc))
+        return body
 
 
 def login(reader: Reader, env) -> tuple[str, str, str]:
@@ -219,7 +226,18 @@ def evolution(reader: Reader, env, viewer) -> dict:
         url, key = (base, token) if kind == "bff" else owners[kind]
         return reader.get(url, path, key, tenant)
 
-    report = _load("verify_evolution_owner_recount").verify_http(
+    verifier = _load("verify_evolution_owner_recount")
+    collect = verifier._collect_meta_observation_timestamps
+
+    def observe(obj, *, snapshot_timestamps, **kwargs):
+        start = len(snapshot_timestamps)
+        hit = collect(obj, snapshot_timestamps=snapshot_timestamps, **kwargs)
+        stamps = (verifier._parse_rfc3339(raw) for _, raw in snapshot_timestamps[start:])
+        reader.observed.extend(at for at in stamps if at)  # an invalid stamp already fails there
+        return hit
+
+    verifier._collect_meta_observation_timestamps = observe
+    report = verifier.verify_http(
         bff_url=base, evolution_url=owners["evolution"][0] or None,
         postmortems_url=owners["postmortems"][0] or None, tenant_id=tenant,
         max_pages=MAX_PAGES, requester=requester)
@@ -313,23 +331,36 @@ def research_alpha(reader: Reader, env, viewer) -> dict:
     for task_id in dict.fromkeys(ids):
         body = fetch(f"/bff/research-tasks/{urllib.parse.quote(str(task_id), safe='')}", {})
         snapshot["details"].append(_capture(tenant, {"task_id": task_id}, body))
+    checks = []
+
+    class ObservedCheck(research.Check):
+        def __init__(self, *args):
+            super().__init__(*args)
+            checks.append(self)
+
+    research.Check = ObservedCheck
     report = research.verify_snapshot(snapshot, tenant)
+    reader.observed.extend(at for check in checks for at in (check.earliest, check.latest) if at)
     counts, failures = report["counts"], report["failures"]
     alpha = [f for f in failures if f.startswith(("alpha", "entries"))]
     own = [f for f in failures if f.startswith(("research", "listed", "details", "detail."))]
     common = [f for f in failures if f not in alpha and f not in own]
-    # An export without a section or a lineage persona is incomplete, not a data difference.
+    # An export without a section or a lineage persona, or whose owner read did not answer 200,
+    # is incomplete, not a data difference.
+    unread = {name for name in ("tasks", "runs", "entries", "personas") if name in snapshot
+              and not (isinstance(snapshot[name], dict) and snapshot[name].get("http_status") == 200)}
     unexported = not {"tasks", "runs", "entries"} <= set(snapshot) or "personas.missing_lineage" in failures
     result = {}
-    for name, mine, keys, reached in (
+    for name, mine, keys, reached, sections in (
             ("AC1", own + common, ("owner_tasks", "visible_tasks", "visible_runs", "listed", "detail_runs"),
-             "detail_runs"),
+             "detail_runs", {"tasks", "runs", "personas"}),
             ("AC2", alpha + common, ("entries", "expected_replicated", "replicated", "admission_cards"),
-             "admission_cards")):
+             "admission_cards", {"tasks", "runs", "personas", "entries"})):
         # A structural failure stops the verifier early: an item it never reached did not pass.
-        status = ("missing" if unexported else "failed" if mine
+        incomplete = unexported or bool(unread & sections)
+        status = ("missing" if incomplete else "failed" if mine
                   else "passed" if report["passed"] or reached in counts else "missing")
-        needs = ["research_export"] if unexported else []
+        needs = ["research_export"] if incomplete else []
         result[name] = item(status, {k: counts.get(k) for k in keys}, mine, needs, _research_code)
     return result
 
@@ -354,6 +385,13 @@ def main(env=None) -> int:
                 code = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
                 needs = absent(sources, env) | ({getattr(exc, "source", None)} - {None})
                 results.update({name: item("missing", failures=[code], needs=needs) for name in names})
+    seen = reader.observed
+    if seen and (max(seen) - min(seen)).total_seconds() > WINDOW_SECONDS:
+        for value in results.values():
+            value["diffs"] = value.get("diffs", 0) + 1
+            value["codes"] = ["shared_window", *value.get("codes", [])][:MAX_CODES]
+            if value["status"] == "passed":
+                value["status"] = "failed"
     used = sorted({need for value in results.values() for need in value.get("needs", ())})
     report = {"schema": SCHEMA, "items": {name: results[name] for name in ITEMS},
               "needs": {need: NEEDS[need] for need in used}, "requests": reader.requests}
