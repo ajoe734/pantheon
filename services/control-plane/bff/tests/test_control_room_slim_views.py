@@ -5,9 +5,11 @@ import copy
 import json
 import os
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 
+from services.control_plane.bff.management_read_models.trading_performance import compute_trading_portfolio_totals
 from services.control_plane.bff.pm12 import service as pm12
 from services.control_plane.bff.personas import service as ps
 from services.control_plane.bff.tests import test_control_room_cpu_inventory as inventory
@@ -138,6 +140,114 @@ def test_overview_keeps_rendered_sections_and_capital_without_unused_reads(calib
     assert capital["persona_breakdown"] == [{key: row[key] for key in BREAKDOWN_FIELDS} for row in book["persona_breakdown"]]
 
 
+@pytest.fixture
+def capital_rows():
+    # 2026-12-15 paper accounts at the shared valuation boundary, in book order.
+    return [
+        {
+            "persona_id": trader["persona_id"], "persona_name": trader["name"],
+            "runtime_id": trader["runtime_id"], "currency": "TWD",
+            "portfolio_value": round(cash, 6), "cash": round(cash, 6), "fill_count": fills,
+            "gross_exposure": 0.0, "pnl": round(cash - 100000, 6), "unrealized_pnl": 0.0,
+            "as_of": "2026-12-07T23:35:59Z", "pnl_today": None,
+            "unavailable_reasons": {"pnl_today": "no_current_session_valuation"},
+        }
+        for trader, cash, fills in (
+            (hs.TRADERS[0], 116455.28419624998, 8),
+            (hs.TRADERS[2], 101905.27712500001, 8),
+            (hs.TRADERS[1], 99411.2453125, 6),
+        )
+    ]
+
+
+def _capital_card(monkeypatch, rows):
+    totals = compute_trading_portfolio_totals(rows)
+    original = copy.deepcopy(totals)
+    valuation = Mock(return_value=({}, totals, []))
+    monkeypatch.setattr(pm12, "_management_trading_capital_snapshot", valuation)
+    store = Mock(spec_set=["list_runtime_bindings", "list_personas", "list_telemetry_summaries"])
+    store.list_runtime_bindings.return_value = rows
+    store.list_personas.return_value = list(hs.TRADERS)
+    store.list_telemetry_summaries.return_value = []
+    result = pm12._control_room_capital_snapshot(store, snapshot_at="2026-12-15T08:21:00Z")
+    assert store.method_calls == [call.list_runtime_bindings(), call.list_personas(), call.list_telemetry_summaries()]
+    valuation.assert_called_once()
+    assert totals == original
+    assert result["data"] == {
+        **{key: totals[key] for key in (*CAPITAL_FIELDS, "last_fill_at")},
+        "persona_breakdown": [{key: row[key] for key in BREAKDOWN_FIELDS} for row in totals["persona_breakdown"]],
+    }
+    surface = result["meta"]["surfaces"]["capital_snapshot"]
+    assert "reason" not in surface
+    return result["data"], surface
+
+
+def _member(row, reason):
+    return {"persona_id": row["persona_id"], "persona_name": row["persona_name"], "reason": reason}
+
+
+@pytest.mark.parametrize("reason", ["not_a_trading_day", "session_not_open", None])
+def test_capital_expected_gap_or_valued_zero(monkeypatch, capital_rows, reason):
+    for row in capital_rows:
+        row["pnl_today"] = None if reason else 0.0
+        row["unavailable_reasons"] = {"pnl_today": reason} if reason else {}
+    data, surface = _capital_card(monkeypatch, capital_rows)
+    assert data["totalCash"] == data["totalNav"] == 317771.806634
+    assert data["pnlToday"] == (None if reason else 0.0)
+    assert data["unavailable_reasons"] == ({"pnlToday": reason} if reason else {})
+    assert surface["status"] == "ok"
+    assert "degraded_reasons" not in surface
+
+
+def test_capital_distinct_member_failures_keep_first_summary(monkeypatch, capital_rows):
+    first, second, third = capital_rows
+    second["unavailable_reasons"]["pnl_today"] = "missing_prior_session_valuation"
+    third.update(pnl_today=0.0, unavailable_reasons={})
+    data, surface = _capital_card(monkeypatch, capital_rows)
+    assert data["unavailable_reasons"] == {"pnlToday": "no_current_session_valuation"}
+    assert surface["status"] == "degraded"
+    assert surface["degraded_reasons"] == [{
+        "field": "pnlToday", "reason": "no_current_session_valuation",
+        "members": [_member(first, "no_current_session_valuation"), _member(second, "missing_prior_session_valuation")],
+    }]
+
+
+def test_capital_expected_first_member_does_not_mask_real_gap(monkeypatch, capital_rows):
+    capital_rows[0]["unavailable_reasons"]["pnl_today"] = "session_not_open"
+    data, surface = _capital_card(monkeypatch, capital_rows)
+    assert data["unavailable_reasons"] == {"pnlToday": "session_not_open"}
+    assert surface["status"] == "degraded"
+    assert surface["degraded_reasons"] == [{
+        "field": "pnlToday", "reason": "no_current_session_valuation",
+        "members": [_member(row, "no_current_session_valuation") for row in capital_rows[1:]],
+    }]
+
+
+def test_capital_expected_gap_and_other_missing_fields(monkeypatch, capital_rows):
+    for row in capital_rows:
+        row["unavailable_reasons"]["pnl_today"] = "not_a_trading_day"
+    first, second, third = capital_rows
+    first.update(cash=None, gross_exposure=None)
+    first["unavailable_reasons"].update(cash="stale_ledger_cash", gross_exposure="stale_ledger_cash")
+    second.update(portfolio_value=None, gross_exposure=None)
+    second["unavailable_reasons"].update(nav="missing_portfolio_value", gross_exposure="missing_portfolio_value")
+    third.update(pnl=None, unrealized_pnl=None)
+    third["unavailable_reasons"].update(pnl="no_valued_ledger_sample", unrealized_pnl="missing_pnl")
+    data, surface = _capital_card(monkeypatch, capital_rows)
+    assert data["unavailable_reasons"]["pnlToday"] == "not_a_trading_day"
+    assert surface["status"] == "degraded"
+    cash = _member(first, "stale_ledger_cash")
+    nav = _member(second, "missing_portfolio_value")
+    expected = {
+        "totalCash": [cash], "totalNav": [nav], "grossExposure": [cash, nav], "leverage": [cash, nav],
+        "total_pnl": [_member(third, "no_valued_ledger_sample")], "unrealizedPnl": [_member(third, "missing_pnl")],
+    }
+    assert surface["degraded_reasons"] == [
+        {"field": field, "reason": reason, "members": expected[field]}
+        for field, reason in data["unavailable_reasons"].items() if field != "pnlToday"
+    ]
+
+
 @pytest.mark.parametrize("failure", [RuntimeError("owner failed"), TimeoutError("owner timeout")])
 def test_capital_failure_has_named_state_and_nulls(calibrated_control_room_client, monkeypatch, failure):
     client, server = calibrated_control_room_client
@@ -146,6 +256,9 @@ def test_capital_failure_has_named_state_and_nulls(calibrated_control_room_clien
     monkeypatch.setattr(pm12, "_control_room_capital_snapshot", fail)
     payload = get(client, FOUR_READS[0])
     assert payload["meta"]["surfaces"]["capital_snapshot"]["status"] == "unavailable"
+    surface = payload["meta"]["surfaces"]["capital_snapshot"]
+    assert surface["reason"] == ("build_deadline_exceeded" if isinstance(failure, TimeoutError) else "capital_read_error")
+    assert "degraded_reasons" not in surface
     capital = payload["data"]["portfolio_book_summary"]
     assert capital["totalNav"] is None and capital["pnlToday"] is None
     assert capital["unavailable_reasons"]["capital_snapshot"] == ("build_deadline_exceeded" if isinstance(failure, TimeoutError) else "capital_read_error")
