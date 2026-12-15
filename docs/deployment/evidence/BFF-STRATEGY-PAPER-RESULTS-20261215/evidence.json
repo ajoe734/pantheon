@@ -1,0 +1,135 @@
+{
+  "task_id": "BFF-STRATEGY-PAPER-RESULTS-20261215",
+  "kind": "functional_evidence_only",
+  "hosted_verification": "not done here; the operator acceptance task runs the probe against hosted",
+  "recorded_input": "services/control-plane/bff/tests/fixtures/hosted_paper_accounts_20261215.json (hosted dev, 2026-12-15T08:20Z, GET only, keys trimmed)",
+  "route": "GET /bff/strategies/{strategy_id}/paper-results",
+  "owner_reads_per_request": {
+    "paper_results": {
+      "telemetry_account_history": 1,
+      "runtime_summaries": 1,
+      "runtime_bindings": 1,
+      "persona_directory": 1
+    },
+    "strategy_detail_and_list": "unchanged (test_strategy_detail_makes_no_history_read; bindings 1, telemetry 1)"
+  },
+  "acceptance_proof": {
+    "1_fills_and_trade_session": "test_0050_fills_newest_first_with_taipei_session: fill booked 2026-12-03T23:36:20Z has trade_session 2026-12-03",
+    "2_costs_and_ledger": "test_costs_are_recorded_sums_and_match_the_ledger (0050 8 fills 122.43+37.13, 2330 8 fills 43.88+45.84, 2317 6 fills 28.05+29.70) and test_altered_account_reports_mismatch_with_both_values",
+    "3_not_recorded": "test_fills_without_cost_keys_are_not_recorded_not_zero (2330 and 2317, 4 fills each: fee null, tax null, cost_recorded false, excluded from avg_fee_bps)",
+    "4_slippage": "test_slippage_is_not_modeled_even_when_the_summary_carries_zero",
+    "5_equity": "test_equity_starts_on_2026_12_03_and_never_shows_the_false_jump (100929.08 on 2026-12-02 is excluded; first point 116455.28 on 2026-12-03; last point equals ledger cash), test_account_started_later_keeps_every_row, test_unknown_first_fill_applies_the_cutoff",
+    "6_binding_and_tenant": "test_no_admitted_binding_is_200_empty_and_unknown_strategy_is_404, test_a_strategy_of_another_tenant_is_not_readable, test_binding_that_is_not_paper_returns_empty",
+    "7_separate_failures": "test_history_refused_still_returns_equity, test_history_timeout_is_unavailable_not_empty, test_summary_unavailable_still_returns_fills_and_costs, test_both_unavailable_is_unavailable",
+    "8_viewer": "services/telemetry/test_main_routes.py::test_paper_account_history_accepts_viewer_without_widening_other_routes (viewer 200, no token 401, foreign runtime and foreign tenant 404, viewer routes elsewhere unchanged); BFF test_a_viewer_can_read_the_route; response carries no binding id or proof URL",
+    "9_counts_and_cap": "test_one_history_read_and_one_summary_read_per_request, test_strategy_detail_makes_no_history_read, test_fills_are_capped_at_500_newest_with_the_total",
+    "10_probe": "acceptance/probes/mgmt-strategy-meeting-research-readable (no new probe id) checks every running strategy; acceptance/test_mgmt_strategy_meeting_research_readable.py",
+    "11_runtime_budget": "see runtime_budget",
+    "12_no_weakened_tests": "see changed_assertions"
+  },
+  "response_size_and_time": {
+    "note": "in-process FastAPI TestClient with the trimmed recorded rows; no network. Hosted timing is the operator acceptance task's to record.",
+    "rt-3b65a843_0050_8_fills": {
+      "response_bytes": 5198,
+      "in_process_seconds": 0.073
+    },
+    "rt-ad81501b_2330_8_fills": {
+      "response_bytes": 5091,
+      "in_process_seconds": 0.057
+    },
+    "rt-3252fa75_2317_6_fills": {
+      "response_bytes": 4385,
+      "in_process_seconds": 0.052
+    },
+    "500_fills_cap": {
+      "fills_returned": 500,
+      "response_bytes": 182823,
+      "in_process_seconds": 0.084,
+      "owner_history_body_bytes_in_test": 483830
+    },
+    "fill_cap": "500 newest fills returned with fills_total and fills_truncated; costs cover all fills"
+  },
+  "runtime_budget": {
+    "new_job_writer_table_file_cache": "none",
+    "read_size_per_request_current_hosted_scale": "Telemetry history body measured 2026-12-15 at 116 to 150 KB for 6 to 8 fills (owner brief), plus the runtime-summaries body the list already reads; BFF response about 4 to 5 KB",
+    "read_size_per_request_at_500_fills": "not measured on hosted. Linear extrapolation of the hosted history body (about 19 KB per fill) gives roughly 9 MB of owner body at 500 fills; the BFF response stays about 183 KB because it drops event metadata. The cap limits the response, not the owner read; if the history body becomes a problem the owner needs a paging or slimming change (out of scope).",
+    "request_scope_cache": "history read is held only in the existing per-request owner cache (not retained across requests)"
+  },
+  "changed_assertions": [
+    {
+      "file": "services/control-plane/bff/strategies/test_router_isolation.py",
+      "change": "expected route list gains GET /bff/strategies/{strategy_id}/paper-results (len check follows)",
+      "why": "a route was added; no assertion was loosened"
+    },
+    {
+      "file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+      "change": "new test file registered, total_test_files 424 to 425",
+      "why": "inventory must list every test file"
+    },
+    {
+      "file": "services/telemetry/test_pool_risk_snapshot.py",
+      "change": "narrowed 2026-12-15 per operator: the two exact paths bff/strategies/paper_results.py and routes/detail.py are excused ONLY for the name pool_risk_snapshots. In those two files risk_budget_factor_inputs, _pool_risk_snapshot_rows and risk_budget_factor still fail; every other file is checked as before. Proof test: test_snapshot_guard_excuses_only_pool_risk_snapshots_in_two_exact_paths (both paths fail on each of the three names; a third file, a sibling path and a .bak path fail on pool_risk_snapshots).",
+      "why": "CI Service suites (runtime) failed on the new read-only equity projection. The guard protects sizing and allocation consumers; the paper-results route only projects published rows for display. Allow-list is exact paths, not a pattern."
+    }
+  ],
+  "pre_existing_failures_not_caused_by_this_task": [
+    "services/control-plane/bff/test_bff_strategy_persona_contract.py::test_bff_personas_list_returns_200_and_dto_shape (403 TENANT_MISMATCH)",
+    "services/control-plane/bff/strategies/test_router_isolation.py::test_hide_retired_personas_without_state_filter_avoids_17_page_scan_over_3400_strategies (0 registry reads)",
+    "both fail identically with this task's tracked changes reverted"
+  ],
+  "not_in_scope": [
+    "slippage model",
+    "paper_runtime.py",
+    "benchmark",
+    "weekly/monthly grouping",
+    "strategy list",
+    "frontend tabs"
+  ],
+  "review_round_2": {
+    "ac7_independent_reads": "route reads bindings and telemetry concurrently; history starts when the binding is selected; summary joined separately. tests: test_slow_summary_does_not_block_or_discard_history, test_summary_without_pool_risk_snapshots_marks_equity_unavailable, test_valid_empty_pool_risk_snapshots_is_an_ok_empty_series, test_summary_without_ledger_facts_marks_account_unavailable",
+    "ac4_no_metric_read": "select_strategy_paper_account shares _admitted_strategy_bindings with read_strategy_runtime_truth and projects no metric; test_paper_results_never_reads_the_slippage_metric records 0 reads of avg_slippage_bps",
+    "ac10_probe": "only reason not_paper_binding is skipped; a running strategy with no_admitted_binding fails. tests added in acceptance/test_mgmt_strategy_meeting_research_readable.py",
+    "tests": "test_strategy_paper_results.py + acceptance probe test: 59 passed; test_strategy_metrics_truth, telemetry routes unchanged; 4 persona-contract and hide_retired failures reproduce on unmodified HEAD"
+  },
+  "review_round_3": {
+    "ac7_ledger_refusal": "ledger_facts() returns None while ledger_book.refusal is later than the stored book event_time (same rule as telemetry _later_than); account and matches_ledger are null, surfaces.paper_ledger_facts is unavailable with the owner code, status partial; fills, costs and equity stay. tests: test_current_ledger_refusal_hides_the_old_account_facts, test_ledger_refusal_recovers_when_a_newer_book_is_stored, test_refusal_together_with_history_failure_is_not_a_success",
+    "ac7_reasons": "paper_results.owner_error_reason keeps a typed string reason and names a wrapped transport error after the inner exception (owner_read_failed:TimeoutError); never an exception object. read_strategy_telemetry(raise_errors=True) used by this route keeps the summary failure reason. tests: test_wrapped_transport_timeout_is_a_nonempty_string_reason, test_summary_read_exception_keeps_its_reason",
+    "changed_assertions": "none",
+    "verification": "test_strategy_paper_results.py and strategies/ pass; the same 5 pre-existing failures listed above also fail on the unmodified head"
+  },
+  "review_round_4": {
+    "first_fill": "equity boundary = earliest trade_session over the complete uncapped history (paper_results.first_fill_session); the turnover_by_session window inference is removed",
+    "history_refused": "equity is still returned and the 2026-12-03 boundary is applied conservatively; no substitute source is built; series_start_reason names 2026-12-03",
+    "tests": [
+      "test_first_fill_comes_from_history_not_the_turnover_window (0050 + 30 follow-up fills, ledger count/costs updated, turnover starts 2026-12-16, first fill still 2026-11-10; no 100929.08, series_start 2026-12-03)",
+      "test_refused_history_still_serves_equity_with_the_conservative_cutoff",
+      "test_first_fill_beyond_the_500_row_cap_still_sets_the_boundary",
+      "test_account_started_later_keeps_every_row (fills, turnover and rows moved together to 2026-12-10)",
+      "test_unknown_first_fill_applies_the_cutoff (history refused)",
+      "test_ledger_refusal_keeps_equity_from_complete_history"
+    ],
+    "changed_assertions": "test_account_started_later_keeps_every_row and test_unknown_first_fill_applies_the_cutoff were rewritten: they relied on turnover_by_session, the removed inference path",
+    "results": "test_strategy_paper_results.py 40 passed; with router isolation, persona contract, telemetry routes and acceptance probe tests: 153 passed, 5 failed; the same 5 fail on origin/dev (archive of origin/dev run), already listed above",
+    "not_done": "the 146-test wide regression after #8962 and the 160 s timeout batch check, the original CI single-failure job/attempt lookup and CI/diff_budget on the new head are not run in this batch",
+    "agent_trailer": "commits of this round carry LLM-Agent Claude; the task owner is Claude2, so the head commit carries Claude2"
+  },
+  "review_round_5": {
+    "findings": [
+      "AC2 binary-float sum and compare flipped matches_ledger at +0.01",
+      "AC9 booked_at string sort before the 500 cap mis-ordered fractional-second timestamps"
+    ],
+    "fix": "paper_results.py: Decimal sums and inclusive Decimal 0.01 tolerance; fills ordered by parsed instant (ties by reversed owner order), booked_at text unchanged",
+    "tests": "test_strategy_paper_results.py: +0.01/-0.01 pass, +-0.010001 fail, fill_count mismatch fails, instant ordering at 508 fills; file 46 passed",
+    "other_failures": "hide_retired_personas and other residuals reproduce on frozen base 2abfcc7be2 (not this task)",
+    "hosted_verification": "none; functional evidence only"
+  },
+  "review_round_6": {
+    "findings": [
+      "AC5/7/10: paper_results.project_equity dropped dated owner rows with equity=null (nulls.equity=no_known_owner_valuation): late-start account lost a session and shifted series_start; an all-unvalued list returned ok with series=[] and the probe passed"
+    ],
+    "fix": "project_equity keeps every in-range dated row; null equity/pnl/return with null_reason from the owner; counters valued_row_count/unvalued_row_count; equity_unavailable_reason marks meta.surfaces.paper_equity_series unavailable when no retained row is valued (truly empty list stays a valid empty series); probe fails on paper_results_equity_unvalued and paper_results_equity_surface_unavailable",
+    "tests": "test_strategy_paper_results.py: mixed (first row unvalued, 5 sessions, series_start 2026-12-10) and all-unvalued (unavailable, partial) with the real heartbeat row shape; legitimate [] case retained; acceptance probe tests for all-unvalued fail, empty pass, surface unavailable fail; 113 passed across paper results + probe + pool_risk_snapshot",
+    "other_failures": "test_bff_strategy_persona_contract persona tests fail with this task's changes as before (see pre_existing_failures_not_caused_by_this_task)",
+    "hosted_verification": "none; functional evidence only"
+  }
+}

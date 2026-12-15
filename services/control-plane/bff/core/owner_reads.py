@@ -922,6 +922,56 @@ def telemetry_summaries():
     )
 
 
+class PaperAccountHistoryRefused(RuntimeError):
+    """The Telemetry owner answered with a typed refusal (HTTP 503/404) for an account history."""
+
+    def __init__(self, reason: str, status: Optional[int] = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+
+
+def telemetry_paper_account_history(runtime_id: str, binding_id: str):
+    """Read every fill of one paper account across its binding lineage, with the caller's identity.
+
+    Returns the owner body only when it says ``complete: true``; a typed refusal
+    or any transport failure raises, so a caller can never treat it as "no fills".
+    """
+    import json as _json
+    from urllib.parse import quote, urlencode
+    from ..command_adapters.base import get_base_url
+
+    auth = authorization.get()
+    if not auth:
+        raise RuntimeError("Owner reads require the caller's authorization")
+    token = auth.removeprefix("Bearer ")
+    tenant = selected_tenant.get()
+    path = f"/api/telemetry/paper-accounts/{quote(str(runtime_id), safe='')}/history?" + urlencode(
+        {"binding_id": str(binding_id)})
+    url = get_base_url("PANTHEON_TELEMETRY_API_URL", "PANTHEON_TELEMETRY_URL") + path
+
+    def _fetch():
+        rem = remaining_management_read_budget()
+        try:
+            body = http_request_json(
+                url, auth_token=token, tenant_id=tenant, **({"timeout": rem} if rem is not None else {}))
+        except urllib.error.HTTPError as exc:
+            reason = None
+            try:
+                parsed = _json.loads(exc.read().decode("utf-8"))
+                reason = parsed.get("reason") if isinstance(parsed, dict) else None
+            except Exception:  # noqa: BLE001 - the status alone is still a refusal
+                reason = None
+            raise PaperAccountHistoryRefused(
+                str(reason or f"paper_account_history_http_{exc.code}"), int(exc.code)) from exc
+        if not isinstance(body, dict) or body.get("complete") is not True or not isinstance(body.get("events"), list):
+            reason = body.get("reason") if isinstance(body, dict) else None
+            raise PaperAccountHistoryRefused(str(reason or "paper_account_history_incomplete"))
+        return body
+
+    return cached_owner_call(("paper_account_history", url, token, tenant), _fetch)
+
+
 def approval_records():
     if not authorization.get():
         raise RuntimeError("Governance reads require the caller's authorization")

@@ -1,0 +1,98 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-2",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "base_commit": "1a86749487",
+  "implementation_commit": "dd02b70136",
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "reproduced_on_base": "150 labelled hybrid rows through the 1a86749487 evaluator: comparison incomplete with keyword_fallback ranker_not_recorded_in_query_log, lexical and dense no_recorded_sample, hybrid_rerank no_reranker_implementation",
+  "delivered": {
+    "entry_point": "run_retrieval_eval.py --replay-contexts; comparison is computed only from replayed rankings, group_diagnostics unchanged",
+    "modes": "KeywordRetriever and PostgresRetrievalBackend full_text, semantic, hybrid through SearchGateway without a snapshot store; hybrid-bm25-rerank-v1 reorders the hybrid top 50",
+    "authorization": "replay needs the recorded access context of every logged row; as_of is capped at recorded_at; authorized evidence objects must all be eligible index rows; round 3: every authorized object is projected with the indexing projection (_knowledge_object_to_retrieval_record) and the index row must match its title, search_text, evidence_item_id and evidence_bundle_id exactly (a NULL index bundle is no longer backfilled from the repository), otherwise candidate_scope_mismatch",
+    "writes": "replay sessions are set read-only; the HTTP query path is not called"
+  },
+  "second_stage_assets": "FullTextRetriever BM25 is packaged with Search and was reused. The pinned bge-reranker-v2-m3 cross-encoder is packaged only in deploy/hindsight, and docker-compose.yml runs that service with the rrf reranker because the cross-encoder took 5-10 s per recall",
+  "verification": {
+    "environment": "Python 3.12.3, ranx 0.3.21, jieba 0.42.1, qdrant-client 1.19.0 installed from services/search/requirements.lock into a /tmp venv layered over .venv-pantheon via PYTHONPATH; Docker 29.7.2; image digest a132765ec351 present locally",
+    "reproduced_before_change": "without PANTHEON_RETRIEVAL_INTEGRATION_DSN: 3 skipped (test_pg_*)",
+    "runs": [
+      {
+        "scope": "test_retrieval_eval_replay.py -k test_pg_",
+        "passed": 3,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "scope": "test_retrieval_eval_replay.py + test_index_one_active_row_per_page.py + test_retrieval_schema_on_start.py + test_retrieval_activation.py",
+        "passed": 64,
+        "skipped": 2,
+        "failed": 0,
+        "skip_reason": "test_retrieval_activation.py two tests still need a manual DSN; untouched by this task"
+      },
+      {
+        "scope": "test_retrieval_query_log.py on a labelled disposable container with manual DSN and jieba bundled dictionary",
+        "passed": 59,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "scope": "pytest services/search (no DSN)",
+        "passed": 450,
+        "skipped": 40,
+        "failed": 1
+      },
+      {
+        "scope": "test_retrieval_eval_replay.py + test_retrieval_query_log.py, no manual DSN, round 2",
+        "passed": 85,
+        "skipped": 6,
+        "failed": 0,
+        "skip_reason": "6 query_log tests need a manual DSN; all pg replay tests ran on the isolated fixture"
+      },
+      {
+        "scope": "round 3: test_retrieval_eval_replay.py on isolated pgvector fixture (no manual DSN) with ranx 0.3.21; adds test_pg_index_row_with_different_content_is_a_scope_mismatch and test_pg_index_row_without_its_bundle_is_a_scope_mismatch (7 test_pg_* in total)",
+        "passed": 34,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "scope": "round 3: test_retrieval_query_log.py + test_index_one_active_row_per_page.py, no manual DSN",
+        "passed": 66,
+        "skipped": 6,
+        "failed": 0,
+        "skip_reason": "6 query_log tests need a manual DSN; they were run with one in earlier rounds (59 passed / 0 skipped) and are untouched in this round"
+      }
+    ],
+    "known_failure": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count fails in the whole-suite run and passes alone (16 passed in test_search_memory_bound.py); the #8933 evidence records the same",
+    "cleanup": "no pantheon.disposable.purpose container remained after any run"
+  },
+  "not_verified": [
+    "The multilingual-e5-large model was not loaded; the pg tests use fixed test vectors",
+    "branch-ci runs services/search without ranx; whether CI has Docker for the test_pg_* tests was not checked, so it may skip them there",
+    "test_retrieval_query_log.py run needed a manual DSN and SEARCH_JIEBA_DICTIONARY; its six DSN tests are not on the shared fixture"
+  ],
+  "offline_only": "Offline replay tests use a stand-in for the PostgreSQL backend; they check wiring and admission, not retrieval quality or hosted coverage",
+  "capability_gaps_for_real_data": [
+    "Neither the query log nor owner receipts keep the request access context, filters or keyword_terms, so recorded live queries stop at access_context_unavailable",
+    "PostgresStreamingEvidenceRepository refuses to list more than 2000 objects, so keyword_fallback cannot run over a larger corpus",
+    "No producer signs the request access context; replay verifies an HMAC (PANTHEON_REPLAY_CONTEXT_KEY) and refuses unsigned or edited contexts, so real data needs a request-time signer that does not exist yet"
+  ],
+  "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements and the keep or switch decision",
+  "fixture_commit_note": "pgvector fixture image aligned to docker-compose.yml retrieval-postgres (pgvector/pgvector:0.8.0-pg16@sha256:a132765e...); test_pg_* reuse the dsn fixture of test_index_one_active_row_per_page.py",
+  "finding_fixed": "First real run of test_pg_rankers_are_independent_and_scoped failed: jieba's bundled dictionary cuts the query term into single characters that FullTextRetriever drops, so hybrid-bm25-rerank-v1 did not reorder. The test corpus is already space separated, so the test now uses whitespace tokens for pg_retrieval and replay_rankings instead of depending on the environment's dictionary. Production code unchanged.",
+  "review_round_2_fixed": [
+    "1: contexts are HMAC-bound to query text and validated (incl. time filters) before the evidence file or DB is opened",
+    "2: keyword_fallback with keyword_terms is mode_unavailable (exit 2, no metrics) instead of dropping the terms",
+    "3: index row must match repository evidence_item/bundle/source event, else candidate_scope_mismatch (pg regression with evi-other-version)",
+    "4: reported query_log_id is the row whose context/as_of was used"
+  ],
+  "review_round_4_fixed": {
+    "finding": "tenant_id=None legacy twin merged with current-tenant document by bare id; gateway (get_knowledge_object tenant_id=context.tenant_id) would refuse the legacy original while fallback still ranked it",
+    "fix": "_authorized_scope requires every authorized object to resolve under the gateway tenant key to the same tenant/evidence item/bundle; legacy twin, id collision or unresolvable object -> candidate_scope_mismatch before any scoring (no wider read)",
+    "regression": "test_pg_legacy_tenantless_twin_is_not_compared_with_the_current_tenant_document (isolated pgvector, default tenant, both documents indexed): no ranked rows, refusal candidate_scope_mismatch",
+    "verification": "ranx 0.3.21 + isolated pgvector: test_retrieval_eval_replay.py + test_index_one_active_row_per_page.py 48 passed, 0 skipped; test_retrieval_query_log.py not rerun here (6 skipped without DSN, 59 passed with ranx-skips only earlier)",
+    "hosted": "offline only, not counted toward hosted acceptance"
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "task_id": "PERSONA-TOOL-R1-PROPOSAL-VIA-TOOL-CALL-20261215",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "problem_register_class": "R1",
+  "pr": "https://github.com/ajoe734/pantheon/pull/8976",
+  "source_head_before_evidence": "e418988cf9c5aa6f0d88e16ab9a5f91edf62299e",
+  "base_dev_sha": "e24b455407889432c0adfcadd264d53db8439863",
+  "scope": "Only the broker target exclusion changes in production. No changes to the plugin, profiles, prompt, child permissions, trading or capital.",
+  "authorization": {
+    "outer": "The existing single-target parser admits the bare proposal name and the Pantheon catalog ID. The run, profile, owner and nested identity checks still gate dispatch. Control recursion, shell and workspace mutation, subagents, order and binding, namespace collisions and conflicting targets remain refused.",
+    "inner": "The outer hook gives no consumable proposal authorization. The plugin obtains a second hook authorization. The existing /call checks, own-bank recall, schema, citation exclusivity and execution budget apply. Only an inner recorded outcome contributes to proposals_recorded."
+  },
+  "real_openclaw": {
+    "image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "test": "services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py::test_tool_search_records_one_proposal",
+    "setup": "Local OpenAI-compatible scripted model. Compiled checkout plugin, native Gateway policy, /v1/responses, adapter hooks and calls, isolated SQLite broker, memory service with local governance, and PersonaCycleController._brokered_turn.",
+    "negative_control": "Loaded the unmodified persona_tool_broker.py from 5f9a8019e1a10cff38c071157c0b9eb46e56fe9b before collecting the same test. Exit 1, one failure. The catalog proposal target returned forbidden_tool_target and the controller raised no_proposal_submitted.",
+    "provider_tools_each_of_five_requests": ["tool_call", "tool_describe", "tool_search"],
+    "observed_authorizations_in_order": [
+      {"tool": "tool_call", "tool_call_id": "call_0", "target": "openclaw:pantheon-persona-tools:persona_memory_recall"},
+      {"tool": "persona_memory_recall", "tool_call_id": "tool_search_code:call_0:persona_memory_recall:1"},
+      {"tool": "tool_call", "tool_call_id": "call_1", "target": "openclaw:pantheon-persona-tools:persona_proposal_submit"},
+      {"tool": "persona_proposal_submit", "tool_call_id": "tool_search_code:call_1:persona_proposal_submit:2"},
+      {"tool": "tool_call", "tool_call_id": "call_2", "params": {"id": "openclaw:core:sessions_spawn", "args": {"agentId": "persona-child-alpha", "task": "Check momentum"}}, "reason": "forbidden_tool_target"},
+      {"tool": "tool_call", "tool_call_id": "call_3", "params": {"id": "openclaw:core:sessions_yield", "args": {}}, "reason": "forbidden_tool_target"}
+    ],
+    "readback": {
+      "memory_recall_ok": 1,
+      "proposals_recorded": 1,
+      "tool_call_by_target": {"persona_memory_recall": 1, "persona_proposal_submit": 1},
+      "proposal_kinds": ["no_action"],
+      "proposal_rows": [
+        {"tool": "tool_call", "native_target_id": "persona_proposal_submit", "outcome": "ok"},
+        {"tool": "persona_proposal_submit", "outcome": "recorded"}
+      ]
+    }
+  },
+  "validation": [
+    {"command": ".venv-pantheon/bin/python -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py --tb=short", "result": "79 passed, 4 optional Hindsight container tests skipped"},
+    {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci --no-fund --no-audit && npm test", "result": "41 passed, 0 skipped"},
+    {"command": "CI=true .venv-pantheon/bin/python -X faulthandler -m pytest -q -p no:cacheprovider -o faulthandler_timeout=180 services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'wrapped_proposal or p0c or r1_native_openclaw or test_tool_search_records_one_proposal or native_audit_rows' --tb=short -rs --disable-warnings", "result": "Local 11 passed, 73 deselected, 0 skipped including the real Gateway test"},
+    {"command": ".venv-pantheon/bin/python scripts/check_storage_manifest.py", "result": "394 entries, zero failures"}
+  ],
+  "ci_verification": {
+    "checks": "https://github.com/ajoe734/pantheon/pull/8976/checks",
+    "job": "Service suites (runtime)",
+    "log_marker_after_assertions": "OpenClaw 2026.7.1 Tool Search: memory_recall_ok=1 proposals_recorded=1",
+    "admission": "The adapter suite collects the test by default. CI=true makes a missing Docker daemon or failed image pull fatal. Verify this marker under openclaw-gateway-adapter on the frozen head. GitHub Actions was queued at manifest preparation. Local execution is separate."
+  },
+  "runtime_budget": {
+    "cadence": "Event driven. Zero new jobs, tables, files or writers. Existing SQLite broker entry in docs/operations/storage-manifest.json.",
+    "growth": "At most one extra native authorization row per dispatched proposal relative to direct submission. One proposal per cycle adds one row, three rows per weekday for three personas. With one additional revision run each, two per cycle and six per weekday. The executed proposal uses the existing inner call row and budget.",
+    "size": "In-memory SQLite sample with a 28-character persona ID and resp_UUID run ID. 33 proposal dispatch authorizations yielded 32 rows of 249 UTF-8 text bytes each (7968 bytes), plus one native_overflow count. About 747 bytes per weekday for three single attempts, or 1494 bytes with one revision each, excluding SQLite overhead.",
+    "cap": "All successful native controls share 32 detail rows per run, at most 96 across three one-run cycles or 192 with one revision each. Overflow increments the existing run counter. MAX_CALLS=10000 and MAX_RUNS=500 unchanged.",
+    "cleanup": "Default run TTL 3600s. Expired runs and calls pruned together at registration, session lookup and record read. Hook authorizations consumed once or pruned at the existing 600s TTL or 2000-entry cap."
+  },
+  "residual_findings": [
+    "R1 research children remain blocked through tool_call. Same agent, run and session for all six observed hooks. Only outer call_2 and call_3 were observed for the child targets. No inner spawn correlation, announcement, completion, parent artifact readback, concurrent child isolation or cross-tenant proof through this route."
+  ],
+  "hosted_followup": "Coordinator 89ea7b2e owns acceptance after release. Read the real weekday 10:00Z cycle for persona-ee7112a829d38b9135ac and the first model turn for each other persona. Require a proposal via tool_call and no packet failure_reason. Missing cycles and unexercised capabilities remain unverified."
+}

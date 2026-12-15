@@ -16,6 +16,7 @@ import pytest
 
 from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
+    PERSONA_NATIVE_AGENT_TOOL_PROFILE,
     PERSONA_BROKERED_TOOLS,
     persona_agent_runtime_policy,
 )
@@ -324,6 +325,63 @@ def test_proposals_are_validated_recorded_and_never_applied(env):
     extra = call(broker, "persona_proposal_submit", {**PROPOSAL, "order": {"qty": 1}})
     assert [r.status_code for r in (bad_kind, both, neither, extra)] == [422] * 4
     assert len(broker.run_record(ref)["proposals"]) == 1  # refused proposals are not in the record
+
+
+def _wrap_proposal(broker, params, target="persona_proposal_submit"):
+    return broker.handle(authorization=f"Bearer {TOKEN}", authorize_only=True, body={
+        "tool": "tool_call", "params": {"id": target, "args": params}, "agent_id": ALPHA,
+        "session_key": SESSION_KEY, "run_id": "run-a", "tool_call_id": "outer"})
+
+
+@pytest.mark.parametrize("target", ["persona_proposal_submit", "openclaw:pantheon-persona-tools:persona_proposal_submit"])
+def test_wrapped_proposal_requires_inner_hook_and_records_once(env, target):
+    broker, registry, _ = env
+    registry.agents[ALPHA]["tools"] = copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
+    ref = register(broker)
+    submit = "persona_proposal_submit"
+    assert call(broker, "persona_memory_recall", {"query": "q"}).status_code == 200
+    outer = _wrap_proposal(broker, PROPOSAL, target)
+    assert outer.status_code == 200 and outer.body["resolved_tool_target"] == submit
+    missing = _call(broker, "outer", tool=submit, extra={"params": PROPOSAL})
+    assert missing.body["reason"] == "call_not_authorized_by_hook"
+    assert broker.run_record(ref)["proposals"] == []
+    assert call(broker, submit, PROPOSAL).body["result"] == {"recorded": True, "applied": False, "proposal_index": 0}
+    record = broker.run_record(ref)
+    assert [p["kind"] for p in record["proposals"]] == ["no_action"]
+    assert [(c["tool"], c.get("native_target_id"), c["outcome"]) for c in record["calls"][1:]] == [
+        ("tool_call", submit, "ok"), (submit, None, "recorded")]
+
+
+def test_wrapped_proposal_preserves_inner_checks_and_budget(limited):
+    broker, registry, _ = limited
+    registry.agents[ALPHA]["tools"] = copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
+    ref = register(broker)
+    for params, reason in (
+        (PROPOSAL, "recall_required_before_proposal"),
+        ({**PROPOSAL, "case_file_item_ids": ["item"]}, "invalid_parameters"),
+        (PROPOSAL, "run_call_limit_exceeded"),
+    ):
+        assert _wrap_proposal(broker, params).status_code == 200
+        assert call(broker, "persona_proposal_submit", params).body["reason"] == reason
+    assert broker.run_record(ref)["proposals"] == []
+
+
+@pytest.mark.parametrize("restriction", ["allow", "deny"])
+def test_wrapped_proposal_respects_profile_and_rejects_forged_identity(env, restriction):
+    broker, registry, _ = env
+    profile = copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
+    registry.agents[ALPHA]["tools"] = profile
+    ref = register(broker)
+    for forged in ({"tenant_id": "other"}, {"persona_id": BETA}, {"parameters": {"session_key": "other"}}):
+        assert _wrap_proposal(broker, {**PROPOSAL, **forged}).body["reason"] == "forged_identity_parameter"
+    submit = "persona_proposal_submit"
+    if restriction == "allow":
+        profile["allow"].remove(submit)
+    else:
+        profile["deny"].append(submit)
+    assert call(broker, submit, PROPOSAL).status_code == 403
+    assert _wrap_proposal(broker, PROPOSAL).status_code == 403
+    assert broker.run_record(ref)["proposals"] == []
 
 
 def test_meeting_action_uses_existing_proposal_tool_and_panel_remains_read_only(env):
@@ -5775,8 +5833,10 @@ def test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_o
         assert "tool_search" in resp.body["allowed_native_tools"]
         assert "sessions_spawn" in resp.body["allowed_native_tools"]
 
-    # tool_call forbids shell/trading/order/write/proposal/spawn targets fail-closed.
-    for bad_target in ("", "exec", "order_place", "runtime_binding_update", "persona_proposal_submit", "sessions_spawn"):
+    # Dispatch cannot recurse, delegate, mutate the workspace or reach trading tools.
+    for bad_target in ("", "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
+                       "subagents", "agents_list", "tool_search", "tool_describe", "tool_call", "order_place",
+                       "runtime_binding_update", "sessions_spawn", "sessions_yield"):
         bad = broker.handle(
             authorization=auth,
             authorize_only=True,
@@ -11971,7 +12031,9 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
         ({"id": ":core:read"}, "forbidden_tool_target"),
         ({"id": "openclaw::read"}, "forbidden_tool_target"),
         ({"id": "openclaw:core: read"}, "forbidden_tool_target"),
-        ({"id": "openclaw:pantheon-persona-tools:persona_proposal_submit"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core:persona_proposal_submit"}, "unauthorized_tool_namespace"),
+        ({"id": "mcp:bundle-mcp:persona_proposal_submit"}, "unauthorized_tool_namespace"),
+        ({"id": "persona_proposal_submit", "name": "persona_memory_recall"}, "ambiguous_tool_call_target"),
         ({"id": "openclaw:core:sessions_spawn"}, "forbidden_tool_target"),
         ({"id": "openclaw:core:tool_call"}, "forbidden_tool_target"),
         ({"id": "openclaw:core:exec"}, "forbidden_tool_target"),
@@ -12046,6 +12108,19 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
               "session_key": f"agent:consult-mtg-1-{pid}:user:c1",
               "params": {"id": "openclaw:core:read", "args": {"path": "SOUL.md"}}},
     ).status_code == 403
+    submit = "persona_proposal_submit"
+    owner_state["effective_tools"].remove(submit)
+    for agent, key, run_id, reason in (
+        (pid, daily_sk, "run-nat-1", "tool_not_authorized_by_owner"),
+        (child_id, child_sk, "run-ch-1", "tool_not_allowed_for_purpose"),
+        (pid, panel_sk, "run-p-1", "tool_not_allowed_for_purpose"),
+    ):
+        for tool, params in ((submit, PROPOSAL), ("tool_call", {"id": submit, "args": PROPOSAL})):
+            denied = broker.handle(authorization=auth, authorize_only=True, body={
+                "tool": tool, "agent_id": agent, "run_id": run_id, "session_key": key, "params": params})
+            assert denied.status_code == 403, denied.body
+            if tool == "tool_call":
+                assert denied.body["reason"] == reason
     # Owner revokes market_data_get_snapshot -> native catalog tool_call immediately refuses.
     owner_state["revoked_tools"] = [PERSONA_MARKET_DATA_SNAPSHOT_TOOL]
     owner_state["effective_tools"] = [t for t in owner_state["effective_tools"] if t != PERSONA_MARKET_DATA_SNAPSHOT_TOOL]
