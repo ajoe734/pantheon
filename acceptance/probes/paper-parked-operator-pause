@@ -35,7 +35,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.execution.lean_runtime.intraday_settlement import (
-    PENDING_DISCOVERY_DAYS, SETTLEMENT_MODE, index_slot_id, operator_pause_covers_target, parse_ts,
+    PENDING_DISCOVERY_DAYS, SETTLEMENT_MODE, STATUS_PENDING, index_slot_id, operator_pause_covers_target,
+    parse_ts,
 )
 from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ, session_bounds
 from services.execution.lean_runtime.paper_signal_producer import (
@@ -139,7 +140,7 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
                 or parse_ts(snapshot.pop("effective_at")) != parse_ts(expected.pop("effective_at"))
                 or snapshot != expected):
             raise ValueError("inconsistent replacement")
-    elif settled.get("retired_binding_id") or settled.get("release_binding"):
+    elif RETIREMENT_CONTEXT_KEYS & set(settled):
         raise ValueError("unexpected replacement")
     if marker is not None:
         if marker.get("released_to_binding_id") != dest_id or marker.get("decision_id") != pending["decision_id"]:
@@ -149,7 +150,7 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
                 or (origin is not None and not isinstance(origin, dict))):
             raise ValueError("malformed release marker")
         # The old writer put the origin on the queued signal, never on its marker.
-        if (dest_id != bid and set(marker) != PRE_R2_MARKER_KEYS) or origin:
+        if (dest_id != bid and set(marker) != PRE_R2_MARKER_KEYS) or origin is not None:
             if (not origin or origin.get("binding_id") != bid or origin.get("replacement_binding_id") != dest_id
                     # Only an active source releases to itself, so it stamps no retirement.
                     or (origin.get("retired_at", False) is not None if dest_id == bid
@@ -228,6 +229,9 @@ def _is_legacy_pre_r2_superseded(binding, by_id, did, pending, settled, marker, 
 R2_RELEASE_CLOCK_START = parse_ts("2026-12-02T23:11:46Z")
 PRE_R2_MARKER_KEYS = {"decision_id", "enqueued", "released_to_binding_id"}
 EXPIRY_ONLY_KEYS = {"expired_at", "reason", "hold_reason", "operator_pause_window"}
+# The writer adds these only when the source has retired, never on a self-release.
+RETIREMENT_CONTEXT_KEYS = {"retired_at", "retired_binding_id", "replacement_binding_id",
+                           "target_open_before_retirement", "release_binding"}
 
 
 def _paused_throughout(intervals, first, last):
@@ -405,6 +409,9 @@ def check(bindings, store_for, *, now):
                 pending = store.get_decision_record(did + "#intraday-pending")
                 if pending is None:
                     continue
+                # Writers store this once and record every outcome on a separate settlement.
+                if pending.get("status") != STATUS_PENDING or pending.get("fill") is not None:
+                    raise ValueError("contradictory parked record")
                 decided_at = (pending.get("decision_out") or {}).get("timestamp")
                 settled = store.get_decision_record(did + "#intraday-settlement")
                 if settled is not None:

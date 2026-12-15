@@ -1084,3 +1084,65 @@ def test_post_resume_exclusion_needs_compatible_clocks(record, path, value):
     report = run(bindings, stores)
     assert report["exit_code"] == 1
     assert report["failures"] == ["invalid_outcome_evidence:" + did]
+
+
+# The parked writer stores pending_settlement with a null fill and never rewrites it.
+PENDING_DEFECTS = {
+    "status": {"status": "expired_no_price"}, "no_status": {"status": None},
+    "fill": {"fill": {"price": -1}}, "empty_fill": {"fill": {}},
+}
+
+
+@pytest.mark.parametrize("patch", PENDING_DEFECTS.values(), ids=PENDING_DEFECTS)
+@pytest.mark.parametrize("shape", SETTLED_SHAPES)
+def test_settled_row_needs_an_unsettled_parked_record(patch, shape):
+    bindings, stores, records, did, other = settled_rows(shape)
+    records[did + "#intraday-pending"].update(patch)
+    assert_one_row_rejected(bindings, stores, did, other)
+
+
+@pytest.mark.parametrize("patch", PENDING_DEFECTS.values(), ids=PENDING_DEFECTS)
+@pytest.mark.parametrize("replacement", [False, True])
+def test_current_writer_row_needs_an_unsettled_parked_record(patch, replacement):
+    bindings, stores, records, did = current_world(replacement)
+    assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-pending"].update(patch)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def null_origin_world():
+    """The current writer releases a post-resume target to itself with a null origin."""
+    producer, stores, source, _, pending = world("2026-12-01T08:00:00Z", replacement=False)
+    resume(source)
+    for key in ("operator_pause_window", "session_admission"):
+        source["metadata"][key]["resumed_at"] = "2026-12-01T09:00:00Z"
+    producer.tick([source], NOW)
+    records = stores[source["binding_id"]]._decision_records
+    return [source], stores, records, pending["decision_id"]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_self_release_origin_is_null_or_complete(mixed):
+    bindings, stores, records, did = null_origin_world()
+    marker = records[did + "#intraday-enqueued"]
+    assert marker["decision_origin"] is None
+    if mixed:
+        other = add_sample(stores, records, did, bindings[0]["binding_id"], "-other")
+    assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-enqueued"] = {**marker, "decision_origin": {}}
+    report = run(bindings, stores)
+    assert report["exit_code"] == 1
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    if mixed:
+        assert other in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("retired_binding_id", ""), ("retired_binding_id", None), ("release_binding", {}),
+    ("release_binding", None), ("retired_at", None), ("target_open_before_retirement", False),
+])
+def test_self_release_settlement_carries_no_retirement_context(key, value):
+    bindings, stores, records, did = current_world(False)
+    assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-settlement"] = {**records[did + "#intraday-settlement"], key: value}
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
