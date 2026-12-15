@@ -125,12 +125,62 @@ def reject(batch, seq, price=217.5, **kwargs):
                 reason_code="long_cash", binding_limit="max_single_name_weight")
     meta["submission_sizing_evidence"].update(dated_price=price, binding_limit="max_single_name_weight")
     event["metrics"] = dict(action="BUY", rejected_order_count=1, submitted_to_broker=False, fill_quantity=0)
+    return add_position(batch, event, price)
+
+
+def add_position(batch, event, price):
+    meta = event["metadata"]
     position = {key: event[key] for key in ("event_id", "journey_id", "signal_id", "tenant_id", "binding_id")}
     position.update(position_quantity_before=45, instrument_id=meta["instrument_id"], side="buy",
                     dated_price=price, persona_id=meta["persona_id"], reserved_underlying=0,
                     other_same_direction_exposure=0)
     batch["positions"][event["event_id"]] = position
     return position
+
+
+@pytest.mark.parametrize("kind", sorted(audit.TYPES))
+def test_earlier_buy_cannot_be_hidden_by_later_no_trade(batch, kind):
+    event = add_row(batch, 99, kind)["payload"]
+    meta = event["metadata"]
+    del meta["no_trade_at_submission"], meta["no_trade_sizing_evidence"]
+    meta.update(broker_submission_status="filled", order_status="filled", decision_status="submitted",
+                reason_code="long_cash", reason="long_cash", binding_limit="requested_units")
+    meta["submission_sizing_evidence"].update(permitted_units=45, binding_limit="requested_units")
+    if kind == "order_rejection":
+        meta.update(reject_reason="max_single_name_weight", broker_submission_status="max_single_name_weight",
+                    order_status="rejected", risk_status="rejected")
+        event["metrics"] = dict(action="BUY", rejected_order_count=1, fill_quantity=0)
+    elif kind in ("order_submitted", "order_accepted"):
+        event["metrics"] = dict(action="paper_" + kind, order_quantity=45, order_price=225)
+    else:
+        event["metrics"] = dict(action="BUY", fill_quantity=45, submitted_to_broker=True)
+        event["quantity"] = 45
+    pos = add_position(batch, event, 225)
+    pos["position_quantity_before"] = 100
+    result = check(batch, "failed")
+    assert result["first"]["event_id"] == "event-99"
+    assert result["first"]["existing_same_direction_exposure"] == 22500
+    assert "orders" not in result["first"] and not result["rejections"]
+    assert any(reason.endswith(":event-99") for reason in result["failed"])
+
+    pos["position_quantity_before"] = 44
+    assert check(batch, "passed")["first"]["event_id"] == source(batch)["event_id"]
+    batch["positions"].clear()
+    assert "orders" not in check(batch)["first"]
+
+
+def test_buy_to_close_exhausted_short_is_not_a_same_direction_submission(batch):
+    event = add_row(batch, 99, "paper_order_simulated")["payload"]
+    meta = event["metadata"]
+    del meta["submission_sizing_evidence"], meta["no_trade_sizing_evidence"]
+    meta.update(kind="stock_future", close_leg=True, holding_quantity=-2, reserved_close_quantity=2,
+                broker_submission_status="position_already_closed", reason="position_already_closed",
+                reason_code="position_already_closed", binding_limit="position_already_closed")
+    assert check(batch, "passed")["first"]["event_id"] == source(batch)["event_id"]
+    meta["reserved_close_quantity"] = 0
+    check(batch)
+    meta.update(holding_quantity=0, close_leg=False)
+    check(batch)
 
 
 def test_fifth_rejection_on_second_page_even_when_another_read_is_missing(batch):
@@ -319,7 +369,7 @@ def test_reading_all_pages_cannot_hide_a_rejection_without_the_no_trade_sample(b
     reject(batch, 110, 225)
     batch["pages"][0]["rows"].pop(0)
     batch["scope"]["personas"][audit.PERSONAS[0]]["row_count"] = 1
-    assert check(batch, "failed")["first"] is None
+    assert check(batch, "failed")["first"]["event_id"] == "event-110"
     proc = subprocess.run([sys.executable, "-m", "acceptance.paper_submission_at_target"],
                           input=json.dumps(batch), capture_output=True, text=True, timeout=30)
     assert proc.returncode == 1 and json.loads(proc.stdout)["failed"] == [
