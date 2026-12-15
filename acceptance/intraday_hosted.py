@@ -620,8 +620,12 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
 CONTENT_REF = re.compile(r"intraday-store://" + DATASET + r"/(\d{4}-\d{2}-\d{2})/([^/?#]+)\?sha256=([0-9a-f]{64})")
 
 
-def check_snapshot_origin(chain, store, decision, out, code, d_day):
-    """The producer's K4 snapshot stamps, each layer cross-checked against the D shard actually reconciled."""
+SNAPSHOT_ID = re.compile(r"mss-[0-9a-f]{24}")  # requirement_state.MarketSnapshot.snapshot_id
+LINEAGE_KEYS = ("source_ids", "connector_ids", "content_refs", "ingest_run_ids")
+
+
+def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, decided, available):
+    """The producer's K4 snapshot stamps, each layer cross-checked against every symbol-day the snapshot cites."""
     gaps, sources = [], {}
     for label, rec in (("decision.json", decision), ("pending.json:decision_out", out)):
         meta = meta_of(rec)
@@ -637,8 +641,16 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day):
     for (snapshot, ref, data_ref, lineage) in sources.values():
         need(isinstance(snapshot, str) and ref == data_ref == f"source-ingest://snapshots/{snapshot}",
              "snapshot_ref_conflict")
+        need(SNAPSHOT_ID.fullmatch(snapshot) is not None, "snapshot_id_not_native")
         need(isinstance(lineage, dict) and lineage.get("source_ids") == [MINUTE_SOURCE_ID]
              and lineage.get("connector_ids") == [MINUTE_CONNECTOR_ID], "snapshot_lineage_not_minute")
+        lacking = [f"{chain.name}/{label}:metadata.market_input_lineage.{k}" for k in LINEAGE_KEYS
+                   if lineage.get(k) in (None, "", [], {})]
+        if lacking:
+            raise Unproven("missing_native_fields", lacking)
+        for k in LINEAGE_KEYS:
+            need(isinstance(lineage[k], list) and all(isinstance(v, str) and v.strip() and v != "unknown"
+                                                       for v in lineage[k]), "snapshot_lineage_invalid")
         need(isinstance(lineage.get("content_refs"), list) and lineage["content_refs"], "snapshot_lineage_invalid")
         got = {}
         for content in lineage["content_refs"]:
@@ -647,9 +659,17 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day):
             need(native(hit.group(2)) == code and hit.group(1) <= d_day, "snapshot_lineage_other_symbol_or_day")
             got[hit.group(1)] = hit.group(3)
         need(len(got) == len(lineage["content_refs"]) and d_day in got, "snapshot_lineage_other_symbol_or_day")
+        # intraday_reconcile projects with the default run id of each cited day; any other run is unrelated
+        need(set(lineage["ingest_run_ids"]) == {f"intraday-reconcile-{day}" for day in got}, "snapshot_lineage_run_mismatch")
         shas[json.dumps(sorted(lineage["content_refs"]))] = got
     need(len(shas) == 1 and len({sources[k][0] for k in sources}) == 1, "snapshot_ref_conflict")
-    for day, sha in next(iter(shas.values())).items():  # each ref is the shard the reconciliation record passed
+    need(len({json.dumps(v[3], sort_keys=True) for v in sources.values()}) == 1, "snapshot_lineage_conflict")
+    for day, sha in next(iter(shas.values())).items():
+        need(is_trading_day(day), "snapshot_lineage_not_trading_day")
+        # every cited day must itself be a real, passed, unwaived, non-replay reconciled day that was readable
+        # at the decision time; the other 20 sessions can never stand in for it.
+        rows = day_rows(store, symbol, day, decided)
+        need(max(ts(r["bar_availability_ts"]) for r in rows) <= available, "snapshot_day_after_observation")
         minute = ((read_original_record(store.root, day, code).get("source_refs") or {}).get("minute") or {})
         need(minute.get("shard_sha256") == sha, "snapshot_lineage_shard_mismatch")
 
@@ -761,7 +781,7 @@ def check_chain(chain, store, now):
         need(ts(meta["market_input_bar"]) == end and ts(data["event_time"]) == end
              and ts(meta["market_input_event_time"]) == end, "decision_bar_identity_mismatch")
         need(number(data["close"]) == number(d_bar[0]["close"]), "decision_price_not_d_bucket_close")
-    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day)
+    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day, symbol, decided, available)
     # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
     t_rows = day_rows(store, symbol, t_day, now)
     t_bars = session_bars(t_rows, freq, code, t_day)

@@ -1393,3 +1393,95 @@ def test_published_after_fetch_in_a_counted_session_drops_the_day(root):
     sessions = report["checks"]["sessions"]
     print(sessions["session_count"], sessions["rejected_symbol_days"])
     assert day not in sessions["sessions"] and report["verdict"] != "passed"
+
+
+# ---- round 14: every symbol-day a snapshot cites is itself verified; native snapshot identity
+PREV = "2026-11-09"
+
+
+def two_day(root, **kw):
+    """Add the prior session D-1 and make decision and decision_out cite a real two-day snapshot."""
+    rebuild_day(root, PREV, **kw)
+    sha = json.loads((root / RECDIR_REL / PREV / (SYMBOL + ".json")).read_text())["source_refs"]["minute"]["shard_sha256"]
+    value = {"source_ids": ["finmind:TaiwanStockKBar"], "connector_ids": ["tw-finmind-kbar-1m"],
+             "content_refs": [f"intraday-store://tw_price_1m/{PREV}/{SYMBOL}?sha256={sha}",
+                              f"intraday-store://tw_price_1m/{D}/{SYMBOL}?sha256={SNAP['sha']}"],
+             "ingest_run_ids": [f"intraday-reconcile-{PREV}", f"intraday-reconcile-{D}"]}
+    both_lineage(root, lambda m: m.update(market_input_lineage=json.loads(json.dumps(value))))
+    return value
+
+
+def prev_record(root, fn):
+    path = root / RECDIR_REL / PREV / (SYMBOL + ".json")
+    value = json.loads(path.read_text())
+    fn(value)
+    write(path, value)
+
+
+def test_two_day_snapshot_with_real_prior_day_passes(root):
+    two_day(root)
+    assert run(root)["verdict"] == "passed"
+
+
+@pytest.mark.parametrize("fn", [
+    lambda v: v.update(evidence_mode="replay"),
+    lambda v: v.update(withheld=True),
+    lambda v: v.update(waived=True),
+    lambda v: v.update(outcome="fail"),
+    lambda v: v.update(reconciled_at="2026-11-11T09:00:00Z", bar_availability_ts="2026-11-11T09:00:00Z"),
+    lambda v: v.pop("bar_availability_ts"),
+])
+def test_cited_prior_day_must_itself_be_valid_evidence(root, fn):
+    two_day(root)
+    prev_record(root, fn)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["exit_code"] != 0
+    assert report["checks"]["chain:c1"]["status"] != "passed"
+
+
+def test_cited_prior_day_missing_original_is_named(root):
+    two_day(root)
+    (root / RECDIR_REL / PREV / (SYMBOL + ".json")).unlink()
+    report = run(root)
+    assert report["checks"]["chain:c1"]["status"] != "passed" and any(PREV in m for m in report["missing"])
+
+
+def test_other_twenty_sessions_do_not_cover_a_bad_cited_day(root):
+    two_day(root)
+    prev_record(root, lambda v: v.update(withheld=True))
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] >= probe.MIN_SESSIONS
+    assert report["verdict"] != "passed"
+
+
+@pytest.mark.parametrize("fn,why", [
+    (lambda m: m["market_input_lineage"].pop("ingest_run_ids"), "ingest_run_ids"),
+    (lambda m: m["market_input_lineage"].update(ingest_run_ids=[]), "ingest_run_ids"),
+])
+def test_missing_lineage_run_ids_are_named(root, fn, why):
+    two_day(root)
+    chain_edit(root, "decision.json", lambda v: fn(v["metadata"]))
+    report = run(root)
+    assert report["checks"]["chain:c1"]["reason"] == "missing_native_fields" and any(why in m for m in report["missing"])
+
+
+def test_unrelated_ingest_run_is_rejected(root):
+    two_day(root)
+    chain_edit(root, "decision.json", lambda v: v["metadata"]["market_input_lineage"].update(ingest_run_ids=["unrelated-run"]))
+    assert run(root)["checks"]["chain:c1"]["reason"] in {"snapshot_lineage_run_mismatch", "snapshot_lineage_conflict"}
+
+
+def test_layers_must_carry_the_same_lineage(root):
+    two_day(root)
+    both(root, lambda v: v["decision_out"]["metadata"]["market_input_lineage"].update(ingest_run_ids=["unrelated-run"]))
+    assert run(root)["checks"]["chain:c1"]["reason"] in {"snapshot_lineage_run_mismatch", "snapshot_lineage_conflict"}
+
+
+@pytest.mark.parametrize("snap", ["unknown", "mss-" + "A" * 24, "mss-" + "a" * 23, "mss-" + "a" * 25, "mss-" + "g" * 24])
+def test_snapshot_id_must_be_native(root, snap):
+    ref = f"source-ingest://snapshots/{snap}"
+    def fn(m):
+        m.update(market_input_snapshot_id=snap, market_input_ref=ref)
+        m["market_data"]["source_ref"] = ref
+    both_lineage(root, fn)
+    assert run(root)["checks"]["chain:c1"]["reason"] == "snapshot_id_not_native"
