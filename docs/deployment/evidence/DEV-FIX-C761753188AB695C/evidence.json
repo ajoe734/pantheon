@@ -4,7 +4,7 @@
   "owner": "Codex2",
   "reviewer": "Claude",
   "root_cause_class": "RC4 WP4.3",
-  "source_base": "548c6c9833098f168b6d9102a2f465675f85125d",
+  "source_base": "f77c6c12bc3a4ad760939fb458fca1374e9c75b7",
   "reference": "5edf2a9953dae734fb49f9f3f5b4fdce903d0b17",
   "tested_source_blobs": {
     ".orchestrator/rewrite/dev_plan.py": "2b23ee007c7e363af2e06bcaaf91e084d6b19327",
@@ -18,6 +18,7 @@
     "after": "The native validator accepts the settled blocked row. The plan advances generation to 3, keeping the entire original intent, owner, reviewer, wait, acceptance and blocker. Stale digest replay fails."
   },
   "verification": {
+    "tested_head_after_supervisor_sync": "409bbfaaafe424942fd779430173ac9bbcc131a9",
     "adapter_setup": "adapter=$(mktemp -d) && cp \"$HOME/.local/share/development-supervisor/active/\"{board,plan,continuation,recheck}.py \"$adapter/\"",
     "command": "AI_NAME=Codex2 DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py scripts/test_ai_status.py::DependencyContractBatchTests .orchestrator/test_supervisor.py::ReviewRequeueBatchTests .orchestrator/test_supervisor.py::DurableQueueContractTests::test_review_requeue_outbox_materializes_exactly_once_across_restart .orchestrator/rewrite/test_task_machine.py",
     "exit_code": 0,
