@@ -49,16 +49,19 @@ def has_bound_pr_approval(task: Mapping[str, Any]) -> bool:
     not a new assignment. Never require the actor or head to match here:
     already inconsistent evidence must remain available for investigation.
     """
+    # Reopened work may carry historical review context during lease recovery.
+    status = str(task.get("status") or "").strip().lower()
+    if status not in {"review_approved", "blocked"}:
+        return False
     if task.get("review_binding") is not None:
         return True
     bridge = task.get("github_review_bridge")
-    if isinstance(bridge, Mapping) and bridge.get("decision") == "approve":
+    if isinstance(bridge, Mapping) and str(bridge.get("decision")).lower() == "approve":
         return True
     delivery = task.get("delivery_binding")
-    return (
-        str(task.get("status") or "").strip().lower() == "review_approved"
-        and isinstance(delivery, Mapping)
-        and delivery.get("kind") == "pull_request"
+    return status == "review_approved" and (
+        isinstance(task.get("operator_acceptance"), Mapping)
+        or (isinstance(delivery, Mapping) and delivery.get("kind") == "pull_request")
     )
 
 

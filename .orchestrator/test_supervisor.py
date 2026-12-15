@@ -9481,7 +9481,8 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.task.update(
             owner="Claude2", reviewer="Codex2", status="review_approved",
             delivery_binding=delivery, review_binding=binding,
-            github_review_bridge={**binding, "actor": "Codex2", "decision": "approve"},
+            github_review_bridge={**binding, "actor": "Codex2", "decision": "approve",
+                                  "mode": "pull_request_review", "github_review_id": 101},
             review_file=delivery["evidence_manifest"]["path"],
         )
         self.status["handoffs"] = [
@@ -9549,6 +9550,18 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         event, = self._review_plan(state)["events"]
         self.assertEqual((event["target_agent"], event["reason"]),
                          ("Claude2", supervisor.REASON_OWNED_FINALIZE))
+
+    def test_bound_closeout_only_refreshes_incumbent_owner(self) -> None:
+        state = self._bound_closeout()
+        board = supervisor.load_status(self.config)
+        state["delivery_health"]["endpoints"].clear()
+        self.assertEqual(supervisor.unavailable_assignment_fallback_refresh_targets(
+            self.config, state, board,
+        ), [])
+        state["delivery_health"]["accounts"] = healthy_delivery_health(self.config)["accounts"]
+        self.assertEqual(supervisor.zero_fleet_assignment_refresh_targets(
+            self.config, state, board, live_total=0,
+        ), [{"scope": "endpoint", "id": "claude2"}])
 
     def test_bound_closeout_gate_rejects_drift_without_repair(self) -> None:
         from scripts.git import task_review_merge_gate as gate

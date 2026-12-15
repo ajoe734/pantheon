@@ -12613,7 +12613,7 @@ def reconcile_failure_loops(config: dict[str, Any], state: dict[str, Any]) -> bo
         if not task:
             continue
         task_status = str(task.get("status") or "").strip().lower()
-        if task_status not in eligible_statuses or has_bound_pr_approval(task):
+        if task_status not in eligible_statuses:
             continue
         if task_has_active_worker_recovery(task):
             continue

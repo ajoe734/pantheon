@@ -14,6 +14,7 @@ class TaskContractTests(unittest.TestCase):
         for fields in (
             {"review_binding": {"head_sha": "a" * 40}},
             {"delivery_binding": {"kind": "pull_request"}},
+            {"operator_acceptance": {"decision": "operator-accept", "pr": 42}},
             {"github_review_bridge": {"decision": "approve", "actor": "Codex"}},
             {"status": "blocked", "review_binding": {"pr": 42}},
         ):
@@ -25,6 +26,8 @@ class TaskContractTests(unittest.TestCase):
         for fields in (
             {"status": "review", "delivery_binding": {"kind": "pull_request"}},
             {"status": "in_progress", "github_review_bridge": {"decision": "reopen"}},
+            {"status": "in_progress", "review_binding": {"approval": "historical context"}},
+            {"status": "blocked", "delivery_binding": {"kind": "pull_request"}},
             {"status": "review_approved", "delivery_binding": {"kind": "artifact_contract"}},
         ):
             with self.subTest(fields=fields):
