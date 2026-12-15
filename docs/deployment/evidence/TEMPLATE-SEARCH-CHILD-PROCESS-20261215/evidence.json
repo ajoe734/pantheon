@@ -1,0 +1,174 @@
+{
+  "task_id": "TEMPLATE-SEARCH-CHILD-PROCESS-20261215",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "base": "10ccffe710fa9f082fbe0007bf0dc17cc68c349e",
+  "tested_head": "b3cd81710803226f3cc939aa51bf1eb23b1a2307",
+  "research_tree": "78d47c5ba1788f518bb1ae4912eda63e79d3cdba",
+  "probe_blob": "63d86cccf0d41aaf293562fcda78f7d73c8cacf6",
+  "previous_checks": [
+    "Initial child tests had three failures due to the test credential file mode. Set it to 0600 and all nine passed.",
+    "The intermediate focused batch reached the 550 s local timeout and is excluded. The complete suite includes those cases.",
+    "First full run e991c64553097a9e6d25a57b7ddf0b8d9e947207 had 1713 passed, 117 skipped and one missing flask_wtf import. Installed Flask-WTF 1.3.0, WTForms 3.2.2 and Redis 5.2.1 in the worktree environment. The single MLflow test passed on rerun. Rebase onto 1a46312b4b changed only upstream documentation. Research and the probe were byte-identical."
+  ],
+  "scope": "RC2 discovery repair for #8843. One interpreter at a time. The service owns run and task writes and checks a per-invocation search_id on the demand. The child owns template_search.lock. No changes to ordering, compile_template, run budget, gate thresholds, revalidation, deployment or container limit.",
+  "research_suite": {
+    "workflow": ".github/workflows/branch-ci.yml research-suite",
+    "command": ".venv-pantheon/bin/python -m pytest -q -n 4 --dist=loadfile services/research",
+    "environment": "Provisioned worktree Python 3.12 with pytest-xdist 3.6.1 and MLflow 3.16.1. pip check clean.",
+    "exit": 0,
+    "summary": "1714 passed, 117 skipped, 5952 warnings, 10 subtests passed in 1388.17s (0:23:08)",
+    "passed": 1714,
+    "skipped": 117,
+    "failed": 0
+  },
+  "tests": "Real child processes using local owner and dataset fixtures. Five concurrent callers, receipt reuse, registration with a simulated admission, cancellation in the queue, tenant mismatch, exit 7, SIGKILL, timeout and reap, missing result, crash after receipt commit, and no child access to run or task files. Existing owner mock tests execute the same search body inline. Guard tests include unreadable parent RSS and the combined 90% boundary.",
+  "probe": {
+    "command": "python -B - 2026-12-14 < scripts/probe_template_search_same_day_reuse.py",
+    "source": "Local disposable container with two synthetic research JSON files. File bytes and modification times unchanged in all cases.",
+    "exits": {
+      "five_completed": 0,
+      "one_completed_four_over_memory": 1,
+      "child_signal": 1,
+      "one_open_demand_missing": 1,
+      "duplicate": 1
+    }
+  },
+  "measurement": {
+    "runtime_head_before_docs_only_rebase": "f5d8719ce8b0883516b8ccb93422e435cb4c0114",
+    "environment": "Local Linux Python 3.11.18, rc3-ac1-repro:local (sha256:abf093047558a8311f7d176dd748f732f09d71c7fec305a53c87cfd129d51265). Both disposable containers used --rm --network none --cpus=2 --memory=1536m --memory-swap=1536m. No hosted access.",
+    "input": "Coordinator b1-search-child-process-20261215/store mounted read-only at /store as GOVERNED_MARKET_STORE_ROOT. 2026-12-15T10:00:00Z, settled through Dec 14, 60 symbols, 30512 records. Five open demands in one local tenant with separate personas. Same 171 built-in time-series entries as meas.py.",
+    "baseline": {
+      "source": "Coordinator meas.py inproc 5, original template_demand_search.py from 1bb9f1b039. Only this comparison opens the memory limit to capture all five verdicts. Each run used the original gate and run_budget=1.",
+      "service_after_MiB": [
+        861,
+        897,
+        903,
+        907,
+        913
+      ],
+      "guard_rss_MiB": [
+        445,
+        899,
+        895,
+        902,
+        907
+      ],
+      "would_refuse": [
+        false,
+        true,
+        true,
+        true,
+        true
+      ],
+      "verdicts": [
+        [
+          "alpha101:#101",
+          "rejected"
+        ],
+        [
+          "alpha101:#12",
+          "rejected"
+        ],
+        [
+          "alpha101:#23",
+          "rejected"
+        ],
+        [
+          "alpha101:#26",
+          "rejected"
+        ],
+        [
+          "alpha101:#35",
+          "rejected"
+        ]
+      ]
+    },
+    "method": "Five threads synchronized on a barrier called _execute_template_search with persisted run timestamps. Loopback fixture served persona identity and registry seed entries. Real governed loader, survivorship, gate, demand, trial and run stores. Production memory guard enabled. Sampled service and child /proc statm and cgroup memory.stat anon every 50 ms, with service RSS read again after each call. Times include interpreter startup. Thread scheduling determines run order.",
+    "service_before_MiB": 74.43,
+    "searches": [
+      {
+        "position": 1,
+        "run_id": "rrun-local-5",
+        "pid": 14,
+        "template": "alpha101:#101",
+        "verdict": "rejected",
+        "reused": 0,
+        "child_seconds": 179.47,
+        "elapsed_including_wait_seconds": 179.49,
+        "service_after_MiB": 78.2,
+        "child_peak_MiB": 872.4,
+        "combined_peak_MiB": 950.17,
+        "cgroup_anon_peak_MiB": 782.42
+      },
+      {
+        "position": 2,
+        "run_id": "rrun-local-2",
+        "pid": 70,
+        "template": "alpha101:#12",
+        "verdict": "rejected",
+        "reused": 1,
+        "child_seconds": 140.81,
+        "elapsed_including_wait_seconds": 320.33,
+        "service_after_MiB": 77.88,
+        "child_peak_MiB": 785.64,
+        "combined_peak_MiB": 863.94,
+        "cgroup_anon_peak_MiB": 782.47
+      },
+      {
+        "position": 3,
+        "run_id": "rrun-local-3",
+        "pid": 126,
+        "template": "alpha101:#23",
+        "verdict": "rejected",
+        "reused": 2,
+        "child_seconds": 170.39,
+        "elapsed_including_wait_seconds": 490.77,
+        "service_after_MiB": 79.15,
+        "child_peak_MiB": 788.73,
+        "combined_peak_MiB": 867.07,
+        "cgroup_anon_peak_MiB": 786.57
+      },
+      {
+        "position": 4,
+        "run_id": "rrun-local-4",
+        "pid": 182,
+        "template": "alpha101:#26",
+        "verdict": "rejected",
+        "reused": 3,
+        "child_seconds": 197.89,
+        "elapsed_including_wait_seconds": 688.73,
+        "service_after_MiB": 79.96,
+        "child_peak_MiB": 787.42,
+        "combined_peak_MiB": 866.75,
+        "cgroup_anon_peak_MiB": 786.62
+      },
+      {
+        "position": 5,
+        "run_id": "rrun-local-1",
+        "pid": 238,
+        "template": "alpha101:#35",
+        "verdict": "rejected",
+        "reused": 4,
+        "child_seconds": 176.17,
+        "elapsed_including_wait_seconds": 864.95,
+        "service_after_MiB": 81.28,
+        "child_peak_MiB": 787.16,
+        "combined_peak_MiB": 867.75,
+        "cgroup_anon_peak_MiB": 787.19
+      }
+    ],
+    "service_delta_MiB": 6.85,
+    "combined_peak_MiB": 950.17,
+    "cgroup_anon_peak_MiB": 787.19,
+    "result": "Five completed with run_budget_exhausted. Zero refusals, five matching fresh verdicts in the same order and ten reuses. Service delta within 50 MiB, combined sampled peak below 1382 MiB.",
+    "runtime_head_after_rebase": "909dcf7a909d44490826d6381d150442c356840c"
+  },
+  "runtime_budget": {
+    "cadence": "One interpreter per search, five per weekday for five open demands. At most one running, 1200 seconds per child excluding queue wait. Timeout kills and reaps. No automatic child retry.",
+    "storage": "No new store, table, queue, cache, image, scheduled job or temporary files. In-memory stdin and discarded stdout/stderr. The existing demand snapshot and run each carry a 32-character hexadecimal search_id, about 50 extra bytes per record. Five new runs add about 250 bytes per weekday, bounded by existing run pruning (5000 by default). Demand snapshots replace their previous marker. No separate cleanup job."
+  },
+  "hosted_acceptance": "Pending coordinator after deployment on the first weekday search around 10:00Z. Require probe exit 0, all open demands completed, no memory refusal, and final service RSS within 50 MiB of its pre-search reading.",
+  "pre_manifest_head": "e13c933bbfbe143f029504c87c5bb2ea6f20ab0d",
+  "rebase_verification": "The delivery base advanced by BFF tests and documentation only. The tested head and pre-manifest head have the same Research tree and probe blob. All three runtime files also match the local measurement commit."
+}

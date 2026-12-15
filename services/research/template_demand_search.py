@@ -41,7 +41,7 @@ RUN_BUDGET = 50
 # Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
 # TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
 # 1. Template-search memory: cold bound covers the 563 MiB hosted-shape replay.
-#    Use the cold bound until a warm evaluation has been measured, then its maximum plus 32 MiB.
+#    Each fresh interpreter counts both its own and the waiting service’s resident pages.
 #    Keep the original 448 MiB export for the independent revalidation worker.
 # 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
 #    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
@@ -54,7 +54,6 @@ RUN_BUDGET = 50
 # The source-attestation preflight runs before either resource guard.
 EVALUATION_MEMORY_INCREMENT_BYTES = 448 * 1024 * 1024
 SEARCH_COLD_BYTES = 640 * 1024 * 1024
-SEARCH_MARGIN_BYTES = 32 * 1024 * 1024
 DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
@@ -930,51 +929,6 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
 
 
 
-class _SearchMemory:
-    """Process-wide, serialized by the template search lock across demand runs."""
-
-    def __init__(self):
-        self.pid = os.getpid()
-        self.completed = False
-        self.largest = None
-        self.valid = False
-
-    def begin(self, cold: int) -> tuple[int, int | None]:
-        if self.pid != os.getpid():
-            self.__init__()
-        try:
-            # Linux clear_refs mode 5 resets VmHWM to current RSS.
-            Path("/proc/self/clear_refs").write_text("5")
-            baseline = _peak_bytes()
-        except OSError:
-            baseline = None
-        if baseline is not None and self.valid and self.largest is not None:
-            return self.largest + SEARCH_MARGIN_BYTES, baseline
-        return cold, baseline
-
-    def finish(self, baseline: int | None) -> None:
-        peak = _peak_bytes() if baseline is not None else None
-        self.valid = peak is not None and peak >= baseline
-        # The first evaluation loads libraries and allocator arenas already
-        # included in subsequent RSS. Only later evaluations are warm samples.
-        if self.completed and self.valid:
-            self.largest = max(self.largest or 0, peak - baseline)
-        self.completed = True
-
-
-def _peak_bytes() -> int | None:
-    try:
-        for line in Path("/proc/self/status").read_text().splitlines():
-            if line.startswith("VmHWM:"):
-                _, value, unit = line.split()
-                if unit == "kB" and int(value) > 0:
-                    return int(value) * 1024
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-_SEARCH_MEMORY = _SearchMemory()
 _COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1")
 
 
@@ -1031,7 +985,8 @@ class TemplateDemandSearch:
                  memory_limit_bytes: Any = _UNSET,
                  memory_increment_bytes: int = SEARCH_COLD_BYTES,
                  cgroup_memory_max_path: Path = CGROUP_MEMORY_MAX_PATH,
-                 statm_path: Path = PROC_STATM_PATH):
+                 statm_path: Path = PROC_STATM_PATH,
+                 service_statm_path: Path | None = None):
         if not 0 < family_budget <= FAMILY_TRIAL_BUDGET or not 0 < run_budget <= RUN_BUDGET:
             raise ValueError("invalid_template_search_budget")
         self.store, self.gate, self.context_loader = store, gate, context_loader
@@ -1052,6 +1007,7 @@ class TemplateDemandSearch:
             self.memory_limit_bytes = memory_limit_bytes
         self.cgroup_memory_max_path = Path(cgroup_memory_max_path)
         self.statm_path = Path(statm_path)
+        self.service_statm_path = service_statm_path
 
     def run(self, demand):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1179,8 +1135,11 @@ class TemplateDemandSearch:
                 if new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
-                increment, baseline = _SEARCH_MEMORY.begin(self.memory_increment_bytes)
+                increment = self.memory_increment_bytes
                 rss = process_rss_bytes(self.statm_path)
+                if self.service_statm_path is not None:
+                    service_rss = process_rss_bytes(self.service_statm_path)
+                    rss = None if rss is None or service_rss is None else rss + service_rss
                 mem_limit = container_memory_limit_bytes(self.cgroup_memory_max_path, self.memory_limit_bytes)
                 if rss is None or mem_limit is None or (rss + increment) * 10 > mem_limit * 9:
                     # Fail closed before compiling or spending a trial when RSS + increment exceeds 90% of the limit
@@ -1208,7 +1167,6 @@ class TemplateDemandSearch:
                 response = evaluate_template_candidate(
                     gate=capturing_gate, artifact=artifact, dataset=dict(gate_dataset), demand=demand,
                     family_id=family, source_ref="registry:" + entry["registry_id"], timestamp=timestamp)
-                _SEARCH_MEMORY.finish(baseline)
                 # Incomplete histories / invalid backtests return before the gate's
                 # numeric trial check. They still consumed one compiled-template trial.
                 if self.gate.get_family_total_trial_count(family) == before:
