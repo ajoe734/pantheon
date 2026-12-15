@@ -45,7 +45,7 @@
   ],
   "verification": {
     "command": "pytest acceptance/test_intraday_hosted.py by bounded sequential batches of collected node ids (70/55/45/39)",
-    "result": "272 collected = 272 passed in three bounded sequential batches (96/88/88) after round 17. Isolated fixtures only, offline, not hosted evidence."
+    "result": "300 collected = 300 passed in 10 bounded parallel shards (27-34 each, all exit 0) after round 18. Isolated fixtures only, offline, not hosted evidence."
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -148,5 +148,10 @@
     "D and D+1 reconciliation originals: content_hash/shard_sha256 verified against the stored minute rows and shard bytes in manifest, sidecar and source_refs.minute (content_hash_not_original); sidecar observed compared to formal aggregate_minutes of the stored rows (observed_not_original_minutes)",
     "decision.json and both decision_out copies must each carry source_worker=paper-signal-producer, environment=paper and metadata.is_real_order/is_real_capital=false; absent ones are named per file (missing_native_fields), other values fail not_paper_signal_producer_record",
     "live_intraday.json: any node with status other than unavailable, or a non-empty key containing fill/price/settle/execut, is rejected"
+  ],
+  "review_round_18_fixes": [
+    "every counted day and D/D+1: the sidecar's own official row is checked against the original minutes with the formal evaluate_aggregate tolerance; a contradiction rejects the day (official_minute_contradiction:<reasons>), an absent official value is listed as reconciliation record <day>/<symbol>.json:official.<field>",
+    "volume basis mirrors intraday_reconcile.volume_basis: every configured category (intraday_odd, afterhours_odd, afterhours_fixed, block) exactly once, bound market, supported unit, non-negative amount, comparable volume = official total minus components; a missing category is named per path; official_total without components stays legal",
+    "live_intraday.json: envelope, its metadata, observation and its metadata must carry one value per identity (tenant, binding, symbol, persona, persona binding); a conflicting one is refused, an absent one is accepted; persona carried anywhere must match the passed chain"
   ]
 }
