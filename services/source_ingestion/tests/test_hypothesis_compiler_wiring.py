@@ -501,6 +501,13 @@ def test_compiler_need_reaches_persona_open_demand_for_the_same_tenant_and_marke
     ("", "Universe: tw-margin-balance", "universe_unrecognized"),
     ("", "dataset: tw.tdcc_holders", "universe_unrecognized"),
     ("", "TWSE and S&P500 constituents", "market_ambiguous"),
+    ("TW", "No TW stocks", "market_ambiguous"),
+    ("TW", "NASDAQ100 constituents", "market_conflict"),
+    ("", "不包括台股", "market_ambiguous"),
+    ("", "dataset: tw-stocks", "universe_unrecognized"),
+    ("", "dataset: TW-market", "universe_unrecognized"),
+    ("", "TWSE and NASDAQ100 constituents", "market_ambiguous"),
+    ("", "TWSE and HKEX listed stocks", "market_ambiguous"),
     ("", "TW-listed", ""),
 ])
 def test_market_attribution_through_worker_to_post(tmp_path, monkeypatch, declared, universe, reason):
