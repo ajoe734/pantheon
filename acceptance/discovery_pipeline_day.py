@@ -580,17 +580,15 @@ def _history_depth_summary(snapshots: List[_EvaluationSnapshot]) -> Dict[str, An
 
     depths = [row.history_depth for row in latest if row.history_depth is not None]
     missing = len(latest) - len(depths)
+    summary.update(history_depth_samples=len(depths), history_depth_missing=missing)
     if not depths:
-        status = "missing"
-    elif min(depths) != max(depths):
-        status = "inconsistent"
-    elif missing:
-        status = "partial"
-    else:
-        status = "observed"
-        summary["history_depth"] = depths[0]
-    return dict(summary, history_depth_status=status, history_depth_samples=len(depths),
-                history_depth_missing=missing)
+        return dict(summary, history_depth_status="missing")
+    low, high = min(depths), max(depths)
+    if low != high or missing:
+        # Keep the observed range without claiming a single depth for the window.
+        return dict(summary, history_depth_status="inconsistent" if low != high else "partial",
+                    history_depth_min=low, history_depth_max=high)
+    return dict(summary, history_depth_status="observed", history_depth=low)
 
 
 def stage_governed_market_dataset(board: Dict[str, Any], now: datetime) -> Dict[str, Any]:
