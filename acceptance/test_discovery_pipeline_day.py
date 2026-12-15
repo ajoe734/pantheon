@@ -143,17 +143,34 @@ def hosted_shape_template_rows(symbol_count=65):
     return rows
 
 
-def test_discovery_stages_accept_hosted_shape_summary_templates():
+@pytest.mark.parametrize("depth", [151, 300])
+def test_discovery_stages_accept_hosted_shape_summary_templates(depth):
+    from services.control_plane.bff.research.discovery_projection import project_template_evaluation
     from services.research.alpha_templates import summarize_alpha_template_evaluation
 
     rows = hosted_shape_template_rows()
     for row in rows:
+        if row["evaluation"]:
+            row["evaluation"]["evaluation_context"]["history_depth"] = depth
         row["evaluation"] = summarize_alpha_template_evaluation(row["evaluation"])
         row["evaluation_detail"] = "summary"
     board = good_board()
-    board["data"]["templates"] = rows
-    for check in (dpd.stage_governed_market_dataset, dpd.stage_templates_evaluated):
-        assert check(board, NOW)["status"] == "passed"
+    board["data"]["templates"] = [project_template_evaluation(row) for row in rows]
+    report = run(board)
+    assert report["verdict"] == "passed"
+    assert stage(report, "governed_market_dataset")["values"] == {
+        "snapshot_id": "gmd-hosted-shape", "day": "2026-11-27",
+    }
+    assert stage(report, "templates_evaluated")["values"] == {
+        "evaluated": 171, "registered": 182, "newest_evaluation_day": "2026-11-27",
+        "governed_snapshot_id": "gmd-hosted-shape", "window_start": "2026-05-01",
+        "history_depth": depth, "history_depth_status": "observed",
+        "history_depth_samples": 171, "history_depth_missing": 0,
+    }
+    assert stage(report, "hypothesis_cards")["values"]["cap"] == 400
+    rendered = dpd.render(report)
+    assert f'"history_depth": {depth}' in rendered
+    assert "evaluation_context" not in rendered and "symbol_selection" not in rendered
 
 
 def good_health():
