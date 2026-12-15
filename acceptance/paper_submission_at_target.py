@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timezone
 import json
-import math
 import re
 import sys
 
@@ -21,7 +20,8 @@ PERSONAS = probe.binding.DEFAULT_PERSONAS
 TYPES = {"order_rejection", "paper_order_simulated", "order_submitted", "order_accepted", "paper_fill_simulated"}
 CAPS = ("max_single_name_weight", "max_sector_exposure", "gross_limit", "net_limit",
         "max_leverage", "available_cash_after_fees", "initial_margin")
-ORDER_IDS = ("order_id", "broker_order_id", "broker_trade_id", "fill_id", "ledger_entry_id", "reconciliation_id")
+ORDER_IDS = ("order_id", "client_order_id", "broker_order_id", "broker_trade_id", "fill_id",
+             "ledger_entry_id", "reconciliation_id")
 DOWNSTREAM = ("broker_acknowledgement", "fill_management", "ledger_booking", "reconciliation")
 TARGET = "already_at_target"
 LIMIT = "single_name_limit"
@@ -29,9 +29,13 @@ MAX_ROWS = 20_000
 INVALID = (KeyError, TypeError, AttributeError, ValueError, OverflowError)
 
 
+class EvidenceGap(ValueError):
+    """Fixed diagnostic code, safe for the report."""
+
+
 def require(ok, reason):
     if not ok:
-        raise ValueError(reason)
+        raise EvidenceGap(reason)
 
 
 def identifier(value):
@@ -107,12 +111,17 @@ def snapshot(batch, pending, now):
                 require(bindings.get(identifier(event["binding_id"])) == pid and pid in PERSONAS,
                         "owner_mismatch")
                 require(event["tenant_id"] == "tenant-dev" and event["deployment_stage"] == "paper"
+                        and event["execution_mode"] == "paper" and event.get("persona_id", pid) == pid
                         and event["environment"] == "paper" and event["source_mode"] == "live"
                         and not meta.get("fixture_source") and not event.get("fixture_source")
-                        and not meta.get("is_probe") and not meta.get("is_real_order")
-                        and not meta.get("is_real_capital"), "non_natural_source")
+                        and not any(part.get(flag) for part in (event, meta)
+                                    for flag in ("is_probe", "persona_is_probe", "is_replay"))
+                        and meta["is_real_order"] is meta["is_real_capital"] is False, "non_natural_source")
                 envelope = event["correlation_envelope"]
                 require(envelope["producer"] == EXPECTED_PRODUCERS[event["event_type"]]
+                        and event["aggregate_id"] == event["journey_id"]
+                        and envelope["tenant_id"] == event["tenant_id"] and envelope["environment"] == "paper"
+                        and probe.timestamp(envelope["event_time"]) == when
                         and envelope["event_id"] == eid and envelope["journey_id"] == event["journey_id"],
                         "producer_mismatch")
                 for key in ("journey_id", "signal_id", "tenant_id", "binding_id", "environment", "source_mode"):
@@ -121,6 +130,8 @@ def snapshot(batch, pending, now):
                 rows[eid] = row
                 offsets[seq] = eid
                 cursor = max(cursor, seq)
+            except EvidenceGap as exc:
+                pending.append(str(exc))
             except INVALID:
                 pending.append("invalid_source_row")
         if cursor == previous and len(pages) > 1:
@@ -158,9 +169,11 @@ def submission(event, positions):
     meta = event["metadata"]
     sizing = meta["submission_sizing_evidence"]
     price = number(sizing["dated_price"], positive=True)
+    if meta["kind"] == "cash_share" and meta.get("order_type", "MARKET").upper() == "MARKET":
+        require(number(meta["market_price"]) == price, "inconsistent_market_price")
     side = meta["side"].lower()
-    require(side in ("buy", "sell") and all(
-        part.get("action", side).lower() == side for part in (event, meta, event["metrics"])
+    require(side in ("buy", "sell") and event["metrics"]["action"].lower() == side and all(
+        part.get(key, side).lower() == side for part in (event, meta) for key in ("action", "side")
     ), "invalid_side")
     # Same precedence as _compute_submission_sizing_evidence. A stale decision
     # price or requested quantity cannot substitute for the submission book.
@@ -196,6 +209,7 @@ def verify_no_trade(event, sample):
     meta, metrics = event["metadata"], event["metrics"]
     sizing, diag = meta["submission_sizing_evidence"], meta["no_trade_sizing_evidence"]
     require(is_noop_order(event, meta) and number(event["quantity"]) == 0
+            and event.get("broker_submission_status", "no_trade_at_submission") == "no_trade_at_submission"
             and all(no_order_fields(part) for part in (event, metrics, meta))
             and metrics["submitted_to_broker"] is meta["submitted_to_broker"] is False
             and number(metrics["fill_quantity"]) == 0 and count(metrics["noop_count"]) == 1
@@ -213,7 +227,9 @@ def verify_no_trade(event, sample):
     capital = number(sizing["capital"], positive=True)
     require(round(sample["existing_same_direction_exposure"] / capital, 6) == weight, "invalid_weight")
     caps = diag["also_zero_caps"]
-    require(isinstance(caps, list) and caps == [key for key in CAPS if key in caps], "invalid_zero_caps")
+    require(set(diag) == {"target_notional", "existing_same_direction_exposure",
+                         "existing_same_direction_weight", "also_zero_caps"}
+            and isinstance(caps, list) and caps == [key for key in CAPS if key in caps], "invalid_zero_caps")
     requested = number(meta["requested_quantity"], positive=True)
     require(requested == number(sizing["requested_units"]) == number(metrics["requested_quantity"]),
             "inconsistent_request")
@@ -232,13 +248,18 @@ def verify_journey(row, detail, expected):
     ids = detail["identifiers"]
     for key in ("binding_id", "signal_id"):
         require(ids[key] == [event[key]] and stage[key] == event[key], "journey_identity")
-    require(detail["persona_is_probe"] is False and detail["read_state"] == "formal"
+    require(ids["persona_id"] == [event["authority_refs"]["persona_id"]]
+            and detail["persona_is_probe"] is False and detail["read_state"] == "formal"
+            and detail["flags"]["rejected"] is False
             and detail["status"] == "no_order" and detail.get("filled_quantity") in (None, 0)
             and not any(ids.get(key) or detail.get(key) for key in ORDER_IDS)
             and detail["stages"]["order_submission"]["status"] == "skipped", "journey_status")
     require(stage["stage"] == "order_submission" and stage["stage_status"] == "skipped"
             and stage["event_type"] == event["event_type"] and stage["source_mode"] == "live"
             and stage["accepted_live"] is True and stage["submitted_to_broker"] is False
+            and stage["decision_status"] == "no_order" and stage["order_status"] == "not_submitted"
+            and stage["risk_status"] == "skipped" and stage["source_offset"] == row["ingested_seq"]
+            and number(stage["requested_quantity"]) == expected["requested_quantity"]
             and stage["source_event_id"] == stage["canonical_event_id"] == event["event_id"]
             and probe.timestamp(stage["occurred_at"]) == probe.timestamp(event["created_at"])
             and number(stage["quantity"]) == 0 and no_order_fields(stage), "journey_source")
@@ -259,6 +280,9 @@ def audit(batch, *, now=None):
         rows = snapshot(batch, pending, now or datetime.now(timezone.utc))
         result.update(deploy_run=batch["deploy_run"], switch_at=batch["manifest"]["deployedAt"],
                       through=batch["scope"]["through"], rows=len(rows))
+    except EvidenceGap as exc:
+        pending.append(str(exc))
+        rows = []
     except INVALID:
         pending.append("invalid_snapshot")
         rows = []
@@ -290,6 +314,9 @@ def audit(batch, *, now=None):
             continue
         try:
             sample = submission(event, batch.get("positions", {}))
+        except EvidenceGap as exc:
+            pending.append(str(exc) + ":" + event["event_id"])
+            continue
         except INVALID:
             pending.append("submission_evidence_missing_or_invalid:" + event["event_id"])
             continue
@@ -320,9 +347,10 @@ def audit(batch, *, now=None):
             verify_journey(first, detail, expected)
             result["first"].update(reason_detail=expected, source_event_id=event["event_id"],
                                    order_status="not_submitted", journey_status="no_order")
-        except INVALID as exc:
-            pending.append(str(exc) if type(exc) is ValueError and str(exc).isidentifier()
-                           else "missing_or_invalid_first_journey")
+        except EvidenceGap as exc:
+            pending.append(str(exc))
+        except INVALID:
+            pending.append("missing_or_invalid_first_journey")
     verdict = "failed" if failed else "pending" if pending else "passed"
     return dict(result, verdict=verdict, exit_code={"failed": 1, "pending": 77, "passed": 0}[verdict])
 
