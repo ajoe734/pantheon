@@ -328,7 +328,9 @@ def test_signal_snapshot_reads_one_readonly_snapshot(signal_db, monkeypatch):
             while not await writer.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)"
             ):
-                assert not reader.done() and time.monotonic() < deadline
+                assert not reader.done()
+                if time.monotonic() > deadline:
+                    pytest.fail("the reader never reached the advisory lock")
                 await asyncio.sleep(0.02)
             await _insert_signal_rows(writer, [_signal_row("concurrent", signal_id="sig-a")])
             await writer.execute("SELECT pg_advisory_unlock($1)", lock_key)
