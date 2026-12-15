@@ -1,0 +1,50 @@
+{
+  "task": "PROBE-PAPER-POOL-DRAWDOWN-LADDER-PENDING-VALUATION-20261215",
+  "root_cause_class": "RC2",
+  "status": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "scope": "Local verification on the task branch. Hosted verification belongs to the persona-loop coordinator."
+  },
+  "defect": "After the Taipei close, a holding pool's heartbeat can create a snapshot with null limits before the official close valuation arrives. The prior probe checked those limits and failed the pool.",
+  "judgment": "Only explicit null equity with equity_basis owner_valuation_missing is a placeholder. Judge the latest other row using the existing checks. Report one distinct later placeholder day per pool as an ISO date in pending_valuation. More than one fails with snapshot_valuation_overdue. With only placeholders, return no_snapshot_row.",
+  "controls": [
+    "The held and flat pool tests use telemetry apply_event and served_view on December 14 and 15, 2026. At 05:31Z on December 15 the held pool passes with a pending date. After the 06:49:41Z valuation it passes with an empty mapping. The flat pool passes both times with an empty mapping.",
+    "Missing or mismatched limits with unavailable policy references and inconsistent ladder states still fail behind a pending day. Unresolved pools remain excluded from the judged count. Exit codes remain 0, 1 and 77.",
+    "Production telemetry, pool selection, policy bounds and acceptance/state_probes.json are unchanged."
+  ],
+  "runtime_budget": {
+    "cadence": "Existing probe invocation schedule",
+    "reads": "One runtime summaries GET and one risk policy GET per selected pool, five GETs for four pools. No extra reads.",
+    "output": "At most one pending date per judged pool, up to four dates at the observed four-pool scale. In-memory only.",
+    "new_writers": 0,
+    "persistent_bytes_per_day": 0,
+    "cleanup": "Process exit. No persistent storage or cleanup job."
+  },
+  "verification": [
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_pool_drawdown_ladder.py --tb=short",
+      "scope": "Regression tests against the original probe before implementation",
+      "exit": 1,
+      "result": "7 failed, 36 passed. The holding case returned 1 at the heartbeat."
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_pool_drawdown_ladder.py services/telemetry/test_pool_risk_snapshot.py scripts/test_dev_acceptance_stage.py",
+      "exit": 124,
+      "result": "Timed out during unrelated ledger continuity cases. No pass claimed for this batch."
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_pool_drawdown_ladder.py services/telemetry/test_pool_risk_snapshot.py",
+      "exit": 0,
+      "result": "78 passed"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k 'probe_directory_holds_only_owned_executable_probes or replay_root_44247825979 or compose_service_header_parsing or real_probe_exit_codes_and_verdict or probe_output_is_redacted or container_probe_exit_mapping or real_hosted_input_probes_execute_via_stdin'",
+      "exit": 0,
+      "result": "8 passed, 421 deselected"
+    }
+  ],
+  "hosted_acceptance": "After deployment, run the GET-only probe on a trading day from 05:31Z until the official valuation arrives. Require exit 0 with the Agora holding pool counted and listed under pending_valuation for that date. Repeat after valuation and require exit 0 with pending_valuation empty.",
+  "residual_findings": []
+}

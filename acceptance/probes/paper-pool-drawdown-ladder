@@ -82,8 +82,10 @@ def _row_failure(policy: Mapping[str, Any], row: Mapping[str, Any]) -> Optional[
     return None
 
 
-def snapshot_verdict(policy: Mapping[str, Any], rows: Any) -> tuple[Optional[str], Optional[str]]:
-    """Return the failure code and any single pending day, independent of row order."""
+def _snapshot_verdict(
+    policy: Any, rows: Any, policy_error: Optional[str] = None
+) -> tuple[Optional[str], Optional[str]]:
+    """Return the failure code and single pending day. Policy failures take precedence."""
     newest = None
     placeholders = set()
     for row in rows or []:
@@ -94,19 +96,31 @@ def snapshot_verdict(policy: Mapping[str, Any], rows: Any) -> tuple[Optional[str
         elif newest is None or str(row["as_of"]) > str(newest["as_of"]):
             newest = row
     if newest is None:
-        return "no_snapshot_row", None
+        return policy_error or "no_snapshot_row", None
     pending = {day for day in placeholders if day > str(newest["as_of"])}
     if len(pending) > 1:
-        return "snapshot_valuation_overdue", None
+        return policy_error or "snapshot_valuation_overdue", None
     try:
         day = date.fromisoformat(pending.pop()).isoformat() if pending else None
     except ValueError:
-        return "no_snapshot_row", None
-    return _row_failure(policy, newest), day
+        return policy_error or "no_snapshot_row", None
+    return policy_error or _row_failure(policy, newest), day
 
 
 def snapshot_failure(policy: Mapping[str, Any], rows: Any) -> Optional[str]:
-    return snapshot_verdict(policy, rows)[0]
+    return _snapshot_verdict(policy, rows)[0]
+
+
+def judge(
+    pools: Mapping[str, tuple[Any, Any]], *, pending_valuation: Optional[dict[str, str]] = None
+) -> dict[str, Optional[str]]:
+    """Map resolved pools to failure codes, optionally collecting pending dates for the report."""
+    out: dict[str, Optional[str]] = {}
+    for pool_id, (policy, rows) in sorted(pools.items()):
+        out[pool_id], day = _snapshot_verdict(policy, rows, policy_failure(policy))
+        if day and pending_valuation is not None:
+            pending_valuation[pool_id] = day
+    return out
 
 
 def trading_pool_summaries(summaries: Any) -> dict[str, Mapping[str, Any]]:
@@ -178,17 +192,10 @@ def run(read_telemetry: Callable[[str], Any], read_policy: Callable[[str], Any])
     if not inputs:
         return 77, {"status": "unverifiable", "code": "no_resolved_trading_pool", "pools": 0,
                     "failed": {}, "unresolved": dict(sorted(unresolved.items()))}
-    failed = {}
-    pending = {}
-    for pool, (policy, rows) in sorted(inputs.items()):
-        failure = policy_failure(policy)
-        if not failure:
-            failure, day = snapshot_verdict(policy, rows)
-            if day:
-                pending[pool] = day
-        if failure:
-            failed[pool] = failure
-    report = {"status": "failed" if failed else "passed", "pools": len(inputs),
+    pending: dict[str, str] = {}
+    verdicts = judge(inputs, pending_valuation=pending)
+    failed = {pool: code for pool, code in verdicts.items() if code}
+    report = {"status": "failed" if failed else "passed", "pools": len(verdicts),
               "failed": failed, "unresolved": dict(sorted(unresolved.items())), "pending_valuation": pending}
     return (1 if failed else 0), report
 

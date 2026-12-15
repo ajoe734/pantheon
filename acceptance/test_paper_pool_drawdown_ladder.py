@@ -95,7 +95,8 @@ def test_two_pending_days_are_overdue():
 
 
 def test_only_placeholders_have_no_snapshot_to_judge():
-    assert probe.snapshot_failure(policy(), [placeholder("2026-12-07"), placeholder("2026-12-08")]) == "no_snapshot_row"
+    rows = [placeholder("2026-12-07"), placeholder("2026-12-08")]
+    assert probe.snapshot_failure(policy(), rows) == "no_snapshot_row"
 
 
 @pytest.mark.parametrize("fields", [
@@ -183,6 +184,29 @@ def test_run_fails_naming_the_pool_and_code_without_payloads():
 
 
 UNRESOLVED = {"pool-persona-paper-u": "policy_unresolved:risk_policy_profile_mapping_unapproved"}
+
+
+def test_pending_and_unresolved_pools_keep_their_own_verdicts_without_extra_reads():
+    holding, flat, unresolved = "pool-persona-paper-a", "pool-persona-paper-b", "pool-persona-paper-u"
+    rows = [row(dd=0.12, state="halved"), placeholder("2026-12-07")]
+    summaries = [_summary(holding, rows), _summary(flat, [row()]), _summary(unresolved, rows)]
+    reads = []
+
+    def telemetry(path):
+        reads.append(path)
+        return {"summaries": summaries}
+
+    def resolve(pool):
+        reads.append(pool)
+        if pool == unresolved:
+            return {"resolved": False, "reason_code": "risk_policy_profile_mapping_unapproved"}
+        return {"resolved": True, "policy": policy()}
+
+    code, report = probe.run(telemetry, resolve)
+    assert reads == ["/api/telemetry/runtime-summaries", holding, flat, unresolved]
+    assert (code, report["pools"], report["unresolved"]) == (1, 2, UNRESOLVED)
+    assert report["failed"] == {holding: "snapshot_ladder_state_inconsistent_with_drawdown"}
+    assert report["pending_valuation"] == {holding: "2026-12-07"}
 
 
 def test_unresolved_pool_is_named_and_not_failed_mixed_with_pass_exits_0():
