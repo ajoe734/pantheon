@@ -20,7 +20,9 @@ only when its source and immediate cutover prove a pre-R2 event;
 (3) a settled row whose enqueue marker has the pre-dbe3117e1 three-field shape
 goes in the legacy list only when ownership is complete, the destination's own
 retirement proves the release predates the release clock and no recorded pause
-reaches the possible release window. Otherwise it waits or fails. The target
+reaches the possible release window. A settlement clock must agree with the
+destination current at that time, and pauses that together cover the whole window
+fail. Otherwise it waits or fails. The target
 day and price observation never date a release.
 """
 from datetime import datetime, timedelta, timezone
@@ -195,6 +197,17 @@ R2_RELEASE_CLOCK_START = parse_ts("2026-12-02T23:11:46Z")
 PRE_R2_MARKER_KEYS = {"decision_id", "enqueued", "released_to_binding_id"}
 
 
+def _paused_throughout(intervals, first, last):
+    """Whether the union of half-open pauses covers every instant in [first, last]."""
+    reach = first
+    for start, end in sorted(intervals, key=lambda interval: interval[0]):
+        if start <= reach:
+            if end is None:
+                return True
+            reach = max(reach, end)
+    return reach > last
+
+
 def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target, intervals, now):
     """Judge an old-shape marker without inventing its release time.
 
@@ -216,7 +229,13 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
             or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()
             or settled.get("expired_at")):
         raise ValueError("incomplete ownership")
-    destination = _destination_at(binding, by_id, latest, None, settled, marker, pending)
+    decided = parse_ts(out["timestamp"])
+    if (parse_ts(plan["decision_time"]) != decided or not decided <= target
+            or (binding.get("effective_at") and parse_ts(binding["effective_at"]) > decided)):
+        raise ValueError("inconsistent decision clock")
+    settled_at = parse_ts(settled["settled_at"]) if "settled_at" in settled else None
+    # A recorded settlement clock fixes which destination was current when it was written.
+    destination = _destination_at(binding, by_id, settled_at or latest, None, settled, marker, pending)
     # Lower bounds come from binding records and a recorded settlement clock only.
     lower = [parse_ts(destination["effective_at"])] if destination.get("effective_at") else []
     step = binding
@@ -226,12 +245,10 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
         if (metadata.get("replacement_kind") != "forward"
                 or metadata.get("replacement_parent_binding_id") != step["binding_id"]):
             raise ValueError("unproven forward lineage")
+        lower.append(parse_ts(step["retired_at"]))
         step = child
-    if destination is not binding:
-        lower.append(parse_ts(binding["retired_at"]))
     observed = parse_ts(fill["price_observed_at"])
-    settled_at = parse_ts(settled["settled_at"]) if "settled_at" in settled else None
-    if (not parse_ts(out["timestamp"]) <= latest or not target <= observed <= latest
+    if (not target <= observed <= latest
             or (settled_at and not observed <= settled_at <= latest)):
         raise ValueError("inconsistent release clocks")
     if destination is not released_to:
@@ -242,7 +259,9 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
         if any(start <= settled_at and (not end or settled_at < end) for start, end in intervals):
             return "settled_while_paused"
     earliest = max(lower) if lower else None
-    if earliest and any(start <= earliest and (not end or latest < end) for start, end in intervals):
+    if earliest and earliest > latest:
+        raise ValueError("empty release window")
+    if earliest and _paused_throughout(intervals, earliest, latest):
         return "paused_enqueued"
     if parse_ts(fill["bar_start"]) != target or observed > parse_ts(plan["expires_at"]):
         return "official_open"

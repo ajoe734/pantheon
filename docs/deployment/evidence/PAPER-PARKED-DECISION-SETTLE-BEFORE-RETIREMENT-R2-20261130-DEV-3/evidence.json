@@ -5,7 +5,11 @@
   "reviewer": "Codex",
   "delivery": {
     "base": "3c3b4ba5b0 (dev, after #8915 and #8923)",
-    "scope": ["acceptance/probes/paper-parked-operator-pause", "services/execution/lean_runtime/test_parked_pause_legacy_release.py", "docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3/evidence.json"],
+    "scope": [
+      "acceptance/probes/paper-parked-operator-pause",
+      "services/execution/lean_runtime/test_parked_pause_legacy_release.py",
+      "docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3/evidence.json"
+    ],
     "not_changed": "Product writers, trade data, the retirement acceptance report and its thresholds, runtime, hosted state.",
     "review": "Independent review by Codex and required CI on the PR head containing this manifest are pending at authoring."
   },
@@ -21,25 +25,64 @@
   },
   "design": {
     "single_path": "One classification branch in check() before _outcome_times, keyed on the exact old marker key set. No second reader. Current-shape markers (any extra key, including decision_origin null) go through the unchanged path, so a deleted or malformed released_at still fails and test_early_price_is_not_proof_of_early_release keeps its assertion.",
-    "era_proof": "The release went to a destination that was current, so the destination binding's own retired_at (runtime-manager record) is an exclusive upper bound on the release. retired_at <= 2026-12-02T23:11:46Z proves the old writer. Destination still current or closed later: waiting, never legacy.",
-    "ownership": "pending, decision_out and settlement agree on decision_id and binding_id, plan and decision_out are identical, target day matches, no expired_at, fill clock consistent (target <= observed <= upper bound, settled_at when present), marker destination equals the walked destination, every edge is forward lineage with the parent id, replacement snapshot and retirement match through _destination_at.",
-    "pause_checks": "settled_at inside a recorded pause fails settled_while_paused. A pause covering the whole possible window [latest independent lower bound, upper bound] fails paused_enqueued. Partial overlap waits. Older pre-R2 pause history is not recorded, so legacy rows stay out of the pass count and legacy-only or waiting samples return 77."
+    "era_proof": "The release went to a destination that was current, so the destination binding's own retired_at (runtime-manager record) is an exclusive upper bound on the release. retired_at <= 2026-12-02T23:11:46Z proves the old writer. Destination still current or closed later: waiting, never legacy. A recorded settled_at selects the destination current at that time, and every cutover on the chain bounds the release from below.",
+    "ownership": "pending, decision_out and settlement agree on decision_id and binding_id, plan and decision_out are identical, target day matches, no expired_at, fill clock consistent (target <= observed <= upper bound, settled_at when present), marker destination equals the walked destination, every edge is forward lineage with the parent id, replacement snapshot and retirement match through _destination_at. plan.decision_time equals the signal timestamp, is not after the target open, and is not before the source binding took effect.",
+    "pause_checks": "settled_at inside a recorded pause fails settled_while_paused. Half-open pauses whose union covers the whole possible window [latest independent lower bound, upper bound] fails paused_enqueued. Partial overlap waits. Older pre-R2 pause history is not recorded, so legacy rows stay out of the pass count and legacy-only or waiting samples return 77."
   },
   "tests": {
     "file": "services/execution/lean_runtime/test_parked_pause_legacy_release.py",
-    "covers": ["old shape waits without era proof", "legacy at and just after the clock boundary", "price and target never date a release", "current shape missing, null or malformed released_at and null decision_origin still fail", "marker identity, ownership and forward-lineage contradictions", "contradictory fill clocks and official open", "settled_at in a pause", "whole-window paused enqueue", "partial, adjacent and outside pauses at both boundaries", "mixed old and current markers, pass and fail", "empty sample"]
+    "covers": [
+      "old shape waits without era proof",
+      "legacy at and just after the clock boundary",
+      "price and target never date a release",
+      "current shape missing, null or malformed released_at and null decision_origin still fail",
+      "marker identity, ownership and forward-lineage contradictions",
+      "contradictory fill clocks and official open",
+      "settled_at in a pause",
+      "whole-window paused enqueue",
+      "partial, adjacent and outside pauses at both boundaries",
+      "mixed old and current markers, pass and fail",
+      "empty sample",
+      "settlement clock before the destination cutover, alone and beside a passing current row",
+      "two-hop cutover bounds",
+      "decision clock and source validity",
+      "adjacent pauses covering the window and a 1us gap"
+    ]
   },
   "validation": [
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_legacy_release.py", "exit_code": 0, "passed": 52},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q test_parked_pause_legacy_release.py test_parked_pause_history_probe.py test_paper_parked_operator_pause.py", "exit_code": 0, "passed": 146, "note": "52 new plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py", "exit_code": 0, "passed": 129, "warnings": "one existing Starlette TestClient deprecation"},
-    {"command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause", "exit_code": 77, "result": "expected configuration skip"},
-    {"command": "git diff --check", "exit_code": 0}
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_legacy_release.py",
+      "exit_code": 0,
+      "passed": 67
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q test_parked_pause_legacy_release.py test_parked_pause_history_probe.py test_paper_parked_operator_pause.py",
+      "exit_code": 0,
+      "passed": 161,
+      "note": "67 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "passed": 129,
+      "warnings": "one existing Starlette TestClient deprecation"
+    },
+    {
+      "command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause",
+      "exit_code": 77,
+      "result": "expected configuration skip"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
   ],
   "runtime_budget": {
     "cadence": "Existing read-only acceptance invocation; no schedule, writer, store read or permission added.",
     "cap": "45 day indexes and 2000 decisions per binding, unchanged.",
-    "persistent_count": 0, "persistent_bytes": 0, "growth_bytes_per_day": 0,
+    "persistent_count": 0,
+    "persistent_bytes": 0,
+    "growth_bytes_per_day": 0,
     "cleanup": "No persistent data."
   },
   "handoff": {
@@ -49,5 +92,14 @@
     "three_release_time_missing": "The retirement report's three release_time_missing waits are the same missing-clock condition under the unchanged retirement_acceptance_report. This task neither changes nor resolves them and creates no release time for them.",
     "left_to_existing_retirement_evidence_task": "25 release_lineage, four runtime_outcome and the history query duration remain with the existing retirement evidence task. No change to their verdicts or runtime; no hosted access."
   },
-  "residual_findings": []
+  "residual_findings": [],
+  "review_round_1": {
+    "reviewed_head": "cf213565b4b3a0049309f212f546d2644435adf3",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "old rows were judged only at the latest possible release time, ignoring settled_at, hop cutovers and the decision clock",
+      "consecutive pauses covering the whole release window were reported as waiting"
+    ],
+    "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 9 failed, 58 passed."
+  }
 }

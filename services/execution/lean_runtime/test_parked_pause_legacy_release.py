@@ -50,18 +50,18 @@ def released_world(*, replacement=True):
     return bindings, stores, records, did
 
 
-def retire_destination(bindings, at="2026-12-02T20:00:00Z"):
+def retire_destination(bindings, at="2026-12-02T20:00:00Z", child="rb-next"):
     """Publish a later forward child so the destination has a closed lifetime."""
     previous = bindings[-1]
     latest = deepcopy(previous)
-    latest.update(binding_id="rb-next", effective_at=at, status="active")
+    latest.update(binding_id=child, effective_at=at, status="active")
     # The successor keeps the operator history that puts the row in the sample.
     latest["metadata"] = {"replacement_kind": "forward",
                           "replacement_parent_binding_id": previous["binding_id"],
                           "operator_pause_window": deepcopy(previous["metadata"]["operator_pause_window"])}
     latest.pop("retired_at", None)
     latest.pop("replacement_binding_id", None)
-    previous.update(status="retired", retired_at=at, replacement_binding_id="rb-next")
+    previous.update(status="retired", retired_at=at, replacement_binding_id=child)
     bindings.append(latest)
     return previous
 
@@ -261,6 +261,119 @@ def test_pause_outside_the_release_window_does_not_block_legacy(start, end):
     destination = retire_destination(bindings)
     market_pause(destination, start, end)
     assert_legacy_only(run(bindings, stores), did)
+
+
+def cut_over_world():
+    """Source cut over at 10:00 to a destination that closes at 20:00."""
+    bindings, stores, records, did = released_world()
+    destination = retire_destination(bindings)
+    destination["effective_at"] = SOURCE_RETIRED
+    records[did + "#intraday-settlement"]["release_binding"]["effective_at"] = SOURCE_RETIRED
+    return bindings, stores, records, did, destination
+
+
+@pytest.mark.parametrize("settled_at,legacy", [
+    ("2026-12-02T09:30:00Z", False), ("2026-12-02T09:59:59.999999Z", False),
+    (SOURCE_RETIRED, True), ("2026-12-02T12:00:00Z", True),
+])
+def test_settlement_clock_must_reach_the_destination_cutover(settled_at, legacy):
+    bindings, stores, records, did, _ = cut_over_world()
+    records[did + "#intraday-settlement"]["settled_at"] = settled_at
+    report = run(bindings, stores)
+    if legacy:
+        assert_legacy_only(report, did)
+    else:
+        assert_failed(report, "invalid_outcome_evidence", did)
+
+
+def test_old_row_settled_before_cutover_cannot_hide_behind_a_passing_current_row():
+    bindings, stores, records, did, destination = cut_over_world()
+    current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
+    records[current + "#intraday-enqueued"].update(
+        released_at="2026-12-02T12:00:00Z", decision_origin={
+            "binding_id": bindings[0]["binding_id"],
+            "replacement_binding_id": destination["binding_id"],
+            "retired_at": bindings[0]["retired_at"],
+            "decision_time": records[current + "#intraday-pending"]["decision_out"]["timestamp"],
+        })
+    assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-settlement"]["settled_at"] = "2026-12-02T09:30:00Z"
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("settled_at", ["2026-12-02T10:30:00Z", None])
+def test_every_cutover_on_the_chain_bounds_the_release(settled_at):
+    bindings, stores, records, did, middle = cut_over_world()
+    # A second hop before the release: 10:00 source cutover, 11:00 middle cutover.
+    final = bindings[-1]
+    middle["retired_at"] = final["effective_at"] = "2026-12-02T11:00:00Z"
+    retire_destination(bindings, child="rb-third")
+    settlement = records[did + "#intraday-settlement"]
+    settlement["replacement_binding_id"] = final["binding_id"]
+    settlement["release_binding"] = load_probe(
+        "paper-parked-operator-pause").PaperSignalProducer._lifecycle_binding(final)
+    records[did + "#intraday-enqueued"]["released_to_binding_id"] = final["binding_id"]
+    if settled_at:
+        settlement["settled_at"] = settled_at
+        assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+    else:
+        market_pause(final, "2026-12-02T11:00:00Z", "2026-12-02T20:00:00Z")
+        assert_failed(run(bindings, stores), "paused_enqueued", did)
+
+
+def set_decision_time(records, did, value, *, out=False):
+    for name in ("#intraday-pending", "#intraday-settlement"):
+        records[did + name]["plan"]["decision_time"] = value
+        if out:
+            records[did + name]["decision_out"]["timestamp"] = value
+
+
+# The signal clock stays before the operator resume, so the row remains in scope.
+@pytest.mark.parametrize("value,out", [
+    ("2026-12-05T07:00:00Z", False), ("2026-12-02T08:00:00Z", True),
+])
+def test_decision_clock_after_the_target_open_fails(value, out):
+    bindings, stores, records, did, _ = cut_over_world()
+    set_decision_time(records, did, value, out=out)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def test_plan_and_signal_decision_clocks_must_agree():
+    bindings, stores, records, did, _ = cut_over_world()
+    set_decision_time(records, did, "2026-12-01T06:00:00Z")
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("effective_at,legacy", [
+    ("2026-12-01T07:00:00Z", True), ("2026-12-01T08:00:00Z", False),
+])
+def test_source_must_be_effective_at_the_decision(effective_at, legacy):
+    bindings, stores, _, did, _ = cut_over_world()
+    bindings[0]["effective_at"] = effective_at
+    report = run(bindings, stores)
+    if legacy:
+        assert_legacy_only(report, did)
+    else:
+        assert_failed(report, "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("market_start,market_end,covered", [
+    ("2026-12-02T15:00:00Z", "2026-12-02T20:00:00Z", True),
+    ("2026-12-02T15:00:00.000001Z", "2026-12-02T20:00:00Z", False),
+    ("2026-12-02T15:00:00Z", "2026-12-02T19:59:59.999999Z", False),
+])
+def test_adjacent_pauses_covering_the_whole_window_fail(market_start, market_end, covered):
+    bindings, stores, _, did, destination = cut_over_world()
+    for binding in (destination, bindings[-1]):
+        binding["metadata"]["operator_pause_window"].update(
+            paused_at=SOURCE_RETIRED, resumed_at="2026-12-02T15:00:00Z")
+    market_pause(destination, market_start, market_end)
+    report = run(bindings, stores)
+    if covered:
+        assert_failed(report, "paused_enqueued", did)
+    else:
+        assert report["waiting"] == ["release_pause_unproven:" + did]
+        assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []
 
 
 def add_sample(stores, records, did, bid, suffix):
