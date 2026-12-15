@@ -34,7 +34,7 @@ deployment:
 | --- | --- | --- | --- |
 | Pantheon Stage 0 CI | `.github/workflows/stage-0-ci.yml` | PR, push, manual | changed target detection, baseline checks, focused verify, Docker build dry-run |
 | Pantheon Nonprod Deploy | `.github/workflows/nonprod-deploy.yml` | hourly paired dev dispatch or manual dev | exact FE/BFF admission, VM checkout-to-commit, compensated FE/BFF switch, health/CORS smoke |
-| Pantheon FE-BFF Integration Gate | `execute-plans:.github/workflows/pantheon-integration-gate.yml` | controller dispatch only for deployable artifacts; PR/push CI remains non-deploying | rebuild and smoke the exact FE SHA against the exact hosted BFF SHA |
+| Pantheon FE-BFF Integration Gate | `execute-plans:.github/workflows/pantheon-integration-gate.yml` | PR, push, controller dispatch | dev pushes publish a frontend candidate for 14 days. Dispatch builds the exact pair as a fallback. Neither path switches the frontend. |
 | Pantheon Dev FE Deploy | `execute-plans:.github/workflows/pantheon-dev-fe-deploy.yml` | controller dispatch only | authenticate the exact gate artifact, probe the candidate, then atomically switch the hosted FE |
 | Dev Taiwan Market Daily Refresh | `.github/workflows/dev-tw-market-refresh.yml` | daily `0 7 * * 1-5` (15:00 Asia/Taipei) or manual dispatch | execute bounded TWSE/TPEx market snapshot refresh on dev VM via `deploy_nonprod_vm.sh --refresh-only` |
 
@@ -409,24 +409,35 @@ The accepted release transaction is ordered:
    baseline.
 3. Deploy the exact BFF candidate under the shared environment lease and pass
    BFF health/version/CORS and existing governed smokes.
-4. Release that lease, then use
-   `scripts/cross_repo_release_controller.py` to dispatch the exact
-   execute-plans integration gate.
-5. The gate builds `VITE_BFF_MODE=live`, `VITE_BFF_FALLBACK=strict`, with real
-   and stub writes disabled, and smokes the candidate against the exact hosted
-   BFF before it uploads a deployable artifact.
-6. The controller dispatches `pantheon-dev-fe-deploy.yml`; that workflow
-   authenticates the ledger-bound artifact, probes it before changing the live
-   symlink, and performs its own atomic FE rollback on failure.
-7. If either frontend workflow rejects the candidate, Pantheon reacquires the
-   shared lease, restores the recorded BFF SHA, verifies `/bff/version`, and
-   verifies the hosted FE `deployment.json` is back at the recorded frontend
-   SHA. The run remains failed, but uploads
-   `pantheon.cross-repo-release-compensation.v1` proof.
+4. After checking the served BFF and predecessor manifest,
+   `scripts/cross_repo_release_controller.py` verifies the Pantheon dev
+   workflow dispatch named `Dev release <backend SHA> + <frontend SHA>`.
+   For `read-only` and `operator-live`, it looks up the newest execute-plans
+   dev push integration gate for the exact frontend SHA. Only a completed,
+   successful run qualifies. A newer failure rules out an older success.
+5. Starting with the latest attempt, find the most recent attempt that ran
+   `integration-gate`. That job must have succeeded and have exactly one
+   unexpired `pantheon-fe-frontend-candidate-<frontend SHA>-attempt-<n>`
+   with a valid ID, SHA-256 digest and more than the deploy timeout left
+   (default 5,400 seconds). Missing, ambiguous or incomplete results, lookup
+   errors, ineligible controllers and other profiles or environments use the
+   existing `Release candidate <id>` dispatch and its exact-pair artifact.
+6. Dispatch `pantheon-dev-fe-deploy.yml` once with the selected gate run ID.
+   The workflow authenticates the artifact and binds it to the admitted pair.
+   Even an unchanged frontend must switch so `deployment.json` records the
+   new `bffCommit`. The controller rereads the served FE, BFF and pair ID.
+   A failed switch never triggers a second gate selection.
+7. The existing failure policy applies to both sources. A failed gate or
+   pre-switch deploy can leave a healthy backend deployed and unaccepted
+   only when the unchanged frontend passes the compatibility and identity
+   checks. Other rejections follow the existing compensation path.
 
-There is no deployment trigger on an ordinary fix push, PR merge, dev push, or
-publish cut. Multiple repairs compose on `dev`; one explicit controller run
-admits and switches one pair.
+In `release-controller-accepted.json`, `integration_gate` retains `run_id`,
+`url` and `conclusion`. For `source=push`, `artifact_name` and
+`artifact_expires_at` identify the reused candidate. For `source=dispatch`,
+those fields are null and `fallback_reason` explains the decision. The
+controller also logs the reason before dispatch in case the fallback fails.
+The post-deploy acceptance verdict is separate from this controller receipt.
 
 Historical pre-controller verified dev root deploy, 2026-06-11:
 
