@@ -4603,6 +4603,13 @@ def test_build_cache_cap_compares_exact_bytes_with_binary_cap(
         {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1}, "BuildCache": []}'},
         {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1}, "BuildCache": [{"Size": 6}]}'},
         {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "Items": [{"Size": "5"}]}}'},
+        # Duplicate keys, and records without an explicit Size (never omitted by Docker).
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1, "TotalSize": 20000000000, "TotalSize": 1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 1, "Items": [{"Size": 20000000000, "Size": 1}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 2, "Items": [{"Size": 1}, {"size": 20000000000, "Shared": true}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 2}, "BuildCache": [{"Size": 1}, {"Shared": true}]}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1, "Items": [{}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1}, "BuildCache": [{"Size": 1}]}'},
         {"curl_exit": 22},
         {"docker_host": "tcp://10.0.0.2:2375"},
         {"buildx_builder": "some-container-builder"},
@@ -4626,9 +4633,14 @@ def test_build_cache_cap_stays_unverifiable_without_trusted_total(
 
 @pytest.mark.parametrize(
     "response",
-    ['{"BuildCacheUsage": {}, "BuildCache": []}', '{"BuildCacheUsage": {"Items": []}, "BuildCache": null}'],
+    [
+        '{"BuildCacheUsage": {}, "BuildCache": []}',
+        '{"BuildCacheUsage": {"Items": []}, "BuildCache": null}',
+        '{"BuildCacheUsage": {"TotalCount": 1, "Items": [{"Size": 0}]}, "BuildCache": [{"Size": 0}]}',
+        '{"BuildCacheUsage": {"TotalCount": 1}, "BuildCache": [{"Size": 0}]}',
+    ],
 )
-def test_build_cache_cap_accepts_empty_cache_with_empty_record_lists(tmp_path: Path, response: str) -> None:
+def test_build_cache_cap_accepts_zero_proven_by_empty_or_complete_records(tmp_path: Path, response: str) -> None:
     res, _ = _run_cache_cap(tmp_path, response=response)
     assert "status=done" in res.stdout and "before_bytes=0 after_bytes=0" in res.stdout
 

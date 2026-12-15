@@ -25,7 +25,7 @@
   "verification": {
     "reproduction": "Same stub (`docker system df` stalls, query answers), cap_dev_docker_builder_cache_after_build run twice with timeout=1: base script made 4 system df calls, all rc124, both builds not_done cache_size_unverifiable; new script made 0 system df calls and 4 queries, both builds status=done with numeric before/after.",
     "bash_n": "bash -n scripts/deploy_nonprod_vm.sh passed",
-    "deploy_vm_tests": "Review-round-2 candidate, scripts/test_deploy_nonprod_vm.py with provisioned dependencies, three bounded batches covering all 335 tests: -k 'build_cache or diagnostics_bound or docker_storage' 46 passed (28s); the other 289 split in two halves, 148 passed 2 skipped (156s) and 135 passed 4 skipped (259s); all exit 0. bash -n and git diff --check passed.",
+    "deploy_vm_tests": "Review-round-3 candidate, scripts/test_deploy_nonprod_vm.py with provisioned dependencies, three bounded batches covering all 343 tests: -k 'build_cache or diagnostics_bound or docker_storage' 54 passed (32s); the other 289 split in two halves, 148 passed 2 skipped (159s) and 135 passed 4 skipped (310s); all exit 0. bash -n and git diff --check passed.",
     "adjacent_tests": "telemetry_prune, management_ai_postgres_bootstrap, deploy bootstrap, env parity, source_ingest diagnostics, runtime state, compensation, release gate and measure_hosted_storage tests: 247 passed, 16 skipped, 8 failed.",
     "pre_existing_failures": "The same 8 test ids (3 bootstrap_contract, 3 env_parity, 2 source_ingest_deploy_diagnostics) fail on an export of the base SHA in the same venv."
   },
@@ -46,5 +46,11 @@
     "fix": "Each record list present in the same response (BuildCacheUsage.Items, BuildCache) must have TotalCount entries whose sizes, shared ones included, sum to TotalSize. Absent TotalSize is zero only when every usage value is zero or empty and BuildCache is empty. No added query or prune.",
     "regressions": "The three reviewer responses plus count, byte-sum, empty-list and size-type contradictions run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage (unknown, not_done cache_size_unverifiable, advisory failed). Empty responses with empty or null record lists stay done at 0 bytes.",
     "local_check": "Read-only on the development host (Docker 29.7.2, API v1.52): the response carries both BuildCache and Items (45 records, shared included) and the function still returned 7507044522. The hosted 29.1.3 response was not observed."
+  },
+  "review_round_3": {
+    "reviewed_head": "c3b9a3de659f5ca10cc2942e70b4c73ff3fc7a4f",
+    "findings": "Two false passes read as 1 byte: a duplicate TotalSize key (the last one won), and a record without Size counted as 0 beside a 20000000000-byte one. A legal zero (TotalSize omitted, TotalCount 1, record Size 0) read as unknown.",
+    "fix": "Duplicate JSON keys are rejected; every record in either list needs an explicit non-negative integer Size; an omitted TotalSize is zero when the cache is empty or a complete record list proves it. No added query or prune.",
+    "regressions": "Both reviewer responses, related duplicate / missing-Size cases and the two zero shapes run through cap_dev_docker_builder_cache_after_build. Against the c3b9a3de script, 6 of the new cases fail."
   }
 }
