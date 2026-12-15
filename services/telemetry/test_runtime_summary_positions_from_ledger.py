@@ -43,12 +43,11 @@ class Base(unittest.TestCase):
     def summary(self, runtime="rt"):
         return next(v for v in self.store._summaries.values() if v["runtime_id"] == runtime)
 
-    def recompute_state(self, runtime="rt"):
-        """Recompute keys of the 2330.TW position as the fill events leave them (quantity 6 after a sale)."""
+    def fill_labels(self, runtime="rt"):
+        """Labels and marks of the 2330.TW position as the fill events leave them (the quantities and the cost
+        of a position are the book's: telemetry keeps no second book of them)."""
         s = self.summary(runtime)
-        s["_positions_by_symbol"] = {"2330.TW": 6.0}
-        s["executed_trade_count"] = s["_cost_applied_fill_count"] = 1
-        s["_cost_by_symbol"] = {"2330.TW": {"average_price": 2000.0, "realized_pnl": 5.0, "costs": 1.0}}
+        s["executed_trade_count"] = 1
         s["_currency_by_symbol"] = {"2330.TW": "TWD"}
         s["_broker_by_symbol"] = {"2330.TW": "paper"}
         s["_decision_by_key"] = {"2330.TW": {"decision_id": "d-1", "reason_code": "entry"}}
@@ -57,9 +56,9 @@ class Base(unittest.TestCase):
 
 
 class RowsComeFromTheBook(Base):
-    def test_row_values_from_the_book_and_joins_from_the_recompute_keys_in_todays_order(self):
+    def test_row_values_from_the_book_and_joins_from_the_fill_labels_in_todays_order(self):
         self.send(facts(5))
-        self.recompute_state()
+        self.fill_labels()
         row = self.send(facts(6))["positions"][0]
         self.assertEqual([k for k in row if k in ROW_KEYS], ROW_KEYS)
         self.assertEqual((row["symbol"], row["instrument_id"], row["kind"], row["multiplier"]),
@@ -70,111 +69,99 @@ class RowsComeFromTheBook(Base):
                          ("d-1", "entry", "TWD", "paper"))
         self.assertEqual(row["mark_price"], 2150.0)
         self.assertEqual(row["market_value"], 21500.0)
-        self.assertEqual(row["unrealized_pnl"], 100.0)  # book average, not the recompute average
+        self.assertEqual(row["unrealized_pnl"], 100.0)  # the book average (2140), nothing else
         self.assertEqual(self.summary()["position_count"], 1)
 
-    def test_stock_future_row_keeps_multiplier_contract_month_and_recompute_margin(self):
+    def test_stock_future_row_keeps_multiplier_contract_month_and_fill_margin(self):
         fut = {**ROW_2330, "instrument_id": "ssf:QFF:202611", "kind": "stock_future", "contract": "QFF",
                "contract_month": "202611", "multiplier": 100.0, "quantity": -1.0, "average_entry_price": 2247.0,
                "costs": 12.0, "realized_pnl": 3.0}
         self.send(facts(5, rows=(fut,)))
         s = self.summary()
         s["_instrument_by_key"] = {"ssf:QFF:202611": {"margin_reserved": 41000.0}}
-        s["_positions_by_symbol"] = {"ssf:QFF:202611": -1.0}
         row = self.send(facts(6, rows=(fut,)))["positions"][0]
         self.assertEqual((row["instrument_id"], row["kind"], row["multiplier"], row["contract_month"],
                           row["margin_reserved"]), ("ssf:QFF:202611", "stock_future", 100.0, "202611", 41000.0))
         self.assertEqual((row["gross_realized_pnl"], row["realized_pnl"], row["costs"]), (3.0, -9.0, 12.0))
 
-    def test_closed_segment_account_shows_the_ledger_row_pnl_and_not_the_recompute(self):
+    def test_closed_segment_account_shows_the_ledger_row_pnl(self):
         row = {**ROW_2330, "instrument_id": "eq:2317", "symbol": "2317.TW", "costs": 10.0, "realized_pnl": 112.5}
         self.send(facts(5, rows=(row,)))
         s = self.summary()
-        s["_positions_by_symbol"] = {"2317.TW": 10.0}
-        s["_cost_by_symbol"] = {"2317.TW": {"average_price": 2140.0, "realized_pnl": -531.0, "costs": 10.0}}
         s["_instrument_by_key"] = {"2317.TW": {"symbol": "2317.TW", "instrument_id": "eq:2317", "kind": "cash_share"}}
         out = self.send(facts(6, rows=(row,)))["positions"][0]
         self.assertEqual((out["gross_realized_pnl"], out["realized_pnl"]), (112.5, 102.5))
-        self.assertEqual(self.summary()["_cost_by_symbol"]["2317.TW"]["realized_pnl"], -531.0)  # recompute stays
+        self.assertEqual(self.summary()["ledger_book"]["account_facts"]["positions"][0]["realized_pnl"], 112.5)
 
 
 class ClosedSegmentReplay(unittest.TestCase):
-    def test_recovered_closed_segment_account_row_pnl_is_the_ledger_row_and_not_the_recompute(self):
+    def test_closed_segment_account_row_pnl_is_the_ledger_row_the_runtime_rebuilt(self):
+        """The runtime rebuilds the hosted closed-segment account from its verified history and publishes the
+        book; telemetry serves exactly those rows (gross realized pnl of the row, costs separate)."""
+        import tempfile
+        from pathlib import Path
         from unittest.mock import Mock
+        from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
         from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
         from services.telemetry.ingest_svc import CanonicalFillHistoryReader
 
         case = PaperAccountCarryTest.hosted_closed_segment_fixtures()["rt-ad81501b"]
         bindings = case["bindings"]
-        rows = list(case["fills"]) + [case["snapshot"]]
-        owner = Mock()
-        owner.get_binding.side_effect = lambda bid: next(x for x in bindings if x["binding_id"] == bid)
-        owner.list_by_pool.side_effect = lambda _pool: bindings
         source = Mock()
-        source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": rows}
+        source.paper_account_snapshot.side_effect = lambda *_: {
+            "complete": True, "events": list(case["fills"]) + [case["snapshot"]]}
+        history = CanonicalFillHistoryReader(None, source).complete_paper_account_history(bindings[-1], bindings)
+        self.assertTrue(history["complete"], history)
+        with tempfile.TemporaryDirectory() as directory:
+            algo = PaperExecutionAlgorithm(state_path=str(Path(directory) / "ledger.json"))
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history=history),
+                            algo.performance_ledger())
+            book = algo.published_ledger_book()
+        self.assertEqual({r["symbol"]: r["quantity"] for r in book["positions"]}, case["expected_holdings"])
+        self.assertAlmostEqual(book["realized_pnl"], case["expected_realized_pnl"], places=6)
         store = RuntimeSummaryProjectionStore()
-        store.set_paper_account_history_source(owner, CanonicalFillHistoryReader(None, source))
         active = bindings[-1]
         base = {"tenant_id": "tenant-dev", "runtime_id": "rt-ad81501b", "binding_id": active["binding_id"],
                 "capital_pool_id": active["capital_pool_id"], "deployment_stage": "paper"}
-        recovered = store.project_event({**base, "event_id": "hb-recover", "event_type": "heartbeat",
-                                         "created_at": "2026-12-03T08:00:00Z", "metrics": {"heartbeat": 1},
-                                         "metadata": {}})
-        recompute = recovered["_cost_by_symbol"]
-        self.assertTrue(recompute)  # the real recompute ran on the verified closed segment
-        ledger_rows, expected = [], {}
-        for pos in recovered["positions"]:
-            symbol = pos["symbol"]
-            ledger_pnl = round(float(recompute[symbol]["realized_pnl"]) + 777.0, 6)  # the ledger differs
-            ledger_rows.append({**ROW_2330, "symbol": symbol, "instrument_id": pos.get("instrument_id") or f"eq:{symbol[:4]}",
-                                "quantity": pos["quantity"], "costs": 5.0, "realized_pnl": ledger_pnl})
-            expected[symbol] = (ledger_pnl, round(ledger_pnl - 5.0, 6))
-        self.assertTrue(ledger_rows)
-        book_facts = facts(7, rows=tuple(ledger_rows), binding_lineage=tuple(b["binding_id"] for b in bindings))
         out = store.project_event({**base, "event_id": "hb-book", "event_type": "runtime_state_snapshot",
                                    "created_at": "2026-12-03T08:01:00Z", "metrics": {"state_snapshot": 1},
-                                   "metadata": {"account_facts": book_facts}})
+                                   "metadata": {"account_facts": book}})
+        self.assertEqual(out["positions_source"], "ledger_book")
+        self.assertEqual(len(out["positions"]), len(book["positions"]))
+        by_symbol = {r["symbol"]: r for r in book["positions"]}
         for row in out["positions"]:
-            self.assertEqual((row["gross_realized_pnl"], row["realized_pnl"]), expected[row["symbol"]])
-            self.assertNotAlmostEqual(row["gross_realized_pnl"], recompute[row["symbol"]]["realized_pnl"], places=3)
-        self.assertEqual(out["_cost_by_symbol"], recompute)  # the recompute itself is unchanged
+            ledger_row = by_symbol[row["symbol"]]
+            self.assertEqual(row["quantity"], ledger_row["quantity"])
+            self.assertEqual(row["average_price"], round(ledger_row["average_entry_price"], 6))
+            self.assertEqual(row["gross_realized_pnl"], round(ledger_row["realized_pnl"], 6))
+            self.assertAlmostEqual(row["realized_pnl"], ledger_row["realized_pnl"] - ledger_row["costs"], places=5)
+        # the closed ancestor segment's pnl and costs live in the account totals, not in the open row
+        self.assertAlmostEqual(book["total_costs"], case["expected_total_costs"], places=6)
 
 
-class RecomputeStatesNoLongerWithholdACurrentBook(Base):
+class OnlyTheBookDecidesWhatIsServed(Base):
     def case(self, mutate, *, book=True):
         self.send(facts(5) if book else {"initial_cash": 1.0, "cash": 1.0, "fill_count": 1})
-        self.recompute_state()
+        self.fill_labels()
         mutate(self.summary())
         return self.send(facts(6) if book else {"initial_cash": 1.0, "cash": 1.0, "fill_count": 1})
 
-    def test_history_failure_corporate_action_order_error_and_fill_event_gap_each_leave_the_book(self):
-        mutations = {
-            "history": lambda s: s.update(_paper_account_recovery_error="paper_account_history_page_timeout",
-                                          _paper_account_recovery_error_class="TimeoutError"),
-            "other_history_code": lambda s: s.update(_paper_account_recovery_error="paper_account_history_deadline"),
-            "corporate_action": lambda s: s.update(_corporate_action_order_error="corporate_action_causal_order_mismatch"),
-            "fill_gap": lambda s: s.update(ledger_fill_count=3, executed_trade_count=1),
-        }
-        for name, mutate in mutations.items():
-            with self.subTest(name):
-                out = self.case(mutate)
-                self.assertEqual([r["quantity"] for r in out["positions"]], [10.0])
-                self.assertEqual(out["position_count"], 1)
-                for key in ("positions_status", "positions_unavailable_reason", "positions_unavailable_error_class"):
-                    self.assertNotIn(key, out)
+    def test_a_fill_event_gap_leaves_the_book(self):
+        out = self.case(lambda s: s.update(ledger_fill_count=3, executed_trade_count=1))
+        self.assertEqual([r["quantity"] for r in out["positions"]], [10.0])
+        self.assertEqual(out["position_count"], 1)
+        for key in ("positions_status", "positions_unavailable_reason", "positions_unavailable_error_class"):
+            self.assertNotIn(key, out)
 
-    def test_the_same_sequence_without_a_book_is_still_withheld(self):
-        for mutate in (lambda s: s.update(_paper_account_recovery_error="paper_account_history_page_timeout"),
-                       lambda s: s.update(_corporate_action_order_error="corporate_action_causal_order_mismatch")):
-            self.store = RuntimeSummaryProjectionStore(None)
-            out = self.case(mutate, book=False)
-            self.assertEqual(out["positions_status"], "unavailable")
-            self.assertEqual(out["positions"], [])
+    def test_the_same_sequence_without_a_book_serves_nothing_and_says_the_book_is_missing(self):
+        out = self.case(lambda s: s.update(ledger_fill_count=3, executed_trade_count=1), book=False)
+        self.assertEqual((out["positions_status"], out["positions"], out["position_count"],
+                          out["positions_unavailable_reason"]), ("unavailable", [], None, "ledger_book_missing"))
 
-    def test_recompute_keys_are_untouched(self):
+    def test_fill_labels_and_counters_are_untouched_by_a_book(self):
         self.send(facts(5))
-        self.recompute_state()
-        keys = ("_positions_by_symbol", "_cost_by_symbol", "_currency_by_symbol", "_broker_by_symbol",
+        self.fill_labels()
+        keys = ("_currency_by_symbol", "_broker_by_symbol",
                 "_decision_by_key", "_instrument_by_key", "_marks_by_symbol", "executed_trade_count")
         before = copy.deepcopy({k: self.summary()[k] for k in keys})
         self.send(facts(6))
@@ -204,10 +191,9 @@ class Unavailable(Base):
         served = self.store._apply_staleness(self.summary(), now=rs._parse_rfc3339("2026-12-06T01:00:00Z"))
         self.assertEqual(served["position_count"], 1)
 
-    def test_unavailable_book_keeps_its_lineage_and_a_failed_history_read_does_not_drop_it(self):
+    def test_unavailable_book_keeps_its_lineage(self):
         lineage = ("a", "b", "rb")
         self.send(facts(5, binding_lineage=lineage))
-        self.summary()["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         out = self.send(facts(6, rows=None, reason="paper_ledger_rows_unreadable", binding_lineage=lineage))
         self.assertEqual(out["positions_status"], "unavailable")
         self.assertEqual(out["paper_account_lineage_binding_ids"], list(lineage))
@@ -226,7 +212,7 @@ class Ownership(Base):
         self.send(facts(10))
         for binding in ("next", "last"):
             self.send(facts(11, binding_lineage=("rb", binding)), runtime=f"rt-{binding}", binding=binding)
-        for binding, source in (("next", "recompute"), ("last", "ledger_book")):
+        for binding, source in (("next", "ledger_book_unavailable"), ("last", "ledger_book")):
             self.send(facts(11, binding_lineage=None), runtime=f"rt-{binding}", binding=binding)
             for now in (None, rs._parse_rfc3339(at(50))):
                 summary = self.store.get("rt", now=now)
@@ -246,7 +232,8 @@ class Ownership(Base):
                     new["runtime_id"] = "rt-new"
                     for event in ((new, old) if reverse else (old, new)):
                         store.project_event(event)
-                    self.assertEqual(store.get("rt")["positions_source"], "recompute" if superseded else "ledger_book")
+                    self.assertEqual(store.get("rt")["positions_source"],
+                                     "ledger_book_unavailable" if superseded else "ledger_book")
                     self.assertEqual(store.get("rt-new")["positions_source"], "ledger_book")
 
     def test_book_kept_across_a_replacement_stays_in_use_without_a_new_book(self):
@@ -266,31 +253,24 @@ class Ownership(Base):
         self.assertEqual((out["binding_id"], out["position_count"], out.get("positions_status")), ("rb2", 1, None))
         self.assertEqual(out["paper_account_lineage_binding_ids"], ["rb", "rb2"])
 
-    def test_old_summary_with_a_superseded_book_keeps_todays_recompute_positions_and_lineage(self):
+    def test_old_summary_with_a_superseded_book_serves_nothing_in_both_arrival_orders(self):
         for order in ("old_first", "new_first"):
             self.store = RuntimeSummaryProjectionStore(None)
             self.n = 0
             new_rows = ({**ROW_2330, "quantity": 7.0},)
             if order == "old_first":
                 self.send(facts(5), runtime="rt-old")
-                self.recompute_state("rt-old")
-                self.summary("rt-old")["_paper_account_lineage"] = ["rb"]
-                self.summary("rt-old")["_paper_account"] = {"x": 1}
             self.send(facts(6, rows=new_rows, binding_lineage=("rb", "rb2")), runtime="rt-new", binding="rb2")
             if order == "new_first":
                 self.send(facts(5), runtime="rt-old")
             old, new = self.summary("rt-old"), self.summary("rt-new")
             self.assertEqual([r["quantity"] for r in new["positions"]], [7.0], order)
             self.assertEqual(new["paper_account_lineage_binding_ids"], ["rb", "rb2"])
-            if order == "old_first":  # rebuilt when the newer book is stored: today's recompute row
-                self.assertEqual([r["quantity"] for r in old["positions"]], [6.0])
-                self.assertNotIn("positions_status", old)
-            else:  # today's behaviour for a summary without a book: the fill_event_gap withhold
-                self.assertEqual(old["positions"], [])
-                self.assertTrue(old["positions_unavailable_reason"].startswith("fill_event_gap"))
+            # the old summary holds the book of the account the new one carries on: no old row, never flat
+            self.assertEqual((old["positions"], old["position_count"], old["positions_status"],
+                              old["positions_source"], old["positions_unavailable_reason"]),
+                             ([], None, "unavailable", "ledger_book_unavailable", "ledger_book_superseded"), order)
             self.assertNotEqual(old.get("paper_account_lineage_binding_ids"), ["rb", "rb2"])
-            if order == "old_first":
-                self.assertEqual(old["paper_account_lineage_binding_ids"], ["rb"])  # the recompute's own
 
     def test_other_tenant_and_other_account_do_not_supersede(self):
         self.send(facts(5), runtime="rt-old")
@@ -334,21 +314,22 @@ class PositionsSource(Base):
         out = self.send(facts(7, rows=None, reason="paper_ledger_rows_unreadable"))
         self.assertEqual(out["positions_source"], "ledger_book_unavailable")
 
-    def test_no_book_is_recompute_even_when_the_recompute_withholds(self):
-        self.send(self.LEGACY)
-        self.recompute_state()
-        self.assertEqual(self.send(self.LEGACY)["positions_source"], "recompute")
-        self.summary()["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
+    def test_no_book_is_unavailable_and_says_the_book_is_missing(self):
         out = self.send(self.LEGACY)
-        self.assertEqual((out["positions_status"], out["positions_source"]), ("unavailable", "recompute"))
+        self.fill_labels()
+        out = self.send(self.LEGACY)
+        self.assertEqual((out["positions_status"], out["positions_source"], out["positions_unavailable_reason"]),
+                         ("unavailable", "ledger_book_unavailable", "ledger_book_missing"))
 
-    def test_superseded_book_is_recompute(self):
+    def test_superseded_book_is_unavailable_with_its_own_reason(self):
         self.send(facts(5), runtime="rt-old")
         self.send(facts(6, binding_lineage=("rb", "rb2")), runtime="rt-new", binding="rb2")
-        self.assertEqual(self.summary("rt-old")["positions_source"], "recompute")
+        self.assertEqual(self.summary("rt-old")["positions_source"], "ledger_book_unavailable")
+        self.assertEqual(self.summary("rt-old")["positions_unavailable_reason"], "ledger_book_superseded")
         self.assertEqual(self.summary("rt-new")["positions_source"], "ledger_book")
         served = self.store._apply_staleness(self.summary("rt-old"), now=rs._parse_rfc3339("2026-12-04T02:00:00Z"))
-        self.assertEqual(served["positions_source"], "recompute")
+        self.assertEqual((served["positions_source"], served["positions_unavailable_reason"]),
+                         ("ledger_book_unavailable", "ledger_book_superseded"))
 
     def test_flat_summary_stored_before_this_key_gets_it_from_the_next_resent_book(self):
         self.send(facts(5, rows=()))
@@ -369,10 +350,9 @@ class PositionsSource(Base):
 
 
 class Lineage(Base):
-    def test_lineage_comes_from_the_book_and_a_failed_history_read_does_not_remove_it(self):
+    def test_lineage_comes_from_the_book(self):
         self.send(facts(5, binding_lineage=("a", "b", "rb")))
         self.assertEqual(self.summary()["paper_account_lineage_binding_ids"], ["a", "b", "rb"])
-        self.summary()["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         out = self.send(facts(6, binding_lineage=("a", "b", "rb")))
         self.assertEqual(out["paper_account_lineage_binding_ids"], ["a", "b", "rb"])
         out = self.send(facts(7, binding_lineage=None))
@@ -384,12 +364,13 @@ class Lineage(Base):
 
 
 class NoBook(Base):
-    def test_summary_without_a_book_is_exactly_as_today(self):
+    def test_summary_without_a_book_serves_no_position_not_even_the_fills_labels(self):
         legacy = {"initial_cash": 1.0, "cash": 1.0, "fill_count": 1}
         self.send(legacy)
-        self.recompute_state()
+        self.fill_labels()
         out = self.send(legacy)
-        self.assertEqual([(r["quantity"], r["average_price"]) for r in out["positions"]], [(6.0, 2000.0)])
+        self.assertEqual((out["positions"], out["position_count"], out["positions_status"],
+                          out["positions_unavailable_reason"]), ([], None, "unavailable", "ledger_book_missing"))
         self.assertNotIn("ledger_book", out)
         self.assertNotIn("paper_account_lineage_binding_ids", out)
 
@@ -397,7 +378,7 @@ class NoBook(Base):
 class ResendsAndReaders(Base):
     def test_sixty_resends_of_the_same_revision_change_nothing_but_the_heartbeat_keys(self):
         first = self.send(facts(5, binding_lineage=("a", "rb")))
-        self.recompute_state()
+        self.fill_labels()
         first = self.send(facts(5, binding_lineage=("a", "rb")))
         snap = copy.deepcopy({k: v for k, v in first.items() if k in SOURCED})
         positions_object = first["positions"]
@@ -414,11 +395,10 @@ class ResendsAndReaders(Base):
             k for k in out if k.endswith("_at") or k.endswith("_event_id")})
         self.assertEqual(out["ledger_book"]["revision"], 5)
 
-    def test_expression_inputs_read_the_book_quantities_after_a_history_read_failure(self):
+    def test_expression_inputs_read_the_book_quantities(self):
         from services.execution.lean_runtime.expression_inputs import _book_from_summary
         self.send(facts(5))
-        self.recompute_state()
-        self.summary()["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
+        self.fill_labels()
         out = self.send(facts(6))
         book = _book_from_summary(out)
         self.assertEqual([(p["underlying"], p["units"]) for p in book["positions"]], [("2330", 10)])

@@ -378,35 +378,34 @@ class TestMainRoutes(unittest.TestCase):
             viewer_routes - {'/api/telemetry/paper-accounts/<runtime_id>/history'},
             _VIEWER_ROUTES_BEFORE_PAPER_HISTORY)
 
-    def test_built_service_exposes_recovered_account_through_summary_gets(self):
+    def test_built_service_exposes_ledger_book_account_through_summary_gets(self):
         import tempfile
         from unittest.mock import Mock
-        from services.telemetry.test_runtime_summary_projection import TestPaperAccountSummaryCarry
-        case = TestPaperAccountSummaryCarry()
-        case.setUp()
-        for binding in case.bindings:
-            binding["tenant_id"] = _TENANT_ID
-        case.rows[0]["tenant_id"] = _TENANT_ID
-        event = case.heartbeat()
+        from services.telemetry.test_runtime_summary_ledger_book import ROW_2330, facts, heartbeat
+        source = Mock()
         env = {"TELEMETRY_BUFFER_BACKEND": "memory", "TELEMETRY_DB_DSN": "postgresql://unused/unused",
                "PANTHEON_RUNTIME_MANAGER_URL": "http://owner.test"}
+        row = dict(ROW_2330, quantity=6.0, average_entry_price=100.0, costs=1.0)
+        event = heartbeat(facts(7, cash=99399.0, rows=(row,), binding_lineage=("old", "new")),
+                          binding="new", at="2026-12-02T10:00:00Z")
+        event.update(tenant_id=_TENANT_ID, runtime_id="runtime-a", event_id="heartbeat-new")
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, dict(env, TELEMETRY_STORAGE_DIR=tmp)), \
                 patch.object(_main, "build_postgres_write_fn", return_value=None), \
-                patch.object(_main, "build_postgres_event_reader", return_value=(Mock(), case.source)), \
-                patch.object(_main, "_RuntimeBindingAdapter", return_value=case.owner):
+                patch.object(_main, "build_postgres_event_reader", return_value=(Mock(), source)), \
+                patch.object(_main, "_RuntimeBindingAdapter", return_value=Mock()):
             svc = _main._build_service()
             svc._runtime_summary_store.project_event(event)
-            calls = case.source.paper_account_snapshot.call_count
             with patch.object(_main, "_get_service", return_value=svc):
                 result = self.client.get("/api/telemetry/runtime-summaries/runtime-a")
                 self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json["positions_source"], "ledger_book")
                 self.assertEqual(result.json["executed_trade_count"], 1)
                 self.assertEqual(result.json["positions"][0]["quantity"], 6)
                 self.assertEqual(result.json["ledger_cash"], 99399)
                 rows = self.client.get("/api/telemetry/runtime-summaries").json["summaries"]
                 self.assertEqual(rows[0]["executed_trade_count"], 1)
-                self.assertEqual(case.source.paper_account_snapshot.call_count, calls)
-                self.assertEqual(calls, 1)  # GETs never cause recovery scans
+                self.assertEqual(rows[0]["positions"][0]["quantity"], 6)
+                source.paper_account_snapshot.assert_not_called()  # GETs never cause history reads
 
     @classmethod
     def tearDownClass(cls):
@@ -1181,7 +1180,7 @@ class TestMainRoutes(unittest.TestCase):
         self.assertEqual(proj["status"], "open")
         self.assertEqual(proj["instrument_id"], "SPY")
 
-    def test_startup_backfill_through_main_build_service_with_hosted_shaped_files(self):
+    def test_startup_serves_stored_ledger_book_and_never_rebuilds_from_episode_fills(self):
         import json
         import tempfile
         from pathlib import Path
@@ -1235,6 +1234,7 @@ class TestMainRoutes(unittest.TestCase):
                 "mark": 235.0,
                 "qty": -3.0,
                 "expected_avg": 240.166667,
+                "book_avg": 720.5 / 3.0,
                 "expected_unrealized": 15.5,
                 "expected_realized": -5.5,
             },
@@ -1273,7 +1273,26 @@ class TestMainRoutes(unittest.TestCase):
                 "_binding_latest_event_at": "2026-11-05T02:00:00Z",
                 "ledger_fill_count": len(case["fills"]),
                 "executed_trade_count": len(case["fills"]),
-                "_positions_by_symbol": {sym: case["qty"]},
+                "_currency_by_symbol": {sym: "TWD"},
+                "_broker_by_symbol": {sym: "tw-paper-sim"},
+                # State a previous release wrote: dropped on load, never read again.
+                "_positions_by_symbol": {sym: case["qty"] * 100.0},
+                "_cost_by_symbol": {sym: {"average_price": 1.0, "realized_pnl": 999.0, "costs": 0.0}},
+                "ledger_book": {
+                    "revision": 12, "event_time": "2026-11-05T02:00:00Z", "binding_id": b_id,
+                    "paper_account": None, "refusal": None,
+                    "account_facts": {
+                        "initial_cash": 1_000_000.0, "cash": 900_000.0, "fill_count": len(case["fills"]),
+                        "ledger_revision": 12, "realized_pnl": case["expected_realized"], "total_costs": 0.0,
+                        "binding_lineage": [b_id], "turnover_by_session": {"2026-11-05": 1.0},
+                        "positions": [{
+                            "instrument_id": f"eq:{base_sym}", "symbol": sym, "normalised_underlying": base_sym,
+                            "kind": "cash_share", "contract": None, "contract_month": None, "multiplier": 1.0,
+                            "quantity": case["qty"], "average_entry_price": case.get("book_avg", case["expected_avg"]), "costs": 0.0,
+                            "realized_pnl": case["expected_realized"], "status": "open",
+                            "opened_session": "2026-11-05", "last_fill_session": "2026-11-05"}],
+                    },
+                },
                 "_marks_by_symbol": {
                     sym: {
                         "as_of": "2026-11-04T00:00:00Z",
@@ -1339,6 +1358,8 @@ class TestMainRoutes(unittest.TestCase):
             "_binding_latest_event_at": "2026-11-05T05:30:00Z",
             "ledger_fill_count": 3,
             "executed_trade_count": 3,
+            "_currency_by_symbol": {"2330.TWSE": "TWD"},
+            "_broker_by_symbol": {"2330.TWSE": "tw-paper-sim"},
             "_positions_by_symbol": {"2330.TWSE": -2.0},
             "_marks_by_symbol": {
                 "2330.TWSE": {
@@ -1389,9 +1410,7 @@ class TestMainRoutes(unittest.TestCase):
             orig_svc = _main._svc
             try:
                 with patch.dict(os.environ, env_overrides):
-                    with self.assertLogs("services.telemetry.runtime_summary", level="WARNING") as cm:
-                        built_svc = _main._build_service()
-                    self.assertTrue(any("rt-gap-startup" in msg for msg in cm.output))
+                    built_svc = _main._build_service()
                     _main._svc = built_svc
 
                     for case in hosted_cases:
@@ -1400,7 +1419,10 @@ class TestMainRoutes(unittest.TestCase):
                         )
                         self.assertEqual(resp.status_code, 200)
                         body = resp.get_json()
+                        self.assertEqual(body["positions_source"], "ledger_book")
+                        self.assertEqual(body["executed_trade_count"], len(case["fills"]))
                         row = body["positions"][0]
+                        self.assertEqual(row["quantity"], case["qty"])
                         self.assertEqual(row["average_price"], case["expected_avg"])
                         self.assertEqual(row["unrealized_pnl"], case["expected_unrealized"])
                         self.assertEqual(row["realized_pnl"], case["expected_realized"])
@@ -1409,12 +1431,15 @@ class TestMainRoutes(unittest.TestCase):
 
                     gap_resp = self.client.get("/api/telemetry/runtime-summaries/rt-gap-startup")
                     self.assertEqual(gap_resp.status_code, 200)
-                    gap_row = gap_resp.get_json()["positions"][0]
-                    self.assertNotIn("average_price", gap_row)
-                    self.assertNotIn("realized_pnl", gap_row)
-                    self.assertNotIn("unrealized_pnl", gap_row)
-                    self.assertEqual(gap_row["currency"], "TWD")
-                    self.assertEqual(gap_row["broker_id"], "tw-paper-sim")
+                    gap = gap_resp.get_json()
+                    # No stored book: the episode fills are not folded into positions, cost or cash.
+                    self.assertEqual(gap["positions_source"], "ledger_book_unavailable")
+                    self.assertEqual(gap["positions_status"], "unavailable")
+                    self.assertEqual(gap["positions_unavailable_reason"], "ledger_book_missing")
+                    self.assertEqual(gap["positions"], [])
+                    self.assertIsNone(gap["position_count"])
+                    self.assertNotIn("ledger_cash", gap)
+                    self.assertEqual(gap["executed_trade_count"], 3)
 
                     # Second start changes nothing
                     after_first = summary_file.read_text(encoding="utf-8")
@@ -1492,7 +1517,6 @@ class TestTelemetryFuturesEpisodeStartupBackfill(unittest.TestCase):
             "last_event_at": "2026-11-10T07:01:46Z",
             "ledger_fill_count": 1,
             "executed_trade_count": 1,
-            "_positions_by_symbol": {self.INST: 2.0},
         }
         events_db = self._journey_events(
             self.JOURNEY, "2026-11-10T07:01:46Z",
@@ -1538,9 +1562,9 @@ class TestTelemetryFuturesEpisodeStartupBackfill(unittest.TestCase):
                 return_value=(lambda *a, **k: None, fake_binding_events),
             ):
                 _main._build_service()
-            # Two canonical binding-history reads: episode backfill, then the
-            # open-position cost backfill (CanonicalFillHistoryReader).
-            self.assertEqual(calls, [(self.BINDING, _TENANT_ID, 100)] * 2)
+            # One canonical binding-history read: the episode backfill. There is no open-position cost
+            # backfill any more: positions and cost come only from the runtime's published ledger book.
+            self.assertEqual(calls, [(self.BINDING, _TENANT_ID, 100)])
             stored = json.loads(ev_file.read_text(encoding="utf-8"))
             self.assertEqual(list(stored), [expected_ep])
             self.assertEqual(len(stored[expected_ep]), 5)

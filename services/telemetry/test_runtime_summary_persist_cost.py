@@ -129,8 +129,7 @@ def _build_real_shaped_4mb_summaries(
         item["last_lifecycle_identity"]["metadata"]["binding_id"] = binding_id
 
         marks_by_symbol: dict[str, dict[str, Any]] = {}
-        positions_by_symbol: dict[str, float] = {}
-        cost_by_symbol: dict[str, dict[str, Any]] = {}
+        book_rows: list[dict[str, Any]] = []
         currency_by_symbol: dict[str, str] = {}
         broker_by_symbol: dict[str, str] = {}
         positions_list: list[dict[str, Any]] = []
@@ -153,16 +152,16 @@ def _build_real_shaped_4mb_summaries(
                 for sid in base_mark["lineage"]["source_ids"]
             ]
             marks_by_symbol[sym] = mark_entry
-            positions_by_symbol[sym] = qty
             currency_by_symbol[sym] = "TWD"
             broker_by_symbol[sym] = "tw-paper-sim"
-            cost_by_symbol[sym] = {
-                "average_price": price - 10.0,
-                "costs": 3.5,
-                "costs_known": True,
-                "quantity": qty,
-                "realized_pnl": 12.0 * (sym_idx + 1),
-            }
+            # The row as the runtime publishes it in its ledger book (ledger_book_from_state).
+            book_rows.append({
+                "instrument_id": f"eq:{code}", "symbol": sym, "normalised_underlying": code,
+                "kind": "cash_share", "contract": None, "contract_month": None, "multiplier": 1.0,
+                "quantity": qty, "average_entry_price": price - 10.0, "costs": 3.5,
+                "realized_pnl": 12.0 * (sym_idx + 1) - 3.5, "status": "open",
+                "opened_session": "2026-10-26", "last_fill_session": "2026-10-26",
+            })
 
             pos_row = copy.deepcopy(base_pos)
             pos_row["symbol"] = sym
@@ -180,11 +179,18 @@ def _build_real_shaped_4mb_summaries(
             positions_list.append(pos_row)
 
         item["_marks_by_symbol"] = marks_by_symbol
-        item["_positions_by_symbol"] = positions_by_symbol
-        item["_cost_by_symbol"] = cost_by_symbol
+        item["ledger_book"] = {
+            "revision": 1_000 + idx, "event_time": "2026-10-27T01:56:10Z", "binding_id": binding_id,
+            "paper_account": None, "refusal": None,
+            "account_facts": {
+                "initial_cash": 10_000_000.0, "cash": 9_000_000.0, "fill_count": symbols_per_runtime,
+                "realized_pnl": 0.0, "total_costs": 3.5 * symbols_per_runtime, "positions": book_rows,
+                "binding_lineage": [binding_id], "turnover_by_session": {"2026-10-26": 1000.0},
+                "unavailable_reason": None,
+            },
+        }
         item["_currency_by_symbol"] = currency_by_symbol
         item["_broker_by_symbol"] = broker_by_symbol
-        item["_cost_applied_fill_count"] = symbols_per_runtime
         item["executed_trade_count"] = symbols_per_runtime
         item["ledger_fill_count"] = symbols_per_runtime
         item["total_trades"] = symbols_per_runtime

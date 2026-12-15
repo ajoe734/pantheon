@@ -2529,6 +2529,8 @@ class RuntimeSummaryProjectionStore:
                         ]
 
             _sync_ledger_cash_from_book(current)
+            # The public lineage is only known after the rebuild: trim the carried series by it.
+            _bound_account_series(current, event_at=event_boundary_at)
 
             if book_changed:
                 self._rebuild_superseded_books(summary_key, current)
@@ -3182,6 +3184,7 @@ class RuntimeSummaryProjectionStore:
             if _drop_retired_state(item) or item.get("positions_source") == "recompute":
                 retired_state_dropped = True
                 _rebuild_positions(item)
+                _sync_ledger_cash_from_book(item)
         if retired_state_dropped:
             self._dirty_since_full_persist = True
         for key, item in self._summaries.items():
