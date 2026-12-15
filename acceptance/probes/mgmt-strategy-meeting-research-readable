@@ -111,7 +111,8 @@ def _paper_results_failures(fetch, rows):
             if early:
                 failures.append(f"paper_results_equity_before_series_start:{sid}:{early[0]}")
             retained = equity.get("owner_retained_days")
-            counted = sum(int(equity.get(k) or 0) for k in ("excluded_row_count", "invalid_row_count")) + len(series)
+            # An undated owner row is in neither the series nor the exclusion count: it must fail here.
+            counted = int(equity.get("excluded_row_count") or 0) + len(series)
             if not isinstance(retained, int) or isinstance(retained, bool) or counted != retained:
                 failures.append(f"paper_results_equity_rows_differ_from_owner_retained_days:{sid}:{counted}!={retained}")
     return failures

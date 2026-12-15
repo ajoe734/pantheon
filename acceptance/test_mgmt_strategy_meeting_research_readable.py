@@ -281,6 +281,20 @@ def test_paper_results_rows_plus_excluded_must_equal_the_owner_retained_days():
     assert any(f.startswith("paper_results_equity_rows_differ_from_owner_retained_days") for f in failed), failed
 
 
+def test_paper_results_an_undated_owner_row_is_not_counted_and_fails_the_probe():
+    """Recorded 0050 rows with the last as_of null: rows + excluded (+ the invalid row) must not hide it."""
+    from services.control_plane.bff.strategies import paper_results as pr
+    history = _history_of(_ACCT["summary"])
+    history["pool_equity_history"][-1]["as_of"] = None
+    body = _paper_body()
+    body["data"]["equity"] = pr.project_equity(_ACCT["summary"], None, history)
+    equity = body["data"]["equity"]
+    assert equity["invalid_row_count"] == 1 and equity["owner_retained_days"] == 16
+    assert len(equity["series"]) + equity["excluded_row_count"] == 15
+    failed = probe.check(_paper_fetch(body))["failed"]
+    assert any(f.startswith("paper_results_equity_rows_differ_from_owner_retained_days") for f in failed), failed
+
+
 def test_paper_results_all_unvalued_equity_fails_but_empty_list_passes():
     body = _paper_body()
     body["data"]["equity"] = {"series": [{"session": "2026-12-10", "equity": None, "pnl": None,

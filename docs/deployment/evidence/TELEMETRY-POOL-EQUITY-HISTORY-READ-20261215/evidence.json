@@ -36,7 +36,7 @@
   "telemetry/test_pool_risk_snapshot.py": "41 passed (incl. 60 days from 2026-12-03, default identical, 400 cap, pool+placeholder rule, cold restart + heartbeat unchanged, unclipped source)",
   "telemetry/test_main_routes.py": "route include/unknown include 400/default identical/list unchanged",
   "bff/tests/test_strategy_paper_results.py": "60 rows start 2026-12-03; shortened list named incomplete; rows+excluded==retained; one extra owner read and none on detail/list; read failure typed",
-  "acceptance/test_mgmt_strategy_meeting_research_readable.py": "probe fails when rows + excluded_row_count (+invalid) != owner_retained_days; no new probe id"
+  "acceptance/test_mgmt_strategy_meeting_research_readable.py": "probe fails when len(series) + excluded_row_count != owner_retained_days (invalid_row_count is NOT added, so an undated owner row fails it; counter-example with the recorded 0050 last as_of null); no new probe id"
  },
  "changed_assertions": [
   {
@@ -62,5 +62,11 @@
  ],
  "known_limits": [
   "when the first fill predates 2026-12-03 series_start is the fixed boundary by design (prior task), so a shortened list is caught by history_incomplete_reason, not by series_start"
- ]
+ ],
+ "review_round_2": {
+  "probe": "invalid_row_count no longer counted; counter-example test with recorded 0050 last as_of null (15 + 0 != 16 fails)",
+  "single_read_binding": "detail.py applies select_binding_summary and capital_pool_id equality to the equity body; mismatch -> equity null, reason pool_equity_history_binding_mismatch, other sections kept; two tests (binding rollover, other pool)",
+  "ac5": "test_pool_risk_snapshot.py: cold rebuild from empty store with original events, and replay after old heartbeats removed; full unclipped rows and history compared",
+  "ac3": "test_strategy_paper_results.py: account whose first fill is 2026-12-03+: new read series_start 2026-12-03 with 60 rows, old read (20 rows) start moves"
+ }
 }

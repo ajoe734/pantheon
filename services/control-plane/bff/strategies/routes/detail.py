@@ -258,6 +258,16 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                             summary_error = "runtime_summary_not_current"
                 except Exception as exc:  # noqa: BLE001
                     summary_error = paper_results.owner_error_reason(exc)
+                if equity_history is not None and summary_error is None:
+                    # The equity body is a second read: the same binding join as the
+                    # list and the same account pool as the summary, or it is not used.
+                    try:
+                        same_binding = ctx.select_binding_summary(
+                            selection["binding"], [equity_history], snapshot_at) is not None
+                    except Exception:  # noqa: BLE001
+                        same_binding = False
+                    if not same_binding or equity_history.get("capital_pool_id") != summary.get("capital_pool_id"):
+                        equity_history, equity_error = None, "pool_equity_history_binding_mismatch"
                 facts = paper_results.ledger_facts(summary) if summary_error is None else None
                 refusal = paper_results.current_ledger_refusal(summary) if summary_error is None else None
                 currency = None

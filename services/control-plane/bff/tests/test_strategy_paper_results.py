@@ -110,7 +110,9 @@ class _EquityRead:
             return {"runtime_id": runtime_id}
         compact = [{"as_of": r.get("as_of"), "equity": r.get("equity"), "initial_cash": r.get("initial_cash")}
                    for r in copy.deepcopy(rows)]
-        return {"runtime_id": runtime_id, "pool_equity_history": compact,
+        identity = {k: summary.get(k) for k in ("tenant_id", "binding_id", "runtime_binding_id", "capital_pool_id",
+                                                "deployment_stage", "collected_at") if k in summary}
+        return {"runtime_id": runtime_id, **identity, "pool_equity_history": compact,
                 "pool_risk_snapshot_retained_days": self.retained.get(runtime_id, len(compact))}
 
 
@@ -828,6 +830,32 @@ def test_a_shortened_owner_list_is_named_incomplete_never_the_whole_history(monk
     assert body["data"]["status"] == "partial"
 
 
+def _account_started_on_2026_12_03() -> Dict[str, Any]:
+    """The 60-day account whose first fill is the recorded 0050 fill of 2026-12-03 (no earlier fill)."""
+    acct = _sixty_day_account()
+    acct["history"]["events"] = [e for e in acct["history"]["events"]
+                                 if str(e.get("created_at") or "") >= "2026-12-03"]
+    assert len(acct["history"]["events"]) == 1
+    return acct
+
+
+def test_account_started_on_2026_12_03_the_old_read_moves_the_start_and_the_new_read_keeps_it(monkeypatch) -> None:
+    accounts = {RT_0050: _account_started_on_2026_12_03()}
+    new_body = _get(_client(_Store(accounts), _History(accounts), monkeypatch), RT_0050).json()
+    new = new_body["data"]["equity"]
+    assert new["series_start"] == "2026-12-03" and len(new["series"]) == 60
+    assert new["series"][0]["session"] == "2026-12-03" and new["history_incomplete_reason"] is None
+    # The old read: the last 20 of the same 60 rows, the owner still saying 60 retained days.
+    old_accounts = copy.deepcopy(accounts)
+    old_accounts[RT_0050]["summary"]["pool_risk_snapshots"] = (
+        old_accounts[RT_0050]["summary"]["pool_risk_snapshots"][-20:])
+    old_body = _get(_client(_Store(old_accounts), _History(old_accounts), monkeypatch,
+                            equity_read=_EquityRead(old_accounts, retained={RT_0050: 60})), RT_0050).json()
+    old = old_body["data"]["equity"]
+    assert old["series_start"] != "2026-12-03" and old["series_start"] == old["series"][0]["session"]
+    assert len(old["series"]) == 20 and old["history_incomplete_reason"] == "equity_history_incomplete"
+
+
 def test_rows_plus_excluded_count_equal_the_owner_retained_days(env) -> None:
     client, _store, _history = env
     for rt, acct in ACCOUNTS.items():
@@ -858,3 +886,32 @@ def test_equity_history_read_failure_is_a_typed_unavailable_equity_not_an_empty_
     assert body["meta"]["surfaces"]["paper_equity_series"]["status"] == "unavailable"
     assert body["meta"]["surfaces"]["paper_equity_series"]["reason"]
     assert body["data"]["fills"]  # fills and costs still served
+
+
+def test_single_read_rollover_to_another_binding_marks_equity_unavailable(monkeypatch) -> None:
+    """The runtime swapped binding between the summary read and the equity read."""
+    class _Rolled(_EquityRead):
+        def __call__(self, runtime_id):
+            body = super().__call__(runtime_id)
+            body.update(binding_id="rb-rolled-over", runtime_binding_id="rb-rolled-over",
+                        capital_pool_id="pool-persona-paper-rolled")
+            return body
+    client = _client(_Store(ACCOUNTS), _History(ACCOUNTS), monkeypatch, equity_read=_Rolled(ACCOUNTS))
+    body = _get(client, RT_0050).json()
+    assert body["data"]["equity"] is None
+    assert body["meta"]["surfaces"]["paper_equity_series"] == {
+        "status": "unavailable", "source": "telemetry_runtime_summaries",
+        "reason": "pool_equity_history_binding_mismatch"}
+    assert body["data"]["fills"] and body["data"]["account"] and body["data"]["costs"]
+
+
+def test_single_read_with_another_account_pool_marks_equity_unavailable(monkeypatch) -> None:
+    class _OtherPool(_EquityRead):
+        def __call__(self, runtime_id):
+            body = super().__call__(runtime_id)
+            body["capital_pool_id"] = "pool-persona-paper-other"
+            return body
+    client = _client(_Store(ACCOUNTS), _History(ACCOUNTS), monkeypatch, equity_read=_OtherPool(ACCOUNTS))
+    body = _get(client, RT_0050).json()
+    assert body["data"]["equity"] is None
+    assert body["meta"]["surfaces"]["paper_equity_series"]["reason"] == "pool_equity_history_binding_mismatch"

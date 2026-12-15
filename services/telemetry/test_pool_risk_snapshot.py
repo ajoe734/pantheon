@@ -953,6 +953,55 @@ def test_history_is_the_same_after_a_cold_restart_and_after_heartbeat_placeholde
     assert restarted.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"] == before
 
 
+def _replay_events(days):
+    """The event stream of a paper account: a heartbeat each morning, the valuation, a heartbeat after it."""
+    events = []
+    for i, d in enumerate(days):
+        for tag, hour in (("am", "01"), ("pm", "07")):
+            beat = _event("heartbeat", created_at=f"{d.isoformat()}T{hour}:00:00Z")
+            beat.update(runtime_id="rt-paper-001", binding_id="rtb-paper-001", event_id=f"hb-{tag}-{d}")
+            events.append(beat)
+        events.insert(len(events) - 1, valuation(d, 100000.0 + i * 10))
+    return events
+
+
+def _all_rows(store):
+    return copy.deepcopy(prs.served_rows(next(iter(store._summaries.values()))))
+
+
+def test_history_rows_are_identical_after_a_cold_rebuild_from_the_original_events(tmp_path):
+    days = _weekdays(40)
+    events = _replay_events(days)
+    live = RuntimeSummaryProjectionStore(path=str(tmp_path / "live.json"))
+    for event in events:
+        live.project_event(event)
+    cold = RuntimeSummaryProjectionStore(path=str(tmp_path / "cold.json"))  # empty store
+    for event in events:
+        cold.project_event(event)
+    live_rows = _all_rows(live)
+    assert len(live_rows) == 40 and _all_rows(cold) == live_rows
+    assert (cold.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"]
+            == live.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"])
+    assert len(cold.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"]) == 40
+
+
+def test_history_rows_are_identical_when_the_old_heartbeats_were_cleaned_before_the_replay(tmp_path):
+    days = _weekdays(40)
+    events = _replay_events(days)
+    live = RuntimeSummaryProjectionStore(path=str(tmp_path / "live.json"))
+    for event in events:
+        live.project_event(event)
+    cutoff = f"{days[-5].isoformat()}T00:00:00Z"  # heartbeat retention removed everything older
+    kept = [e for e in events if e["event_type"] != "heartbeat" or e["created_at"] >= cutoff]
+    assert len(kept) < len(events)
+    cleaned = RuntimeSummaryProjectionStore(path=str(tmp_path / "cleaned.json"))
+    for event in kept:
+        cleaned.project_event(event)
+    assert _all_rows(cleaned) == _all_rows(live)
+    assert (cleaned.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"]
+            == live.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"])
+
+
 def test_history_read_is_taken_from_the_unclipped_rows_not_the_served_view(tmp_path):
     store = _history_store(tmp_path, 40)
     summary = next(iter(store._summaries.values()))
