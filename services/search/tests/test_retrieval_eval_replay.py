@@ -106,6 +106,7 @@ class _Index:
     def __init__(self, repository, *, leave_out=(), broken_mode=None):
         order = ["long", "short", "flagged"]
         objects = repository.list_knowledge_objects()
+        self.repository = repository
         self.objects = sorted(
             (o for o in objects if o.knowledge_object_id not in leave_out),
             key=lambda o: order.index(o.title) if o.title in order else len(order))
@@ -118,10 +119,16 @@ class _Index:
             raise RuntimeError("boom")
         ranker = {"full_text": "postgres-fts-v1", "semantic": "postgres-pgvector-v1",
                   "hybrid": "postgres-hybrid-rrf-v1"}[mode]
+        from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+
+        projected = {o.knowledge_object_id: _knowledge_object_to_retrieval_record(o, self.repository)
+                     for o in self.objects}
         return [
             SimpleNamespace(id=o.knowledge_object_id, ranker_version=ranker, score=0.5, component_scores={},
                             matched_terms=(), metadata={}, evidence_item_id=o.evidence_item_id,
-                            evidence_bundle_id=o.evidence_bundle_id)
+                            evidence_bundle_id=o.evidence_bundle_id,
+                            title=projected[o.knowledge_object_id].title,
+                            search_text=projected[o.knowledge_object_id].search_text)
             for o in self.objects if o.knowledge_object_id not in set(exclude_ids or ())
         ][:top_k]
 
@@ -482,6 +489,33 @@ def test_pg_index_row_naming_another_evidence_item_is_a_scope_mismatch(pg_corpus
 
     with psycopg.connect(pg_corpus.dsn) as conn:
         conn.execute("UPDATE search_retrieval_index SET evidence_item_id = 'evi-other-version' WHERE id = 'ko-long'")
+    row = _row(query="營收", tenant=pg_corpus.tenant)
+    ranked, refusals = _replay(
+        [row], {"q0": _context(row)}, pg_corpus.repository,
+        replay_rankings.ReplayReadOnlyBackend(pg_corpus.dsn))
+    assert ranked == {} and [r["reason"] for r in refusals] == ["candidate_scope_mismatch"]
+
+
+def test_pg_index_row_with_different_content_is_a_scope_mismatch(pg_corpus):
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+
+    ko = next(o for o in pg_corpus.repository.list_knowledge_objects() if o.knowledge_object_id == "ko-long")
+    record = _knowledge_object_to_retrieval_record(ko, pg_corpus.repository)
+    changed = record.__class__(**{**record.__dict__, "search_text": "different content",
+                                  "embedding": _FixedVectors().embed_documents(["different content"])[0]})
+    assert pg_corpus.backend.upsert_documents([changed]) == 1
+    row = _row(query="營收", tenant=pg_corpus.tenant)
+    ranked, refusals = _replay(
+        [row], {"q0": _context(row)}, pg_corpus.repository,
+        replay_rankings.ReplayReadOnlyBackend(pg_corpus.dsn))
+    assert ranked == {} and [r["reason"] for r in refusals] == ["candidate_scope_mismatch"]
+
+
+def test_pg_index_row_without_its_bundle_is_a_scope_mismatch(pg_corpus):
+    import psycopg
+
+    with psycopg.connect(pg_corpus.dsn) as conn:
+        conn.execute("UPDATE search_retrieval_index SET evidence_bundle_id = NULL WHERE id = 'ko-short'")
     row = _row(query="營收", tenant=pg_corpus.tenant)
     ranked, refusals = _replay(
         [row], {"q0": _context(row)}, pg_corpus.repository,

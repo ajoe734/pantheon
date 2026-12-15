@@ -199,15 +199,21 @@ def _authorized_scope(
     absent = set(authorized) - set(by_id)
     if absent:
         raise _Unreplayable("candidate_scope_mismatch", f"{len(absent)} authorized objects not eligible in the index")
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+
     source_events: dict[str, str] = {}
     differing = 0
     for object_id, knowledge_object in authorized.items():
         hit = by_id[object_id]
+        # The index must hold exactly what the indexing projection yields from the authorized
+        # document: same evidence item and bundle (no backfill), title and searchable text.
+        projected = _knowledge_object_to_retrieval_record(knowledge_object, repository)
         source = str(knowledge_object.metadata.get("source_event_id") or knowledge_object.evidence_item_id)
         indexed_source = str(hit.metadata.get("source_event_id") or hit.evidence_item_id or hit.id)
-        # The index and the repository must be the same document, not only share an object id.
-        if (hit.evidence_item_id != knowledge_object.evidence_item_id or indexed_source != source
-                or (hit.evidence_bundle_id or knowledge_object.evidence_bundle_id) != knowledge_object.evidence_bundle_id):
+        if (hit.evidence_item_id != projected.evidence_item_id
+                or hit.evidence_bundle_id != projected.evidence_bundle_id
+                or hit.title != projected.title or hit.search_text != projected.search_text
+                or indexed_source != source):
             differing += 1
         source_events[object_id] = source
     if differing:

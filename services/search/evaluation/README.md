@@ -127,7 +127,7 @@ Offline tests are wiring checks, not retrieval-quality or hosted evidence.
 
 `services/search/tests/test_retrieval_eval_replay.py` has two kinds of test.
 The offline ones use a stand-in for the PostgreSQL backend and check wiring and
-admission only. The three `test_pg_*` tests run the real lexical, dense, hybrid
+admission only. The seven `test_pg_*` tests run the real lexical, dense, hybrid
 and second-stage rankings, the read-only session and the CLI against a throwaway
 container of the image `docker-compose.yml` pins for `retrieval-postgres`
 (`PGVECTOR_IMAGE` in `test_index_one_active_row_per_page.py`). The container
