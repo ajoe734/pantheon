@@ -585,10 +585,10 @@
     },
     "codex2": {
       "delivery_mode": "codex",
-      "account": "codex1",
+      "account": "lupinchen",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex-lupin",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -703,10 +703,10 @@
     },
     "codex2-2": {
       "delivery_mode": "codex",
-      "account": "codex1",
+      "account": "lupinchen",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex-lupin",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -722,10 +722,10 @@
     },
     "codex2-3": {
       "delivery_mode": "codex",
-      "account": "codex1",
+      "account": "lupinchen",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex-lupin",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -741,10 +741,10 @@
     },
     "codex2-4": {
       "delivery_mode": "codex",
-      "account": "codex1",
+      "account": "lupinchen",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex-lupin",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -839,7 +839,7 @@
       "antigravity": 6,
       "antigravity2": 4,
       "codex1": 7,
-      "lupinchen": 1,
+      "lupinchen": 3,
       "copilot": 0
     },
     "max_concurrent_workers": 18,
