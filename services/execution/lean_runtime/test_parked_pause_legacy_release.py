@@ -1,0 +1,313 @@
+"""Enqueue markers written before dbe3117e1 carry no release time.
+
+That writer stored exactly decision_id, enqueued and released_to_binding_id.
+The probe may set such a row aside only when the destination binding's own
+retirement proves the release predates the release clock. It never dates a
+release from the target bar or the price observation.
+"""
+from copy import deepcopy
+
+import pytest
+
+from services.execution.lean_runtime.intraday_settlement import index_slot_id, parse_ts
+from services.execution.lean_runtime.test_paper_parked_operator_pause import (
+    NOW, load_probe, resume, world,
+)
+
+
+BEFORE = "2026-12-02T03:06:23Z"  # pause starts after the target open
+CHECK = parse_ts("2026-12-04T04:00:00Z")
+OLD_KEYS = {"decision_id", "enqueued", "released_to_binding_id"}
+# dbe3117e1 author time. The replay releases at NOW, inside this bound.
+CLOCK = "2026-12-02T23:11:46Z"
+SOURCE_RETIRED = "2026-12-02T10:00:00Z"
+RESUMED = "2026-12-02T09:00:00Z"
+
+
+def released_world(*, replacement=True):
+    """Run the real writer, then keep only the fields the old writer stored.
+
+    The operator pause is recorded as resumed before the source cutover, so it
+    cannot reach the release window unless a test adds another pause.
+    """
+    producer, stores, old, destination, pending = world(BEFORE, replacement=replacement)
+    bindings = [old, destination] if replacement else [old]
+    resume(destination)
+    # Replay the release before CLOCK so later cutovers can prove its era.
+    released_at = "2026-12-02T12:00:00Z"
+    destination["metadata"]["session_admission"]["resumed_at"] = released_at
+    destination["metadata"]["operator_pause_window"]["resumed_at"] = released_at
+    producer.tick(bindings, released_at)
+    destination["metadata"]["session_admission"]["resumed_at"] = RESUMED
+    destination["metadata"]["operator_pause_window"]["resumed_at"] = RESUMED
+    for binding in bindings:
+        if binding["binding_id"] not in stores:
+            stores[binding["binding_id"]] = type(stores[old["binding_id"]])()
+    records = stores[old["binding_id"]]._decision_records
+    did = pending["decision_id"]
+    marker = records[did + "#intraday-enqueued"]
+    records[did + "#intraday-enqueued"] = {key: marker[key] for key in OLD_KEYS}
+    return bindings, stores, records, did
+
+
+def retire_destination(bindings, at="2026-12-02T20:00:00Z"):
+    """Publish a later forward child so the destination has a closed lifetime."""
+    previous = bindings[-1]
+    latest = deepcopy(previous)
+    latest.update(binding_id="rb-next", effective_at=at, status="active")
+    # The successor keeps the operator history that puts the row in the sample.
+    latest["metadata"] = {"replacement_kind": "forward",
+                          "replacement_parent_binding_id": previous["binding_id"],
+                          "operator_pause_window": deepcopy(previous["metadata"]["operator_pause_window"])}
+    latest.pop("retired_at", None)
+    latest.pop("replacement_binding_id", None)
+    previous.update(status="retired", retired_at=at, replacement_binding_id="rb-next")
+    bindings.append(latest)
+    return previous
+
+
+def run(bindings, stores, *, probe=None):
+    probe = probe or load_probe("paper-parked-operator-pause")
+    before = {bid: deepcopy(s._decision_records) for bid, s in stores.items()}
+    for binding in bindings:
+        if binding["binding_id"] not in stores:
+            stores[binding["binding_id"]] = type(next(iter(stores.values())))()
+            before[binding["binding_id"]] = {}
+    report = probe.check(bindings, stores.__getitem__, now=CHECK)
+    assert before == {bid: s._decision_records for bid, s in stores.items()}
+    return report
+
+
+def assert_legacy_only(report, did):
+    assert report == {"exit_code": 77, "decisions": [], "failures": [], "waiting": [],
+                      "legacy": ["pre_r2_release:" + did]}
+
+
+def assert_failed(report, code, did):
+    assert report["exit_code"] == 1
+    assert code + ":" + did in report["failures"]
+    assert report["legacy"] == []
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_old_marker_without_closed_destination_waits_for_a_release_clock(replacement):
+    bindings, stores, _, did = released_world(replacement=replacement)
+    report = run(bindings, stores)
+    assert report["failures"] == [] and report["legacy"] == []
+    assert report["waiting"] == ["release_time_missing:" + did]
+    assert report["exit_code"] == 77
+    assert [row["decision_id"] for row in report["decisions"]] == [did]
+
+
+@pytest.mark.parametrize("retired_at", ["2026-12-02T20:00:00Z", CLOCK])
+def test_destination_closed_by_the_clock_start_is_legacy_and_cannot_pass_alone(retired_at):
+    bindings, stores, _, did = released_world()
+    retire_destination(bindings, retired_at)
+    assert_legacy_only(run(bindings, stores), did)
+
+
+@pytest.mark.parametrize("retired_at", ["2026-12-02T23:11:46.000001Z", "2026-12-03T02:30:00Z"])
+def test_destination_closed_after_the_clock_start_proves_no_era(retired_at):
+    bindings, stores, _, did = released_world()
+    retire_destination(bindings, retired_at)
+    report = run(bindings, stores)
+    assert report["waiting"] == ["release_time_missing:" + did]
+    assert report["exit_code"] == 77 and report["legacy"] == []
+
+
+def test_old_self_release_is_undecided_when_a_pause_reaches_its_lifetime():
+    bindings, stores, _, did = released_world(replacement=False)
+    retire_destination(bindings)
+    report = run(bindings, stores)
+    assert report["waiting"] == ["release_pause_unproven:" + did]
+    assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []
+
+
+def test_price_observation_and_target_day_never_date_the_release():
+    bindings, stores, records, did = released_world()
+    settled = records[did + "#intraday-settlement"]
+    assert parse_ts(settled["fill"]["price_observed_at"]) < parse_ts(CLOCK)
+    assert run(bindings, stores)["waiting"] == ["release_time_missing:" + did]
+
+
+@pytest.mark.parametrize("extra", [
+    {"decision_origin": None}, {"released_at": None}, {"released_at": "bad"},
+])
+@pytest.mark.parametrize("closed", [False, True])
+def test_current_shape_missing_or_bad_release_time_still_fails(extra, closed):
+    bindings, stores, records, did = released_world()
+    if closed:
+        retire_destination(bindings)
+    records[did + "#intraday-enqueued"].update(extra)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("patch", [
+    {"released_to_binding_id": "another-binding"},
+    {"released_to_binding_id": None},
+    {"decision_id": "another-decision"},
+    {"enqueued": True},
+    {"enqueued": -1},
+])
+@pytest.mark.parametrize("closed", [False, True])
+def test_old_marker_identity_contradictions_fail(patch, closed):
+    bindings, stores, records, did = released_world()
+    if closed:
+        retire_destination(bindings)
+    records[did + "#intraday-enqueued"].update(patch)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def test_old_marker_pointing_back_at_the_retired_source_fails():
+    bindings, stores, records, did = released_world()
+    retire_destination(bindings)
+    records[did + "#intraday-enqueued"]["released_to_binding_id"] = bindings[0]["binding_id"]
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("record,field,value", [
+    ("#intraday-settlement", "binding_id", "another-binding"),
+    ("#intraday-settlement", "decision_id", "another-decision"),
+    ("#intraday-settlement", "replacement_binding_id", "another-binding"),
+    ("#intraday-settlement", "target_day", "2026-12-03"),
+    ("#intraday-settlement", "plan", {}),
+    ("#intraday-settlement", "decision_out", {}),
+    ("#intraday-settlement", "release_binding", {}),
+    ("#intraday-settlement", "target_open_before_retirement", False),
+    ("#intraday-settlement", "expired_at", "2026-12-02T12:00:00Z"),
+    ("#intraday-pending", "binding_id", "another-binding"),
+])
+def test_old_marker_needs_complete_ownership(record, field, value):
+    bindings, stores, records, did = released_world()
+    retire_destination(bindings)
+    records[did + record][field] = value
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("metadata", [
+    {}, {"replacement_kind": "rollback"}, {"replacement_parent_binding_id": "another-binding"},
+])
+def test_old_marker_needs_forward_lineage(metadata):
+    bindings, stores, _, did = released_world()
+    retire_destination(bindings)
+    edge = bindings[1]["metadata"]
+    if not metadata:
+        edge.pop("replacement_kind")
+    edge.update(metadata)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("price_observed_at", "2026-12-02T20:30:00Z"),  # after the destination closed
+    ("price_observed_at", "2026-12-02T00:00:00Z"),  # before the target open
+])
+def test_old_marker_contradictory_clocks_fail(field, value):
+    bindings, stores, records, did = released_world()
+    retire_destination(bindings)
+    records[did + "#intraday-settlement"]["fill"][field] = value
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def test_old_marker_still_needs_the_official_open():
+    bindings, stores, records, did = released_world()
+    retire_destination(bindings)
+    records[did + "#intraday-settlement"]["fill"]["bar_start"] = "2026-12-02T01:05:00Z"
+    assert_failed(run(bindings, stores), "official_open", did)
+
+
+def market_pause(destination, start, end):
+    destination["metadata"]["session_admission"] = {
+        "reason_code": "market_input_stale", "observed_at": start, "resumed_at": end,
+    }
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_old_marker_settlement_clock_inside_a_pause_fails(closed):
+    bindings, stores, records, did = released_world()
+    destination = retire_destination(bindings) if closed else bindings[-1]
+    market_pause(destination, "2026-12-02T12:30:00Z", "2026-12-02T13:00:00Z")
+    records[did + "#intraday-settlement"]["settled_at"] = "2026-12-02T12:30:00Z"
+    assert_failed(run(bindings, stores), "settled_while_paused", did)
+
+
+def test_old_marker_whose_whole_release_window_was_paused_fails():
+    bindings, stores, _, did = released_world()
+    destination = retire_destination(bindings)
+    # The release can only fall between the source cutover and this destination's end.
+    market_pause(destination, SOURCE_RETIRED, "2026-12-02T20:00:00Z")
+    assert_failed(run(bindings, stores), "paused_enqueued", did)
+
+
+@pytest.mark.parametrize("start,end", [
+    ("2026-12-02T09:00:00Z", "2026-12-02T10:00:00.000001Z"),  # touches the lower bound
+    ("2026-12-02T12:00:00Z", "2026-12-02T13:00:00Z"),  # inside the window
+    ("2026-12-02T19:59:59.999999Z", "2026-12-02T20:00:00Z"),  # touches the upper bound
+])
+def test_old_marker_with_a_partial_pause_stays_undecided(start, end):
+    bindings, stores, _, did = released_world()
+    destination = retire_destination(bindings)
+    market_pause(destination, start, end)
+    report = run(bindings, stores)
+    assert report["waiting"] == ["release_pause_unproven:" + did]
+    assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []
+
+
+@pytest.mark.parametrize("start,end", [
+    ("2026-12-02T09:00:00Z", SOURCE_RETIRED),
+    ("2026-12-02T20:00:00Z", "2026-12-02T21:00:00Z"),
+])
+def test_pause_outside_the_release_window_does_not_block_legacy(start, end):
+    bindings, stores, _, did = released_world()
+    destination = retire_destination(bindings)
+    market_pause(destination, start, end)
+    assert_legacy_only(run(bindings, stores), did)
+
+
+def add_sample(stores, records, did, bid, suffix):
+    """A second decision with its own identity on the same source queue."""
+    new_did = did + suffix
+    for name in ("#intraday-pending", "#intraday-settlement", "#intraday-enqueued"):
+        record = deepcopy(records[did + name])
+        record["decision_id"] = new_did
+        if "decision_out" in record:
+            record["decision_out"]["decision_id"] = new_did
+        records[new_did + name] = record
+    records[index_slot_id(bid, "2026-12-01", 1)] = {"decision_id": new_did}
+    return new_did
+
+
+@pytest.mark.parametrize("released_at,code", [
+    ("2026-12-02T12:00:00Z", 0), ("2026-12-02T14:00:00Z", 1),
+])
+def test_mixed_old_and_current_markers_keep_the_judgeable_sample(released_at, code):
+    bindings, stores, records, did = released_world()
+    destination = retire_destination(bindings)
+    market_pause(destination, "2026-12-02T14:00:00Z", "2026-12-02T15:00:00Z")
+    current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
+    marker = records[current + "#intraday-enqueued"]
+    marker.update(released_at=released_at, decision_origin={
+        "binding_id": bindings[0]["binding_id"],
+        "replacement_binding_id": destination["binding_id"],
+        "retired_at": bindings[0]["retired_at"],
+        "decision_time": records[current + "#intraday-pending"]["decision_out"]["timestamp"],
+    })
+    # The old row's window contains this pause, so it must remain undecided.
+    report = run(bindings, stores)
+    assert report["waiting"] == ["release_pause_unproven:" + did]
+    assert current in [row["decision_id"] for row in report["decisions"]]
+    assert report["failures"] == ([] if code == 0 else ["paused_enqueued:" + current])
+    assert report["exit_code"] == (77 if code == 0 else 1)
+    destination["metadata"]["session_admission"] = {"reason_code": None, "resumed_at": None}
+    market_pause(destination, "2026-12-02T20:00:00Z", "2026-12-02T21:00:00Z")
+    marker["released_at"] = "2026-12-02T12:00:00Z"
+    report = run(bindings, stores)
+    assert report["exit_code"] == 0
+    assert report["legacy"] == ["pre_r2_release:" + did]
+    assert [row["decision_id"] for row in report["decisions"]] == [current]
+
+
+def test_empty_sample_is_not_a_pass():
+    bindings, stores, records, _ = released_world()
+    records.clear()
+    assert run(bindings, stores) == {"exit_code": 77, "decisions": [], "failures": [],
+                                     "waiting": [], "legacy": []}

@@ -16,7 +16,12 @@ Scope rules: (1) on an operator-window chain (when not a paused successor),
 decisions whose decision_out timestamp is at or after the window's resumed_at
 are ordinary post-resume trading and are skipped; (2) a superseded_by_publication
 expiry without target_open_before_retirement goes in the separate legacy list
-only when its source and immediate cutover prove a pre-R2 event.
+only when its source and immediate cutover prove a pre-R2 event;
+(3) a settled row whose enqueue marker has the pre-dbe3117e1 three-field shape
+goes in the legacy list only when ownership is complete, the destination's own
+retirement proves the release predates the release clock and no recorded pause
+reaches the possible release window. Otherwise it waits or fails. The target
+day and price observation never date a release.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -115,7 +120,8 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
         if marker.get("released_to_binding_id") != dest_id or marker.get("decision_id") != pending["decision_id"]:
             raise ValueError("inconsistent release identity")
         origin = marker.get("decision_origin")
-        if dest_id != bid or origin:
+        # The old writer put the origin on the queued signal, never on its marker.
+        if (dest_id != bid and set(marker) != PRE_R2_MARKER_KEYS) or origin:
             if (not origin or origin.get("binding_id") != bid or origin.get("replacement_binding_id") != dest_id
                     or (dest_id != bid and parse_ts(origin["retired_at"]) != parse_ts(source["retired_at"]))
                     or parse_ts(origin["decision_time"]) != parse_ts(pending["decision_out"]["timestamp"])):
@@ -181,6 +187,70 @@ def _is_legacy_pre_r2_superseded(binding, by_id, did, pending, settled, marker, 
                        for b in (binding, replacement) for start, end in _pause_intervals(b, now))
     except (KeyError, TypeError, ValueError):
         return False
+
+
+# dbe3117e1 first wrote released_at on the enqueue marker. A release proven
+# earlier than that source commit cannot have come from the current writer.
+R2_RELEASE_CLOCK_START = parse_ts("2026-12-02T23:11:46Z")
+PRE_R2_MARKER_KEYS = {"decision_id", "enqueued", "released_to_binding_id"}
+
+
+def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target, intervals, now):
+    """Judge an old-shape marker without inventing its release time.
+
+    Returns "legacy", a waiting code or a failure code. Contradictory records raise.
+    """
+    bid = binding["binding_id"]
+    released_to = by_id[marker["released_to_binding_id"]]
+    closed = (parse_ts(released_to["retired_at"])
+              if released_to.get("status") == "retired" else None)
+    # A binding takes releases only while current, so its retirement is an
+    # exclusive upper bound written independently of the settlement records.
+    latest = min(now, closed - timedelta(microseconds=1)) if closed else now
+    out, plan, fill = pending["decision_out"], pending["plan"], settled["fill"]
+    if (type(marker["enqueued"]) is not int or marker["enqueued"] < 0
+            or any(record["decision_id"] != did or record["binding_id"] != bid
+                   for record in (pending, out, settled))
+            or settled["plan"] != plan or settled["decision_out"] != out
+            or settled.get("target_day", plan["target_day"]) != plan["target_day"]
+            or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()
+            or settled.get("expired_at")):
+        raise ValueError("incomplete ownership")
+    destination = _destination_at(binding, by_id, latest, None, settled, marker, pending)
+    # Lower bounds come from binding records and a recorded settlement clock only.
+    lower = [parse_ts(destination["effective_at"])] if destination.get("effective_at") else []
+    step = binding
+    while step is not destination:
+        child = by_id[step["replacement_binding_id"]]
+        metadata = child.get("metadata") or {}
+        if (metadata.get("replacement_kind") != "forward"
+                or metadata.get("replacement_parent_binding_id") != step["binding_id"]):
+            raise ValueError("unproven forward lineage")
+        step = child
+    if destination is not binding:
+        lower.append(parse_ts(binding["retired_at"]))
+    observed = parse_ts(fill["price_observed_at"])
+    settled_at = parse_ts(settled["settled_at"]) if "settled_at" in settled else None
+    if (not parse_ts(out["timestamp"]) <= latest or not target <= observed <= latest
+            or (settled_at and not observed <= settled_at <= latest)):
+        raise ValueError("inconsistent release clocks")
+    if destination is not released_to:
+        raise ValueError("inconsistent release destination")
+    intervals = [*intervals, *_pause_intervals(destination, now)]
+    if settled_at:
+        lower.append(settled_at)
+        if any(start <= settled_at and (not end or settled_at < end) for start, end in intervals):
+            return "settled_while_paused"
+    earliest = max(lower) if lower else None
+    if earliest and any(start <= earliest and (not end or latest < end) for start, end in intervals):
+        return "paused_enqueued"
+    if parse_ts(fill["bar_start"]) != target or observed > parse_ts(plan["expires_at"]):
+        return "official_open"
+    if not closed or closed > R2_RELEASE_CLOCK_START:
+        return "release_time_missing"
+    if any(start <= latest and (not end or not earliest or earliest < end) for start, end in intervals):
+        return "release_pause_unproven"
+    return "legacy"
 
 
 def check(bindings, store_for, *, now):
@@ -291,6 +361,21 @@ def check(bindings, store_for, *, now):
                     waiting.append("release_pending:" + did)
                     if "settled_at" not in settled:
                         continue
+            if (marker is not None and settled.get("status") == "settled"
+                    and set(marker) == PRE_R2_MARKER_KEYS):
+                try:
+                    verdict = _judge_pre_r2_release(
+                        binding, by_id, did, pending, settled, marker, target, intervals, now)
+                except (KeyError, TypeError, ValueError):
+                    verdict = "invalid_outcome_evidence"
+                if verdict == "legacy":
+                    rows.pop()
+                    legacy.append("pre_r2_release:" + did)
+                elif verdict in {"release_time_missing", "release_pause_unproven"}:
+                    waiting.append(verdict + ":" + did)
+                else:
+                    failures.append(verdict + ":" + did)
+                continue
             try:
                 terminal, released = _outcome_times(settled, marker, target, now)
                 if pending["decision_id"] != did or pending["binding_id"] != bid or parse_ts(decided_at) > terminal:
