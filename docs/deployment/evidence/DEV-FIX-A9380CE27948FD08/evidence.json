@@ -1,0 +1,61 @@
+{
+  "task_id": "DEV-FIX-A9380CE27948FD08",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "problem_register": "RC4 WP4.3, Development tooling",
+  "base_sha": "5b593f27ce2e140874e12f4acc128b0cbc8a4039",
+  "previous_ci": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/49487488053",
+    "head": "ea72f2d6af224fe9beba0589a171aa797127ba0e",
+    "conclusion": "failure",
+    "cancelled_jobs": [152379877175, 152379877198, 152379877191, 152379877233],
+    "diagnosis": "Postgres, heavy installs and both sweep shards ended at 09:22:09 UTC on 2026-12-15. Each check annotation reported an internal GitHub Actions error. These jobs require fresh CI."
+  },
+  "scope": "Offline tests for shared account admission following #8934 and #8935. No runtime, provider configuration, credentials or hosted state changed.",
+  "handoff": {
+    "original_task": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+    "resume_at": "The original task retains its candidate, delivery and hosted proof. Resume its own workflow at worker admission. These tests provide no hosted or login evidence."
+  },
+  "coverage": [
+    "Source configuration supplies the logical lane, physical slots and account cap. Exact admission blocks each slot immediately after its synthetic failure and again after a successful peer probe. A cached success and same-time worker progress leave both blocked. A fresh target probe restores admission on the expected endpoint and account below the cap.",
+    "At the cap the recovered target is blocked. During a terminal quota pause a fresh auth-only probe restores the sibling's endpoint health and all three exact dispatch requests remain blocked by the account.",
+    "Each probe test has a temporary status root restored by unittest cleanup. Native log removal is asserted before cleanup."
+  ],
+  "verification": {
+    "provision": "python3 scripts/dev/provision_python_distribution.py",
+    "runner": "set -e; sandbox=$(mktemp -d); trap 'rm -r -- \"$sandbox\"' EXIT; run_isolated_tests() { timeout 120 env -i PATH=\"$PATH\" HOME=\"$sandbox\" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider \"$@\"; };",
+    "batches": [
+      {
+        "revision": "a130a996d9cd4b42993d6e8b3214c2d06edb71f3",
+        "command": "run_isolated_tests --tb=line .orchestrator/test_provider_permissions.py .orchestrator/test_antigravity_error_observability.py",
+        "exit": 1,
+        "result": "14 failures with Missing config path for status_file (9 permissions, 5 observability), 145 passed, 45 subtests passed"
+      },
+      {
+        "revision": "candidate",
+        "command": "run_isolated_tests .orchestrator/test_provider_permissions.py .orchestrator/test_antigravity_error_observability.py -k '(antigravity_auth_probe or antigravity_probe_binds or antigravity_probe_timeout or AntigravityAuthProbeNativeLogBindingTests) and not skips_when_every_model_cools and not native_auth_lifecycle' -v",
+        "exit": 0,
+        "result": "14 passed (9 permissions, 5 observability)"
+      },
+      {
+        "revision": "candidate",
+        "command": "run_isolated_tests --tb=short .orchestrator/test_provider_permissions.py .orchestrator/test_antigravity_error_observability.py .orchestrator/test_shared_quota_config.py .orchestrator/rewrite/test_provider_health.py .orchestrator/rewrite/test_dispatch_admission.py .orchestrator/test_codex_worker_home_isolation.py",
+        "exit": 0,
+        "result": "234 passed, 107 subtests passed, no skips"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "RC4 WP4.3",
+      "summary": "An out-of-order live success can overwrite a newer auth failure. Reproduced in memory, arrival order in production has not been investigated.",
+      "reproduction": [
+        "Seed shared slots with healthy evidence at T-2s. At T call supervisor.record_delivery_health_failure with failure_kind=auth for one slot. Exact dispatch returns ENDPOINT_HEALTH_UNAVAILABLE.",
+        "Call supervisor.apply_delivery_health_observations for that same endpoint and account with source=live, ready=true and checked_at=T-1s, within the TTL. Re-evaluate with requested_endpoint_id set to that slot at T."
+      ],
+      "observed": "eligible=True, reason=None",
+      "expected": "An older success should not displace the newer failure.",
+      "disposition": "Refer observation ordering in rewrite/provider_health.py to the development tooling owner. No implementation change in this test-only task."
+    }
+  ]
+}

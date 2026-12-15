@@ -3,9 +3,9 @@
 
 The Pantheon nonprod workflow calls this controller only after the exact BFF
 candidate is live and healthy under the shared dev environment lease.  The
-controller dispatches the frontend integration gate for the immutable
-Pantheon/execute-plans ledger, waits for that exact run, then dispatches the
-atomic frontend switch.  Ordinary frontend pushes never call this path.
+controller selects the frontend's dev push artifact or dispatches the exact
+pair gate, then dispatches the atomic frontend switch. Ordinary frontend
+pushes never call this path.
 """
 
 from __future__ import annotations
@@ -723,6 +723,137 @@ class GitHubClient:
         return exact_sha(value, "execute-plans controller SHA")
 
 
+class PushUnavailable(Exception):
+    """A reason to use the existing dispatch gate before attempting a switch."""
+
+
+@dataclass(frozen=True)
+class PushCandidate:
+    run: dict[str, Any]
+    artifact_name: str
+    expires_at: str
+
+
+def _lookup(client: GitHubClient, path: str, stage: str) -> dict[str, Any]:
+    try:
+        result = client.request("GET", path)
+    except (ControllerError, OSError, http.client.HTTPException, ValueError) as exc:
+        # Keep response bodies out of release evidence.
+        cause = exc.__cause__ or exc
+        detail = f"HTTP {cause.code}" if isinstance(cause, urllib.error.HTTPError) else type(cause).__name__
+        raise PushUnavailable(f"{stage} lookup failed ({detail})") from exc
+    if not isinstance(result, dict):
+        raise PushUnavailable(f"invalid {stage} response")
+    return result
+
+
+def _complete_page(page: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    rows = page.get(key)
+    if (
+        not isinstance(rows, list)
+        or page.get("total_count") != len(rows)
+        or not all(isinstance(row, dict) for row in rows)
+    ):
+        raise PushUnavailable(f"incomplete or malformed {key} page")
+    return rows
+
+
+def _check_lookup_identity(run: dict[str, Any], repository: str, **fields: Any) -> None:
+    for key in ("repository", "head_repository"):
+        if key == "head_repository" and run.get(key) is None:
+            continue
+        repo = run.get(key)
+        if not isinstance(repo, dict) or str(repo.get("full_name")).lower() != repository:
+            raise PushUnavailable(f"{repository} run {key} mismatch")
+    for key, expected in fields.items():
+        actual = run.get(key)
+        if key == "path":
+            actual = str(actual).split("@", 1)[0]
+        if actual != expected:
+            if key in ("status", "conclusion"):
+                raise PushUnavailable(f"push run {run['id']} {key} is {actual}, expected {expected}")
+            raise PushUnavailable(f"{repository} run {key} mismatch (expected {expected})")
+
+
+def _producer_attempt(client: GitHubClient, run_path: str, latest: int) -> int:
+    # Match FE deploy admission. A downstream-only rerun increments run_attempt
+    # without rebuilding the candidate. Never skip a failed producer.
+    for attempt in range(latest, 0, -1):
+        page = _lookup(
+            client, f"{run_path}/attempts/{attempt}/jobs?per_page=100", f"attempt {attempt} jobs",
+        )
+        jobs = [job for job in _complete_page(page, "jobs") if job.get("name") == "integration-gate"]
+        if not jobs:
+            continue
+        if len(jobs) != 1 or jobs[0].get("status") != "completed" or jobs[0].get("conclusion") != "success":
+            raise PushUnavailable(f"attempt {attempt} lacks a unique successful integration-gate job")
+        return attempt
+    raise PushUnavailable("no integration-gate producer")
+
+
+def lookup_push_candidate(
+    client: GitHubClient, *, environment: str, candidate_profile: str,
+    controller_run_id: str, backend_sha: str, frontend_sha: str, deploy_timeout_seconds: int,
+) -> PushCandidate:
+    if environment != "dev":
+        raise PushUnavailable("non-dev environment")
+    if candidate_profile not in ("read-only", "operator-live"):
+        raise PushUnavailable("ineligible candidate profile")
+    root = _lookup(client, f"/repos/ajoe734/pantheon/actions/runs/{controller_run_id}", "controller")
+    _check_lookup_identity(
+        root, "ajoe734/pantheon", id=int(controller_run_id),
+        path=".github/workflows/nonprod-deploy.yml", head_branch="dev", event="workflow_dispatch",
+        name=f"Dev release {backend_sha} + {frontend_sha}",
+    )
+
+    # Query by SHA, never by conclusion. A red newest run rules out older greens.
+    actions = f"/repos/{FRONTEND_REPOSITORY}/actions"
+    query = urllib.parse.urlencode({
+        "branch": FRONTEND_BRANCH, "event": "push", "head_sha": frontend_sha, "per_page": 100,
+    })
+    page = _lookup(client, f"{actions}/workflows/{GATE_WORKFLOW}/runs?{query}", "push runs")
+    runs = _complete_page(page, "workflow_runs")
+    if not runs:
+        raise PushUnavailable("no dev push gate for frontend SHA")
+    if any(type(row.get("id")) is not int or row["id"] <= 0 for row in runs):
+        raise PushUnavailable("invalid push run id")
+    run = max(runs, key=lambda row: row["id"])
+    _check_lookup_identity(
+        run, FRONTEND_REPOSITORY, path=f".github/workflows/{GATE_WORKFLOW}", event="push",
+        head_branch=FRONTEND_BRANCH, head_sha=frontend_sha, status="completed", conclusion="success",
+    )
+    latest = run.get("run_attempt")
+    if type(latest) is not int or latest <= 0:
+        raise PushUnavailable("invalid push run attempt")
+    run_path = f"{actions}/runs/{run['id']}"
+    attempt = _producer_attempt(client, run_path, latest)
+    name = f"pantheon-fe-frontend-candidate-{frontend_sha}-attempt-{attempt}"
+    page = _lookup(client, f"{run_path}/artifacts?name={name}&per_page=100", "push artifact")
+    matches = [row for row in _complete_page(page, "artifacts") if row.get("name") == name]
+    if not matches:
+        raise PushUnavailable(f"missing {name}")
+    usable = [row for row in matches if row.get("expired") is False]
+    if not usable:
+        raise PushUnavailable(f"expired or unknown expiry for {name}")
+    if len(usable) != 1:
+        raise PushUnavailable(f"multiple unexpired artifacts for {name}")
+    artifact = usable[0]
+    if (
+        type(artifact.get("id")) is not int
+        or artifact["id"] <= 0
+        or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(artifact.get("digest")), re.I)
+    ):
+        raise PushUnavailable(f"invalid artifact id or digest for {name}")
+    expiry = artifact.get("expires_at")
+    try:
+        remaining = datetime.fromisoformat(expiry) - datetime.now(UTC)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise PushUnavailable(f"invalid expires_at for {name}") from exc
+    if remaining.total_seconds() <= deploy_timeout_seconds:
+        raise PushUnavailable(f"{name} expires at {expiry} within deploy timeout")
+    return PushCandidate(run, name, expiry)
+
+
 def validate_run(run: dict[str, Any], expected: ExpectedRun) -> int:
     run_id = run.get("id")
     if not isinstance(run_id, int) or run_id <= 0:
@@ -1002,10 +1133,26 @@ def coordinate_release(
         )
         state_machine.transition("IDENTITY_VERIFIED")
 
-        gate_title = f"Release candidate {release_candidate_id}"
-
+        fallback_reason = None
         try:
-            gate = dispatch_and_wait(
+            push = lookup_push_candidate(
+                client, environment=environment, candidate_profile=candidate_profile,
+                controller_run_id=controller_run_id, backend_sha=backend_sha,
+                frontend_sha=frontend_sha, deploy_timeout_seconds=deploy_timeout_seconds,
+            )
+        except PushUnavailable as exc:
+            push = None
+            fallback_reason = str(exc)
+            print(f"Dispatching integration gate: {fallback_reason}", file=sys.stderr)
+        else:
+            print(
+                f"Using push gate {push.run['id']} artifact {push.artifact_name} expires {push.expires_at}",
+                file=sys.stderr,
+            )
+
+        gate_title = f"Release candidate {release_candidate_id}"
+        try:
+            gate = push.run if push else dispatch_and_wait(
                 client,
                 expected=ExpectedRun(
                     workflow=GATE_WORKFLOW,
@@ -1054,10 +1201,9 @@ def coordinate_release(
             }
             gate = exc.run
         gate_run = gate
-        gate_run_id = str(validate_run(
-            gate,
-            ExpectedRun(GATE_WORKFLOW, gate_title, controller_sha, FRONTEND_BRANCH),
-        ))
+        if push is None:
+            validate_run(gate, ExpectedRun(GATE_WORKFLOW, gate_title, controller_sha, FRONTEND_BRANCH))
+        gate_run_id = str(gate["id"])
 
         if gate_failure is not None:
             # Deployed, not accepted: the served frontend is the accepted
@@ -1251,6 +1397,10 @@ def coordinate_release(
             "commit": frontend_sha,
         },
         "integration_gate": {
+            "source": "push" if push else "dispatch",
+            "artifact_name": push.artifact_name if push else None,
+            "artifact_expires_at": push.expires_at if push else None,
+            "fallback_reason": fallback_reason,
             "run_id": str(gate_run["id"]) if gate_run else None,
             "url": gate_run.get("html_url") if gate_run else None,
             "conclusion": gate_run.get("conclusion") if gate_run else None,
