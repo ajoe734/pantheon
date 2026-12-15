@@ -4,10 +4,10 @@
 
 ## 先看這兩件事
 
-第一件擋住大部分要等自然樣本的驗收；第二件已處理，等讀回確認。細節見 [05](05_EXECUTION_ORDER_AND_ACCEPTANCE.md)：
+第一件擋住大部分要等自然樣本的驗收；第二件的容量部分已處理，對帳仍卡住。細節見 [05](05_EXECUTION_ORDER_AND_ACCEPTANCE.md)：
 
 1. 三位交易 Persona 無法完成一天：池內沒有 active member，補池沒有候選，12/14 的日循環失敗。
-2. hosted 的資料磁碟曾低於 20 GiB 下限，1 分鐘 K 線收集因此停止。2026-12-15 09:25Z 已從 200 GB 擴到 250 GB，下一次收集與排程量測還沒有結果。
+2. hosted 的資料磁碟曾低於 20 GiB 下限，1 分鐘 K 線收集因此停止。2026-12-15 09:25Z 已從 200 GB 擴到 250 GB，10:31Z 的收集已收到資料，但三檔都在對帳時被隔離，見 L10。
 
 ## 怎麼使用
 
@@ -89,5 +89,5 @@
 
 - 程式碼基準：Pantheon `dev` `3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad`，並在 `ec258f0cd7` 重讀所引用的位置；execute-plans `dev` `ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b`。
 - 缺口由靜態閱讀、任務紀錄、GitHub Actions 的 run 與 artifact 確認。沒有登入 hosted 主機，也沒有執行 hosted 驗收。
-- 盤點背景：[2026-12-14 全系統盤點（PR #8890，未合併）](https://github.com/ajoe734/pantheon/blob/c8d2b94f162492b1788dd8447493bd883ae6f8bf/docs/04/PANTHEON_SYSTEM_WIDE_REAUDIT_2026-12-14.md)。本文件可以單獨閱讀，不依賴它合併。
+- 盤點背景：[2026-12-14 全系統盤點（PR #8890，已關閉、未合併）](https://github.com/ajoe734/pantheon/blob/c8d2b94f162492b1788dd8447493bd883ae6f8bf/docs/04/PANTHEON_SYSTEM_WIDE_REAUDIT_2026-12-14.md)。本文件可以單獨閱讀；仍有效的剩餘工作已收進各項目。
 - 本文件沒有派工，也沒有改動任何任務狀態。

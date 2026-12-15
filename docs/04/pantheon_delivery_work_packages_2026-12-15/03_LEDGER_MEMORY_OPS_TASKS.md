@@ -178,7 +178,7 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 
 **建議優先序：P0。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**既有任務續作：PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215（2026-12-15 08:37Z 由 `67fbd7af` 開單；review_approved）。驗收以該任務為準，本節只保留缺口的依據
+**處置：**既有任務續作：PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215（2026-12-15 08:37Z 由 `67fbd7af` 開單；#8955 於 12:20Z merged，`cb1fb5c4e3`）。剩下部署後的 hosted probe；驗收以該任務為準，本節只保留缺口的依據
 
 **登記簿：**RC4 WP4.4「the paper book is calculated twice」列；#8944 把這個殘項歸入 step 3b-2，兩張任務由 #8956 登記
 
@@ -202,7 +202,7 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 
 ### 已完成與仍缺內容
 
-`origin/dev` 仍是這個判定。較舊事實的防護只存在於 binding 切換等待路徑（`:3310-3313`），對應測試在 `test_runtime_summary_facts_without_recompute.py:725`。沒有 hosted 已發生錯帳的紀錄。
+以下是 #8955 合併前的判定，保留作為依據；程式修正已由 #8955 merged，尚缺 `acceptance/probes/paper-ledger-published-positions` 在部署後的 hosted dev 通過。較舊事實的防護只存在於 binding 切換等待路徑（`:3310-3313`），對應測試在 `test_runtime_summary_facts_without_recompute.py:725`。沒有 hosted 已發生錯帳的紀錄。
 
 ### 保留的正式流程
 
@@ -309,7 +309,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 ### 真正的前置條件
 
 - 3b-0 與 3b-1 已 hosted accepted（#8944）。
-- PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215（L03）。
+- PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215（L03；#8955 已 merged）。
 - BFF-STRATEGY-PAPER-RESULTS-20261215 與 TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215：同樣修改 `services/telemetry/main.py`，是同檔整合順序。
 - L02 的 Agora reader 不是刪除的前置：那三處不讀重算內部鍵。
 - 驗收 3 的樣本要等自然樣本前提成立。
@@ -352,7 +352,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 **建議優先序：P1。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**不開新單：原卡 PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 記明不要另開同目標的卡；剩下的「帶持倉的 binding 更換」要不要證、範圍多大，由 operator 決定
+**處置：**不開新單：原卡 PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 記明不要另開同目標的卡；剩下的「帶持倉的 binding 更換」要在 hosted 證明，但只等自然發生時收證（operator 2026-12-15 決定），不為此製造交易、持倉或池發布
 
 **登記簿：**RC2 binding-replacement 列「the paper account resets at every pool publish」（persona-loop owner `77b586b6`）；同秒成交的重放順序殘項在其後一列（#8945）；審查不收斂記在 RC4 WP4.5
 
@@ -369,7 +369,23 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 - 合併後的 probe 連續性模式需要 `--verify-replacement --before-snapshot … --before-state-root … --after-snapshot … --after-state-root …`，沒有輸入時 exit 77。repo 內沒有 workflow 或 script 產生 before snapshot；要證帶持倉的更換，得先有人在更換前取到 before。
 - `services/execution/lean_runtime/paper_runtime.py:7632` 以（`created_at`，`event_id`）排序重放成交。`created_at` 截到秒（`:808`、`:1046`），`event_id` 是隨機 uuid4（`:1047`）。同一秒內兩筆成交的 id 順序與入帳順序相反時，`ledger_fill_count` 檢查（`:7469`、`:7778`）會以 `paper_account_committed_fill_sequence_gap` 拒絕接手。#8916 的 evidence 以離線 fixture 重現；沒有任務，登記簿沒有這一列。
-- 帶持倉的更換樣本要等自然樣本前提成立。
+- 帶持倉的更換樣本要等自然樣本前提成立（三位 Persona 能完成一天並留有持倉，見 [05](05_EXECUTION_ORDER_AND_ACCEPTANCE.md)）。
+
+### 收證方式
+
+等待自然發生不會自己留下證據：更換前的快照錯過就補不回來，目前也沒有程式會產生它。由原卡 owner 以唯讀方式收：
+
+1. 交易日的日循環（10:00Z）開始前，先看三個交易帳戶是否有持倉。全部空倉就不用取樣。
+2. 有持倉時，在日循環開始前取 before：runtime-manager 完整 binding 目錄、telemetry 完整歷史（兩者組成 `--before-snapshot`）、`paper-performance` 目錄的唯讀副本，以及 BFF 的 trading-pulse、portfolio-book、portfolio-book/holdings 讀回。
+3. 當天沒有更換 binding，就丟棄這份 before，下一個符合條件的交易日重取。
+4. 有更換時，取同一組 after，以 `--verify-replacement` 執行 probe。probe 只有在 before 與 after 之間三個交易帳戶都換過 binding 時才可能 exit 0；沒換的帳戶回 `replacement_not_observed`。只更換部分帳戶時，用 `--runtime-id` 指定有換的帳戶，該帳戶的列可以是 `passed`，但整體仍是 exit 77（`incomplete_designated_runtime_sample`）。
+
+### 驗收
+
+- 至少一個帳戶在 `retired_at` 的持倉非空，而且繼任 binding 的 cash、holdings、累計成交數、已實現損益與成本和更換前相符。
+- probe 不要求持倉非空，空倉更換也可以通過；要另外確認該帳戶輸出的 `retired_holdings` 不是空的。空倉更換、離線 fixture 或 `ledger_invariants` 通過都不能代替這一條。
+- 自然更換可能一次只換一兩個帳戶，這時整體 exit 77 不是通過。該帳戶的 `passed` 列是否足以結案，由原卡 owner 依原卡 acceptance 判定並寫回原卡；不為此修改 probe。
+- 在取得這組證據前，原卡保持未 accepted；等待期間不擋其他項目。
 
 ### 固定版本來源
 
@@ -704,13 +720,15 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 可用空間在下降：12/14 的 KBar run 49269099977 因 `disk_budget_exhausted` 失敗時是 17,179,348,992 bytes，同日 19:12Z 是 12,362,997,760 bytes。
 
-空間在 2026-12-15 09:25Z 由擴碟恢復：operator 核准擴到 300 GB，因 Google 專案額度上限，實際由 200 GB 擴到 250 GB；`d10d818c` 回報檔案系統 242 GB、可用 62 GB。下一次排程量測與下一次 1m 收集都還沒有結果，所以這一列仍開著（登記簿更新在 #8960）。
+空間在 2026-12-15 09:25Z 由擴碟恢復：operator 核准擴到 300 GB，因 Google 專案額度上限，實際由 200 GB 擴到 250 GB；`d10d818c` 回報檔案系統 242 GB、可用 62 GB。擴碟後的 refresh run 49516413872（10:31Z）沒有再出現 `disk_budget_exhausted`。下一次 `dev-storage-budget` 排程量測還沒有結果。
+
+空間之外還有一個阻塞。行情資料 owner `cb4f6795` 回報：同一次 run 收到 0050、2317、2330 各 266 根 1m 資料，三檔都在對帳時被隔離，原因 `reconciliation_no_official_row`；它列出的三個原因修正之前，任何一天都過不了對帳。詳情登記在 #8971（open）的 1-minute KBar 列，修正要先由 operator 決定。
 
 擴碟只處理容量：13 項超限沒有因此減少，而且該專案的額度已用滿，再擴要先申請。原卡要求不刪資料、不擴容、不手動重跑；DEV-2 只修 cache 容量讀取，並註明不代表來源容量已恢復。
 
 ### 已完成與仍缺內容
 
-#8919 merged，量測器已在排程 run 執行並回報；容量已擴。仍缺：擴碟後的 `dev-storage-budget` 讀回，以及原卡的 1m provider 結果。
+#8919 merged，量測器已在排程 run 執行並回報；容量已擴。1m 資料已收到，但沒有一檔通過對帳。仍缺：擴碟後的 `dev-storage-budget` 讀回、對帳規則的修正決定，以及對帳通過的 1m 資料。
 
 ### 保留的正式流程
 
@@ -719,7 +737,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 ### 執行步驟
 
 1. 取下一次 `dev-storage-budget` 的結果，確認 source mount 已高於 floor。13 項超限由儲存 owner 另行處理：不改小 floor，不拿另一個檔案系統的空間補數字；刪除或再擴容需要 operator 決定。
-2. 容量達標且已到發布窗口後，沿原 1m connector 收 provider 結果，核對 scope、時段、coverage、去重與 receipt。
+2. 對帳規則由 operator 決定並修正後，沿原 1m connector 收 provider 結果，核對 scope、時段、coverage、去重、receipt 與對帳狀態。修正前重跑收集只會再得到隔離的資料。
 3. 回填量測器的 deployed／accepted 與原卡 provider 驗收兩個狀態。
 
 ### 真正的前置條件
