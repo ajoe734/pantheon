@@ -4595,6 +4595,14 @@ def test_build_cache_cap_compares_exact_bytes_with_binary_cap(
         {"response": '{"BuildCacheUsage": {"TotalSize": 5}}'},
         {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "Reclaimable": 6}}'},
         {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "ActiveCount": 2}}'},
+        # Record lists in the same response that contradict the totals.
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 1, "Items": [{"ID": "abc", "Size": 20000000000, "Shared": true}]}, "BuildCache": [{"ID": "abc", "Size": 20000000000, "Shared": true}]}'},
+        {"response": '{"BuildCacheUsage": {}, "BuildCache": [{"ID": "abc", "Size": 20000000000, "Shared": true}]}'},
+        {"response": '{"BuildCacheUsage": {"totalSize": 20000000000, "totalCount": 1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 2, "Items": [{"Size": 5}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1}, "BuildCache": []}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1}, "BuildCache": [{"Size": 6}]}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "Items": [{"Size": "5"}]}}'},
         {"curl_exit": 22},
         {"docker_host": "tcp://10.0.0.2:2375"},
         {"buildx_builder": "some-container-builder"},
@@ -4616,8 +4624,17 @@ def test_build_cache_cap_stays_unverifiable_without_trusted_total(
         assert "before_read (build-cache query) exited with status 65" in res.stdout
 
 
+@pytest.mark.parametrize(
+    "response",
+    ['{"BuildCacheUsage": {}, "BuildCache": []}', '{"BuildCacheUsage": {"Items": []}, "BuildCache": null}'],
+)
+def test_build_cache_cap_accepts_empty_cache_with_empty_record_lists(tmp_path: Path, response: str) -> None:
+    res, _ = _run_cache_cap(tmp_path, response=response)
+    assert "status=done" in res.stdout and "before_bytes=0 after_bytes=0" in res.stdout
+
+
 def test_build_cache_cap_reads_response_larger_than_argv_limit(tmp_path: Path) -> None:
-    items = [{"ID": str(i), "Size": 1, "Description": "x" * 200} for i in range(1000)]
+    items = [{"ID": str(i), "Size": 1, "Shared": i % 2 == 0, "Description": "x" * 200} for i in range(1000)]
     response = json.dumps({"BuildCache": items, "BuildCacheUsage": {"TotalSize": 1000, "TotalCount": 1000, "Items": items}})
     assert len(response) > 128 * 1024
     stub = tmp_path / "response.json"

@@ -8061,21 +8061,29 @@ dev_docker_builder_cache_bytes() {
   fi
   # On stdin: the response lists every record and can exceed the argv limit.
   # Docker omits zero fields, so an absent TotalSize is zero only for an empty cache.
-  # Mistyped, contradictory or beyond-int64 (Bash arithmetic) usage is unknown.
+  # Mistyped, contradictory or beyond-int64 (Bash arithmetic) usage is unknown, as
+  # are record lists in the same response that disagree with the totals.
   printf '%s' "${usage}" | python3 -c '
 import json, sys
 try:
-    u = json.load(sys.stdin)["BuildCacheUsage"]
+    r = json.load(sys.stdin)
+    u = r["BuildCacheUsage"]
     n = [u.get(k, 0) for k in ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")]
     size, count, active, reclaimable = n
-    items = u.get("Items", [])
+    details = [d for d in (u.get("Items"), r.get("BuildCache")) if d is not None]
     ok = (
         all(type(v) is int and 0 <= v < 2**63 for v in n)
-        and type(items) is list
         and reclaimable <= size
         and active <= count
-        and (count > 0 or (size == 0 and not items))
-        and ("TotalSize" in u or count == 0)
+        and (count > 0 or size == 0)
+        and ("TotalSize" in u or not (any(u.values()) or r.get("BuildCache")))
+        and all(
+            type(d) is list
+            and len(d) == count
+            and all(type(i) is dict and type(i.get("Size", 0)) is int and i.get("Size", 0) >= 0 for i in d)
+            and sum(i.get("Size", 0) for i in d) == size
+            for d in details
+        )
     )
     print(size if ok else "unknown")
 except Exception:
