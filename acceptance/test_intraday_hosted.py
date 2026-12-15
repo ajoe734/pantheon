@@ -1574,3 +1574,82 @@ def test_lineage_gap_with_different_keys_lists_each_file_and_key(root):
     miss = set(run(root)["missing"])
     assert {"c1/decision.json:metadata.market_input_lineage.ingest_run_ids",
             "c1/pending.json:decision_out:metadata.market_input_lineage.source_ids"} <= miss
+
+
+# ---- round 16: stored-original waivers, duplicate keys, per-file lineage gaps, producer and live contradictions
+def sessions_ok(report):
+    return report["verdict"] != "passed" or report["checks"]["chain:c1"]["status"] != "passed"
+
+
+@pytest.mark.parametrize("mutate", [lambda rows: rows[0].update(waived=True),
+                                    lambda rows: rows[0].update(replication_eligible=False)])
+def test_stored_shard_waiver_or_ineligibility_is_rejected(root, mutate):
+    resync_shard(root, T, mutate)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["exit_code"] == 1
+    assert reason(report)["status"] != "passed"
+
+
+def test_manifest_entry_waived_is_rejected(root):
+    manifest = root / "store" / "normalized" / "tw_price_1m" / T / "manifest.json"
+    value = json.loads(manifest.read_text())
+    value["symbols"][SYMBOL]["waived"] = True
+    write(manifest, value)
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["status"] != "passed"
+
+
+@pytest.mark.parametrize("field,value", [("row_count", 0), ("content_hash", "0" * 64)])
+def test_sidecar_count_and_content_hash_must_match_original(root, field, value):
+    sidecar = root / RECDIR / T / (SYMBOL + ".json")
+    rec = json.loads(sidecar.read_text())
+    rec[field] = value
+    write(sidecar, rec)
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["status"] != "passed"
+
+
+def test_duplicate_replay_key_in_minute_manifest_is_rejected(root):
+    manifest = root / "store" / "normalized" / "tw_price_1m" / T / "manifest.json"
+    manifest.write_text(manifest.read_text().replace("{", '{"replay": true, "replay": false,', 1))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["reason"] == "duplicate_key"
+
+
+def test_duplicate_key_in_shard_row_is_rejected(root):
+    import gzip
+    shard = root / "store" / "normalized" / "tw_price_1m" / T / (SYMBOL + ".jsonl.gz")
+    with gzip.open(shard, "rt") as handle:
+        lines = [x for x in handle if x.strip()]
+    lines[0] = lines[0].replace("{", '{"replay": true, "replay": false,', 1)
+    with gzip.open(shard, "wt") as handle:
+        handle.write("".join(lines))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["status"] != "passed"
+
+
+@pytest.mark.parametrize("name", ["pending.json", "settlement.json"])
+def test_single_file_lineage_gap_is_named_before_mismatch(root, name):
+    chain_edit(root, name, lambda v: v["decision_out"]["metadata"]["market_input_lineage"].pop("source_ids"))
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields"
+    stem = name.split(".")[0]
+    assert f"c1/{name}:decision_out:metadata.market_input_lineage.source_ids" in report["missing"] or any(
+        stem in m and "source_ids" in m for m in report["missing"])
+
+
+def test_source_worker_contradiction_is_rejected(root):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(source_worker="paper-signal-producer"))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(source_worker="different-producer"))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["reason"] == "identity_conflict"
+
+
+def test_live_observation_fill_price_is_rejected(root):
+    live = root / "live_intraday.json"
+    value = json.loads(live.read_text())
+    value["observation"]["fill"] = {"price": 101.5}
+    write(live, value)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["checks"]["live_intraday"]["status"] != "passed"

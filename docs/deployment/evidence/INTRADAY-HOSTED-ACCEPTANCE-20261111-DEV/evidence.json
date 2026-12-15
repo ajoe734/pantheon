@@ -135,5 +135,12 @@
     "round 15 (2): no_replay_marks now applies to deployment.json, version.json, mount.json and every raw source row before normalization (D and D+1)",
     "round 15 (3): lineage gaps (source_ids, connector_ids, content_refs, ingest_run_ids) are collected per file (decision.json and pending.json:decision_out) before any value comparison; tests assert full file and key names",
     "verification: 248 collected = 248 passed in four bounded foreground batches, offline isolated fixtures; no hosted evidence"
-  ]
+  ],
+  "review_round_16_fixes": {
+    "waiver_in_stored_original": "shard rows, manifest entry rejected when waived/replication_eligible=False before read_reconciled_rows overwrites the flags; sidecar row_count/content_hash/shard_sha256 compared to manifest entry and actual stored rows",
+    "duplicate_keys": "minute manifest, raw envelope/rows and shard rows parsed with a duplicate-key-rejecting loader",
+    "lineage_gaps": "native lineage gaps collected per file across decision.json, pending.json and settlement.json decision_out before any comparison",
+    "contradictory_sources": "source_worker must agree across decision and both decision_out; live_intraday.json rejects any fill/price evidence at any depth",
+    "verification": "259/259 acceptance tests passed in 6 bounded parallel batches (offline, no live connection)"
+  }
 }

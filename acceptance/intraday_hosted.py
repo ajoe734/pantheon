@@ -105,6 +105,28 @@ def read_json(path, label, native_truncated=False):
     return value
 
 
+def strict_loads(raw):
+    """json.loads that refuses a duplicate key anywhere: the native reader would silently keep the last one."""
+    def hook(items):
+        obj = dict(items)
+        need(len(items) == len(obj), "duplicate_key")
+        return obj
+    try:
+        return json.loads(raw, object_pairs_hook=hook)
+    except Unproven:
+        raise
+    except ValueError as exc:
+        raise Unproven("unreadable_native_original") from exc
+
+
+def read_gz_strict(path):
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            return [strict_loads(line) for line in handle if line.strip()]
+    except (OSError, EOFError) as exc:
+        raise Unproven("unreadable_native_original") from exc
+
+
 def ts(value):
     try:
         return parse_ts(value)
@@ -266,9 +288,10 @@ def read_original_record(store_root, day, symbol):
 
 def read_raw_envelope(path, label):
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
-            lines = [json.loads(line) for line in handle if line.strip()]
-    except (OSError, EOFError, ValueError) as exc:
+        lines = read_gz_strict(path)
+    except Unproven as exc:
+        if exc.code == "duplicate_key":
+            raise
         raise Unproven("unreadable_native_raw_source", label) from exc
     need(lines and isinstance(lines[0], dict) and isinstance(lines[0].get("_envelope"), dict), "raw_envelope_invalid")
     return lines[0]["_envelope"], lines[1:]
@@ -278,9 +301,20 @@ def shard_rows(store, symbol, day):
     """Stored minute rows; a corrupt shard or a row without its stamp is a structured, named gap."""
     label = f"normalized/tw_price_1m/{day}/{symbol}"
     try:
-        rows = store.read_rows(symbol, day)
+        if store.symbol_day_status(symbol, day) != "accepted":
+            rows = []
+        else:
+            shard = store.shard_path(symbol, day)
+            rows = read_gz_strict(shard) if shard.exists() else []
+    except Unproven as exc:
+        if exc.code == "duplicate_key":
+            raise
+        raise Unproven("unreadable_minute_shard", f"{label}:shard") from exc
     except (OSError, EOFError, ValueError, IntradayStoreError) as exc:
         raise Unproven("unreadable_minute_shard", f"{label}:shard") from exc
+    # the stored original itself must never carry a waiver or an ineligibility the reader would overwrite
+    for r in rows:
+        need(isinstance(r, dict) and not r.get("waived") and r.get("replication_eligible") is not False, "waived_not_evidence")
     gaps = [f"{label}:row[{i}].{k}" for i, r in enumerate(rows)
             for k in ("bar_start", "fetched_at") if not isinstance(r, dict) or r.get(k) in (None, "")]
     if gaps:
@@ -291,19 +325,25 @@ def shard_rows(store, symbol, day):
 def check_store_origin(store, symbol, day, fetched):
     """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
     label = f"normalized/tw_price_1m/{day}"
-    try:
-        manifest = store.read_manifest(day)
-    except IntradayStoreError as exc:
-        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json") from exc
-    if manifest is None:
+    mpath = store.manifest_path(day)
+    if not mpath.exists():
         raise Unproven("missing_original", f"{label}/manifest.json")
+    try:
+        manifest = strict_loads(mpath.read_text(encoding="utf-8"))
+    except Unproven as exc:
+        if exc.code == "duplicate_key":
+            raise
+        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json") from exc
+    except (OSError, ValueError) as exc:
+        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json") from exc
     if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
         raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json")
     need(manifest.get("dataset") == DATASET and manifest.get("session_date") == day, "manifest_not_minute_dataset")
     entry = manifest["symbols"].get(symbol) if manifest.get("symbols") else None
     if not isinstance(entry, dict):
         raise Unproven("missing_original", f"{label}/manifest.json:symbols.{symbol}")
-    need(entry.get("status") == "accepted", "manifest_entry_not_accepted")
+    need(entry.get("status") == "accepted" and not entry.get("waived")
+         and entry.get("replication_eligible") is not False, "manifest_entry_not_accepted")
     no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
     refs, want = entry.get("raw_responses") or [], entry.get("raw_response_hash")
     named = f"raw/tw_price_1m/{day}/{symbol}.raw.jsonl.gz"
@@ -417,7 +457,16 @@ def day_rows(store, symbol, day, now=None):
     no_replay_marks(rec)  # shared by D and D+1 and by the session count
     need(rec.get("outcome") == "pass" and not rec.get("waived") and rec.get("kind") == "reconciled", "reconciliation_not_pass")
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
-    check_source_refs(rec, check_store_origin(store, code, day, fetched), day, code)
+    entry = check_store_origin(store, code, day, fetched)
+    check_source_refs(rec, entry, day, code)
+    # sidecar's own count and hashes must be the original's: manifest entry and the rows actually stored
+    stored_count = len(shard_rows(store, code, day))
+    minute_ref = rec["source_refs"]["minute"]
+    need(type(rec.get("row_count")) is int and rec["row_count"] == stored_count == entry.get("row_count")
+         and minute_ref.get("row_count") in (None, stored_count), "sidecar_row_count_mismatch")
+    need(isinstance(rec.get("content_hash"), str) and HEX64.fullmatch(rec["content_hash"]) and rec["content_hash"].strip("0")
+         and rec["content_hash"] == entry.get("content_hash") and rec.get("shard_sha256") == entry.get("shard_sha256"),
+         "minute_source_hash_mismatch")
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
@@ -593,6 +642,7 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     for meta in (dmeta, out_meta):  # producer's raw_symbol is the original market-input symbol
         need(meta.get("raw_symbol") is None or native(meta["raw_symbol"]) == native(decision["symbol"]), "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
+    ids("source_worker", decision, out, settled["decision_out"])  # producer identity must not contradict across copies
     ids("market_input_snapshot_id", decision, out)  # the producer's one snapshot id: any two layers differing conflict
     keys = ("persona_id", "persona_capital_binding_id")
     for key in keys:
@@ -630,6 +680,27 @@ CONTENT_REF = re.compile(r"intraday-store://" + DATASET + r"/(\d{4}-\d{2}-\d{2})
 
 SNAPSHOT_ID = re.compile(r"mss-[0-9a-f]{24}")  # requirement_state.MarketSnapshot.snapshot_id
 LINEAGE_KEYS = ("source_ids", "connector_ids", "content_refs", "ingest_run_ids")
+
+
+def lineage_gaps(chain, decision, pending, settled):
+    """Per-file native lineage gaps of all three producer copies, collected before any comparison."""
+    gaps = []
+    for label, rec in (("decision.json", decision), ("pending.json:decision_out", pending.get("decision_out")),
+                       ("settlement.json:decision_out", settled.get("decision_out"))):
+        if not isinstance(rec, dict):
+            continue
+        meta = meta_of(rec)
+        data = meta.get("market_data") if isinstance(meta.get("market_data"), dict) else {}
+        lineage = meta.get("market_input_lineage")
+        pairs_ = (("market_input_snapshot_id", meta.get("market_input_snapshot_id")),
+                  ("market_input_ref", meta.get("market_input_ref")),
+                  ("market_data.source_ref", data.get("source_ref")), ("market_input_lineage", lineage))
+        gaps += [f"{chain.name}/{label}:metadata.{k}" for k, v in pairs_ if v in (None, "", {}, [])]
+        if isinstance(lineage, dict):
+            gaps += [f"{chain.name}/{label}:metadata.market_input_lineage.{k}" for k in LINEAGE_KEYS
+                     if lineage.get(k) in (None, "", [], {})]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
 
 
 def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, decided, available):
@@ -748,6 +819,7 @@ def check_chain(chain, store, now):
     freq = plan.get("bar_frequency")
     need(freq in INTRADAY_FREQUENCIES, "not_intraday_frequency")
     frequency_minutes(freq)
+    lineage_gaps(chain, decision, pending, settled)
     check_origin(chain, decision, pending, settled, plan, tenant, persona, did)
     embedded = decision.get("intraday_settlement")  # producer's own copy; never a substitute for pending.json
     if embedded is not None:
@@ -847,6 +919,9 @@ def check_live(root, identities=(), now=None):
     need(live["code"] == NO_LIVE and not live.get("fill") and live.get("status", "unavailable") == "unavailable",
          "live_intraday_not_unavailable")
     text(live["detail"], "live_detail_invalid")
+    for node in replay_nodes(live):  # an unavailable feed can carry no fill/price evidence anywhere
+        for key, value in node.items():
+            need(not ("fill" in str(key).lower() and value not in (None, "", {}, [], False)), "live_intraday_not_unavailable")
     not_replay(live, obs)
     seen, decided = ts(obs["observed_at"]), ts(obs["decision_time"])
     need(in_regular_session(seen) and in_regular_session(decided), "live_probe_outside_session")
