@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import common
+    from rewrite import task_state_store
 
-import common
-from rewrite import task_state_store
+
+def _authoritative_config(tmp_path: Path, event_log: Path | str) -> dict:
+    return {
+        "paths": {"status_file": str(tmp_path / "status" / "ai-status.json")},
+        "task_state_store": {"mode": "authoritative", "event_log": str(event_log)},
+    }
 
 
 def test_authoritative_store_env_is_added_to_issued_runtime_metadata(
@@ -16,12 +23,7 @@ def test_authoritative_store_env_is_added_to_issued_runtime_metadata(
     monkeypatch,
 ) -> None:
     event_log = tmp_path / "runtime" / "task-state-events.jsonl"
-    config = {
-        "task_state_store": {
-            "mode": "authoritative",
-            "event_log": str(event_log),
-        }
-    }
+    config = _authoritative_config(tmp_path, event_log)
     monkeypatch.setattr(
         common,
         "_status_command_runtime_env_from_record",
@@ -39,12 +41,7 @@ def test_authoritative_store_env_is_added_to_issued_runtime_metadata(
 
 
 def test_incomplete_issued_runtime_metadata_is_rejected(tmp_path: Path) -> None:
-    config = {
-        "task_state_store": {
-            "mode": "authoritative",
-            "event_log": str(tmp_path / "runtime" / "task-state-events.jsonl"),
-        }
-    }
+    config = _authoritative_config(tmp_path, tmp_path / "runtime" / "task-state-events.jsonl")
 
     with pytest.raises(
         RuntimeError,
@@ -56,32 +53,22 @@ def test_incomplete_issued_runtime_metadata_is_rejected(tmp_path: Path) -> None:
         )
 
 
-def test_relative_repo_template_is_rejected_for_status_commands() -> None:
+def test_relative_repo_template_is_rejected_for_status_commands(tmp_path: Path) -> None:
+    config = _authoritative_config(tmp_path, ".orchestrator/task-state-events.jsonl")
     with pytest.raises(RuntimeError, match="provisioned absolute event_log"):
-        common.task_state_store_runtime_env(
-        {
-            "task_state_store": {
-                "mode": "authoritative",
-                "event_log": ".orchestrator/task-state-events.jsonl",
-            }
-        }
-        )
+        common.task_state_store_runtime_env(config)
 
 
 def test_authoritative_store_env_is_added_to_status_commands(tmp_path: Path) -> None:
     event_log = tmp_path / "runtime" / "task-state-events.jsonl"
 
-    env = common.task_state_store_runtime_env(
-        {
-            "task_state_store": {
-                "mode": "authoritative",
-                "event_log": str(event_log),
-            }
-        }
-    )
+    env = common.task_state_store_runtime_env(_authoritative_config(tmp_path, event_log))
 
     assert env[common.TASK_STATE_STORE_MODE_ENV] == "authoritative"
     assert env[common.TASK_STATE_EVENT_LOG_ENV] == str(event_log)
+    common.canonical_task_state_identity_from_environment(
+        status_root=tmp_path / "status", event_log=event_log, environment=env
+    )
 
 
 def test_common_status_io_uses_authoritative_journal(tmp_path: Path) -> None:

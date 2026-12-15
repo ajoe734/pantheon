@@ -1,10 +1,14 @@
-"""A failed acceptance probe must turn its workflow red: no pipe without pipefail, no phantom secret."""
+"""Guard daily acceptance failures and keep advisory state verdicts separate."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+import yaml
+
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+PERSONA = WORKFLOWS / "persona-day-acceptance.yml"
+STATE = WORKFLOWS / "dev-state-probes-acceptance.yml"
 PIPEFAIL = re.compile(r"pipefail|-[a-z]*e[a-z]*o\s+pipefail")
 
 
@@ -19,6 +23,7 @@ def _steps(text: str):
 
 def test_acceptance_workflows_exist():
     assert any(p.name == "persona-day-acceptance.yml" for p in _acceptance_workflows())
+    assert STATE in _acceptance_workflows()
 
 
 def test_piped_probe_steps_enable_pipefail():
@@ -33,19 +38,18 @@ def test_piped_probe_steps_enable_pipefail():
 
 
 def test_persona_day_uses_existing_viewer_identity_only():
-    text = (WORKFLOWS / "persona-day-acceptance.yml").read_text()
+    text = PERSONA.read_text()
     assert "DEV_ACCEPTANCE_READ_TOKEN" not in text
     assert "secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET" in text
     secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
-    # the state job reuses the release stage's existing SSH transport secret; nothing new is added
-    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET", "DEV_DEPLOY_SSH_PRIVATE_KEY"}
+    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET"}
     assert "cron:" in text and '"30 11 * * 1-5"' in text
+    assert "--lease-held" not in text and "persist-credentials" not in text
 
 
 # --- post-switch management crawl in the dev acceptance stage (ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126) ---
 
 def _deploy_workflow():
-    import yaml
     return yaml.safe_load((WORKFLOWS / "nonprod-deploy.yml").read_text())
 
 
@@ -93,22 +97,65 @@ def json_dump(value):
     return json.dumps(value, sort_keys=True)
 
 
-def test_persona_day_state_probe_job_is_read_only_same_stage_state_mode():
-    import yaml
-    text = (WORKFLOWS / "persona-day-acceptance.yml").read_text()
-    job = yaml.safe_load(text)["jobs"]["state-probes"]
+def _triggers(workflow):
+    # PyYAML parses an unquoted 'on' key as True.
+    return workflow.get("on", workflow.get(True))
+
+
+def test_state_probes_have_their_own_triggers_and_concurrency():
+    persona = yaml.safe_load(PERSONA.read_text())
+    state = yaml.safe_load(STATE.read_text())
+    daily = {"schedule": [{"cron": "30 11 * * 1-5"}], "workflow_dispatch": None}
+    assert set(persona["jobs"]) == {"persona-day"}
+    assert _triggers(persona) == daily
+    assert set(state["jobs"]) == {"state-probes"}
+    assert _triggers(state) == {
+        **daily,
+        "workflow_run": {
+            "workflows": [_deploy_workflow()["name"]],
+            "types": ["completed"],
+            "branches": ["dev"],
+        },
+    }
+    assert persona["concurrency"]["group"] == "persona-day-acceptance-dev"
+    assert state["concurrency"]["group"].lower() != persona["concurrency"]["group"]
+    assert state["concurrency"]["cancel-in-progress"] is False
+
+
+def test_state_probes_only_follow_successful_dev_dispatches_and_show_the_pair():
+    state = yaml.safe_load(STATE.read_text())
+    assert state["jobs"]["state-probes"]["if"] == (
+        "github.event_name != 'workflow_run' || "
+        "(github.event.workflow_run.conclusion == 'success' && "
+        "github.event.workflow_run.event == 'workflow_dispatch' && "
+        "github.event.workflow_run.head_branch == 'dev')"
+    )
+    assert state["run-name"] == (
+        "${{ github.event_name == 'workflow_run' && "
+        "format('State probes for {0}', github.event.workflow_run.display_title) || github.workflow }}"
+    )
+
+
+def test_state_probe_job_is_read_only_same_stage_state_mode():
+    text = STATE.read_text()
+    assert "DEV_ACCEPTANCE_READ_TOKEN" not in text
+    secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
+    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET", "DEV_DEPLOY_SSH_PRIVATE_KEY"}
+    state = yaml.safe_load(text)
+    assert state["permissions"] == {"contents": "read"}
+    job = state["jobs"]["state-probes"]
     run = next(s for s in job["steps"] if s.get("id") == "state")
     assert "python3 scripts/dev_acceptance_stage.py state" in run["run"] and run["run"].rstrip().endswith("exit 0")
     assert run["env"]["ACCEPTANCE_VIEWER_CLIENT_SECRET"] == "${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}"
     assert job["environment"] == "dev" and job["timeout-minutes"] <= 60
     upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
+    assert upload["with"]["name"] == "acceptance-state-verdict-${{ github.run_id }}-${{ github.run_attempt }}"
     assert upload["with"]["retention-days"] == 30
     assert "--lease-held" not in text and "persist-credentials" not in text
 
 
-def test_persona_day_state_job_pins_probes_to_served_revision():
-    import yaml
-    job = yaml.safe_load((WORKFLOWS / "persona-day-acceptance.yml").read_text())["jobs"]["state-probes"]
+def test_state_job_pins_probes_to_served_revision():
+    job = yaml.safe_load(STATE.read_text())["jobs"]["state-probes"]
     run = next(s for s in job["steps"] if s.get("id") == "state")
     assert '--pin-served-source "${GITHUB_WORKSPACE}"' in run["run"]
-    assert job["timeout-minutes"] <= 60  # no new job, same budget
+    assert job["timeout-minutes"] <= 60
