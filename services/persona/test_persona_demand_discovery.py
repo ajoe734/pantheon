@@ -154,6 +154,24 @@ def test_tried_families_and_negative_memory_are_excluded(tmp_path):
     assert out["act"]["discovery"][0]["matched"] == 0
 
 
+def test_empty_pool_skips_backfill_then_reuses_demand_and_limits_tickets(tmp_path):
+    world = World(tmp_path, [seed("fixture", risk_notes=["is_real=false"])])
+    world.run()
+    demand = only_demand(world)
+    assert demand["short_measure"] == "no_live_members" and demand["missing_datasets"] == ["ohlcv"]
+    assert demand["discovery"]["last_run"]["reason"] == "all_candidates_excluded:test_or_provisioning"
+    assert not world.tickets.list_research_tickets()
+
+    world.seeds = [seed(f"seed-{i}", required=("return labels",)) for i in range(4)]
+    for packet in ("pk2", "pk3"):
+        world.run(packet)
+        current = only_demand(world)
+        assert current["demand_id"] == demand["demand_id"]
+        assert current["discovery"]["last_run"]["matched"] == 3
+        assert len(world.tickets.list_research_tickets()) == 3
+        assert all(a["action"] != "request_data_backfill" for a in current["discovery"]["actions"])
+
+
 def test_no_match_records_reason_and_requests_backfill_when_data_is_missing(tmp_path):
     world = World(tmp_path, [seed("seed-other", required=("order book",))], live_member=True)
     world.run()
