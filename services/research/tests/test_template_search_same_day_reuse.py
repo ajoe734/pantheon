@@ -10,13 +10,12 @@ from scripts.probe_template_search_same_day_reuse import audit
 from services.registry.alpha_template import alpha_template_definition_checksum
 from services.research import template_demand_search as search_module
 from services.research.alpha_replication import admission
+from services.research.tests.conftest import run_search_inline
 from services.research.tests.test_template_demand_search import BODY, entries, setup_search
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 
 
-@pytest.fixture(autouse=True)
-def isolated_search_memory(monkeypatch):
-    monkeypatch.setattr(search_module, "_SEARCH_MEMORY", search_module._SearchMemory())
+pytestmark = pytest.mark.usefixtures("isolated_search_memory")
 
 
 @pytest.fixture
@@ -121,66 +120,23 @@ def test_only_terminal_negative_is_reused(pair, status, monkeypatch):
             assert second["artifact"]["artifact_id"] == evaluated[-1]
 
 
-def test_peak_projection_and_failure_recovery(monkeypatch):
-    memory = search_module._SearchMemory()
-    mib = 1024**2
-    cold = search_module.SEARCH_COLD_BYTES
-    assert cold >= 563 * mib
-    readings = iter([100, 663, 150, 170, 160, 250, 230, 240, 240, None, 250, 260, 260])
-    monkeypatch.setattr(search_module, "_peak_bytes", lambda: (next(readings) or 0) * mib or None)
-    writes = []
-    monkeypatch.setattr(Path, "write_text", lambda path, value: writes.append((path, value)))
-    assert memory.begin(cold) == (cold, 100 * mib)
-    memory.finish(100 * mib)
-    assert memory.begin(cold) == (cold, 150 * mib)
-    memory.finish(150 * mib)
-    assert memory.begin(cold) == (52 * mib, 160 * mib)
-    memory.finish(160 * mib)
-    assert memory.begin(cold) == (122 * mib, 230 * mib)
-    memory.finish(230 * mib)
-    assert memory.begin(cold) == (122 * mib, 240 * mib)
-    memory.finish(240 * mib)  # unreadable final peak
-    assert memory.begin(cold) == (cold, 250 * mib)
-    memory.finish(250 * mib)
-    assert memory.begin(cold) == (122 * mib, 260 * mib)
-    assert writes == [(Path("/proc/self/clear_refs"), "5")] * 7
-
-    def denied(*args):
-        raise PermissionError
-
-    monkeypatch.setattr(Path, "write_text", denied)
-    assert memory.begin(cold) == (cold, None)
-
-
-@pytest.mark.parametrize("warm", [False, True])
-def test_high_rss_needs_a_warm_sample(pair, monkeypatch, warm):
+@pytest.mark.parametrize("service_mib", [None, 145, 260])
+def test_service_rss_is_required_and_added_to_the_child(pair, monkeypatch, service_mib):
     search, first, _, _ = pair
     mib = 1024**2
-    memory = search_module._SEARCH_MEMORY
-    peaks = iter([663, 740, 950, 990] if warm else [663, 950])
-    monkeypatch.setattr(search_module, "_peak_bytes", lambda: next(peaks) * mib)
-    memory.finish(100 * mib)  # 563 MiB cold increase
-    if warm:
-        memory.finish(700 * mib)  # 40 MiB warm increase
-    write_text = Path.write_text
-
-    def write(path, data, *args, **kwargs):
-        if path == Path("/proc/self/clear_refs"):
-            assert data == "5"
-            return 1
-        return write_text(path, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", write)
-    monkeypatch.setattr(search_module, "process_rss_bytes", lambda *_: 950 * mib)
+    search.service_statm_path = Path("/proc/123/statm")
+    readings = {search.statm_path: 485 * mib,
+                search.service_statm_path: None if service_mib is None else service_mib * mib}
+    monkeypatch.setattr(search_module, "process_rss_bytes", readings.__getitem__)
     monkeypatch.setattr(search_module, "container_memory_limit_bytes", lambda *_: 1536 * mib)
     row = result(search.run(first))
-    if warm:
-        assert row["templates_attempted"] == 1
-        assert row["reason"] == "search_completed"
+    if service_mib == 145:
+        assert row["templates_attempted"] == 1 and row["reason"] == "search_completed"
     else:
+        label = "unreadable" if service_mib is None else str((485 + service_mib) * mib)
         assert not row["attempts"]
         assert row["reason"] == (
-            f"template_search_unavailable:market_evaluation_over_memory:{950 * mib}+{640 * mib}:{1536 * mib}"
+            f"template_search_unavailable:market_evaluation_over_memory:{label}+{640 * mib}:{1536 * mib}"
         )
 
 
@@ -210,6 +166,7 @@ def test_readers_and_utc_probe(pair, tmp_path, monkeypatch):
     original = search.run(first)
     monkeypatch.setenv("ALPHA_REPLICATION_DATA_DIR", str(tmp_path / "alpha"))
     module = _load_service_module(data_dir=str(tmp_path / "service"))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, "research_demand_store", search.store)
     monkeypatch.setattr(module, "_template_search_context", lambda _: context)
     params = {"action_type": "template_search", "demand_id": other["demand_id"],
@@ -228,7 +185,9 @@ def test_readers_and_utc_probe(pair, tmp_path, monkeypatch):
     del run["template_search"]["templates_attempted"]
     assert alpha_factory._search_items([row], [run], {})[0]["templates_attempted"] == 0
     day = date.fromisoformat(result(row)["run_at"][:10])
-    runs = {"test": run, "again": run}
+    runs = {"test": {**run, "status": "completed"}, "again": run,
+            "first": {"parameters": {**params, "demand_id": first["demand_id"]},
+                      "status": "completed", "template_search": result(original)}}
     report = audit(day, runs, [original, row])
     assert report["errors"] == []
     family, = report["families"].values()
@@ -239,3 +198,36 @@ def test_readers_and_utc_probe(pair, tmp_path, monkeypatch):
     errors = audit(day, runs, [original, row])["errors"]
     assert any("duplicate" in error for error in errors)
     assert any("memory_refusal_within_limit" in error for error in errors)
+
+def test_december_14_audit_fails_for_one_completion_and_four_real_memory_refusals():
+    day = date(2026, 12, 14)
+    runs, demands = {}, []
+    for n in range(73, 78):
+        did = f"d{n}"
+        reason = ("run_budget_exhausted" if n == 73 else
+                  "template_search_unavailable:market_evaluation_over_memory:1098907648+671088640:1610612736")
+        search = {"run_at": "2026-12-14T10:05:00Z", "reason": reason}
+        runs[f"rrun-20261214-{n:03}"] = {
+            "parameters": {"action_type": "template_search", "demand_id": did},
+            "status": "completed" if n == 73 else "failed", "template_search": search,
+        }
+        demands.append({"demand_id": did, "status": "open", "discovery": {"template_search": search}})
+    errors = audit(day, runs, demands)["errors"]
+    refused = {f"d{n}" for n in range(74, 78)}
+    assert {err["memory_refusal"] for err in errors if "memory_refusal" in err} == refused
+    assert {err["no_completed_search"] for err in errors if "no_completed_search" in err} == refused
+
+
+@pytest.mark.parametrize("reason", ["child_timeout", "child_signal:9", "child_exit:7",
+                                    "market_evaluation_over_memory:unreadable+671088640:1610612736"])
+def test_failed_search_is_not_masked_by_a_later_completion(reason):
+    params = {"action_type": "template_search", "demand_id": "d"}
+    runs = {"failed": {"parameters": params, "status": "failed", "created_at": "2026-12-14T10:00:00Z",
+                       "rejection": {"detail": "template_search_unavailable:" + reason}},
+            "ok": {"parameters": params, "status": "completed",
+                   "template_search": {"run_at": "2026-12-14T12:00:00Z", "reason": "search_completed"}}}
+    report = audit(date(2026, 12, 14), runs, [{"demand_id": "d", "status": "open"},
+                                            {"demand_id": "missing", "status": "open"}])
+    assert {"no_completed_search": "missing"} in report["errors"]
+    assert len(report["errors"]) == 2
+    assert any(err.get("reason", "").endswith(reason) for err in report["errors"])

@@ -23,6 +23,7 @@ from services.research.research_demand import ResearchDemandStore
 from services.research.template_demand_search import (
     SEARCH_COLD_BYTES, TemplateDemandSearch, compile_template, inputs_available, usable_symbols, market_from_dataset,
 )
+from services.research.tests.conftest import run_search_inline
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 from services.source_ingestion.tests.test_survivorship_attestation import window_store
 
@@ -31,10 +32,7 @@ BODY = dict(persona_id='persona-template', mandate='TW equity', missing_datasets
             short_measure='effective_bets', pool_version=0)
 
 
-@pytest.fixture(autouse=True)
-def isolated_search_memory(monkeypatch):
-    from services.research import template_demand_search as search_module
-    monkeypatch.setattr(search_module, '_SEARCH_MEMORY', search_module._SearchMemory())
+pytestmark = pytest.mark.usefixtures("isolated_search_memory")
 
 
 @pytest.fixture
@@ -517,6 +515,7 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
         monkeypatch.setenv('PANTHEON_RESEARCH_' + key, value)
     _use_recorded_market(monkeypatch, tmp_path)
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     # The run's clock at the recorded market's as-of time: the settled end day (2026-11-01) keeps the stored
     # 2026-10-30 session inside the window and inside the stale limit.
     monkeypatch.setattr(module, 'utc_now', lambda: '2026-11-02T00:00:00Z')
@@ -659,6 +658,7 @@ def test_stub_parameters_cannot_invoke_template_search(tmp_path, monkeypatch):
 @pytest.mark.parametrize('cancel', [False, True])
 def test_real_worker_records_owner_failure_and_respects_cancel(tmp_path, monkeypatch, configured_owners, cancel):
     module = _load_service_module(data_dir=str(tmp_path))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     entered, release = threading.Event(), threading.Event()
@@ -724,6 +724,7 @@ def test_missing_or_stale_store_fails_closed_with_reason_recorded_on_demand(
     monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(store_root))
 
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
 
     def forbidden(*a, **kw):
         raise AssertionError('synthetic market data / fallback artifact used')
@@ -777,6 +778,7 @@ def test_search_loads_the_governed_market_from_an_empty_authority_directory(tmp_
     monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'utc_now', lambda: '2026-11-02T00:00:00Z')
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(module, '_retrain_call', lambda **kw: (
@@ -1097,6 +1099,7 @@ def test_hosted_all_integrity_exclusions_are_failed_and_counted(tmp_path):
 
 def test_real_worker_marks_hosted_integrity_failure_on_run_and_task(tmp_path, monkeypatch, configured_owners):
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     rows = [v for v in _hosted_evaluated_entries()
@@ -1197,6 +1200,7 @@ def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
 ):
     import services.research.template_demand_search as search_module
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: rss)
@@ -1265,9 +1269,11 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     assert sum(search.gate.counts.values()) == 1
     # The Research executor keeps partial searches completed with their existing bare reason.
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(search_module.TemplateDemandSearch, 'run',
-                        lambda self, demand: {'discovery': {'template_search': result}})
+                        lambda self, demand: self.store.record_template_search(
+                            demand['tenant_id'], demand['demand_id'], result))
     demand = module.research_demand_store.open('tenant-a', BODY)
     module._search_demand_templates([demand])
     run_id = module.store.list_runs()[0]['run_id']
@@ -1510,6 +1516,7 @@ def test_template_search_records_the_end_day_next_to_the_survivorship_window(tmp
     monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(module, 'utc_now', lambda: '2026-12-02T10:00:00Z')
     monkeypatch.setattr(module, '_retrain_call', lambda **kw: (
@@ -1595,6 +1602,7 @@ def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_o
 
     def _run_startup_pass(wall_clock_iso: str):
         mod = _load_service_module(data_dir=research_dir)
+        run_search_inline(mod, monkeypatch)
         monkeypatch.setattr(mod, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
         monkeypatch.setattr(mod, 'utc_now', lambda: wall_clock_iso)
         monkeypatch.setattr(mod, '_retrain_call', lambda **kw: (
@@ -1898,6 +1906,7 @@ def test_template_search_refuses_late_available_time_without_extra_reads_or_tria
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
 
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    run_search_inline(module, monkeypatch)
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(module, 'utc_now', lambda: '2026-12-03T10:00:00Z')
     monkeypatch.setattr(module, '_retrain_call', lambda **kw: (

@@ -1967,7 +1967,7 @@ def test_execute_template_search_cancel_in_read_put_window_preserves_reason(monk
     )
 
     context_called = []
-    monkeypatch.setattr(module, "_template_search_context", lambda *_a, **_kw: context_called.append(True))
+    monkeypatch.setattr(module, "_launch_template_search", lambda request: context_called.append(True))
 
     real_put_run = module.store.put_run
     fired = []
