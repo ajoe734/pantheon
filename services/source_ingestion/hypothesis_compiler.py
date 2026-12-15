@@ -73,21 +73,28 @@ def _universe_patterns(boundary: str) -> dict[str, "re.Pattern[str]"]:
 
 _UNIVERSE_CLAIMS = _universe_patterns("_")
 _UNIVERSE_MENTIONS = _universe_patterns("")
-# Looser aliases that only ever *add* a mention (never claim a market): bare "us" / "USA" / "America".
-_UNIVERSE_EXTRA_MENTIONS = {
-    "US": re.compile(r"(?<![A-Za-z0-9])(?:usa|u\.s\.a|america|us|s&p|sp500|sp_500)(?![A-Za-z0-9])", re.I),
-}
-# A single token such as ``tw-margin-balance`` or ``tw.tdcc_holders`` is a dataset identifier, not a
-# universe; only a market word plus a plain descriptor (``TW-listed``) is a universe claim.
-_DATASET_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+(?:[_.\-][A-Za-z0-9]+)+$")
-_DESCRIPTOR_TOKEN_RE = re.compile(r"^[A-Za-z]+[-.](?:listed|stocks?|equity|equities|shares|market)$", re.I)
 _L = r"(?<![A-Za-z0-9])"
 _R = r"(?![A-Za-z0-9])"
-_UNIVERSE_EXCLUSION_RE = re.compile(_L + r"(?:excluding|except|non|ex)" + _R + r"|以外|除外|排除|不含|不包含|(?<![A-Za-z])非", re.I)
+# These aliases can contradict a market without being enough to establish one.
+_US_MENTION_RE = re.compile(_L + r"(?:usa|u\.s\.a|america|us|s&p(?:500)?|sp_?500)" + _R, re.I)
+_UNIVERSE_EXCLUSION_RE = re.compile(
+    _L + r"(?:exclude[ds]?|excluding|except|non|ex|not|without)" + _R
+    + r"|以外|除外|排除|不含|不包含|(?<![A-Za-z])非", re.I)
 # A market named beside another one's exposure or revenue does not say what is traded.
 _UNIVERSE_INDIRECT_RE = re.compile(
     _L + r"(?:exposure|exposed|revenue|sales to|linked to|related to|tied to|china|chinese|hong kong|japan|japanese"
     r"|korea|korean|europe|european|global|asia)" + _R + r"|曝險|營收|中國|陸股|港股|日股|韓股", re.I)
+
+
+# Mask joined identifiers anywhere in prose before looking for positive claims.
+# Underscores alone are already covered by the stricter claim boundaries.
+_JOINED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9_]+(?:[.-]+[A-Za-z0-9_]+)+")
+_MARKET_TERM_RE = re.compile(r"U\.S|[A-Za-z]+-(?:listed|stocks?|equity|equities|shares|market)", re.I)
+
+
+def _mask_identifier(match: re.Match[str]) -> str:
+    token = match.group()
+    return token if _MARKET_TERM_RE.fullmatch(token) else "#"
 
 
 def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[str, Any]] = None) -> tuple[str, str]:
@@ -99,22 +106,24 @@ def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[
     if declared and declared not in MARKETS:
         return "", "source_market_unrecognized"
     universe = str(card.get("universe") or "").strip()
-    if re.search(r"[-.]", universe) and _DATASET_TOKEN_RE.match(universe) and not _DESCRIPTOR_TOKEN_RE.match(universe):
-        # Identifier-shaped universe: only the source's own declaration can attribute a market.
-        return (declared, "") if declared else ("", "universe_unrecognized")
-    named = {market for market, pattern in _UNIVERSE_CLAIMS.items() if pattern.search(universe)}
+    # Check the original text first. Masking US-only, non-TW or TW-US here
+    # would let a conflicting source declaration silently win.
     mentioned = {market for market, pattern in _UNIVERSE_MENTIONS.items() if pattern.search(universe)}
-    mentioned |= {market for market, pattern in _UNIVERSE_EXTRA_MENTIONS.items() if pattern.search(universe)}
-    mentioned |= named
+    if _US_MENTION_RE.search(universe):
+        mentioned.add("US")
     indirect = (mentioned or declared) and _UNIVERSE_INDIRECT_RE.search(universe)
     if len(mentioned) > 1 or indirect or (mentioned and _UNIVERSE_EXCLUSION_RE.search(universe)):
         return "", "market_ambiguous"
     if declared:
         # A market word that disagrees with the declared source market is a conflict (reason only).
         return (declared, "") if not (mentioned - {declared}) else ("", "market_conflict")
-    if named:
-        return named.pop(), ""
+    claims = _JOINED_TOKEN_RE.sub(_mask_identifier, universe)
+    for market in mentioned:
+        if _UNIVERSE_CLAIMS[market].search(claims):
+            return market, ""
     return "", "universe_unrecognized" if universe else "market_not_declared"
+
+
 _PROPOSAL_KEYS = {"outcome", "reason", "dataset", "strategy_logic", "parameters", "mutation_surface"}
 _OUTCOMES = ("factor_rule", NOT_EXPRESSIBLE, NEEDS_DATA)
 
