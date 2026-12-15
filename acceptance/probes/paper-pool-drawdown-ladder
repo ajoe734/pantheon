@@ -9,14 +9,15 @@ credentials and no arguments. GET only: the capital pool risk-policy resolution 
 
 For each trading persona pool (paper, capital pool id ``pool-persona-paper-*``, not retired):
   - the bound policy has drawdown_actions with 0 < warn <= 0.05 and warn < risk_off <= 0.10;
-  - the newest pool_risk_snapshots row has drawdown_limit == risk_off, a known drawdown_pct and a
-    ladder_state consistent with it (>= risk_off -> reduce_only; >= warn -> not normal).
+  - the newest non-placeholder pool_risk_snapshots row has drawdown_limit == risk_off, a known
+    drawdown_pct and a ladder_state consistent with it (>= risk_off -> reduce_only; >= warn -> not normal).
+    One later heartbeat placeholder day is listed under ``pending_valuation``. Two or more are overdue.
 
 A pool whose policy resolution is not resolved cannot open or increase risk, so it is not judged: it is
 listed under ``unresolved`` as policy_unresolved:<reason_code> and counts as neither passed nor failed.
 Exit 0 at least one resolved pool judged and all pass, 1 any resolved pool fails, 77 inputs unavailable
 (no URL/credential, owner reads unreachable or empty, or no pool resolved).
-Prints per-pool status codes only: never a payload, token, credential or path.
+Prints per-pool status codes and dates only: never a payload, token, credential or path.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import os
 import sys
 import urllib.parse
 import urllib.request
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -64,11 +66,7 @@ def policy_failure(policy: Any) -> Optional[str]:
     return None
 
 
-def snapshot_failure(policy: Mapping[str, Any], rows: Any) -> Optional[str]:
-    valid = [r for r in rows or [] if isinstance(r, Mapping) and r.get("as_of")]
-    if not valid:
-        return "no_snapshot_row"
-    row = max(valid, key=lambda r: str(r["as_of"]))
+def _row_failure(policy: Mapping[str, Any], row: Mapping[str, Any]) -> Optional[str]:
     actions = policy["drawdown_actions"]
     limit = _num(row.get("drawdown_limit"))
     if limit is None or abs(limit - float(actions["risk_off"])) > EPS:
@@ -84,11 +82,44 @@ def snapshot_failure(policy: Mapping[str, Any], rows: Any) -> Optional[str]:
     return None
 
 
-def judge(pools: Mapping[str, tuple[Any, Any]]) -> dict[str, Optional[str]]:
-    """{pool_id: failure code or None}; ``pools`` maps pool -> (bound policy, served snapshot rows)."""
+def _snapshot_verdict(
+    policy: Any, rows: Any, policy_error: Optional[str] = None
+) -> tuple[Optional[str], Optional[str]]:
+    """Return the failure code and single pending day. Policy failures take precedence."""
+    newest = None
+    placeholders = set()
+    for row in rows or []:
+        if not isinstance(row, Mapping) or not row.get("as_of"):
+            continue
+        if "equity" in row and row["equity"] is None and row.get("equity_basis") == "owner_valuation_missing":
+            placeholders.add(str(row["as_of"]))
+        elif newest is None or str(row["as_of"]) > str(newest["as_of"]):
+            newest = row
+    if newest is None:
+        return policy_error or "no_snapshot_row", None
+    pending = {day for day in placeholders if day > str(newest["as_of"])}
+    if len(pending) > 1:
+        return policy_error or "snapshot_valuation_overdue", None
+    try:
+        day = date.fromisoformat(pending.pop()).isoformat() if pending else None
+    except ValueError:
+        return policy_error or "no_snapshot_row", None
+    return policy_error or _row_failure(policy, newest), day
+
+
+def snapshot_failure(policy: Mapping[str, Any], rows: Any) -> Optional[str]:
+    return _snapshot_verdict(policy, rows)[0]
+
+
+def judge(
+    pools: Mapping[str, tuple[Any, Any]], *, pending_valuation: Optional[dict[str, str]] = None
+) -> dict[str, Optional[str]]:
+    """Map resolved pools to failure codes, optionally collecting pending dates for the report."""
     out: dict[str, Optional[str]] = {}
     for pool_id, (policy, rows) in sorted(pools.items()):
-        out[pool_id] = policy_failure(policy) or snapshot_failure(policy, rows)
+        out[pool_id], day = _snapshot_verdict(policy, rows, policy_failure(policy))
+        if day and pending_valuation is not None:
+            pending_valuation[pool_id] = day
     return out
 
 
@@ -161,10 +192,11 @@ def run(read_telemetry: Callable[[str], Any], read_policy: Callable[[str], Any])
     if not inputs:
         return 77, {"status": "unverifiable", "code": "no_resolved_trading_pool", "pools": 0,
                     "failed": {}, "unresolved": dict(sorted(unresolved.items()))}
-    verdicts = judge(inputs)
+    pending: dict[str, str] = {}
+    verdicts = judge(inputs, pending_valuation=pending)
     failed = {pool: code for pool, code in verdicts.items() if code}
     report = {"status": "failed" if failed else "passed", "pools": len(verdicts),
-              "failed": failed, "unresolved": dict(sorted(unresolved.items()))}
+              "failed": failed, "unresolved": dict(sorted(unresolved.items())), "pending_valuation": pending}
     return (1 if failed else 0), report
 
 
