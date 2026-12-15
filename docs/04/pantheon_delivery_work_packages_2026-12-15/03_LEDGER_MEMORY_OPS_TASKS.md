@@ -20,13 +20,16 @@
 
 - RC2 WP2.3 的 persona-day probe；Persona loop 領域 `77b586b6`，驗收 probe 領域 `f4c32790`
 - PERSONA-DAY-ACCEPTANCE-PROBE-20261117（已封存 done）：probe 原交付
+- STATE-PROBES-AFTER-DEPLOY-20261215（已封存 done；#8965 於 2026-12-15 12:35Z merged，`a871709522`；hosted 驗收待收）：state-probes job 已搬到 `dev-state-probes-acceptance.yml`，每次 dev 部署成功後也會跑。它不改日期選擇
 - PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112（live，in_progress，Human/Ops）：`next` 已記下 cron 與日期選擇不一致；沒有任務在改程式
 
 ### 修改與核對檔案
 
 - `acceptance/persona_day.py::cycle_day/cycle_due_at/evaluate_persona_day`（`cycle_day` 在 `:129-134`，註解在 `:121`）
 - `acceptance/test_persona_day.py`（`:101-107` 只測平日）
-- `.github/workflows/persona-day-acceptance.yml`
+- `.github/workflows/persona-day-acceptance.yml`（只剩 persona-day job）
+- `.github/workflows/dev-state-probes-acceptance.yml`（state-probes job；步驟 4 的摘要加在這裡）
+- `scripts/test_acceptance_workflows_truthful.py`（釘住兩個 workflow 的分工，改 workflow 時要一起通過）
 - `scripts/dev_acceptance_stage.py` 的 `state` CLI 模式
 - `services/control-plane/cron/workflows.py:11`、`services/openclaw-gateway-adapter/main.py:3166`（cron 定義，唯讀對照）
 
@@ -34,12 +37,12 @@
 
 `cycle_day` 只看 UTC 10:45：過了選今天，沒過選昨天，不看星期。日循環的 cron 是 `0 10 * * 1-5`，同檔 `:121` 的註解卻寫 every day。週六 10:45Z 到週日 10:45Z 選到週六，週日 10:45Z 到週一 10:45Z 選到週日；這兩天沒有循環，三位 Persona 都會報 `daily_cycle_cron_job` 失敗。run 49186538030（週一 12/14 00:40Z 手動）判的是 12/13 週日。
 
-state-probes job 固定 exit 0（`persona-day-acceptance.yml:98-101`），job 綠不代表 JSON verdict 通過。
+state-probes job 固定 exit 0（`dev-state-probes-acceptance.yml:77-81`），job 綠不代表 JSON verdict 通過。
 
 另有兩件事影響這個 probe 的結果，不在本項修改範圍：
 
 - GitHub `schedule` 觸發常晚 13–17 小時或沒有觸發：週五的 cron 到 12/12 週六 04:24Z 才跑，12/14 沒有排程 run。登記簿 RC1「Scheduled workflows start hours late or not at all」列。
-- 日期選對之後循環本身仍失敗：run 49435652785（12/15 01:09Z，判 12/14）兩位 `turn_input_budget_exceeded`、一位 `tool_record_unavailable:no_proposal_submitted`。登記簿 RC3「Unbounded data reaches the model」列，persona-loop owner `77b586b6`，尚無新任務。
+- 日期選對之後循環本身仍失敗：run 49435652785（12/15 01:09Z，判 12/14）兩位 `turn_input_budget_exceeded`、一位 `tool_record_unavailable:no_proposal_submitted`。12/15 的循環結果相同。輸入上限由 PERSONA-CYCLE-PROMPT-DECISION-VIEW-20261215（#8967，review_approved）處理，登記簿 RC3「Unbounded data reaches the model」列；提案送不出去由 PERSONA-TOOL-R1-PROPOSAL-VIA-TOOL-CALL-20261215（#8976，review_approved）處理。
 
 ### 已完成與仍缺內容
 
@@ -74,15 +77,16 @@ state-probes job 固定 exit 0（`persona-day-acceptance.yml:98-101`），job �
 ### 資源與寫入上限
 
 - **cadence**：`30 11 * * 1-5`（`persona-day-acceptance.yml:5`）與手動；新增排程 0
-- **size／count**：每次 run 兩個 artifact；run 49435652785 解壓後約 24 KB 與 35 KB
-- **growth per day**：每個平日 1 次排程 run，加上手動次數
-- **cap**：persona-day job 10 分鐘（`:19`）、state-probes job 60 分鐘（`:52`）
-- **cleanup**：Actions artifact `retention-days: 30`（`:42`、`:108`）；不新增 hosted writer
+- **size／count**：兩個 workflow 每次 run 各一個 artifact；run 49435652785（拆分前）解壓後約 24 KB 與 35 KB
+- **growth per day**：persona-day 每個平日 1 次排程 run；state-probes 每個平日 1 次，再加每次成功的 dev 部署 1 次；兩者都可手動。本項不增加觸發
+- **cap**：persona-day job 10 分鐘（`persona-day-acceptance.yml:19`）、state-probes job 60 分鐘（`dev-state-probes-acceptance.yml:32`）
+- **cleanup**：Actions artifact `retention-days: 30`（`persona-day-acceptance.yml:42`、`dev-state-probes-acceptance.yml:88`）；不新增 hosted writer
 
 ### 固定版本來源
 
 - [acceptance/persona_day.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/persona_day.py)
-- [.github/workflows/persona-day-acceptance.yml](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/.github/workflows/persona-day-acceptance.yml)
+- [.github/workflows/persona-day-acceptance.yml](https://github.com/ajoe734/pantheon/blob/548c6c9833098f168b6d9102a2f465675f85125d/.github/workflows/persona-day-acceptance.yml)
+- [.github/workflows/dev-state-probes-acceptance.yml](https://github.com/ajoe734/pantheon/blob/548c6c9833098f168b6d9102a2f465675f85125d/.github/workflows/dev-state-probes-acceptance.yml)
 - [https://github.com/ajoe734/pantheon/actions/runs/49186538030](https://github.com/ajoe734/pantheon/actions/runs/49186538030)
 
 ### 範圍界線
@@ -105,6 +109,7 @@ state-probes job 固定 exit 0（`persona-day-acceptance.yml:98-101`），job �
 - RC4 WP4.4，協調者 `67fbd7af`（記在該列；不在登記簿「Domains and owners」表內）
 - PAPER-PERF-REALIZED-FROM-LEDGER-20261212（已封存 done；step 3a，#8840，2026-12-12 accepted）
 - PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213（已封存 done；step 3b-1，#8876 merged；hosted accepted 2026-12-15，紀錄在 #8944）
+- TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215-DEV（live，review_approved；PR #8958）：收緊本項要沿用的 `_extract_fill_ledger_realized_pnl`，只接受 `ledger_book`，移除舊來源回退；不含 Agora 的三個 reader
 - Agora 讀取端：登記簿各列稱 Agora coordinator 為 `70b5f70f`，「Domains and owners」表沒有 Agora 一列；開單前要確認 owner
 
 ### 修改與核對檔案
@@ -253,7 +258,7 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 
 **建議優先序：P1。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**既有任務續作：TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215（2026-12-15 08:37Z 由 `67fbd7af` 開單，帳本 owner `77b586b6` 看過；todo，等前置任務）。驗收以該任務為準，本節只保留盤點依據
+**處置：**既有任務續作：TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215（2026-12-15 08:37Z 由 `67fbd7af` 開單，帳本 owner `77b586b6` 看過；todo）。其中 BFF 績效讀取的部分由 TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215-DEV（#8958，review_approved）先做。驗收以原任務 TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215 為準，本節只保留盤點依據
 
 **登記簿：**RC4 WP4.4「the paper book is calculated twice」列的 step 3b-2（兩張任務由 #8956 登記；該列在 3b-2 accepted 時關閉）
 
@@ -380,13 +385,20 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 3. 當天沒有更換 binding，就丟棄這份 before，下一個符合條件的交易日重取。
 4. 有更換時，取同一組 after，以 `--verify-replacement` 執行 probe。probe 只有在 before 與 after 之間三個交易帳戶都換過 binding 時才可能 exit 0；沒換的帳戶回 `replacement_not_observed`。只更換部分帳戶時，用 `--runtime-id` 指定有換的帳戶，該帳戶的列可以是 `passed`，但整體仍是 exit 77（`incomplete_designated_runtime_sample`）。
 
-### 驗收
+### 驗收條件
 
 - 至少一個帳戶在 `retired_at` 的持倉非空，而且繼任 binding 的 cash、holdings、累計成交數、已實現損益與成本和更換前相符。
 - probe 不要求持倉非空，空倉更換也可以通過；要另外確認該帳戶輸出的 `retired_holdings` 不是空的。空倉更換、離線 fixture 或 `ledger_invariants` 通過都不能代替這一條。
 - 一個帳戶就夠：該帳戶的列是 `passed` 且 `retired_holdings` 非空，即證明這一條（`77b586b6` 於 2026-12-15 依原卡 acceptance 判定；原卡沒有要求三個帳戶同時更換）。整體仍是 exit 77 時要照實寫，不能寫成 probe 通過；不為此修改 probe。
 - 三個帳戶的帳本恆等檢查（`ledger_invariants`）要在同一次收證中通過。
 - 在取得這組證據前，原卡保持未 accepted；等待期間不擋其他項目。
+
+### 資源與寫入上限
+
+- **cadence**：只有帳戶帶持倉的交易日取一次 before；有更換時再取一次 after。新增排程 0
+- **size／count**：每次一組快照、一份狀態目錄副本與三個 BFF 讀回；probe 每個輸入最多 32 MiB（`MAX_INPUT_BYTES`）
+- **growth per day**：hosted 0，全部是唯讀。開發主機上只保留最新一份 before
+- **cap／cleanup**：沒有更換的 before 在下次取樣時丟棄；有更換的那一組隨收據保存
 
 ### 固定版本來源
 
@@ -421,6 +433,20 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 - `services/paper_fleet_reconciler/paper_fleet_reconciler.py:2194`（`_check_market_admission`）：`minimum_closes` 取 binding 內存的 policy，缺值時用 2。結案紀錄指出這裡沒有對照 Registry 的策略需求；實際影響尚未重現。
 
 這兩處沒有任務。自然風險旅程與 at-target 樣本都要等自然樣本前提成立。
+
+### 驗收條件
+
+1. `acceptance/probes/paper-risk-journey` 在 hosted exit 0，樣本是部署後自然產生的風險旅程。exit 77 是沒有新樣本，不是通過。
+2. 第一個「已達目標部位又收到同向訊號」的自然樣本，以 `acceptance.paper_submission_at_target` 判定 exit 0。
+3. 上面兩處 `minimum_closes` 殘項：由登記簿「same paper-risk history requirement」列的 owner 重現並決定處置；沒有決定前不當作已解決。
+4. 不為取得樣本而製造訊號、成交或放寬風險門檻。
+
+### 資源與寫入上限
+
+- **cadence**：沿既有 state probes，加上有自然樣本時由 Human/Ops 重收一次；新增排程 0
+- **size／count**：`paper-risk-journey` 最多 72 requests、240 秒，只做 GET；at-target 判定器最多 20,000 列，不連網也不讀儲存
+- **growth per day**：0；本項沒有新的 hosted writer
+- **cap／cleanup**：結果在既有的 state artifact，沿用 30 天保留
 
 ### 固定版本來源
 
@@ -723,7 +749,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 空間在 2026-12-15 09:25Z 由擴碟恢復：operator 核准擴到 300 GB，因 Google 專案額度上限，實際由 200 GB 擴到 250 GB；`d10d818c` 回報檔案系統 242 GB、可用 62 GB。擴碟後的 refresh run 49516413872（10:31Z）沒有再出現 `disk_budget_exhausted`。下一次 `dev-storage-budget` 排程量測還沒有結果。
 
-空間之外還有一個阻塞。行情資料 owner `cb4f6795` 回報：同一次 run 收到 0050、2317、2330 各 266 根 1m 資料，三檔都在對帳時被隔離，原因 `reconciliation_no_official_row`；它列出的三個原因修正之前，任何一天都過不了對帳。詳情登記在 #8971（open）的 1-minute KBar 列，修正要先由 operator 決定。
+空間之外還有一個阻塞。行情資料 owner `cb4f6795` 回報：同一次 run 收到 0050、2317、2330 各 266 根 1m 資料，三檔都在對帳時被隔離，原因 `reconciliation_no_official_row`；它列出的三個原因修正之前，任何一天都過不了對帳。詳情登記在 RC2 的 1-minute KBar 列（#8971），修正要先由 operator 決定。
 
 擴碟只處理容量：13 項超限沒有因此減少，而且該專案的額度已用滿，再擴要先申請。原卡要求不刪資料、不擴容、不手動重跑；DEV-2 只修 cache 容量讀取，並註明不代表來源容量已恢復。
 
@@ -868,7 +894,7 @@ compact index 已 merged 並在 hosted 量測；56,100 列 fixture 為 21,643,26
 
 **建議優先序：P1。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**需要新任務
+**處置：**需要新任務，從 step 4d 起：step 4c 已 merged，等它在 hosted accepted 之後才開 4d
 
 **登記簿：**RC1 WP1.6「dev delivery pipeline: one path per responsibility」列
 
@@ -878,7 +904,9 @@ compact index 已 merged 並在 hosted 量測；56,100 列 fixture 為 21,643,26
 - FE-PUSH-GATE-CANDIDATE-ONCE-20261212（step 4a；已封存 done；execute-plans #1234，hosted accepted）
 - FE-DEPLOY-ACCEPT-PUSH-CANDIDATE-20261213（step 4b；已封存 done；execute-plans #1237 merged `ec0eef45c0`，任務紀錄為 accepted）
 - Frontend 領域 `065c0719`；Release／hosted 領域 `4d1476a3`
-- step 4c、4d、4e、5 的其餘部分、6、7、8：沒有任務
+- DEV-ROOT-DEPLOY-FROM-PUSH-CANDIDATE-20261215（step 4c；已封存 done；#8953 於 2026-12-15 11:45Z merged，`4d39348c80`；hosted 驗收尚無結果）
+- DEV-ROOT-BASELINE-AFTER-INTERRUPTED-ADMIT-20261215（已封存 done；#8961 於 11:50Z merged，`b0a29cd804`）：Root 49496560748 的 Admit 被 GitHub 中斷後，讓下一輪 Root 能以實際在跑的後端為基準。同樣要由之後的 Root 證明
+- step 4d、4e、5 的其餘部分、6、7、8：沒有任務
 
 ### 修改與核對檔案
 
@@ -897,14 +925,15 @@ WP1.6 是 8 個串行步驟，每一步 merged、deployed、在 hosted 驗證後
 
 - step 1（1a–1d）、2a、3a、4a、4b accepted；2b 併入 step 4；3b 未開，觀察 7 天到 2026-12-19。
 - step 5 只有 DEV-ROLLBACK-BASELINE-SERVED-BFF-20261209（#8703）提前完成並 accepted，其餘留在 step 5。
-- 下一步是 4c。4c、4d、4e、5 其餘、6、7、8 都沒有任務。
-- 登記簿該列仍寫「4b opens after 4a is deployed」，比任務紀錄舊；開 4c 前先把 4b 的結果補進登記簿。
+- 4c 已 merged：controller 直接使用該前端 commit 的 push gate run 與產物派部署，不再重派 integration gate；沒有可用產物時才退回原本的 dispatch 路徑，並把原因寫進證據。前端沒有變更時仍然派一次部署，讓 `deployment.json` 的 `bffCommit` 等於線上後端。
+- 下一步是 4c 的 hosted 驗收，由 #8953 之後派出的 Root 讀取；通過後才開 4d。4d、4e、5 其餘、6、7、8 都沒有任務。
+- 登記簿該列仍寫「4b opens after 4a is deployed」，也寫 4c 會跳過沒有變更的前端，兩處都比任務紀錄舊；開 4d 前由該列的 owner 補上 4b、4c 的結果。
 
 仍有真 caller、不能直接刪的入口：`--refresh-only`（`dev-tw-market-refresh.yml`、`dev-finmind-broker-backfill.yml`）、`--component bff`（`nonprod-deploy.yml:2114`、`compensate_cross_repo_release.sh:355`）、restore。
 
 ### 已完成與仍缺內容
 
-4b 的 deploy evidence 目錄已有上限：`/var/lib/pantheon-dev-fe-deploy-evidence` FED 50、DVM 50、prepared 8（任務紀錄）。push 模式的 hosted 驗收留給 4c。
+4b 的 deploy evidence 目錄已有上限：`/var/lib/pantheon-dev-fe-deploy-evidence` FED 50、DVM 50、prepared 8（任務紀錄）。push 模式的 hosted 驗收屬於 4c，尚無結果。
 
 ### 保留的正式流程
 
@@ -912,7 +941,7 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 
 ### 執行步驟
 
-1. 4c（pantheon）：controller 直接 dispatch deploy，FE 未變時跳過；保留 exact-version 與 compatibility 檢查；完成 push 模式的 hosted 驗收。
+1. 4c（已 merged，不開新單）：由 WP1.6 的 owner 讀 #8953 之後的第一個合格 Root：使用 push gate run、沒有重派 integration gate、served FE／BFF pair 一致、stack health 與驗收階段分開記錄。
 2. 4d（execute-plans）：刪 gate dispatch 模式、watchdog、ACM 重算、advisory pre-switch 檢查與 unreachable steps。4e（pantheon）：刪 ACM 重算。
 3. step 5：收斂 exact baseline restore 的唯一責任，baseline 保存完整的 expected-service／environment／image 身分；競爭的 plain restore 分支在所有 caller 改接後退場。
 4. step 6：儲存與磁碟清理。
@@ -928,7 +957,7 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 ### 驗收條件
 
 1. 同一 FE SHA 不被 Root 重複 build／gate；controller 與 manifest 用同一 pair identity；不相容 pair 在任何 hosted 改動前停止。
-2. FE 未變時不重 deploy；成功切換與失敗 compensation 都回到 expected services 與 exact baseline，不留下 created／stopped 的 steady service。
+2. FE 未變時不重新 build 或重跑 gate，但仍派一次部署來重新綁定 served pair；成功切換與失敗 compensation 都回到 expected services 與 exact baseline，不留下 created／stopped 的 steady service。
 3. dev 的 deployed／not-accepted 語意保留：功能驗收失敗不回滾健康 stack；不新增阻塞性的功能 gate。
 4. 退場入口沒有 CLI／workflow／config／caller；第一次真實 workflow 執行預期步驟。
 5. step 8：獨立 refresh 入口在實際 job checkout layout 執行；舊 `--refresh-only` 入口與內嵌實作在 caller 歸零後退場；遷移前後 freshness、partial 補齊與租約行為不變，判讀規則用 L09。
@@ -948,6 +977,8 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 
 ### 固定版本來源
 
+- [https://github.com/ajoe734/pantheon/pull/8953](https://github.com/ajoe734/pantheon/pull/8953)
+- [https://github.com/ajoe734/pantheon/pull/8961](https://github.com/ajoe734/pantheon/pull/8961)
 - [docs/operations/problem-register.md](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md)
 - [.github/workflows/nonprod-deploy.yml](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/.github/workflows/nonprod-deploy.yml)
 - [scripts/cross_repo_release_controller.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/cross_repo_release_controller.py)
@@ -955,7 +986,7 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 
 ### 範圍界線
 
-- 不重做已 accepted 的 step 1、3a、4a、4b
+- 不重做已 accepted 的 step 1、3a、4a、4b，也不重做已 merged 的 4c
 - 不移除現用回復路徑或篡改 canonical review／protection
 - 不創第二個 dispatcher／部署控制台
 
@@ -1152,7 +1183,19 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 | `persona-member-book-official-open` | skipped，`no_member_books_to_check`：三位交易 Persona 都是 `no_active_members`，可判定的帳本 0 本 | 補池成功、池內有 active member。`persona-pool-refill` 兩天都失敗：12/14 `pool_cycle_failed:act: TimeoutError`；12/15 `stalled:no_candidate_for_4_weekday_cycles`、`nothing_to_register:search_found_no_match` |
 | `paper-parked-decision-superseded` | 12/14 passed；12/15 skipped，`replacement_settlement_pending`（12/14 更換後的兩個繼任 binding） | 兩個繼任 binding 有已結算的決策；先要自然樣本前提成立 |
 
-沿用的讀取上限：meeting 96 requests／240 秒／8 MiB；risk-profile 24 requests／180 秒、最多三位 Persona；corporate-action 輸入 32 MiB；official-open 最多 10 頁 journey、500 次 detail 讀取。
+### 驗收條件
+
+1. 五個 probe 各自在 hosted exit 0，而且樣本符合上表「要先成立的條件」。skipped（77）維持 pending，不合併計算，也不互相代替。
+2. 每個結果記錄當時的 served FE／BFF pair 與 artifact 的 run id，由各列的 owner 寫回原任務或登記簿。
+3. `persona-risk-profile-change` 要先由 operator 指定隔離的 Paper Persona；沒有指定時不執行。
+4. 不為取得樣本而製造會議、交易、企業行為或池成員。
+
+### 資源與寫入上限
+
+- **cadence**：沿既有 state probes；新增排程 0
+- **size／count**：meeting 96 requests／240 秒／8 MiB；risk-profile 24 requests／180 秒、最多三位 Persona；corporate-action 輸入 32 MiB；official-open 最多 10 頁 journey、500 次 detail 讀取
+- **growth per day**：0；本項沒有新的 hosted writer
+- **cap／cleanup**：結果在既有的 state artifact，沿用 30 天保留
 
 ### 固定版本來源
 

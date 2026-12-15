@@ -64,6 +64,9 @@ broker run record 的 `calls[].measurement` → 日循環 controller → 既有 
 
 ### 真正的前置條件
 
+- **ref**：PR #8926（open，任務 blocked）；**reason**：同樣修改 `services/control-plane/persona/main.py`，只是同檔協調，不是功能前置。
+- **ref**：PERSONA-CYCLE-PROMPT-DECISION-VIEW-20261215（live，review_approved；PR #8967）；**reason**：同樣修改 `persona_cycle_controller.py`。等它合併後再改同一檔，不是功能前置。
+- **ref**：PERSONA-TOOL-R1-PROPOSAL-VIA-TOOL-CALL-20261215（live，review_approved；PR #8976）；**reason**：同樣修改 `persona_tool_broker.py`，而且它合併前 Persona 在 Tool Search 下送不出提案。
 - **ref**：P2-C 的至少一個真實已啟用工具（P2 MCP 的 hosted 啟用已部署、未 accepted，見登記簿 R1 列）；**reason**：hosted 正向驗收需要真實 terminal receipt；接線與失敗測試可先進行，不等待所有 OSS。
 - **ref**：PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43；**reason**：同檔協調，只在本項要改 broker 或 plugin 時適用。
 
@@ -156,6 +159,7 @@ broker run record 的 `calls[].measurement` → 日循環 controller → 既有 
 
 ### 真正的前置條件
 
+- **ref**：PERSONA-CYCLE-PROMPT-DECISION-VIEW-20261215（live，review_approved；PR #8967）；**reason**：同樣修改 `persona_cycle_controller.py`。等它合併後再改同一檔，不是功能前置。
 - **ref**：P01；**reason**：`synthesize_and_deliver` 綜合的是 P3-A 的收據，P01 未接線時 hosted 上沒有可綜合的對象。startup 接線與測試可先做。
 - **ref**：PR #8926（open，任務 blocked）；**reason**：同樣修改 `services/control-plane/persona/main.py`。這是同檔整合協調，不是功能前置；不等待 #8926 accepted 才開發 startup 接線。
 
@@ -244,6 +248,7 @@ P3 experience/品質結果 → 既有 tool_lifecycle_owner recommendation → �
 
 ### 真正的前置條件
 
+- **ref**：PERSONA-CYCLE-PROMPT-DECISION-VIEW-20261215（live，review_approved；PR #8967）；**reason**：同樣修改 `persona_cycle_controller.py`。等它合併後再改同一檔，不是功能前置。
 - **ref**：P01/P02；**reason**：自動建議的正向案例需要真實量測及經驗；治理 consumer 的拒絕/replay 測試可獨立。
 - **ref**：既有 P1-B profile/grant owner；**reason**：權限改動維持原決議與 revision 權威。
 
@@ -327,6 +332,8 @@ P3 experience/品質結果 → 既有 tool_lifecycle_owner recommendation → �
 
 ### 真正的前置條件
 
+- **ref**：PERSONA-CYCLE-PROMPT-DECISION-VIEW-20261215（live，review_approved；PR #8967）；**reason**：同樣修改 `persona_cycle_controller.py`。等它合併後再改同一檔，不是功能前置。
+- **ref**：PERSONA-TOOL-R1-PROPOSAL-VIA-TOOL-CALL-20261215（live，review_approved；PR #8976）；**reason**：同樣修改 `persona_tool_broker.py`，而且它合併前 Persona 在 Tool Search 下送不出提案。
 - **ref**：三位交易 Persona 至少一輪成功的日循環，其中有工具呼叫與一次 child 委派；**reason**：兩個既有任務都只接受真實會話的證據。目前不成立（見文首）。
 - **ref**：現役 OpenClaw runtime 與 P0 已有限定證據；**reason**：以真實版本補缺項，不將既有成果歸零。
 
@@ -1079,6 +1086,7 @@ offline/online在readback清楚區分；未開flag或缺credentials明確拒絕/
 
 ### 真正的前置條件
 
+- **ref**：PR #8926（open，任務 blocked）；**reason**：同樣修改 `services/source_ingestion/distillation_worker.py`，只是同檔協調，不是功能前置。
 - **ref**：Agora owner 的 platform-source 路由契約（`services/control-plane/bff/agora/platform_source_router.py`）；**reason**：確認紀錄狀態、可見性、版本與租戶身分以它為權威來源。
 - **ref**：hosted 的 platform-source 服務憑證與允許的 service actor 設定；**reason**：Compose 只有本機預設值，hosted 是否已設定尚未確認，開單前要查。
 
@@ -1147,6 +1155,19 @@ offline/online在readback清楚區分；未開flag或缺credentials明確拒絕/
 
 自然引用的前提：一輪成功的日循環開出真實的 research demand，且 Search 回得出與問題相關的研究內容。目前不成立（見文首）。
 
+### 驗收條件
+
+1. `acceptance/probes/case-file-research-demand-evidence` 在 hosted exit 0：固定時間點之後，至少一筆自然產生的 research demand 引用非測試的 Search 摘錄。exit 77 是還沒有樣本，不是通過。
+2. 引用的內容與問題相關，由 RC4 該列的協調者依該列的驗收判定；本項不另訂標準。
+3. 不以手動 demand、手動 Search 查詢或測試資料湊樣本。
+
+### 資源與寫入上限
+
+- **cadence**：沿既有 state probes；新增排程 0
+- **size／count**：probe 只做 GET，最多 50 頁、每頁 100 筆、單次逾時 60 秒
+- **growth per day**：0；本項沒有新的 hosted writer
+- **cap／cleanup**：結果在既有的 state artifact，沿用 30 天保留
+
 ### 固定版本來源
 
 - [services/research/research_demand.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/research_demand.py)
@@ -1158,7 +1179,7 @@ offline/online在readback清楚區分；未開flag或缺credentials明確拒絕/
 
 **建議優先序：P0。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：** 既有任務續作：DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV（blocked）
+**處置：** 既有任務續作：DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV（blocked）、TEMPLATE-SEARCH-CHILD-PROCESS-20261215（review_approved）、PERSONA-DEMAND-EMPTY-POOL-FILTER-20261215（review_approved）
 
 **登記簿：** RC2「Strategy discovery produces nothing although every stage was merged and reported done」列（needs_data 與 template search 記憶體拒絕；needs_data 的實例由 #8926 自己加進該列，合併前 `origin/dev` 的登記簿還沒有）。補池 act timeout 在 RC2「Pool cycle act step times out while the research owner refreshes the collector query plan」列。
 
@@ -1167,6 +1188,8 @@ offline/online在readback清楚區分；未開flag或缺credentials明確拒絕/
 - DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV（live，blocked，等 Human/Ops）：PR #8926，needs_data 按 tenant／market／card 歸屬。
 - DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110（live，todo，Human/Ops）：原 W3 的 hosted 驗收。
 - TEMPLATE-SEARCH-SAME-DAY-REUSE-MEASURED-MEMORY-20261212（已封存 done；#8843 已部署、未 accepted）：template search 因記憶體守衛零嘗試。hosted 讀取由登記簿該列的 discovery owner 負責。
+- TEMPLATE-SEARCH-CHILD-PROCESS-20261215（live，review_approved；PR #8969）：#8843 部署後沒有通過 hosted 驗收，每次服務啟動只完成一次搜尋，之後都因記憶體被拒絕。改成每次搜尋在獨立子程序執行。
+- PERSONA-DEMAND-EMPTY-POOL-FILTER-20261215（live，review_approved；PR #8977）：空池的需求把已供應的資料集算成缺少，候選因此全部被排除。登記簿 RC2「an empty pool's demand search excludes every candidate」列。
 - RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212（已封存 done，#8824）
 - PROBE-PERSONA-POOL-REFILL-CHAIN-20261209（已封存 done）
 - 補池 act timeout：沒有任務。登記簿該列由 persona-loop owner 持有，處置是先看下一輪日循環。
@@ -1183,15 +1206,16 @@ offline/online在readback清楚區分；未開flag或缺credentials明確拒絕/
 
 ### 缺口與影響
 
-這一項是三件原因不同、owner 不同的事：
+這一項是四件原因不同、owner 不同的事：
 
 1. needs_data：compiler 的缺資料統計沒有 tenant 與市場歸屬，也沒有進到 Persona 的研究需求。PR #8926 處理這件事。
-2. Template search 零嘗試：2026-12-11 兩次搜尋被記憶體守衛拒絕（`market_evaluation_over_memory`）。修正 #8843 已部署、未 accepted。
+2. Template search 零嘗試：2026-12-11 兩次搜尋被記憶體守衛拒絕（`market_evaluation_over_memory`）。修正 #8843 部署後仍未通過，每次服務啟動只完成第一次搜尋；後續修正是 #8969。
 3. 補池 act timeout：衡岳 2026-12-11 的日循環在 act 步驟逾時。登記簿記載的原因是 `POST /api/research/persona-demands` 在同一個請求內先做 `research_demand_store.open` 再做 `_refresh_collector_query_plan`（`services/research/main.py`），沒有在日循環的 15 秒 transport timeout 內回應（`pool_autonomy_cycle.py`）。這與 template search 的記憶體或 symbol-days 上限無關。demand 仍然建立了，`open` 是 idempotent；同步刷新 query plan 的成本尚未量測。
+4. 空池的候選全被排除：2026-12-15 三個 `no_live_members` 需求各排除 7,000／7,000 個候選，原因 `missing_datasets_not_required`。修正是 #8977；登記簿註明只修這個篩選不會補滿池子，策略供應仍來自 template search。
 
 ### 已完成與仍缺內容
 
-PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四點：跨租戶洩漏、Research 卡片准入被 `missing_datasets` 改變、市場歸屬不明確、manifest 的寫入量估算。目前的 head 尚未再審。任務 blocked，等 Human/Ops 把 `card_production_wiring.py` 與它的測試加進 artifacts 後才能交審。#8926 不含 `template_demand_search.py` 或 `replication_controller.py` 的改動，也不處理零嘗試與 act timeout。
+PR #8926：open，head `bb7274e85`。前一輪審查要求修改四點：跨租戶洩漏、Research 卡片准入被 `missing_datasets` 改變、市場歸屬不明確、manifest 的寫入量估算。任務 blocked，等 Human/Ops 改派不同家族的審查者後再審。#8926 不含 `template_demand_search.py` 或 `replication_controller.py` 的改動，也不處理零嘗試與 act timeout。
 
 程式沒有「研究完成但無合格候選」的專用狀態名稱。現有的是 template search 的 `search_completed`、拒絕時的 `template_search_unavailable:<原因>`，以及 pool cycle 的 `not_attempted`。
 
@@ -1203,8 +1227,8 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 
 ### 執行步驟
 
-1. needs_data：沿 DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV。先由 Human/Ops 補 artifacts 並解除 blocked，目前的 head 交同一位審查者再審；合併後在同一 summary 讀回 tenant／market／card 需求與 `missing_datasets`。不新建需求表或第二 queue。
-2. 零嘗試：不改程式。由登記簿該列的 discovery owner 在下一次自然的 template search 讀 #8843 的 hosted 結果：是否仍有 `market_evaluation_over_memory` 拒絕、嘗試數是否大於零。
+1. needs_data：沿 DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV。先由 Human/Ops 改派審查者並解除 blocked，再審目前的 head；合併後在同一 summary 讀回 tenant／market／card 需求與 `missing_datasets`。不新建需求表或第二 queue。
+2. 零嘗試與空池篩選：不開新單。#8969 與 #8977 合併並部署後，由各自的協調者在下一次自然循環讀回：全部需求都完成搜尋、沒有 `market_evaluation_over_memory` 拒絕、空池需求不再以 `missing_datasets_not_required` 排除候選。
 3. act timeout：在登記簿該列的 owner 看過下一輪成功的日循環之前不改程式。若仍逾時，先量測 `open_persona_research_demand` 內 `open` 與 `_refresh_collector_query_plan` 各自的耗時，由該 owner 決定處置並記回該列；需要修正時掛在該列開任務。
 4. 區分「研究完成但無合格候選」與「根本未嘗試」：先確認 `search_completed` 加上 gate 結果是否已足夠。若要新增狀態名稱，掛在 RC2 discovery 列，寫明由哪個檔案發出、哪個讀者使用。沒有 alpha 不能誤判為接線故障，也不能以放寬門檻或假候選製造成功。
 
@@ -1244,6 +1268,8 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 - [services/source_ingestion/distillation_worker.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/distillation_worker.py)
 - [services/persona/pool_autonomy_cycle.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/pool_autonomy_cycle.py)
 - [services/research/main.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/main.py)
+- [https://github.com/ajoe734/pantheon/pull/8969](https://github.com/ajoe734/pantheon/pull/8969)
+- [https://github.com/ajoe734/pantheon/pull/8977](https://github.com/ajoe734/pantheon/pull/8977)
 - [https://github.com/ajoe734/pantheon/pull/8926](https://github.com/ajoe734/pantheon/pull/8926)
 - [acceptance/probes/persona-pool-refill](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/persona-pool-refill)
 
@@ -1268,7 +1294,10 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 - GATE-MARKET-FUNDAMENTALS-WIRING-20261212-DEV（已封存 done）
 - GATE-MARKET-FUNDAMENTALS-WIRING-20261212-DEV-2（已封存 done）
 
-沒有 live 任務。以下殘項記在這三個任務 evidence 的 `residual_findings`，沒有任務承接。
+- GATE-FUNDAMENTALS-FILER-COVERAGE-20261215（live，todo；等 TEMPLATE-SEARCH-CHILD-PROCESS-20261215）：涵蓋率只計算會申報的公司，ETF 不再讓基本面卡片永遠被擋。**涵蓋率的規則與 hosted 讀回都屬於它，不屬於本項。** 它也改 `template_demand_search.py`、`candidate_pool.py`、`vectorbt_adapter.py` 與 `test_gate_market_fundamentals.py`
+- GATE-FUNDAMENTALS-FILER-COVERAGE-20261215-DEV（live，review_approved；PR #8972）：只加回歸測試基準
+
+本項只包含下面四個程式殘項與版本標示。它們記在前三個任務 evidence 的 `residual_findings`，沒有任務承接；上面兩張任務的 artifacts 與部分殘項同檔，但 acceptance 沒有涵蓋這些殘項。
 
 ### 修改與核對檔案
 
@@ -1292,7 +1321,7 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 
 ### 已完成與仍缺內容
 
-保留#8889/#8899/#8902已交付成果；不要把已修factor_rule._lookup_raw_feature再當本項未修。仍缺 exact served pair 上 coverage hold 補齊後的正向證據。
+保留#8889/#8899/#8902已交付成果；不要把已修factor_rule._lookup_raw_feature再當本項未修。涵蓋率目前被 ETF 拉低而擋住所有基本面卡片，由 GATE-FUNDAMENTALS-FILER-COVERAGE-20261215 修正與收證。
 
 ### 保留的正式流程
 
@@ -1302,18 +1331,19 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 
 1. 讓 fast-zero-lag、dated-input 與 `_measure_pit_history` 使用相同的 dataset.field membership；禁止 `tw_index_daily.close` 錯映為 stock close，保留合法 alias 相容。
 2. 清楚標示資料版本與 availability：只有最新修訂值時保留限制，或由原 source owner 補版本；不把回測可得性宣稱成首次公告。
-3. 用受控樣本重現2/60 coverage hold，補到60/60後由同版本owner重新執行，核對價量card無回歸。
+3. 不處理涵蓋率，也不為湊滿 60/60 回補資料。只核對四個殘項修正後，價量卡片的成員、交易與判定沒有改變，可沿用 #8972 的回歸基準。
 4. 依原 memory 預算量測 60×480 等既有 fixture 的 CPU/RSS 和自然 run 耗時；處理基本面卡退回一般路徑的額外成本，不引入第二套 cache 權威。
 
 ### 真正的前置條件
 
+- **ref**：GATE-FUNDAMENTALS-FILER-COVERAGE-20261215；**reason**：同檔。殘項 2、3 與成本項等它合併後再改；殘項 1 只在 `alpha_templates/evaluator.py`，可以先做。
 - **ref**：行情資料 owner 對首次公告版本的決定（見登記簿）；**reason**：資料回補和首次公告版本需原 owner 授權來源；程式 membership 修正可先完成。
 - **ref**：原Registry candidate-pool owner；**reason**：candidate_pool.py非Research單一模組，需對同一欄位契約協作。
 
 ### 驗收條件
 
 1. 錯dataset的bare field被拒/needs_data，合法daily OHLCV與revenue/statements欄位可正確讀取。
-2. coverage不足不算成功；補齊後同精確版本能執行、留gate verdict/refs。
+2. 涵蓋率不足仍不算成功；本項不改涵蓋率規則、門檻或它的驗收。
 3. 無首次公告版本時輸出明確限制，未來公告/修訂不能穿越as-of。
 4. 相同 data revision 重播結果一致；資料 revision 改變使 cache 失效；記憶體/時間守原預算。自然 run 的耗時要等一輪成功的日循環開出使用基本面的研究；目前不成立（見文首），fixture 量測可先做。
 
@@ -1330,6 +1360,7 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 
 ### 固定版本來源
 
+- [https://github.com/ajoe734/pantheon/pull/8972](https://github.com/ajoe734/pantheon/pull/8972)
 - [services/research/template_demand_search.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/template_demand_search.py)
 - [services/research/alpha_templates/evaluator.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/alpha_templates/evaluator.py)
 - [services/source_ingestion/candidate_pool_market_feed.py](https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/candidate_pool_market_feed.py)
@@ -1340,6 +1371,7 @@ PR #8926：open，head `6a763c51`。審查者在前一個 head 要求修改四�
 
 ### 範圍界線
 
+- 不重做涵蓋率修正；那是 GATE-FUNDAMENTALS-FILER-COVERAGE-20261215 的範圍。
 - 不把目前供應商最新財報值冒稱歷史首次公告值。
 - 不重開已完成reader/父卡任務。
 

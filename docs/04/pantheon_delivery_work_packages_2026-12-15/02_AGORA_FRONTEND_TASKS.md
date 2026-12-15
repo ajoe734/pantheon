@@ -484,6 +484,18 @@ digest 有兩種，現在共用同一個欄位名：
 - hosted WP8 library：run 0、skipped 1、accepted false（`docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json:65-68`）。
 - hosted 執行若找出前端缺陷，屆時依登記簿流程另開。
 
+### 驗收條件
+
+1. 版本解析：由 G01 的驗收判定，本項不重複。
+2. hosted 生命週期：安裝、升級、回滾、撤銷與重新開啟，各有同一組 served FE／BFF 的真實結果，由 AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208 收證，驗收條件見 F03。
+3. 本地 fixture 通過不能代替第 2 條；hosted run 為 0 時維持未 accepted。
+
+### 資源與寫入上限
+
+- **cadence**：0；本項不新增測試、排程或呼叫
+- **size／count／growth per day**：0；本項沒有新的 writer。hosted 執行的寫入量與清理列在 F03
+- **cap／cleanup**：沿用 F03
+
 ### 固定版本來源
 
 - **file**：src/agora/library/LibraryInstallBindingDialog.tsx；**url**：https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/library/LibraryInstallBindingDialog.tsx
@@ -640,8 +652,8 @@ live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23
 
 ### 既有任務與負責範圍
 
-- 沒有任務擁有本項。RC1 WP1.6 第 4 步（4b–4e）是部署管線的工作：4b 部署接受 push 產物、4c controller 直接派部署、4d 刪 gate 的 dispatch 模式與 watchdog、4e 刪 ACM；不含 hosted 驗收 spec 的遷移。4b 是 FE-DEPLOY-ACCEPT-PUSH-CANDIDATE-20261213（已封存 done），4c–4e 還沒有任務。
-- FE-DEAD-CODE-CLEANUP-R2-20261215（execute-plans PR #1241，open）：刪除三個 wrapper，並在該分支的 `docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md` 把下列義務交給本項。合併之前，三個 wrapper 仍在 `origin/dev`。
+- 沒有任務擁有本項。RC1 WP1.6 第 4 步（4b–4e）是部署管線的工作：4b 部署接受 push 產物、4c controller 直接派部署、4d 刪 gate 的 dispatch 模式與 watchdog、4e 刪 ACM；不含 hosted 驗收 spec 的遷移。4b 是 FE-DEPLOY-ACCEPT-PUSH-CANDIDATE-20261213（已封存 done），4c 是 DEV-ROOT-DEPLOY-FROM-PUSH-CANDIDATE-20261215（已封存 done，merged，等 hosted 驗收），4d、4e 還沒有任務。
+- FE-DEAD-CODE-CLEANUP-R2-20261215（execute-plans PR #1241，2026-12-15 14:05Z merged，`122eb1f43a`）：刪除三個 wrapper，並在 `docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md` 把下列義務交給本項。三個 wrapper 已不在 `origin/dev`。
 - execute-plans PR #729「DEV-HOSTED-JOURNEY: retire the pinned dev host」（open，2026-09-04 之後沒有更新，TaskStore 沒有對應的任務）：改過同一批檔案。開單時先決定沿用或關閉。
 - PPL-ALLOC-009、AG-DYNUI-FULL-006（皆已封存 done）：PPL spec 與 winner-branch spec 所屬的任務。
 
@@ -700,7 +712,7 @@ wrapper 刪除後，沒有任何測試斷言這五項。
 - `src/test/deploy-safe-defaults.test.ts:110`：斷言現行路由的文字「包含」`35.201.204.12`；spec 遷移後這條會失敗，要一起改。
 - `src/test/persona-hosted-proof-credentials.test.ts:24-25`：測試用的 URL 字串。
 - `crawl_final.mjs:2`：沒有呼叫者的腳本。
-- 三個 wrapper 本身（PR #1241 合併後消失）。
+- 三個 wrapper 本身（已由 PR #1241 刪除）。
 
 `authorized-write-proof` job（`pantheon-integration-gate.yml:1726`）在同一個 job 裡先跑 `scripts/ensure-persona-hosted-proof-servant.mjs`（`:1951`；它只接受 `api.dev.mvl-cap.tw`，script `:120-122`），再跑上面的 probe 與兩個 spec；所以這個 job 對任何一個主機都過不了。這些步驟只在手動的寫入證明路徑執行（`PANTHEON_PINT_HOSTED_PROBE` 預設 `"false"`，`:485`；步驟條件 `:1358`；job 條件 `:1729-1740`），一般 push／PR 的 gate 不受影響。
 
@@ -712,7 +724,7 @@ wrapper 刪除後，沒有任何測試斷言這五項。
 
 ### 已完成與仍缺內容
 
-三個 wrapper 的刪除在 PR #1241（open）。spec、probe 與 gate 都還沒改；A1–A5、G1–G5、主機遷移與 SRCM producer 全部未做。
+三個 wrapper 已由 PR #1241 刪除。spec、probe 與 gate 都還沒改；A1–A5、G1–G5、主機遷移與 SRCM producer 全部未做。
 
 ### 保留的正式流程
 
@@ -747,7 +759,7 @@ wrapper 刪除後，沒有任何測試斷言這五項。
 
 ### 遷移與刪除條件
 
-- **candidate**：三個只允許退休主機的 wrapper；**condition**：由 FE-DEAD-CODE-CLEANUP-R2-20261215 刪除；spec 與歷史 evidence 原樣保留。
+- **candidate**：三個只允許退休主機的 wrapper；**condition**：已由 FE-DEAD-CODE-CLEANUP-R2-20261215 刪除；spec 與歷史 evidence 原樣保留。
 - **candidate**：proposal probe 與 PPL spec；**condition**：有呼叫者或未完成的驗收，不能刪；先修主機與登入契約。
 - **candidate**：`crawl_final.mjs`；**condition**：沒有呼叫者，隨本項刪除。
 - **candidate**：gate 的 dispatch 結構；**condition**：屬 RC1 WP1.6，不在本項。
@@ -856,16 +868,36 @@ BFF 的 performance source-health status → 既有的 status label 與明確的
 
 ## F06｜前端死碼清理
 
-**建議優先序：P1。** Repository：`ajoe734/execute-plans`。文件狀態：`SOURCE_COMPLETE_PENDING_REVIEW_MERGE`。
+**建議優先序：P1。** Repository：`ajoe734/execute-plans`。文件狀態：`SOURCE_MERGED`。
 
-**處置：** 不開新單：清理由 FE-DEAD-CODE-CLEANUP-R2-20261215 交付（execute-plans PR #1241，open）。
+**處置：** 不開新單：清理由 FE-DEAD-CODE-CLEANUP-R2-20261215 交付，execute-plans PR #1241 已於 2026-12-15 14:05Z merged（`122eb1f43a`）。
 
 **登記簿：** RC4 WP4.6「replaced code and retired entry points stay in the repository」列（#8945）
 
 ### 既有任務與負責範圍
 
-- FE-DEAD-CODE-CLEANUP-R2-20261215（live；execute-plans PR #1241，open）。PR #1240（open）是它取代的前一版。
+- FE-DEAD-CODE-CLEANUP-R2-20261215（execute-plans PR #1241，merged）。PR #1240 是它取代的前一版，已關閉、未合併。
 
 ### 缺口與影響
 
-範圍：刪除 40 個未使用的 source module、3 個只允許退休主機的 manual workflow、16 個 direct dependency，package-lock 移除 39 個節點。清單與本地驗證在該分支的 `docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md`。合併、部署與 hosted 驗收依正式 gate 判定。三個 workflow 刪除後失去 runner 的驗收由 F04 承接。
+範圍：刪除 40 個未使用的 source module、3 個只允許退休主機的 manual workflow、16 個 direct dependency，package-lock 移除 39 個節點。清單與本地驗證在 `docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md`。部署與 hosted 驗收依正式 gate 判定。三個 workflow 刪除後失去 runner 的驗收由 F04 承接。
+
+### 驗收條件
+
+1. 40 個模組、16 個套件與 3 個 workflow 在合併後的 `dev` 沒有剩餘的使用者：已由 #1241 的獨立審查確認。
+2. 下一個帶有 `122eb1f43a` 的前端版本部署後，既有的頁面巡檢沒有因為缺少模組而失敗。這一條尚無結果。
+3. 失去 runner 的驗收全部列在維護紀錄，並由 F04 承接。
+
+### 資源與寫入上限
+
+- **cadence**：0；沒有新增排程、工作或 writer
+- **size／count**：淨減 4,979 行產品程式；evidence.json 338 行（上限 400）
+- **growth per day**：0
+- **cap／cleanup**：不適用
+
+### 固定版本來源
+
+- **file**：docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md；**url**：https://github.com/ajoe734/execute-plans/blob/122eb1f43ac5e2162c295c26ce21f58e2510958b/docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md
+- **file**：docs/deployment/evidence/FE-DEAD-CODE-CLEANUP-R2-20261215/evidence.json；**url**：https://github.com/ajoe734/execute-plans/blob/122eb1f43ac5e2162c295c26ce21f58e2510958b/docs/deployment/evidence/FE-DEAD-CODE-CLEANUP-R2-20261215/evidence.json
+- **file**：package.json；**url**：https://github.com/ajoe734/execute-plans/blob/122eb1f43ac5e2162c295c26ce21f58e2510958b/package.json
+- **url**：https://github.com/ajoe734/execute-plans/pull/1241

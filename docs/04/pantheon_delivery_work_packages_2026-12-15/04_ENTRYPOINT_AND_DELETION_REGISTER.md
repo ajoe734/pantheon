@@ -60,7 +60,7 @@ Pantheon 以 tracked source、tests、workflows、config 與動態名稱搜尋 c
 | Agora 的產物有兩條建立策略種子的路徑 | 兩條路徑接受的產物種類不重疊，不是同一產物的重複寫入。`agora_seed_bridge.py` 目前沒有 production consumer；先決定它承接的種類由誰餵入，再決定保留或刪除。 | P06 |
 | Factor HTTP token subclass 與 direct async cancellation 不一致 | cancellation／reaping 語意集中原 executor；ASGI watcher 保留為協定適配器，HTTP 特例在 caller 遷移後刪。 | G03 |
 | Survivorship 依 `_read_closed_days` 的函式名稱選讀取路徑（只有測試替換該函式時才走另一條） | 測試改在正式 store reader 注入；先遷移測試與 cleanup marker，再刪這個分支。 | P10 |
-| deploy／refresh／restore／candidate 多入口 | 沿原 RC1 WP1.6 收斂。4b 已 accepted；4c、4d、4e、5 的其餘部分、6、7、8 在 2026-12-15 沒有 live 任務。只有 L12 實作 refresh 搬移，L09 驗收 lease/freshness。 | L12、L09 |
+| deploy／refresh／restore／candidate 多入口 | 沿原 RC1 WP1.6 收斂。4b 已 accepted；4c 已 merged（#8953），等 hosted 驗收；4d、4e、5 的其餘部分、6、7、8 在 2026-12-15 沒有任務。只有 L12 實作 refresh 搬移，L09 驗收 lease/freshness。 | L12、L09 |
 | 仍被 integration gate 呼叫、但寫死退休主機的 `probe-persona-governed-proposal-live.mjs`、`persona-interaction-cross-repo-hosted.spec.ts`、`trade-journeys-cross-repo-hosted.spec.ts` | 改成現行 host/auth 邊界；不能當 dead code 刪除。 | F04 |
 
 ## 明確保留的合法不同責任
