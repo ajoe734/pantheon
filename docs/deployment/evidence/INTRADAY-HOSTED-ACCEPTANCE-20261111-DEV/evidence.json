@@ -153,5 +153,12 @@
     "every counted day and D/D+1: the sidecar's own official row is checked against the original minutes with the formal evaluate_aggregate tolerance; a contradiction rejects the day (official_minute_contradiction:<reasons>), an absent official value is listed as reconciliation record <day>/<symbol>.json:official.<field>",
     "volume basis mirrors intraday_reconcile.volume_basis: every configured category (intraday_odd, afterhours_odd, afterhours_fixed, block) exactly once, bound market, supported unit, non-negative amount, comparable volume = official total minus components; a missing category is named per path; official_total without components stays legal",
     "live_intraday.json: envelope, its metadata, observation and its metadata must carry one value per identity (tenant, binding, symbol, persona, persona binding); a conflicting one is refused, an absent one is accepted; persona carried anywhere must match the passed chain"
+  ],
+  "review_round_19_fixes": [
+    "chains sharing one decision_id whose decision/pending/settlement/grade originals differ are all rejected (conflicting_decision_originals); unrelated decisions are still verified independently",
+    "binding replacement needs retired_at, target_open_before_retirement=true and execution_target_bar_start < retired_at (retired_before_target_open); release_binding.deployment_mode must be paper and capital_pool_id must not differ from the decision's",
+    "settlement.fill carrying a conflicting symbol, tenant, decision_id, persona or binding is rejected; native fills without these optional fields still pass",
+    "minute manifest symbol_count, row_count and content_hash are recomputed as intraday_store._write_manifest does (manifest_summary_mismatch); the sidecar must carry waived=false and replication_eligible=true explicitly (missing_native_fields names the path)",
+    "offline only; 319 verifier tests pass in 10 parallel shards, git diff --check clean"
   ]
 }

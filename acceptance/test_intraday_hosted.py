@@ -1110,6 +1110,7 @@ def test_replay_sidecar_is_not_counted_or_chained(root, day):
 def rebind(root, **release):
     def put(v):
         v.update(retired_binding_id="bind-1", replacement_binding_id="bind-2",
+                 retired_at="2026-11-11T09:30:00+08:00", target_open_before_retirement=True,
                  release_binding={"binding_id": "bind-2", "tenant_id": "tenant-A",
                                   "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A", **release})
     chain_edit(root, "settlement.json", put)
@@ -1714,6 +1715,8 @@ def test_content_hash_forged_in_all_three_places_is_rejected(root):
     mpath = root / "store/normalized/tw_price_1m" / T / "manifest.json"
     manifest = json.loads(mpath.read_text())
     manifest["symbols"][SYMBOL]["content_hash"] = fake
+    manifest["content_hash"] = probe._sha256(probe._canonical(  # a forger also refreshes the day summary
+        {s: [e.get("status"), e.get("content_hash")] for s, e in sorted(manifest["symbols"].items())}))
     write(mpath, manifest)
     report = run(root)
     assert report["verdict"] != "passed"
@@ -1804,3 +1807,83 @@ def test_live_envelope_identity_conflicting_is_rejected(root, extra):
 def test_live_envelope_identity_agreeing_is_accepted(root):
     edit(root / "live_intraday.json", tenant_id="tenant-A", binding_id="bind-1", symbol=SYMBOL, persona_id="persona-A")
     assert run(root)["checks"]["live_intraday"]["status"] == "passed"
+
+
+# ---- review round 19
+def passed(report, name="chain:c1"):
+    return report["checks"][name]["status"] == "passed"
+
+
+def test_conflicting_copy_of_one_decision_rejects_both_but_unrelated_stays(root):
+    shutil.copytree(root / "chains" / "c1", root / "chains" / "c2")
+    chain_edit(root, "../c2/grade.json", lambda v: v.update(graded_at="2026-11-11T09:01:00+08:00"))
+    report = run(root)
+    assert not passed(report) and not passed(report, "chain:c2") and report["exit_code"] == 1
+    assert report["checks"]["chain:c1"]["reason"] == "conflicting_decision_originals"
+
+
+def test_second_copy_missing_pending_conflicts(root):
+    shutil.copytree(root / "chains" / "c1", root / "chains" / "c2")
+    (root / "chains" / "c2" / "pending.json").unlink()
+    report = run(root)
+    assert not passed(report) and report["exit_code"] == 1
+
+
+def test_unrelated_decision_chain_is_verified_independently(root):
+    shutil.copytree(root / "chains" / "c1", root / "chains" / "c2")
+    for name in ("decision", "pending", "settlement", "grade"):
+        path = root / "chains" / "c2" / (name + ".json")
+        path.write_text(path.read_text().replace("dec-1", "dec-9"))
+    report = run(root)
+    assert report["checks"]["chain:c1"]["reason" if False else "status"] == "passed"
+
+
+@pytest.mark.parametrize("edits", [
+    {"retired_at": "2026-11-11T08:00:00+08:00"}, {"target_open_before_retirement": False},
+    {"retired_at": None}, {"target_open_before_retirement": None}])
+def test_retirement_before_target_open_is_not_a_fill(root, edits):
+    rebind(root)
+    chain_edit(root, "settlement.json", lambda v: v.update(edits))
+    assert not passed(run(root))
+
+
+@pytest.mark.parametrize("release", [{"deployment_mode": "live"}, {"capital_pool_id": "pool-B"}])
+def test_release_binding_must_stay_paper_and_same_pool(root, release):
+    chain_edit(root, "decision.json", lambda v: v.setdefault("metadata", {}).update(capital_pool_id="pool-A"))
+    rebind(root, **{"capital_pool_id": "pool-A", **release})
+    assert not passed(run(root))
+    rebind(root, capital_pool_id="pool-A", deployment_mode="paper")
+    assert passed(run(root))
+
+
+@pytest.mark.parametrize("fill", [{"symbol": "2317"}, {"tenant_id": "tenant-B"}, {"decision_id": "dec-2"}])
+def test_fill_identity_conflict_is_rejected(root, fill):
+    chain_edit(root, "settlement.json", lambda v: v["fill"].update(fill))
+    assert not passed(run(root))
+
+
+def test_fill_matching_identity_still_passes(root):
+    chain_edit(root, "settlement.json", lambda v: v["fill"].update(symbol=SYMBOL, tenant_id="tenant-A", decision_id="dec-1"))
+    assert passed(run(root))
+
+
+def _t_manifest(root):
+    return root / "store" / "normalized" / "tw_price_1m" / T / "manifest.json"
+
+
+@pytest.mark.parametrize("edits", [{"symbol_count": 0, "row_count": 0, "content_hash": "0" * 64},
+                                   {"row_count": 1}, {"symbol_count": 7}, {"content_hash": "a" * 64}])
+def test_manifest_day_summary_is_recomputed(root, edits):
+    edit(_t_manifest(root), **edits)
+    report = run(root)
+    assert not passed(report) and report["checks"]["sessions"]["session_count"] == 20
+
+
+@pytest.mark.parametrize("key", ["waived", "replication_eligible"])
+def test_sidecar_without_explicit_non_waiver_is_rejected(root, key):
+    path = root / RECDIR_REL / T / (SYMBOL + ".json")
+    value = json.loads(path.read_text())
+    del value[key]
+    write(path, value)
+    report = run(root)
+    assert not passed(report) and report["checks"]["sessions"]["session_count"] == 20

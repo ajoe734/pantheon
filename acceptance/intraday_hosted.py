@@ -346,11 +346,30 @@ def read_manifest_strict(store, day):
     return manifest
 
 
+def check_manifest_summary(manifest, label):
+    """intraday_store._write_manifest's own day summary: counts and hash recomputed from the entries, never trusted."""
+    symbols = manifest.get("symbols")
+    if not isinstance(symbols, dict) or not all(isinstance(e, dict) for e in symbols.values()):
+        raise Unproven("manifest_summary_mismatch", f"{label}/manifest.json:symbols")
+    try:
+        rows = sum(int(e.get("row_count") or 0) for e in symbols.values())
+    except (TypeError, ValueError) as exc:
+        raise Unproven("manifest_summary_mismatch", f"{label}/manifest.json:symbols") from exc
+    gaps = [f"{label}/manifest.json:{k}" for k in ("symbol_count", "row_count", "content_hash") if manifest.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    need(type(manifest["symbol_count"]) is int and manifest["symbol_count"] == len(symbols)
+         and type(manifest["row_count"]) is int and manifest["row_count"] == rows, "manifest_summary_mismatch")
+    want = _sha256(_canonical({s: [e.get("status"), e.get("content_hash")] for s, e in sorted(symbols.items())}))
+    need(manifest["content_hash"] == want, "manifest_summary_mismatch")
+
+
 def check_store_origin(store, symbol, day, fetched):
     """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
     label = f"normalized/tw_price_1m/{day}"
     manifest = read_manifest_strict(store, day)
     need(manifest.get("dataset") == DATASET and manifest.get("session_date") == day, "manifest_not_minute_dataset")
+    check_manifest_summary(manifest, label)
     entry = manifest["symbols"].get(symbol) if manifest.get("symbols") else None
     if not isinstance(entry, dict):
         raise Unproven("missing_original", f"{label}/manifest.json:symbols.{symbol}")
@@ -545,7 +564,11 @@ def day_rows(store, symbol, day, now=None):
     code = native(symbol)
     rec = read_original_record(store.root, day, code)
     no_replay_marks(rec)  # shared by D and D+1 and by the session count
-    need(rec.get("outcome") == "pass" and not rec.get("waived") and rec.get("kind") == "reconciled", "reconciliation_not_pass")
+    absent = [f"reconciliation record {day}/{code}.json:{k}" for k in ("waived", "replication_eligible") if k not in rec]
+    if absent:  # intraday_reconcile._write_record always writes both; an absent flag is not an explicit non-waiver
+        raise Unproven("missing_native_fields", absent)
+    need(rec.get("outcome") == "pass" and rec["waived"] is False and rec["replication_eligible"] is True
+         and rec.get("kind") == "reconciled", "reconciliation_not_pass")
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
     entry = check_store_origin(store, code, day, fetched)
     check_source_refs(rec, entry, day, code)
@@ -692,15 +715,18 @@ def same_identity(record, tenant, persona_id, pcb, binding):
         need(src.get("binding_id") in (None, binding), "identity_conflict")
 
 
-def check_release_binding(settled, binding, tenant, decision, chain):
+def check_release_binding(settled, binding, tenant, decision, chain, plan):
     """A native binding replacement (paper_signal_producer retire path) must keep tenant and persona."""
-    keys = ("retired_binding_id", "replacement_binding_id", "release_binding")
+    keys = ("retired_binding_id", "replacement_binding_id", "release_binding", "retired_at", "target_open_before_retirement")
     if not any(k in settled for k in keys):
         return
     gaps = [f"{chain.name}/settlement.json:{k}" for k in keys if settled.get(k) in (None, "", {})]
     if gaps:
         raise Unproven("missing_native_fields", gaps)
     release = settled["release_binding"]
+    # paper_signal_producer: a binding retired at or before the target open supersedes; only an earlier open may fill
+    need(settled["target_open_before_retirement"] is True
+         and ts(plan["execution_target_bar_start"]) < ts(settled["retired_at"]), "retired_before_target_open")
     need(isinstance(release, dict) and settled["retired_binding_id"] == binding
          and settled["replacement_binding_id"] == release.get("binding_id") != binding, "release_binding_conflict")
     carried = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("tenant_id", "persona_capital_binding_id")
@@ -713,6 +739,10 @@ def check_release_binding(settled, binding, tenant, decision, chain):
         want = ids(key, decision)
         have = [v for v in (release.get(key), meta_of(release).get(key)) if v is not None]
         need(all(v == want for v in have) and (key != "persona_capital_binding_id" or have), "release_binding_other_persona")
+    need(release.get("deployment_mode") in (None, "paper"), "release_binding_not_paper")  # _shared_successor: paper only
+    pools = {v for rec in (decision, meta_of(decision)) for v in (rec.get("capital_pool_id"),) if v is not None}
+    need(release.get("capital_pool_id") in pools or release.get("capital_pool_id") is None or not pools,
+         "release_binding_other_capital_pool")
 
 
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
@@ -926,10 +956,12 @@ def check_chain(chain, store, now):
         need(embedded.get("status") == STATUS_PENDING and embedded.get("settlement_mode") == SETTLEMENT_MODE
              and "fill" in embedded and embedded["fill"] is None, "embedded_pending_state")
         need(embedded.get("plan") == plan, "embedded_pending_plan")
-    for record in (pending, settled, graded):
+    for record in (pending, settled, graded, settled["fill"]):
         same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
                       pending["binding_id"])
-    check_release_binding(settled, pending["binding_id"], tenant, decision, chain)
+    need(settled["fill"].get("decision_id") in (None, did), "decision_id_mismatch")
+    need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
+    check_release_binding(settled, pending["binding_id"], tenant, decision, chain, plan)
     need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
     need(type(plan.get("horizon_bars")) is int and plan["horizon_bars"] >= 1, "horizon_invalid")
     d_day, t_day = plan["decision_day"], plan["target_day"]
@@ -1040,6 +1072,30 @@ def check_live(root, identities=(), now=None):
 
 
 # ------------------------------------------------------------------ report
+def conflicting_chains(chains):
+    """Chains whose immutable originals disagree about one decision_id; unrelated decisions stay independent."""
+    groups, prints = {}, {}
+    for chain in chains:
+        raw, found = {}, set()
+        for name in ("decision", "pending", "settlement", "grade"):
+            try:
+                raw[name] = (chain / (name + ".json")).read_bytes()
+                value = json.loads(raw[name])
+            except (OSError, ValueError):
+                raw[name] = raw.get(name)
+                continue
+            if isinstance(value, dict) and isinstance(value.get("decision_id"), str):
+                found.add(value["decision_id"])
+        prints[chain] = raw
+        for did in found:
+            groups.setdefault(did, []).append(chain)
+    bad = set()
+    for members in groups.values():
+        if len(members) > 1 and len({tuple(sorted(prints[c].items())) for c in members}) > 1:
+            bad.update(members)
+    return bad
+
+
 def section(report, name, fn, *args):
     try:
         report["checks"][name] = {"status": "passed", **fn(*args)}
@@ -1080,7 +1136,12 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
         report["checks"]["chain"] = {"status": "unproven", "reason": "missing_original"}
         report["missing"].append("chains/<name>/")
     elif store_root.is_dir():
+        conflicts = conflicting_chains(chains)
         for chain in chains:
+            if chain in conflicts:
+                report["checks"]["chain:" + chain.name] = {"status": "unproven", "reason": "conflicting_decision_originals"}
+                report["missing"].append(f"chains/{chain.name}: one decision_id with differing originals")
+                continue
             section(report, "chain:" + chain.name, check_chain, chain, IntradayStore(store_root), now)
         report["checks"]["chain"] = {"status": "passed" if any(
             report["checks"]["chain:" + c.name]["status"] == "passed" for c in chains) else "unproven",
