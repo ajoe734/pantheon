@@ -5936,6 +5936,10 @@ def test_paper_ledger_replacement_continuity_verifies_pnl_snapshot_position_fact
         [{"symbol": "0050.TWSE", "quantity": 215.0, "multiplier": 2000.0, "mark_price": 200.0, "notional": 86000000.0}],
     )
     _run_fail("pf_empty_list", [])
+    held = {"symbol": "0050.TWSE", "quantity": 215.0, "multiplier": 1.0, "mark_price": 200.0, "notional": 43000.0}
+    alias_zero = {"symbol": "0050.TW", "quantity": 0.0}
+    _run_fail("pf_alias_zero_first", [alias_zero, held])
+    _run_fail("pf_alias_zero_last", [held, alias_zero])
 
 
 def test_paper_ledger_replacement_continuity_verifies_bff_summary_last_fill_status_avg_price_and_pb_last_fill_at(tmp_path):
@@ -12497,8 +12501,11 @@ def _cover_extra_holding_row(pbh, runtime_id):
 @pytest.mark.parametrize("side", ["before", "after"])
 @pytest.mark.parametrize("surface", ["runtime_rows", "telemetry_summary", "holdings"])
 @pytest.mark.parametrize("zero_first", [True, False])
-def test_paper_ledger_replacement_continuity_rejects_zero_duplicate_position(tmp_path, side, surface, zero_first):
-    """PR #8916: a zero row beside the held row of one position contradicts it in either order."""
+@pytest.mark.parametrize("zero_symbol", ["0050.TWSE", "0050.TW"])
+def test_paper_ledger_replacement_continuity_rejects_zero_duplicate_position(
+    tmp_path, side, surface, zero_first, zero_symbol
+):
+    """PR #8916: a zero row beside the held row of one position (or its alias) contradicts it in either order."""
     sc = _build_three_account_replacement_scenario(tmp_path)
     snap = sc[f"{side}_snapshot"]
     if surface == "holdings":
@@ -12511,7 +12518,11 @@ def test_paper_ledger_replacement_continuity_rejects_zero_duplicate_position(tmp
     held = next(r for r in rows if r.get("symbol") == "0050.TWSE")
     assert held["quantity"] != 0
     at = rows.index(held)
-    rows.insert(at if zero_first else at + 1, {**held, "quantity": 0})
+    zero = {**held, "symbol": zero_symbol, "quantity": 0}
+    if surface == "holdings" and zero_symbol != held["symbol"]:
+        # A distinct holding id, so only the holding identity can expose the alias.
+        zero["id"] = zero["holding_id"] = f"{held['runtime_id']}:{zero_symbol}"
+    rows.insert(at if zero_first else at + 1, zero)
     if surface == "holdings":
         # PM12 counts the extra row in its coverage totals.
         _cover_extra_holding_row(pbh, held["runtime_id"])
@@ -12549,6 +12560,31 @@ def test_paper_ledger_replacement_continuity_allows_single_zero_position_row(tmp
     for holder in (row, row["telemetry_summary"]):
         # The fixture may share one list between both fields, so assign fresh ones.
         holder["positions"] = [{"symbol": "2454.TWSE", "quantity": 0}, *[dict(p) for p in holder["positions"] if p["quantity"] != 0]]
+    res = _run_continuity_cli(tmp_path, sc)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["complete_proof"] is True
+
+
+@pytest.mark.parametrize("surface", ["runtime_rows", "telemetry_summary", "holdings"])
+def test_paper_ledger_replacement_continuity_keeps_other_exchange_zero_row(tmp_path, surface):
+    """The same code on another exchange is another holding, so its flat row is not a duplicate."""
+    sc = _build_three_account_replacement_scenario(tmp_path)
+    snap = sc["after_snapshot"]
+    if surface == "holdings":
+        pbh = snap["portfolio_book_holdings"]
+        rows = pbh["data"]["items"]
+    else:
+        row = snap["trading_pulse"]["data"]["runtime_rows"][0]
+        holder = row if surface == "runtime_rows" else row["telemetry_summary"]
+        rows = holder["positions"] = [dict(p) for p in holder["positions"]]
+    held = next(r for r in rows if r.get("symbol") == "0050.TWSE")
+    other = {"symbol": "0050.TWO", "quantity": 0}
+    if surface == "holdings":
+        other = {**held, **other, "instrument_id": "eq:0050.TWO"}
+        other["id"] = other["holding_id"] = f"{held['runtime_id']}:0050.TWO"
+    rows.append(other)
+    if surface == "holdings":
+        _cover_extra_holding_row(pbh, held["runtime_id"])
     res = _run_continuity_cli(tmp_path, sc)
     assert res.returncode == 0, res.stdout + res.stderr
     assert json.loads(res.stdout)["complete_proof"] is True

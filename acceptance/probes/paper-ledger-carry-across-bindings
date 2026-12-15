@@ -1463,6 +1463,13 @@ def _binding_effective_at_aligned(
     return aligned
 
 
+def _holding_identity(symbol):
+    """One position per runtime holding: Taiwan aliases share (code, exchange)."""
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    return PaperExecutionAlgorithm._taiwan_underlying_key(symbol) or symbol
+
+
 def _cash_share_instrument_id_matches_symbol(symbol, instrument_id):
     from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
 
@@ -3606,9 +3613,10 @@ def _parse_pnl_snapshot_position_facts(raw_position_facts):
         )
         if not sym:
             raise _ContinuityFailure("history_checkpoint_invalid")
-        if sym in seen_symbols:
+        holding_key = _holding_identity(sym)
+        if holding_key in seen_symbols:
             raise _ContinuityFailure("history_checkpoint_mismatch")
-        seen_symbols.add(sym)
+        seen_symbols.add(holding_key)
         qty = entry.get("quantity")
         if not _is_finite_number(qty):
             raise _ContinuityFailure("history_checkpoint_invalid")
@@ -5817,9 +5825,10 @@ def _parse_tp_positions(
         if not isinstance(sym, str) or not sym.strip() or not _is_finite_number(qty):
             raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
         sym = sym.strip()
-        if sym in seen_symbols:
+        holding_key = _holding_identity(sym)
+        if holding_key in seen_symbols:
             raise _ContinuityFailure("bff_trading_pulse_positions_mismatch")
-        seen_symbols.add(sym)
+        seen_symbols.add(holding_key)
         if expected_book_by_symbol and sym in expected_book_by_symbol:
             _verify_position_instrument_attrs(
                 entry, expected_book_by_symbol[sym], error_code="bff_trading_pulse_positions_mismatch",
@@ -7950,9 +7959,10 @@ def _verify_bff_readbacks(
                         raise _ContinuityUnverifiable("bff_surface_unavailable")
                     symbol = symbol.strip()
                     holding_id = item.get("holding_id") or item.get("id")
-                    if symbol in seen_symbols or holding_id in seen_holding_ids:
+                    holding_key = _holding_identity(symbol)
+                    if holding_key in seen_symbols or holding_id in seen_holding_ids:
                         raise _ContinuityFailure("bff_portfolio_book_holdings_mismatch")
-                    seen_symbols.add(symbol)
+                    seen_symbols.add(holding_key)
                     if holding_id:
                         seen_holding_ids.add(holding_id)
                     if symbol in cand_book:
