@@ -92,8 +92,32 @@ class _History:
         return copy.deepcopy(self.accounts[runtime_id]["history"])
 
 
-def _client(store, history, monkeypatch) -> TestClient:
+class _EquityRead:
+    """Stands in for the single-summary read with include=pool_equity_history.
+
+    Serves the compact three-column rows of the recorded summary rows, as the owner does,
+    and counts calls. ``retained`` overrides the owner's retained day count.
+    """
+
+    def __init__(self, accounts, retained=None):
+        self.accounts, self.retained, self.calls = accounts, retained or {}, []
+
+    def __call__(self, runtime_id):
+        self.calls.append(runtime_id)
+        summary = self.accounts[runtime_id]["summary"]
+        rows = summary.get("pool_risk_snapshots")
+        if not isinstance(rows, list):
+            return {"runtime_id": runtime_id}
+        compact = [{"as_of": r.get("as_of"), "equity": r.get("equity"), "initial_cash": r.get("initial_cash")}
+                   for r in copy.deepcopy(rows)]
+        return {"runtime_id": runtime_id, "pool_equity_history": compact,
+                "pool_risk_snapshot_retained_days": self.retained.get(runtime_id, len(compact))}
+
+
+def _client(store, history, monkeypatch, equity_read=None) -> TestClient:
     monkeypatch.setattr(owner_reads, "telemetry_paper_account_history", history)
+    monkeypatch.setattr(owner_reads, "telemetry_pool_equity_history",
+                        equity_read or _EquityRead(store.accounts))
     app = FastAPI()
     app.include_router(create_strategies_router(
         read_surface=store,
@@ -556,7 +580,7 @@ def test_summary_without_pool_risk_snapshots_marks_equity_unavailable(monkeypatc
     data, surfaces = body["data"], body["meta"]["surfaces"]
     assert data["equity"] is None and data["status"] == "partial"
     assert surfaces["paper_equity_series"] == {
-        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "pool_risk_snapshots_missing"}
+        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "pool_equity_history_missing"}
     assert len(data["fills"]) == 8 and data["account"]["fill_count"] == 8
 
 
@@ -736,7 +760,7 @@ def test_unvalued_first_row_keeps_session_start_and_owner_reason(monkeypatch) ->
     head = equity["series"][0]
     assert head["session"] == "2026-12-10" and head["equity"] is None
     assert head["pnl"] is None and head["return_on_initial_cash"] is None
-    assert head["null_reason"] == "no_known_owner_valuation"
+    assert head["null_reason"] == "equity_missing"
     assert equity["unvalued_row_count"] == 1 and equity["valued_row_count"] == 4
     assert equity["invalid_row_count"] == 0
     assert "paper_equity_series" not in body["meta"]["surfaces"]
@@ -751,6 +775,6 @@ def test_all_unvalued_rows_are_unavailable_not_an_empty_success(monkeypatch) -> 
     assert [p["session"] for p in equity["series"]] == ["2026-12-10"] and equity["series_start"] == "2026-12-10"
     assert equity["valued_row_count"] == 0
     assert body["meta"]["surfaces"]["paper_equity_series"] == {
-        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "no_known_owner_valuation"}
+        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "equity_missing"}
     assert body["data"]["status"] == "partial"
-    assert paper_results.equity_unavailable_reason(equity) == "no_known_owner_valuation"
+    assert paper_results.equity_unavailable_reason(equity) == "equity_missing"

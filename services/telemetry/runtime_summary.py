@@ -4261,6 +4261,7 @@ class RuntimeSummaryProjectionStore:
         *,
         tenant_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        include_pool_equity_history: bool = False,
     ) -> Optional[dict[str, Any]]:
         with self._lock:
             normalized_runtime_id = str(runtime_id).strip()
@@ -4271,7 +4272,9 @@ class RuntimeSummaryProjectionStore:
                     ensure_ascii=False,
                 )
                 summary = self._summaries.get(key)
-                return self._apply_staleness(summary, now=now) if summary else None
+                return self._apply_staleness(
+                    summary, now=now, include_pool_equity_history=include_pool_equity_history,
+                ) if summary else None
 
             matches = [
                 summary
@@ -4282,7 +4285,8 @@ class RuntimeSummaryProjectionStore:
             # when the runtime identity is unambiguous.
             if len(matches) != 1:
                 return None
-            return self._apply_staleness(matches[0], now=now)
+            return self._apply_staleness(
+                matches[0], now=now, include_pool_equity_history=include_pool_equity_history)
 
     def list(
         self,
@@ -4379,8 +4383,14 @@ class RuntimeSummaryProjectionStore:
         summary: dict[str, Any],
         *,
         now: Optional[datetime] = None,
+        include_pool_equity_history: bool = False,
     ) -> dict[str, Any]:
         projected = _clone_json_value(_pool_risk_snapshot.served_view(summary))
+        if include_pool_equity_history:
+            # From the unclipped retained rows, never from the served 20.
+            history = _pool_risk_snapshot.equity_history(summary)
+            if history is not None:
+                projected["pool_equity_history"] = history
         if (
             now is not None
             and (
