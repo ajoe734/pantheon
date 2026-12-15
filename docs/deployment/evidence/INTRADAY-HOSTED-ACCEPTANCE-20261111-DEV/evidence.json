@@ -86,5 +86,12 @@
     "pending.settlement_mode=replay rejected, native delayed_simulated required and compared with settlement (not_delayed_simulated); absent pending.status/settlement_mode, settlement.status and grade.status are listed as <chain>/<file>:<field> in missing",
     "grade/pending/settlement top-level or metadata tenant_id, persona_id, binding_id conflicting with the decision rejected (identity_conflict); absent identity fields on a native record are not forced",
     "live observation observed_at/decision_time later than the evaluation now rejected (future_time)"
+  ],
+  "round7_rejected": [
+    "sessions: symbol-days whose fetched/reconciled/availability lie after the evaluation now are rejected (not_yet_available_at_now) and not counted; applied to D and D+1 as well",
+    "native metadata.settlement_mode=replay in decision or either decision_out rejected (replay_not_evidence); any value other than delayed_simulated rejected (settlement_mode_conflict)",
+    "persona_id and persona_capital_binding_id compared field by field across decision top level, metadata, decision_out and grade/pending/settlement (identity_conflict); persona and binding never substituted",
+    "missing originals named: raw _envelope.fetched_at, decision metadata persona fields, decision_out persona fields",
+    "non-object minute manifest on a quarantine day is reported as unproven (unreadable_minute_manifest) instead of raising"
   ]
 }

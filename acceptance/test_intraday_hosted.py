@@ -827,3 +827,58 @@ def test_live_observation_in_the_future_is_rejected(root):
     write(root / "live_intraday.json", live)
     report = run(root)
     assert report["checks"]["live_intraday"]["reason"] == "future_time" and report["verdict"] != "passed"
+
+
+# ---- review round 7 regressions
+def test_days_not_yet_available_at_now_are_not_counted(root):
+    for day in ("2026-10-13", "2026-10-14"):
+        shutil.rmtree(root / RECDIR / day)
+    add_day(IntradayStore(root / "store"), SYMBOL, "2026-12-02")  # fetched/reconciled after NOW_TS
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] == 19 and report["verdict"] == "unproven"
+    assert any(b["reason"] == "not_yet_available_at_now" for b in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_replay_settlement_mode_in_native_metadata_is_rejected(root):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(settlement_mode="replay"))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(settlement_mode="replay"))
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(settlement_mode="live"))
+    chain_edit(root, "decision.json", lambda v: v["metadata"].pop("settlement_mode"))
+    assert reason(run(root))["reason"] == "settlement_mode_conflict"
+
+
+def test_persona_and_binding_conflicts_across_layers_are_rejected(root):
+    chain_edit(root, "decision.json", lambda v: v.update(persona_id="persona-B"))
+    assert reason(run(root))["reason"] == "identity_conflict"
+    chain_edit(root, "decision.json", lambda v: v.pop("persona_id"))
+    edit(root / CHAIN / "grade.json", persona_capital_binding_id="persona-A")
+    assert reason(run(root))["reason"] == "identity_conflict"
+
+
+def test_missing_persona_fields_and_raw_fetched_at_are_named(root):
+    chain_edit(root, "decision.json", lambda v: [v["metadata"].pop(k) for k in ("persona_id", "persona_capital_binding_id")])
+    report = run(root)
+    assert {"c1/decision.json:metadata.persona_id", "c1/decision.json:metadata.persona_capital_binding_id"} <= set(report["missing"])
+
+
+def test_raw_envelope_without_fetched_at_is_named(root):
+    import gzip
+    raw = next((root / "store" / "raw" / "tw_price_1m" / D).glob(SYMBOL + ".raw*"))
+    with gzip.open(raw, "rt", encoding="utf-8") as handle:
+        lines = [json.loads(x) for x in handle if x.strip()]
+    del lines[0]["_envelope"]["fetched_at"]
+    with gzip.open(raw, "wt", encoding="utf-8") as handle:
+        handle.write("\n".join(json.dumps(x) for x in lines) + "\n")
+    report = run(root)
+    assert reason(report)["status"] == "unproven" and any(m.endswith(":_envelope.fetched_at") for m in report["missing"])
+
+
+def test_non_object_quarantine_day_manifest_is_structured_unproven(root):
+    path = root / "store" / "normalized" / "tw_price_1m" / "2026-10-12" / "manifest.json"
+    path.write_text("[1]", encoding="utf-8")
+    report = run(root)
+    assert report["verdict"] == "unproven"
+    assert any(b.get("quarantine") or b["date"] == "2026-10-12" for b in report["checks"]["sessions"]["rejected_symbol_days"])

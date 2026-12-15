@@ -123,6 +123,9 @@ def not_replay(*records):
             need(not record.get(mark) and not meta.get(mark), "replay_not_evidence")
         for key in ("mode", "run_mode", "label", "evidence_mode"):
             need("replay" not in (str(record.get(key)), str(meta.get(key))), "replay_not_evidence")
+        # native paper_signal_producer metadata field: replay is never evidence, nothing else may contradict the mode
+        need(meta.get("settlement_mode") != "replay", "replay_not_evidence")
+        need(meta.get("settlement_mode") in (None, SETTLEMENT_MODE), "settlement_mode_conflict")
         # alpha_templates.evaluator stamps replays live_or_paper_evidence=False
         need(record.get("live_or_paper_evidence") is not False and meta.get("live_or_paper_evidence") is not False,
              "replay_not_evidence")
@@ -253,6 +256,8 @@ def check_store_origin(store, symbol, day, fetched):
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
         need(header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+        if header.get("fetched_at") in (None, ""):
+            raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
         got = ts(header.get("fetched_at"))
         need(got >= floor, "fetched_before_publication")  # SD 6.4 step 1: KBar is published 15:50
         stamps.append(got)
@@ -276,7 +281,7 @@ def check_store_origin(store, symbol, day, fetched):
         need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
 
 
-def day_rows(store, symbol, day):
+def day_rows(store, symbol, day, now=None):
     """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
     code = native(symbol)
     rec = read_original_record(store.root, day, code)
@@ -284,6 +289,7 @@ def day_rows(store, symbol, day):
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
     check_store_origin(store, code, day, fetched)
     need(fetched <= reconciled <= available, "record_time_order")
+    need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
     need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
     rows = read_reconciled_rows(store, code, day)
@@ -294,7 +300,7 @@ def day_rows(store, symbol, day):
     return rows
 
 
-def check_sessions(store_root):
+def check_sessions(store_root, now=None):
     store = IntradayStore(store_root)
     records = Path(store_root) / RECONCILED_DIR
     good, bad, missing, waived, seen = {}, [], [], 0, set()
@@ -310,7 +316,7 @@ def check_sessions(store_root):
             key = (day, native(symbol))
             need(key not in seen, "duplicate_symbol_day")
             seen.add(key)
-            day_rows(store, symbol, day)
+            day_rows(store, symbol, day, now)
             good.setdefault(day, set()).add(key[1])
         except (Unproven, ValueError, OSError, AttributeError, TypeError, IntradayStoreError) as exc:
             bad.append({"date": day, "symbol": symbol, "reason": getattr(exc, "code", type(exc).__name__)})
@@ -327,7 +333,13 @@ def check_sessions(store_root):
             need(date.fromisoformat(path.parent.name).isoformat() == path.parent.name
                  and is_trading_day(path.parent.name), "quarantine_not_trading_day")
             ts(rec.get("quarantined_at"))
-            entry = ((store.read_manifest(path.parent.name) or {}).get("symbols") or {}).get(native(path.stem))
+            manifest = store.read_manifest(path.parent.name)
+            label = f"normalized/tw_price_1m/{path.parent.name}/manifest.json"
+            if manifest is None:
+                raise Unproven("missing_original", label)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
+                raise Unproven("unreadable_minute_manifest", label)
+            entry = (manifest.get("symbols") or {}).get(native(path.stem))
             if not isinstance(entry, dict):
                 raise Unproven("missing_original", f"normalized/tw_price_1m/{path.parent.name}/manifest.json:symbols.{path.stem}")
             need(entry.get("status") == STATUS_QUARANTINED and entry.get("reason") == rec["reason"],
@@ -348,12 +360,22 @@ def meta_of(record):
     return record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
 
 
-def person(decision):
-    meta = meta_of(decision)
+def ids(key, *records):
+    """Every value a layer carries for one identity field; two different values conflict."""
+    found = {r.get(key) for rec in records for r in (rec, meta_of(rec)) if r.get(key) is not None}
+    need(len(found) <= 1, "identity_conflict")
+    return found.pop() if found else None
+
+
+def person(decision, label="decision.json"):
     tenant = text(decision.get("tenant_id"), "missing_tenant_id")
-    need(meta.get("tenant_id") in (None, tenant), "tenant_mismatch")
-    persona = meta.get("persona_id") or meta.get("persona_capital_binding_id")
-    return tenant, text(persona, "missing_persona_identity")
+    need(ids("tenant_id", decision) in (None, tenant), "tenant_mismatch")
+    persona, binding = ids("persona_id", decision), ids("persona_capital_binding_id", decision)
+    absent = [f"{label}:metadata.{k}" for k, v in (("persona_id", persona), ("persona_capital_binding_id", binding))
+              if v is None]
+    if len(absent) == 2:
+        raise Unproven("missing_persona_identity", absent)
+    return tenant, text(persona or binding, "missing_persona_identity")
 
 
 def native_bar(bars, start):
@@ -369,15 +391,13 @@ def session_bars(rows, freq, symbol, day):
         raise Unproven("bars_not_aggregable") from exc
 
 
-def same_identity(record, tenant, persona, binding, dmeta):
-    """Identity a native record happens to carry must not contradict the decision's; absent is not forced."""
-    meta = meta_of(record)
-    for src in (record, meta):
+def same_identity(record, tenant, persona_id, pcb, binding):
+    """Identity a native record carries must not contradict the decision's, field by field; absent is not forced."""
+    for src in (record, meta_of(record)):
         need(src.get("tenant_id") in (None, tenant), "identity_conflict")
-        need(src.get("persona_id") in (None, persona, dmeta.get("persona_id")), "identity_conflict")
+        need(src.get("persona_id") in (None, persona_id), "identity_conflict")
+        need(src.get("persona_capital_binding_id") in (None, pcb), "identity_conflict")
         need(src.get("binding_id") in (None, binding), "identity_conflict")
-        need(src.get("persona_capital_binding_id") in (None, dmeta.get("persona_capital_binding_id"), persona),
-             "identity_conflict")
 
 
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
@@ -393,8 +413,12 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     need(out["decision_id"] == did and native(out["symbol"]) == native(decision["symbol"]), "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
     for key in ("persona_id", "persona_capital_binding_id"):
-        need(len({v for v in (dmeta.get(key), out_meta.get(key)) if v is not None}) <= 1, "decision_out_persona")
-    need((out_meta.get("persona_id") or out_meta.get("persona_capital_binding_id")) == persona, "decision_out_persona")
+        need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
+             "decision_out_persona")
+    if ids("persona_id", out) is None and ids("persona_capital_binding_id", out) is None:
+        raise Unproven("missing_persona_identity", [f"{chain.name}/pending.json:decision_out.metadata.{k}"
+                                                    for k in ("persona_id", "persona_capital_binding_id")])
+    need((ids("persona_id", out) or ids("persona_capital_binding_id", out)) == persona, "decision_out_persona")
     bound = [v for v in (decision["binding_id"], dmeta.get("binding_id"), out["binding_id"], out_meta.get("binding_id"))
              if v is not None]
     need(all(v == pending["binding_id"] for v in bound), "decision_binding_mismatch")
@@ -461,7 +485,7 @@ def check_chain(chain, store, now):
             if dig(docs[n], k) in (None, "", {})]
     if gaps:
         raise Unproven("missing_native_fields", gaps)
-    tenant, persona = person(decision)
+    tenant, persona = person(decision, f"{chain.name}/decision.json")
     graded_at = ts(graded.get("graded_at"))
     did, symbol = text(decision.get("decision_id"), "missing_decision_id"), text(decision.get("symbol"), "missing_symbol")
     code = native(symbol)
@@ -477,7 +501,8 @@ def check_chain(chain, store, now):
     frequency_minutes(freq)
     check_origin(chain, decision, pending, settled, plan, tenant, persona, did)
     for record in (pending, settled, graded):
-        same_identity(record, tenant, persona, pending["binding_id"], meta_of(decision))
+        same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
+                      pending["binding_id"])
     need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
     need(type(plan.get("horizon_bars")) is int and plan["horizon_bars"] >= 1, "horizon_invalid")
     d_day, t_day = plan["decision_day"], plan["target_day"]
@@ -492,12 +517,12 @@ def check_chain(chain, store, now):
     need(available <= decided < submission_cutoff(date.fromisoformat(t_day)), "decision_window")
     need(ts(plan["execution_target_bar_start"]) == session_bounds(date.fromisoformat(t_day))[0], "target_bar_start")
     # D data: the decided bucket's own recorded availability, never earlier than its row stamps.
-    d_bars = session_bars(day_rows(store, symbol, d_day), freq, code, d_day)
+    d_bars = session_bars(day_rows(store, symbol, d_day, now), freq, code, d_day)
     end = ts(plan["bar_event_time"])
     d_bar = [b for b in d_bars if ts(b["bar_end"]) == end and b.get("partial") is not True]
     need(len(d_bar) == 1 and ts(d_bar[0]["bar_availability_ts"]) == available, "decision_bar_availability_mismatch")
     # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
-    t_rows = day_rows(store, symbol, t_day)
+    t_rows = day_rows(store, symbol, t_day, now)
     t_bars = session_bars(t_rows, freq, code, t_day)
     first = native_bar(t_bars, session_bounds(date.fromisoformat(t_day))[0])
     need(settled.get("status") == STATUS_SETTLED and settled.get("settlement_mode") == SETTLEMENT_MODE, "not_delayed_simulated")
@@ -586,7 +611,7 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
         report["checks"]["sessions"] = {"status": "unproven", "reason": "missing_original"}
         report["missing"].append("store/")
     else:
-        sessions = check_sessions(store_root)
+        sessions = check_sessions(store_root, now)
         enough = (sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
                   and not sessions["missing_originals"])
         reason = (None if enough else
