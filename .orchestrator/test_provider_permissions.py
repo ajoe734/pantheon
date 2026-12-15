@@ -2661,15 +2661,9 @@ EOF
         config = {
             "providers": {"antigravity": {"antigravity": {"cli": "agy"}}},
         }
-        token = Path(os.path.expanduser("~/x-token"))
         silent = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="", stderr="")
-        with (
-            mock.patch.object(
-                provider_permissions, "_antigravity_auth_metadata",
-                return_value={"oauth_token_exists": True, "gemini_api_key_present": False, "oauth_token": str(token)},
-            ),
-            mock.patch.object(provider_permissions, "run_command", return_value=silent),
-        ):
+        p1, p2 = self._probe_patches(mock.Mock(return_value=silent))
+        with p1, p2:
             record = provider_permissions._antigravity_auth_probe(config, "antigravity", "/usr/bin/agy")
         self.assertFalse(record["ready"])
         self.assertEqual(record["status"], "empty_output")
@@ -2685,15 +2679,10 @@ EOF
                 }
             },
         }
-        token = Path(os.path.expanduser("~/x-token"))
         success = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout="OK\n", stderr="")
-        with (
-            mock.patch.object(
-                provider_permissions, "_antigravity_auth_metadata",
-                return_value={"oauth_token_exists": True, "gemini_api_key_present": False, "oauth_token": str(token)},
-            ),
-            mock.patch.object(provider_permissions, "run_command", return_value=success) as run_command,
-        ):
+        run_command = mock.Mock(return_value=success)
+        p1, p2 = self._probe_patches(run_command)
+        with p1, p2:
             record = provider_permissions._antigravity_auth_probe(config, "antigravity", "/usr/bin/agy")
 
         self.assertTrue(record["ready"])
@@ -2811,7 +2800,10 @@ EOF
         }
 
     def _probe_patches(self, run_command_mock):
-        token = Path(os.path.expanduser("~/x-token"))
+        # The probe binds a native log even when run_command is mocked.
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"PANTHEON_STATUS_ROOT": root}))
+        token = Path(root) / "x-token"
         return (
             mock.patch.object(
                 provider_permissions, "_antigravity_auth_metadata",
