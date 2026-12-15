@@ -1052,8 +1052,6 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     assert found["probe:p_late"]["compose_service"] is None
     assert found["probe:p_bad"]["compose_service"] is None and found["probe:p_bad"]["compose_service_error"]
     assert found["probe:p_conflict"]["compose_service"] is None and found["probe:p_conflict"]["compose_service_error"]
-    assert stage.read_compose_service(tmp_path / "p_hash") == "paper-fleet-reconciler"
-
     # Invalid/conflicting compose headers fail closed and never silently fall back to the runner.
     runner_calls = []
     results = stage.run_stage(

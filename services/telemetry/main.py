@@ -944,10 +944,6 @@ def _build_retention_job() -> HeartbeatRetentionJob:
     )
 
 
-def _get_retention_job() -> HeartbeatRetentionJob | None:
-    return _retention_job
-
-
 def run_heartbeat_retention_once(*, now: Any = None, timeout: float = 60.0) -> dict[str, Any]:
     """Execute one bounded heartbeat retention pass on the background loop."""
     if _retention_job is None:

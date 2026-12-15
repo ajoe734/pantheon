@@ -1080,12 +1080,6 @@ def _group_records_by_instrument(records: Sequence[Mapping[str, Any]]) -> dict[s
     return grouped
 
 
-def _build_valid_no_leakage_windows(
-    grouped: Mapping[str, Sequence[Mapping[str, Any]]],
-) -> tuple[InstrumentWindow, ...]:
-    return _build_future_blind_window_admission(grouped).windows
-
-
 def _build_future_blind_window_admission(
     grouped: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> FutureBlindWindowAdmission:
@@ -1206,43 +1200,6 @@ def _build_blind_future_audit_windows(
             f"need at least {DEFAULT_CASE_COUNT} blind future audit windows, found {len(windows)}"
         )
     return tuple(windows)
-
-
-def _window_from_rows(
-    instrument: str,
-    rows: Sequence[Mapping[str, Any]],
-    start_index: int,
-) -> InstrumentWindow | None:
-    observe_rows = tuple(dict(row) for row in rows[start_index : start_index + LOOKBACK_BARS])
-    feedback_start = start_index + LOOKBACK_BARS
-    holdout_start = feedback_start + FEEDBACK_BARS
-    future_start = holdout_start + HOLDOUT_BARS
-    feedback_rows = tuple(dict(row) for row in rows[feedback_start : feedback_start + FEEDBACK_BARS])
-    holdout_rows = tuple(dict(row) for row in rows[holdout_start : holdout_start + HOLDOUT_BARS])
-    future_rows = tuple(dict(row) for row in rows[future_start : future_start + FUTURE_HOLDOUT_BARS])
-    if not (observe_rows and feedback_rows and holdout_rows and future_rows):
-        return None
-    observe_direction = _direction(_period_return(observe_rows[0], observe_rows[-1]))
-    feedback_direction = _direction(_period_return(observe_rows[-1], feedback_rows[-1]))
-    holdout_direction = _direction(_period_return(feedback_rows[-1], holdout_rows[-1]))
-    future_direction = _direction(_period_return(holdout_rows[-1], future_rows[-1]))
-    if not (observe_direction and feedback_direction):
-        return None
-    if holdout_direction != feedback_direction or future_direction != feedback_direction:
-        return None
-    return InstrumentWindow(
-        instrument=instrument,
-        execution_symbol=_execution_symbol_for(instrument),
-        start_index=start_index,
-        observe_rows=observe_rows,
-        feedback_rows=feedback_rows,
-        holdout_rows=holdout_rows,
-        future_holdout_rows=future_rows,
-        observe_direction=observe_direction,
-        feedback_direction=feedback_direction,
-        holdout_direction=holdout_direction,
-        future_direction=future_direction,
-    )
 
 
 def _window_from_rows_without_future_admission(
