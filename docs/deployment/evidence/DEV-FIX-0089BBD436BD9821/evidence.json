@@ -1,0 +1,14 @@
+{
+  "task": "DEV-FIX-0089BBD436BD9821",
+  "origin_card": "BFF-STRATEGY-PAPER-RESULTS-20261215",
+  "base": "bb5450698e (dev)",
+  "reproduction": "Old stub list_runtime_summaries(self, *, tenant_id) -> TypeError unexpected keyword include_retired; 2 failed, 6 passed (production_factory..., cookie_session...)",
+  "change": "services/control-plane/bff/tests/test_telemetry_owner_read_wiring.py only: stub takes explicit tenant_id=None, include_retired=False; filters retired rows per runtime_summary.py:4270; adds retired fixture row and asserts include_retired False is passed.",
+  "verification": {
+    "full_file": "8 passed",
+    "adjacent": "test_telemetry_owner_read_wiring, test_owner_read_wiring, test_lifecycle_telemetry_governance_ports, test_owner_read_context_lifespan, test_owner_unavailable_503_consistency: 103 passed",
+    "env": "fresh venv with requirements.txt + pytest"
+  },
+  "no_production_change": true,
+  "handback": "Merge, then rerun extended batch on BFF-STRATEGY-PAPER-RESULTS-20261215"
+}

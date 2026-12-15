@@ -62,8 +62,9 @@ class Fixture:
             "event_id": "hb-1", "event_type": "runtime_state_snapshot", "created_at": "2026-12-04T01:00:00Z",
             **base, "binding_id": "new", "deployment_stage": "paper", "environment": "paper",
             "metrics": {"state_snapshot": 1}, "metadata": {"account_facts": facts}})
-        summary = next(iter(self.store._summaries.values()))
-        return summary
+        # Tests mutate the served snapshot. A duplicate publication must not
+        # be needed to repair accidental writes into the projection itself.
+        return self.store.get(self.runtime_id)
 
     def snapshot(self, summary):
         path = self.root / "snapshot.json"
@@ -143,6 +144,27 @@ def test_bff_read_model_realized_pnl_is_judged_against_the_ledger_file(fx):
     summary = fx.publish()
     summary["binding_id"] = summary["runtime_binding_id"] = "other"
     assert "bff_realized_pnl" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+
+
+def test_null_lineage_and_republication_match_the_saved_book(fx):
+    from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
+
+    assert fx.publish()["paper_account_lineage_binding_ids"] == ["old", "new"]
+    saved = json.loads(fx.path.read_text())
+    for second, lineage in enumerate((None, ["old", "new"]), 1):
+        saved["binding_lineage"] = lineage
+        facts = {**ledger_book_from_state(saved), "ledger_revision": saved["ledger_revision"]}
+        summary = fx.store.project_event({
+            **{k: v for k, v in fx.identity.items() if k != "deployment_mode"},
+            "event_id": f"republish-{second}", "event_type": "runtime_state_snapshot",
+            "created_at": f"2026-12-04T01:00:0{second}Z", "binding_id": "new",
+            "deployment_stage": "paper", "metrics": {"state_snapshot": 1},
+            "metadata": {"account_facts": facts}})
+        assert probe.compare_account(saved, summary, fx.binding) == []
+        if lineage is None:
+            assert "paper_account_lineage_binding_ids" not in summary
+        else:
+            assert summary["paper_account_lineage_binding_ids"] == lineage
 
 
 def test_positions_status_and_lineage_are_judged(fx):
