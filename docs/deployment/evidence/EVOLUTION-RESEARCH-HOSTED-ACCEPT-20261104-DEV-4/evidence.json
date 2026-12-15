@@ -3,8 +3,8 @@
   "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
   "owner": "Claude",
   "reviewer": "Codex",
-  "base_sha": "7d28c554c789f58a5c3ae0c5f5a6697f80d3c837",
-  "tested_source_sha": "3b562c2b76136c3dccb5fbec03351542f0f7657d",
+  "base_sha": "5ddd7f56f8e5d5b979bc2a2aa9ca9c223b1c9892",
+  "tested_source_sha": "c3e5748439465e650c95a57f93554f4364f3ae07",
   "source_blobs": {
     "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
     "scripts/acceptance/evolution-research-owner-readback": "efda722ca596f482dd6cbfe2fb143e68b3e680be",
@@ -39,7 +39,7 @@
   "validations": [
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
-      "at": "3b562c2b76136c3dccb5fbec03351542f0f7657d",
+      "at": "c3e5748439465e650c95a57f93554f4364f3ae07",
       "exit": 0,
       "passed": 404
     }
