@@ -493,3 +493,66 @@ def test_every_intermediate_binding_needs_a_possible_lifetime(effective_at, reti
         assert_legacy_only(report, did)
     else:
         assert_failed(report, "invalid_outcome_evidence", did)
+
+
+def set_owner(records, did, field, value, *, copies):
+    """Edit the frozen decision in both records so they still agree with each other."""
+    for name in ("#intraday-pending", "#intraday-settlement"):
+        out = records[did + name]["decision_out"]
+        for part in copies:
+            target = out if part == "out" else out.setdefault("metadata", {})
+            if value is None:
+                target.pop(field, None)
+            else:
+                target[field] = value
+
+
+@pytest.mark.parametrize("field,value,copies", [
+    (field, "another-owner", copies)
+    for field in ("tenant_id", "runtime_id", "capital_pool_id", "persona_id")
+    for copies in (("out",), ("metadata",), ("out", "metadata"))
+] + [(field, None, ("out",)) for field in ("tenant_id", "runtime_id", "capital_pool_id")])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_old_decision_must_belong_to_the_source_binding(field, value, copies, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+    if mixed:
+        current = add_current_sample(stores, records, did, bindings, destination)
+        assert run(bindings, stores)["exit_code"] == 0
+    set_owner(records, did, field, value, copies=copies)
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    if mixed:
+        assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+def test_source_tenant_recorded_only_in_binding_metadata_still_proves_ownership():
+    bindings, stores, _, did, _ = cut_over_world()
+    source = bindings[0]
+    tenant = source.pop("tenant_id")
+    source.setdefault("metadata", {})["tenant_id"] = tenant
+    for binding in bindings[1:]:
+        binding.pop("tenant_id")
+        binding["metadata"]["tenant_id"] = tenant
+    records = stores[source["binding_id"]]._decision_records
+    records[did + "#intraday-settlement"]["release_binding"].pop("tenant_id")
+    assert_legacy_only(run(bindings, stores), did)
+
+
+@pytest.mark.parametrize("pause_start,covered", [
+    ("2026-12-01T07:00:00Z", True), ("2026-12-01T07:00:00.000001Z", False),
+])
+def test_decision_clock_bounds_the_release_from_below(pause_start, covered):
+    bindings, stores, _, did = released_world(replacement=False)
+    source = retire_destination(bindings)
+    source["effective_at"] = "2026-11-30T07:00:00Z"
+    source["metadata"].pop("operator_pause_window")
+    market_pause(source, pause_start, "2026-12-02T20:00:00Z")
+    bindings[-1]["metadata"]["operator_pause_window"].update(
+        paused_at="2026-12-03T03:00:00Z", resumed_at="2026-12-03T04:00:00Z")
+    report = run(bindings, stores)
+    if covered:
+        assert_failed(report, "paused_enqueued", did)
+    else:
+        assert report["waiting"] == ["release_pause_unproven:" + did]
+        assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []

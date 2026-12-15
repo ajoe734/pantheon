@@ -209,6 +209,17 @@ def _paused_throughout(intervals, first, last):
     return reach > last
 
 
+def _require_source_ownership(binding, out):
+    """The parked writer always stamped these three; no copy may name another owner."""
+    meta, detail = binding.get("metadata") or {}, out.get("metadata") or {}
+    for field in ("tenant_id", "runtime_id", "capital_pool_id", "persona_id"):
+        owner = binding.get(field) or meta.get(field)
+        if field != "persona_id" and (not owner or out.get(field) != owner):
+            raise ValueError("decision ownership not proven")
+        if owner and any(part.get(field, owner) != owner for part in (meta, out, detail)):
+            raise ValueError("contradictory decision ownership")
+
+
 def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target, intervals, now):
     """Judge an old-shape marker without inventing its release time.
 
@@ -229,6 +240,7 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
             or settled.get("target_day", plan["target_day"]) != plan["target_day"]
             or plan["target_day"] != target.astimezone(TAIPEI_TZ).date().isoformat()):
         raise ValueError("incomplete ownership")
+    _require_source_ownership(binding, out)
     decided = parse_ts(out["timestamp"])
     if (parse_ts(plan["decision_time"]) != decided or not decided <= target
             or (binding.get("effective_at") and parse_ts(binding["effective_at"]) > decided)):
@@ -236,8 +248,10 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
     settled_at = parse_ts(settled["settled_at"]) if "settled_at" in settled else None
     # A recorded settlement clock fixes which destination was current when it was written.
     destination = _destination_at(binding, by_id, settled_at or latest, None, settled, marker, pending)
-    # Lower bounds come from binding records and a recorded settlement clock only.
-    lower = [parse_ts(destination["effective_at"])] if destination.get("effective_at") else []
+    # Lower bounds: the verified decision clock, binding records and a recorded settlement clock.
+    lower = [decided]
+    if destination.get("effective_at"):
+        lower.append(parse_ts(destination["effective_at"]))
     step, previous = binding, None
     while step is not destination:
         child = by_id[step["replacement_binding_id"]]
@@ -262,16 +276,16 @@ def _judge_pre_r2_release(binding, by_id, did, pending, settled, marker, target,
         lower.append(settled_at)
         if any(start <= settled_at and (not end or settled_at < end) for start, end in intervals):
             return "settled_while_paused"
-    earliest = max(lower) if lower else None
-    if earliest and earliest > latest:
+    earliest = max(lower)
+    if earliest > latest:
         raise ValueError("empty release window")
-    if earliest and _paused_throughout(intervals, earliest, latest):
+    if _paused_throughout(intervals, earliest, latest):
         return "paused_enqueued"
     if parse_ts(fill["bar_start"]) != target or observed > parse_ts(plan["expires_at"]):
         return "official_open"
     if not closed or closed > R2_RELEASE_CLOCK_START:
         return "release_time_missing"
-    if any(start <= latest and (not end or not earliest or earliest < end) for start, end in intervals):
+    if any(start <= latest and (not end or earliest < end) for start, end in intervals):
         return "release_pause_unproven"
     return "legacy"
 
