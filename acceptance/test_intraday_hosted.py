@@ -1342,9 +1342,15 @@ def basis_record(root, day, fn):
 COMPONENT = {"category": "block", "shares": "1", "unit": "shares", "market": "TWSE", "ref": {"line_sha256": "d" * 64}}
 
 
-def with_components(basis, avail="2026-11-11T08:00:00+00:00", top=None):
-    basis.update(status="ok", basis="official_total_minus_non_regular_categories",
-                 components=[{**COMPONENT, "available_at": avail}], component_available_at=top or avail)
+CATEGORIES = ("intraday_odd", "afterhours_odd", "afterhours_fixed", "block")
+OFFICIAL_TOTAL = 271 * 100 * 1000
+
+
+def with_components(basis, avail="2026-11-11T08:00:00+00:00", top=None, categories=CATEGORIES):
+    comps = [{**COMPONENT, "category": k, "available_at": avail} for k in categories]
+    basis.update(status="ok", basis="official_total_minus_non_regular_categories", components=comps,
+                 component_available_at=top or avail, non_regular_total=str(len(comps)),
+                 comparable_volume=str(OFFICIAL_TOTAL - len(comps)))
 
 
 def test_volume_basis_components_consistent_with_max_pass(root):
@@ -1363,6 +1369,27 @@ def test_volume_basis_detail_times_and_status_are_verified(root, fn):
     basis_record(root, T, fn)
     report = run(root)
     assert report["verdict"] != "passed" and report["checks"]["chain:c1"]["status"] != "passed"
+
+
+@pytest.mark.parametrize("missing", CATEGORIES)
+def test_volume_basis_with_a_missing_category_is_refused_and_named(root, missing):
+    basis_record(root, T, lambda b: with_components(b, categories=[k for k in CATEGORIES if k != missing]))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["reason"] == "volume_component_category_missing"
+    assert any(missing in m for m in report["missing"])
+
+
+@pytest.mark.parametrize("fn", [
+    lambda b: b["components"].append(dict(b["components"][0])),                      # duplicate category
+    lambda b: b["components"][0].update(category="other"),                           # unsupported category
+    lambda b: b["components"][0].update(market=None),                                # unbound market
+    lambda b: b["components"][0].update(shares="-1"),                                # negative amount
+    lambda b: b["components"][0].update(unit="gallons"),                             # unsupported unit
+    lambda b: b.update(comparable_volume="1"),                                       # not total minus components
+])
+def test_volume_basis_malformed_components_are_refused(root, fn):
+    basis_record(root, T, lambda b: (with_components(b), fn(b)))
+    assert run(root)["checks"]["chain:c1"]["status"] != "passed" and run(root)["verdict"] != "passed"
 
 
 def test_volume_basis_null_detail_time_is_named(root):
@@ -1727,3 +1754,53 @@ def test_live_observation_with_settled_price_or_time_is_rejected(root, extra):
     write(live, value)
     report = run(root)
     assert report["verdict"] != "passed" and report["checks"]["live_intraday"]["status"] != "passed"
+
+
+def rec_edit(root, day, fn):
+    path = root / RECDIR / day / (SYMBOL + ".json")
+    value = json.loads(path.read_text())
+    fn(value)
+    write(path, value)
+
+
+@pytest.mark.parametrize("day", [D, T, "2026-10-12"])
+def test_official_contradicting_the_minutes_is_not_adopted(root, day):
+    rec_edit(root, day, lambda r: r["official"].update(close="120"))  # tolerance 0.5 against observed 104
+    report = run(root)
+    assert report["verdict"] != "passed" or day == "2026-10-12"  # 20 other real days remain enough to count
+    rejected = [b for b in report["checks"]["sessions"]["rejected_symbol_days"] if b["date"] == day]
+    assert rejected and rejected[0]["reason"].startswith("official_minute_contradiction:price_outside_tolerance")
+    assert day not in report["checks"]["sessions"]["sessions"]
+
+
+@pytest.mark.parametrize("day", [D, T, "2026-10-12"])
+@pytest.mark.parametrize("drop", ["whole", "close"])
+def test_missing_official_is_unproven_and_named(root, day, drop):
+    rec_edit(root, day, lambda r: r.pop("official") if drop == "whole" else r["official"].pop("close"))
+    report = run(root)
+    assert day not in report["checks"]["sessions"]["sessions"] and report["verdict"] != "passed"
+    assert any(m.endswith(f"{day}/{SYMBOL}.json:official.close") for m in report["missing"])
+
+
+def test_official_volume_contradicting_the_minutes_is_not_adopted(root):
+    rec_edit(root, T, lambda r: r["official"].update(volume="1"))
+    assert run(root)["verdict"] != "passed"
+
+
+def test_official_within_tolerance_still_passes(root):
+    rec_edit(root, T, lambda r: r["official"].update(close="104.4"))
+    assert run(root)["verdict"] == "passed"
+
+
+@pytest.mark.parametrize("extra", [{"tenant_id": "tenant-B"}, {"binding_id": "bind-2"}, {"symbol": "2317"},
+                                   {"persona_id": "persona-B"}, {"persona_capital_binding_id": "pcb-B"},
+                                   {"metadata": {"persona_id": "persona-B"}}])
+def test_live_envelope_identity_conflicting_is_rejected(root, extra):
+    edit(root / "live_intraday.json", **extra)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["checks"]["live_intraday"]["status"] != "passed"
+
+
+def test_live_envelope_identity_agreeing_is_accepted(root):
+    edit(root / "live_intraday.json", tenant_id="tenant-A", binding_id="bind-1", symbol=SYMBOL, persona_id="persona-A")
+    assert run(root)["checks"]["live_intraday"]["status"] == "passed"

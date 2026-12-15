@@ -28,6 +28,7 @@ import math
 import re
 import sys
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from services.execution.lean_runtime.instrument_candidates import (
@@ -54,7 +55,8 @@ from services.source_ingestion.connectors.finmind_taiwan import (
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
 from services.source_ingestion.intraday_backfill import kbar_publication_time
 from services.source_ingestion.intraday_reconcile import (
-    PRICE_FIELDS, RECONCILED_DIR, _fmt, aggregate_minutes, load_config, read_reconciled_rows)
+    OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, aggregate_minutes, evaluate_aggregate, load_config,
+    read_reconciled_rows)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
     CONTENT_FIELDS, DATASET, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
@@ -432,22 +434,45 @@ def check_source_refs(rec, entry, day, symbol):
          "minute_source_hash_mismatch")
 
 
+def dec(value, code):
+    try:
+        out = Decimal(value) if isinstance(value, str) and value.strip() == value and value else None
+    except InvalidOperation:
+        out = None
+    need(out is not None and out.is_finite(), code)
+    return out
+
+
+def official_values(rec, label):
+    """The sidecar's own official row; any absent value is a named gap, never filled in."""
+    official = rec.get("official")
+    keys = (*PRICE_FIELDS, "volume")
+    gaps = [f"{label}:official.{k}" for k in keys if not isinstance(official, dict) or official.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    return {k: dec(official[k], "official_value_invalid") for k in keys}
+
+
 def check_volume_basis(rec, reconciled, label):
-    """Mirror intraday_reconcile.volume_basis: status ok, every detail time known and consistent with the max."""
+    """Mirror intraday_reconcile.volume_basis: every configured category once, a bound market and unit,
+    a non-negative amount, a known availability, and the comparable volume equal to total minus components."""
     refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
     if "volume_basis" not in refs:
-        return  # record shape without any basis stamp
+        raise Unproven("missing_native_source_refs", [f"{label}:source_refs.volume_basis"])
     basis = refs["volume_basis"]
     need(isinstance(basis, dict), "volume_basis_invalid")
     if basis.get("component_available_at") not in (None, ""):
         need(ts(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
     need(basis.get("status") == "ok", "volume_basis_not_ok")
+    total = official_values(rec, label)["volume"]
     comps = basis.get("components")
     need(isinstance(comps, list), "volume_basis_invalid")
+    need(basis.get("official_total_volume") in (None, "") or dec(basis["official_total_volume"], "volume_basis_invalid") == total,
+         "volume_basis_invalid")
     if not comps:  # legal shape: no component evidence -> the official total itself
         need(basis.get("basis") == "official_total" and basis.get("component_available_at") in (None, ""),
              "volume_basis_invalid")
-        return
+        return total
     need(basis.get("basis") == "official_total_minus_non_regular_categories", "volume_basis_invalid")
     gaps = [f"{label}:source_refs.volume_basis.components[{i}].available_at" for i, c in enumerate(comps)
             if not isinstance(c, dict) or c.get("available_at") in (None, "")]
@@ -455,9 +480,42 @@ def check_volume_basis(rec, reconciled, label):
         gaps.append(f"{label}:source_refs.volume_basis.component_available_at")
     if gaps:
         raise Unproven("invalid_or_missing_time", gaps)
+    categories = [c.get("category") for c in comps]
+    wanted = set(load_config().volume_component_categories)
+    absent = sorted(wanted - set(categories))
+    if absent:
+        raise Unproven("volume_component_category_missing",
+                       [f"{label}:source_refs.volume_basis.components[category={k}]" for k in absent])
+    need(len(categories) == len(set(categories)) and set(categories) == wanted, "volume_component_category_invalid")
+    markets = {c.get("market") for c in comps}
+    need(len(markets) == 1 and next(iter(markets)) in ("TWSE", "TPEX"), "component_market_unbound_or_mismatch")
+    amount = Decimal(0)
+    for c in comps:
+        need(c.get("unit") in ("shares", "lots"), "component_unit_or_amount_unsupported")
+        shares = dec(c.get("shares"), "component_unit_or_amount_unsupported")
+        need(shares >= 0, "component_negative")
+        amount += shares
     times = [ts(c["available_at"]) for c in comps]
     need(all(t <= reconciled for t in times), "component_after_reconciled")
     need(ts(basis["component_available_at"]) == max(times), "component_available_at_mismatch")
+    comparable = total - amount
+    need(comparable >= 0, "components_exceed_official_total")
+    need(dec(basis.get("non_regular_total"), "volume_basis_invalid") == amount
+         and dec(basis.get("comparable_volume"), "volume_basis_invalid") == comparable, "volume_basis_invalid")
+    return comparable
+
+
+def check_official_agreement(rec, agg, comparable, day, code):
+    """The sidecar's own official row against the original minutes, by the formal tolerance (a contradiction is no pass)."""
+    label = f"reconciliation record {day}/{code}.json"
+    keys = (*PRICE_FIELDS, "volume")
+    values = official_values(rec, label)
+    row = OfficialRow(code, day, *(values[k] for k in keys), None, {})
+    basis = {"status": "ok", "volume": comparable,
+             "basis": "official_total" if comparable == values["volume"] else "official_total_minus_non_regular_categories"}
+    violations = evaluate_aggregate(agg, row, load_config(), basis)
+    if violations:
+        raise Unproven("official_minute_contradiction:" + ",".join(sorted({v["reason"] for v in violations})))
 
 
 def check_original_minutes(store, code, day, rec, entry):
@@ -479,6 +537,7 @@ def check_original_minutes(store, code, day, rec, entry):
     got = rec.get("observed")
     need(isinstance(got, dict) and all(got.get(k) == json.loads(_canonical(v)) for k, v in want.items()),
          "observed_not_original_minutes")
+    return agg
 
 
 def day_rows(store, symbol, day, now=None):
@@ -498,11 +557,12 @@ def day_rows(store, symbol, day, now=None):
     need(isinstance(rec.get("content_hash"), str) and HEX64.fullmatch(rec["content_hash"]) and rec["content_hash"].strip("0")
          and rec["content_hash"] == entry.get("content_hash") and rec.get("shard_sha256") == entry.get("shard_sha256"),
          "minute_source_hash_mismatch")
-    check_original_minutes(store, code, day, rec, entry)
+    agg = check_original_minutes(store, code, day, rec, entry)
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
-    check_volume_basis(rec, reconciled, f"reconciliation record {day}/{code}.json")
+    comparable = check_volume_basis(rec, reconciled, f"reconciliation record {day}/{code}.json")
+    check_official_agreement(rec, agg, comparable, day, code)
     for row in shard_rows(store, code, day):  # read_reconciled_rows overwrites both stamps: a non-empty original must agree
         if row.get("reconciled_at") not in (None, ""):
             need(ts(row["reconciled_at"]) == reconciled, "original_reconciled_at_conflict")
@@ -963,11 +1023,16 @@ def check_live(root, identities=(), now=None):
     need(in_regular_session(seen) and in_regular_session(decided), "live_probe_outside_session")
     need(now is None or decided <= now, "future_time")
     need(seen <= decided and seen.astimezone(TAIPEI_TZ).date() == decided.astimezone(TAIPEI_TZ).date(), "live_observation_conflict")
+    # the envelope, its metadata, the observation and its metadata: any identity they carry must be one value
+    layers = (live, meta_of(live), obs, meta_of(obs))
+    for k in ("tenant_id", "binding_id", "symbol", "persona_id", "persona_capital_binding_id"):
+        found = {native(r[k]) if k == "symbol" else r[k] for r in layers if r.get(k) is not None}
+        need(len(found) <= 1, "identity_conflict")
     for k in ("tenant_id", "binding_id"):
-        need(ids(k, obs) == obs[k], "identity_conflict")  # observation top level and its own metadata
-    need(native(ids("symbol", obs)) == native(obs["symbol"]), "identity_conflict")
+        need(ids(k, live, obs) == obs[k], "identity_conflict")
+    need(native(ids("symbol", live, obs)) == native(obs["symbol"]), "identity_conflict")
     key = (obs["tenant_id"], obs["binding_id"], native(obs["symbol"]))
-    carried = {k: ids(k, obs) for k in ("persona_id", "persona_capital_binding_id")}
+    carried = {k: ids(k, live, obs) for k in ("persona_id", "persona_capital_binding_id")}
     if not any(ident[:3] == key and all(v is None or v == dict(ident[3])[k] for k, v in carried.items())
                for ident in identities):
         raise Unproven("live_observation_not_traceable", "live_intraday.json:observation.<passed chain identity>")
