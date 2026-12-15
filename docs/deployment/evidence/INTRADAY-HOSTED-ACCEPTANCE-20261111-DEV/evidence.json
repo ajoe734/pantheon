@@ -1,0 +1,36 @@
+{
+  "task": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "original_task": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
+  "plan_ref": "DEV_PLAN_STRATEGY_DISCOVERY_2026-11-10 §4 W5; SD_INTRADAY_MINUTE_BARS_2026-11-11 §6.3, §6.4, §9 W5",
+  "base_commit": "1a8674948712c1263ad7f3157cde3fd7383a6e8e",
+  "artifacts": ["acceptance/intraday_hosted.py", "acceptance/test_intraday_hosted.py"],
+  "hand_back": "The original W5 receipt collector runs: python -m acceptance.intraday_hosted <receipt-dir> [--backend-sha SHA --frontend-sha SHA]; exit 0 only for verdict passed. The original task keeps its delivery and the external hosted run; this card changes neither.",
+  "receipt_layout": {
+    "identity/deployment.json": "frontend /deployment.json readback",
+    "identity/version.json": "BFF /bff/version readback",
+    "mount.json": "intraday_store.measure_mount output run on pantheon-dev-deploy",
+    "store/": "INTRADAY_STORE_ROOT tree (minute shards, manifests, reconciliation sidecars, quarantine records)",
+    "chains/<name>/": "decision.json, pending.json (#intraday-pending), settlement.json (#intraday-settlement), grade.json (#intraday-grade)",
+    "live_intraday.json": "the no_live_intraday_feed unavailable readback"
+  },
+  "reused": ["intraday_reconcile.read_reconciled_rows", "intraday_settlement.parse_ts/bars_per_session/frequency_minutes", "instrument_candidates calendar helpers", "discovery_evolution offline strict-JSON receipt pattern"],
+  "reproduced_and_rejected": [
+    "25 symbols on one date count as 1 session, not 20 (test_multiple_symbols_on_one_day_are_one_session)",
+    "fill stamped before the D+1 first bar was reconciled (fill_before_target_reconciled) and D+1 with no reconciliation (no_reconciled_rows)",
+    "final settlement/grade without the pending original: unproven, missing names chains/<name>/pending.json"
+  ],
+  "also_rejected": ["empty sample", "duplicate dates", "cross symbol/decision/persona stitching", "missing fetched_at/reconciled_at/bar_availability_ts", "early fill or grade", "replay label", "daily-only rows", "waived days", "quarantine without reason", "FE/BFF pair mismatch", "invalid mount capacity", "duplicate JSON keys"],
+  "verification": {
+    "command": "pytest acceptance/test_intraday_hosted.py acceptance/test_discovery_evolution.py",
+    "result": "134 passed (python3.12 venv); test data is isolated fixtures built with the real IntradayStore and reconciler and is not hosted evidence"
+  },
+  "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
+  "unverified": [
+    "No hosted receipt was read; the real pantheon-dev-deploy store, FE/BFF pair, mount df, D/D+1 chain and live-unavailable readback are still external to the original task.",
+    "Persona identity is read from decision metadata persona_id or persona_capital_binding_id; the pending/settlement/grade originals carry no tenant or persona, so they bind only by decision_id and symbol. If the producer decision record carries neither field the check stays unproven.",
+    "The native source of the live_intraday.json readback is not defined by the producer; the check accepts any object with reason no_live_intraday_feed, no fill and a decision_time inside the regular session.",
+    "Holidays use the governed calendar default; no extra holiday list is passed."
+  ]
+}
