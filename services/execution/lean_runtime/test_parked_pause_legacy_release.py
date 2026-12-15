@@ -288,14 +288,7 @@ def test_settlement_clock_must_reach_the_destination_cutover(settled_at, legacy)
 
 def test_old_row_settled_before_cutover_cannot_hide_behind_a_passing_current_row():
     bindings, stores, records, did, destination = cut_over_world()
-    current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
-    records[current + "#intraday-enqueued"].update(
-        released_at="2026-12-02T12:00:00Z", decision_origin={
-            "binding_id": bindings[0]["binding_id"],
-            "replacement_binding_id": destination["binding_id"],
-            "retired_at": bindings[0]["retired_at"],
-            "decision_time": records[current + "#intraday-pending"]["decision_out"]["timestamp"],
-        })
+    current = add_current_sample(stores, records, did, bindings, destination)
     assert run(bindings, stores)["exit_code"] == 0
     records[did + "#intraday-settlement"]["settled_at"] = "2026-12-02T09:30:00Z"
     assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
@@ -398,12 +391,8 @@ def test_mixed_old_and_current_markers_keep_the_judgeable_sample(released_at, co
     market_pause(destination, "2026-12-02T14:00:00Z", "2026-12-02T15:00:00Z")
     current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
     marker = records[current + "#intraday-enqueued"]
-    marker.update(released_at=released_at, decision_origin={
-        "binding_id": bindings[0]["binding_id"],
-        "replacement_binding_id": destination["binding_id"],
-        "retired_at": bindings[0]["retired_at"],
-        "decision_time": records[current + "#intraday-pending"]["decision_out"]["timestamp"],
-    })
+    marker.update(released_at=released_at, decision_origin=writer_origin(
+        records[current + "#intraday-pending"], bindings, destination))
     # The old row's window contains this pause, so it must remain undecided.
     report = run(bindings, stores)
     assert report["waiting"] == ["release_pause_unproven:" + did]
@@ -426,16 +415,21 @@ def test_empty_sample_is_not_a_pass():
                                      "waiting": [], "legacy": []}
 
 
+def writer_origin(pending, bindings, destination):
+    """The decision_origin shape settle_pending_intraday stamps on a current marker."""
+    source, out = bindings[0], pending["decision_out"]
+    return {"binding_id": source["binding_id"], "replacement_binding_id": destination["binding_id"],
+            "artifact_id": source["artifact_id"], "artifact_version": source["artifact_version"],
+            "artifact_checksum": out["metadata"].get("artifact_checksum"),
+            "retired_at": source["retired_at"], "decision_time": out["timestamp"]}
+
+
 def add_current_sample(stores, records, did, bindings, destination):
     """A current-shape decision that passes on its own."""
     current = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
     records[current + "#intraday-enqueued"].update(
-        released_at="2026-12-02T12:00:00Z", decision_origin={
-            "binding_id": bindings[0]["binding_id"],
-            "replacement_binding_id": destination["binding_id"],
-            "retired_at": bindings[0]["retired_at"],
-            "decision_time": records[current + "#intraday-pending"]["decision_out"]["timestamp"],
-        })
+        released_at="2026-12-02T12:00:00Z", decision_origin=writer_origin(
+            records[current + "#intraday-pending"], bindings, destination))
     return current
 
 
@@ -648,3 +642,127 @@ def test_malformed_decision_fails_only_its_own_row(key, value, mixed):
             record["decision_out"] = value
 
     assert_only_row_failed(bindings, stores, records, did, destination, edit, mixed)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("symbol", "2330.TWSE"), ("direction", "SHORT"), ("settlement_mode", "live"),
+])
+@pytest.mark.parametrize("records_edited", [
+    ("#intraday-settlement",), ("#intraday-pending",), ("#intraday-pending", "#intraday-settlement"),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_settlement_must_describe_the_parked_decision(field, value, records_edited, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+    if mixed:
+        current = add_current_sample(stores, records, did, bindings, destination)
+        assert run(bindings, stores)["exit_code"] == 0
+    for name in records_edited:
+        records[did + name][field] = value
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    if mixed:
+        assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("field,value", [("settlement_mode", "live"), ("is_live_fill_evidence", True)])
+def test_fill_cannot_claim_live_evidence(field, value):
+    bindings, stores, records, did, _ = cut_over_world()
+    records[did + "#intraday-settlement"]["fill"][field] = value
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def current_world(replacement):
+    """The unmodified current writer: resume the pause and tick once."""
+    producer, stores, old, destination, pending = world(BEFORE, replacement=replacement)
+    bindings = [old, destination] if replacement else [old]
+    resume(destination)
+    producer.tick(bindings, NOW)
+    for binding in bindings:
+        stores.setdefault(binding["binding_id"], type(stores[old["binding_id"]])())
+    records = stores[old["binding_id"]]._decision_records
+    return bindings, stores, records, pending["decision_id"]
+
+
+@pytest.mark.parametrize("patch", [
+    {"artifact_id": "another-artifact"}, {"artifact_id": None},
+    {"artifact_version": "9.9.9"}, {"artifact_version": None},
+    {"artifact_checksum": "sha256:another"},
+])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_current_marker_origin_must_match_the_source_artifact(patch, replacement):
+    bindings, stores, records, did = current_world(replacement)
+    assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-enqueued"]["decision_origin"].update(patch)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("enqueued", -1), ("enqueued", True), ("enqueued", "1"), ("enqueued", None),
+    ("decision_origin", ["bad"]), ("decision_origin", "bad"), ("decision_origin", []),
+])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_current_marker_count_and_origin_shape_are_checked(field, value, replacement):
+    bindings, stores, records, did = current_world(replacement)
+    assert run(bindings, stores)["exit_code"] == 0
+    records[did + "#intraday-enqueued"][field] = value
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+
+
+def break_timestamp(records, did):
+    edit_decision(records, did, lambda record: record["decision_out"].update(timestamp="bad"))
+
+
+@pytest.mark.parametrize("damage", [
+    break_timestamp,
+    lambda records, did: records[did + "#intraday-enqueued"].update(
+        released_at="2026-12-02T12:00:00Z", decision_origin=["bad"]),
+    lambda records, did: records[did + "#intraday-pending"].pop("plan"),
+    lambda records, did: records[did + "#intraday-pending"].update(plan="bad"),
+    lambda records, did: records.update({did + "#intraday-pending": ["bad"]}),
+    lambda records, did: records.update({did + "#intraday-settlement": "bad"}),
+    lambda records, did: records[did + "#intraday-settlement"].update(fill="bad"),
+    lambda records, did: records.update({did + "#intraday-enqueued": ["bad"]}),
+], ids=["timestamp", "origin", "no-plan", "plan", "pending", "settlement", "fill", "marker"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_unreadable_row_is_reported_and_the_others_are_kept(damage, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+    if mixed:
+        current = add_current_sample(stores, records, did, bindings, destination)
+        assert run(bindings, stores)["exit_code"] == 0
+    damage(records, did)
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    if mixed:
+        assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("reason_code,legacy", [
+    ("close_leg", True), ("long_cash", False), (None, False),
+])
+def test_direction_may_differ_from_the_signal_only_for_a_closing_leg(reason_code, legacy):
+    bindings, stores, records, did, _ = cut_over_world()
+
+    def edit(record):
+        out = record["decision_out"]
+        out["direction"] = "SHORT"
+        if reason_code is None:
+            out["metadata"].pop("expression_decision")
+        else:
+            out["metadata"]["expression_decision"]["reason_code"] = reason_code
+
+    edit_decision(records, did, edit)
+    if legacy:
+        assert_legacy_only(run(bindings, stores), did)
+    else:
+        assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("field,value", [("symbol", "2330.TWSE"), ("direction", "SHORT")])
+def test_pending_and_settlement_agreeing_cannot_replace_the_signal(field, value):
+    bindings, stores, records, did, _ = cut_over_world()
+    edit_decision(records, did, lambda record: record.update({field: value}))
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
