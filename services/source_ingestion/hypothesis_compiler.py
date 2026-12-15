@@ -75,8 +75,12 @@ _UNIVERSE_CLAIMS = _universe_patterns("_")
 _UNIVERSE_MENTIONS = _universe_patterns("")
 # Looser aliases that only ever *add* a mention (never claim a market): bare "us" / "USA" / "America".
 _UNIVERSE_EXTRA_MENTIONS = {
-    "US": re.compile(r"(?<![A-Za-z0-9])(?:usa|u\.s\.a|america|us)(?![A-Za-z0-9])", re.I),
+    "US": re.compile(r"(?<![A-Za-z0-9])(?:usa|u\.s\.a|america|us|s&p|sp500|sp_500)(?![A-Za-z0-9])", re.I),
 }
+# A single token such as ``tw-margin-balance`` or ``tw.tdcc_holders`` is a dataset identifier, not a
+# universe; only a market word plus a plain descriptor (``TW-listed``) is a universe claim.
+_DATASET_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+(?:[_.\-][A-Za-z0-9]+)+$")
+_DESCRIPTOR_TOKEN_RE = re.compile(r"^[A-Za-z]+[-.](?:listed|stocks?|equity|equities|shares|market)$", re.I)
 _L = r"(?<![A-Za-z0-9])"
 _R = r"(?![A-Za-z0-9])"
 _UNIVERSE_EXCLUSION_RE = re.compile(_L + r"(?:excluding|except|non|ex)" + _R + r"|以外|除外|排除|不含|不包含|(?<![A-Za-z])非", re.I)
@@ -95,6 +99,9 @@ def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[
     if declared and declared not in MARKETS:
         return "", "source_market_unrecognized"
     universe = str(card.get("universe") or "").strip()
+    if re.search(r"[-.]", universe) and _DATASET_TOKEN_RE.match(universe) and not _DESCRIPTOR_TOKEN_RE.match(universe):
+        # Identifier-shaped universe: only the source's own declaration can attribute a market.
+        return (declared, "") if declared else ("", "universe_unrecognized")
     named = {market for market, pattern in _UNIVERSE_CLAIMS.items() if pattern.search(universe)}
     mentioned = {market for market, pattern in _UNIVERSE_MENTIONS.items() if pattern.search(universe)}
     mentioned |= {market for market, pattern in _UNIVERSE_EXTRA_MENTIONS.items() if pattern.search(universe)}

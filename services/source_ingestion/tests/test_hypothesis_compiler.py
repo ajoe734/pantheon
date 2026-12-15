@@ -1691,6 +1691,11 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     # dataset names are not market claims; bare us / USA mixed with another market is never attributed
     ("tw_tdcc_holders", {}, ("", "universe_unrecognized")),
     ("tw_tdcc_holders", {"market": "TW"}, ("TW", "")),
+    ("tw-margin-balance", {}, ("", "universe_unrecognized")),
+    ("tw.tdcc_holders", {}, ("", "universe_unrecognized")),
+    ("tw-margin-balance", {"market": "TW"}, ("TW", "")),
+    ("TW-listed", {}, ("TW", "")),
+    ("TWSE and S&P 500 constituents", {}, ("", "market_ambiguous")),
     ("TW / us", {}, ("", "market_ambiguous")),
     ("TW and USA equities", {}, ("", "market_ambiguous")),
     ("tw_tdcc_holders and us_equity", {}, ("", "market_ambiguous")),

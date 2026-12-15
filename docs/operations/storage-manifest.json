@@ -7002,15 +7002,15 @@
     "contains": "DEMAND_TTL",
     "file": "services/research/research_demand.py"
    },
-   "cadence": "once per demand open; the de-dup only covers a demand still open for the same (tenant, persona, short_measure), so the 30-day DEMAND_TTL is not a write interval: a demand satisfied the next day lets the next daily persona cycle open another; at most one open_demand per persona per cycle, so at most one write per persona per day",
-   "cap": "evidence_ref data_need list: at most 20 datasets per market x 3 markets x 80 characters = 4,870 B worst case per demand; daily budget 4,870 B per persona, 14,610 B (about 14.6 KB) for 3 enrolled personas; cumulative worst case about 14.6 KB/day, about 5.3 MB per year for 3 personas; there is NO total cap (measured locally: two daily cycles, one persona, 4,870 B + 4,870 B = 9,740 B)",
-   "cleanup": "none: the #data_need= list stays in every closed demand row (rows are never deleted) because research_demand.py belongs to the research owner and is outside this task's artifact contract; growth is unbounded in total (linear in days), so a retention sweep by the research owner remains an open Research follow-up and this task does not edit that owner file",
-   "name": "research_demands.json evidence_ref data_need list (compiler-added datasets)",
+   "cadence": "once per demand open; the de-dup only covers a demand still open for the same (tenant, persona, short_measure), so the 30-day DEMAND_TTL is not a write interval; at most one open_demand per persona per cycle, so at most one write of each file per persona per day",
+   "cap": "per demand: at most 20 datasets per market x 3 markets x 80 characters; measured locally with ResearchDemandStore.open, tried_families=[], a new demand at the same time: an empty need versus 3 markets x 20 distinct 80-character dataset names (missing_datasets and the evidence_ref #data_need= list): research_demands.json 1,911 B -> 17,833 B (+15,922 B), research_retrieval_influence.json 1,109 B -> 6,635 B (+5,526 B, retrieval_influence.py snapshot of the demand and its index), total +21,448 B per demand. Daily budget: at most one open_demand per persona per cycle, so +21,448 B per persona per day and +64,344 B (about 64.3 KB) per day for 3 enrolled personas; cumulative worst case about 23.5 MB per year for 3 personas (7.8 MB per persona-year). The earlier 4,870 B figure counted only the evidence_ref fragment. There is NO total cap on either file (Research owner follow-up, not changed here)",
+   "cleanup": "none added: research_demand.py and retrieval_influence.py belong to the research owner and are outside this task's artifact contract; the missing_datasets and #data_need= fields stay in closed demand rows and in the retrieval snapshot (rows are never deleted), so growth is linear in days and unbounded in total. A retention sweep and a Research total cap remain an open Research follow-up",
+   "name": "research_demands.json and research_retrieval_influence.json growth from compiler-added datasets (missing_datasets, evidence_ref data_need)",
    "owner": "research",
    "register_class": "RC2",
-   "size": "measured with demand_evidence_ref: 31 B for one 20-character name, 1,630 B for 20 names of 80 characters, 4,870 B worst case; typical under 0.5 KB",
+   "size": "+15,922 B in research_demands.json and +5,526 B in research_retrieval_influence.json per worst-case demand (+21,448 B); typical under 2 KB because most demands carry few names",
    "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
-   "writer": "HttpPoolCyclePorts.last_data_need_only -> ResearchDemandStore.open (existing evidence_ref field; no new file, store, schedule or writer)"
+   "writer": "HttpPoolCyclePorts.last_data_need_only -> ResearchDemandStore.open (existing missing_datasets and evidence_ref fields, retrieval_influence snapshot/index; no new file, store, schedule or writer)"
   },
   {
    "name": "research_demands.json case file (research-orchestrator-svc: /data/research-orchestrator/research_demands.json)",

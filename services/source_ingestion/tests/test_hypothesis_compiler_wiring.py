@@ -517,6 +517,9 @@ def test_mixed_market_card_never_reaches_a_tw_persona_open_demand(tmp_path, monk
     ("TW", "us stocks", "market_conflict"),
     ("", "us_equity_prices", "universe_unrecognized"),
     ("", "us_equity_prices_daily", "universe_unrecognized"),
+    ("", "tw-margin-balance", "universe_unrecognized"),
+    ("", "tw.tdcc_holders", "universe_unrecognized"),
+    ("", "TWSE and S&P 500 constituents", "market_ambiguous"),
 ])
 def test_conflicting_or_dataset_named_universe_keeps_only_reason_through_worker_to_post(
         tmp_path, monkeypatch, declared, universe, reason):
@@ -556,7 +559,7 @@ def test_conflicting_or_dataset_named_universe_keeps_only_reason_through_worker_
         def open_demand(self, persona, body):
             return real.open_demand(persona, body)
 
-    market = declared or "US"
+    market = declared or ("TW" if universe.lower().startswith("tw") else "US")
     persona = {**PERSONA, "tenant_id": "test", "market_scope": [market], "required_data_sources": []}
     result = PoolAutonomyCycle(Wired(), now=lambda: "2026-12-15T00:00:00Z").run(persona, observe(pool(), LOW), "pk1")
     assert result["status"] == "completed", result
