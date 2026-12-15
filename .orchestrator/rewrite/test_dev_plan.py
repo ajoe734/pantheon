@@ -93,7 +93,7 @@ def revise(state, changes, **overrides):
 
 
 def refused(journal, changes, *, skip=None, **kwargs):
-    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE)
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
     def contents():
         return [p.read_bytes() if p.exists() else None for p in files]
 
@@ -138,6 +138,153 @@ def test_revision_readback_and_audit(sandbox):
     assert event["expected_sha256"] == api.task_mutation_cas_digest(target)
     assert event["changes"]["depends_on"] == [target["depends_on"], ["new", "retained"]]
     assert event["result_sha256"] == api.task_mutation_cas_digest(saved["tasks"][0])
+
+
+MISSING_TEST = "services/telemetry/test_pool_risk_snapshot.py"
+
+
+def returned_task():
+    return row("returned", generation=2, owner="Codex2", reviewer="Claude",
+               status="in_progress", artifacts=["services/telemetry/main.py"],
+               review_requeue_intent=dict(
+                   schema_version=api.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+                   intent_id="review-requeue-" + "a" * 64, status="materialized",
+                   task_id="returned", task_generation=2, owner="Codex2", reviewer="Claude",
+                   reopened_at="2026-12-15T11:50:46Z", reopened_by="Human/Ops", reason="CI failed",
+                   queue_event_id="evt-return", event_key="return-key", materialized_at="2026-12-15T11:51:16Z"))
+
+
+@pytest.fixture
+def blocked_return(sandbox, monkeypatch):
+    journal = sandbox(returned_task())
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", "Codex2")
+        api.command_blocker(state, ["returned", "Test missing from scope", "Claude"])
+        api.sync_all(state, refresh_views=False)
+    return journal
+
+
+def test_settled_return_scope_revision(blocked_return):
+    before = store.load_snapshot(blocked_return)["state"]
+    source = before["tasks"][0]
+    digest = api.task_mutation_cas_digest(source)
+    paths = source["artifacts"] + [MISSING_TEST]
+    with transaction() as (state, events):
+        revise(state, {"artifacts": paths}, expected_sha256=digest)
+        event, = events
+        assert event["type"] == "dev_plan_revised" and event["expected_sha256"] == digest
+        api.sync_all(state, refresh_views=False)
+    after = store.load_snapshot(blocked_return)["state"]
+    saved = after["tasks"][0]
+    assert saved == source | dict(artifacts=paths, generation=3, last_update=saved["last_update"])
+    assert event["result_sha256"] == api.task_mutation_cas_digest(saved)
+    assert after["blockers"] == before["blockers"] and saved["status"] == "blocked"
+    refused(blocked_return, {"next": "stale update"}, expected_sha256=digest)
+
+
+def test_settled_return_dispatch_after_resume(blocked_return, monkeypatch):
+    import supervisor
+    from test_supervisor import config_fixture, with_healthy_delivery_health
+
+    with transaction() as (state, _):
+        task = state["tasks"][0]
+        history = deepcopy(task["review_requeue_intent"])
+        revise(state, {"artifacts": task["artifacts"] + [MISSING_TEST]})
+        api.sync_all(state, refresh_views=False)
+
+    # Only the normal reopen command mints the next dispatch intent. A bare
+    # status transition would leave a stale prior-generation outbox record.
+    revised = store.load_snapshot(blocked_return)["state"]["tasks"][0]
+    assert revised["status"] == "blocked" and revised["review_requeue_intent"] == history
+    args = ["returned", "Run the newly admitted test"]
+    monkeypatch.setenv("AI_NAME", "Codex2")
+    preflight = api.prepare_external_mutation_preflight("reopen", revised, args)
+    with api.bound_external_mutation_preflight(preflight), transaction() as (state, _):
+        api.command_reopen(state, args)
+        api.sync_all(state, refresh_views=False)
+
+    def drain_outbox(config):
+        with transaction() as (state, _):
+            return api.recover_status_activity_outbox(state)
+
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", drain_outbox)
+    config = config_fixture(api.STATUS_ROOT)
+    config["task_state_store"] = {"mode": "authoritative", "event_log": str(blocked_return)}
+    runtime = with_healthy_delivery_health(config, {
+        "version": 2, "workers": {}, "queue": {"version": 2, "events": {}}, "seen_event_keys": {},
+    })
+    status = supervisor.load_status(config)
+    saved = status["tasks"][0]
+    assert saved["generation"] == 3 and saved["status"] == "in_progress"
+    intent = api.task_review_requeue_record(saved)
+    assert intent["status"] == "pending" and intent["intent_id"] != history["intent_id"]
+    assert saved["reviewer"] == "Claude" and "waiting_for" not in saved
+    with pytest.raises(SystemExit, match="cannot done"):
+        api.validate_task_lifecycle_transition(saved, "done")
+    assert status["blockers"][0]["status"] == "resolved"
+    plan = supervisor.build_dispatch_plan(config, runtime, status, [], live_total=0)
+    assert supervisor.reserve_dispatch_plan(config, runtime, plan)
+    queued, = supervisor.queue_events(runtime)
+    assert queued["task_id"] == saved["id"] and queued["task_generation"] == 3
+    assert queued["target_display_name"] == saved["owner"]
+    assert queued["review_requeue_intent_id"] == intent["intent_id"]
+    assert MISSING_TEST in queued["target_files"]
+    assert supervisor.reconcile_review_requeue_materializations(config, runtime)
+    runtime["queue"]["events"][queued["event_id"]]["status"] = "completed"
+    for _ in range(3):
+        status = supervisor.load_status(config)
+        current = api.task_review_requeue_record(status["tasks"][0])
+        assert current["status"] == "materialized" and current["queue_event_id"] == queued["event_id"]
+        plan = supervisor.build_dispatch_plan(config, runtime, status, supervisor.queue_events(runtime), live_total=0)
+        assert not plan["events"] and supervisor.queue_events(runtime) == [queued]
+    assert any(e["state"]["tasks"][0] == revised for e in store.load_events(blocked_return))
+
+
+@pytest.mark.parametrize("change", [
+    {"task_generation": 1}, {"task_generation": 3}, {"task_id": "other"},
+    {"owner": "Codex"}, {"reviewer": "Antigravity"}, {"status": "unknown"},
+    {"queue_event_id": ""}, {"event_key": ""}, {"materialized_at": ""}, {"extra": True},
+    {"status": "pending"},
+])
+def test_invalid_return_record(sandbox, change):
+    task = returned_task() | dict(status="blocked", waiting_for="Claude")
+    record = task["review_requeue_intent"]
+    record.update(change)
+    if record["status"] == "pending":
+        for key in ("queue_event_id", "event_key", "materialized_at"):
+            del record[key]
+    refused(sandbox(task), {"artifacts": task["artifacts"] + [MISSING_TEST]})
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "todo"}, {"status": "in_progress"}, {"operator_hold": True}, {"manual_hold": True},
+    {"review_binding": {"pr": 1}}, {"delivery_binding": {"pr": 1}}, {"review_decision_intent": {"nonce": "x"}},
+    {"execution_authorization": {"grant": "bound"}}, {"worker_recovery": {"status": "pending"}},
+    {"review_requeue_intent": {}}, {"review_requeue_intent": False},
+])
+def test_return_keeps_existing_fences(sandbox, fields):
+    task = returned_task() | dict(status="blocked", waiting_for="Claude") | fields
+    refused(sandbox(task), {"artifacts": task["artifacts"] + [MISSING_TEST]})
+
+
+def test_return_requires_settled_handoff_and_writer_order(sandbox):
+    task = returned_task() | dict(status="blocked", waiting_for="Claude")
+    changes = {"artifacts": task["artifacts"] + [MISSING_TEST]}
+    refused(sandbox(task, handoffs=[dict(task_id="returned", status="pending", to="Claude")]), changes)
+    refused(sandbox(task, blockers=[dict(task_id="returned", status="open", manual_hold=True)]), changes)
+    refused(sandbox(task, row("peer", artifacts=[MISSING_TEST])), changes)
+
+
+@pytest.mark.parametrize("runtime", [
+    {"workers": {"w": {"task_id": "returned", "status": "running"}}},
+    {"queue": {"events": {"e": {"intent": {"task_id": "returned"}, "status": "queued"}}}},
+    {"worker_worktrees": {"leases": {"returned": {"task_id": "returned", "active": True}}}},
+    {"worker_worktrees": {"leases": {"other": {"task_id": "other", "workspace_task_id": "returned"}}}},
+    {"supervisor": {"runtime_phase_reservations": {"r": {"task_id": "returned"}}}},
+])
+def test_return_requires_idle_runtime(sandbox, runtime):
+    task = returned_task() | dict(status="blocked", waiting_for="Claude")
+    refused(sandbox(task, runtime=runtime), {"artifacts": task["artifacts"] + [MISSING_TEST]})
 
 
 @pytest.mark.parametrize("skip", ["runtime", "task", "exclusive", "store", "buffer"])
@@ -252,6 +399,33 @@ def test_external_board_transaction(sandbox, monkeypatch, tmp_path):
     result = board.transaction(cfg, "external", operation)
     assert result["external"]["next"] == "adapter integration"
     assert result["external"] == store.load_snapshot(journal)["state"]["tasks"][0]
+
+
+def test_external_board_settled_return_scope(blocked_return, monkeypatch, tmp_path):
+    directory = os.getenv("DEV_PLAN_BOARD_DIR")
+    if not directory:
+        pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
+    monkeypatch.syspath_prepend(directory)
+    import board
+    from plan import revision
+
+    cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+               live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
+               scope="artifacts", work=str(api.STATUS_ROOT))
+    before = api.load_state()
+    original = before["tasks"][0]
+    plan = dict(id="returned", next="Verify coverage", reason="Admit omitted test", include=[MISSING_TEST])
+    expected = {"returned": revision(before, "returned")}
+    result = board.commit(cfg, expected, [plan])
+    after = store.load_snapshot(blocked_return)["state"]
+    saved = after["tasks"][0]
+    assert result["returned"] == saved
+    assert saved == original | dict(generation=3, next=plan["next"], last_update=saved["last_update"],
+                                    artifacts=original["artifacts"] + [MISSING_TEST])
+    assert after["blockers"] == before["blockers"]
+    with pytest.raises(ValueError, match="stale plan"):
+        board.commit(cfg, expected, [plan])
+    assert store.load_snapshot(blocked_return)["state"] == after
 
 
 def test_ordered_writer_with_assignment_in_same_generation(sandbox):

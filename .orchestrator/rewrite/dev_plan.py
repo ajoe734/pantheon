@@ -161,7 +161,11 @@ def _editable(api, live, task):
     _require(task["owner"] != "Human/Ops" and task.get("task_class") not in {"release", "human_gate"}
              and not any(task.get(key) in _SENSITIVE_WORK for key in ("task_class", "work_class")),
              "reserved owner or work class")
-    for key in _RESERVED:
+    # Keep the outbox reserved for other callers. Validate the original
+    # generation here without carrying a pending intent into the next one.
+    if api.REVIEW_REQUEUE_INTENT_KEY in task:
+        api._dependency_contract_validate_review_requeue(task["id"], task)
+    for key in _RESERVED - {api.REVIEW_REQUEUE_INTENT_KEY}:
         _require(not task.get(key), f"reserved authority or delivery binding: {key}")
     if "dev_bridge" in task:
         _verify_bridge(api, task)
@@ -412,7 +416,16 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
     task = tasks[task_id]
     _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
     _editable(api, live, task)
-    api.validate_reassignment_runtime_admission(task_id)
+    if api.REVIEW_REQUEUE_INTENT_KEY in task:
+        _require(all(h["status"] == "done" for h in state.get("handoffs", [])
+                     if h["task_id"] == task_id), "outstanding handoff")
+        _require(not any(b.get("operator_hold") or b.get("manual_hold")
+                         for b in state.get("blockers", [])
+                         if b["task_id"] == task_id and b["status"] != "resolved"),
+                 "active blocker hold")
+        _validate_handoff_runtime(api, runtime, task_id)
+    else:
+        api.validate_reassignment_runtime_admission(task_id)
 
     candidate = deepcopy(task)
     if "artifacts" in changes:
