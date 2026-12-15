@@ -249,6 +249,13 @@ open persona demands unreadable from the Research owner), or lists a row whose `
 (`GET /bff/management/persona-fleet?data_scope=test`). Tests: `acceptance/test_mgmt_strategy_meeting_research_readable.py` with
 `fixtures/hosted_mgmt_strategy_meeting_research_20261120.json`.
 
+BFF-STRATEGY-PAPER-RESULTS-20261215 (same probe id, no new probe): for each listed strategy whose `runtimeStatus` is
+`running` it also reads `GET /bff/strategies/{id}/paper-results` (GET only, one request per running strategy) and fails when
+a section (`account`, `fills`, `costs`, `equity`) is unavailable, `costs.matches_ledger` is not true, `fills_total` differs
+from the strategy's `totalTrades`, `slippage.status` is not `not_modeled`, or an equity row is earlier than
+`equity.series_start`. A read error is a failure (`paper_results_read_failed`), never an empty pass. Tests use the three
+recorded hosted paper accounts of 2026-12-15 (`services/control-plane/bff/tests/fixtures/hosted_paper_accounts_20261215.json`).
+
 ## mgmt-evolution-pages-readable probe (`acceptance/probes/mgmt-evolution-pages-readable`)
 
 Task: BFF-EVO-JOURNAL-POOL-VERSIONS-20261125. Read-only (GET only), same viewer login as the other probes; exit 77 naming
