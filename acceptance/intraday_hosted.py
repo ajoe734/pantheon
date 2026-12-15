@@ -651,6 +651,7 @@ def check_sessions(store_root, now=None):
             manifest = read_manifest_strict(store, path.parent.name)
             need(manifest.get("dataset") == DATASET and manifest.get("session_date") == path.parent.name,
                  "manifest_not_minute_dataset")
+            check_manifest_summary(manifest, f"normalized/tw_price_1m/{path.parent.name}")  # same day summary as the clean path
             entry = (manifest.get("symbols") or {}).get(native(path.stem))
             if not isinstance(entry, dict):
                 raise Unproven("missing_original", f"normalized/tw_price_1m/{path.parent.name}/manifest.json:symbols.{path.stem}")
@@ -715,7 +716,7 @@ def same_identity(record, tenant, persona_id, pcb, binding):
         need(src.get("binding_id") in (None, binding), "identity_conflict")
 
 
-def check_release_binding(settled, binding, tenant, decision, chain, plan):
+def check_release_binding(settled, binding, tenant, decision, chain, plan, graded_at):
     """A native binding replacement (paper_signal_producer retire path) must keep tenant and persona."""
     keys = ("retired_binding_id", "replacement_binding_id", "release_binding", "retired_at", "target_open_before_retirement")
     if not any(k in settled for k in keys):
@@ -739,10 +740,17 @@ def check_release_binding(settled, binding, tenant, decision, chain, plan):
         want = ids(key, decision)
         have = [v for v in (release.get(key), meta_of(release).get(key)) if v is not None]
         need(all(v == want for v in have) and (key != "persona_capital_binding_id" or have), "release_binding_other_persona")
-    need(release.get("deployment_mode") in (None, "paper"), "release_binding_not_paper")  # _shared_successor: paper only
-    pools = {v for rec in (decision, meta_of(decision)) for v in (rec.get("capital_pool_id"),) if v is not None}
-    need(release.get("capital_pool_id") in pools or release.get("capital_pool_id") is None or not pools,
-         "release_binding_other_capital_pool")
+    # _shared_successor: same runtime and pool as the retired binding, explicitly paper (never inferred)
+    absent = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("runtime_id", "capital_pool_id", "deployment_mode")
+              if release.get(k) in (None, "")]
+    wanted = {k: ids(k, decision, settled["decision_out"]) for k in ("runtime_id", "capital_pool_id")}
+    absent += [f"{chain.name}/decision.json:{k}" for k, v in wanted.items() if v is None]
+    if absent:
+        raise Unproven("missing_native_fields", absent)
+    need(release["deployment_mode"] == "paper", "release_binding_not_paper")
+    need(release["runtime_id"] == wanted["runtime_id"], "release_binding_other_runtime")
+    need(release["capital_pool_id"] == wanted["capital_pool_id"], "release_binding_other_capital_pool")
+    need(ts(settled["retired_at"]) <= graded_at, "retired_after_grading")  # a retirement cannot post-date the grade citing it
 
 
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
@@ -765,6 +773,8 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     for key in keys:
         need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
              "decision_out_persona")
+    for key in ("runtime_id", "signal_id", "capital_pool_id"):  # one native decision: no layer may carry another identity
+        ids(key, decision, out, settled["decision_out"])
     if all(ids(k, out) is None for k in keys):
         raise Unproven("missing_persona_identity", [f"{chain.name}/pending.json:decision_out.metadata.{k}" for k in keys])
     # at least one same-named, non-empty identity field must be carried by both layers
@@ -961,7 +971,7 @@ def check_chain(chain, store, now):
                       pending["binding_id"])
     need(settled["fill"].get("decision_id") in (None, did), "decision_id_mismatch")
     need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
-    check_release_binding(settled, pending["binding_id"], tenant, decision, chain, plan)
+    check_release_binding(settled, pending["binding_id"], tenant, decision, chain, plan, graded_at)
     need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
     need(type(plan.get("horizon_bars")) is int and plan["horizon_bars"] >= 1, "horizon_invalid")
     d_day, t_day = plan["decision_day"], plan["target_day"]

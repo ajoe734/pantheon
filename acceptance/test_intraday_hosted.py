@@ -785,6 +785,8 @@ def test_quarantine_record_must_match_manifest_entry(root):
         manifest = root / "store" / "normalized" / "tw_price_1m" / path.parent.name / "manifest.json"
         value = json.loads(manifest.read_text())
         value["symbols"][path.stem]["status"] = "accepted"
+        value["content_hash"] = probe._sha256(probe._canonical(  # keep the day summary honest: only the entry disagrees
+            {k: [e.get("status"), e.get("content_hash")] for k, e in sorted(value["symbols"].items())}))
         write(manifest, value)
     sessions = run(root)["checks"]["sessions"]
     assert not sessions["quarantined"] and any(b["reason"] == "quarantine_not_in_manifest" for b in sessions["rejected_symbol_days"])
@@ -1108,6 +1110,9 @@ def test_replay_sidecar_is_not_counted_or_chained(root, day):
 
 
 def rebind(root, **release):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(runtime_id="rt-A", capital_pool_id="pool-A"))
+    release = {"runtime_id": "rt-A", "capital_pool_id": "pool-A", "deployment_mode": "paper", **release}
+
     def put(v):
         v.update(retired_binding_id="bind-1", replacement_binding_id="bind-2",
                  retired_at="2026-11-11T09:30:00+08:00", target_open_before_retirement=True,
@@ -1849,10 +1854,9 @@ def test_retirement_before_target_open_is_not_a_fill(root, edits):
 
 @pytest.mark.parametrize("release", [{"deployment_mode": "live"}, {"capital_pool_id": "pool-B"}])
 def test_release_binding_must_stay_paper_and_same_pool(root, release):
-    chain_edit(root, "decision.json", lambda v: v.setdefault("metadata", {}).update(capital_pool_id="pool-A"))
-    rebind(root, **{"capital_pool_id": "pool-A", **release})
+    rebind(root, **release)
     assert not passed(run(root))
-    rebind(root, capital_pool_id="pool-A", deployment_mode="paper")
+    rebind(root)
     assert passed(run(root))
 
 
@@ -1887,3 +1891,39 @@ def test_sidecar_without_explicit_non_waiver_is_rejected(root, key):
     write(path, value)
     report = run(root)
     assert not passed(report) and report["checks"]["sessions"]["session_count"] == 20
+
+
+# ---- review round 20: decision identity across layers, successor runtime/mode/time, quarantine day summary
+@pytest.mark.parametrize("key", ["runtime_id", "signal_id", "capital_pool_id"])
+@pytest.mark.parametrize("where", ["top", "metadata"])
+def test_decision_json_identity_must_match_producer_originals(root, key, where):
+    both(root, lambda v: v["decision_out"].update({key: "x-1"}))
+    assert passed(run(root))
+    chain_edit(root, "decision.json", lambda v: (v if where == "top" else v["metadata"]).update({key: "x-2"}))
+    assert reason(run(root))["reason"] == "identity_conflict"
+
+
+@pytest.mark.parametrize("release", [{"runtime_id": "rt-B"}, {"runtime_id": None}, {"deployment_mode": None},
+                                     {"capital_pool_id": None}])
+def test_successor_must_keep_runtime_and_state_paper(root, release):
+    rebind(root, **release)
+    result = reason(run(root))
+    assert result["status"] != "passed"
+    if list(release.values()) == [None]:
+        assert result["reason"] == "missing_native_fields"
+
+
+def test_retirement_after_grading_is_rejected(root):
+    rebind(root)
+    chain_edit(root, "settlement.json", lambda v: v.update(retired_at="2027-01-01T10:00:00+08:00"))
+    assert not passed(run(root))
+
+
+def test_isolated_day_needs_its_own_valid_summary(root):
+    add_day(IntradayStore(root / "store", clock=STORE_CLOCK), "2317", "2026-11-12", quarantine=True)
+    assert run(root)["checks"]["sessions"]["quarantined"] and len(run(root)["checks"]["sessions"]["quarantined"]) == 2
+    edit(root / "store" / "normalized" / "tw_price_1m" / "2026-11-12" / "manifest.json",
+         symbol_count=0, row_count=0, content_hash="0" * 64)
+    sessions = run(root)["checks"]["sessions"]
+    assert all(q["date"] != "2026-11-12" for q in sessions["quarantined"])
+    assert any(b["date"] == "2026-11-12" and b.get("quarantine") for b in sessions["rejected_symbol_days"])
