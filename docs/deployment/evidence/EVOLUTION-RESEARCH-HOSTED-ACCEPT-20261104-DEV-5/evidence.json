@@ -3,10 +3,10 @@
   "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "base_sha": "2ae9cb32e3957b4bcca4015bbc32dc6d7f71d379",
+  "base_sha": "f6ff1159d83ae4c510e4540fbe26184650119fc7",
   "source_blobs": {
-    "scripts/build_research_alpha_owner_export.py": "8a093a69b5bf8dded3591648d28c848f59ccd312",
-    "scripts/test_build_research_alpha_owner_export.py": "4f18f1d3843c41d58b4749fc930eb45f18331a9b"
+    "scripts/build_research_alpha_owner_export.py": "6925ba7f5ea1684b2f2a27d78149face34d90aeb",
+    "scripts/test_build_research_alpha_owner_export.py": "d76b0e8f3e16b93a798d9636de3ae3a6094827e9"
   },
   "scope": "Offline synthetic verification only. No hosted reads, service changes, deployment, write to the original acceptance packet or change to its candidate.",
   "usage": ".venv-pantheon/bin/python3 scripts/build_research_alpha_owner_export.py --authorized --tenant-id TENANT < approved-reads.json",
@@ -56,37 +56,49 @@
   },
   "validations": [
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_build_research_alpha_owner_export.py",
+      "command": "timeout 120 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_build_research_alpha_owner_export.py",
       "exit": 0,
       "passed": 80,
       "skipped": 0
     },
     {
-      "command": "timeout 320 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
+      "command": "timeout 120 \"$PY\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_build_research_alpha_owner_export.py",
+      "exit": 0,
+      "passed": 80,
+      "skipped": 0
+    },
+    {
+      "command": "timeout 320 \"$PY\" -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
       "exit": 0,
       "passed": 249,
       "skipped": 0
     },
     {
-      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_mgmt_strategy_meeting_research_readable.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/alpha_replication/test_replication_entries_read.py services/research/tests/test_research_runs_page.py",
+      "command": "timeout 90 \"$PY\" -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_mgmt_strategy_meeting_research_readable.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/alpha_replication/test_replication_entries_read.py services/research/tests/test_research_runs_page.py",
       "exit": 0,
-      "passed": 94,
+      "passed": 106,
       "skipped": 0
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
+      "command": "timeout 180 \"$PY\" -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
       "exit": 0,
-      "passed": 75,
+      "passed": 87,
       "skipped": 0
     },
     {
-      "command": "timeout -k 10s 960s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+      "command": "timeout -k 10s 960s \"$PY\" -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
       "exit": 0,
       "passed": 429,
       "skipped": 0
+    },
+    {
+      "command": "printf '%s\\n' scripts/test_build_research_alpha_owner_export.py > \"$TMPDIR/owner-tests\" && timeout 150 \"$PANTHEON_DEPENDENCY_PYTHON\" scripts/ci_test_inventory.py run-shard --files-from \"$TMPDIR/owner-tests\" --jobs 1 --timeout 120 --results \"$TMPDIR/sweep-results.json\"",
+      "exit": 0,
+      "passed": 80,
+      "skipped": 0
     }
   ],
-  "validation_note": "The DEV-3 and DEV-4 regression lists overlap on acceptance/test_mgmt_strategy_meeting_research_readable.py. Counts are per invocation. The initial focused run had one fixture timestamp mismatch and 69 passes. After synchronizing the synthetic timestamps across both sides all 70 passed. The expanded suite is listed above.",
+  "validation_note": "Python 3.12.3. PY is the interpreter returned by python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)\" --print-python. PANTHEON_DEPENDENCY_PYTHON has the dependencies without an editable checkout. Successful batches count the 80 converter tests three times and the 30 cases in acceptance/test_mgmt_strategy_meeting_research_readable.py twice. The pre-fix reproduction is separate.",
   "runtime_budget": "Only on explicit invocation. One supplied JSON stream, three or four owner reads in memory and one stdout document capped at 8 MiB including newline. No network, credential lookup, scheduled job or retained file, table, queue or cache. Zero hosted records and 0 bytes/day. Process memory is released on exit. Source retention and any authorized handling of stdout stay with the parent.",
   "residual_findings": [
     {
@@ -100,10 +112,25 @@
   ],
   "rejoin": "After merge the original acceptance owner supplies approved reads from one release, retains the originals and supplies stdout unchanged as RESEARCH_ALPHA_OWNER_EXPORT to #8931 within its shared 300 s window. Record hosted evidence under docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104/evidence.json. Evolution and Postmortems owner reads, browser checks, drafts, real human approval and protected execution remain with that owner.",
   "validation_summary": {
-    "passed": 927,
+    "passed": 1111,
     "skipped": 0,
     "failed": 0,
-    "repeated": 18,
-    "distinct_passed": 909
+    "repeated": 190,
+    "distinct_passed": 921
+  },
+  "ci_repair": {
+    "prior_head": "91024d1e2c2a9fe518d9bf37b1365356cc54d819",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/49579949928/job/152738143335",
+    "diagnosis": "Shard 1 reported 78 passes and two failures in the converter file. The direct CLI could import the adjacent verifier but could not find services when launched outside the checkout without an editable install.",
+    "reproduction": {
+      "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_build_research_alpha_owner_export.py -k \"formal_probe or offline_cli\"",
+      "exit": 1,
+      "failed": 2,
+      "deselected": 78,
+      "error": "ModuleNotFoundError: No module named 'services'"
+    },
+    "repair": "Use the script location to resolve the verifier and persona classifiers for direct execution. The audit now includes a shadow services module in the caller directory and supplies no import path. The CLI must still produce the expected export without connecting or writing.",
+    "scope": "Local checks include a single-file run with the sweep runner. Full PR CI and independent review belong to the new head.",
+    "base_refresh": "Seven successful batches ran on the 4fd374a74e base. Syncing f6ff1159d8 changed only the dev planner, its tests and evidence. After the sync the first command passed again (80 passed, 0 skipped, exit 0), outside the seven-batch totals."
   }
 }
