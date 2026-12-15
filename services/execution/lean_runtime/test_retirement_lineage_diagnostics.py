@@ -44,6 +44,27 @@ def test_report_preserves_failure_and_adds_only_the_lineage_reason(target, chang
     worker.assert_not_called()
 
 
+@pytest.mark.parametrize("tail_status", ["active", "paused"])
+@pytest.mark.parametrize("tenant,reason", [
+    ("other", "cross_chain"),
+    ("tenant-dev", "invalid_forward_cutover"),
+])
+def test_report_classifies_existing_destination_outside_forward_chain(tail_status, tenant, reason):
+    report, bindings, records, _, worker = _case()
+    tail = bindings[0]
+    tail["status"] = tail_status
+    bindings.append(dict(tail, binding_id="rb-elsewhere", tenant_id=tenant, metadata={}))
+    records[DID + psp.ENQUEUED_RECORD_SUFFIX]["released_to_binding_id"] = "rb-elsewhere"
+    records[DID + psp.SETTLEMENT_RECORD_SUFFIX]["replacement_binding_id"] = "rb-elsewhere"
+
+    result = report()
+    assert result["exit_code"] == 1 and result["status"] == "failed"
+    assert result["failures"] == ["release_lineage:" + DID]
+    assert result["waiting"] == []
+    assert [(row["decision_id"], row["release_lineage_reason"]) for row in result["decisions"]] == [(DID, reason)]
+    worker.assert_not_called()
+
+
 @pytest.mark.parametrize("missing,reason", [
     ("decision_id", "missing_required_field"),
     ("replacement_binding_id", "missing_required_field"),

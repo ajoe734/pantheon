@@ -4148,23 +4148,31 @@ def _release_destination(source, by_id, children, settled, marker, released, did
         raise _ReleaseLineageError("inconsistent_release_records")
 
     scope = _retirement_scope(source)
+
+    def check_chain(binding):
+        if _retirement_scope(binding) != scope or binding.get("rollback_parent"):
+            raise _ReleaseLineageError("cross_chain")
+
     seen = {source["binding_id"]}
     parent = source
     # deploy() timestamps a child just before atomic cutover(). Both the
     # effective time and its parent's retirement must have been reached.
     start = parse_ts(source["effective_at"])
     while True:
+        if parent.get("status") != "retired":
+            # The chain ended before the recorded destination. An active or
+            # paused tail has no retirement timestamp to parse.
+            check_chain(by_id[dest_id])
+            raise _ReleaseLineageError("invalid_forward_cutover")
         cutover = parse_ts(parent["retired_at"])
         child_id = parent["replacement_binding_id"]
-        if (parent.get("status") != "retired" or child_id in seen
-                or children.get(parent["binding_id"]) != [child_id]
+        if (child_id in seen or children.get(parent["binding_id"]) != [child_id]
                 or cutover <= start or (released and cutover > released)):
             if child_id and child_id not in by_id:
                 raise _ReleaseLineageError("missing_destination")
             raise _ReleaseLineageError("invalid_forward_cutover")
         child = by_id[child_id]
-        if _retirement_scope(child) != scope or child.get("rollback_parent"):
-            raise _ReleaseLineageError("cross_chain")
+        check_chain(child)
         effective = parse_ts(child["effective_at"])
         if effective < start or (released and effective > released):
             raise _ReleaseLineageError("invalid_effective_time")
