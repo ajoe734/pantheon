@@ -14,14 +14,17 @@ inferred, and a query without it is not replayed.
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import datetime
-import hashlib
-import hmac
-import json
 import time
 from typing import Any, Mapping, Sequence
 
-from services.search.filters import SearchAccessContext, SearchFilters, SearchRequest
+from services.search.evaluation.replay_context import (
+    SIGNING_KEY_ENV as SIGNING_KEY_ENV,
+    ReplayContextError as _Unreplayable,
+    recorded_context as _recorded_context,
+    sign_context as sign_context,
+    timestamp as _timestamp,
+)
+from services.search.filters import SearchAccessContext, SearchRequest
 from services.search.gateway import SearchGateway
 from services.search.index_adapter import KeywordIndexAdapter
 from services.search.pg_retrieval import PostgresRetrievalBackend
@@ -44,31 +47,6 @@ _SERVED_MODES = {
     "hybrid": ("hybrid", "postgres-hybrid-rrf-v1"),
 }
 
-_LIST_FIELDS = (
-    "role_refs", "access_scopes", "license_scopes", "sensitivity_scopes",
-    "capital_pool_scopes", "entitlements",
-)
-# An empty list would be replaced by SearchAccessContext's own default, so it is refused.
-_NON_EMPTY_FIELDS = ("role_refs", "access_scopes", "license_scopes", "sensitivity_scopes")
-_CONTEXT_FIELDS = frozenset({
-    "request_id", "tenant_id", "persona_id", "workspace_id", "environment", "purpose",
-    "require_citations", "as_of", "filters", "keyword_terms", "signature", *_LIST_FIELDS,
-})
-SIGNING_KEY_ENV = "PANTHEON_REPLAY_CONTEXT_KEY"
-_TIME_FILTERS = ("event_time_gte", "event_time_lte", "available_time_lte")
-
-
-def sign_context(key: bytes, query_text: str, entry: Mapping[str, Any]) -> str:
-    """HMAC-SHA256 over the query text and every other context field.
-
-    The signer is whoever held the request at serving time; replay cannot recreate a context
-    value it was not given, so a value that is edited, moved to another query or unsigned is refused.
-    """
-    body = {k: v for k, v in entry.items() if k != "signature"}
-    raw = json.dumps([query_text, body], sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
 class ReplayReadOnlyBackend(PostgresRetrievalBackend):
     """PostgresRetrievalBackend whose sessions refuse writes."""
 
@@ -77,80 +55,6 @@ class ReplayReadOnlyBackend(PostgresRetrievalBackend):
         conn.commit()  # keeps the session SET ROLE
         conn.read_only = True
         return conn
-
-
-class _Unreplayable(Exception):
-    def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.detail = detail
-
-
-def _timestamp(value: Any) -> datetime:
-    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("timestamp without a timezone")
-    return parsed
-
-
-def _recorded_context(
-    row: Mapping[str, Any], entry: Any, signing_key: bytes | None = None,
-) -> tuple[SearchAccessContext, SearchRequest]:
-    """The access context and request of one logged row, or a refusal."""
-    if not isinstance(entry, Mapping):
-        raise _Unreplayable("access_context_unavailable")
-    if set(entry) != _CONTEXT_FIELDS:
-        raise _Unreplayable("access_context_invalid", "fields: " + ",".join(sorted(set(entry) ^ _CONTEXT_FIELDS)))
-    for key in ("request_id", "tenant_id", "persona_id", "workspace_id"):
-        if str(entry[key] or "") != str(row.get(key) or ""):
-            raise _Unreplayable("access_context_mismatch", key)
-    for key in (*_LIST_FIELDS, "keyword_terms"):
-        value = entry[key]
-        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
-            raise _Unreplayable("access_context_invalid", key)
-        if key in _NON_EMPTY_FIELDS and not value:
-            raise _Unreplayable("access_context_invalid", key)
-    for key in ("environment", "purpose"):
-        if not isinstance(entry[key], str) or not entry[key].strip():
-            raise _Unreplayable("access_context_invalid", key)
-    if not isinstance(entry["require_citations"], bool) or not isinstance(entry["filters"], Mapping):
-        raise _Unreplayable("access_context_invalid", "require_citations/filters")
-    unknown = set(entry["filters"]) - set(SearchFilters().to_dict())
-    if unknown:  # a filter that would be silently ignored widens the candidate set
-        raise _Unreplayable("access_context_invalid", "filters: " + ",".join(sorted(unknown)))
-    for key in _TIME_FILTERS:  # an unparsable bound would be ignored and widen the candidate set
-        if entry["filters"].get(key) is not None:
-            try:
-                _timestamp(entry["filters"][key])
-            except (TypeError, ValueError):
-                raise _Unreplayable("access_context_invalid", f"filters.{key}") from None
-    if not signing_key:
-        raise _Unreplayable("access_context_untraceable", "no signing key configured")
-    signature = entry["signature"]
-    if not isinstance(signature, str) or not hmac.compare_digest(
-            signature, sign_context(signing_key, str(row.get("query_text") or ""), entry)):
-        raise _Unreplayable("access_context_untraceable", "signature does not match the request")
-    try:
-        # Time boundary: nothing that became available after the request was served.
-        as_of = _timestamp(row.get("recorded_at"))
-        if entry["as_of"] is not None:
-            as_of = min(as_of, _timestamp(entry["as_of"]))
-        filters = SearchFilters.from_dict(entry["filters"])
-    except (TypeError, ValueError) as exc:
-        raise _Unreplayable("access_context_invalid", str(exc)) from None
-    context = SearchAccessContext(
-        persona_id=row.get("persona_id"), workspace_id=row.get("workspace_id"),
-        tenant_id=str(row.get("tenant_id")), environment=entry["environment"], as_of=as_of,
-        **{key: tuple(entry[key]) for key in _LIST_FIELDS},
-    )
-    request = SearchRequest(
-        query=str(row.get("query_text") or ""), request_id=str(row.get("request_id")),
-        persona_id=context.persona_id, workspace_id=context.workspace_id, role_refs=context.role_refs,
-        environment=context.environment, purpose=entry["purpose"], filters=filters,
-        require_citations=entry["require_citations"], keyword_terms=tuple(entry["keyword_terms"]),
-        top_k=METRIC_DEPTH,
-    )
-    return context, request
 
 
 def _scope_of(context: SearchAccessContext, request: SearchRequest) -> tuple[Any, ...]:
@@ -301,7 +205,8 @@ def prepare(
     for identity, rows in batch.items():
         try:
             recorded = [
-                (str(row["query_log_id"]), *_recorded_context(row, contexts.get(str(row["query_log_id"])), signing_key))
+                (str(row["query_log_id"]), *_recorded_context(row, contexts.get(str(row["query_log_id"])),
+                                                           signing_key, top_k=METRIC_DEPTH))
                 for row in rows
             ]
             if any(_scope_of(*other[1:]) != _scope_of(*recorded[0][1:]) for other in recorded[1:]):
