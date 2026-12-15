@@ -4,6 +4,8 @@ import json
 import http.client
 import re
 import urllib.error
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +15,14 @@ from scripts.cross_repo_release_controller import (
     ControllerError,
     DEPLOY_WORKFLOW,
     GATE_WORKFLOW,
+    ExpectedRun,
     ProofStateMachine,
     coordinate_release,
     create_candidate_record,
     derive_pair_id,
     restore_read_only_profile,
     validate_candidate_override,
+    validate_run,
     verify_served_identity,
 )
 
@@ -82,6 +86,20 @@ class FakeClient:
         self.ambiguous = ambiguous
         self.timeout_workflow = timeout_workflow
         self.controller_sha = controller_sha
+
+    def request(self, method: str, path: str) -> dict[str, Any]:
+        # Existing dispatch scenarios have no reusable push run.
+        assert method == "GET" and not self.dispatches
+        if path.startswith("/repos/ajoe734/pantheon/actions/runs/"):
+            return {
+                "id": int(path.rsplit("/", 1)[1]),
+                "path": ".github/workflows/nonprod-deploy.yml",
+                "repository": {"full_name": "ajoe734/pantheon"},
+                "event": "workflow_dispatch", "head_branch": "dev",
+                "name": f"Dev release {BACKEND_SHA} + {FRONTEND_SHA}",
+            }
+        assert f"/workflows/{GATE_WORKFLOW}/runs?" in path
+        return {"workflow_runs": [], "total_count": 0}
 
     def list_runs(
         self, workflow: str, *, branch: str = "dev", created: str | None = None,
@@ -254,6 +272,179 @@ def test_coordinates_candidate_ref_without_requiring_current_dev_tip() -> None:
     ]
     assert client.dispatches[0][1]["frontend_ref"] == "task/candidate"
     assert client.dispatches[1][1]["frontend_ref"] == "task/candidate"
+
+
+class PushClient(FakeClient):
+    def __init__(self, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.reads: list[str] = []
+        self.root = super().request("GET", f"/repos/ajoe734/pantheon/actions/runs/{CONTROLLER_RUN_ID}")
+        self.run = {**_run(303, workflow=GATE_WORKFLOW, title="push"), "event": "push", "run_attempt": 1}
+        self.jobs = {1: [{"name": "integration-gate", "status": "completed", "conclusion": "success"}]}
+        self.artifacts = [{
+            "id": 404, "name": f"pantheon-fe-frontend-candidate-{FRONTEND_SHA}-attempt-1",
+            "expired": False, "expires_at": "2099-01-01T00:00:00Z", "digest": "sha256:" + "e" * 64,
+        }]
+        self.fail_read = 0
+
+    def request(self, method: str, path: str) -> dict[str, Any]:
+        assert method == "GET" and not self.dispatches
+        self.reads.append(path)
+        if len(self.reads) == self.fail_read:
+            raise ControllerError("private response body")
+        if path == f"/repos/ajoe734/pantheon/actions/runs/{CONTROLLER_RUN_ID}":
+            return self.root
+        base = "/repos/ajoe734/execute-plans/actions"
+        route, query = path.split("?")
+        params = urllib.parse.parse_qs(query)
+        if route == f"{base}/workflows/{GATE_WORKFLOW}/runs":
+            assert params == {"event": ["push"], "branch": ["dev"], "head_sha": [FRONTEND_SHA],
+                              "per_page": ["100"]}
+            older = {**_run(302, workflow=GATE_WORKFLOW, title="older"), "event": "push", "run_attempt": 1}
+            return {"total_count": 2, "workflow_runs": [older, self.run]}
+        if route.endswith("/jobs"):
+            attempt = int(route.split("/")[-2])
+            assert route == f"{base}/runs/303/attempts/{attempt}/jobs"
+            return {"total_count": len(self.jobs[attempt]), "jobs": self.jobs[attempt]}
+        assert route == f"{base}/runs/303/artifacts"
+        assert params["name"] == [f"pantheon-fe-frontend-candidate-{FRONTEND_SHA}-attempt-1"]
+        return {"total_count": len(self.artifacts), "artifacts": self.artifacts}
+
+
+@pytest.mark.parametrize("profile", ["read-only", "operator-live"])
+def test_push_deploy_rebinds_unchanged_frontend_to_new_backend(profile: str) -> None:
+    client = PushClient()
+
+    def fetch(url: str) -> dict[str, Any]:
+        data = _default_fetch_fn(url) if client.dispatches else _unchanged_fetch(url)
+        return {**data, "profile": profile}
+
+    evidence = _coordinate(client, fetch_fn=fetch, candidate_profile=profile,
+                           predecessor_fe_sha=FRONTEND_SHA, predecessor_bff_sha=PREV_BFF_SHA)
+    assert len(client.reads) == 4
+    assert client.dispatch_refs == [(DEPLOY_WORKFLOW, "dev")]
+    assert client.dispatches == [(DEPLOY_WORKFLOW, {
+        "candidate_sha": FRONTEND_SHA, "frontend_ref": "dev", "gate_run_id": "303",
+        "release_candidate_id": CANDIDATE_ID, "compatibility_manifest_sha256": MANIFEST_SHA,
+        "release_controller_run_id": CONTROLLER_RUN_ID, "deployment_profile": profile,
+        "proof_window_ack": "false", "emergency_override": "false", "rollback_drill": "false",
+        "override_reason": "",
+    })]
+    assert evidence["integration_gate"] == {
+        "source": "push", "fallback_reason": None, "run_id": "303", "conclusion": "success",
+        "url": client.run["html_url"], "artifact_name": client.artifacts[0]["name"],
+        "artifact_expires_at": client.artifacts[0]["expires_at"],
+    }
+    assert evidence["pre_dispatch_verification"]["served_manifest"]["bffCommit"] == PREV_BFF_SHA
+    served = evidence["served_verification"]["served_manifest"]
+    assert (served["frontendSha"], served["bffCommit"], served["pairId"]) == (
+        FRONTEND_SHA, BACKEND_SHA, SERVED_PAIR_ID,
+    )
+    assert evidence["candidate"]["pair_id"] == SERVED_PAIR_ID
+
+
+def _assert_dispatch(client: PushClient, reason: str, **kwargs: Any) -> None:
+    gate = _coordinate(client, **kwargs)["integration_gate"]
+    assert gate["source"] == "dispatch" and gate["run_id"] == "101"
+    assert reason in gate["fallback_reason"]
+    assert "private response" not in gate["fallback_reason"]
+    assert [workflow for workflow, _ in client.dispatches] == [GATE_WORKFLOW, DEPLOY_WORKFLOW]
+    assert client.dispatches[1][1]["gate_run_id"] == "101"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("head_sha", PREV_FRONTEND_SHA), ("head_branch", "main"), ("event", "workflow_dispatch"),
+    ("path", ".github/workflows/other.yml"), ("repository", {"full_name": "other/repo"}),
+    ("head_repository", {"full_name": "other/repo"}), ("status", "in_progress"),
+    ("conclusion", "failure"), ("run_attempt", 0),
+])
+def test_invalid_newest_push_never_reuses_older_green(field: str, value: Any) -> None:
+    client = PushClient()
+    client.run[field] = value
+    _assert_dispatch(client, field.replace("_", " ") if field == "run_attempt" else field)
+    assert len(client.reads) == 2
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("missing", "missing"), ("duplicate", "multiple"), ("expired", "expired"),
+    ("wrong_attempt", "missing"), ("no_digest", "digest"), ("invalid", "invalid expires_at"),
+    ("naive", "invalid expires_at"), ("near", "within deploy timeout"), ("equal", "within deploy timeout"),
+])
+def test_push_artifact_fallback(case: str, reason: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 15, tzinfo=UTC)
+
+    monkeypatch.setattr("scripts.cross_repo_release_controller.datetime", Clock)
+    client = PushClient()
+    artifact = client.artifacts[0]
+    if case == "missing":
+        client.artifacts.clear()
+    elif case == "duplicate":
+        client.artifacts.append({**artifact, "id": 405})
+    else:
+        artifact.update({
+            "expired": {"expired": True}, "wrong_attempt": {"name": artifact["name"] + "0"},
+            "no_digest": {"digest": None}, "invalid": {"expires_at": "broken"},
+            "naive": {"expires_at": "2099-01-01T00:00:00"},
+            "near": {"expires_at": "2026-12-15T01:29:59Z"},
+            "equal": {"expires_at": "2026-12-15T01:30:00Z"},
+        }[case])
+    _assert_dispatch(client, reason, deploy_timeout_seconds=5400)
+
+
+def test_push_rerun_uses_last_producer_but_never_skips_a_failed_one() -> None:
+    client = PushClient()
+    client.run["run_attempt"] = 2
+    client.jobs[2] = [{"name": "downstream"}]
+    assert _coordinate(client)["integration_gate"]["source"] == "push"
+    assert len(client.reads) == 5
+    client = PushClient()
+    client.run["run_attempt"] = 2
+    client.jobs[2] = [{"name": "integration-gate", "status": "completed", "conclusion": "failure"}]
+    _assert_dispatch(client, "attempt 2 lacks")
+
+
+@pytest.mark.parametrize("index,stage", [(1, "controller"), (2, "push runs"),
+                                         (3, "attempt 1 jobs"), (4, "push artifact")])
+def test_lookup_error_falls_back(index: int, stage: str) -> None:
+    client = PushClient()
+    client.fail_read = index
+    _assert_dispatch(client, f"{stage} lookup failed (ControllerError)")
+
+
+def test_only_named_dev_release_with_admitted_profile_can_use_push() -> None:
+    client = PushClient()
+    client.root["name"] = f"Dev compensation drill {BACKEND_SHA} + {FRONTEND_SHA}"
+    _assert_dispatch(client, "name mismatch")
+    assert len(client.reads) == 1
+    for kwargs, reason in [({"environment": "staging"}, "non-dev"),
+                           ({"candidate_profile": "write-proof"}, "ineligible")]:
+        client = PushClient()
+        _assert_dispatch(client, reason, **kwargs)
+        assert not client.reads
+
+
+def test_push_run_cannot_pass_dispatched_run_validation() -> None:
+    with pytest.raises(ControllerError, match="does not match exact"):
+        validate_run(PushClient().run, ExpectedRun(GATE_WORKFLOW, "push", FRONTEND_SHA))
+
+
+def test_push_deploy_failure_preserves_tolerance_and_rejection(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = PushClient(deploy_conclusion="failure")
+    evidence = _unchanged(client, compatibility_manifest_path=path, compatibility_manifest_sha256=digest)
+    assert evidence["outcome"] == "deployed_not_accepted"
+    assert evidence["acceptance"]["gate_run_id"] == "303"
+    assert evidence["acceptance"]["frontend_deploy_run_id"] == "202"
+    assert evidence["served_verification"]["observed_pair_id"] == PREV_PAIR_ID
+    client = PushClient(deploy_conclusion="failure")
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(client, fetch_fn=_profile_fetch("read-only", served_fe=PREV_FRONTEND_SHA),
+                    predecessor_fe_sha=PREV_FRONTEND_SHA, predecessor_bff_sha=PREV_BFF_SHA,
+                    compatibility_manifest_path=path, compatibility_manifest_sha256=digest)
+    assert client.dispatch_refs == [(DEPLOY_WORKFLOW, "dev")]
 
 
 def test_predecessor_to_candidate_switching_and_served_binding() -> None:
@@ -1559,6 +1750,10 @@ def test_persistent_transient_error_raises_controller_error_without_traceback_an
         url = request.full_url
         if method == "GET" and url.endswith("/git/ref/heads/dev"):
             return _FakeHTTPResponse({"object": {"sha": FRONTEND_SHA}})
+        if method == "GET" and url.endswith(f"/repos/ajoe734/pantheon/actions/runs/{CONTROLLER_RUN_ID}"):
+            return _FakeHTTPResponse(FakeClient().request(method, url.removeprefix("https://api.github.test")))
+        if method == "GET" and "event=push" in url:
+            return _FakeHTTPResponse({"workflow_runs": [], "total_count": 0})
         if method == "GET" and f"/actions/workflows/{GATE_WORKFLOW}/runs?" in url:
             if get_run_calls == 0 and not any(
                 "dispatches" in prev for prev in getattr(fake_urlopen, "seen", [])
