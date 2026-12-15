@@ -4,10 +4,10 @@
 
 ## 最先處理的阻塞
 
-2026-12-15 的 hosted 現況下，下面兩件事沒有解決之前，多數自然樣本驗收（L04 驗收 3、L05、L06、L15）不會出現樣本，L10 也無法開始收 1m 資料。
+2026-12-15 的 hosted 現況下，第一件事沒有解決之前，多數自然樣本驗收（L04 帶持倉的 binding 更換、L05、L06、L15）不會出現樣本。第二件事已處理，等讀回確認。
 
 1. **三位交易 Persona 無法完成一天。** 三個池都沒有 active member，補池沒有候選，12/14 的日循環兩位超過輸入上限、一位沒有提出提案（[run 49435652785](https://github.com/ajoe734/pantheon/actions/runs/49435652785)）。屬 Persona loop 領域（`77b586b6`）。輸入上限在登記簿 RC3「Unbounded data reaches the model」列；補池在登記簿 WP2.3 與 pool cycle act step 各列。P08 只涵蓋其中的補池部分。
-2. **hosted 的資料磁碟低於下限。** `/data/source-ingest` 可用 12,362,997,760 bytes，下限 21,474,836,480 bytes，和主機根目錄是同一個檔案系統（`dev-storage-budget` run 49369618287）。沒有任務負責恢復空間，見 L10。
+2. **hosted 的資料磁碟曾低於下限，已擴容。** 12/14 19:12Z `/data/source-ingest` 可用 12,362,997,760 bytes，下限 21,474,836,480 bytes，和主機根目錄是同一個檔案系統（`dev-storage-budget` run 49369618287）。2026-12-15 09:25Z 已擴到 250 GB，回報可用 62 GB；擴碟後的排程量測與 1m 收集還沒有結果，見 L10。
 
 ## 先按責任鏈並行，再按產物整合
 
@@ -17,7 +17,7 @@
 | Research／補池 | P09 的欄位、時點與成本殘項。P08 等 #8926 審查結果；P07 由登記簿既有類別處理 | #8926 持有 `main.py`／pool／compiler 等共享檔案；同檔接線在它合併之後 |
 | Plugin／Library | G01 版本解析與 digest 語意；F01 依 live 任務的順序先做 D1 獨立審查，再提供後繼 Registry | F02、F03 等 F01 的正式 release。G02 的寫入預算要先由原設計負責人裁決，它也會擋住 program 驗收 |
 | Data／Factor | G04 的能力契約；L09 的租約結果與完整度判讀。G03 沒有正式 caller，可延後 | Factor 正向 journey 只需它實際使用的授權資料與可用 provider |
-| 唯一帳本 | L02 三個 Agora reader；L04（step 3b-2），先做其中的 L03 排序修正再刪重算 | L04 的前置 3b-0、3b-1 已在 2026-12-15 hosted accepted；不等 L02。L05、L06、L15 不開新單，等自然樣本 |
+| 唯一帳本 | L02 三個 Agora reader；L03、L04（step 3b-2）已各有任務，先修排序再刪重算 | L04 的前置 3b-0、3b-1 已在 2026-12-15 hosted accepted；不等 L02。L05、L06、L15 不開新單，等自然樣本 |
 | 排程／資料／維運 | L01 日期選擇；F04 舊驗收義務承接。L07、L08、L10、L11 由既有 live 任務續作 | L12 從 step 4c 起嚴格串行，同一時間只開一張；獨立產品工作不等待整條管線完工 |
 | 清理與後續能力 | PANTHEON-DEAD-CODE-CLEANUP-20261215、FE-DEAD-CODE-CLEANUP-R2-20261215；P10、R01、F05 小範圍續作 | L13、L14 是路線圖；P05 每個 OSS 分別啟用或維持 deferred |
 
@@ -27,7 +27,7 @@
 
 ### M1：現行行為與進度判定可信
 
-先解除上面兩個阻塞。同時可並行交付 L01、P01／P02 的 startup 接線、P06 的來源載入、G01／F01 的正式版本產物，以及 L02／L03 的帳本讀回。不以 PR 數或 API 已存在計完成。
+先解除上面第一個阻塞，並確認第二個的讀回。同時可並行交付 L01、P01／P02 的 startup 接線、P06 的來源載入、G01／F01 的正式版本產物，以及 L02／L03 的帳本讀回。不以 PR 數或 API 已存在計完成。
 
 出口：最近應執行窗口不誤判；有一組真工具結果形成 measurement／experience 並在下一輪 recall 可追；Agora 預設來源有實際載入；研究能區分未嘗試、needs_data、研究不合格與入池成功；Plugin 的 source／artifact／ABI／Registry 與安裝 pin 一致；舊 ledger 事件不能覆寫新 refusal。
 

@@ -864,7 +864,7 @@ BFF 的 performance source-health status → 既有的 status label 與明確的
 
 ### 既有任務與負責範圍
 
-- FE-DEAD-CODE-CLEANUP-R2-20261215（execute-plans PR #1241，open；2026-12-15 讀取時 TaskStore 沒有這個 ID）。PR #1240（open）是它取代的前一版。
+- FE-DEAD-CODE-CLEANUP-R2-20261215（live；execute-plans PR #1241，open）。PR #1240（open）是它取代的前一版。
 
 ### 缺口與影響
 

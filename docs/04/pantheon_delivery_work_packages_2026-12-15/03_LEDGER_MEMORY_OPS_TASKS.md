@@ -178,9 +178,9 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 
 **建議優先序：P0。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**不另開單：併入 L04（RC4 WP4.4 step 3b-2）的任務
+**處置：**既有任務續作：PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215（2026-12-15 08:37Z 由 `67fbd7af` 開單；review_approved）。驗收以該任務為準，本節只保留缺口的依據
 
-**登記簿：**RC4 WP4.4「the paper book is calculated twice」列；#8944 把這個殘項歸入 step 3b-2
+**登記簿：**RC4 WP4.4「the paper book is calculated twice」列；#8944 把這個殘項歸入 step 3b-2，兩張任務由 #8956 登記
 
 ### 既有任務與負責範圍
 
@@ -218,7 +218,7 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 ### 真正的前置條件
 
 - 無。全部以單元測試完成，不需要 hosted 自然事件。
-- 在 L04 的任務內完成：先修排序，再刪重算，避免兩個任務同時改 `_store_ledger_book`。
+- 先於 L04：TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215 以本任務為前置，避免兩個任務同時改 `_store_ledger_book`。
 
 ### 驗收條件
 
@@ -253,9 +253,9 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 
 **建議優先序：P1。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**需要新任務；由 RC4 WP4.4 的協調者 `67fbd7af` 開單（先經帳本 owner `77b586b6` 看過），其他人不另開
+**處置：**既有任務續作：TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215（2026-12-15 08:37Z 由 `67fbd7af` 開單，帳本 owner `77b586b6` 看過；todo，等前置任務）。驗收以該任務為準，本節只保留盤點依據
 
-**登記簿：**RC4 WP4.4「the paper book is calculated twice」列的 step 3b-2（已列入計畫，尚無任務；該列在 3b-2 accepted 時關閉）
+**登記簿：**RC4 WP4.4「the paper book is calculated twice」列的 step 3b-2（兩張任務由 #8956 登記；該列在 3b-2 accepted 時關閉）
 
 ### 既有任務與負責範圍
 
@@ -286,11 +286,11 @@ PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 
 
 重算仍在運作：成交、企業行為、期貨結算與啟動都會呼叫它。全樹只剩兩個非測試的讀取點依賴重算的內部鍵：`trading_performance.py:589`（只在 `positions_source` 缺少或為 `recompute` 時）與 `pool_risk_snapshot.py:708`（判斷空倉的最後一個 fallback）。登記簿把這兩處的遷移放在本步驟內：它們改讀帳本後才能刪重算。另有 11 個測試檔引用重算 helper 或內部鍵，`runtime_summary.py` 內 `_paper_account_recovery*` 有 19 處引用。
 
-step 3b-0 的結案紀錄要求：在 hosted 出現任何股數型企業行為之前，3b-1／3b-2 必須處理 `runtime_summary.py` 的重複調整（runtime 與 telemetry 各調一次）。
+step 3b-0 的結案紀錄要求：在 hosted 出現任何股數型企業行為之前，3b-1／3b-2 必須處理 `runtime_summary.py` 的重複調整（runtime 與 telemetry 各調一次）。`67fbd7af` 於 2026-12-15 在本地重現：0050 的 1 拆 4 在除權日第一筆報價前顯示 47,157，應約 188,640；hosted 未發生。修正在 PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215，由 #8957 登記。
 
 ### 已完成與仍缺內容
 
-Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式，telemetry 的 mark 調整保留。3b-2 尚未開單。#8876 的兩個殘項歸 3b-2：L03 的排序缺陷，以及 null-lineage 帳本之後接上的歷史在 `compare_account` 出現 `summary_lineage` 不一致。
+Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式，telemetry 的 mark 調整保留。3b-2 分成兩張任務：先 PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215，再 TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215。#8876 的兩個殘項歸 3b-2：L03 的排序缺陷，以及 null-lineage 帳本之後接上的歷史在 `compare_account` 出現 `summary_lineage` 不一致。
 
 ### 保留的正式流程
 
@@ -308,8 +308,9 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 ### 真正的前置條件
 
-- 沒有未滿足的前置步驟：3b-0 與 3b-1 已 hosted accepted（#8944）。
-- L03 的排序修正在同一個任務內完成，先於刪除重算。
+- 3b-0 與 3b-1 已 hosted accepted（#8944）。
+- PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215（L03）。
+- BFF-STRATEGY-PAPER-RESULTS-20261215 與 TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215：同樣修改 `services/telemetry/main.py`，是同檔整合順序。
 - L02 的 Agora reader 不是刪除的前置：那三處不讀重算內部鍵。
 - 驗收 3 的樣本要等自然樣本前提成立。
 
@@ -416,17 +417,17 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 **建議優先序：P1。** Repository：`ajoe734/pantheon`。文件狀態：`REMAINING_WORK_SPECIFICATION`。
 
-**處置：**既有任務續作：PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3（review_approved）、PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-5（review_approved）；hosted 重驗留在兩張原卡（blocked）
+**處置：**既有任務續作：PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130（blocked）、PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203（blocked）；兩張 -DEV 的修正 #8929、#8939 已 merged，hosted 重驗留在原卡
 
 **登記簿：**RC2 binding-replacement 列「Every pool reweight is refused with `virtual_book_high_water_history_missing`」（兩張原卡的實例記在該列）
 
 ### 既有任務與負責範圍
 
 - PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130（live，blocked，等 Human/Ops）
-- PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3（live，review_approved；PR #8929 open，必要檢查未跑完）
+- PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3（#8929 於 2026-12-15 08:45Z merged）
 - PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203（live，blocked，等 Human/Ops）
 - PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-4（已封存 done；#8932 於 2026-12-15 merged，`5ce9db8c8c`）
-- PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-5（live，review_approved；PR #8939 open）
+- PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-5（#8939 於 2026-12-15 09:00Z merged）
 
 ### 修改與核對檔案
 
@@ -447,7 +448,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 ### 已完成與仍缺內容
 
-仍缺：#8929、#8939 合併並部署，之後由兩張原卡在 hosted 重驗。原卡還留著兩個待判定的問題：`hold_signal` 的 release 算不算 AC1 的合法 no-trade；25 筆 `release_lineage` 與 4 筆 `runtime_outcome` 的逐筆歸因。parked 原卡 AC9 需要的自然更換已在 12/14 發生。
+#8929、#8939 已 merged。仍缺：含這兩個修正的版本部署後，由兩張原卡在 hosted 重驗。原卡還留著兩個待判定的問題：`hold_signal` 的 release 算不算 AC1 的合法 no-trade；25 筆 `release_lineage` 與 4 筆 `runtime_outcome` 的逐筆歸因。parked 原卡 AC9 需要的自然更換已在 12/14 發生。
 
 ### 保留的正式流程
 
@@ -455,7 +456,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 ### 執行步驟
 
-1. 等 #8929、#8939 通過必要檢查並合併；本項不另開修正。
+1. 修正都已 merged；本項不另開修正。
 2. 部署含 #8932、#8929、#8939 的版本後，由原卡執行 `ACCEPTANCE_RETIREMENTS_SINCE=2026-12-02T10:00:00Z python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance` 與 `probe:paper-parked-operator-pause`。
 3. 依 DEV-5 的原因代碼把 25 筆 `release_lineage` 逐筆歸因；`hold_signal` 是否合法 no-trade 由原卡 owner 判定後記回原卡。
 4. 結果分 merged、deployed、hosted accepted 回填原卡。
@@ -703,11 +704,13 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 可用空間在下降：12/14 的 KBar run 49269099977 因 `disk_budget_exhausted` 失敗時是 17,179,348,992 bytes，同日 19:12Z 是 12,362,997,760 bytes。
 
-沒有任務負責把空間恢復到 floor 以上：原卡要求不刪資料、不擴容、不手動重跑；DEV-2 只修 cache 容量讀取，並註明不代表來源容量已恢復。
+空間在 2026-12-15 09:25Z 由擴碟恢復：operator 核准擴到 300 GB，因 Google 專案額度上限，實際由 200 GB 擴到 250 GB；`d10d818c` 回報檔案系統 242 GB、可用 62 GB。下一次排程量測與下一次 1m 收集都還沒有結果，所以這一列仍開著（登記簿更新在 #8960）。
+
+擴碟只處理容量：13 項超限沒有因此減少，而且該專案的額度已用滿，再擴要先申請。原卡要求不刪資料、不擴容、不手動重跑；DEV-2 只修 cache 容量讀取，並註明不代表來源容量已恢復。
 
 ### 已完成與仍缺內容
 
-#8919 merged，量測器已在排程 run 執行並回報。仍缺：source mount 回到 floor 以上；之後由原卡收 1m provider 結果。
+#8919 merged，量測器已在排程 run 執行並回報；容量已擴。仍缺：擴碟後的 `dev-storage-budget` 讀回，以及原卡的 1m provider 結果。
 
 ### 保留的正式流程
 
@@ -715,7 +718,7 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 ### 執行步驟
 
-1. 由儲存 owner 決定如何把共用檔案系統的可用空間恢復到 floor 以上（13 項超限是候選），留下前後量測。不改小 floor，不拿另一個檔案系統的空間補數字。刪除或擴容需要 operator 決定。
+1. 取下一次 `dev-storage-budget` 的結果，確認 source mount 已高於 floor。13 項超限由儲存 owner 另行處理：不改小 floor，不拿另一個檔案系統的空間補數字；刪除或再擴容需要 operator 決定。
 2. 容量達標且已到發布窗口後，沿原 1m connector 收 provider 結果，核對 scope、時段、coverage、去重與 receipt。
 3. 回填量測器的 deployed／accepted 與原卡 provider 驗收兩個狀態。
 
@@ -964,7 +967,7 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 
 3→5→10→30 這個擴張階梯在 repository 的文件與登記簿裡找不到來源；開單前要先由 operator 確認目標與各級人數。單一 fixture、單個 container 的 memory 樣本或 development worker 派工成功，不能推導產品可承載 30 位 Persona。
 
-現況不具備開始量測的條件：三位交易 Persona 的日循環 12/14 失敗；主機與 source mount 共用的檔案系統只剩 12,362,997,760 bytes，量測報告 13 項超限（L10）。
+現況不具備開始量測的條件：三位交易 Persona 的日循環 12/14 失敗；主機與 source mount 共用的檔案系統剛擴到 250 GB 且額度已用滿，量測報告 13 項超限（L10）。
 
 ### 已完成與仍缺內容
 
@@ -985,7 +988,7 @@ FE push 產生一次 immutable candidate → BE controller 採用該 artifact �
 
 - operator 確認擴張目標與各級人數。
 - 三位 Persona 的日循環穩定通過（自然樣本前提）。
-- source mount 容量回到 floor 以上（L10）。
+- 擴碟後的 source mount 量測高於 floor（L10）。
 
 ### 驗收條件
 

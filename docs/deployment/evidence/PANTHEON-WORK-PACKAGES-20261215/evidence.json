@@ -12,13 +12,14 @@
   "date": "2026-12-15",
   "pantheon_dev": "ec258f0cd7a2507d81dc4c2cb333f4e5ab4e23ef",
   "execute_plans_dev": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
-  "task_records": "live TaskStore and archive, read only"
+  "task_records": "live TaskStore and archive, read only",
+  "refreshed": "2026-12-15 about 09:40Z: items L03, L04, L07 and L10 after two ledger tasks were opened, #8929 and #8939 merged, and the hosted disk was resized"
  },
  "items": {
   "total": 36,
-  "new_task_needed": 18,
-  "continues_existing_task": 7,
-  "no_new_task": 7,
+  "new_task_needed": 17,
+  "continues_existing_task": 9,
+  "no_new_task": 6,
   "roadmap": 4
  },
  "register": {

@@ -1,13 +1,13 @@
 # Pantheon 剩餘工作規格與程式碼清理 — 2026-12-15
 
-這份文件給要接手的 owner 與協調者：列出 36 個項目，每項寫明缺口、依據、步驟、驗收、資源上限，以及該由哪個任務處理。**項目不等於任務。** 依處置分類：需要新任務 18 項、既有任務續作 7 項、不開新單 7 項、路線圖 4 項。P05 內另列 12 個 OSS 分項，各自依原有條件啟用或維持 deferred。
+這份文件給要接手的 owner 與協調者：列出 36 個項目，每項寫明缺口、依據、步驟、驗收、資源上限，以及該由哪個任務處理。**項目不等於任務。** 依處置分類：需要新任務 17 項、既有任務續作 9 項、不開新單 6 項、路線圖 4 項。P05 內另列 12 個 OSS 分項，各自依原有條件啟用或維持 deferred。
 
 ## 先看這兩件事
 
-2026-12-15 時，下面兩件事擋住大部分要等自然樣本的驗收，細節見 [05](05_EXECUTION_ORDER_AND_ACCEPTANCE.md)：
+第一件擋住大部分要等自然樣本的驗收；第二件已處理，等讀回確認。細節見 [05](05_EXECUTION_ORDER_AND_ACCEPTANCE.md)：
 
 1. 三位交易 Persona 無法完成一天：池內沒有 active member，補池沒有候選，12/14 的日循環失敗。
-2. hosted 的資料磁碟低於 20 GiB 下限，1 分鐘 K 線收集因此停止；沒有任務負責恢復空間。
+2. hosted 的資料磁碟曾低於 20 GiB 下限，1 分鐘 K 線收集因此停止。2026-12-15 09:25Z 已從 200 GB 擴到 250 GB，下一次收集與排程量測還沒有結果。
 
 ## 怎麼使用
 
@@ -54,11 +54,11 @@
 | [F06](02_AGORA_FRONTEND_TASKS.md#f06) | P1 | 前端死碼清理 | 不開新單 |
 | [L01](03_LEDGER_MEMORY_OPS_TASKS.md#l01) | P0 | 修正 Persona Day 的最近應執行窗口，保留 state verdict 的真實結果 | 需要新任務 |
 | [L02](03_LEDGER_MEMORY_OPS_TASKS.md#l02) | P0 | 將帳本／績效／風險 consumer 統一到 runtime ledger 發布的事實 | 需要新任務 |
-| [L03](03_LEDGER_MEMORY_OPS_TASKS.md#l03) | P0 | 補齊同 revision 舊帳本事件與新 refusal 的排序保護 | 不開新單：併入 L04 |
-| [L04](03_LEDGER_MEMORY_OPS_TASKS.md#l04) | P1 | 完成 WP4.4 step 3b-2：刪除 telemetry 的第二套帳本重算 | 需要新任務：由 `67fbd7af` 開單 |
+| [L03](03_LEDGER_MEMORY_OPS_TASKS.md#l03) | P0 | 補齊同 revision 舊帳本事件與新 refusal 的排序保護 | 既有任務續作：PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215 |
+| [L04](03_LEDGER_MEMORY_OPS_TASKS.md#l04) | P1 | 完成 WP4.4 step 3b-2：刪除 telemetry 的第二套帳本重算 | 既有任務續作：TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215 |
 | [L05](03_LEDGER_MEMORY_OPS_TASKS.md#l05) | P1 | 完成自然 binding 更換的帳本連續性收證與 owner handback | 不開新單 |
 | [L06](03_LEDGER_MEMORY_OPS_TASKS.md#l06) | P1 | 完成 Paper 研究歷史門檻、實際 submission 與風險旅程驗收 | 不開新單 |
-| [L07](03_LEDGER_MEMORY_OPS_TASKS.md#l07) | P1 | 完成 retirement／operator pause 的正式版本回放與自然驗收 | 既有任務續作：PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130-DEV-3、PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-5 |
+| [L07](03_LEDGER_MEMORY_OPS_TASKS.md#l07) | P1 | 完成 retirement／operator pause 的正式版本回放與自然驗收 | 既有任務續作：PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130、PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203 |
 | [L08](03_LEDGER_MEMORY_OPS_TASKS.md#l08) | P1 | 完成一般 Memory AC1 的三身分隔離讀回收證 | 既有任務續作：MEMORY-WRITEBACK-WIRING-20261112 |
 | [L09](03_LEDGER_MEMORY_OPS_TASKS.md#l09) | P0 | 收斂市場更新的租約續跑與來源完整度判讀 | 需要新任務 |
 | [L10](03_LEDGER_MEMORY_OPS_TASKS.md#l10) | P1 | 完成 source-ingest mount 容量與 intraday provider 的正式驗收 | 既有任務續作：INTRADAY-KBAR-CONNECTOR-20261111 |
@@ -82,7 +82,7 @@
 - #8889、#8899、#8902：基本面 reader、evaluator 與父卡接線。P09 只處理留下的欄位、時點與成本殘項。
 - #8907：一組歷史 Memory pair 的修復。L08 是三身分讀回，P02 是工具經驗寫入，三者不同。
 - #8917、#8920（風險歷史門檻）、#8919（磁碟量測）、#8921、#8923（retirement 與 pause 的 probe）已合併；剩下的是部署後的讀回與自然樣本。
-- #8857、#8876（帳本步驟 3b-0、3b-1）：2026-12-15 hosted accepted。剩 step 3b-2，見 L04。
+- #8857、#8876（帳本步驟 3b-0、3b-1）：2026-12-15 hosted accepted。剩 step 3b-2，已開兩張任務，見 L03、L04。
 - #8886（Supervisor 復原成本）已合併；它不證明 30 位 Persona 的容量。
 
 ## 查證範圍
