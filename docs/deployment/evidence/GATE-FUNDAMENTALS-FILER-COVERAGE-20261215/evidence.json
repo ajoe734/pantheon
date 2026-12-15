@@ -1,0 +1,91 @@
+{
+  "task_id": "GATE-FUNDAMENTALS-FILER-COVERAGE-20261215",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "base_at_validation": "2ae9cb32e3957b4bcca4015bbc32dc6d7f71d379",
+  "tested_head": "6f8956a140f9f387f91c07f3dac27c3716bdd408",
+  "research_tree": "0d1de96f26121f5db2d39b4e5c1d6bd4ad01903a",
+  "registry_tree": "36e94fe8b4c8940d669f78c1dedf98355fc12a47",
+  "probe_blob": "3bf8cac172fe90e1fa8f2d874d587534e5c78960",
+  "scope": "RC2 discovery repair of #8902. Offline fixtures only. No hosted access, admission enablement, backfill, source writer, threshold, run budget, ordering or deployment changes.",
+  "classification": "One ListingState.load of the sibling security-listing.jsonl per card market build, before fundamental partitions. Require fresh status for the Taipei day. Bare code membership in ordinary_share_registry wins, including EP. An allowlist-only code is a non-filer. Keep the sorted projection and successful date in fundamental_universe. Template search opts out. No new listing parser or stored copy.",
+  "coverage": "Card admission, worker, resolver and probe use gate_market_fundamental_coverage_gaps. Missing, unreadable and stale listings yield needs_data:instrument_type:listing_unavailable. An unclassified symbol names the symbol. With no filers the requested field is held at coverage=0/0. Per-card availability lags and the full records boundary remain in force.",
+  "tests": {
+    "mixed": "test_fully_covered_fundamentals_card_admitted_and_evaluated_through_vectorbt_protocol uses 530 sessions. Both filers cover monthly revenue, 0050 has prices only. The local worker runs the actual resolver, vectorbt and ReplicationGate.evaluate_candidate with fixture bars, registry entry, authority and attestation. The 0050 benchmark is present. Removing 2317 filings holds at 1/2. Missing 0050 prices or a missing filer history fails the PIT check.",
+    "unknown_and_preferred": "test_instrument_type_holds_before_evaluation covers a missing file, malformed JSON, stale_ok, unknown code, all ETFs and EP with only common-share data. EP remains a missing filer at 1/2.",
+    "pool": "test_filer_boundary_precedes_industry_neutralization_and_preserves_legacy_pool verifies both pool evaluation paths. Industry scores are -2 and 2, 0050 is excluded as fundamentals_non_filer. A legacy market without the projection retains the incomplete group hold.",
+    "price_only": {
+      "baseline": "PR #8972, docs/deployment/evidence/GATE-FUNDAMENTALS-FILER-COVERAGE-20261215-DEV/evidence.json and test_recorded_price_screen_selects_and_trades_0050",
+      "comparison": "test_price_only_etf_screen_same_pool_trades_metrics_and_verdict replays the same 39 recorded sessions through the gate without and with the listing projection. All pool snapshots, aggregate and per-instrument metrics, windows, benchmarks, criteria and verdict agree. Window run IDs are unique, and identical NaN values for undefined Sharpe compare by serialization.",
+      "before_and_after": {
+        "sessions_selecting_0050": 38,
+        "total_trades": 52,
+        "trades_0050": 21,
+        "oos_trades": 15,
+        "oos_sharpe": -3.643227,
+        "oos_return": -0.018054,
+        "admission": "rejected"
+      }
+    },
+    "changed_60_of_60_assertions": [
+      "test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes now includes a non-filer and expects 2/59 then 59/59, including when an ETF row is present. Other 60-filer fixtures retain their original denominators."
+    ],
+    "other_adjustments": "Pure-share tests now write actual listing fixtures. The subset market test retains the original full classification when simulating missing symbol payloads. Inline records without a market now report listing_unavailable. No-dataset cases retain 0/0."
+  },
+  "memory": {
+    "environment": "scripts/disposable_container.py gate-filer-rss 1 --rm -i --network none --memory 768m --memory-swap 768m, local pantheon-search-r2-test:local sha256:fcb575792dc1df5a08b78c7c55a26f5fbc83adcb48d0ac481716de22c6f0359d. Python 3.12.16 with task code and dependency packages mounted read-only. Confirmed cgroup limit 805306368 bytes.",
+    "method": "Generated a 1784453-byte ListingState fixture in a separate child in the disposable container. 62931 allowlist rows, 2016 registered shares. Loaded the worker modules and invoked build_gate_dataset_resolver with synthetic 60 x 520 daily records and a fixture survivorship response. Bracketed _fundamental_universe in the resolver with /proc/self/statm resident pages, using resource.getrusage(RUSAGE_SELF).ru_maxrss for process high water. Five non-filers, 55 filers. No forced collection or trim.",
+    "rss_before_KiB": 78944,
+    "rss_after_KiB": 84348,
+    "peak_KiB": 113588,
+    "retained_KiB": 5404,
+    "added_peak_KiB": 34644,
+    "limits_KiB": {
+      "retained": 16384,
+      "added_peak": 65536
+    },
+    "exit": 0,
+    "retained_MiB": 5.27734375,
+    "added_peak_MiB": 33.83203125,
+    "limits_MiB": {
+      "retained": 16,
+      "added_peak": 64
+    }
+  },
+  "runtime_budget": "One local listing read per classified market build on the existing card path or manual probe. ListingState enforces the existing 20 MiB file cap. Only the date and at most the governed boundary of 60 names are retained. The listing is released on return. No new job, emitter, persistent writer, file, table, queue, cache or image. Zero new scheduled runs, stored objects or bytes per day. Disposable measurement container removed on exit.",
+  "validation": {
+    "environment": "Worktree-scoped provisioned Python 3.12.3, vectorbt 1.1.1, numpy 2.4.6, pandas 3.0.6, MLflow 3.16.1, statsmodels 0.15.0, ruptures 1.1.10, pytest-xdist 3.6.1. Installed missing MLflow auth dependencies in the task environment during the batch. pip check passed. MLflow security boundary also passed separately (9 tests).",
+    "focused": {
+      "command": "timeout 180 .venv-pantheon/bin/python -m pytest -q --disable-warnings --tb=short services/research/replication/tests/test_gate_screen_contribution.py::test_recorded_price_screen_selects_and_trades_0050 services/research/tests/test_gate_market_fundamentals.py::test_price_only_etf_screen_same_pool_trades_metrics_and_verdict services/research/tests/test_gate_market_fundamentals.py::test_instrument_type_holds_before_evaluation services/registry/test_candidate_pool.py::test_filer_boundary_precedes_industry_neutralization_and_preserves_legacy_pool",
+      "passed": 9,
+      "exit": 0
+    },
+    "registry": {
+      "command": "TMPDIR=\"$RUNNER_TEMP/misc-data/registry/tmp\" WANDB_LOCAL_STORE_DIR=\"$RUNNER_TEMP/misc-data/registry/data\" python3 -m pytest -q -p no:cacheprovider services/registry",
+      "timeout_seconds": 900,
+      "passed": 763,
+      "skipped": 62,
+      "subtests_passed": 7,
+      "failed": 0,
+      "warnings": 46,
+      "seconds": 369.76,
+      "exit": 0
+    },
+    "research": {
+      "command": ".venv-pantheon/bin/python -m pytest -q -n 4 --dist=loadfile services/research",
+      "timeout_seconds": 1500,
+      "passed": 1722,
+      "skipped": 117,
+      "failed": 0,
+      "subtests_passed": 10,
+      "warnings": 6009,
+      "seconds": 949.43,
+      "exit": 0
+    },
+    "intermediate": "Initial fixtures omitted strategy_id. Restored the governed dataset field. Price-only diagnostics compared independently generated run IDs and a no-trade NaN. Confirmed these were the only differing window entries, then compared serialized metrics with run IDs excluded. The focused and full runs above cover the corrected cases."
+  },
+  "hosted_acceptance": "Pending coordinator after deployment. Run scripts/probe_gate_market_fundamentals.py read-only and inspect fundamental_universe, per-field filer coverage and held card reasons. No hosted data was read or written by this worker.",
+  "residual_findings": [
+    "Carry forward the separate #8972 observation on the recorded 2330.TW position and drawdown for fill-semantics investigation. No change to execution here. Missing company filings remain with the existing backfill owner."
+  ]
+}
