@@ -40,7 +40,8 @@ def seed(seed_id, family="momentum", required=("ohlcv", "return labels"), negati
 
 
 class World:
-    def __init__(self, tmp_path, seeds, *, loader_fails=False):
+    def __init__(self, tmp_path, seeds, *, loader_fails=False, live_member=False):
+        self.members = [{"stage": "active", "artifact_ref": "existing"}] if live_member else []
         self.demands = ResearchDemandStore(tmp_path / "demands.json")
         self.tickets = ResearchWriteOwner(tickets_store=_InMemoryStore(), experiments_store=_InMemoryStore(), notes_store=_InMemoryStore())
         self.memory, self.http = [], []
@@ -56,7 +57,7 @@ class World:
         return self.seeds
 
     def current(self, persona_id, tenant_id):
-        return {"persona_id": persona_id, "tenant_id": tenant_id, "pool_version": 1, "members": []}
+        return {"persona_id": persona_id, "tenant_id": tenant_id, "pool_version": 1, "members": self.members}
 
     def transport(self, method, service, path, tenant, body=None):
         self.http.append((method, service, path))
@@ -73,6 +74,8 @@ class World:
             if found is None:
                 raise LookupError("404")
             return found
+        if service == "registry" and path == "/api/registry/entries/existing":
+            return {"entry": {"metadata": {"data_sources": ["return labels"]}}}
         if service == "registry" and path.startswith("/api/registry/strategy-specs?view=discovery_candidates&"):
             # the owner's bounded discovery page (retired/rejected excluded server side); an unpaged
             # list read falls through to the AssertionError below
@@ -152,7 +155,7 @@ def test_tried_families_and_negative_memory_are_excluded(tmp_path):
 
 
 def test_no_match_records_reason_and_requests_backfill_when_data_is_missing(tmp_path):
-    world = World(tmp_path, [seed("seed-other", required=("order book",))])
+    world = World(tmp_path, [seed("seed-other", required=("order book",))], live_member=True)
     world.run()
     demand = only_demand(world)
     last = demand["discovery"]["last_run"]
@@ -273,7 +276,7 @@ def _registry_view(strategy_id, registry_id, family, deps=("ohlcv", "return labe
 
 
 def test_registry_shaped_specs_flow_through_cycle_with_dataset_and_tried_family_filters(tmp_path):
-    world = World(tmp_path, [])
+    world = World(tmp_path, [], live_member=True)
     world.registry_specs = [_registry_view("spec-mom", "reg-mom", "momentum"),
                             _registry_view("spec-carry", "reg-carry", "carry"),
                             _registry_view("spec-book", "reg-book", "value", deps=("order book",))]
