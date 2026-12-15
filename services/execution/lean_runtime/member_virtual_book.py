@@ -24,17 +24,6 @@ from services.execution.lean_runtime.taiwan_cash_costs import (
 )
 
 
-def _net_interval_costs(symbol, rows):
-    """Fractional-notional cost of the exposure change made at each observation."""
-    tax = _ETF_TAX_RATE if str(symbol).split(".")[0].startswith("00") else _EQUITY_TAX_RATE
-    costs, held = [], 0.0
-    for row in rows:
-        change = row["exposure"] - held
-        costs.append(_COMMISSION_RATE * abs(change) + tax * max(0.0, -change))
-        held = row["exposure"]
-    return costs
-
-
 # One daily fill convention for every research/replay path (gate backtest, pool admission replay,
 # member virtual book, expression replay, approved baselines): a decision computed from the close
 # of session D takes effect at the OPEN of session D+1 with statutory costs.  A session without a

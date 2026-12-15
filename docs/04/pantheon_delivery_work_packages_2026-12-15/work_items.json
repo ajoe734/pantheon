@@ -1,0 +1,3004 @@
+{
+  "record_id": "PANTHEON-DELIVERY-CLEANUP-20261215",
+  "date": "2026-12-15",
+  "timezone": "Asia/Taipei",
+  "authority": "L2 executable work specifications, not canonical TaskStore or a new product blueprint",
+  "source_baselines": {
+    "ajoe734/pantheon": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+    "ajoe734/execute-plans": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+  },
+  "prior_audit_url": "https://github.com/ajoe734/pantheon/blob/c8d2b94f162492b1788dd8447493bd883ae6f8bf/docs/04/PANTHEON_SYSTEM_WIDE_REAUDIT_2026-12-14.md",
+  "counts": {
+    "catalog_entries": 36,
+    "remaining_specifications": 35,
+    "source_complete_delivery_entry": 1,
+    "conditional_oss_slices_within_P05": 12
+  },
+  "dispatch_rule": "Reuse existing task/problem owner. If an old task is closed, scope a continuation under its existing class; do not blindly reopen it. No dispatch is claimed.",
+  "state_rule": "source implemented, merged, deployed, hosted accepted and roadmap/deferred are separate states",
+  "dependency_rule": "Code in parallel against frozen contracts; wait for required artifacts and exact hosted source pair, not a global terminal-accepted barrier",
+  "items": [
+    {
+      "id": "P01",
+      "title": "把真實工具 receipts 接入既有 P3-A 量測 owner",
+      "priority": "P0",
+      "owner_chain": [
+        "PERSONA-TOOL-P3-A-20261201",
+        "PERSONA-TOOL-P2-C-20261201"
+      ],
+      "files": [
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "services/persona/tool_usage_measurements.py",
+        "services/persona/write_owner.py",
+        "services/persona/test_tool_usage_measurements.py"
+      ],
+      "problem": "PersistentToolMeasurementOwner.record_receipts 目前正式 caller 只找到 Persona HTTP handler；沒有找到 broker/native MCP/Research 終態向此 owner 投影的完整自動生產鏈。",
+      "current_state": "量測 owner、驗證規則、持久 metadata、HTTP 端點與測試已存在。這是補正式 producer/caller 的工作，不重做量測模型。",
+      "canonical_flow": "原工具執行 owner 產生 terminal receipt → 以來源事件與 attempt 身分投影到既有 Persona tool_measurement_owner → 既有 work summary/readback。",
+      "work_steps": [
+        "對照實際 brokered、native MCP、Research async job 的成功、拒絕、timeout、late success、retry receipts，寫出一張 producer/field 映射；不能從模型文字推算曾執行。",
+        "選擇既有 producer 終態持久化點輸出 bounded projection；同一事件重送沿既有 idempotency 去重，真正 retry 保留新的 attempt 與成本。",
+        "producer 綁定 tenant/persona/work/run/tool/version/profile revision；cost 無權威數據時保留 unknown，不能填假 0。",
+        "在 owner 故障或重啟時，以既有 receipt/outbox/replay 能力補投，不新增第二組 job store；回讀明列 added/replayed/rejected/pending。",
+        "更新 owner service-bound 測試與唯讀 acceptance probe；加入原始來源收據與 measurement 的一一對帳。"
+      ],
+      "dependencies": [
+        {
+          "ref": "P2-C 的至少一個真實已啟用工具",
+          "reason": "第一個服務實例的 hosted 正向驗收需要真實 terminal receipt；接線與失敗測試可先進行，不等待所有 OSS。"
+        }
+      ],
+      "acceptance": [
+        "一個真成功、一個真失敗或 timeout、一次真正 retry 的 receipt/attempt/work/cost 數可對帳。",
+        "同一 receipt 重投、同一事件跨副本並發不重複計量；服務重啟後結果不變。",
+        "late success 不把已計過的一次工具執行再計一次；保留有意義的終態演進。",
+        "缺成本/時間/品質欄位回 unknown 或 pending；錯 tenant、錯 persona、未驗證 producer 被拒絕。",
+        "新投影停用時原工具仍可執行，原始 owner receipts 不丟失。"
+      ],
+      "retirement": [
+        "保留 broker audit/OpenClaw trace/Research receipt 的各自審計責任；列出同一 producer 指標的重複計算點，在 consumer 遷移後刪除重複投影，禁止新增平行 receipt 權威。"
+      ],
+      "budget": {
+        "cadence": "每個真實 terminal receipt/attempt；不得另加定時掃全庫。",
+        "caps": "沿用每 Persona 200 receipts、100 work summaries、100 replay receipts；每筆16 evidence refs；reason/ref 長度200。",
+        "growth_and_cleanup": "記錄每日事件數、平均/最大 bytes、30 Persona估算；沿既有 bounded pruning 與 metadata writer 更新 storage manifest，測重啟及滿額回收。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/tool_usage_measurements.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/write_owner.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/test_tool_usage_measurements.py"
+      ],
+      "non_goals": [
+        "不新增工具引擎、計費權威或第二份資料庫。",
+        "不把策略沒有 alpha 算成工具失敗。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P02",
+      "title": "把 P3-B 工具經驗 writer 接進 production startup 與下一輪 recall",
+      "priority": "P0",
+      "owner_chain": [
+        "PERSONA-TOOL-P3-B-20261201",
+        "MEMORY-WRITEBACK-WIRING-20261112"
+      ],
+      "files": [
+        "services/control-plane/persona/main.py",
+        "services/persona/persona_cycle_controller.py",
+        "services/persona/write_owner.py",
+        "services/persona/tool_experience.py",
+        "services/persona/test_tool_experience.py"
+      ],
+      "problem": "production main.py 建立 CycleOwners 時未提供 tool_experience_writer；預設 None 使 write_tool_experiences 直接 no-op。測試手動注入 writer，未涵蓋真實 startup。",
+      "current_state": "write_owner.create_app 已建立 app.state.tool_measurement_owner 與 app.state.tool_experience_owner；read path 可從 Memory owner 讀回，應直接重用這些已建立的實例。",
+      "canonical_flow": "既有 Persona app.state.tool_experience_owner → production CycleOwners callback → synthesize_and_deliver/既有 Memory writeback → 下一輪 observe_tool_experiences/project_relevant_tool_experiences。",
+      "work_steps": [
+        "在正式 startup 明確注入既有 app.state owner 的 callback；若日循環被啟用而必要 owner 缺失，留下可診斷狀態，不能再默默成功。",
+        "以完成的 work/receipt 及假說類別挑選可綜合對象，沿用至少兩個 real works、非模擬樣本與同資料商中斷歸因規則。",
+        "沿用既有 outbox 與 Memory typed payload；Memory 暫時故障可重試，不能另開經驗儲存服務。",
+        "下一輪依 persona/tenant/tool version/profile revision/資料範圍召回；記錄採用、忽略、重新測試的理由與 experience refs。",
+        "新增從真實 app lifespan/startup 建構出 controller 的整合案例；禁止測試只用手工 CycleOwners 注入來代替本項。"
+      ],
+      "dependencies": [
+        {
+          "ref": "P01",
+          "reason": "跨輪 hosted 正向驗收需由真實 producer 生成 measurements；startup 接線可先做。"
+        },
+        {
+          "ref": "PR #8926",
+          "reason": "同樣修改 services/control-plane/persona/main.py；由原 owner 先整合/協調同檔修改，避免平行衝突。 此為同檔整合協調，不是功能前置；不等待#8926整項accepted才開發startup接線。"
+        }
+      ],
+      "acceptance": [
+        "由正式 startup 跑 Day N 至既有 measurement/experience/Memory；Day N+1 可回讀並在真實 OODA 引用。",
+        "重跑同一 cycle 與重啟重送不產生重複經驗；Memory outage 後恢復可完成原 outbox。",
+        "只有一個 real work、只有模擬樣本、過期或已撤權工具時不把經驗當可採用事實。",
+        "tenant/persona 隔離、同義工具去重、共用 provider outage 分組與版本漂移仍通過。",
+        "停用新經驗投影不破壞一般事件 Memory 寫回。"
+      ],
+      "retirement": [
+        "P3 writer/reader 是待接線的既有產品功能，不能列成廢碼刪除。",
+        "不另建 Memory store；若接線時發現舊同職責投影，先列 caller 遷移再刪。"
+      ],
+      "budget": {
+        "cadence": "隨既有自然 Persona cycle，每完成work集合增量綜合。",
+        "caps": "既有 outbox40、Observe最多5則/6144bytes、摘要512字元、refs16、TTL90天；至少2個real works。",
+        "growth_and_cleanup": "測每日每Persona上限與outbox滿額/失敗回收；storage manifest指向既有writer，不新增常駐worker。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/persona/main.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/persona_cycle_controller.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/write_owner.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/tool_experience.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/test_tool_experience.py",
+        "https://github.com/ajoe734/pantheon/pull/8926"
+      ],
+      "non_goals": [
+        "不把一般 Memory 已修復的歷史 pair 重開成同一缺陷。",
+        "不新增日循環排程、不為收證觸發實盤。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P03",
+      "title": "接上 P3-C 治理建議的生產者與既有執行回件",
+      "priority": "P1",
+      "owner_chain": [
+        "PERSONA-TOOL-P3-C-20261201",
+        "PERSONA-TOOL-P1-B-20261201"
+      ],
+      "files": [
+        "services/persona/tool_lifecycle_governance.py",
+        "services/persona/tool_profile_revisions.py",
+        "services/persona/persona_cycle_controller.py",
+        "services/persona/write_owner.py",
+        "services/persona/test_tool_lifecycle_governance.py"
+      ],
+      "problem": "submit_recommendation 與 execute_governance_decision 的正式 caller 僅見各自 HTTP handler，未見自然 experience/治理決議的完整驅動鏈。",
+      "current_state": "建議、canary、核准決議驗證、profile revision 與撤回規則已實作；缺的是實際 producer/consumer 接線與自然回件。",
+      "canonical_flow": "P3 experience/品質結果 → 既有 tool_lifecycle_owner recommendation → 原 Governance 決議 → 原 profile/request owner 執行 → 下一輪重新讀 capability snapshot。",
+      "work_steps": [
+        "將具 evidence refs 的 retain/deprioritise/disable/replace 建議接到既有 owner，保存影響範圍與理由；降低偏好不得直接改 grant。",
+        "在既有治理決議消費點呼叫 execute_governance_decision，保留 decision/ref/revision/idempotency 關係；不要另做 grant writer。",
+        "replacement 沿現有受權 canary 比較執行，然後由原 owner 切換；對在途 job、cache 與舊 session 留下結果。",
+        "OODA 下一輪重讀可用集合，記錄替代工具/無可用工具的選擇及真實研究回件。"
+      ],
+      "dependencies": [
+        {
+          "ref": "P01/P02",
+          "reason": "自動建議的正向案例需要真實量測及經驗；治理 consumer 的拒絕/replay 測試可獨立。"
+        },
+        {
+          "ref": "既有 P1-B profile/grant owner",
+          "reason": "權限改動維持原決議與revision權威。"
+        }
+      ],
+      "acceptance": [
+        "retain/deprioritise 只改既定偏好；未因偏好偷改 grant。",
+        "有權決議可執行一次；未核准、過期、錯scope、重放錯revision均留下拒絕。",
+        "舊session、待開始job與新session在撤回後符合原政策；tenant B不受tenant A影響。",
+        "替換成功後下一輪真的使用新工具；被拒版本不能調用；執行中費用與取消結果可對帳。"
+      ],
+      "retirement": [
+        "列出既有 grant/disable writer、cache與wrapper；consumer遷移後刪重複寫入點，保留其他tenant仍使用的connector及歷史artifact。"
+      ],
+      "budget": {
+        "cadence": "隨experience更新及既有governance decision，不另加全量掃描。",
+        "caps": "既有每Persona最多50 recommendations、每項16 evidence refs、10 alternatives、10 affected workflows、canary最多10repeats。",
+        "growth_and_cleanup": "既有metadata owner bounded prune；測滿額、重試及restart；更新原storage budget。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/tool_lifecycle_governance.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/tool_profile_revisions.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/persona_cycle_controller.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/write_owner.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/test_tool_lifecycle_governance.py"
+      ],
+      "non_goals": [
+        "不讓模型文字直接啟停服務或變更權限。",
+        "不新增第二套治理API/資料庫。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P04",
+      "title": "補齊普通 Persona 原生工具與 subagent 的精確 runtime 驗收矩陣",
+      "priority": "P1",
+      "owner_chain": [
+        "PERSONA-TOOL-P0-A-20261201",
+        "PERSONA-TOOL-P0-B-20261201",
+        "PERSONA-TOOL-P0-C-20261201"
+      ],
+      "files": [
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "services/persona/runtime_profile.py",
+        "services/persona/persona_cycle_controller.py",
+        "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P0_CAPABILITY_VISIBILITY.md"
+      ],
+      "problem": "限定two-tenant P0-B及native call關聯已有成果，但每種現役runner/role/purpose的runtime identity、native Tool Search與child lifecycle不能由單一registration probe推定全通。",
+      "current_state": "保持已通過子範圍；缺證據的runtime矩陣項明列 unknown/deferred，不重做 Capability Snapshot 或 OpenClaw child API。",
+      "canonical_flow": "普通Persona/session → 既有Capability Snapshot與Tool Search → native call或sessions_spawn/sessions_yield → child回件 → 同一work/run的OODA決策。",
+      "work_steps": [
+        "依實際部署列runner版本、tool清單、MCP identity/schema digest、profile revision、角色/purpose及已驗收項。",
+        "補每個尚缺的現役組合之host身分與call_id/child_id關聯；無法驗證者不假裝invocable。",
+        "以既有工作證明Persona能自行選查詢/委派/等待/接回結果；必要時修同一broker/plugin的缺陷，不新建dispatcher。",
+        "在所有caller切換後刪失效Persona專用fallback；保留operator入口與consultation deny-all的既有不同責任。"
+      ],
+      "dependencies": [
+        {
+          "ref": "現役OpenClaw runtime與P0已有限定證據",
+          "reason": "以真實版本補缺項，不將既有成果歸零。"
+        }
+      ],
+      "acceptance": [
+        "一般Persona能查自身可用集合、執行一個真實tool及一個child任務，parent/child/receipt關係完整。",
+        "在tool被拒/撤回、child超時/重試時有正確終態且不以模型文字當成功。",
+        "consultable/正式會診purpose不取得一般Persona工具權限。",
+        "同一工具的offered/used/effective計數與真實call receipts一致，未調用不計使用。"
+      ],
+      "retirement": [
+        "Capabilities資料投影與broker是不同責任；僅刪已無consumer的舊Persona fallback，不刪operator或consultation契約。"
+      ],
+      "budget": {
+        "cadence": "既有session/native hooks/child lifecycle；新增驗收為單次有界readback。",
+        "caps": "沿原run/child/receipt caps；先列出實際值和現役組合數，保留existing bounded audit。",
+        "growth_and_cleanup": "新增欄位若持久化，附每次call bytes與原retention；禁止另開trace store。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/runtime_profile.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/persona_cycle_controller.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P0_CAPABILITY_VISIBILITY.md"
+      ],
+      "non_goals": [
+        "不重做sessions_spawn/sessions_yield。",
+        "不把開發Supervisor派工當作產品Persona委派。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P05",
+      "title": "核對各 OSS 能力的既有入口，按各自 gate 續作啟用／收證",
+      "priority": "P1",
+      "owner_chain": [
+        "PERSONA-TOOL-P2-A-20261201",
+        "PERSONA-TOOL-P2-B-20261201",
+        "PERSONA-TOOL-P2-C-20261201",
+        "OSS-A"
+      ],
+      "files": [
+        "services/research-worker-gateway/mcp_facade.py",
+        "services/research-worker-gateway/main.py",
+        "services/persona/oss_runtime.py",
+        "services/research/quantlib/adapter.py",
+        "services/research/vectorbt/adapter/vectorbt_adapter.py",
+        "docs/04/pantheon_persona_tool_autonomy_2026-12-01/15_EXISTING_OSS_CAPABILITY_MAP.md",
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "services/research/main.py",
+        "services/learning/DEFERRED_OSS_ACTIVATION_MAP.md",
+        "services/registry/experiments/config.py",
+        "services/registry/experiments/adapter.py",
+        "services/learning/imitation/README.md",
+        "services/policy-learning/main.py",
+        "services/policy-learning/scheduler_worker.py",
+        "cloudbuild.yaml"
+      ],
+      "problem": "MCP facade已存在；該facade可啟用worker限statsmodels，其他worker deferred與其他獨立owner能力必須分開判讀。Adapter、dormant-smoke或catalog存在不等於普通Persona可真實使用。",
+      "current_state": "以現有P2 worker activation/owner任務逐項交付；不新增統計/回測引擎、worker registry或experiment store。",
+      "canonical_flow": "Persona原工具集合 → 原Gateway MCP facade/獨立owner binding → 已啟用真實OSS backend → 原Research/Experiment Authority的artifact與readback。",
+      "work_steps": [
+        "更新每一既有worker的adapter presence/runtime composition/registry/activation/backend/data entitlement/MCP identity/schema/profile/receipt/artifact/replay矩陣。",
+        "先驗一個已准許的statsmodels或既有獨立工具，逐一完成各worker原activation任務；未達條件維持deferred。",
+        "把false stub成功與真實backend結果分開；正式入口不得以sample fallback產生成功artifact。",
+        "對同一owner現存REST與MCP僅保留薄協定轉接，與既有Experiment Authority共用job/artifact權威。"
+      ],
+      "dependencies": [
+        {
+          "ref": "P04與各worker原activation/data proof",
+          "reason": "每項能力只依自己的runtime/資料/配額前置，不等待整個工具庫或全系統。"
+        }
+      ],
+      "acceptance": [
+        "每一聲稱可調用能力均有session handshake/list/describe/call與owner receipt/artifact獨立讀回。",
+        "缺backend、資料不允許、worker deferred、超配額時拒絕/待處理，不能返回stub成功。",
+        "取消、timeout、restart/replay與原job權威一致；不產生重複實驗或計量。",
+        "原Persona與另一獨立Persona在各自授權範圍可重播；歷史artifact仍可讀。"
+      ],
+      "retirement": [
+        "stub明確隔離測試用可保留；只刪正式入口的已被替代sample成功分支。",
+        "unused但屬原藍圖的Qlib/FinRL/RLlib adapters屬待交付能力，不因尚未啟用整批刪除。"
+      ],
+      "budget": {
+        "cadence": "按需job；沿Gateway既有quota/timeout/job retention。",
+        "caps": "每個worker以原activation合約的CPU/RSS/時間/並行/輸出bytes為準，填實測值才可標invocable。",
+        "growth_and_cleanup": "原job與artifact owner保存與清理；不新增writer/service。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research-worker-gateway/mcp_facade.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research-worker-gateway/main.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/oss_runtime.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/quantlib/adapter.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/vectorbt/adapter/vectorbt_adapter.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/04/pantheon_persona_tool_autonomy_2026-12-01/15_EXISTING_OSS_CAPABILITY_MAP.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/main.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/DEFERRED_OSS_ACTIVATION_MAP.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/config.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/adapter.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/imitation/README.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/policy-learning/main.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/policy-learning/scheduler_worker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/cloudbuild.yaml"
+      ],
+      "non_goals": [
+        "不一次開啟全部OSS。",
+        "不透過一般研究MCP直接下單。"
+      ],
+      "subtask_matrix": [
+        {
+          "id": "P05-SM",
+          "capability": "statsmodels",
+          "owner_chain": [
+            "PERSONA-TOOL-P2-B-20261201",
+            "PERSONA-TOOL-P2-C-20261201",
+            "RES-ACT-STAT-001-V2"
+          ],
+          "current_state": "Gateway registry原始狀態deferred；只有此worker可由現有isolated MCP readiness升為invocable，仍受connector/real backend/sandbox gate約束。未在本輪取得hosted新call證據。",
+          "current_owner_path": "ResearchWorkerMcpFacade → dispatch_isolated_statsmodels_job → 原Gateway store/sandbox/worker",
+          "next_slice": "核對已部署flags與sandbox；普通Persona完成一筆真實governed diagnostic，沿原owner讀回job、artifact及P3-A receipt。",
+          "dependencies": "該worker既有activation證據、governed dataset與普通Persona tool grant；不等待其他OSS。",
+          "acceptance": "真實backend有確定artifact；缺gate/授權/資料時明確拒絕；timeout/cancel/restart不留active job或重複計費。",
+          "budget": "現有default active jobs4、CPU30秒、wall30秒、memory2048MiB、output262144bytes；sandbox clamp最高CPU/wall60秒、memory4096MiB、output1MiB。驗收記錄實際配置與峰值，不擅自上調。",
+          "source_files": [
+            "services/research-worker-gateway/main.py",
+            "services/research-worker-gateway/mcp_facade.py",
+            "services/research-worker-gateway/sandbox.py",
+            "services/research/statsmodels/worker.py"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research-worker-gateway/main.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research-worker-gateway/mcp_facade.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research-worker-gateway/sandbox.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/statsmodels/worker.py"
+          ]
+        },
+        {
+          "id": "P05-VB",
+          "capability": "vectorbt",
+          "owner_chain": [
+            "PERSONA-TOOL-P2-C-20261201",
+            "PERSONA-TOOL-DEV-B-20261202",
+            "既有vectorbt activation owner"
+          ],
+          "current_state": "Gateway facade仍deferred；獨立Research Authority MCP已有research_run_backtest，逐工具flag/owner approval/broker grant後可走真實compute。兩者狀態不能混為一談。",
+          "current_owner_path": "research_authority_mcp.ts → PersonaToolBroker → /internal/persona-research/v1/backtest → 原Research Authority/Experiment owner",
+          "next_slice": "沿已存在的獨立owner入口補現役runtime的real backend與exploratory/formal experiment讀回；先重用此入口，不另外將相同工作塞入Gateway新job store。",
+          "dependencies": "原vectorbt activation、可用governed market snapshot；formal experiment另依已核准immutable StrategySpec。",
+          "acceptance": "exploratory只得draft seed/evidence；formal可對帳原ExperimentTask/Run/Artifact；無核准、stub、未授權資料、重放與timeout有正確終態。",
+          "budget": "沿原Research compute CPU/RSS/timeout/輸出與Experiment retention；填入實際served配置；不新增job/experiment writer。",
+          "source_files": [
+            "integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+            "services/openclaw-gateway-adapter/persona_tool_broker.py",
+            "services/research/main.py",
+            "services/research/vectorbt/ACTIVATION_CRITERIA.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/openclaw-gateway-adapter/persona_tool_broker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/main.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/vectorbt/ACTIVATION_CRITERIA.md"
+          ]
+        },
+        {
+          "id": "P05-QL",
+          "capability": "QuantLib",
+          "owner_chain": [
+            "PERSONA-TOOL-P2-C-20261201",
+            "PERSONA-TOOL-DEV-B-20261202",
+            "RES-ACT-QUANTLIB-001-V2"
+          ],
+          "current_state": "Gateway facade仍deferred；Research Authority MCP獨立pricing_run_analytics已存在並標QuantLib1.43，flag/owner approval/broker grant各自驗證。本輪45個相關定價/regime測試通過不等於hosted call已驗收。",
+          "current_owner_path": "research_authority_mcp.ts → PersonaToolBroker → /internal/persona-research/v1/pricing → QuantLib adapter/原artifact owner",
+          "next_slice": "沿獨立pricing入口收ordinary Persona真實option/Greeks或fixed-income結果與immutable owner receipt；若只缺serving接線，修此入口。",
+          "dependencies": "原QuantLib activation、governed snapshot、授權及已部署依賴；不依賴Gateway QuantLib worker啟用。",
+          "acceptance": "真實backend與原計價reference可對照、結果有as-of/digest；無依賴或欠缺行情不能走sample成功；重播讀回同一身份。",
+          "budget": "原compute request budget與artifact retention；記錄實際CPU/RSS/elapsed/output；不新增pricing engine或persistent store。",
+          "source_files": [
+            "integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+            "services/openclaw-gateway-adapter/persona_tool_broker.py",
+            "services/research/main.py",
+            "services/research/quantlib/adapter/quantlib_adapter.py",
+            "services/research/quantlib/ACTIVATION_CRITERIA.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/openclaw-gateway-adapter/persona_tool_broker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/main.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/quantlib/adapter/quantlib_adapter.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/quantlib/ACTIVATION_CRITERIA.md"
+          ]
+        },
+        {
+          "id": "P05-QLIB",
+          "capability": "Qlib",
+          "owner_chain": [
+            "P2-QLIB-PROD-DATA-ACTIVATION-001",
+            "PERSONA-TOOL-P2-A-20261201",
+            "PERSONA-TOOL-P2-B-20261201"
+          ],
+          "current_state": "adapter、worker、preflight與Persona驗證composition已存在；Gateway與Research Authority MCP保持deferred，不能由sample workflow推定一般Persona可用。",
+          "current_owner_path": "原Qlib activation/data proof → services/research/qlib/preflight.py與worker.py → 原Research/Registry draft artifact契約",
+          "next_slice": "續原activation task補目標universe資料/StrategySpec及真實LightGBM evidence；通過該gate才給同owner薄MCP mapping。",
+          "dependencies": "原Qlib gate要求candidate/target binding及governed >=50 instruments、>=2年OHLCV；以當前正式gate文件及served data證實。",
+          "acceptance": "preflight拒絕缺資料/未綁定；real backend不能silent stub；產物draft且可獨立replay；未開gate維持deferred。",
+          "budget": "沿Qlib原preflight/activation bounded run與owner artifact retention；啟用前明列CPU/RSS/time/output/parallel caps及cleanup。",
+          "source_files": [
+            "services/research/qlib/preflight.py",
+            "services/research/qlib/worker.py",
+            "services/research/qlib/adapter/production_activation.py",
+            "services/learning/qlib/ACTIVATION_CRITERIA.md",
+            "services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/qlib/preflight.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/qlib/worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/qlib/adapter/production_activation.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/qlib/ACTIVATION_CRITERIA.md",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ]
+        },
+        {
+          "id": "P05-FINRL",
+          "capability": "FinRL",
+          "owner_chain": [
+            "P2-RL-UPSTREAM-RUNTIME-SMOKE-001",
+            "PERSONA-TOOL-P2-A-20261201"
+          ],
+          "current_state": "worker/adapter/activation smoke存在；Gateway及Research Authority MCP deferred。歷史bounded smoke的依賴錯誤證據不等於當前真實backend成功。",
+          "current_owner_path": "services/research/finrl/activation_smoke.py → 原FinRL worker/adapter → 既有research-only artifact契約",
+          "next_slice": "續原RL activation owner核對真實backend依賴及governed train/eval資料，完成有界train/eval讀回後再決定是否Expose Persona工具。",
+          "dependencies": "該RL gate、資料權、compute quota；不阻塞已啟用統計/定價工作。",
+          "acceptance": "backend缺失明確失敗無stub；成功產物具config/data/checksum與可重播指標；禁止直接order route；取消與超限回收worker。",
+          "budget": "原RL train/eval quota；啟用前明列CPU/GPU/RSS/elapsed/parallel/output caps及artifact清理，不以放大全域timeout修正。",
+          "source_files": [
+            "services/research/finrl/activation_smoke.py",
+            "services/research/finrl/worker.py",
+            "services/research/finrl/engine/finrl_adapter.py",
+            "services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/finrl/activation_smoke.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/finrl/worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/finrl/engine/finrl_adapter.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ]
+        },
+        {
+          "id": "P05-RLLIB",
+          "capability": "RLlib",
+          "owner_chain": [
+            "P2-RL-UPSTREAM-RUNTIME-SMOKE-001",
+            "PERSONA-TOOL-P2-A-20261201"
+          ],
+          "current_state": "原train/eval worker與activation smoke存在；普通Persona MCP deferred。",
+          "current_owner_path": "services/research/rllib/activation_smoke.py → worker.py → 既有research-only artifact/evaluation契約",
+          "next_slice": "獨立補RLlib真實bounded train/eval與run receipt；不以Ray Tune成功代替RLlib執行成功。",
+          "dependencies": "原Ray/RLlib依賴、governed train/eval data、原activation與resource quota。",
+          "acceptance": "真實backend/config/seed/data版本可讀回；缺依賴/超額明確拒絕；timeout/cancel/restart沒有孤兒Ray workers或雙計費。",
+          "budget": "原RL quotas與artifact retention；明列Ray worker數/CPU/GPU/RSS/elapsed/output上限，採既有job cleanup。",
+          "source_files": [
+            "services/research/rllib/activation_smoke.py",
+            "services/research/rllib/worker.py",
+            "services/research/rllib/adapter/__init__.py",
+            "services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/rllib/activation_smoke.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/rllib/worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/rllib/adapter/__init__.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ]
+        },
+        {
+          "id": "P05-RAY",
+          "capability": "Ray Tune",
+          "owner_chain": [
+            "P2-RL-UPSTREAM-RUNTIME-SMOKE-001",
+            "PERSONA-TOOL-P2-A-20261201"
+          ],
+          "current_state": "獨立ray_tune_worker與activation smoke存在；Gateway registry deferred，與RLlib train能力分項驗收。",
+          "current_owner_path": "services/research/rllib/ray_tune_activation_smoke.py → ray_tune_worker.py → 原search artifact契約",
+          "next_slice": "以bounded search space及trial budget完成真實search；原owner留各trial/失敗/最佳選擇的可讀證據。",
+          "dependencies": "實際使用的upstream trainer及Ray Tune依賴、原quota；不要求所有RL算法完成。",
+          "acceptance": "總trial/並行上限被執行；單trial失敗不冒充整體成功；取消後子工作全部終止，重啟不重跑已完成trial。",
+          "budget": "固定trial count、concurrency、每trial與總CPU/GPU/time/output caps；不得新增第二search/experiment store。",
+          "source_files": [
+            "services/research/rllib/ray_tune_activation_smoke.py",
+            "services/research/rllib/ray_tune_worker.py",
+            "services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/rllib/ray_tune_activation_smoke.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/rllib/ray_tune_worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ]
+        },
+        {
+          "id": "P05-TRL",
+          "capability": "TRL",
+          "owner_chain": [
+            "P2-TRL-RUNTIME-DATA-ACTIVATION-001",
+            "OSS-NEXT-002",
+            "PERSONA-TOOL-P2-A-20261201"
+          ],
+          "current_state": "Learning adapter、preflight與worker存在；Gateway/Research Authority MCP deferred；歷史240 fixture events/pairs不是production store volume。",
+          "current_owner_path": "原Learning owner → TRL preflight/activation_smoke/worker → FB-002 preference及原evaluation/registry draft契約",
+          "next_slice": "在原Learning owner收真實FB-002權利/樣本量、imitation baseline、下游consumer與DPO backend證據；經核准的task再映射Persona。",
+          "dependencies": "原gate的>=200事件/>=100pairs、imitation與consumer readiness；依目前production資料核對，不能用fixture填數。",
+          "acceptance": "無權或不足樣本不開啟；backend缺失明確失敗；訓練/replay/評估能對帳，未經治理不能改現役模型。",
+          "budget": "原Learning train quota及pair retention；明列樣本/epochs/token/GPU/RSS/time/output caps與cleanup。",
+          "source_files": [
+            "services/learning/trl/preflight.py",
+            "services/learning/trl/worker.py",
+            "services/learning/trl/ACTIVATION_CRITERIA.md",
+            "services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/trl/preflight.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/trl/worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/trl/ACTIVATION_CRITERIA.md",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/DEFERRED_OSS_ACTIVATION_MAP.md"
+          ]
+        },
+        {
+          "id": "P05-DSPY",
+          "capability": "DSPy",
+          "owner_chain": [
+            "LP-001 Learning owner",
+            "PERSONA-TOOL-P2-A-20261201"
+          ],
+          "current_state": "Learning adapter/worker與Persona OSS驗證composition存在；不在現有Gateway已啟用MCP工具中。",
+          "current_owner_path": "services/learning/dspy/worker.py與adapter.py → 原Learning/evaluation owner",
+          "next_slice": "確認現役Learning API/原owner執行與權限；只對已核准training/evaluation task加薄adapter，未有真實證據保持unknown。",
+          "dependencies": "原Learning owner、feedback資料權與evaluation/Harness分工；與TRL獨立交付。",
+          "acceptance": "真實training output/evaluation refs可讀回；不採用Persona validation sample當production輸入；未核准更換prompt/model被拒。",
+          "budget": "沿Learning LLM/token/樣本/迭代/成本上限及artifact retention；無新增訓練排程或store。",
+          "source_files": [
+            "services/learning/dspy/worker.py",
+            "services/learning/dspy/adapter.py",
+            "services/persona/oss_runtime.py"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/dspy/worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/dspy/adapter.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/oss_runtime.py"
+          ]
+        },
+        {
+          "id": "P05-IMIT",
+          "capability": "Imitation",
+          "owner_chain": [
+            "IMITATION-TRADER-SHADOW-COMPARISON-20261127",
+            "既有Policy Learning imitation owner",
+            "LP-002 offline harness owner"
+          ],
+          "current_state": "11/27明確退役服務入口：services/learning/imitation僅offline LP-002 package-pin/BC smoke；cloudbuild已移除imitation-worker。正式與hosted imitation在既有policy-learning服務與scheduler。",
+          "current_owner_path": "policy-learning-svc services/policy-learning/main.py + policy-learning-shadow-eval-scheduler services/policy-learning/scheduler_worker.py → 原trader imitation/Research handoff",
+          "next_slice": "校正P2能力表/消費者指向既有policy-learning owner；復用自然imitation candidate/shadow evaluation/readback，若Persona需工具僅映射原owner允許操作。保留offline smoke，不復活第二個imitation worker服務。",
+          "dependencies": "原IMITATION-TRADER-SHADOW-COMPARISON-20261127與policy-learning owner的候選/資料權；既有服務結果可用時不重做LP-002 activation。",
+          "acceptance": "正式readback來自policy-learning candidate/worker；cloudbuild/Compose未重新增加LP-002 service；offline smoke不被標production invocable；shadow候選不得直接promotion或下單。",
+          "budget": "沿policy-learning原scheduler cadence/candidate caps/cleanup；無新增worker、queue、registry或訓練writer。",
+          "source_files": [
+            "services/learning/imitation/README.md",
+            "cloudbuild.yaml",
+            "services/policy-learning/main.py",
+            "services/policy-learning/scheduler_worker.py",
+            "services/persona/oss_runtime.py"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/learning/imitation/README.md",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/cloudbuild.yaml",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/policy-learning/main.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/policy-learning/scheduler_worker.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/oss_runtime.py"
+          ]
+        },
+        {
+          "id": "P05-MLFLOW",
+          "capability": "MLflow tracking",
+          "owner_chain": [
+            "LP-003 Registry experiment owner",
+            "PERSONA-TOOL-P2-A-20261201"
+          ],
+          "current_state": "Registry experiment backend預設mlflow；Persona oss_runtime驗證路徑明確使用InMemoryMlflowBackend，不能用此結果宣稱production tracking已通。",
+          "current_owner_path": "services/registry/experiments/adapter.py與config.py → 原Registry experiment/Research artifact readback",
+          "next_slice": "驗證現役backend模式與tracking連線，沿原experiment.read_result/owner讀回真實run/artifact；不讓model任意切換backend或追蹤URI。",
+          "dependencies": "原Registry experiment owner及現役backend權限；不依賴W&B上線。",
+          "acceptance": "持久backend重啟後同run可讀；tenant隔離；缺credentials/backend明確unavailable，memory mode不能冒充遠端成功。",
+          "budget": "原tracking event/artifact cap及retention；新增projection須列bytes/日增長，禁止第二experiment store。",
+          "source_files": [
+            "services/registry/experiments/adapter.py",
+            "services/registry/experiments/config.py",
+            "services/persona/oss_runtime.py"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/adapter.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/config.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/oss_runtime.py"
+          ]
+        },
+        {
+          "id": "P05-WANDB",
+          "capability": "W&B tracking",
+          "owner_chain": [
+            "P2-WANDB-ONLINE-SYNC-001",
+            "LP-003 Registry experiment owner"
+          ],
+          "current_state": "Registry offline/SDK online backend已存在但各有gate；Gateway明示不dispatch W&B worker，僅capability metadata。不能再建Research worker來重複同步。",
+          "current_owner_path": "RegistryExperimentAdapter → 原WandbOnlineBackend或顯式offline backend → 同一experiment記錄",
+          "next_slice": "續原online sync owner檢查允許的project/credentials與一次upload/readback；普通Persona只使用原受權tracking讀回。",
+          "dependencies": "原WANDB_ACTIVATION、test project/credentials與資料外傳授權；預設維持原關閉狀態。",
+          "acceptance": "offline/online在readback清楚區分；未開flag或缺credentials明確拒絕/structured skip；重試不重複run、撤權後不可續傳。",
+          "budget": "原同步頻率、bytes/request與daily growth、remote retention與retry cap；不新增Gateway worker/job writer。",
+          "source_files": [
+            "services/registry/experiments/adapter.py",
+            "services/registry/experiments/config.py",
+            "services/registry/experiments/WANDB_ACTIVATION.md",
+            "services/research-worker-gateway/main.py"
+          ],
+          "source_refs": [
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/adapter.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/config.py",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/experiments/WANDB_ACTIVATION.md",
+            "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research-worker-gateway/main.py"
+          ]
+        }
+      ],
+      "rollout_rule": "每個slice由原owner獨立交付/保持deferred；優先statsmodels及已存在的Research Authority vectorbt/QuantLib入口。P01收據接線與其他工作不等待所有OSS啟用。OpenClaw runtime驗收歸P04；LEAN只走既有handoff，不另建研究MCP交易入口。 本項是分項能力矩陣，不是要求所有 OSS 同時啟用；未核准或資料未就緒者可維持 deferred，不能作其他 P0 工作的全域前置。",
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P06",
+      "title": "Agora 預設來源接線及策略種子單一寫入流程",
+      "priority": "P0",
+      "owner_chain": [
+        "DATASTRAT-IDS-005",
+        "既有Source Ingestion/Agora owner"
+      ],
+      "files": [
+        "services/source_ingestion/controller_worker.py",
+        "services/source_ingestion/default_desired_state.json",
+        "services/source_ingestion/connectors/agora_owner.py",
+        "services/source_ingestion/agora_seed_bridge.py",
+        "services/source_ingestion/seed_materializer.py",
+        "services/source_ingestion/distillation_worker.py",
+        "services/control-plane/bff/training/service.py"
+      ],
+      "problem": "default_desired_state.platform_sources有Agora baseline；controller load_desired_state只讀personas/data/items。專用loader與AgoraSeedBridge只有定義/export/測試。另一條已註冊AgoraOwnerAdapter→通用pipeline→distillation→SeedMaterializationService可寫seed，存在兩套種子寫入能力被日後同時接上的風險。",
+      "current_state": "Trainer提交確實呼叫TrainerSeedBridge，保持其已接線成果。Agora connector與蒸餾能力已存在；缺預設來源載入與published-artifact/IDS規則的唯一生產組合。",
+      "canonical_flow": "既有source controller納入platform_sources → 已註冊AgoraOwnerAdapter → 通用pipeline/distillation → SeedMaterializationService唯一seed持久化；Agora bridge提供必要分類/信任/lineage轉換，不能另起第二個event writer或排程。",
+      "work_steps": [
+        "為platform_sources建立明確解析/去重/tenant/authority規則，納入既有desired-state checksum及requirement計數；部署持有人與persona owner資料不得互相覆寫。",
+        "對published memo/verdict/proposal/postmortem/evolution逐項映射現有connector回件與IDS record；未發表聊天與撤回/無權artifact不得產生可用seed。",
+        "把AgoraSeedBridge中的分類、redaction、trust profile、negative-memory與extraction ref接入同一materializer呼叫鏈；移除直接store.save形成的第二寫入責任後才啟用。",
+        "由同一來源事件/版本生成穩定idempotency key，跨adapter回放與重啟只形成一個draft；與Trainer來源保持不同provenance。",
+        "遷移helper/tests/exports；已沒有caller的直接extract facade與其獨立save分支在同一工作包刪除，禁止保留兩套正式入口。"
+      ],
+      "dependencies": [
+        {
+          "ref": "PR #8926",
+          "reason": "既有distillation_worker修改需先整合，重用原pending work而不重開需求追蹤。"
+        },
+        {
+          "ref": "既有Agora published-artifact owner contract",
+          "reason": "確認published status/visibility/artifact版本與租戶身分是權威來源。"
+        }
+      ],
+      "acceptance": [
+        "只用預設配置啟動即可在desired-state/readback看到Agora baseline與其checksum，重啟不重複connector。",
+        "真實已發表成果→source record→draft seed→research lineage可追溯；未發表、撤回、錯tenant或不可讀成果不流入。",
+        "同事件重放、duplicate publish、cursor續讀與worker重啟不重複seed/成本；失敗以原queue重試。",
+        "同一Agora artifact版本的seed建立只有一條canonical materialization流程；保留Trainer獨立來源語意、materializer後metadata處理及分類/審核限制。"
+      ],
+      "retirement": [
+        "AgoraSeedBridge現有store.save及extract_agora_seed export只在consumer/lineage遷到canonical materializer後刪，不能本次盲刪未接線能力。",
+        "保留不同source provenance/薄adapter；不新增第二個seed DB、source scheduler或發布事件bus。"
+      ],
+      "budget": {
+        "cadence": "沿既有source reconcile/pull與distillation節奏。",
+        "caps": "沿Agora adapter max_records/cursor、既有queue與materializer caps；上線前將每次pull/seed bytes與每日增長填入原storage manifest。",
+        "growth_and_cleanup": "同一事件版本去重、沿原cursor/queue/seed retention；不得全量掃私有聊天。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/controller_worker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/default_desired_state.json",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/connectors/agora_owner.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/agora_seed_bridge.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/seed_materializer.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/distillation_worker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/training/service.py",
+        "https://github.com/ajoe734/pantheon/pull/8926"
+      ],
+      "non_goals": [
+        "不讓Agora互動直接越過review/gate成可交易策略。",
+        "不重做Trainer已存在的入口。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P07",
+      "title": "補 Research Demand 的實際引用與檢索影響驗收",
+      "priority": "P1",
+      "owner_chain": [
+        "RD-CASE-FILE-SEARCH-GRANT-20261208",
+        "既有Research Demand/CaseFile owner",
+        "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110"
+      ],
+      "files": [
+        "services/research/research_demand.py",
+        "services/research/retrieval_influence.py",
+        "services/research/test_research_demand_case_file_search.py",
+        "services/persona/persona_cycle_controller.py",
+        "acceptance/probes/case-file-research-demand-evidence"
+      ],
+      "problem": "12/14 08:44舊served pair的state probe仍記錄research demand非測試引用為0；CaseFile三個問題相關證據通過是另一責任鏈，不能代替此項。",
+      "current_state": "research_demand._attach_case_file 已呼叫compose_case_file/demand_case_file_influence。先用新版與真實demand確認缺在資料、scope、query或caller，不把歷史failure直接寫成最新程式又失敗。",
+      "canonical_flow": "Persona真實research demand → Research owner的CaseFile組合與授權檢索 → 引用/影響紀錄 → 原研究與候選判定。",
+      "work_steps": [
+        "以最新exact served版本收集一筆未由測試工具製造的demand，追subject/query/tenant/persona來源、CaseFile及excerpt refs。",
+        "逐步檢查source availability與授權、查詢內容、excerpt選擇/摘要；回傳缺資料/拒絕/timeout等實際原因，不放寬來源限制。",
+        "把被採用/未採用引文及其對研究行動的影響沿既有retrieval_influence保存；不要增加另一路RAG或引用庫。",
+        "驗收區分「檢索有相關證據但策略不合格」與「沒有引文/根本沒有執行」。"
+      ],
+      "dependencies": [
+        {
+          "ref": "可授權的真實來源資料",
+          "reason": "非測試正向驗收需要存在可讀內容；不依賴所有OSS或Plugin完成。"
+        }
+      ],
+      "acceptance": [
+        "自然demand有至少一個問題相關、具原文片段/來源/版本可讀回的非測試引用，後續研究引用同一證據。",
+        "無結果/無權限/上游timeout各有可解釋終態，不捏造引文；其他tenant資料不洩入。",
+        "同demand重播與重啟不重複影響紀錄；引用撤回/不可用時清楚拒絕或重搜。"
+      ],
+      "retirement": [
+        "保留共用CaseFile/Search owner；若存在舊純keyword/mock fallback只在caller遷移且無合法讀者後刪。"
+      ],
+      "budget": {
+        "cadence": "每個真實research demand；沿既有引用與influence保存。",
+        "caps": "依現有CaseFile/query/evidence上限；任意擴充須附每demand bytes/refs/timeout與每日增長。",
+        "growth_and_cleanup": "原owner idempotency與retention；無新資料庫。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/research_demand.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/retrieval_influence.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/test_research_demand_case_file_search.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/persona_cycle_controller.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/case-file-research-demand-evidence"
+      ],
+      "non_goals": [
+        "不把CaseFile子驗收綠燈當整條research demand完成。",
+        "不降低策略gate標準。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P08",
+      "title": "收斂 Discovery 實際嘗試、needs_data 回饋與補池 timeout",
+      "priority": "P0",
+      "owner_chain": [
+        "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+        "TEMPLATE-SEARCH-SAME-DAY-REUSE-MEASURED-MEMORY-20261212",
+        "RC3-ALPHA-REPLICATION-TICK-MEMORY-20261212",
+        "既有pool refill owner",
+        "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209"
+      ],
+      "files": [
+        "services/research/template_demand_search.py",
+        "services/research/alpha_replication/replication_controller.py",
+        "services/source_ingestion/discovery_summary.py",
+        "services/source_ingestion/hypothesis_compiler.py",
+        "services/source_ingestion/distillation_worker.py",
+        "services/persona/pool_autonomy_cycle.py",
+        "acceptance/probes/persona-pool-refill"
+      ],
+      "problem": "前次state保存的template_search因memory guard零嘗試，衡岳pool refill為act timeout；最新正式修正需用新自然樣本確認。新PR8926已處理needs_data按tenant/market/card歸屬，不應重開平行實作。",
+      "current_state": "先沿#8926與既有memory/gate工作鏈收斂；市場資料已可供研究，不能將所有無策略結果都視為故障。",
+      "canonical_flow": "原source/distillation compiler → existing discovery summary/data needs → governed dataset/template search/replication gate → pool owner提議/審查/發布。",
+      "work_steps": [
+        "先review/整合#8926，在同一summary中讀回tenant/market/card需求與missing_datasets，不新建需求表或第二queue。",
+        "對新自然run收集每stage開始/結束、peak RSS、timeout、attempt/pass/refusal/needs_data計數，定位zero-attempt與act timeout的實際層。",
+        "使用原bounded same-day reuse及現有31,200 symbol-days限制修正讀取/計算或取消邊界；保持owner只執行一次，重試採原job身分。",
+        "補正確gate_completed_no_pass與根本未嘗試的判斷。pipeline實際執行完成與合格候選供應分開驗收；有自然合格候選時，再沿原pool/admission/publication收完整證據。沒有alpha不能誤判接線故障，也不能以放寬門檻或假候選製造成功；合格候選供應尚無樣本時保留pending。"
+      ],
+      "dependencies": [
+        {
+          "ref": "PR #8926",
+          "reason": "此PR已持有compiler/summary/pool的needs_data改動，先續作原任務。"
+        },
+        {
+          "ref": "P09",
+          "reason": "只有使用基本面的候選依賴父卡資料正確性；純價量研究與P09可平行。"
+        }
+      ],
+      "acceptance": [
+        "最新自然run確實嘗試模板；不合格有合理gate原因，不以零嘗試冒充成功。",
+        "合格樣本由research artifact到原pool publication可追；無合格時維持現金並留下正常完成結果。",
+        "memory/timeout/取消後無孤兒worker或重複計算；重啟能恢復同一work。",
+        "PR8926的tenant A資料缺口不出現在tenant B，來源無market/衝突不被歸為任何已完成需求。",
+        "gate_completed_no_pass可證明pipeline確實完成研究且不合格；不能取代合格候選交付。自然沒有合格候選時，候選登錄/入池/發布子驗收維持pending，與接線功能驗收分開記錄。"
+      ],
+      "retirement": [
+        "#8926已將無歸屬舊表設為歷史；停止舊writer、確認所有讀者遷移後才按原retention移除，禁止本次直接刪DB資料。",
+        "同日reuse與新run路徑共用原evaluation/gate owner，不添加平行排程。"
+      ],
+      "budget": {
+        "cadence": "沿自然cycle與既有replication tick。",
+        "caps": "原MAX_EVALUATION_SYMBOL_DAYS31200與memory/timeout治理；#8926 proposed needs_data最多50000rows、30天expiry。",
+        "growth_and_cleanup": "以新run量測peakRSS/CPU/queue與每次artifact bytes；遵守原source/queue cleanup，不依賴新增常駐daemon。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/template_demand_search.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/alpha_replication/replication_controller.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/discovery_summary.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/hypothesis_compiler.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/distillation_worker.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/pool_autonomy_cycle.py",
+        "https://github.com/ajoe734/pantheon/pull/8926",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/persona-pool-refill"
+      ],
+      "non_goals": [
+        "不為補池成功降低研究/風險門檻。",
+        "不以12/14早晨舊failure推論新版已失敗。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P09",
+      "title": "基本面 gate 接線的剩餘欄位、時點與成本驗收",
+      "priority": "P1",
+      "owner_chain": [
+        "GATE-MARKET-FUNDAMENTALS-WIRING-20261212",
+        "GATE-MARKET-FUNDAMENTALS-WIRING-20261212-DEV",
+        "GATE-MARKET-FUNDAMENTALS-WIRING-20261212-DEV-2"
+      ],
+      "files": [
+        "services/research/template_demand_search.py",
+        "services/research/alpha_templates/evaluator.py",
+        "services/source_ingestion/candidate_pool_market_feed.py",
+        "services/registry/candidate_pool.py",
+        "services/research/tests/test_gate_market_fundamentals.py"
+      ],
+      "problem": "基本面reader/evaluator/父卡均已接線；仍缺exact served pair coverage hold→補齊正向證據。alpha_templates._resolve_fast_zero_lag_env仍有bare-field membership殘留，candidate_pool._dated_input_features保留raw keys；vendor_latest_revision不代表首次公告PIT。",
+      "current_state": "保留#8889/#8899/#8902已交付成果；不要把已修factor_rule._lookup_raw_feature再當本項未修。",
+      "canonical_flow": "既有governed dataset/availability與fundamentals reader → market_from_dataset附加特徵 → 單一template/gate/Registry欄位解析 → 原research artifact。",
+      "work_steps": [
+        "讓fast-zero-lag與dated-input提取使用相同dataset.field membership；禁止tw_index_daily.close錯映為stock close，保留合法alias相容。",
+        "清楚標示資料版本與availability：若僅有latest修訂值，保留限制或以原source owner補版本，不把回測可得性宣稱成首次公告。",
+        "用受控樣本重現2/60 coverage hold，補到60/60後由同版本owner重新執行，核對價量card無回歸。",
+        "依原memory預算量測60×480等既有fixture的CPU/RSS和自然run耗時；處理218秒級基本面額外成本的共享讀取/增量計算，不引入第二套cache權威。"
+      ],
+      "dependencies": [
+        {
+          "ref": "原Source資料版本/coverage owner",
+          "reason": "資料回補和首次公告版本需原owner授權來源；程式membership修正可先完成。"
+        },
+        {
+          "ref": "原Registry candidate-pool owner",
+          "reason": "candidate_pool.py非Research單一模組，需對同一欄位契約協作。"
+        }
+      ],
+      "acceptance": [
+        "錯dataset的bare field被拒/needs_data，合法daily OHLCV與revenue/statements欄位可正確讀取。",
+        "coverage不足不算成功；補齊後同精確版本能執行、留gate verdict/refs。",
+        "無首次公告版本時輸出明確限制，未來公告/修訂不能穿越as-of。",
+        "相同data revision重播結果一致；資料revision改變使cache失效；記憶體/時間守原預算。"
+      ],
+      "retirement": [
+        "刪除被canonical dataset.field解析取代且無consumer的bare-field fallback；保留有契約的alias及歷史artifact讀取。"
+      ],
+      "budget": {
+        "cadence": "沿既有template/gate請求。",
+        "caps": "沿既有memory與31200 symbol-days限制；不創新persistent cache。",
+        "growth_and_cleanup": "記錄CPU/RSS/elapsed與臨時資料bytes；若需cache先列cap/invalidation/cleanup並歸原owner。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/template_demand_search.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/alpha_templates/evaluator.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/candidate_pool_market_feed.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/registry/candidate_pool.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/tests/test_gate_market_fundamentals.py"
+      ],
+      "non_goals": [
+        "不把目前供應商最新財報值冒稱歷史首次公告值。",
+        "不重開已完成reader/父卡任務。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "P10",
+      "title": "移除 survivorship 以測試函式名稱選擇資料入口的相容分支",
+      "priority": "P2",
+      "owner_chain": [
+        "RC2 market-data/Source Ingestion owner",
+        "既有daily-bars reader遷移與survivorship工作鏈"
+      ],
+      "files": [
+        "services/source_ingestion/survivorship_attestation.py",
+        "services/source_ingestion/candidate_pool_market_feed.py",
+        "services/source_ingestion/tests/test_survivorship_attestation.py",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py",
+        "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+        "scripts/cleanup_market_run_files.py"
+      ],
+      "problem": "attest_from_daily_bars_store 透過getattr(_read_closed_days,\"__name__\")判斷是否遭monkeypatch，正式用_read_closed_days_from_store，測試則回到舊讀路徑；source包含為測試保留的第二入口。另有未被production呼叫的bars wrapper被cleanup script拿符號文字當遷移完成標記。",
+      "current_state": "原raw run-file回讀/歷史格式仍有正當consumer與負向測試，不能把全部reader當廢碼刪。此工作先遷移test seam與marker，最後才刪被替代wrapper。",
+      "canonical_flow": "survivorship owner → canonical store reader（自身可讀summary/必要raw fallback）→同一attestation；測試在該正式reader邊界注入，不按函式名稱改產品流程。",
+      "work_steps": [
+        "將測試改在_read_closed_days_from_store或正式owner port提供受控輸入；刪survivorship中按__name__選入口的條件與舊reader import。",
+        "逐一盤點_read_closed_days/_suspension_captures/_read_bars_from_daily_bars/_scan_run_file_symbols的外部測試、動態注入與cleanup marker。",
+        "把cleanup_market_run_files等遷移判斷改為現行canonical caller/behavior，更新對應測試；不能因字串消失誤判未遷移。",
+        "仍用的raw reader保留於同一authority內；零consumer helper及只測舊wrapper本身的冗餘測試在遷移後刪除。"
+      ],
+      "dependencies": [
+        {
+          "ref": "原Source資料讀取owner",
+          "reason": "確認summary缺失/歷史raw資料回讀仍可用，不能破壞survivorship或retention安全判斷。"
+        },
+        {
+          "ref": "scripts/cleanup_market_run_files.py owner",
+          "reason": "此腳本會用被刪符號的文字作遷移標記，須同一變更更新其contract。"
+        }
+      ],
+      "acceptance": [
+        "產品邏輯不再依monkeypatch函式名稱分流，所有正式讀取走同一store reader。",
+        "summary存在、summary缺失、corrupt store、官方休市、雙市場無資料、停牌/下市與cache invalidation原案例仍通過。",
+        "cleanup dry-run仍正確列出已切換與未切換consumer，沒有把有效歷史fallback刪掉。",
+        "全庫引用、dynamic binding與Compose檢查後被刪symbol無執行caller；變更不新增writer。"
+      ],
+      "retirement": [
+        "本輪直接刪除僅5個確定無caller的Persona/QuantLib helpers；此工作涉及讀者遷移，列為既有owner的明確後續，不能標成本輪已刪。"
+      ],
+      "budget": {
+        "cadence": "無新增job/請求。",
+        "caps": "沿既有window memo/reader budgets。",
+        "growth_and_cleanup": "無新writer；減少相容入口；永久資料刪除不在此工作。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/survivorship_attestation.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/candidate_pool_market_feed.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/tests/test_survivorship_attestation.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/tests/test_candidate_pool_market_feed.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/cleanup_market_run_files.py"
+      ],
+      "non_goals": [
+        "不刪測試需要的原始資料樣本。",
+        "不以rg零結果單獨判死碼。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "R01",
+      "title": "更新既有 signed SELL terminal 測試的合法 paper account fixture",
+      "priority": "P2",
+      "owner_chain": [
+        "INSTRUMENT-AWARE-TELEMETRY-BFF-DRIFT-20261107 AC 6",
+        "既有Paper Runtime / Persona validation test owner"
+      ],
+      "files": [
+        "scripts/test_probe_dev_runtime_paper_lifecycle.py",
+        "services/persona/agent_usability_validation.py",
+        "services/execution/lean_runtime/paper_runtime.py"
+      ],
+      "problem": "既有test_execute_signals_accepts_a_real_negative_sell_fill在本輪環境於清理前後都失敗。現有fixture沒有提供可讀capital pool starting cash，runtime先產生invalid_market_fill拒絕，測試未到達預期negative signed fill。",
+      "current_state": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad原始Persona模組與清理後模組皆為同一錯誤；五個其餘terminal分類案例通過，五個被刪函式以外的AST相同。此項是基線測試fixture殘項，不是已證實的hosted交易失敗。",
+      "canonical_flow": "原test fixture建立合法可讀paper account/binding與可賣持倉 → 現有PaperRuntimeService執行 → 真實signed fill → 既有classify_paper_terminal_events分類；不得放寬runtime權威或把無效fill當成功。",
+      "work_steps": [
+        "沿原AC 6測試owner，確認當前PaperRuntimeService所需starting cash/held position/binding輸入；以現有test port構造合法scope內fixture，避免依賴外部服務。",
+        "用有持倉的SELL產生負signed fill，保持fill quantity=-3.0與fill count/rate、無rejection/no-trade的原斷言。",
+        "保留缺starting cash或缺持倉的獨立拒絕案例，斷言沒有成交及資金變動；勿用假cash/default fallback修測試。",
+        "重跑同一terminal測試選集並與原runtime合同對照；若需產品修正，先提出可重現的runtime缺陷，不在廢碼清理PR混入。"
+      ],
+      "dependencies": [
+        {
+          "ref": "原Paper Runtime account fixture contract",
+          "reason": "測試應符合現行capital authority與持倉規則，不改正式交易政策。"
+        }
+      ],
+      "acceptance": [
+        "指定negative SELL測試以合法固定account/position fixture穩定通過且沒有網路依賴。",
+        "缺starting cash/持倉時明確拒絕、零fill、零錯誤資金更新。",
+        "signed fill、risk gate rejection、recorded no trade與broker error四類仍分開；missing terminal仍使驗證失敗。"
+      ],
+      "retirement": [
+        "fixture遷移後刪不符合現行account契約的舊測試初始化；不刪產品terminal assertions。"
+      ],
+      "budget": {
+        "cadence": "僅單元/整合測試。",
+        "caps": "無新runtime writer。",
+        "growth_and_cleanup": "沿pytest tmp_path與原fixture生命週期。"
+      },
+      "non_goals": [
+        "本次57行刪除不修此基線fixture。",
+        "不修改真實hosted資金、持倉、order或stored history。"
+      ],
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/test_probe_dev_runtime_paper_lifecycle.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/persona/agent_usability_validation.py"
+      ],
+      "reproduction": {
+        "command": "python -m pytest -q scripts/test_probe_dev_runtime_paper_lifecycle.py -k 'classifier_keeps_signed or execute_signals_'",
+        "selection_result": "5 passed, 1 failed, 73 deselected",
+        "single_test_command": "python -m pytest -q scripts/test_probe_dev_runtime_paper_lifecycle.py::test_execute_signals_accepts_a_real_negative_sell_fill",
+        "baseline_source": "git show 3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad:services/persona/agent_usability_validation.py loaded as original canonical Python module",
+        "baseline_result": "same single test failed, 1 failed",
+        "sanitized_diagnostic": "starting cash unavailable: capital pool [test fixture pool] not readable",
+        "sanitized_assertion": "expected 1 terminal outcomes, got 0 fills, 0 rejections, 0 no trades",
+        "failure_class": "pre-existing fixture/runtime-contract mismatch; not introduced by cleanup"
+      },
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "G01",
+      "title": "統一 Plugin 安裝、驗證與 runtime status 的版本解析",
+      "priority": "P0",
+      "owner_chain": [
+        "AGORA-VIZ-WP2-CANONICAL-CONTRACTS-BE-20261207",
+        "AGORA-VIZ-WP7-V23-D1-WIRING-20261208"
+      ],
+      "files": [
+        "services/control-plane/bff/agora/widget_registry.py",
+        "services/control-plane/bff/agora/widget_runtime_status.py",
+        "services/control-plane/bff/agora/test_widget_runtime_status.py",
+        "services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py",
+        "services/control-plane/specs/agora/widget_registry.release.json"
+      ],
+      "problem": "plugin_pin_errors 接受 descriptor.approved_versions，runtime status 卻只比頂層 descriptor；同一已核准歷史版本可能安裝通過而執行被判 REGISTRY_MISMATCH。兩段同責任的版本判斷已分歧。",
+      "current_state": "3c3b4ba5 仍有兩套判斷；本次只刪 unrelated dead helper，沒有冒稱此功能已修。",
+      "canonical_flow": "同一 immutable Registry release → 一個 exact plugin release resolver → admission／Library pin／runtime status 共同使用；狀態、撤權、Library tombstone 仍由各自現役 owner 提供。",
+      "work_steps": [
+        "將既有 plugin_pin_errors 的 release 選取抽成同模組共用 resolver，按 plugin_id、plugin_version、artifact_digest、host_api_version 精確解析 approved version；保留原 error/reason 契約。",
+        "admission 與 runtime status 共用解析結果；刪除 runtime status 的第二份頂層版本比對，保留 context authorization、ETag、Library lineage、release record 與 host API 檢查。",
+        "用現有 1.0.0／1.1.0 fixtures 驗證歷史與頂層版本；1.2.0 只在 F01 的正式 artifact graph 及 WP2 新 Registry release 成立後啟用。",
+        "Registry 歷史 v1–v4 bytes、既有 installation pins 不覆寫；新能力採新不可變 release，並由既有產生器更新合約 bundle。"
+      ],
+      "dependencies": [
+        {
+          "ref": "F01",
+          "reason": "只有 1.2.0 啟用與 hosted 使用驗收依賴正式產物；既有 approved_versions resolver 修正可先做。"
+        }
+      ],
+      "acceptance": [
+        "同一 approved 歷史版本在 install／preview／runtime status 得到一致版本判定；其他授權條件成立時可執行。",
+        "未核准版本、digest 或 host API 不符仍按原 reason 拒絕；不可回退到 latest 或忽略 hash。",
+        "已撤權／撤回 release、錯 tenant、私有 context 不可讀與 stale ETag 的原行為不退步。",
+        "POST full／unchanged 保持 HTTP 200 的既有契約；GET 與 POST 走同一 engine，零寫入副作用。",
+        "舊 Registry 固定 SHA 與既有 artifact replay 維持一致。"
+      ],
+      "retirement": [
+        "共用 resolver 到位且 caller/tests 完整後刪除第二份版本比對；不刪支援歷史 pins 的模組或 Registry release。"
+      ],
+      "budget": {
+        "cadence": "既有按需 status read；沒有新增工作排程。",
+        "caps": "維持原 120s lease、64 widget IDs、32KiB request、64KiB response 與原 principal rate limit。",
+        "growth_and_cleanup": "0新增持久化寫入；沿既有有界 rate limiter。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/agora/widget_registry.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/agora/widget_runtime_status.py"
+      ],
+      "non_goals": [
+        "不放寬驗證使尚未交付的 artifact 通過。",
+        "不建立第二個 Registry、revocation store 或 Plugin Host。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "G02",
+      "title": "Library 搜尋索引改為實際變更列更新，符合單次寫入預算",
+      "priority": "P1",
+      "owner_chain": [
+        "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207",
+        "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208"
+      ],
+      "files": [
+        "services/control-plane/bff/agora/trading_room/library_service.py",
+        "services/control-plane/bff/agora/trading_room/library_repository.py",
+        "services/control-plane/bff/agora/trading_room/library_budgets.py",
+        "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py",
+        "docs/operations/storage-manifest.json"
+      ],
+      "problem": "LibraryService._reindex_asset 每次重寫 private row 及全部 release rows；既有 #8884 evidence 出現20 rows/op，超出既定8 rows／16KiB搜尋列變更預算。Postgres正常化與查詢已做，不應重開儲存遷移。",
+      "current_state": "正式 SQL repository 與原 UoW 已存在；剩餘是寫入放大與預算實證。",
+      "canonical_flow": "既有 Library operation → 同一 UoW 的 owner mutation → 只更新受該操作影響的 search projection rows → 同一 commit；權限判定仍取 owner 狀態。",
+      "work_steps": [
+        "逐一列出 create/update/publish/deprecate/revoke/grant/delete/restore 的受影響 row keys；資產私有標題變更不得重寫不可變已發布 release 的 listing。",
+        "將 _reindex_asset 全量重建改為依實際改動的有限 delta，重用 repository put/delete API；相同投影不做無效 upsert。",
+        "對 asset-wide 撤回/刪除，先依原 freeze「revoked/unlisted 搜尋列在 source transaction 同步刪除」與每 operation 最多8列/16KiB，量出受影響release上界並設計有界操作。若合法操作無法同時滿足，先交原WP8/SD owner明確裁定原子可見性、同步清理及預算契約並修訂原freeze，然後才實作。不能直接用tombstone/ACL加延後cleanup替代現行同步刪除契約，也不能新增第二排程。",
+        "在既有 admission/UoW 驗證 aggregate search rows/bytes，超額時原業務與 projection 一起 rollback；不得單獨放大預算。",
+        "補現有 PG fixture 的完整操作矩陣、query/row/byte measurement、重試與清理證據；更新原 storage manifest 的實際數值。"
+      ],
+      "dependencies": [
+        {
+          "ref": "既有 WP8 SQL repository／UoW",
+          "reason": "沿用已交付介面，這不是等待重做 migration 的新前置。"
+        }
+      ],
+      "acceptance": [
+        "每個 admitted 操作的 search row changes<=8、aggregate<=16384bytes；使用最大允許 release 數量測。",
+        "發布/升級/回滾/撤回後查詢及目前權限正確；不得只對 happy path 計數。",
+        "錯 tenant、撤權、revoke 立即失去可見性；不產生 per-recipient 索引複本。",
+        "故障注入及併發重試只產生一筆 owner effect/receipt；budget rejection 不留部分寫入。",
+        "既有260000-row查詢、keyset分頁與復原正向證據不回歸；清理不刪仍被receipt/install引用的版本。",
+        "revoked/unlisted search rows 的 source-TX 同步刪除依現行freeze驗證；任何替代清理方案必須先有原WP8/SD owner修訂的確切契約與對應測試，不以本工作包自行變更。"
+      ],
+      "retirement": [
+        "所有操作改走 bounded delta 後刪除無 consumer 的全量重寫 wrapper；MemoryRepository 留作與 PG 同契約的測試替身。"
+      ],
+      "budget": {
+        "cadence": "原 user action 節奏，沒有新增定時工作。",
+        "caps": "既有200 mutations/user/day、search row<=2KiB、<=8 rows/16KiB per op、260000 search rows aggregate。",
+        "growth_and_cleanup": "依原1000-user規模測每日churn及既有清理；未經契約變更不放大 cap。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/agora/trading_room/library_service.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_LIBRARY_PERSISTENCE.md",
+        "https://github.com/ajoe734/pantheon/pull/8884"
+      ],
+      "non_goals": [
+        "不再建第二套 Library service、JSONB writer 或索引庫。",
+        "不刪仍供新環境升級的 migration/backfill 或 Memory test double。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "G03",
+      "title": "Factor HTTP 與直接呼叫者共用取消與資源回收流程",
+      "priority": "P1",
+      "owner_chain": [
+        "AGORA-VIZ-P0-FACTOR-HARDENING-20261208",
+        "AGORA-VIZ-WP4-FACTOR-SERIES-OWNER-20261207"
+      ],
+      "files": [
+        "services/control-plane/bff/agora/trading_data/factor_executor.py",
+        "services/control-plane/bff/agora/trading_data/router.py",
+        "services/control-plane/bff/agora/trading_data/test_factor_series.py",
+        "services/control-plane/bff/agora/trading_data/test_trading_data.py",
+        "docs/operations/storage-manifest.json"
+      ],
+      "problem": "HTTP path 為特定 callback/lock 時序另用 _RequestCancellationToken，直接 execute/execute_async 仍使用 base CancellationToken；兩個入口取消保證不同。execute_async 在 await future 被取消後再次 shield 同 future，不能僅由該分支宣稱底層工作已完成回收。",
+      "current_state": "HTTP disconnect 支援已有交付，不重開為完全未實作；本工作收斂共用 executor 的剩餘 caller 邊界。",
+      "canonical_flow": "HTTP或內部async caller → 相同 executor/token 取消協定 → queued/in-flight 終態與 child reap → 唯一 admission/fairness 釋放。",
+      "work_steps": [
+        "盤點 execute／execute_async／HTTP _run_cancellable 的全部正式 callers，明定 cancellation 完成的共同條件。",
+        "將 callback 註冊與 owner lock 的處理放回共用 executor；避免 callback 在持鎖者內重入，已取消與註冊之間的競態也須得到終態。",
+        "execute_async 保留可以等待底層同步工作結束的 future/完成訊號，外層取消後按原期限等待 worker 回收；不可只等待已取消的包裝 future。",
+        "HTTP path 改用已修共用協定；全部 caller 測試通過後移除 _RequestCancellationToken 特例，保留 ASGI disconnect watcher 的傳輸責任。",
+        "以原 worker telemetry核對 queued bytes、in-flight、principal fairness及child回收，不新增另一個queue。"
+      ],
+      "dependencies": [],
+      "acceptance": [
+        "queued cancellation、in-flight cancellation、已取消後呼叫、caller任務取消與shutdown均到達一致終態。",
+        "方法返回取消結果後，對應child已回收或受原明確deadline約束的清理狀態可追；無殭屍、漏掉或重複釋放slot。",
+        "另一tenant的正常短工作可持續完成；原隊列/成本/公平性上限不變。",
+        "HTTP disconnect成功案例維持；直接async caller不依賴HTTP專用token才能安全結束。",
+        "無新持久化事件流、無退回同步阻塞BFF事件迴圈。"
+      ],
+      "retirement": [
+        "共用 owner 保證建立後刪除 HTTP-only token 特例及重複取消包裝；保留傳輸斷線監看與唯一 executor。"
+      ],
+      "budget": {
+        "cadence": "按原請求執行，0新增週期工作。",
+        "caps": "沿原每replica2 workers、512MiB/worker、queue16/8MiB、provider2s/queue2s/execute5s/total8s及原fairness profile。",
+        "growth_and_cleanup": "0新增持久化增長；每次cancel/timeout/shutdown均確認child reap及queue bytes回收。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/agora/trading_data/factor_executor.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/agora/trading_data/router.py"
+      ],
+      "non_goals": [
+        "不重做已完成的 Factor 算式引擎或新建運算服務。",
+        "不以提高 timeout/queue/cap 掩蓋取消問題。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "G04",
+      "title": "把 Data／Factor 的實際可用範圍與歷史更正回放寫成一致能力契約",
+      "priority": "P2",
+      "owner_chain": [
+        "AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208",
+        "AGORA-VIZ-P0-FACTOR-HARDENING-20261208",
+        "AGORA-VIZ-SD-DATA-FACTOR-20261207"
+      ],
+      "files": [
+        "services/control-plane/bff/core/app_factory.py",
+        "services/control-plane/bff/agora/trading_data/factor_providers.py",
+        "services/control-plane/bff/agora/trading_data/factor_series.py",
+        "services/research/governed_market_dataset.py",
+        "services/source_ingestion/runtime.py",
+        "services/control-plane/bff/agora/trading_data/test_p0_wiring.py"
+      ],
+      "problem": "正式 default factor reader 明確限 daily OHLCV 的既有 dataset 集合與504-bar window；不能把 Registry/adapter存在推算所有頻率/issuer皆已支援。現有可得時間與版本身份也不自動代表供應商已保留被更正前的歷史值。",
+      "current_state": "已證實 default reader 支援 tw_price_daily/tw_price_volume、1d、504-bar bound，及 dev-login current grants；其他issuer保持fail-closed。dated callbacks沒有synthetic fallback，null不以zero填補。剩餘是支援邊界和歷史更正回放保證；非daily擴充只按既有原任務啟用，不設為整個Agora上線障礙。",
+      "canonical_flow": "同一Source dated window owner → existing factory provider adapter → Factor dataset/version/as-of輸出 → FE宣告可用集合；P09同一資料owner負責基本面版本語意。",
+      "work_steps": [
+        "列出目前每個dataset/instrument/frequency/field可供給組合，與Registry/FE能力及不可用理由逐項對齊。",
+        "固定cutoff讀取時保留event_time、available_time、dataset_version、calendar/pit政策版本與結果digest；不以run時間或最新回補時間代替事件可得性。",
+        "對供應商更正前後版本，以原Source snapshot/version writer測同一cutoff重播；若沒有保留原值，明列不可重播範圍並回明確限制，不冒稱首次公告PIT。",
+        "若原任務要求補版本保存，由同一Source owner完成bounded版本保留與讀取，與P09共用而不加Agora專用副本；新頻率能力各自提交原owner的獨立slice。"
+      ],
+      "dependencies": [
+        {
+          "ref": "P09",
+          "reason": "僅共用基本面時點/欄位契約與版本owner；daily價量支援表可先完成。"
+        }
+      ],
+      "acceptance": [
+        "所有宣稱可用組合都有真實source readback；未支援組合回明確unavailable，不用sample或其他dataset代替。",
+        "更正前後、重啟/重播、cutoff邊界、缺publication metadata與calendar差異都有結果與限制。",
+        "每次資料及metadata讀取都重查當前grant；舊cache不能跨tenant/撤權繼續使用。",
+        "原daily正常路徑、合法zero及null/validity reason不回歸。"
+      ],
+      "retirement": [
+        "保持已移除的tail-index對齊、synthetic-zero與假成功fallback不回歸；只有全庫查出具體殘留symbol/caller後才列替代流程及刪除。已明確版本化的歷史讀者須保留到最後consumer退場。本項不重開已完成的dated/null語意修復。"
+      ],
+      "budget": {
+        "cadence": "既有Source collector/dated reader節奏；不新增採集主機或排程。",
+        "caps": "保留504-bar reader與原Factor輸入輸出界限；歷史版本新增保留須由Source原storage entry給明確cap。",
+        "growth_and_cleanup": "補版本儲存前須填每交易日/每檔每版bytes、規模、保留期限及原cleanup；沒有量測不得聲稱容量通過。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/core/app_factory.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/research/governed_market_dataset.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md"
+      ],
+      "non_goals": [
+        "不將未啟用的所有市場/頻率都變成本輪必須新增功能。",
+        "不建立平行市場資料庫。"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "F01",
+      "title": "完成 candidate-funnel-bars 1.2.0 正式 D1 准入與實際 artifact graph pin；接通 Workspace 點擊事件",
+      "priority": "P0",
+      "owner_chain": [
+        "AGORA-VIZ-WP7-V23-D1-WIRING-20261208",
+        "AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208",
+        "AGORA-VIZ-R2-PLUGIN-ARTIFACT-FE-20261212",
+        "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208"
+      ],
+      "files": [
+        "src/agora/plugins/candidates/candidateFunnelBars.1.2.0.ts",
+        "src/agora/plugins/reviewed/ (新增經 D1 審核版本，保留歷史版本原位元組)",
+        "docs/contracts/agora/widget-plugin-catalog.v1.json",
+        "src/agora/plugins/loaderMap.generated.ts",
+        "src/agora/plugins/catalog.ts",
+        "src/agora/plugins/PluginRuntime.ts::resolvePluginPin/loadPlugin/PluginHost.admit",
+        "scripts/generate-plugin-manifest.mjs::buildAllowlist/generateLoaderMapSource/loaderMapProblem/buildManifest/checkEmittedGraph",
+        "src/agora/widgets/ChartSpecRenderer.tsx",
+        "src/agora/trading-room/WorkspaceGridEditor.tsx::pluginInteractionToSelection",
+        "src/agora/plugins/candidateArtifact.test.ts",
+        "src/agora/plugins/pluginManifest.test.ts",
+        "src/agora/plugins/PluginRuntime.test.ts"
+      ],
+      "problem": "已上主幹的 Host 僅接受 {kind, params}；正式 catalog/loader 仍只有 1.0.0 與 1.1.0，其程式使用 stage 與 {type,payload}。1.2.0 candidate 已使用 status/count 與新事件，但沒有正式 catalog/loader/Registry 准入。candidate 測試成功不等於正式可用，舊正式版本點擊仍被 Host 丟棄。另正式 loadPlugin 仍把 source_digest 當 artifact_digest 比較，尚未完整使用 candidate proof 已產生的 emitted graph digest。",
+      "current_state": "LOCAL_CANDIDATE_PROVEN / FORMAL_ADMISSION_INCOMPLETE。2026-12-15 清理未修改 candidate、reviewed 歷史版本、catalog、loader 或 Host。",
+      "canonical_flow": "經審查的新 Registry/catalog release → 唯一 generated literal loader → dist/plugin-manifest.json 的完整 emitted graph → PluginWidgetHost / PluginHost → WidgetDataResolver(status,count) → {kind:\"filter_workspace\",params:{fields:[\"status\"],values:[\"screened\"]}} → WorkspaceGridEditor 依 widget 自身宣告決定 selection group → 既有 SelectionSyncCoordinator。BE 授權的 widget-runtime/status 為 runtime 准入與撤銷來源。",
+      "work_steps": [
+        "WP2/WP7 前後端 owner 先凍結新 release 的 plugin_id、plugin_version、host_api_version、source_digest、build_recipe_digest、artifact_digest 語意；把 source bytes 與 emitted graph 的 digest 欄位分清，不重用舊 source pin 冒充 graph pin。契約由既有 Registry release 流程發布，不能手改已發布 release checksum。",
+        "以 candidateFunnelBars.1.2.0.ts 的 status/count 與新 emit ABI 為待審來源；完成實際 D1 reviewer/ref 後才放入 reviewed 與 active catalog。若被拒，candidate 保留待修，正式 pin 不變；不得捏造 reviewer/ref。",
+        "調整 buildAllowlist、generateLoaderMapSource、loaderMapProblem 及 loadPlugin，使新版本 source inventory、build recipe、graph manifest、literal loader 與 runtime pin 可互相驗證。現有 generateLoaderMapSource(finalized) 可產生 graph 欄位，但正式 loader parity 仍只比 source-only 產物，須一次閉合正式路徑。",
+        "將 buildManifest 中 files 的 localeCompare 排序改成與 BE canonicalization 相同且與 locale 無關的既定排序；用包含大小寫、標點、子目錄的實際 graph fixtures 驗證跨語言 digest，不能只驗單一 entry.js。",
+        "於同一正式 Registry/catalog release 更新 FE 型別、Registry fixture 及 Library 安裝來源；讓 resolvePluginPin、loadPlugin、BE admission/status 指向同一完整身份。既有 1.0.0/1.1.0 bytes 與 pin 保持可查核與回滾。",
+        "以正式 ChartSpecRenderer → PluginWidgetHost → WorkspaceGridEditor 路徑掛載真正 emitted 1.2.0；使用非預設 strategy、真實 status/count shape，驗證單次點擊只發一次 selection 且 group 取自 host widget。",
+        "完成本地圖形、ABI、lifecycle 與 graph 負向驗證後，交給 F03 的同組 FE/BFF hosted 驗收；更新既有 WP7 continuation 的 evidence，不另建第二套 Plugin runtime。"
+      ],
+      "dependencies": [
+        {
+          "id": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208",
+          "reason": "新 release 與 artifact pin 契約需由既有 Registry authority 核准；FE 無法自行宣布版本 active。",
+          "blocking": "formal admission"
+        },
+        {
+          "id": "G01 / AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
+          "reason": "BE admission、approved-version descriptor resolver 與 runtime status 必須回傳同一版本完整身份；F01/G01 可平行 coding，互等的是 source_ready artifacts，僅正式 activation / hosted pair 要雙方齊備，不互等 terminal accepted。",
+          "blocking": "formal activation / hosted_pair"
+        },
+        {
+          "id": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+          "reason": "實際 CSP、served manifest、真實授權與 Workspace click→selection 由既有 program gate 收證。",
+          "blocking": "hosted accepted"
+        }
+      ],
+      "acceptance": [
+        "新正式版本出現在核准 catalog、Registry release、literal loader 與 build manifest；每一份 ID/version/ABI/source/recipe/artifact digest 完全一致。candidate-only proof 或 synthetic plugin 成功不能作正式完成證明。",
+        "以真實 production build graph 做兩次可重現輸出驗證與 FE/BE canonical digest 比對；entry 以外的 static/dynamic import、CSS、asset 均被盤點。缺檔、額外檔、改 bytes、錯 SRI、重複 identity、錯 ABI 或非核准版本均 fail closed。",
+        "非預設 strategy 的 status/count 資料畫出正確圖形；點選 screened 後 Workspace 既有同步器收到一個 canonical event，欄位與值正確，plugin 不能指定別人的 group。",
+        "未取得有效 BE 狀態不 mount；119999ms 有效、120000ms 阻擋；失敗 retry 不延長 lease。撤銷、切換 context revision 或 unmount 後舊 generation 的點擊無效；重複 mount/unmount 後 listener/refcount 為零。",
+        "安裝新版本後 reopen 仍是同一 release/digest；回滾到既有已核准版本保留原 immutable pin。舊版本的 retired emit 必須仍被丟棄並如實顯示其限制，不能修改歷史 bytes 使測試看起來正常。",
+        "實際 hosted CSP 下無 eval/任意 script 載入；受控 schema 或資料不符時顯示明確 blocked/error，不能降級到 mock 成功。"
+      ],
+      "retirement": [
+        {
+          "candidate": "source-only digest 比對作為新版本 artifact admission",
+          "condition": "新版本正式 graph 身份閉合後從新版本路徑移除；舊已發布 source pins 以明確版本相容規則讀取，不重寫歷史 pin。"
+        },
+        {
+          "candidate": "candidateFunnelBars.1.2.0 candidate 專用 proof entry",
+          "condition": "正式審核版本及所有 candidateArtifact 測試/證據消費者完成遷移後才處理；本次保留。"
+        },
+        {
+          "candidate": "1.0.0/1.1.0 reviewed modules 與 RetiredPluginEmitEvent 型別",
+          "condition": "仍為 immutable releases 與歷史安裝/rollback 編譯消費者，本次不可刪；須先有正式終止相容與資料遷移決策。"
+        }
+      ],
+      "budget": {
+        "artifact_graph": "沿用既有契約：最多 256 files、8 MiB graph、128 KiB canonical manifest；不放寬。",
+        "host_data": "每 plugin 最多 10000 rows；event primitive array 最多 200 項。",
+        "cadence": "共享 status store 30s refresh、失敗 10s retry、5s request timeout、最長 120s lease。",
+        "cleanup": "最後 host unmount 停 timer、abort request、解除 listeners；不新增常駐 poller 或 writer。"
+      },
+      "source_refs": [
+        {
+          "file": "docs/contracts/agora/widget-plugin-catalog.v1.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/contracts/agora/widget-plugin-catalog.v1.json"
+        },
+        {
+          "file": "src/agora/plugins/loaderMap.generated.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/plugins/loaderMap.generated.ts"
+        },
+        {
+          "file": "src/agora/plugins/PluginRuntime.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/plugins/PluginRuntime.ts"
+        },
+        {
+          "file": "src/agora/plugins/reviewed/candidateFunnelBars.1.1.0.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/plugins/reviewed/candidateFunnelBars.1.1.0.ts"
+        },
+        {
+          "file": "src/agora/plugins/candidates/candidateFunnelBars.1.2.0.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/plugins/candidates/candidateFunnelBars.1.2.0.ts"
+        },
+        {
+          "file": "scripts/generate-plugin-manifest.mjs",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/scripts/generate-plugin-manifest.mjs"
+        },
+        {
+          "file": "docs/deployment/evidence/AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208/evidence.json"
+        },
+        {
+          "file": "docs/deployment/evidence/AGORA-VIZ-R2-PLUGIN-ARTIFACT-FE-20261212/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/AGORA-VIZ-R2-PLUGIN-ARTIFACT-FE-20261212/evidence.json"
+        }
+      ],
+      "non_goals": [
+        "不另建 Plugin loader/runtime/Registry。",
+        "不修改 immutable 1.0.0/1.1.0 bytes；不把 candidate 測試等同正式 D1 審核。",
+        "本清理 patch 不新增 Plugin 功能，也沒有 hosted 寫入。"
+      ],
+      "repository": "ajoe734/execute-plans",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "F02",
+      "title": "閉合 Library 安裝、升級、回滾、撤銷與重新開啟的完整 pin / context revision 一致性",
+      "priority": "P0",
+      "owner_chain": [
+        "AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208",
+        "AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212",
+        "AGORA-VIZ-R2-REGISTRY-V4-SYNC-FE-20261209"
+      ],
+      "files": [
+        "src/agora/library/LibraryInstallBindingDialog.tsx",
+        "src/agora/library/LibraryAssetDetailDrawer.tsx",
+        "src/lib/bff-v1/agora/library.ts",
+        "src/agora/library/LibraryJourneys.test.tsx",
+        "src/agora/library/fixtures/libraryContractFixtures.ts",
+        "src/agora/plugins/PluginWidgetHost.tsx",
+        "src/agora/plugins/revocationPolling.ts",
+        "src/agora/trading-room/WorkspaceGridEditor.tsx",
+        "e2e/agora-shell-hosted.spec.ts"
+      ],
+      "problem": "本地 fixture 及 verdict controls 已涵蓋不少 lifecycle，但真實 install/readback/runtime status 尚未證明對同一已核准舊版本使用一致 descriptor。BE approved_versions 與頂層最新 descriptor 的分岔會使合法舊 pin 被 REGISTRY_MISMATCH。FE 必須保留精確 pin、顯示真實 lifecycle 結果，並消費 BE 共用 resolver；不能自行把舊 pin 正規化成最新版本。",
+      "current_state": "LOCAL_FIXTURE_AND_VERDICT_CONTROLS_PRESENT / LIVE_LIFECYCLE_UNPROVEN。既有 evidence 明確 hosted run=0、accepted=false。此項只承接 FE seam 與回讀契約；BE resolver 在 BE 工作項實作。",
+      "canonical_flow": "Library preview → 帶非空 Idempotency-Key 的 apply → 既有 workspace CAS/ETag → installed list/reopen → 原 WidgetSpec pin 與 context revision → 共享 PluginRuntimeStatusStore → Host。升級/回滾/撤銷都回讀同一 installation/source release 的完整 identity。",
+      "work_steps": [
+        "與 BE shared descriptor resolver 工作項共同列出 approved 1.0.0、1.1.0、新正式版本的 exact tuple；讓 preview、apply、installed list、runtime status 使用同一 identity 標準，FE 客戶端只保留和比較，不另寫 resolver。",
+        "檢查 LibraryInstallBindingDialog 的 preview/apply 狀態機：同一 payload 的 503 retry 保留同一非空 Idempotency-Key；payload 改變則取得新 key；409 衝突明示，不把 replay 誤做新安裝。",
+        "412 時重新載入 workspace / ETag 並重新 preview，確認使用者選擇仍適用再提交；禁止用舊 revision 靜默覆寫。安裝 context revision 必須傳到 PluginWidgetHost 與狀態查詢。",
+        "在 install/reopen/upgrade/rollback/revoke 各步保存 source ID/version、installed ID、Registry release/checksum、plugin full pin、workspace revision；重新開 drawer 與整頁 reload 後逐項回讀比對。",
+        "重用 PluginRuntimeStatusStore：同 context/widgets 共用請求，revision 切換使舊回應失效；revoke 後同一 installation 顯示 revoked_blocked，只有相符 blocked_revoked + LIBRARY_RELEASE_REVOKED 作成功負向證據。",
+        "將發現的 FE 缺口補入既有 LibraryJourneys / Library client / Host lifecycle tests，再把實際 hosted journey交由 F03 收證；如果 FE 當前行為已滿足，記錄現成證據，不為 task 新寫第二套行為。"
+      ],
+      "dependencies": [
+        {
+          "id": "G01 / AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
+          "reason": "BE approved_versions/runtime descriptor 分岔由 G01 修正；FE seam 可平行開發，使用其 source_ready 契約後才做同 pair 正向 readback，FE 不重複實作 resolver。",
+          "blocking": "plugin lifecycle hosted_pair"
+        },
+        {
+          "id": "AGORA-VIZ-R2-P0-LIB-ENTITLEMENT-AND-LOCKS-BE-20261208",
+          "reason": "真實 entitlement、idempotency、CAS 回應與權限邊界是既有 API 契約。",
+          "blocking": "live write/readback"
+        },
+        {
+          "id": "F01",
+          "reason": "1.2.0 Plugin 完整正向互動依賴正式 D1；不阻塞 ECharts/Vega、CAS、private isolation 等獨立用例。",
+          "blocking": "new plugin positive interaction only"
+        }
+      ],
+      "acceptance": [
+        "同一 installation 在 install→reopen→upgrade→reopen→rollback→reopen 中每次 exact ID/version/Registry checksum/plugin digest/ABI 相符，其他 workspace widgets、filter group、strategy 不變。",
+        "已核准舊版本不會只因 top-level descriptor 指向新版本而報 REGISTRY_MISMATCH；不存在/未核准/不符 digest 的版本確實拒絕，不能以 latest 替換。",
+        "503 後同 key retry 只建立一份安裝，回應有 Idempotency-Replayed 且 identity 相同；同 key 變 payload 為 409；412 後重新取 ETag、repreview、成功寫入新 revision，沒有 lost update。",
+        "revoked release 的第二次 readback 必須成功且是同一 installation 的 revoked_blocked；runtime status 必須是 blocked_revoked + LIBRARY_RELEASE_REVOKED。404/500/unavailable、任意 blocked 或空清單不能算撤銷成功。",
+        "119999ms fresh / 120000ms stale、網路失敗不續租；context revision 改變後舊回應不能重新啟用 Host；最後 unmount 無 timer/listener/request 殘留。",
+        "另一個授權身分讀 private asset 得 404；授權不足/entitlement 缺失顯示原錯誤且不留下半套 workspace 安裝；拒絕分支不能計成正向成功。"
+      ],
+      "retirement": [
+        {
+          "candidate": "以 latest descriptor 或頂層 label 取代安裝的 exact pin 的任何 FE fallback",
+          "condition": "先以 approved-version 契約與持久化資料回讀證明；若存在即由同項移除，不能以名稱相近或單一 HTTP 200 代替完整 identity。"
+        },
+        {
+          "candidate": "額外 Library/plugin polling 或平行 lifecycle 狀態",
+          "condition": "只使用既有共享 status store；若新修復引入第二份 store 不予驗收。"
+        }
+      ],
+      "budget": {
+        "cadence": "沿用 30s / 10s / 5s / 120s 共享狀態預算；不新增背景任務。",
+        "write_cap": "每一測試 run 使用明確 run ID 與限定 workspace；retry 重用 key，不能產生重複 install。",
+        "cleanup": "既有 finally uninstall/asset cleanup，保留執行前後 identity；部分失敗也須記錄剩餘物件給 owner 清理。"
+      },
+      "source_refs": [
+        {
+          "file": "src/agora/library/LibraryInstallBindingDialog.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/library/LibraryInstallBindingDialog.tsx"
+        },
+        {
+          "file": "src/lib/bff-v1/agora/library.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/lib/bff-v1/agora/library.ts"
+        },
+        {
+          "file": "src/agora/plugins/revocationPolling.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/plugins/revocationPolling.ts"
+        },
+        {
+          "file": "src/agora/library/LibraryJourneys.test.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/library/LibraryJourneys.test.tsx"
+        },
+        {
+          "file": "e2e/agora-shell-hosted.spec.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/e2e/agora-shell-hosted.spec.ts"
+        },
+        {
+          "file": "docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json"
+        }
+      ],
+      "non_goals": [
+        "不在 FE 重寫 BE entitlement / approved descriptor / row budget 邏輯。",
+        "不將 fixture 成功或 pure verdict controls 算成真實 hosted lifecycle。",
+        "不新增平行 Library 資料庫、writer 或 runtime store。"
+      ],
+      "repository": "ajoe734/execute-plans",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "F03",
+      "title": "以同一組 served FE/BFF 關閉 Library 10 journeys，並回填既有 13 領域 program 驗收矩陣",
+      "priority": "P0",
+      "owner_chain": [
+        "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+        "AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208",
+        "AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212"
+      ],
+      "files": [
+        "e2e/agora-shell-hosted.spec.ts (hosted 分支、verdict helpers、local fixture 分支)",
+        "e2e/helpers/auth.ts",
+        "src/agora/library/LibraryJourneys.test.tsx",
+        "docs/deployment/evidence/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208/evidence.json",
+        "docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json",
+        "既有 program hosted acceptance 的同 pair evidence 目錄與 canonical verdict matrix"
+      ],
+      "problem": "最近 evidence 明確寫 hosted WP8 run=0、skipped=1、accepted=false。upgrade/rollback 為本地 Chromium fixture，Factor 正向為 pure verdict；真實 second identity private denial、entitled 非空 Factor、安裝與狀態回讀仍待執行。不能以 11 個 unit tests 或 workflow green 取代 10 journeys 的逐項正式驗收。",
+      "current_state": "HOSTED_ACCEPTANCE_OPEN。已具一套 hosted spec/harness 與強化 verdict controls，可直接補齊既有路徑，不需要再造 runner。",
+      "canonical_flow": "現有 program owner 選定 exact FE/BFF source pair 與 deployment profile → served deployment.json / /bff/version readback → 同一 authenticated browser context + 第二個授權身分 → 既有 e2e/agora-shell-hosted.spec.ts hosted branch → 每 journey positive/negative/reopen/rollback evidence → 回填原 13 領域矩陣。",
+      "work_steps": [
+        "沿用 program 的 canonical 13 領域 / Library 10 journeys 定義，先建立逐項 coverage 表：既有 unit fixture、local browser、pure verdict、hosted action、尚缺步驟與 owner。不能以 test() 個數重新發明 journey 定義。",
+        "執行前檢查精確 FE/BFF SHA、served manifest profile、Registry release/checksum、合法 non-default strategy/workspace、兩個授權 operator 身分、可啟用的 preview 與有 entitlement 的 Factor source；缺前置條件記 blocked，不以 optional skip 當通過。",
+        "在既有 hosted 分支補上目前僅本地具備的真實 upgrade/rollback/reopen 及同 installation revoke/status-before/status-after assertions。現有 fixtures 與 pure helpers留作負向控制，不得在 hosted 分支 route.fulfill 或注入 mock 成功。",
+        "逐一走實際 UI/API：private ECharts/Vega 儲存/整理/查找/發布與跨帳號 404；binding preview/apply/readback；503 retry/replay 與 409；412 recovery；Plugin 精確版本安裝/升級/回滾/撤銷；非預設 strategy Factor 正向/拒絕與 null 保留；legacy Registry pin/下架/partial copy/uninstall；portable export/import/digest 與 forbidden-content 拒絕。以上是 coverage obligations，最終歸入原 10 journeys，不另造計數。",
+        "Factor positive 必須取得帶時間與來源身份、符合既有 schema 且含 finite 非空點的實際資料；request-only source、HTTP 200 empty、unavailable/deprecated/denied 只能記相應負向結果。資料品質/PIT/row budgets 由 BE Data/Factor 工作項提供，FE 不運算替代資料。",
+        "每個 journey 保存清理前後 ID、release/version/digest、ETag、status decision、profile、served pair、request correlation、必要 screenshot/network 摘要與執行/失敗/跳過/接受數；把結果回寫原 owner evidence，失敗即 reopen 對應 WP，不整包報 done。",
+        "對可獨立執行的 Library read/CAS/privacy/portable cases 先做，不因 F01 等待而把全 program 阻塞；Plugin 新正式版本正向與 Factor 正向各依對應 blocker 放行。"
+      ],
+      "dependencies": [
+        {
+          "id": "F01",
+          "reason": "新正式 Plugin 真正 graph pin、click→selection 與 runtime 正向需要 D1 准入完成。",
+          "blocking": "new Plugin positive journey only"
+        },
+        {
+          "id": "F02 / G01",
+          "reason": "舊/新版本 install、upgrade、rollback 的同身份 runtime readback需 source_ready 並在同 pair 部署；只阻塞 Plugin lifecycle，不阻塞一般 Library journeys。",
+          "blocking": "plugin lifecycle hosted_pair"
+        },
+        {
+          "id": "G04 / AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208",
+          "reason": "提供已授權 finite、非空、來源與 PIT 一致的真實 Factor 正向資料；denied 不能代替。能力契約先 source_ready，適用情境才等待 hosted_pair。 已有且適用的daily provider/contract可直接供正向旅程；只有本情境實際欠缺的能力才回G04或原provider owner，不等待G04全部P2擴充。",
+          "blocking": "Factor positive journey only"
+        },
+        {
+          "id": "G02",
+          "reason": "只對應 Library 寫入預算領域驗收；一般 read/privacy/CAS/portable journeys 可平行，不以此作全 Library 前置。",
+          "blocking": "Library bounded-write budget domain only"
+        },
+        {
+          "id": "RC1 WP1.6 formal delivery owner",
+          "reason": "同 pair served manifest、測試 session、寫入 profile 與 evidence publication 由現有 post-deploy gate 控制；不另 dispatch 或建立部署入口。",
+          "blocking": "hosted run scheduling"
+        }
+      ],
+      "acceptance": [
+        "原 Library 10 journeys 每一列有已執行正向、必要負向與具體 readback 證據；不得把 run=0、skip、pure fixture 或 HTTP-only 成功記 accepted。13 領域 program 原 coverage 表保留，FE 僅回填自己的證據。",
+        "執行前後 served FE/BFF pair、profile 與 Registry 身份一致；若環境在中途部署改變，該次同 pair verdict 作廢並重跑受影響部分。",
+        "另一身分 private read 真實 404；missing operator、missing activation、錯 release/digest/ETag/status、空 Factor 或兩次 revoke readback 失敗均導出 fail/blocked，不能容許 optional skip。",
+        "新 Plugin 完成實際 DOM 互動；升級/回滾/重新開啟比較完整 identity；撤銷只接受同 installation 的精確 terminal state。",
+        "保留未相關 workspace widgets；失敗後可重新開啟並看到正確狀態；所有本次測試建立物有 cleanup 結果，未清理項有 ID 與 owner。"
+      ],
+      "retirement": [
+        {
+          "candidate": "把 local Chromium / pure verdict success 當正式 hosted completed 的舊總結",
+          "condition": "新增 append-only correction / evidence 指標，歷史 evidence 原文保留；canonical status 由 owner 對新同 pair verdict 更新。"
+        },
+        {
+          "candidate": "新增第二套 hosted E2E service/runner",
+          "condition": "禁止新增；所有 cases 加入既有 spec、helper 與 program gate。"
+        }
+      ],
+      "budget": {
+        "cadence": "沿用既有 operator-only / post-deploy 單次 acceptance；不新增 cron。",
+        "current_baseline": "現有 hosted WP8 test timeout=180s，每次建立 5 assets、最多 1 installation，使用 1 個非預設 strategy workspace；portable payload 沿用既有 256 KiB 限制。",
+        "proposed_execution_caps": "延伸測試仍每 journey/run ≤5 assets、同時 ≤1 installation、1 workspace，升級/回滾使用同一 installation；Plugin asset 最多 3 個版本 release。503 recovery 僅一次刻意 retry，整組 Playwright retries=0；多情境串行執行與清理。這些是待落實的執行上限，不冒充已存在的 enforcement。",
+        "artifact_retention": "沿用掛載它的既有 gate：integration evidence 14 天，既有 PFG hosted 90 天；不另建保留政策。",
+        "cleanup": "existing finally uninstall/asset cleanup 必須新增結果回讀/殘留 ID；immutable 已發布 release 依現有撤銷與保留規則，不偽稱能硬刪。證據不含 token/password。"
+      },
+      "source_refs": [
+        {
+          "file": "e2e/agora-shell-hosted.spec.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/e2e/agora-shell-hosted.spec.ts"
+        },
+        {
+          "file": "src/agora/library/LibraryJourneys.test.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/library/LibraryJourneys.test.tsx"
+        },
+        {
+          "file": "docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json"
+        },
+        {
+          "file": "docs/deployment/evidence/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208/evidence.json"
+        },
+        {
+          "file": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md",
+          "url": "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md"
+        },
+        {
+          "file": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md",
+          "url": "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md"
+        }
+      ],
+      "non_goals": [
+        "不重寫 canonical 13 領域或 10 journeys 定義。",
+        "不為了得到綠燈解除權限、entitlement、profile 或 pin gate。",
+        "不在這次清理進行 hosted credentials、provider call、部署或真實資料寫入。"
+      ],
+      "journey_matrix": [
+        {
+          "id": "J1",
+          "canonical_requirement": "Save a private Widget and complete workspace template, collect them, search them and reuse them across the owner's eligible workspaces.",
+          "existing_case_or_evidence": "FE src/agora/library/LibraryJourneys.test.tsx 的「Journey 1 & 2」實際儲存 ECharts/Vega Widget 並測 collection/search；同檔「keeps the canonical chart and pins in both Library payloads after serialization」含 template serialization，「Journey 6」使用 seedPublishedTemplateAsset 做 template install/uninstall。本地 case 存在，不代表完整 template save→collect→search→跨 workspace reuse 已逐 assertion 證明；hosted 分支目前主要建立 widget assets。",
+          "remaining_action": "由既有 Library UI 為一個 private Widget 與一份完整 Workspace Template 各完成儲存、收藏、搜尋，跨 owner 合格 workspace 重用並 reload；核對所有 template views/widgets、pins、原 workspace 與不相關 widgets。補目前未證明的真實 template save/collection/reuse steps；不要以 seeded fixture 代替來源建立。",
+          "owner_or_dependency": "F03／既有 WP8 FE+BE Library owner；F02 供 install/reopen 契約。普通 template/Widget cases 可先行，只有含新 Plugin 的 template 依 F01/G01 activation。"
+        },
+        {
+          "id": "J2",
+          "canonical_requirement": "An unauthorized user cannot discover private names, counts, thumbnails, revisions or payloads through direct IDs or search.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 1 & 2」有 user-c search items/total=0、direct ID 404；BE test_library_persistence.py::test_grants_search_predicate_and_tenant_isolation 與 test_library_normalized_pg.py::test_sql_repository_pushes_acl_and_limit_into_the_query_not_python 有既有 source cases。hosted spec 有第二身分 direct private-read 404 assertion；本輪未取得真實執行證據。",
+          "remaining_action": "以真實未授權身分核對 direct ID 與 search，逐項檢查 private names/counts/thumbnails/revisions/payloads，包含 pagination/count 與 grant撤回後快取；補 search/discovery hosted assertions，不能只用單一404取代全部隱私面。",
+          "owner_or_dependency": "F03／既有 WP8 access/search owner；F02 僅消費 API。與 F01 無全域依賴。"
+        },
+        {
+          "id": "J3",
+          "canonical_requirement": "Publish/share a sanitized release, then install it as another authorized user with that user's source bindings. Author credentials/results are absent from package, metadata, logs and target workspace.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 1 & 2」檢查 redacted_fields 含 query.filters.account_id、授權 user-b；「Journey 3」修改 recipient symbol slot 為2317.TW。BE test_library_persistence.py::test_publish_requires_valid_confirmation_and_creates_sanitized_revision、test_publish_preview_redacts_forbidden_content、test_template_install_recipient_binding_and_unavailable_draft 存在。這些局部 source assertions 不能證明實際所有 package/metadata/logs/target workspace 無 author credentials/results。",
+          "remaining_action": "以不同 author/recipient 的真實身分完成 sanitized publish/share→recipient install，讀回 recipient source/query bindings、release identity、workspace；逐一核對 package、metadata、受控 logs 與 target workspace 無 author credentials/results。敏感檢查只記 pass/fail與欄位摘要，不把實值收入 evidence。Widget/完整 template 都要有對應證據。",
+          "owner_or_dependency": "F03／既有 WP8 publication、recipient binding、access owner；F02 支援精確 pin/readback；僅 Plugin example 依 F01/G01。"
+        },
+        {
+          "id": "J4",
+          "canonical_requirement": "Import a valid portable package into a private draft; reject executable content, forged identities, unsupported schemas and digests that do not match the payload.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 7」有 valid private draft、digest tamper、script/action、>256KiB與敏感度 cases；BE test_library_persistence.py::test_export_import_round_trip_and_hardening、test_import_attribution_verified_only_for_matching_local_release 存在。forged identities/unsupported schema 的逐欄位 assertion 完整度仍須核對；hosted portable journey 尚未證明。",
+          "remaining_action": "沿現有 import UI/API 執行 valid package→private unverified draft；逐個拒絕 executable content、forged identities、unsupported schemas、payload/digest mismatch、超額輸入。確認無 workspace revision、execution authority或資料授權變化，失敗不留下半成品。",
+          "owner_or_dependency": "F03／既有 WP8 portable codec、Registry schema、permission owner；不等待 unrelated Plugin activation。"
+        },
+        {
+          "id": "J5",
+          "canonical_requirement": "Install one Vega-backed definition and one reviewed plugin-backed definition through the same Library and canonical Registry authority. Missing runtime dependencies stay explicit; these demonstrations are required scope.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「reopens an installed v4 Library widget ... two Vega layers」、「Journey 3」、「Journey 4」及 e2e/agora-shell-hosted.spec.ts local Chromium branch 有 fixture路徑；正式 catalog/loader 仍只有舊ABI的1.0/1.1，candidate1.2未D1准入，F01已列。hosted WP8有Plugin apply/status assertions，但歷史 evidence 的 hosted run=0。",
+          "remaining_action": "在同一正式 Library/Registry authority 上安裝並 reload 一個 Vega definition與一個正式 reviewed Plugin definition，驗證真資料、實際 render/click與完整 pin。missing renderer/artifact/source entitlement、錯ABI/digest皆明確 blocked，不造 fallback；Vega 可先跑，Plugin正向等正式產物。",
+          "owner_or_dependency": "F03；F01＋G01 的 source artifacts與相容 hosted pair只阻塞Plugin正向；F02沿原安裝契約，WP5保留Vega owner。"
+        },
+        {
+          "id": "J6",
+          "canonical_requirement": "Publish a new version without changing existing pins. Explicit upgrade and rollback produce normal workspace revisions and preserve independent Factor Rule identity.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 4」與 local Chromium branch 測1.0→1.1→1.0；pure verdict cases核對upgrade/rollback identities；BE test_library_persistence.py::test_upgrade_rollback_and_uninstall_flow、test_library_normalized_pg.py::test_pg16_install_upgrade_rollback_quota_limits_thresholds_and_atomic_rollback 存在。完整 Factor Rule independent identity及真實hosted upgrade/rollback尚未證明。",
+          "remaining_action": "發布新版本後先讀回既有安裝仍為原pin；再由明確preview/apply升級、reload、回滾、reload，逐次驗證正常workspace revision/ETag、完整release/plugin/Registry identity與獨立Factor Rule ID/version不被 presentation upgrade 改寫。保留無關 widgets與可重試收據。",
+          "owner_or_dependency": "F03＋F02；Plugin版本解析依G01、使用新正式版本依F01；既有WP4 Factor Rule owner提供identity規格，非新增evaluator。"
+        },
+        {
+          "id": "J7",
+          "canonical_requirement": "Unlisting a release stops discovery and rejects new installations through direct IDs or stale search results, including when unlisting occurs between preview and apply, without deleting existing authorized installations, pins or recipient copies. Safety revocation prevents the affected plugin from executing even when installed and pinned.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 6」確有template preview後改為unlisted、apply回409且workspace revision不變；BFF client library.test.ts 有unlist-at-apply錯誤；BE test_library_persistence.py::test_unlist_between_preview_and_apply_blocks_and_leaves_workspace_untouched 存在。Plugin revoke fixture/hosted assertions存在；stale-search/direct-ID及既有recipient copies完整保留的hosted組合尚未證明。",
+          "remaining_action": "真實環境先取得search結果與preview，再由author unlist；驗證新search消失、舊search/direct-ID與舊preview apply拒絕，既有授權安裝/pins/copies仍保留。另對已安裝Plugin做安全撤銷，status須精確blocked_revoked＋LIBRARY_RELEASE_REVOKED，同installation reopen為revoked_blocked且實際不能執行。",
+          "owner_or_dependency": "F03＋F02／既有WP8 lifecycle owner；G01供精確status resolver，F01只涉及新Plugin版本正向前置。"
+        },
+        {
+          "id": "J8",
+          "canonical_requirement": "Permission loss stops protected data reads; a copied definition cannot grant source access, research execution or broker/order/capital actions.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 5」有Factor entitlement denial；「Journey 6」有template unavailable draft/partial copy；WidgetDataResolver.test.ts 有identity/entitlement換代與denial cache invalidation。BE test_library_persistence.py::test_collections_never_grant_access_and_mask_unavailable、test_view_only_grant_cannot_install_and_role_grant_works存在。未完整查證 copied definition所有research/broker/order/capital能力負向case；不得標covered。",
+          "remaining_action": "對已安裝/複製definition撤回資料權限，確認既有cache、late response與重新開啟都停止protected reads；用正常應用邊界負向測試證明copy/share/import不授予source、research execution或broker/order/capital actions。沿原permission harness，保持合法拒絕reason。",
+          "owner_or_dependency": "F03／既有WP8 access與WP6產品/Persona邊界owner；F02消費撤權結果；G04僅提供使用資料的grant/版本契約。"
+        },
+        {
+          "id": "J9",
+          "canonical_requirement": "Retry an interrupted install without duplication; reject a concurrent workspace revision conflict; never activate a partial dependency lock.",
+          "existing_case_or_evidence": "FE LibraryJourneys.test.tsx「Journey 3」有503同key retry、replay、409、412；local Chromium有503/412操作。BE test_workspace_atomic_cas.py::test_crash_before_commit_rolls_back_every_write、test_crash_after_commit_before_response_replays_exact_result，以及 test_library_normalized_pg.py PG16 audit cases1–8有source。hosted spec目前有成功replay與stale publication412，不能代替真實install中斷/並發/partial-lock證據。",
+          "remaining_action": "沿原PG/transaction故障注入harness驗證commit前中斷零寫入、commit後遺失response精確replay；真實同key只一個install，換payload409；兩個同ETag更新只一勝一412，reload/repreview後可恢復。missing dependency或partial lock不得activate，Library/Workspace/pin/receipt同一原子結果。",
+          "owner_or_dependency": "F03＋F02／既有WP8 SQL repository、UoW、Workspace lifecycle owner；不是新建第二transaction layer。"
+        },
+        {
+          "id": "J10",
+          "canonical_requirement": "Measure normalized-table/index counts, retained bytes, growth, indexed search/ACL plans, concurrent tenants and cleanup at the declared hosted load; enforce quotas without pruning referenced versions or leaking private data through search projections. Verify migration/backfill and the deletion of the old global Library JSONB branch.",
+          "existing_case_or_evidence": "BE test_library_normalized_pg.py 有 migration/idempotence/drift、legacy JSONB backfill、tenant ACL/keyset SQL、test_pg16_selective_260k_search_uses_gin_for_count_and_page_and_preserves_substring_semantics、test_pg16_real_backup_restore_into_empty_db_verifies_pins_receipts_grants_cleanup_and_migrations；test_library_persistence.py有quota/retention/retired codec tests。G02盤點到_reindex_asset放大；本輪未驗證宣告hosted load下的完整counts/bytes/growth/ACL/cleanup結果。",
+          "remaining_action": "由既有WP8 persistence/ops owner在宣告hosted workload量測所有normalized tables/indexes counts、retained bytes與daily growth，保存EXPLAIN/ACL/keyset、concurrent tenant isolation、quota/replay rejection、retention/cleanup與referenced-version保留結果；核對migration/backfill count/digest及舊global JSONB writer/branch caller歸零。G02只修並驗≤8 search rows/16KiB per operation，不能替代本列其餘負載/ACL/保留/復原驗收。",
+          "owner_or_dependency": "F03收斂原WP8 persistence/ops與storage manifest證據；G02僅單次search-write budget子項；沿原Library PostgreSQL/migration owner，不新建load服務、索引副本或cleanup排程。"
+        }
+      ],
+      "program_domain_matrix": [
+        {
+          "id": "AREA01",
+          "canonical_domain": "SD closure",
+          "current_source_state": "原SD、四份freeze、Registry/schema bundle與各WP實作source均存在；本次未逐一重審SD§14所有interface決策，不標整體closed。",
+          "remaining_acceptance": "依原SD§14核對每個實際consumer的schema/import/operation/storage/error/concurrency決策與versioned fixtures；任何概念placeholder或未定共享接線owner都留pending。",
+          "owner_or_dependency": "F03只彙整證據；既有WP0/WP2及各SD owner提供決策，F01/G01只承接Plugin版本相關殘項。"
+        },
+        {
+          "id": "AREA02",
+          "canonical_domain": "Canonical entry points and retirement",
+          "current_source_state": "本次F06與BE cleanup有實際刪除差異與caller證據；仍有F04 retired-host spec/probe遷移、G01重複resolver、G03取消特例等待完成路徑。",
+          "remaining_acceptance": "逐operation交caller矩陣、唯一實作/writer、registration/dependency檢查、compatibility截止與刪除證據；核對原Workspace Alias A等歷史退場義務是否已在原owner關閉，未核對不得稱全退場。",
+          "owner_or_dependency": "原各WP退場owner；F04、G01、G03既有slice；F06只記source完成不重派。原Alias退休仍屬WP8 Backend Workspace lifecycle。"
+        },
+        {
+          "id": "AREA03",
+          "canonical_domain": "Parallel integration",
+          "current_source_state": "原08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md與中央工作包已有責任/依賴；source存在不等於所有producer commits與shared-file wiring已交付。",
+          "remaining_acceptance": "以實際task/PR與producer artifacts核對08依賴，記錄同檔wiring作者及順序；F01/G01平行coding，正式activation按source-ready合流，不新增泛用integration dispatcher。",
+          "owner_or_dependency": "原program/WP integration owner；F01/G01/F02相容artifact，F03收證。"
+        },
+        {
+          "id": "AREA04",
+          "canonical_domain": "Canonical contracts",
+          "current_source_state": "FE Registry/generated types、Plugin catalog/loader、BE immutable Registry releases均存在；G01 approved_versions/status分歧及F01 source/graph pin未閉合是已確認殘項。",
+          "remaining_acceptance": "同一served pair的FE/BFF/OpenClaw Registry/schema/type checksum一致；已發布old recipes/pins可讀，unsupported version明確拒絕；新release不可覆寫歷史bytes。",
+          "owner_or_dependency": "既有WP2 FE/BE/OpenClaw contract owner；G01＋F01補相應殘項，F02消費，F03核對。"
+        },
+        {
+          "id": "AREA05",
+          "canonical_domain": "Data and calculation",
+          "current_source_state": "WidgetDataResolver、Data V2、Factor executor/provider source與tests存在；G03 direct/HTTP取消差異、G04資料頻率與歷史回放限制待閉合，不能由adapter存在宣稱provider啟用。",
+          "remaining_acceptance": "真實source/query/cache identity、timestamp/per-bar PIT、null/invalid與合法0、versioned Factor parity、cold CPU/queue/cancel與無關BFF latency逐項留證；只對宣稱可用資料組合驗收，未支援明示。",
+          "owner_or_dependency": "原WP1/WP4 Data/Factor owner；G03、G04補既有殘項，F03只在相關journey使用其證據。"
+        },
+        {
+          "id": "AREA06",
+          "canonical_domain": "Vega-Lite",
+          "current_source_state": "FE src/agora/widgets/adapters/VegaLiteChartAdapter.tsx、vegaLiteCompiler.ts、vegaLiteSecurity.ts及adapter tests存在；WP5與WP1/WP5 admission evidence為歷史local證據。",
+          "remaining_acceptance": "same-pair hosted下驗代表composition/linked selections、真CSP/allowlist、resize/restore、error isolation、cleanup與原SD measured budgets；一般Vega不等Plugin，Factor例才依真實Factor資料。",
+          "owner_or_dependency": "既有WP5 FE renderer／OSS-A與CSP owner；F03 J5/相關program row收證，不新建renderer任務。"
+        },
+        {
+          "id": "AREA07",
+          "canonical_domain": "Plugin Runtime",
+          "current_source_state": "Host/status lease、candidateArtifact graph與lifecycle tests存在；正式catalog仍舊ABI1.0/1.1，candidate1.2未正式准入。",
+          "remaining_acceptance": "真實D1 proposal/review/CI/build-allowlist/Host/activation/revocation全鏈對上exact artifact；真資料、private access、互動、upgrade/rollback與資源回收逐項驗收。",
+          "owner_or_dependency": "F01＋G01原WP7/WP2 owner；F02支援Library lifecycle，F03 J5–J7收hosted證據。"
+        },
+        {
+          "id": "AREA08",
+          "canonical_domain": "Library experience",
+          "current_source_state": "Library UI/client/repository與FE local journeys存在；完整Widget＋Workspace Template真實personal/private collection、share/recipient flow尚未同pair驗收。",
+          "remaining_acceptance": "依J1–J5完整走兩種asset的save/collection/search/reuse/share/publish/install/export/import與recipient binding；不可用Widget-only或fixture seed代替Template來源流程。",
+          "owner_or_dependency": "原WP8 FE/BE Library owner；F02沿API，F03承接J1–J5。"
+        },
+        {
+          "id": "AREA09",
+          "canonical_domain": "Version lifecycle",
+          "current_source_state": "FE local upgrade/rollback/revoke與BE lifecycle tests存在；舊pin/runtime status一致性仍需G01，歷史browser evidence明示hosted未驗。",
+          "remaining_acceptance": "J6/J7逐次驗immutable pins、不silent upgrade、明確preview/apply/revision、rollback、deprecation/access withdrawal/revocation；保持獨立Factor Rule identity。",
+          "owner_or_dependency": "F02＋F03；G01 resolver、F01新Plugin正式artifact只限制對應版本情境；原WP8/WP7 authority不變。"
+        },
+        {
+          "id": "AREA10",
+          "canonical_domain": "Workspace lifecycle",
+          "current_source_state": "WorkspaceGridEditor、LibraryInstallBindingDialog、BE test_workspace_atomic_cas.py與local template install/uninstall cases存在；至少兩strategy lenses＋Library template的同一路徑完整hosted證據未核對。",
+          "remaining_acceptance": "至少兩strategy lenses與一Library template使用同一proposal/preview/apply/revision；無未授權或未確認mutation，CAS/retry/readback與不相關widgets保留按J9核對。",
+          "owner_or_dependency": "原Backend Workspace lifecycle／WP8 FE wiring owner；F02、F03 J1/J6/J9，不新建第二accept入口。"
+        },
+        {
+          "id": "AREA11",
+          "canonical_domain": "Product boundaries",
+          "current_source_state": "WidgetDataResolver走BFF、Library client及hosted spec的management-call負向檢查存在；PluginHost private denied tests存在。尚未逐assertion確認所有UI/errors/recipes對內部identity與完整權限面。",
+          "remaining_acceptance": "ordinary refresh/Library metadata不走OpenClaw/MCP；J3/J8驗無source escalation、copy/import不能授予research/broker/order/capital，UI/errors/plugin/shared recipes不洩漏內部identities。",
+          "owner_or_dependency": "原WP6 Agora Servant與Persona/OpenClaw邊界owner，加WP8 access owner；F03收跨能力證據。"
+        },
+        {
+          "id": "AREA12",
+          "canonical_domain": "Resource operation",
+          "current_source_state": "PG normalized/search/backup tests、storage manifest、Factor executor caps及FE production bundle/Plugin graph checks存在；本次build通過只證明可構建，不證明所有route/renderer或hosted load預算。",
+          "remaining_acceptance": "完整J10 SQL/index/concurrency/migration/retention/cleanup；G02單次search-write預算；G03 cold CPU/queue/cancel；同宣告workload的每route/renderer實際載入成本。各owner保留writer caps、daily growth與cleanup證據，不能用單一800KiB management entry代替全Agora budget。",
+          "owner_or_dependency": "F03彙整原WP8 storage/ops、WP4 Factor、WP5/WP7 FE build/OSS owners；G02/G03只補其子項，不替代完整resource驗收。"
+        },
+        {
+          "id": "AREA13",
+          "canonical_domain": "Delivery truth",
+          "current_source_state": "source/evidence/部署workflows存在；本工作包與F06為source交付，並沒有產生新hosted accepted證據。既有browser-verdict evidence explicitly hosted run=0。",
+          "remaining_acceptance": "逐row記compatible exact source/artifact/deployment identities、profile、Registry/data版本與hostedverdict；分開documentation/source/merged/deployed/accepted。依原流程提供read-only probe，只有無法有probe者才用原Human/Ops fallback；mutatingjourney證據仍受原owner/rule約束。",
+          "owner_or_dependency": "既有program hosted acceptance與RC1 delivery owner；F03輸出原矩陣，F04只遷移驗收義務，L12保留部署責任。"
+        }
+      ],
+      "repository": "ajoe734/execute-plans",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "F04",
+      "title": "遷移仍必要的舊 hosted 驗收義務到現有入口，修正仍被呼叫的 retired-host guard",
+      "priority": "P1",
+      "owner_chain": [
+        "RC1 WP1.6 step 4b / 4c / 4d / 4e formal delivery owner",
+        "SRCM-P1-MGMT-UI-20260824",
+        "PPL-ALLOC-009",
+        "AG-UIPOL-011",
+        "AG-DYNUI-FULL-006"
+      ],
+      "files": [
+        ".github/workflows/agora-hosted-acceptance.yml (本次刪除)",
+        ".github/workflows/srcm-p1-mgmt-ui-hosted-acceptance.yml (本次刪除)",
+        ".github/workflows/ppl-alloc-009-hosted-acceptance.yml (本次刪除)",
+        "e2e/agora-winner-branch-hosted.spec.ts",
+        "e2e/agora-narrow-responsive-hosted.spec.ts",
+        "e2e/30-management-data-source-control.spec.ts",
+        "e2e/ppl-alloc-009-cross-repo-hosted.spec.ts",
+        "scripts/probe-persona-governed-proposal-live.mjs",
+        ".github/workflows/pantheon-integration-gate.yml (由既有 RC1 owner 控制)",
+        ".github/workflows/pfg-agora-journey-e2e-hosted-acceptance.yml",
+        ".github/workflows/pfg-mgmt-journey-e2e-hosted-acceptance.yml",
+        "e2e/helpers/auth.ts",
+        "docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md"
+      ],
+      "problem": "3 個舊 manual wrappers 預設且強制只允許退休的 35.201.204.12 sslip hosts，形成不合現行 AGENTS 的額外入口，已在本次 local patch 刪除。但其唯一驗收演算法仍有價值並全部保留；不能把刪 wrapper 說成義務完成。另 PPL spec 自身含退休 hostname 與舊登入假設；proposal probe 仍被 canonical integration gate 呼叫且 guard 仍指舊 host，二者是待修的活路徑，不能當 dead code 刪除。",
+      "current_state": "3 RETIRED DISPATCH WRAPPERS REMOVED_LOCALLY / UNIQUE ACCEPTANCE OBLIGATIONS OPEN。canonical integration/deploy/watchdog/PFG workflow 均未修改。",
+      "canonical_flow": "原 RC1 post-deploy gate 與現有 PFG hosted workflows → 既有 Playwright spec + auth helpers → current app.dev.mvl-cap.tw / api.dev.mvl-cap.tw → same-pair evidence。唯一 deploy 仍是 pantheon-dev-fe-deploy.yml / deploy-dev-vm.sh；不新增 dispatch 或 runner。",
+      "work_steps": [
+        "在 RC1 owner 的既有 continuation 中逐項標記舊 wrapper 對應：Agora product journey / persona interaction 已由目前 gate 覆蓋；winner-branch、narrow-responsive、SRCM unmocked hosted、PPL cross-repo 保留為待承接 obligations，不因 wrapper 刪除而清單消失。",
+        "對可直接以目前 host 執行的 winner/narrow/SRCM 使用現有 npx Playwright runner 與 e2e/helpers/auth.ts；綁定現有 post-deploy job 的 exact FE/BFF、current host、tenant、短效 session 與 audit output。不能新增第四個 hosted workflow。",
+        "先區分 profile：narrow spec deploymentGate 明確要求 VITE_BFF_REAL_WRITES=false；目前 operator-live build 不可硬說通過 read-only profile。由產品/RC1 owner 明確選擇原 read-only 測試 profile，或在同一 spec 建立經核准的 profile assertion；不得直接刪掉寫入 gate。",
+        "遷移 PPL spec 的 DEV_FE_HOST/DEV_BFF_HOST、deploymentGate、network capture/filter 與登入流程到現有 current-host/auth harness；quarter/run key 必須是顯式本次輸入，不能沿用 2026-Q3 與過期 run 固定值。未完成遷移前，不能以只換 env 宣稱可用。",
+        "修 scripts/probe-persona-governed-proposal-live.mjs 的 DEV_BFF_HOST/host validation 與現有 current-host政策一致。它仍由 integration gate 兩處呼叫，應修復並保留，不刪除，不將 PANTHEON_PINT_ALLOW_NONSTANDARD_DEV_HOST 變成正常流程。",
+        "保留 integration/branch-ci 的 PANTHEON_OLD_BFF_URL 直到 RC1 owner 檢查完 negative-target sentinel 用法；字面出現 retired host 不代表會主動請求，不能整批替換或刪除。",
+        "補現有 source-contract/target-boundary 及 profile tests，讓 retired host 拒絕、current host 接受、exact pair mismatch 停止；由 RC1 原有 gate 執行後接回同一 evidence index。"
+      ],
+      "dependencies": [
+        {
+          "id": "RC1 WP1.6 step 4b / 4c / 4d / 4e",
+          "reason": "現有 owner 正在收斂正式 gate、candidate dispatch、watchdog；本次不搶改其 orchestration，承接 unique acceptance obligations 必須在原 continuation 中做。",
+          "blocking": "workflow integration / hosted execution"
+        },
+        {
+          "id": "PPL-ALLOC-009 / Persona owner",
+          "reason": "跨 persona allocation 寫入的合法 session、quarter 與 fixture 由既有業務 owner 確認；只修入口不可假定業務狀態有效。",
+          "blocking": "PPL hosted positive proof"
+        }
+      ],
+      "acceptance": [
+        "GitHub 可手動執行的退休 host-only wrappers 不再存在；仍只保留現行 canonical deploy/gate/PFG 流程。本清理 patch 未改其檔案。",
+        "保留下來的所有 unique specs 有明確 owner、目前 host/profile 與現有 runner 命令；演算法、負向檢查、pair pin、audit output 不遺失。",
+        "PPL 在 migration 前保持 blocked，不對退休主機發 probe；migration 後 current host 正常驗收，retired/arbitrary host 被拒絕；network evidence 只捕獲本次允許的 current BFF。",
+        "proposal probe 在不設 nonstandard override 時可通過 current-host target validation；不允許任意 host，既有 same-pair/auth/negative checks 不降級。",
+        "profile 不符、缺 credential、exact SHA 不符、測試 skipped 都不能作 accepted；既有 negative old-host sentinel 不被誤刪。"
+      ],
+      "retirement": [
+        {
+          "candidate": "3 個舊 host-only workflow_dispatch wrappers",
+          "condition": "本次已刪；對應 unique specs、歷史 evidence 原樣保留，後續 migration 義務在此項承接。"
+        },
+        {
+          "candidate": "仍有 caller 的 proposal probe / PPL unique algorithm",
+          "condition": "目前不能刪。先修 current-host/auth 契約；若未來由既有 canonical spec 完全取代，須逐 assertion 對照且呼叫者移除後再刪。"
+        },
+        {
+          "candidate": "canonical integration/deploy/watchdog 的舊 dispatch 結構",
+          "condition": "留給既有 RC1 step4 owner，非本次 cleanup scope。"
+        }
+      ],
+      "budget": {
+        "cadence": "沿用 manual/post-deploy；不新增 cron、runner service 或部署入口。",
+        "caps": "原三 wrappers 的 job timeout 30 分鐘、artifact retention 90 天為歷史值；接回現行 gate 時依該 gate 既有 cap，不能自動擴大。",
+        "cleanup": "runner output 使用本次 run key；原業務 finally cleanup保留，無 token/password入證據。"
+      },
+      "source_refs": [
+        {
+          "file": ".github/workflows/agora-hosted-acceptance.yml",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/.github/workflows/agora-hosted-acceptance.yml"
+        },
+        {
+          "file": ".github/workflows/srcm-p1-mgmt-ui-hosted-acceptance.yml",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/.github/workflows/srcm-p1-mgmt-ui-hosted-acceptance.yml"
+        },
+        {
+          "file": ".github/workflows/ppl-alloc-009-hosted-acceptance.yml",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/.github/workflows/ppl-alloc-009-hosted-acceptance.yml"
+        },
+        {
+          "file": ".github/workflows/pantheon-integration-gate.yml",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/.github/workflows/pantheon-integration-gate.yml"
+        },
+        {
+          "file": "e2e/ppl-alloc-009-cross-repo-hosted.spec.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/e2e/ppl-alloc-009-cross-repo-hosted.spec.ts"
+        },
+        {
+          "file": "scripts/probe-persona-governed-proposal-live.mjs",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/scripts/probe-persona-governed-proposal-live.mjs"
+        },
+        {
+          "file": "e2e/agora-narrow-responsive-hosted.spec.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/e2e/agora-narrow-responsive-hosted.spec.ts"
+        },
+        {
+          "file": "e2e/30-management-data-source-control.spec.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/e2e/30-management-data-source-control.spec.ts"
+        }
+      ],
+      "non_goals": [
+        "不探測退休 host。",
+        "不新建 wrapper/runner/dispatch；不改 RC1 canonical deployment/watchdog 設計。",
+        "不把廢 wrapper 的刪除當成 unique hosted acceptance 已通過。"
+      ],
+      "repository": "ajoe734/execute-plans",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "F05",
+      "title": "修正 Strategy Performance healthClass 將 unavailable / unhealthy 顯示為綠色的誤判",
+      "priority": "P2",
+      "owner_chain": [
+        "FE-AGORA-TRADING-ROOM-PERFORMANCE-ALIGN-20261127"
+      ],
+      "files": [
+        "src/agora/pages/strategy-performance/StrategyPerformancePage.tsx::healthClass",
+        "src/agora/pages/strategy-performance/StrategyPerformancePage.test.tsx",
+        "src/agora/i18n.ts / 既有 performance status labels（只在既有鍵不足時）"
+      ],
+      "problem": "healthClass 先用 includes(\"healthy\") / includes(\"available\") 判綠色；unhealthy 包含 healthy，unavailable 包含 available，故錯誤狀態先被綠色分支吃掉。這是活頁面 bug，不是 dead code；本次只任務化，不混入清理刪碼。",
+      "current_state": "CONFIRMED_SOURCE_DEFECT / NOT_CHANGED_IN_CLEANUP。",
+      "canonical_flow": "原 BFF performance source-health status → 既有 status label + 明確 enum/對照表 → 同一 StrategyPerformancePage badge。",
+      "work_steps": [
+        "列出現有 SourceHealthRow / BFF contract 可用 statuses 與缺值處理；統一 trim/case 後做 exact mapping，不能依子字串的先後順序猜健康。",
+        "healthy/available/declared 使用既定正向色；unhealthy/unavailable/error/missing 使用明確異常色；degraded/stale/partial 等依既有狀態語意；unknown 保持中性並呈現原狀態。",
+        "以現有頁面測試渲染真實 source-health rows，驗證可見 label 與樣式，包含 unhealthy/unavailable 和大小寫/未知值；不要只寫一個複製 implementation 的 helper table 測試。"
+      ],
+      "dependencies": [],
+      "acceptance": [
+        "unavailable 與 unhealthy 的頁面 badge 不再是正向綠色；healthy 與 available 仍正常。",
+        "未知 status 不顯示為健康；大小寫/空白只依既定 normalize 契約處理，無空值 exception。",
+        "中英文 label與既有狀態語意一致；不改 PnL、source-health API payload 或 backend health 判定。"
+      ],
+      "retirement": [
+        {
+          "candidate": "includes(\"healthy\") / includes(\"available\") 的 substring health 分類",
+          "condition": "由同一函式中的 exact mapping 取代；不另建平行 badge 元件。"
+        }
+      ],
+      "budget": {
+        "resource_writes": "none",
+        "cadence": "none",
+        "cleanup": "none"
+      },
+      "source_refs": [
+        {
+          "file": "src/agora/pages/strategy-performance/StrategyPerformancePage.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/pages/strategy-performance/StrategyPerformancePage.tsx"
+        },
+        {
+          "file": "src/agora/pages/strategy-performance/StrategyPerformancePage.test.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/agora/pages/strategy-performance/StrategyPerformancePage.test.tsx"
+        },
+        {
+          "file": "docs/deployment/evidence/FE-AGORA-TRADING-ROOM-PERFORMANCE-ALIGN-20261127/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/FE-AGORA-TRADING-ROOM-PERFORMANCE-ALIGN-20261127/evidence.json"
+        }
+      ],
+      "non_goals": [
+        "不重新計算績效、不改 provider 或健康分數。",
+        "不把 UI bug修復混入本次純清理 patch。"
+      ],
+      "repository": "ajoe734/execute-plans",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "F06",
+      "title": "交付本次已完成的 dead-code 清理 patch，維持單一現行入口並保留可證明的歷史/計畫消費者",
+      "priority": "P1",
+      "owner_chain": [
+        "ACG-FE-LEGACY-DRAIN-20260828",
+        "PFG-FE-CONSOLIDATE-20260820",
+        "本次 local patch FE-DEAD-CODE-CLEANUP-20261215（source 已完成，不是新 canonical active task）"
+      ],
+      "files": [
+        "完整 40 source modules、3 workflows 與 15 direct dependency 清單見 docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md",
+        "package.json",
+        "package-lock.json",
+        ".env.example",
+        "README.md",
+        "docs/management/data-source-control-center.md",
+        "src/test/persona-hosted-proof-env.test.ts",
+        "src/test/srcm-p1-mgmt-ui-hosted-source-contract.test.ts"
+      ],
+      "problem": "未被 app/test/script/config 呼叫的舊 UI、單例 state machine、舊 barrel 與 scaffolds 持續構成假入口；retired host-only dispatch wrappers 與 current canonical route並存。單純在報告列出而不刪除無法降低後續誤用。",
+      "current_state": "CLOSED_SOURCE_PENDING_DELIVERY（不是新開發待辦）。本次在最新 FE dev ec0eef45 建立隔離分支，已刪 40 source modules + 3 workflows，移除 15 direct dependencies / 38 lock nodes；0 新 lock node、0 surviving version changes。local patch 未 commit，等待原 publication owner review/merge。",
+      "canonical_flow": "App/managementRouteManifest/current Agora routes → active pages → LiveStatusBanner / entity-specific lib/stateMachines / current Cockpit read-model components；唯一 current deploy/gate 保留。已發布 Plugin releases、candidate proof、6 strict-live Vite aliases 與有歷史 URL 相容作用的 redirect保留。",
+      "work_steps": [
+        "已完成：以 TypeScript compiler AST 盤點 1096 tracked JS/TS modules、517 app reachable modules；跨 static import/export、literal dynamic import、require、import type、aliases、workflow/script/config/docs 查呼叫，再刪 30 zero-inbound modules 與 10 僅被它們消費的 cascade modules。",
+        "已完成：刪除 3 retired-host workflow wrappers，保留全部 acceptance spec與其演算法；將只測 wrapper 存在的 assertions 移除，原 spec/auth/pair/error assertions 保留。",
+        "已完成：修正 README/env 的舊 Banner 名稱與 SRCM 文件入口；移除 15 exclusive dependencies。",
+        "已完成：production strict-live build、typecheck、emitted graph parity、11 files / 152 focused jsdom tests；原標準 Vitest globalSetup 缺 Chromium prerequisite 的限制記入 evidence。",
+        "本次清理以正常 dev PR 交付，保留 source pair 與下述本地測試證據；review、merge、deploy 與 hosted accepted 依各自正式 gate 判定。canonical gate 若發現新 head 衝突，只重驗真正受影響部分。"
+      ],
+      "dependencies": [
+        {
+          "id": "既有 FE dev review / integration gate",
+          "reason": "本次交付為 local code patch，仍須正常 review/merge；未發布不能稱 production 已清乾淨。",
+          "blocking": "merged/deployed status"
+        }
+      ],
+      "acceptance": [
+        "刪除 modules 無剩餘 import/export/config/dynamic/public API consumer；原 active route、Cockpit read-model、Evolution real runs、LiveStatusBanner與 entity state machines既有測試通過。",
+        "package-lock僅刪無消費依賴節點，無附帶版本升級；typecheck和production build通過。",
+        "canonical integration/deploy/watchdog/PFG workflows、全部 e2e algorithms、reviewed Plugin1.0/1.1、candidate1.2與6 aliases未修改。",
+        "git diff --check 通過；PR列明 local verified 與未執行 hosted/browser/full-suite的邊界。"
+      ],
+      "retirement": [
+        {
+          "candidate": "40 confirmed unused source modules / 3 retired workflow wrappers / 15 exclusive direct dependencies",
+          "condition": "本次 local patch 已刪，具完整 before SHA/ref graph 與 test evidence；等待 review/merge。"
+        },
+        {
+          "candidate": "candidate 1.2、6 Vite strict-live alias stubs、historical Plugin1.0/1.1、compatibility redirects、still-called proposal probe/PPL spec",
+          "condition": "存在具體消費者或待完成驗收義務，保留；不能套用 orphan filename heuristic。"
+        }
+      ],
+      "budget": {
+        "runtime_change": "無新增 requests/pollers/jobs/writers；僅降低未使用 source與direct依賴。",
+        "cleanup": "無資料遷移；保留歷史 evidence。"
+      },
+      "source_refs": [
+        {
+          "file": "src/platform/PlatformShell.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/platform/PlatformShell.tsx"
+        },
+        {
+          "file": "src/components/layout/LiveStatusBanner.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/components/layout/LiveStatusBanner.tsx"
+        },
+        {
+          "file": "src/management/navigation/managementRouteManifest.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/management/navigation/managementRouteManifest.ts"
+        },
+        {
+          "file": "src/routes/agora.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/routes/agora.tsx"
+        },
+        {
+          "file": "vite.config.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/vite.config.ts"
+        },
+        {
+          "file": "src/lib/stateMachines/index.ts",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/lib/stateMachines/index.ts"
+        },
+        {
+          "file": "src/management/pages/EvolutionDetail.tsx",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/src/management/pages/EvolutionDetail.tsx"
+        },
+        {
+          "file": "docs/deployment/evidence/ACG-FE-LEGACY-DRAIN-20260828/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/ACG-FE-LEGACY-DRAIN-20260828/evidence.json"
+        },
+        {
+          "file": "docs/deployment/evidence/PFG-FE-CONSOLIDATE-20260820/evidence.json",
+          "url": "https://github.com/ajoe734/execute-plans/blob/ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b/docs/deployment/evidence/PFG-FE-CONSOLIDATE-20260820/evidence.json"
+        }
+      ],
+      "non_goals": [
+        "不順手實作新功能；不宣稱已合併或部署。",
+        "不整批刪除 v3/v4、mock/test scaffolding、歷史 release；保留有具體 active/config/acceptance 消費者者。"
+      ],
+      "repository": "ajoe734/execute-plans",
+      "catalog_status": "SOURCE_COMPLETE_PENDING_REVIEW_MERGE",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L01",
+      "title": "修正 Persona Day 的最近應執行窗口，保留 state verdict 的真實結果",
+      "priority": "P0",
+      "owner_chain": [
+        "RC2 WP2.1 Persona loop / 77b586b6",
+        "RC1 acceptance probes / f4c32790"
+      ],
+      "files": [
+        "acceptance/persona_day.py::cycle_day/cycle_due_at/evaluate_persona_day",
+        "acceptance/test_persona_day.py",
+        ".github/workflows/persona-day-acceptance.yml",
+        "scripts/dev_acceptance_stage.py::state"
+      ],
+      "problem": "cycle_day 只以 UTC 10:45 在 today/yesterday 間切換，實際 owner cron 為工作日 10:00Z；週末和週一早晨會選到沒有排程的週日。state-probes job 以 exit 0 保證上傳，其 success 不代表 JSON verdict 通過。",
+      "current_state": "基準 3c3b4ba5 仍保留此日期選擇；12/14 前報的週日紅燈不是產品執行錯誤證據。",
+      "canonical_flow": "沿用 owner 排程定義選定最近已過 settling window 的應執行日 → 讀取該日自然 cycle／packet → 判斷前置條件與結果 → 上傳原始 persona-day 與 state verdict；不新增另一個 cron 或日曆服務。",
+      "work_steps": [
+        "將 owner 的實際 weekday/時區/settling-window 規則收斂為 probe 使用的共同判定；週末向前找最近應執行窗口，不自行套用股票交易日取代 Persona 排程。",
+        "為 scheduled 與 manual 兩種入口保存 selected_cycle_day、due_at、observed_at、served BE/FE 身分與判定理由。",
+        "保持應執行卻未消費 cron packet 的真正 failure；保留 pending 與 skipped，不把它們轉成 passed。",
+        "在既有 workflow summary 明示 artifact 的 passed/failed/skipped 數及來源版本；report upload success 與業務 verdict 分開顯示。",
+        "在下一個正常窗口按三人格逐項取得 cycle、tool/child、decision、writeback 收據。"
+      ],
+      "dependencies": [],
+      "acceptance": [
+        "週五窗口前後、週六、週日、週一 10:44Z/10:45Z 邊界都選到正確的應執行日；以 2026-12-13/14 回放消除誤判。",
+        "工作日缺真正 cron packet 仍失敗；部署延遲但尚未過 settling window 不提早誤判。",
+        "同一批 artifact 可清楚對照 served pair、三人格結果與原始 state verdict；上傳 job 綠燈不能改寫 failed JSON。"
+      ],
+      "retirement": [
+        "不保留另一套 today/yesterday 硬編碼路徑；trading_day 相容名稱若仍有 caller，遷移 caller 後才能移除。"
+      ],
+      "budget": {
+        "cadence": "沿用 persona-day weekday 11:30Z 排程；新增排程 0",
+        "cap": "沿用 persona-day job 10 分鐘、state-probes job 60 分鐘與現有查詢界限",
+        "cleanup": "沿用 Actions artifact retention-days=30；不新增 hosted writer"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/persona_day.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/.github/workflows/persona-day-acceptance.yml",
+        "https://github.com/ajoe734/pantheon/actions/runs/49186538030"
+      ],
+      "non_goals": [
+        "不為消除紅燈額外觸發 cycle、會議或交易",
+        "不把整個 state suite 加回 dev 部署的阻塞或 rollback gate"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L02",
+      "title": "將帳本／績效／風險 consumer 統一到 runtime ledger 發布的事實",
+      "priority": "P0",
+      "owner_chain": [
+        "RC4 WP4.4 / 67fbd7af",
+        "PAPER-PERF-REALIZED-FROM-LEDGER-20261212",
+        "PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213",
+        "Agora performance/interaction owner"
+      ],
+      "files": [
+        "services/telemetry/runtime_summary.py::_book_view/_rebuild_positions",
+        "services/control-plane/bff/management_read_models/trading_performance.py::_extract_fill_ledger_realized_pnl",
+        "services/telemetry/pool_risk_snapshot.py",
+        "services/control-plane/bff/agora/interaction/provider.py",
+        "services/control-plane/bff/agora/performance/service.py",
+        "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+        "acceptance/probes/paper-ledger-published-positions"
+      ],
+      "problem": "runtime ledger 已發布並被部分 consumer 使用，但 trading_performance 仍保留 _cost_by_symbol fallback、pool_risk_snapshot 仍讀 _positions_by_symbol，三個 Agora consumer 仍讀沒有一致 writer 的 summary-level realized_pnl。",
+      "current_state": "3b-1 已 merged；前輪 hosted 四帳戶/三人格風險子範圍 accepted。既有成功範圍應保留；剩餘 consumer 遷移尚未完成。",
+      "canonical_flow": "PaperRuntime 持久帳本 → 發布 account_facts/position_facts → telemetry 保存版本化 projection → Management/Agora/risk 讀同一事實及 unavailable/refusal；UI 與 risk 不重新算成交帳本。",
+      "work_steps": [
+        "列出每個 consumer 使用的現金、淨 realized PnL、成本、margin、持倉、幣別、成交數、binding lineage 欄位及唯一 owner，對到 ledger facts 版本。",
+        "將三個 Agora reader 改讀同一個 ledger-backed read model；不要新增第二份帳本 store 或每頁各自計算 PnL。",
+        "處理 trading_performance 與 pool_risk_snapshot 的舊 fallback：有帳本讀帳本；帳本拒絕/缺失時傳遞可解釋的 unavailable，不產生假 0 或假 flat。",
+        "保留 Portfolio/Performance/Capital 等現有合約欄位並補 source、as_of、revision 的一致性；若需合約變更沿既有 schema owner 更新。",
+        "擴充既有 published-positions probe 的 consumer 對照，確認現有四帳戶結果不變。"
+      ],
+      "dependencies": [
+        "PAPER-RUNTIME-PRE-EX-MARK-ADJUST-20261212 與 3b-1 的 margin/currency/lineage 事實必須在使用版本可讀；不得重新建立同名 writer"
+      ],
+      "acceptance": [
+        "Management 與 Agora 的相同帳戶/版本 cash、net realized PnL、currency、fills 與 persisted ledger 一致，差異清單為空。",
+        "跨 binding 的帳戶事實保留，binding 專屬風險/健康/quote 不誤沿用。",
+        "無帳本、帳本 refused、stale revision、缺 margin/currency、未知 lineage 都回明確不可用，不回 0 當成功。",
+        "消費端全樹搜尋不再依賴指定舊 internal maps；真正非 Paper 的不同責任要明確保留並標出使用者。"
+      ],
+      "retirement": [
+        "退場 summary-level realized_pnl 的無 writer 讀取，以及遷移後無 caller 的 _cost_by_symbol/_positions_by_symbol consumer 分支",
+        "runtime_summary 的重算本體待 L04，不在此工作提前刪除"
+      ],
+      "budget": {
+        "cadence": "新增排程 0；沿用現有 owner facts 發布頻率",
+        "cap": "沿用現有 read-model/ledger payload cap；同一 request 的同帳戶讀取共用，不新增逐持倉 owner RPC",
+        "cleanup": "不新增持久 store；移除 fallback 後更新相應 reader/storage manifest 說明"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/control-plane/bff/management_read_models/trading_performance.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/telemetry/pool_risk_snapshot.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md",
+        "https://github.com/ajoe734/pantheon/pull/8876"
+      ],
+      "non_goals": [
+        "不改交易門檻、持倉、現金或績效定義",
+        "不重做已 accepted 的 ledger publisher"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L03",
+      "title": "補齊同 revision 舊帳本事件與新 refusal 的排序保護",
+      "priority": "P0",
+      "owner_chain": [
+        "PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213",
+        "RC4 WP4.4 telemetry ledger projection"
+      ],
+      "files": [
+        "services/telemetry/runtime_summary.py::_store_ledger_book/_book_supersedes/_book_view",
+        "services/telemetry/test_runtime_summary_ledger_book.py",
+        "services/telemetry/test_runtime_summary_facts_without_recompute.py",
+        "acceptance/probes/paper-ledger-published-positions"
+      ],
+      "problem": "_store_ledger_book 只拒絕較低 revision；同 revision 的較舊 event 仍可覆寫，且成功 facts 會把 refusal 清為 None。需以正式事件/版本規則明確處理重放與亂序，避免較新不可用狀態被舊事件清除。",
+      "current_state": "3c3b4ba5 原始碼仍是此判定；本項是已列殘留的排序缺口，並非聲稱今天 hosted 已發生新錯帳。",
+      "canonical_flow": "同一 paper account 的 ledger revision＋可信 event ordering 決定 projection 接受/忽略/拒絕；保留最新有效帳本與最新有因果意義的 refusal。",
+      "work_steps": [
+        "在現有 owner 規則內定義 lower/same/higher book revision、重放、同 revision 不同 payload、ledger_revision=null 的 refusal 與成功 book event 的優先序；整數 revision 被 _facts_kind 判為 book，不能以 R=10 refusal 假造測例。",
+        "以既有 event_time/事件身分及帳戶 lineage 實作單一比較入口；不以到達順序決定業務新舊。",
+        "相同已接受事件保持冪等；舊成功事件不能清除較新 refusal；新成功事實是否清除 refusal 須有可驗證排序。",
+        "補 readback reason 與原始事件引用，讓 consumer 能區分資料缺失與被舊事件覆寫。"
+      ],
+      "dependencies": [],
+      "acceptance": [
+        "先保存 R=10 book，再收到 ledger_revision=null 的較新 refusal，最後重放 R=10 舊成功 book；最後仍保留較新 refusal。",
+        "R=9 遲到不覆寫 R=10；R=11 正式後繼 book 依 owner 規則恢復；同一 event 重試不改結果。",
+        "跨帳戶/未知 binding lineage 不互相覆寫；重啟重放仍得到相同 projection。",
+        "同一account lineage跨summary/跨binding的舊book與新refusal排序，須同時覆蓋_store_ledger_book及_book_supersedes讀回路徑；不得只測單一寫入入口。"
+      ],
+      "retirement": [
+        "收斂為一個排序判定入口，刪除不再使用的到達順序覆寫分支；不要另外建立 shadow ledger"
+      ],
+      "budget": {
+        "cadence": "現有事件流；新增 job 0",
+        "cap": "沿用一帳戶一個最新 projection；不得保存無限事件副本",
+        "cleanup": "不新增 retention writer；若新增 bounded metadata，隨該 projection 更新"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/telemetry/runtime_summary.py"
+      ],
+      "non_goals": [
+        "不重播 hosted 寫入作為本地測試",
+        "不將來源 timestamp 當作未驗證的新授權身分"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L04",
+      "title": "完成 WP4.4 step 3b-2：刪除 telemetry 的第二套帳本重算",
+      "priority": "P1",
+      "owner_chain": [
+        "RC4 WP4.4 step 3b-2 / 67fbd7af",
+        "PAPER-FACTS-WITHOUT-RECOMPUTE-R2-20261213",
+        "Persona/Paper ledger owner 77b586b6"
+      ],
+      "files": [
+        "services/telemetry/runtime_summary.py::_recompute_book_with_corporate_actions/_apply_single_corporate_action_to_book/_fold_symbol_cost/_rebuild_positions/backfill_open_position_costs",
+        "services/telemetry/main.py::_build_service",
+        "services/telemetry/pool_risk_snapshot.py",
+        "services/control-plane/bff/management_read_models/trading_performance.py",
+        "docs/operations/storage-manifest.json",
+        "acceptance/probes/paper-ledger-published-positions"
+      ],
+      "problem": "重算不是目前的 dead code：fill、企業行為、settlement 及 startup 仍呼叫它；直接刪除會使尚未遷移的 consumer 失去資料。必須完成遷移後整組退場，避免永久維護兩本帳。",
+      "current_state": "Step 1/2/3a 已有 hosted acceptance，3b-1 merged 且有部分事實驗收；3b-2 尚未完成。",
+      "canonical_flow": "持久 runtime ledger 是唯一資產帳本；telemetry 保留事件、路由、身份、標記及 read projection，帳本缺失時明確 unavailable。",
+      "work_steps": [
+        "先產生刪除清單：函式、_book_fill_log/_corporate_action_log/_futures_settlement_log 等專供重算狀態、startup backfill、測試與殘留 caller。",
+        "確認 L02 consumer 遷移與 3b-1 所需 cash/margin/currency/lineage/counter/fill identity 均有現行版本證據。",
+        "移除重算與 startup 重建入口、相應舊狀態及 telemetry 的第二套 mark adjustment；未持有 owner book 的 summary 明確 unavailable。",
+        "保留交易事件/episode/correlation/valuation/風險等仍有正式 consumer 的功能；不得以檔案很大為由整檔刪除。",
+        "把只覆蓋舊重算的測試轉成 owner book/replay/refusal 測試，保留已驗證的金融與資料語意案例；舊證據留歷史檔。",
+        "在同一組帳戶上比較刪除前後讀回，取得 hosted probe，再更新 register 的 step 3b-2 狀態。"
+      ],
+      "dependencies": [
+        "L02 consumer 遷移是實際刪除前置條件",
+        "L03 的事件排序規則可先獨立完成；若刪除同觸 _store_ledger_book，先整合避免雙方覆寫",
+        "3b-0/3b-1 的正式 margin/currency/lineage 供應須可用；未完成的只影響相應刪除，不阻塞其他獨立工作"
+      ],
+      "acceptance": [
+        "全樹無 production caller 指向退場的重算 helper/startup backfill。",
+        "四帳戶與自然 replacement 前後，現金/持倉/淨 PnL/成本/margin/幣別/成交數/lineage 不變；不得用全部 flat 樣本代替 open position 案例。",
+        "缺 owner book、來源拒絕、重啟、重複/遲到事件都保持 typed unavailable 或冪等正確值，沒有重算 fallback。",
+        "企業行為數量與 futures settlement 的 owner 事實能重放；不存在的自然樣本列 pending，不偽造 accepted。"
+      ],
+      "retirement": [
+        "刪除第二套帳本計算與其專用狀態/啟動呼叫/不再使用的 imports",
+        "保留 persisted runtime ledger、事件追跡、member virtual attribution（不同責任，並非同一現金帳本）"
+      ],
+      "budget": {
+        "cadence": "新 job 0；刪除 startup 重算",
+        "cap": "現有 ledger projection cap；舊狀態若需清理則分頁有界，不掃全庫重算",
+        "cleanup": "在既有 writer/reclaim 流程移除已退場欄位並更新 storage manifest，明列前後狀態大小/啟動CPU差異"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/telemetry/runtime_summary.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/telemetry/main.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md",
+        "https://github.com/ajoe734/pantheon/pull/8876"
+      ],
+      "non_goals": [
+        "不刪仍在使用的 member virtual book 歸因與正式 ledger",
+        "不新建第三本暫存帳或新恢復服務"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L05",
+      "title": "完成自然 binding 更換的帳本連續性收證與 owner handback",
+      "priority": "P1",
+      "owner_chain": [
+        "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+        "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202-DEV",
+        "RC2 Persona/Paper loop"
+      ],
+      "files": [
+        "acceptance/probes/paper-ledger-carry-across-bindings",
+        "scripts/test_dev_acceptance_stage.py",
+        "services/execution/lean_runtime/paper_runtime.py",
+        "services/telemetry/runtime_summary.py"
+      ],
+      "problem": "已通過 ledger invariants 不等於一次自然 replacement 前後完整連續性。#8916 仍 open，正在建立 offline before/after audit，不應另寫一個 competing probe。",
+      "current_state": "#8916 open（ec105be1）；既有四帳戶對帳成果保留，parent 自然驗收責任未關閉。",
+      "canonical_flow": "既有 parent 收集完整 bounded replacement 前後事件/帳本 → #8916 既有 audit 驗證 → 原 probe/owner 判定並回填同一責任鏈。",
+      "work_steps": [
+        "先整合 #8916 的現行審查與 input contract，新增觀察回同一 parent。",
+        "收集自然 replacement 前舊 binding 最後 book、後繼 binding 第一個有效 book、帳戶身分/lineage/全部關鍵交易事件與 exact served pair。",
+        "分別比較 account 累積事實保留與 binding 專屬狀態重置；確認沒有雙算成交或丟失現金。",
+        "缺 before/after 或自然 replacement 時保持 pending，將缺的觀察具體列出；不得單靠單張當前 book 關閉。"
+      ],
+      "dependencies": [
+        "#8916 的既有 offline audit 需要按原審查合入；不需要等 Agora Plugin 或全案完成"
+      ],
+      "acceptance": [
+        "至少一個符合原 parent 定義的自然 replacement，前後 account identity、cash、positions、net PnL、fill watermark、lineage 一致且可解釋。",
+        "重複/亂序回件、跳頁、缺 before、未知 predecessor、跨帳戶資料不能通過；頁數/總數與缺漏可核對。",
+        "自然樣本 absent 用 pending；舊 invariants accepted 不被撤銷，也不被擴大成 full continuity。"
+      ],
+      "retirement": [
+        "不新增第二個 before/after checker；合併重複輸入轉換/分類到 #8916 既有入口後再刪無 caller wrapper"
+      ],
+      "budget": {
+        "cadence": "沿用 daily state probe；不新增 scheduler",
+        "cap": "沿用既有分頁、讀取 deadline、stdin input bound；保留完整性計數，不以 LIMIT 截斷後宣稱完整",
+        "cleanup": "沿用 evidence artifact retention；不新增 hosted writer"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/pull/8916",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/paper-ledger-carry-across-bindings"
+      ],
+      "non_goals": [
+        "不手動製造 replacement 或資金異動作為自然證據",
+        "不取代原 parent hosted collector"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L06",
+      "title": "完成 Paper 研究歷史門檻、實際 submission 與風險旅程驗收",
+      "priority": "P1",
+      "owner_chain": [
+        "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+        "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV",
+        "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121-DEV-2",
+        "PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130",
+        "PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130-DEV"
+      ],
+      "files": [
+        "services/execution/lean_runtime/paper_signal_producer.py",
+        "services/control-plane/governance/paper_deployment_plan.py",
+        "acceptance/probes/paper-risk-journey",
+        "acceptance/paper_risk_journey_day.py",
+        "acceptance/probes/paper-pool-drawdown-ladder"
+      ],
+      "problem": "#8917/#8920 已處理一根K棒策略與較長歷史需求的 policy 邊界，但其 hosted producer/readback 與自然 risk journey 仍屬 parent；#8924 的完整 submission history/first BUY audit 仍 open。",
+      "current_state": "兩份歷史需求修正 merged，未將其本機測試自動算成 hosted accepted；#8924 open。",
+      "canonical_flow": "已驗證 artifact → Registry strategy minimum → 同一 deployment policy → Source snapshot → paper producer → order/拒絕 → telemetry trade journey → 原 risk acceptance。",
+      "work_steps": [
+        "先核對部署已含 #8917/#8920，再在原 parent 收 producer/deployment readback，不重寫已修的 minimum 校驗。",
+        "對 omitted minimum、明確更嚴 policy、one-close factor、120-close momentum、portfolio max requirement 分別收正反例；保留原策略窗口。",
+        "沿 #8924 的 existing audit 收齊 scoped submission telemetry 全部分頁，判斷低於/達到目標暴險的拒絕與第一個符合條件 BUY。",
+        "取得 pool health 足夠窗口後重新判 risk journey/ladder，不能把 insufficient history 改成綠燈。",
+        "將 trader-book projection 與 reconciler snapshot-window 的殘留逐項交回原 owner；只有仍有程式缺口才修改原模組。"
+      ],
+      "dependencies": [
+        "正式部署需含 #8917/#8920；#8924 待既有 review",
+        "資料 coverage/策略 history 達標才可判自然正向案例，資料不足先回 source owner"
+      ],
+      "acceptance": [
+        "策略需要120根時，1根歷史的create/validate/producer同樣拒絕；min=1正式策略能依原policy執行；預設2和更嚴policy仍維持。",
+        "完整 telemetry 頁數/總數可核對，低於目標且有整股空間不被錯判 at-target；真正 at-target 維持 no_trade/no_order/not_submitted 且零成交，只有風險違規才是 risk rejection。",
+        "有實際 risk evaluation、decision、submission/order/readback 的同一 journey；缺 natural observation 給 pending。"
+      ],
+      "retirement": [
+        "三入口 minimum 判定收斂到已建立的 Registry/Deployment 規則，不另加一組手寫策略長度表",
+        "不刪真實風險拒絕或缺資料 gate 來製造可交易樣本"
+      ],
+      "budget": {
+        "cadence": "沿用自然 producer 與既有 daily probes",
+        "cap": "維持原讀取分頁/timeout與策略窗口；無新輪詢",
+        "cleanup": "沿用 telemetry/evidence retention，不增加無限 submission副本"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/pull/8917",
+        "https://github.com/ajoe734/pantheon/pull/8920",
+        "https://github.com/ajoe734/pantheon/pull/8924"
+      ],
+      "non_goals": [
+        "不降低研究或風險門檻",
+        "不新增交易、變更 binding 或啟用實盤以完成證據"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L07",
+      "title": "完成 retirement／operator pause 的正式版本回放與自然驗收",
+      "priority": "P1",
+      "owner_chain": [
+        "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+        "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130"
+      ],
+      "files": [
+        "services/execution/lean_runtime/paper_signal_producer.py::retirement_acceptance_report",
+        "services/trade_journey/hosted_lifecycle_probe.py::AsyncpgTelemetrySource.snapshot_signals",
+        "acceptance/probes/paper-parked-operator-pause",
+        "services/execution/lean_runtime/test_parked_pause_history_probe.py",
+        "services/execution/lean_runtime/test_retirement_release_history.py"
+      ],
+      "problem": "#8921 已把 retirement 改為一次 signal-scoped history read，#8923 已修 pre-R2 supersession 判定次序；兩份都是本機/離線範圍，原 parent 的 hosted/natural validation 仍需完成。",
+      "current_state": "#8921/#8923 merged；不把已刪的 read-from-zero path 或修過的 predicate 再派一次。",
+      "canonical_flow": "原 producer 保存 release/retirement facts → 一次 scoped history reader → 單一 legacy boundary predicate → 原 acceptance probe 記錄結果。",
+      "work_steps": [
+        "核對第一個含修正的 served backend，以原失敗 artifact（僅必要脫敏欄位或例外類型）重驗。",
+        "確認 supersession 依 old-writer envelope、R2 field version、retired source與immediate successor判讀，不能依最新後代狀態誤判舊事件。",
+        "比較自然 retirement 後所有相關 signal/submission/fill 的無交易證據；完整 signal集合一次讀，不回到全表read-from-zero。",
+        "將沒有自然樣本/缺某筆歷史區段的情況明列 pending，回填原parent。"
+      ],
+      "dependencies": [
+        "新 served backend 需含 #8921/#8923；不新增額外自然事件刺激"
+      ],
+      "acceptance": [
+        "原 Dec2 counterexample 與 Nov18 expiry 在 Dec8 market pause 後仍判對；缺完整 supersession 證據仍失敗。",
+        "retired release 的 scoped signal集合完整，無偷偷遺漏後續 order/fill；讀取次數與資料量可核對。",
+        "本機 replay、merged、deployed、hosted accepted 分層回填，不混用。"
+      ],
+      "retirement": [
+        "維持已刪除的 read-from-zero retirement path，不恢復",
+        "legacy predicate 只保留一個；歷史 release 證據需保留以判真正舊資料"
+      ],
+      "budget": {
+        "cadence": "既有 read-only state probe；新 job 0",
+        "cap": "signal-scoped batch + 現有分頁/timeout，不全掃 telemetry",
+        "cleanup": "沿用原 telemetry/evidence retention"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/pull/8921",
+        "https://github.com/ajoe734/pantheon/pull/8923",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/paper-parked-operator-pause"
+      ],
+      "non_goals": [
+        "不刪合法歷史資料或 pre-R2 compatibility 來讓驗收變綠",
+        "不重寫 producer 交易政策"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L08",
+      "title": "完成一般 Memory AC1 的三身分隔離讀回收證",
+      "priority": "P1",
+      "owner_chain": [
+        "MEMORY-WRITEBACK-WIRING-20261112",
+        "RC2 memory acceptance / f4c32790"
+      ],
+      "files": [
+        "acceptance/memory_writeback_readback.py",
+        "acceptance/test_memory_writeback_readback.py",
+        "services/persona/learning_feedback_bridge.py",
+        "services/memory/MEMORY_LAYER_DESIGN_NOTE.md"
+      ],
+      "problem": "#8905 已新增 collector-batch verifier，#8907 已完成一組歷史postmortem歸屬修復；完整 operator/committee/cross-persona AC1尚未被這一組修復替代。",
+      "current_state": "歷史修復 accepted 子範圍保留；AC1 verifier存在，完整自然來源與隔離collector batch待收證。",
+      "canonical_flow": "自然事件經既有 writeback owner → 持久 Memory → 原trusted collector以三個已驗證caller取得觀察 → stdin verifier → 僅保存aggregate verdict。",
+      "work_steps": [
+        "取得同一 batch_id、served SHA、自然source_event_id清單，三個觀察各含經身份系統確認的tenant/actor/role/session/persona。",
+        "以operator讀自己的persona，committee只能讀shared範圍，另一persona/session的反例要能證明拒絕或不洩漏。",
+        "將原始Memory response的必要結構交給既有verifier；不以query params自證caller身份。",
+        "只持久保存aggregate verdict與事件/版本引用，不發布私有內容、headers或credentials。",
+        "注意 GET /api/memory/retrieve 會 mark_reused，收集由原owner控制；不要在本地verifier重發請求或加週期性replay。"
+      ],
+      "dependencies": [
+        "原Memory collector具備合法三身分context及自然事件；P3工具學習可獨立推進，不是AC1讀回的前置"
+      ],
+      "acceptance": [
+        "自己的自然Memory可讀；committee只能看persona_and_committee，不含persona_private；cross_persona無私有命中。",
+        "missing identity/version/batch為pending或failed依既有verifier；跨tenant、偽裝caller、version mismatch、重複entry都不能通過。",
+        "#8907修復pair兩次retry冪等結果保留；不要重開已修歷史pair為新任務。"
+      ],
+      "retirement": [
+        "不新增第二套Memory讀回probe或新記憶store",
+        "只退場collector中無caller/重複私有payload留存的轉換層，需逐項證明"
+      ],
+      "budget": {
+        "cadence": "一次受控collector batch；新增schedule 0",
+        "cap": "既有MAX_BYTES=2MiB、每觀察hits<=100；原檢索counter副作用由owner收集紀錄",
+        "cleanup": "僅aggregate verdict可保留，原敏感batch不進repo/artifact"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/memory_writeback_readback.py",
+        "https://github.com/ajoe734/pantheon/pull/8905",
+        "https://github.com/ajoe734/pantheon/pull/8907"
+      ],
+      "non_goals": [
+        "不把一般Memory通過當P3工具經驗已接通",
+        "不再次修改已修復的歷史pair"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L09",
+      "title": "收斂市場更新的租約續跑與來源完整度判讀",
+      "priority": "P0",
+      "owner_chain": [
+        "RC1 WP1.6 step 8 / d10d818c",
+        "Market data/source storage owner cb4f6795",
+        "Release/hosted operations owner 4d1476a3"
+      ],
+      "files": [
+        ".github/workflows/dev-tw-market-refresh.yml",
+        ".github/workflows/dev-finmind-broker-backfill.yml",
+        "scripts/tw_refresh_outcome_summary.py",
+        "scripts/deploy_nonprod_vm.sh",
+        "scripts/run_with_dev_environment_lease.sh",
+        "deploy/dev-host/README.md",
+        "deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.timer",
+        "deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.service"
+      ],
+      "problem": "workflow success、already_fresh、partial和租約未取得是不同結果；前輪snapshot有daily stale、broker partial和後續exit75，必須先查最新run而不能照舊日期當今天故障。資料更新仍透過大型deploy script的refresh-only入口。",
+      "current_state": "目前正式兩個workflow共用lease/controller與refresh-only；不能直接刪除其中入口，亦不需新開平行scheduler。",
+      "canonical_flow": "原workflow選來源/窗口 → 共用dev environment lease → 同一source owner/refresh runner → per-source coverage/freshness/outcome → steady restore → 原artifact/summary；修正回既有owner。 現行source另定義weekday 11:30Z/13:30Z（台北19:30/21:30）的dedicated broker systemd dispatch，帶broker_window=true進同一dev-tw-market-refresh workflow；不是manual backfill或第二connector。",
+      "work_steps": [
+        "先讀最新完成run與原始artifact，對每個來源保存session/as_of、target/observed/missing、deadline、freshness及not_run原因；已恢復項只補證據。",
+        "完整核對來源dispatch：一般refresh與既有pre-open timer、GitHub schedule/manual，以及deploy/dev-host/systemd的兩個dedicated broker window。核對實際安裝狀態與run來源；Persistent=false禁止錯過窗口後補發。它們進同一workflow/connector/lease，不依名稱另造scheduler。",
+        "分開表示 lease未取得、來源尚未發布、已新鮮、部分完成、真正失敗；禁止把 skipped 或exit75當已更新。",
+        "核對租約釋放後既有下一窗口是否成功續跑及截止，若bounded retry有缺口修在原入口，保留holder/run identity及TTL，不繞過互斥。",
+        "針對broker partial按既有receipt補缺，不重抓已完成分片；manual backfill與scheduled profile沿同一connector/receipt規則。",
+        "refresh實作搬移與舊入口刪除只由L12的原WP1.6 step8 owner執行；L09提供來源/租約契約並驗收遷移前後的freshness、partial補齊與lease續跑，不另派第二份extract/cleanup工作。當前資料收證可獨立進行，不等L12全項accepted。"
+      ],
+      "dependencies": [
+        "目前資料完整度收證可獨立執行；refresh入口拆分依既有WP1.6 step8 owner協調，不阻塞前面已可做的修復"
+      ],
+      "acceptance": [
+        "租約被部署持有時無刷新寫入且結果是not_run；釋放後正常窗口恢復，不產生雙writer或重複receipt。",
+        "TW daily、1m、broker、月營收、財報、估值、產業分類各自session與coverage可核對；尚未到發布時間不誤判late。",
+        "過deadline仍partial時明確failed/pending與missing集合，不能只因workflow或connector某步success宣告fresh。",
+        "新版獨立refresh入口在實際job checkout layout執行；舊--refresh-only入口/嵌入實作只有在caller歸零後退場。",
+        "兩個dedicated broker dispatch帶broker_window=true且只進同一lease/connector；missed timer因Persistent=false不晚補發；lease wait受admission/quiet cutoff約束，第二窗口由durable cursor續跑。逐一核對source設定與實際安裝/run，不把source存在寫成hosted已驗收。"
+      ],
+      "retirement": [
+        "WP1.6 step8完成後刪deploy script中的refresh-only實作及舊caller，不保留第二份scheduler",
+        "backfill入口若與scheduled同責任則委派同一runner；真正不同期間的操作可保留薄wrapper"
+      ],
+      "budget": {
+        "cadence": "沿用weekday07:00/08:00/10:30/12:30Z既有schedule與手動backfill",
+        "cap": "保留現有shared lease、connector資源上限/窗口/deadline；新重試必須列最大次數與總時限",
+        "cleanup": "receipt/cursor沿既有source retention；不得新增無界retry隊列或中間資料副本",
+        "dedicated_broker_windows": "沿deploy/dev-host/README現行source：Mon..Fri 11:30Z/13:30Z，Persistent=false；pre-lease coverage short-circuit；3900s admission內最多3600s lease wait且受quiet cutoff限制；2400s collect/2820s profile/48min step+600s restore。每weekday最多4次source-ingest recreate、116 controller-pause minutes；FinMind broker<2400 requests/hour並遵守共用6000/hour account cap。部署與量測由原owner核對，未在本輪hosted驗證。"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/.github/workflows/dev-tw-market-refresh.yml",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/.github/workflows/dev-finmind-broker-backfill.yml",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/tw_refresh_outcome_summary.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/deploy/dev-host/README.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.timer",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.service"
+      ],
+      "non_goals": [
+        "不強制搶/清除部署租約",
+        "不建立第二台collector或平行資料庫來掩蓋接線問題"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L10",
+      "title": "完成 source-ingest mount 容量與 intraday provider 的正式驗收",
+      "priority": "P1",
+      "owner_chain": [
+        "INTRADAY-KBAR-CONNECTOR-20261111",
+        "INTRADAY-KBAR-CONNECTOR-20261111-DEV",
+        "RC3 storage owner / f4c32790",
+        "Market data owner cb4f6795"
+      ],
+      "files": [
+        "scripts/measure_hosted_storage.py",
+        ".github/workflows/dev-storage-budget.yml",
+        "docs/operations/storage-manifest.json",
+        "services/source_ingestion/connectors",
+        "scripts/deploy_nonprod_vm.sh"
+      ],
+      "problem": "#8919 已使storage report在容器內量測各/data mount，避免以host df代替source-ingest可用空間；parent仍要收實際mount>=20GiB與provider驗收，不能只用新測量器merged關閉。",
+      "current_state": "#8919 merged，PR明示未在hosted跑；容量恢復與provider結果仍屬原parent。",
+      "canonical_flow": "既有storage report讀真正source mount identity/free bytes → 原source guard → bounded intraday connector → official normalized store → provider acceptance。",
+      "work_steps": [
+        "在含#8919版本的既有daily storage run取得容器mount來源、filesystem identity與free bytes。",
+        "若unknown或低於20GiB，回既有storage owner處理，留下前後測量；不得改小floor或用另一filesystem的空間補數字。",
+        "在已到發布窗口且容量條件成立時沿原1m connector收provider結果，核對scope、時段、coverage、去重與receipt。",
+        "回填新測量器deployed/accepted與parent provider驗收兩個狀態。"
+      ],
+      "dependencies": [
+        "#8919需要被正式測量job使用；容量不足的provider case先回原storage owner，不與其他source全面串行綁死"
+      ],
+      "acceptance": [
+        "host df充足但/data/source-ingest不足的負例會報source_disk_below_floor；無法讀取則source_capacity_unknown。",
+        "實際source mount通過20GiB floor，provider回件能證明目標交易時段的1m資料，而非pre-publish skip。",
+        "新增量、實測memory.peak、cleanup及剩餘空間都可對照既有manifest。"
+      ],
+      "retirement": [
+        "不保留host df作source容量的替代判定；host指標可保留作host指標",
+        "不刪仍有正式caller的bounded refresh/steady-restore路徑"
+      ],
+      "budget": {
+        "cadence": "原daily storage report；新schedule 0",
+        "cap": "維持20GiB source floor與現有connector cgroup限制，依memory.peak驗證",
+        "cleanup": "沿原source/receipt retention與storage manifest；不另建資料鏡像"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/pull/8919",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/measure_hosted_storage.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/storage-manifest.json"
+      ],
+      "non_goals": [
+        "不在本次清理直接變更host容量/刪資料",
+        "不把單一容器memory樣本當整台VM容量證明"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L11",
+      "title": "完成 telemetry 14天 retention 的 hosted 24h 驗收與既有 backlog 清理",
+      "priority": "P1",
+      "owner_chain": [
+        "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202",
+        "RC3 WP3.2 / f4c32790"
+      ],
+      "files": [
+        "services/telemetry/heartbeat_retention.py",
+        "scripts/verify_telemetry_14d_keep_set.py",
+        "scripts/telemetry_heartbeat_reclaim.py",
+        "scripts/measure_hosted_storage.py",
+        "docs/operations/storage-manifest.json"
+      ],
+      "problem": "#8913 的compact anchor index在56,100-row fixture已降至21,643,264 bytes，但parent AC10要求的是hosted 24小時無14d statement timeout且prunable backlog歸零。lifecycle backlog=0不是這個指標。",
+      "current_state": "compact index程式merged；保留原fixture成功成果，hosted relation/index大小與整個24h window需由parent判定。",
+      "canonical_flow": "原HeartbeatRetentionJob與共享keep-set resolver → bounded candidate page/prune → 原stats → parent read-only measurements；reclaim/rebuild重用同resolver。",
+      "work_steps": [
+        "先核對served含compact-index版本，讀telemetry_events與anchor heap/index實際大小、keep-set state及prunable backlog。",
+        "連續24h按原job stats記錄14d phase取消/timeout、batch數、刪除數、sync/rebuild進度與保留集合正確性。",
+        "以獨立reference verifier對同一資料版本比較keep IDs，測索引bucket碰撞、rebuild中斷/恢復與並行writer。",
+        "沿現有reclaim入口處理積欠；只有取得授權的原owner執行資料清理，audit本身維持只讀。",
+        "關閉parent時同時附程式版本、前後容量與完整窗口，不以本機fixture或health綠燈替代。"
+      ],
+      "dependencies": [
+        "正式環境需含#8913及其前置compact-cache修正；無須等待Agora或Persona新增功能"
+      ],
+      "acceptance": [
+        "連續24h無14-day statement-timeout cancel，prunable rows outside keep set=0。",
+        "keep IDs與獨立reference一致；cache失效/重建失敗不啟動錯誤prune；碰撞不改完整identity語意。",
+        "每statement仍在15秒內，每300秒run最多20×5000 rows；實測heap+indexes符合原budget。"
+      ],
+      "retirement": [
+        "移除已失去caller的舊keep-set實作才可退場；reclaim與rebuild仍要共用唯一resolver",
+        "本輪已刪無caller的telemetry.main._get_retention_job；保留正式run_once/startup/shutdown"
+      ],
+      "budget": {
+        "cadence": "原300秒retention job",
+        "cap": "batch 5000、max 20/run、statement_timeout 15000ms、現有anchor儲存預算",
+        "cleanup": "既有14天retain/keep rules與原reclaim；無新增writer或job"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/pull/8913",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/telemetry/heartbeat_retention.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md"
+      ],
+      "non_goals": [
+        "不放寬keep規則、timeout或budget來過關",
+        "不把public lifecycle backlog當retention eligible backlog"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L12",
+      "title": "完成既有部署管線的一責任一入口：candidate重用、正式切換與restore收斂",
+      "priority": "P1",
+      "owner_chain": [
+        "RC1 WP1.6 steps 4b/4c/4d/4e/5/7/8 / d10d818c",
+        "FE-PUSH-GATE-CANDIDATE-ONCE-20261212",
+        "Frontend delivery owner 065c0719",
+        "Release/hosted owner 4d1476a3"
+      ],
+      "files": [
+        ".github/workflows/nonprod-deploy.yml",
+        "scripts/cross_repo_release_controller.py",
+        "scripts/deploy_nonprod_vm.sh",
+        "scripts/compensate_cross_repo_release.sh",
+        "scripts/dev_release_artifact_driver.py",
+        "scripts/dev_acceptance_stage.py",
+        "execute-plans:.github/workflows/pantheon-integration-gate.yml",
+        "execute-plans:.github/workflows/pantheon-dev-fe-deploy.yml"
+      ],
+      "problem": "既有register已確認多個入口重算release identity、FE同SHA重複gate/build與多個restore責任。Step1a/1b/1c/1d與3a已有完成紀錄，不能再派一次相同dead-path刪除。後續4b–4e/5等仍須按既有owner交付。",
+      "current_state": "4a push candidate一次產物已有accepted紀錄；目前保留的refresh-only、--component bff與restore皆有真caller，並非可直接刪的dead code。",
+      "canonical_flow": "FE push產生一次immutable candidate → BE controller採用該artifact並決定唯一pair identity → 部署切換 → 一個exact-baseline restore責任 → 獨立functional acceptance。",
+      "work_steps": [
+        "沿原4b把FE deploy改為接受push artifact並配對controller backend，同時按原writer處理deploy evidence目錄cap。",
+        "4c讓BE controller直接dispatch deploy並跳過unchanged FE；保留exact-version與compatibility檢查。",
+        "4d刪已被替換的gate dispatch/watchdog/ACM重算/advisory pre-switch重複檢查與unreachable steps；4e刪BE側對應ACM重算。",
+        "Step5收斂exact baseline restore的唯一責任，保存baseline的完整expected-service/environment/image身分；競爭的plain restore分支只有在所有caller改接後退場。",
+        "Step7/8沿既有owner完成acceptance與refresh責任分離，既有job的checkout layout要真執行驗證，不只文字比對。 refresh實作搬移、caller切換與舊分支刪除的實作責任只在本項原step8；L09提供資料/lease驗收，不重複修改此責任，亦不互等整項accepted。",
+        "對每個退場入口建立caller→replacement→刪除commit→首次真實job結果，不再讓無caller helper靠單一舊test存活。 caller清單必須包含兩個dedicated broker systemd窗口對dev-tw-market-refresh.yml的dispatch與broker_window=true inputs；L09驗證其業務與lease結果。"
+      ],
+      "dependencies": [
+        "4b→4c→4d→4e按artifact producer/consumer實際依賴整合；原owner已有serial同檔計畫，勿新增競爭task",
+        "restore/refresh清理沿原step owner協調；獨立產品工作不等整條delivery pipeline完成"
+      ],
+      "acceptance": [
+        "同一FE SHA不再被Root重複build/gate，controller與manifest使用同一pair identity；不相容pair在任何hosted改動前停止。",
+        "unchanged FE不重deploy；成功切換與失敗compensation都回到expected services與exact baseline，不能留下created/stopped steady service。",
+        "原dev deployed/not-accepted語意保留：功能驗收失敗不回滾健康stack。",
+        "退場入口無CLI/workflow/config/caller；首次真實workflow執行所期望步驟且沒有刪除路徑。"
+      ],
+      "retirement": [
+        "保留尚有正式caller的--component bff/refresh-only/compensation，按上述遷移條件退場",
+        "本輪只刪read_compose_service與_normalize_open_nightly_issues等完整tracked搜尋無production caller的helper；保留原parse/discover與_split_nightly_issues"
+      ],
+      "budget": {
+        "cadence": "沿用原CI/deploy/acceptance；新增schedule 0",
+        "cap": "artifact與hosted deploy evidence需按原4b記錄N、bytes/run、growth/day並由writer剪裁",
+        "cleanup": "沿現有artifact retention與manifest，不額外鏡像或建立第二個release store"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/.github/workflows/nonprod-deploy.yml",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/cross_repo_release_controller.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/compensate_cross_repo_release.sh"
+      ],
+      "non_goals": [
+        "不重做已accepted的step1/3a",
+        "不移除現用回復路徑或篡改canonical review/protection",
+        "不創第二個dispatcher/部署控制台"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L13",
+      "title": "用實際 workload 建立 Persona 3→5→10→30 的容量與成本驗收",
+      "priority": "P2",
+      "owner_chain": [
+        "RC3 storage/runtime budget owner",
+        "Persona-loop owner 77b586b6",
+        "Market-data owner cb4f6795",
+        "Release/hosted operations owner 4d1476a3"
+      ],
+      "files": [
+        "docs/operations/storage-manifest.json",
+        "scripts/measure_hosted_storage.py",
+        "services/telemetry",
+        "services/persona/persona_cycle_controller.py",
+        "services/research/alpha_replication",
+        "services/source_ingestion"
+      ],
+      "problem": "單一fixture、單個container memory sample或development worker派工成功，不能推導產品可承載30人格。前報的主機空間/容器數也是舊快照。",
+      "current_state": "僅已有部分三人格/單工作負載證據；尚無30人格端到端容量驗收。此為既定擴張目標的後續驗證工作，非P0全域阻塞。",
+      "canonical_flow": "先讀現有三人格實際負載與限制 → 同一正式runtime/tool/source路徑逐級增加受控工作量 → 觀察排隊/延遲/成本/CPU/cgroup memory.peak/寫入/清理 → 決定下一級。",
+      "work_steps": [
+        "盤點現行cycle/tool/research/market/retention各自cadence、峰值、queue age、token/API成本與每天儲存增量。",
+        "為5/10/30階段寫明同時度、資料覆蓋、工具分佈、最長等待、失敗/重試預算與退出條件；由原owner決定既有budget數值。",
+        "優先用同架構可重放工作量與已授權Paper情境量測，避免每個角色新增獨立scheduler/store。",
+        "每級完成後核對writer cap/cleanup仍有效、backlog能恢復、核心三人格不被餓死；未達目標保留未達數據。"
+      ],
+      "dependencies": [
+        "正式三人格日常循環與P3/研究相應路徑可用，才測那些功能的放大；Agora獨立旅程可平行"
+      ],
+      "acceptance": [
+        "每級給出實測吞吐、p95等待、memory.peak含子程序/page cache、CPU、儲存增長、成本與樣本窗口。",
+        "budget超限會限流/排隊且結果可解釋，不用隱藏失敗或降研究品質製造達標。",
+        "容量結論只適用本次workload與版本；30未測不得寫成已支援30。"
+      ],
+      "retirement": [
+        "有實測結果後移除未使用的舊容量假設與重複測量入口；歷史證據保留日期",
+        "不刪runtime限制或storage cap"
+      ],
+      "budget": {
+        "cadence": "一次一級的受控驗證；不得新增永久壓測排程",
+        "cap": "由現有manifest與owner budget設定，先測量再批准下一級；停止時回收測試資源",
+        "cleanup": "原writer cleanup外，受控測試產物按既有artifact retention，列清理責任"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/storage-manifest.json",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/scripts/measure_hosted_storage.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md"
+      ],
+      "non_goals": [
+        "不承諾未量測的30人格容量/交期",
+        "不把開發supervisor容量等同產品Persona容量"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L14",
+      "title": "補齊既有券商路線的能力邊界與下一階段交付條件",
+      "priority": "P2 / 既有路線圖後續，不阻塞Paper收斂",
+      "owner_chain": [
+        "EP5-BROKER-TW-001",
+        "EP5-BROKER-TW-002-RERUN-REAL",
+        "EP5-001-V2",
+        "P2-BROKER-SANDBOX-ORDER-001"
+      ],
+      "files": [
+        "services/execution/lean_runtime/runtime_bootstrap.py",
+        "services/execution/shioaji_adapter.py",
+        "services/broker/sinopac/adapter.py",
+        "services/broker/sinopac/facade.py",
+        "scripts/run_ep5_canary_readiness.py",
+        "scripts/run_broker_sandbox_order_smoke.py",
+        "services/broker/sinopac/README.md"
+      ],
+      "problem": "目前Paper正式運作與歷史broker連線/sandbox收據，不能代替當前自主實盤交付；同名Shioaji adapter其實分別是payload/symbol contract與SDK lifecycle，不能當成重複整包刪掉。",
+      "current_state": "runtime_bootstrap對non-paper角色保留health-only；Sinopac SDK使用simulation=True並拒絕live。這是保留中的能力邊界，不是本次要刪的dead code。",
+      "canonical_flow": "保留共用symbol/intent contract → 唯一對應broker adapter/facade → 現行sandbox/正式能力辨識 → 原EP5驗收與階段交付；每種環境的證據明確分開。",
+      "work_steps": [
+        "整理既有IBKR連線/手動order-cancel與Shioaji sandbox的證據日期/版本，標明本次未驗證的current能力。",
+        "逐項對應runtime role、adapter、credentials來源、order/readback/cancel/reconcile與Memory/telemetry結果，形成原EP5缺項表。",
+        "修正Sinopac README仍使用不存在services/broker/shioaji目錄的執行指令與檔案路徑，統一現行sinopac入口。",
+        "如果原路線圖下一階段確實要求live，將正式activation、order/持久readback/重啟/kill-switch等未完成內容交原owner；不把health-only wrapper包裝成可交易能力。"
+      ],
+      "dependencies": [
+        "依原EP5階段與資本/券商設定條件，不新增P0 Paper全域依賴"
+      ],
+      "acceptance": [
+        "contract builder與SDK adapter的角色、caller及唯一正式入口可核對；活躍normalizer consumers均保留。",
+        "sandbox、手動broker、Paper、自主live四種證據互不混用；operator-live前端設定不被當brokerlive證據。",
+        "README所有現行指令路徑存在；下一階段未完成項有原owner與具體交付條件。"
+      ],
+      "retirement": [
+        "不刪execution.shioaji_adapter（Registry/Research/Paper有normalize_taiwan_symbol caller）",
+        "不刪Sinopac sandbox SDK或health-only的明確拒絕邊界；真正退場的歷史命令由原owner核對後更新文件"
+      ],
+      "budget": {
+        "cadence": "本任務為矩陣/既有收據整理與工作定義，新增job 0",
+        "cap": "不啟用新broker輪詢或訂單writer",
+        "cleanup": "歷史證據保留原日期；任何後續runtime writer由原EP5任務列cadence/cap/cleanup"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/execution/lean_runtime/runtime_bootstrap.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/execution/shioaji_adapter.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/broker/sinopac/adapter.py",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/services/broker/sinopac/README.md",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/ai-task-archive/tasks/EP5-BROKER-TW-001.json"
+      ],
+      "non_goals": [
+        "本次不開啟實盤、不修改交易開關或下單",
+        "不以清理為理由合併不同責任的contract builder與SDK adapter"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    },
+    {
+      "id": "L15",
+      "title": "按原 owner 補齊自然事件與隔離 Persona 的 state 收證",
+      "priority": "P1",
+      "owner_chain": [
+        "MEETING-ACTION-TWO-MEETING-PROOF-20261123",
+        "MEETING-ACTION-PROOF-OWNER-READ-20261130",
+        "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123",
+        "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
+        "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+        "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209"
+      ],
+      "files": [
+        "acceptance/state_probes.json",
+        "acceptance/probes/meeting-action-followthrough",
+        "acceptance/meeting_action_followthrough.py",
+        "acceptance/probes/persona-risk-profile-change",
+        "acceptance/probes/paper-corporate-action-quantity",
+        "acceptance/probes/persona-member-book-official-open",
+        "acceptance/probes/paper-parked-decision-superseded",
+        ".github/workflows/persona-day-acceptance.yml"
+      ],
+      "problem": "2026-12-14 前一報告的 state artifact 曾有六項 skipped；這不是驗收完成，也不能直接當成 12/15 的程式故障。不同 probe 分別缺兩場自然會議、指定隔離 Persona、持有或 parked 標的的企業行為、正式開盤資料或自然 retirement。需要按既有 probe 拆成可交付的收證子項，保留各自 pending 的原因。",
+      "current_state": "六項 skipped 是 2026-12-14 歷史快照，12/15 hosted state verdict 待原 owner 重收。本項盤點的是基準版本的原 probe、owner 與輸入條件，並未取得今天 runtime。已 accepted 的官方 source 三日 intake、舊 ledger/risk 子範圍及已修 predicate 保留。",
+      "canonical_flow": "原 daily state workflow → 現有 probe 與同一份 owner mapping → 經授權的 bounded read-only collector → 原 artifact verdict → 同一 parent 收證與關閉；不新增驗收框架。",
+      "work_steps": [
+        "先讀最新完整 state artifact，逐一記錄 probe id、原 owner、served pair、觀察時間、目前 verdict、缺少的輸入和下一次有意義的自然窗口；只處理仍缺的證據。",
+        "MEETING-ACTION-TWO-MEETING-PROOF：用同 tenant/type/subject 的 M1 與 M2 自然會議、ticket 與 packet 串起承諾、執行、chair adoption、後續 review；另以同租戶無關 viewer 驗證私有 ticket 的 detail/list 拒絕。#8925 的 chaired in-round consultation 證據沿原 scope 整合，不能代替整個兩會議鏈。",
+        "PAPER-PERSONA-RISK-PROFILE-CHANGE：沿既有 operator 指定的最多三個隔離 Paper Persona 輸入 ACCEPTANCE_EXPECTED_PERSONA_IDS，驗證 requested/effective profile、persisted pool intent、approval/policy owner readback 與 reload 一致；沒有指定身分時保留 skipped，不擅自使用三個交易人格做設定變更。",
+        "PAPER-QUANTITY-CORPORATE-ACTION：等自然持有或 parked 標的發生正式企業行為，對照 read-only ledger、official factors、applied IDs、cash、parked conversion/halt 與 telemetry replay；source 已三日 intake 通過不等於此 consumer 已有自然樣本。",
+        "MEMBER-BOOK-OFFICIAL-OPEN：以每個 book 自己的 official watermark、全部 observations/unresolved、filled session 與正式 trade-journey settlement 對照；新 member 尚未被自然 cycle 觀察的真正 pending 保留，缺結構、假 mismatch 或 settlement 不一致仍是 failed。",
+        "paper-parked-decision-superseded 使用既有 chained retirement probe 收自然 publication replacement 的 settled decision；L07 負責已修版本與 pause predicate，兩項證據合回原 owner，避免重造 probe。",
+        "L05 的 binding continuity、L06 的 risk journey 與上述自然收證可平行；每項只在自身輸入齊備時驗收，不把全案串成單一前置 gate。"
+      ],
+      "dependencies": [
+        "兩場自然會議與原 ticket/readback；#8925 僅影響它所補的 chaired in-round 子範圍",
+        "隔離 Paper Persona 由原 operator/owner 指定；本次 audit 不自行建立或修改",
+        "企業行為自然事件與正式 official-open 到達；不是可以用測試 fixture 代替的正式證據",
+        "L05/L06/L07 按原 owner 分別接收對應子項結果"
+      ],
+      "acceptance": [
+        "最新 artifact 的每一個 skipped 都有具體 owner、原因、缺的輸入與可判定的下一窗口，沒有把綠色 upload job 當全部通過。",
+        "兩會議鏈含正式 owner ticket/readback 與無關 viewer 的 404/空 list 負例；只有 M1 或只有 in-round proof 時不報 full accepted。",
+        "profile 的 pending_approval 仍禁止新增或增加風險且允許減風險；跨租戶/不屬於該 pool 的 policy、缺 approval、reload 不一致不能通過。",
+        "企業行為數量與 cash 根據正式 factor 精確對帳、event IDs 不重複套用；沒有自然命中回 77，不拿無事件的空結果當成功。",
+        "official-open 完整比較既有 bound 內的 book、underlying 與 settlement；truncated listing、unknown provenance、missing official summary、錯價或錯 decision 不能通過。",
+        "不存在的新自然樣本保留 pending/skipped；已 accepted 的子範圍不被撤銷，也不被擴大成整條任務完成。"
+      ],
+      "retirement": [
+        "保持 acceptance/state_probes.json 為唯一 release/state 分類名單，沿既有 probe 不另建同名 framework",
+        "僅當 consumer 全遷移且原 owner 確認 historical compatibility 無需保留時才刪舊 reader；舊證據保持日期"
+      ],
+      "budget": {
+        "cadence": "沿用 weekday daily state job；自然收證一次一批，不新增排程或人工事件刺激",
+        "cap": "meeting：96 requests / 240s / 8MiB body；risk-profile transport：24 requests / 180s、最多三 Persona；corporate-action：32MiB input；official-open：最多10 journey pages、500 detail reads；不得放寬上限宣稱完整",
+        "cleanup": "沿 Actions artifact retention-days=30，保存 aggregate verdict 與必要事件引用，不持久保存 credentials 或私有 ticket body"
+      },
+      "source_refs": [
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/state_probes.json",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/meeting-action-followthrough",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/persona-risk-profile-change",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/paper-corporate-action-quantity",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/acceptance/probes/persona-member-book-official-open",
+        "https://github.com/ajoe734/pantheon/blob/3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad/docs/operations/problem-register.md",
+        "https://github.com/ajoe734/pantheon/pull/8925"
+      ],
+      "non_goals": [
+        "不重新實作已 accepted 的 source intake、已 merged 的 retirement/pause 修正",
+        "不人工製造會議、持倉或企業行為來充當自然觀察",
+        "不把 state suite 加回 release rollback gate"
+      ],
+      "repository": "ajoe734/pantheon",
+      "catalog_status": "REMAINING_WORK_SPECIFICATION",
+      "canonical_taskstore_mutated": false,
+      "catalog_authority": "L2 execution input; reuse the existing owner/problem class and canonical task chain"
+    }
+  ]
+}

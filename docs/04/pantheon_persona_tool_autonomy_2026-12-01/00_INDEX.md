@@ -1,5 +1,13 @@
 # Persona 自主研究工具｜開發規格索引
 
+## 2026-12-15 剩餘工作與實際清理
+
+最新 source 盤點與可執行工作請先讀 [交付總索引](../pantheon_delivery_work_packages_2026-12-15/00_README.md) 及 [Persona／Research P01–P10、R01](../pantheon_delivery_work_packages_2026-12-15/01_PERSONA_RESEARCH_TASKS.md)。固定基準為 Pantheon `3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad`；原任務與已 accepted 子範圍保留，未寫入 live TaskStore。
+
+本輪把 P3 producer/startup、Agora platform source、自然引用與補池殘項連回原 owner，並實際刪除經 caller/AST 驗證的無用 helpers。OSS 按各自入口／gate 分項驗收：vectorbt/QuantLib 的既有 Research Authority MCP 與 deferred Gateway 不可混為一談；imitation 正式入口已在 policy-learning，LP-002 僅留 offline smoke。以下 12/02 狀態是歷史基線，不應直接當作今日進度。
+
+## 原規格基線
+
 版本 2.0 · 2026-12-02 · 本文件組基線 `69c00cf5eae7564b4875210ba7c7ae0daf7e10a2`。
 
 **核心修正：Pantheon 已有 OSS 與研究 Adapter；本案只補 Agent-facing 的薄 MCP 整合，不重做行情、統計、回測、定價或 ML/RL 引擎。** 詳見 [README](README.md)。

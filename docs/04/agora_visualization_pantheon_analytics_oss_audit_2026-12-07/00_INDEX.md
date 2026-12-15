@@ -1,5 +1,13 @@
 # Agora Dynamic Visualization & Pantheon Analytics OSS — Design Pack
 
+## 2026-12-15 implementation follow-up
+
+The [delivery work-package index](../pantheon_delivery_work_packages_2026-12-15/00_README.md) and [G01–G04 / F01–F06 specifications](../pantheon_delivery_work_packages_2026-12-15/02_AGORA_FRONTEND_TASKS.md) pin the current remaining work to Pantheon `3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad` and execute-plans `ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b`. They preserve these SA/SD/freeze authorities and existing task chains; they do not create a second dispatcher or claim hosted acceptance.
+
+The follow-up specifies the shared approved-version resolver, formal Plugin graph/ABI admission, Library lifecycle and hosted journeys, bounded index updates, Factor cancellation and data-version boundaries. The [deletion register](../pantheon_delivery_work_packages_2026-12-15/04_ENTRYPOINT_AND_DELETION_REGISTER.md) records actual dead-code removal and the remaining migration-dependent retirements. In particular, the current Library freeze requires revoked/unlisted search rows to be deleted synchronously in the source transaction; any incompatible alternative needs an explicit decision from the original WP8/SD owner before implementation.
+
+## Original design baseline
+
 - Current revision: 2.3 — corrected storage, calculation, contract and task/PR design
 - Date: 2026-12-08
 - Original audit baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`; current correction pins appear in the revision 2.3 section
