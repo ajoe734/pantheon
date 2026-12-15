@@ -158,12 +158,28 @@
       "failed": 0
     },
     {
-      "suite": "services/research/quantlib",
-      "passed": 14,
-      "failed": 25,
-      "errors": 3,
-      "skipped": 1,
-      "note": "QuantLib is not installed locally; the base commit gives the same result, and the Research suite in CI installs it"
+      "suite": "services/execution/lean_runtime",
+      "passed": 1379,
+      "failed": 0,
+      "skipped": 14
+    },
+    {
+      "suite": "services/telemetry",
+      "passed": 857,
+      "failed": 0,
+      "skipped": 3
+    },
+    {
+      "suite": "services/persona, tests/governance/test_quantlib_proof_artifacts.py",
+      "passed": 926,
+      "failed": 0,
+      "skipped": 7
+    },
+    {
+      "suite": "services/research/quantlib with QuantLib 1.43 installed",
+      "passed": 43,
+      "failed": 0,
+      "note": "the base commit gives the same result"
     },
     {
       "check": "scripts/check_product_ownership.py",
@@ -177,11 +193,5 @@
   "not_done": [
     "no hosted run",
     "no deployment"
-  ],
-  "left_to_ci": [
-    "services/execution/lean_runtime",
-    "services/telemetry",
-    "services/persona",
-    "services/research/quantlib with QuantLib installed"
   ]
 }
