@@ -749,13 +749,16 @@ def _lookup(client: GitHubClient, path: str, stage: str) -> dict[str, Any]:
 
 def _complete_page(page: dict[str, Any], key: str) -> list[dict[str, Any]]:
     rows = page.get(key)
-    if (not isinstance(rows, list) or page.get("total_count") != len(rows)
-            or not all(isinstance(row, dict) for row in rows)):
+    if (
+        not isinstance(rows, list)
+        or page.get("total_count") != len(rows)
+        or not all(isinstance(row, dict) for row in rows)
+    ):
         raise PushUnavailable(f"incomplete or malformed {key} page")
     return rows
 
 
-def _check_identity(run: dict[str, Any], repository: str, **fields: Any) -> None:
+def _check_lookup_identity(run: dict[str, Any], repository: str, **fields: Any) -> None:
     for key in ("repository", "head_repository"):
         if key == "head_repository" and run.get(key) is None:
             continue
@@ -767,6 +770,8 @@ def _check_identity(run: dict[str, Any], repository: str, **fields: Any) -> None
         if key == "path":
             actual = str(actual).split("@", 1)[0]
         if actual != expected:
+            if key in ("status", "conclusion"):
+                raise PushUnavailable(f"push run {run['id']} {key} is {actual}, expected {expected}")
             raise PushUnavailable(f"{repository} run {key} mismatch (expected {expected})")
 
 
@@ -774,7 +779,9 @@ def _producer_attempt(client: GitHubClient, run_path: str, latest: int) -> int:
     # Match FE deploy admission. A downstream-only rerun increments run_attempt
     # without rebuilding the candidate. Never skip a failed producer.
     for attempt in range(latest, 0, -1):
-        page = _lookup(client, f"{run_path}/attempts/{attempt}/jobs?per_page=100", f"attempt {attempt} jobs")
+        page = _lookup(
+            client, f"{run_path}/attempts/{attempt}/jobs?per_page=100", f"attempt {attempt} jobs",
+        )
         jobs = [job for job in _complete_page(page, "jobs") if job.get("name") == "integration-gate"]
         if not jobs:
             continue
@@ -793,7 +800,7 @@ def lookup_push_candidate(
     if candidate_profile not in ("read-only", "operator-live"):
         raise PushUnavailable("ineligible candidate profile")
     root = _lookup(client, f"/repos/ajoe734/pantheon/actions/runs/{controller_run_id}", "controller")
-    _check_identity(
+    _check_lookup_identity(
         root, "ajoe734/pantheon", id=int(controller_run_id),
         path=".github/workflows/nonprod-deploy.yml", head_branch="dev", event="workflow_dispatch",
         name=f"Dev release {backend_sha} + {frontend_sha}",
@@ -811,7 +818,7 @@ def lookup_push_candidate(
     if any(type(row.get("id")) is not int or row["id"] <= 0 for row in runs):
         raise PushUnavailable("invalid push run id")
     run = max(runs, key=lambda row: row["id"])
-    _check_identity(
+    _check_lookup_identity(
         run, FRONTEND_REPOSITORY, path=f".github/workflows/{GATE_WORKFLOW}", event="push",
         head_branch=FRONTEND_BRANCH, head_sha=frontend_sha, status="completed", conclusion="success",
     )
@@ -831,8 +838,11 @@ def lookup_push_candidate(
     if len(usable) != 1:
         raise PushUnavailable(f"multiple unexpired artifacts for {name}")
     artifact = usable[0]
-    if (type(artifact.get("id")) is not int or artifact["id"] <= 0
-            or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(artifact.get("digest")), re.I)):
+    if (
+        type(artifact.get("id")) is not int
+        or artifact["id"] <= 0
+        or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(artifact.get("digest")), re.I)
+    ):
         raise PushUnavailable(f"invalid artifact id or digest for {name}")
     expiry = artifact.get("expires_at")
     try:
@@ -1134,6 +1144,11 @@ def coordinate_release(
             push = None
             fallback_reason = str(exc)
             print(f"Dispatching integration gate: {fallback_reason}", file=sys.stderr)
+        else:
+            print(
+                f"Using push gate {push.run['id']} artifact {push.artifact_name} expires {push.expires_at}",
+                file=sys.stderr,
+            )
 
         gate_title = f"Release candidate {release_candidate_id}"
         try:

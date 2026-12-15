@@ -250,6 +250,7 @@ def test_coordinates_exact_gate_then_exact_deploy_on_dev() -> None:
     assert evidence["backend"]["commit"] == BACKEND_SHA
     assert evidence["frontend"]["commit"] == FRONTEND_SHA
     assert evidence["integration_gate"]["run_id"] == "101"
+    assert evidence["integration_gate"]["fallback_reason"] == "no dev push gate for frontend SHA"
     assert evidence["frontend_deploy"]["run_id"] == "202"
     assert evidence["outcome"] == "accepted"
     assert evidence["proof_state"] == "READ_ONLY_RESTORED"
@@ -361,7 +362,7 @@ def _assert_dispatch(client: PushClient, reason: str, **kwargs: Any) -> None:
 def test_invalid_newest_push_never_reuses_older_green(field: str, value: Any) -> None:
     client = PushClient()
     client.run[field] = value
-    _assert_dispatch(client, field.replace("_", " ") if field == "run_attempt" else field)
+    _assert_dispatch(client, "invalid push run attempt" if field == "run_attempt" else field)
     assert len(client.reads) == 2
 
 
@@ -429,6 +430,37 @@ def test_only_named_dev_release_with_admitted_profile_can_use_push() -> None:
 def test_push_run_cannot_pass_dispatched_run_validation() -> None:
     with pytest.raises(ControllerError, match="does not match exact"):
         validate_run(PushClient().run, ExpectedRun(GATE_WORKFLOW, "push", FRONTEND_SHA))
+
+
+def test_push_candidate_can_precede_dev_tip_and_still_requires_served_pair() -> None:
+    class AdvancedClient(PushClient):
+        def get_ref(self, ref: str) -> str:
+            self.controller_sha = "3" * 40
+            return self.controller_sha
+
+        def is_ancestor(self, base: str, head: str) -> bool:
+            return base == FRONTEND_SHA and head == self.controller_sha
+
+    client = AdvancedClient()
+    evidence = _coordinate(client)
+    assert evidence["integration_gate"]["source"] == "push"
+    assert client.dispatches[0][1]["candidate_sha"] == FRONTEND_SHA
+    client = AdvancedClient()
+    with pytest.raises(ControllerError, match="FE manifest BFF"):
+        _unchanged(client)
+    assert client.dispatch_refs == [(DEPLOY_WORKFLOW, "dev")]
+
+
+@pytest.mark.parametrize("key", ["workflow_runs", "jobs", "artifacts"])
+def test_partial_lookup_never_proves_a_unique_push_candidate(key: str) -> None:
+    class PartialClient(PushClient):
+        def request(self, method: str, path: str) -> dict[str, Any]:
+            page = super().request(method, path)
+            if key in page:
+                page["total_count"] += 1
+            return page
+
+    _assert_dispatch(PartialClient(), f"incomplete or malformed {key} page")
 
 
 def test_push_deploy_failure_preserves_tolerance_and_rejection(tmp_path: Path) -> None:
