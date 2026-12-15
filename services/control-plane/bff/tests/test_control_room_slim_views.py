@@ -134,7 +134,11 @@ def test_overview_keeps_rendered_sections_and_capital_without_unused_reads(calib
         if name in OMITTED | {"management_anomalies"}:
             assert surface["status"] == "not_requested"
         elif name != "capital_snapshot":
-            assert stable(surface) == stable(full["meta"]["surfaces"][name])
+            # Only the overview names its degraded contributors (BFF-COCKPIT-PNL-TODAY-REASONS-20261215);
+            # every other field matches the full view, and a degraded overview surface always names one.
+            drop = lambda value: {key: item for key, item in value.items() if key != "degraded_contributors"}
+            assert stable(drop(surface)) == stable(drop(full["meta"]["surfaces"][name]))
+            assert bool(surface.get("degraded_contributors")) == (surface["status"] == "degraded")
     capital = data["portfolio_book_summary"]
     assert {key: capital[key] for key in CAPITAL_FIELDS} == {key: book[key] for key in CAPITAL_FIELDS}
     assert capital["persona_breakdown"] == [{key: row[key] for key in BREAKDOWN_FIELDS} for row in book["persona_breakdown"]]
