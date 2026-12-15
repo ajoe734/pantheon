@@ -110,6 +110,73 @@ def held_account(feed):
     return feed.summary
 
 
+class PublishedSplitMarks(unittest.TestCase):
+    action = {
+        "action_id": "TWSE:0050:split:2025-06-18", "action_type": "split", "venue": "TWSE",
+        "symbol": "0050", "effective_date": "2025-06-18", "kind": "cash_share",
+        "quantity_factor": 4.0, "price_factor": 47.16 / 188.65, "reference_price": 47.16,
+        "capital_return": 0.0, "ledger_committed": True, "ledger_fill_count": 1, "ledger_cash": 811350.0,
+    }
+
+    def setUp(self):
+        # Keep the historical Taiwan market session fixed for the price assertions.
+        fresh = patch.object(rs, "is_portfolio_mark_fresh", return_value=True)
+        fresh.start()
+        self.addCleanup(fresh.stop)
+
+    @staticmethod
+    def book(feed, split):
+        row = dict(ROW_2330, instrument_id="eq:0050", symbol="0050.TW", normalised_underlying="0050",
+                   quantity=4000.0 if split else 1000.0, average_entry_price=47.16 if split else 188.65,
+                   costs=0.0, opened_session="2025-06-10", last_fill_session="2025-06-10")
+        book = dict(facts(6 if split else 5, cash=811350.0, rows=(row,)), total_costs=0.0,
+                    turnover_by_session={"2025-06-10": 188650.0})
+        return feed.snapshot(book, at="2025-06-18T01:00:10Z" if split else "2025-06-10T01:05:10Z")
+
+    @staticmethod
+    def mark(feed, price, at, *, as_of="2025-06-17T05:30:00Z", ids=None):
+        ref = {"symbol": "0050.TW", "price": price, "as_of": as_of, "source_ref": f"source-ingest://q/{as_of}"}
+        if ids is not None:
+            ref["adjusted_action_ids"] = ids
+        return feed.send(feed.event("pnl_snapshot", at=at, metadata={"valuation_as_of": as_of, "mark_refs": [ref]},
+                                    metrics={"pnl": 0.0, "fill_count": 1, "initial_cash": 1e6}))
+
+    def assert_adjusted(self, summary):
+        row, = summary["positions"]
+        self.assertEqual((row["quantity"], row["mark_price"], row["market_value"]), (4000, 47.16, 188640))
+        self.assertEqual(summary["_marks_by_symbol"]["0050.TW"]["_adjusted_action_ids"], [self.action["action_id"]])
+
+    def test_split_is_applied_once_with_an_older_or_missing_quote_and_on_replay(self):
+        for prior in (True, False):
+            with self.subTest(older_quote=prior):
+                feed = Feed()
+                feed.fill(1, 1000.0, 188.65, cash=811350.0, symbol="0050.TW", at="2025-06-10T01:05:00Z")
+                self.book(feed, False)
+                if prior:
+                    self.mark(feed, 188.65, "2025-06-17T05:21:00Z", as_of="2025-06-17T05:20:00Z")
+                action = feed.event("paper_corporate_action_adjusted", at="2025-06-18T01:00:00Z",
+                                    metadata=self.action, metrics={"action": "corporate_action_adjusted"})
+                self.assertIn(self.action["action_id"], feed.send(action)["_applied_corporate_action_ids"])
+                self.book(feed, True)
+                self.assert_adjusted(self.mark(feed, 47.16, "2025-06-18T01:00:20Z", ids=[self.action["action_id"]]))
+                self.assert_adjusted(feed.send(action))
+                ex = self.mark(feed, 47.5, "2025-06-18T06:50:00Z", as_of="2025-06-18T05:30:00Z")
+                self.assertEqual(ex["positions"][0]["market_value"], 190000)
+                self.assertNotIn("_adjusted_action_ids", ex["_marks_by_symbol"]["0050.TW"])
+
+    def test_same_quote_time_prefers_the_adjusted_units_in_either_order_without_local_action(self):
+        for adjusted_first in (False, True):
+            feed = Feed()
+            self.book(feed, True)
+            for adjusted in (adjusted_first, not adjusted_first):
+                self.mark(feed, 47.16 if adjusted else 188.65,
+                          "2025-06-18T01:00:20Z" if adjusted else "2025-06-17T06:50:00Z",
+                          ids=[self.action["action_id"]] if adjusted else None)
+            self.assert_adjusted(feed.summary)
+            for ids in (None, [], ["unrelated"], [self.action["action_id"]], [None]):
+                self.assert_adjusted(self.mark(feed, 188.65, "2025-06-18T01:00:30Z", ids=ids))
+
+
 class BookCash(unittest.TestCase):
     def test_cash_and_fill_count_come_from_the_used_book_and_follow_cash_without_a_fill(self):
         feed = Feed()

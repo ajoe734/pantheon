@@ -3471,6 +3471,7 @@ class RuntimeSummaryProjectionStore:
                     ref_symbol = ref.get("symbol")
                     price = _finite_number(ref.get("price"))
                     source_ref = ref.get("source_ref")
+                    action_ids = ref.get("adjusted_action_ids", [])
                     ref_as_of_text, ref_as_of = _strict_rfc3339(ref.get("as_of"))
                     if (
                         not isinstance(ref_symbol, str)
@@ -3480,8 +3481,13 @@ class RuntimeSummaryProjectionStore:
                         or not isinstance(source_ref, str)
                         or not source_ref.strip()
                         or ref_as_of is None
+                        or not isinstance(action_ids, list)
+                        or any(not isinstance(aid, str) or not aid.strip() for aid in action_ids)
                     ):
                         continue
+                    # Both the runtime and the local corporate action replay use
+                    # the same per-quote record of units already applied.
+                    adjusted = dict.fromkeys(action_ids)
                     (
                         obs_text,
                         obs_dt,
@@ -3502,12 +3508,18 @@ class RuntimeSummaryProjectionStore:
                             if ref_as_of < previous_as_of:
                                 continue
                             if ref_as_of == previous_as_of:
+                                prior_ids = set(previous.get("_adjusted_action_ids") or [])
+                                # At one quote time only a strict extension of
+                                # the applied actions justifies another price.
+                                if not prior_ids.issubset(adjusted):
+                                    continue
+                                new_units = len(adjusted) > len(prior_ids)
                                 prev_price = _finite_number(previous.get("price"))
                                 prev_source_ref = str(previous.get("source_ref") or "").strip()
                                 prev_currency = str(previous.get("quote_currency") or "").strip()
                                 if (
                                     prev_price is None
-                                    or round(price, 8) != round(prev_price, 8)
+                                    or (not new_units and round(price, 8) != round(prev_price, 8))
                                     or source_ref.strip() != prev_source_ref
                                     or (
                                         prev_currency
@@ -3559,6 +3571,9 @@ class RuntimeSummaryProjectionStore:
                                     continue
                                 enriched = dict(previous)
                                 enriched.pop("provenance_invalid", None)
+                                if new_units:
+                                    enriched["price"] = price
+                                    enriched["_adjusted_action_ids"] = list(adjusted)
                                 if cand_currency and not prev_currency:
                                     enriched["quote_currency"] = cand_currency
                                 if obs_text is not None:
@@ -3600,7 +3615,6 @@ class RuntimeSummaryProjectionStore:
                         )
 
                         mark_day = str(ref_as_of_text or "")[:10]
-                        adj_marks: list[str] = []
                         for aid_m, ca_m in sorted(
                             ca_log_for_marks.items(),
                             key=lambda item: (
@@ -3608,7 +3622,7 @@ class RuntimeSummaryProjectionStore:
                                 item[0],
                             ),
                         ):
-                            if aid_m not in applied_for_marks:
+                            if aid_m in adjusted or aid_m not in applied_for_marks:
                                 continue
                             v_ca = ca_m.get("validated") if isinstance(ca_m, dict) else None
                             if (
@@ -3618,9 +3632,9 @@ class RuntimeSummaryProjectionStore:
                                 and symbol_matches_corporate_action(ref_symbol, v_ca)
                             ):
                                 entry["price"] = float(entry["price"]) * float(v_ca["price_factor"])
-                                adj_marks.append(aid_m)
-                        if adj_marks:
-                            entry["_adjusted_action_ids"] = adj_marks
+                                adjusted[aid_m] = None
+                    if adjusted:
+                        entry["_adjusted_action_ids"] = list(adjusted)
                     marks[ref_symbol] = entry
                     changed = True
                     valid_ref_seen = True
