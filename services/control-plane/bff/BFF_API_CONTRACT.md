@@ -1527,6 +1527,39 @@ and retain full-read fallback for older served BFF versions.
   yields `unavailable`, null scalars, an empty breakdown, and a reason in
   `unavailable_reasons.capital_snapshot`; no synthetic zero balances are used.
 
+**Today's PnL reasons and named degraded causes (BFF-COCKPIT-PNL-TODAY-REASONS-20261215).**
+- Flat-book rule. An all-cash ledger book is valued only when it trades, so its latest valued
+  sample can stay at the last fill. On a trading day at or after the 09:00 Taipei open, a row whose
+  latest valued sample is older than that open serves `pnl_today` exactly `0.0` (never `-0.0`, no
+  unavailable reason) only when ALL hold: `positions_source` is `ledger_book`; the book has
+  `refusal` null, `account_facts.unavailable_reason` null and an empty `positions` list; the book
+  `event_time` is at or after the session open or at most 30 minutes older than the snapshot;
+  telemetry is not explicitly stale; the book `fill_count` equals the `fill_count` of the latest
+  valued sample; and the book `cash` equals that sample's equity within 1e-5. Any other row stays
+  `null` with `no_current_session_valuation`, which remains the code for a real gap. A book with
+  holdings and no valuation today is never guessed as `0`.
+- Expected gaps. `pnl_today` and `pnlToday` are `null` with `not_a_trading_day` (weekend or official
+  holiday) or `session_not_open` (trading day before 09:00 Taipei), for flat books and books with
+  holdings alike. They are expected, not failures: `capital_snapshot` stays `ok` when they are the
+  only unavailable reasons; any other reason keeps it `degraded`. `unavailable_reasons` still lists
+  every null field.
+- `meta.surfaces.capital_snapshot.degraded_reasons` (only when degraded) is a list of
+  `{field, reason, members: [{persona_id, persona_name, reason}]}`: one entry per unavailable field,
+  listing every persona that caused it with its own reason (the summary `reason` keeps the first, as
+  before). Expected gaps are not listed. The degraded capital surface must never carry a key named
+  `reason`: the execute-plans adapter `adaptOverviewCapital` treats `surface.reason` as a failed
+  card and would print that the whole capital overview cannot be computed. An unavailable capital
+  section keeps its `reason`.
+- Every other degraded overview surface (`management_cockpit`, `runtime_health`, `trading_pulse`,
+  `management_trading_pulse`, `today`, `attention`) carries a non-empty `degraded_contributors` list of
+  `{surface, status, reason}`. The reason is the contributor's own reason code, or the fixed code
+  `reason_not_reported` when the contributor gave none. A nested aggregate hands over its lowest
+  failing contributors instead of naming itself. `ok` surfaces carry neither list. The list is built
+  by `_aggregate_group_surface` from its new optional `contributor_names` argument; callers that do
+  not pass it return byte-identical output. No writer, job, emitter or thread is involved.
+- `GET /bff/management/portfolio-book` and the overview share one valuation, so they serve the same
+  `pnlToday` and `unavailable_reasons` for the same inputs.
+
 **Tenant read model for the overview (BFF-COCKPIT-TENANT-READ-MODEL-20261209).**
 `GET /bff/management/cockpit?view=overview` never composes sections on the
 request path. It checks the caller with the existing read role and tenant

@@ -770,3 +770,25 @@ def test_zero_stale_wait_returns_the_stored_copy_without_reporting_a_wait(
         assert read_model(answer)["built_at"] == read_model(first)["built_at"]
         assert answer["data"] == first["data"]
         assert surfaces(answer) == surfaces(first)
+
+
+def test_stored_copies_keep_degraded_contributors_and_capital_reasons(calibrated_control_room_client, monkeypatch):
+    """BFF-COCKPIT-PNL-TODAY-REASONS-20261215: the stored section copy and the served overview keep both lists."""
+    client, server = calibrated_control_room_client
+    original = server.cockpit_service.get_trading_pulse
+    contributors = [{"surface": "telemetry_summaries", "status": "degraded", "reason": "reason_not_reported"}]
+
+    def degraded_pulse(*args, **kwargs):
+        value = original(*args, **kwargs)
+        value["meta"]["surfaces"]["management_trading_pulse"].update(
+            status="degraded", degraded_contributors=[dict(entry) for entry in contributors])
+        return value
+
+    monkeypatch.setattr(server.cockpit_service, "get_trading_pulse", degraded_pulse)
+    hs._clear_all_caches(server)
+    served = get(client)
+    for name in ("management_cockpit", "management_trading_pulse", "trading_pulse"):
+        assert surfaces(served)[name]["degraded_contributors"] == contributors, name
+    again = get(client)  # the warm read serves the stored copy
+    assert surfaces(again)["management_cockpit"]["degraded_contributors"] == contributors
+    assert "reason" not in surfaces(again)["capital_snapshot"]
