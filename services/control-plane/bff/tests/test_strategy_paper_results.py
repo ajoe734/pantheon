@@ -1,0 +1,392 @@
+"""BFF-STRATEGY-PAPER-RESULTS-20261215: GET /bff/strategies/{id}/paper-results.
+
+Real row shapes: hosted_paper_accounts_20261215.json holds the trimmed bodies of the
+three trading paper accounts read on hosted dev on 2026-12-15 (Telemetry account
+history and the runtime summary). Nothing here uses toy rows.
+"""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from services.control_plane.bff.auth import policy as auth_policy
+from services.control_plane.bff.core import owner_reads
+from services.control_plane.bff.core.owner_reads import (
+    OwnerReadContextMiddleware,
+    PaperAccountHistoryRefused,
+)
+from services.control_plane.bff.strategies import paper_results
+from services.control_plane.bff.strategies.router import create_strategies_router
+
+FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures" / "hosted_paper_accounts_20261215.json").read_text(encoding="utf-8")
+)
+ACCOUNTS = {a["summary"]["runtime_id"]: a for a in FIXTURE["accounts"]}
+HEADERS = {"Authorization": "Bearer op-paper:operator:tenant-dev", "X-Tenant-Id": "tenant-dev"}
+VIEWER = {"Authorization": "Bearer op-paper:viewer:tenant-dev", "X-Tenant-Id": "tenant-dev"}
+SNAP = "2026-12-15T08:25:00Z"
+RT_0050, RT_2330, RT_2317 = "rt-3b65a843", "rt-ad81501b", "rt-3252fa75"
+
+
+def _sid(runtime_id: str) -> str:
+    return f"strategy-{runtime_id}"
+
+
+class _Store:
+    """Owner read store: bindings and telemetry summaries from the recorded accounts."""
+
+    def __init__(self, accounts: Dict[str, Dict[str, Any]], *, stage: str = "paper", tenant: str = "tenant-dev"):
+        self.calls = {"bindings": 0, "telemetry": 0, "personas": 0}
+        self.accounts, self.stage, self.tenant = accounts, stage, tenant
+
+    def _bindings(self) -> List[Dict[str, Any]]:
+        out = []
+        for rt, acct in self.accounts.items():
+            s = acct["summary"]
+            out.append({
+                "id": s["binding_id"], "binding_id": s["binding_id"], "runtime_binding_id": s["binding_id"],
+                "runtime_id": rt, "persona_id": "persona-" + rt, "strategy_id": _sid(rt),
+                "tenant_id": self.tenant, "deployment_stage": self.stage, "status": "active",
+                "activated_at": "2026-12-03T00:00:00Z", "metadata": {},
+            })
+        return out
+
+    def list_personas(self):
+        self.calls["personas"] += 1
+        return [{"id": b["persona_id"], "name": b["persona_id"], "tenant_id": self.tenant} for b in self._bindings()]
+
+    def list_runtime_bindings(self):
+        self.calls["bindings"] += 1
+        return self._bindings()
+
+    def list_telemetry_summaries(self):
+        self.calls["telemetry"] += 1
+        return [copy.deepcopy(a["summary"]) for a in self.accounts.values()]
+
+    def list_paper_runtime_monitoring_sessions(self):
+        return []
+
+    def get_strategy_spec(self, sid):
+        return {"strategy_id": sid, "title": sid} if sid in {_sid(r) for r in self.accounts} else None
+
+    def get_strategy_spec_detail(self, sid, version_selector="current"):
+        return self.get_strategy_spec(sid)
+
+
+class _History:
+    """Stands in for the Telemetry history read; counts calls and can refuse per runtime."""
+
+    def __init__(self, accounts, refuse=()):
+        self.accounts, self.refuse, self.calls = accounts, set(refuse), []
+
+    def __call__(self, runtime_id, binding_id):
+        self.calls.append((runtime_id, binding_id))
+        if runtime_id in self.refuse:
+            raise PaperAccountHistoryRefused("paper_account_history_page_limit", 503)
+        return copy.deepcopy(self.accounts[runtime_id]["history"])
+
+
+def _client(store, history, monkeypatch) -> TestClient:
+    monkeypatch.setattr(owner_reads, "telemetry_paper_account_history", history)
+    app = FastAPI()
+    app.include_router(create_strategies_router(
+        read_surface=store,
+        list_strategy_summaries=lambda: [{"strategy_id": _sid(r), "title": _sid(r)} for r in store.accounts],
+        extract_identity=auth_policy.extract_identity,
+        require_read_role=auth_policy.require_read_role,
+        require_operator_role=auth_policy.require_operator_role,
+        bff_error=auth_policy.bff_error,
+        utc_now=lambda: SNAP,
+    ))
+    app.add_middleware(OwnerReadContextMiddleware)
+    return TestClient(app)
+
+
+def _get(client, rt, headers=HEADERS):
+    return client.get(f"/bff/strategies/{_sid(rt)}/paper-results", headers=headers)
+
+
+@pytest.fixture()
+def env(monkeypatch):
+    store, history = _Store(ACCOUNTS), _History(ACCOUNTS)
+    return _client(store, history, monkeypatch), store, history
+
+
+# -- 1. fills ---------------------------------------------------------------
+
+def test_0050_fills_newest_first_with_taipei_session(env) -> None:
+    client, _, history = env
+    resp = _get(client, RT_0050)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    fills = data["fills"]
+    assert data["fills_total"] == 8 and len(fills) == 8 and data["fills_truncated"] is False
+    assert [f["booked_at"] for f in fills] == sorted((f["booked_at"] for f in fills), reverse=True)
+    # booked 2026-12-03T23:36:20Z is 2026-12-04 in Taipei; the session is the market price date
+    last = fills[0]
+    assert last["booked_at"] == "2026-12-03T23:36:20Z" and last["trade_session"] == "2026-12-03"
+    assert (last["side"], last["quantity"], last["instrument_kind"]) == ("SELL", 215.0, "cash_share")
+    assert last["symbol"] == "0050.TWSE" and last["instrument_id"] == "eq:0050" and last["journey_id"].startswith("tj_")
+    # a stock future: notional is quantity x price x multiplier, quantity is absolute
+    future_sell = next(f for f in fills if f["booked_at"] == "2026-11-12T22:01:23Z")
+    assert future_sell["quantity"] == 2.0 and future_sell["contract_month"] == "202611"
+    assert future_sell["notional"] == pytest.approx(2.0 * 103.55 * 1000.0)
+    # the +08:00 market_price_as_of is read in Taipei, not shifted
+    assert next(f for f in fills if f["booked_at"] == "2026-11-28T06:18:23Z")["trade_session"] == "2026-11-27"
+    assert history.calls == [(RT_0050, ACCOUNTS[RT_0050]["summary"]["binding_id"])]
+    # no binding metadata or proof URL leaks
+    body = resp.text
+    assert "rb-" not in body and "market_price_source" not in body and "source-ingest" not in body
+
+
+# -- 2. costs and ledger match ------------------------------------------------
+
+@pytest.mark.parametrize("rt,fills,fee,tax", [
+    (RT_0050, 8, 122.43, 37.13), (RT_2330, 8, 43.88, 45.84), (RT_2317, 6, 28.05, 29.70)])
+def test_costs_are_recorded_sums_and_match_the_ledger(env, rt, fills, fee, tax) -> None:
+    client, _, _ = env
+    costs = _get(client, rt).json()["data"]["costs"]
+    assert costs["history_fill_count"] == fills == costs["ledger_fill_count"]
+    assert costs["fee_total"] == pytest.approx(fee, abs=0.01)
+    assert costs["securities_tax_total"] + costs["futures_tax_total"] + costs["other_tax_total"] == pytest.approx(tax, abs=0.01)
+    assert costs["cost_total"] == pytest.approx(fee + tax, abs=0.01)
+    assert costs["matches_ledger"] is True
+
+
+def test_tax_is_split_by_instrument_kind(env) -> None:
+    costs = _get(env[0], RT_0050).json()["data"]["costs"]
+    assert costs["futures_tax_total"] == pytest.approx(3.884 + 4.142 + 4.044 + 4.1)
+    assert costs["securities_tax_total"] == pytest.approx(0.0844 + 20.8765)
+    assert costs["other_tax_total"] == 0.0
+
+
+def test_altered_account_reports_mismatch_with_both_values(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    accounts[RT_0050]["summary"]["ledger_book"]["account_facts"]["total_costs"] = 200.0
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    costs = _get(client, RT_0050).json()["data"]["costs"]
+    assert costs["matches_ledger"] is False
+    assert costs["ledger_total_costs"] == 200.0 and costs["cost_total"] == pytest.approx(159.57, abs=0.01)
+    # never corrected: the account still shows the ledger value as the owner gave it
+    assert _get(client, RT_0050).json()["data"]["account"]["total_costs"] == 200.0
+    accounts = copy.deepcopy(ACCOUNTS)
+    accounts[RT_0050]["summary"]["ledger_book"]["account_facts"]["fill_count"] = 9
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    costs = _get(client, RT_0050).json()["data"]["costs"]
+    assert costs["matches_ledger"] is False and costs["ledger_fill_count"] == 9 and costs["history_fill_count"] == 8
+
+
+# -- 3. not recorded is never zero ---------------------------------------------
+
+@pytest.mark.parametrize("rt", [RT_2330, RT_2317])
+def test_fills_without_cost_keys_are_not_recorded_not_zero(env, rt) -> None:
+    data = _get(env[0], rt).json()["data"]
+    missing = [f for f in data["fills"] if not f["cost_recorded"]]
+    assert len(missing) == 4 and data["costs"]["fills_without_cost_count"] == 4
+    assert all(f["fee"] is None and f["tax"] is None for f in missing)
+    assert {f["trade_session"] for f in missing} == {"2026-11-10", "2026-11-12", "2026-11-13", "2026-11-16"}
+    recorded = [f for f in data["fills"] if f["cost_recorded"]]
+    assert recorded and all(f["fee"] is not None and f["tax"] is not None for f in recorded)
+    # avg_fee_bps uses recorded-cost fills only
+    bps = sum(f["fee"] for f in recorded) / sum(f["notional"] for f in recorded) * 10000
+    assert data["costs"]["avg_fee_bps"] == pytest.approx(bps, rel=1e-6)
+
+
+def test_a_fill_with_recorded_zero_is_recorded(env) -> None:
+    fills = _get(env[0], RT_0050).json()["data"]["fills"]
+    zero_tax = next(f for f in fills if f["booked_at"] == "2026-11-19T23:46:17Z")
+    assert zero_tax["tax"] == 0.0 and zero_tax["cost_recorded"] is True
+
+
+# -- 4. slippage -----------------------------------------------------------------
+
+def test_slippage_is_not_modeled_even_when_the_summary_carries_zero(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    for acct in accounts.values():
+        acct["summary"]["avg_slippage_bps"] = 0.0
+        acct["summary"]["metrics"] = {"avg_slippage_bps": 0.0}
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["slippage"]["status"] == "not_modeled" and data["slippage"]["value_bps"] is None
+    assert "avg_slippage_bps" not in json.dumps(data)
+
+
+# -- 5. equity ---------------------------------------------------------------------
+
+def test_equity_starts_on_2026_12_03_and_never_shows_the_false_jump(env) -> None:
+    equity = _get(env[0], RT_0050).json()["data"]["equity"]
+    sessions = [p["session"] for p in equity["series"]]
+    assert sessions == sorted(sessions) and sessions[0] == "2026-12-03"
+    assert equity["series_start"] == "2026-12-03" and "2026-12-03" in equity["series_start_reason"]
+    raw = ACCOUNTS[RT_0050]["summary"]["pool_risk_snapshots"]
+    assert equity["excluded_row_count"] == sum(1 for r in raw if r["as_of"] < "2026-12-03") > 0
+    values = [p["equity"] for p in equity["series"]]
+    assert 100929.08 not in [round(v, 2) for v in values]
+    first = equity["series"][0]
+    assert first["equity"] == pytest.approx(116455.28, abs=0.01)
+    assert first["pnl"] == pytest.approx(first["equity"] - 100000.0, abs=1e-5)
+    assert first["return_on_initial_cash"] == pytest.approx(first["pnl"] / 100000.0)
+    # flat account: the last point equals the ledger cash
+    last = equity["series"][-1]
+    cash = ACCOUNTS[RT_0050]["summary"]["ledger_book"]["account_facts"]["cash"]
+    assert last["equity"] == pytest.approx(cash, abs=0.01)
+    day_moves = [abs(b - a) / a for a, b in zip(values, values[1:])]
+    assert max(day_moves) < 0.05
+
+
+def test_account_started_later_keeps_every_row(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    facts = accounts[RT_2330]["summary"]["ledger_book"]["account_facts"]
+    facts["turnover_by_session"] = {"2026-12-04": 1000.0}
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    equity = _get(client, RT_2330).json()["data"]["equity"]
+    raw = accounts[RT_2330]["summary"]["pool_risk_snapshots"]
+    assert equity["excluded_row_count"] == 0 and len(equity["series"]) == len(raw)
+    assert equity["series_start"] == min(r["as_of"] for r in raw)
+
+
+def test_unknown_first_fill_applies_the_cutoff(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    accounts[RT_2330]["summary"]["ledger_book"]["account_facts"].pop("turnover_by_session")
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    equity = _get(client, RT_2330).json()["data"]["equity"]
+    assert equity["series_start"] == "2026-12-03" and equity["excluded_row_count"] > 0
+
+
+# -- 6. binding, 404, tenant -------------------------------------------------------
+
+def test_no_admitted_binding_is_200_empty_and_unknown_strategy_is_404(env) -> None:
+    _, _, history = env
+    # specs exist for the strategy but no binding is admitted for it
+    store_no_binding = _Store({RT_0050: ACCOUNTS[RT_0050]})
+    store_no_binding.list_runtime_bindings = lambda: []
+    client = _client(store_no_binding, history, pytest.MonkeyPatch())
+    resp = _get(client, RT_0050)
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["reason"] == "no_admitted_binding" and data["status"] == "empty"
+    assert data["fills"] == [] and data["costs"] is None and data["equity"] is None
+    assert history.calls == []
+    assert client.get("/bff/strategies/strategy-unknown/paper-results", headers=HEADERS).status_code == 404
+
+
+def test_binding_that_is_not_paper_returns_empty(monkeypatch) -> None:
+    client = _client(_Store(ACCOUNTS, stage="live"), _History(ACCOUNTS), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["status"] == "empty" and data["fills"] == []
+
+
+def test_a_strategy_of_another_tenant_is_not_readable(monkeypatch) -> None:
+    history = _History(ACCOUNTS)
+    client = _client(_Store(ACCOUNTS, tenant="tenant-other"), history, monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["status"] == "empty" and data["reason"] == "no_admitted_binding"
+    assert data["fills"] == [] and not data["account"] and not data["equity"]
+    assert history.calls == []
+
+
+def test_no_token_is_401(env) -> None:
+    assert env[0].get(f"/bff/strategies/{_sid(RT_0050)}/paper-results").status_code == 401
+
+
+def test_a_viewer_can_read_the_route(env) -> None:
+    assert _get(env[0], RT_0050, VIEWER).status_code == 200
+
+
+# -- 7. the two owner reads fail separately -------------------------------------------
+
+def test_history_refused_still_returns_equity(monkeypatch) -> None:
+    client = _client(_Store(ACCOUNTS), _History(ACCOUNTS, refuse={RT_0050}), monkeypatch)
+    resp = _get(client, RT_0050)
+    assert resp.status_code == 200
+    body = resp.json()
+    data, surfaces = body["data"], body["meta"]["surfaces"]
+    assert data["status"] == "partial"
+    assert data["fills"] is None and data["costs"] is None and data["fills_total"] is None
+    assert len(data["equity"]["series"]) > 0 and data["account"]["fill_count"] == 8
+    assert surfaces["paper_account_history"] == {
+        "status": "unavailable", "source": "telemetry_paper_account_history",
+        "reason": "paper_account_history_page_limit"}
+    assert surfaces["paper_runtime_summary"]["status"] == "ok"
+
+
+def test_history_timeout_is_unavailable_not_empty(monkeypatch) -> None:
+    def timeout(runtime_id, binding_id):
+        raise TimeoutError("owner read timed out")
+
+    client = _client(_Store(ACCOUNTS), timeout, monkeypatch)
+    body = _get(client, RT_0050).json()
+    assert body["data"]["fills"] is None and body["data"]["status"] == "partial"
+    assert body["meta"]["surfaces"]["paper_account_history"]["reason"] == "owner_read_failed:TimeoutError"
+
+
+def test_summary_unavailable_still_returns_fills_and_costs(monkeypatch) -> None:
+    store = _Store(ACCOUNTS)
+    store.list_telemetry_summaries = lambda: []
+    client = _client(store, _History(ACCOUNTS), monkeypatch)
+    body = _get(client, RT_0050).json()
+    data, surfaces = body["data"], body["meta"]["surfaces"]
+    assert data["status"] == "partial" and data["equity"] is None and data["account"] is None
+    assert len(data["fills"]) == 8 and data["costs"]["cost_total"] == pytest.approx(159.57, abs=0.01)
+    assert data["costs"]["matches_ledger"] is None  # no ledger to compare with: not "true"
+    assert surfaces["paper_runtime_summary"]["status"] == "unavailable"
+    assert surfaces["paper_account_history"]["status"] == "ok"
+
+
+def test_both_unavailable_is_unavailable(monkeypatch) -> None:
+    store = _Store(ACCOUNTS)
+    store.list_telemetry_summaries = lambda: []
+    client = _client(store, _History(ACCOUNTS, refuse={RT_0050}), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["status"] == "unavailable" and data["fills"] is None and data["equity"] is None
+
+
+# -- 9. owner call counts and cap ------------------------------------------------------
+
+def test_one_history_read_and_one_summary_read_per_request(env) -> None:
+    client, store, history = env
+    assert _get(client, RT_0050).status_code == 200
+    assert len(history.calls) == 1
+    assert store.calls == {"bindings": 1, "telemetry": 1, "personas": 1}
+
+
+def test_strategy_detail_makes_no_history_read(env) -> None:
+    client, store, history = env
+    assert client.get(f"/bff/strategies/{_sid(RT_0050)}", headers=HEADERS).status_code == 200
+    assert history.calls == []
+    assert store.calls["bindings"] == 1 and store.calls["telemetry"] == 1
+
+
+def test_fills_are_capped_at_500_newest_with_the_total(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    events = accounts[RT_0050]["history"]["events"]
+    template = events[-1]
+    extra = []
+    for i in range(600):
+        e = copy.deepcopy(template)
+        e["event_id"] = f"extra-{i}"
+        e["created_at"] = f"2027-01-01T00:{i // 60:02d}:{i % 60:02d}Z"
+        extra.append(e)
+    events.extend(extra)
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert len(data["fills"]) == 500 and data["fills_total"] == 608 and data["fills_truncated"] is True
+    assert data["fills"][0]["booked_at"] == "2027-01-01T00:09:59Z"
+    # costs cover every fill, not only the returned page
+    assert data["costs"]["history_fill_count"] == 608
+
+
+# -- projection unit checks --------------------------------------------------------------
+
+def test_taipei_session_boundaries() -> None:
+    assert paper_results.taipei_session("2026-12-03T09:00:00+08:00") == "2026-12-03"
+    assert paper_results.taipei_session("2026-12-03T00:00:00Z") == "2026-12-03"
+    assert paper_results.taipei_session("2026-12-03T16:30:00Z") == "2026-12-04"
+    assert paper_results.taipei_session(None) is None
+    assert paper_results.taipei_session("garbage") is None

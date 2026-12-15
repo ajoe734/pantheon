@@ -2320,6 +2320,15 @@ def read_strategy_runtime_truth(
             else "missing" if pnl is None else "stale" if stale else "fresh",
             "metricsReason": None if pnl is not None else reasons.get("pnl") or "not_observed",
             "runtimeStatus": runtime_status, "runtimeStatusReason": runtime_reason,
+            # The admitted binding's account identity and its own telemetry
+            # record, for the lazy paper-results route. Not a DTO field: the
+            # strategy DTO copies named keys only.
+            "paperAccount": {
+                "runtime_id": _trading_pulse_runtime_id(binding) or None,
+                "binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or "") or None,
+                "stage": _trading_pulse_stage(binding),
+                "summary": raw,
+            },
         }
     return {"status": "ok", "reason": None, "by_strategy": by_strategy}
 

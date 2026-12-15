@@ -1,0 +1,193 @@
+"""Strategy paper results: fills, costs and daily equity projected from owner rows.
+
+Pure projection. Nothing here reads an owner, recomputes cash, positions or PnL,
+or reads the paper runtime's hard-coded ``avg_slippage_bps``. Missing owner
+values stay ``None``: a fill without fee and tax keys is "not recorded", never 0.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+# Paper equity before this Taipei session was computed on books that were reset
+# at each binding replacement (ledger owner decision 2026-12-06): not repaired,
+# not comparable. Pages must name the start date.
+LEDGER_CONTINUOUS_FROM = "2026-12-03"
+FILL_RESPONSE_CAP = 500
+LEDGER_MATCH_TOLERANCE = 0.01
+_TAIPEI = timezone(timedelta(hours=8))
+_SECURITIES_TAX_KINDS = {"cash_share"}
+_FUTURES_TAX_KINDS = {"stock_future"}
+
+
+def _num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _parse(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def taipei_session(market_price_as_of: Any) -> Optional[str]:
+    """The trade session: the Taipei calendar date of the market price time."""
+    parsed = _parse(market_price_as_of)
+    return parsed.astimezone(_TAIPEI).date().isoformat() if parsed else None
+
+
+def _round(value: float) -> float:
+    return round(value, 6)
+
+
+def project_fill(event: Dict[str, Any]) -> Dict[str, Any]:
+    metrics = event.get("metrics") if isinstance(event.get("metrics"), dict) else {}
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    qty = _num(metrics.get("fill_quantity"))
+    price = _num(metrics.get("fill_price"))
+    multiplier = _num(meta.get("multiplier"))
+    action = str(metrics.get("action") or "").strip().upper()
+    side = action if action in {"BUY", "SELL"} else ("BUY" if (qty or 0) > 0 else "SELL" if (qty or 0) < 0 else None)
+    fee, tax = _num(meta.get("fee")), _num(meta.get("tax"))
+    session = taipei_session(meta.get("market_price_as_of"))
+    if session is None and isinstance(meta.get("as_of_trading_day"), str):
+        session = meta["as_of_trading_day"][:10]
+    notional = abs(qty) * price * multiplier if None not in (qty, price, multiplier) else None
+    return {
+        "trade_session": session,
+        "booked_at": event.get("created_at"),
+        "side": side,
+        "symbol": event.get("symbol"),
+        "instrument_id": meta.get("instrument_id"),
+        "instrument_kind": meta.get("kind"),
+        "contract_month": meta.get("contract_month"),
+        "quantity": abs(qty) if qty is not None else None,
+        "price": price,
+        "multiplier": multiplier,
+        "notional": _round(notional) if notional is not None else None,
+        "fee": fee,
+        "tax": tax,
+        "cost_recorded": fee is not None or tax is not None,
+        "journey_id": event.get("journey_id"),
+    }
+
+
+def project_fills(history: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every fill event, newest booking first (not capped)."""
+    events = [e for e in history.get("events") or [] if isinstance(e, dict)]
+    fills = [project_fill(e) for e in events]
+    return sorted(fills, key=lambda f: str(f.get("booked_at") or ""), reverse=True)
+
+
+def project_costs(fills: List[Dict[str, Any]], account_facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    fee_total = tax_sec = tax_fut = tax_other = 0.0
+    fee_notional = fee_sum = 0.0
+    missing = 0
+    for fill in fills:
+        if not fill["cost_recorded"]:
+            missing += 1
+            continue
+        fee, tax = fill["fee"] or 0.0, fill["tax"] or 0.0
+        fee_total += fee
+        kind = fill["instrument_kind"]
+        if kind in _SECURITIES_TAX_KINDS:
+            tax_sec += tax
+        elif kind in _FUTURES_TAX_KINDS:
+            tax_fut += tax
+        else:
+            tax_other += tax
+        if fill["notional"]:
+            fee_sum += fee
+            fee_notional += fill["notional"]
+    cost_total = fee_total + tax_sec + tax_fut + tax_other
+    facts = account_facts if isinstance(account_facts, dict) else None
+    ledger_costs = _num(facts.get("total_costs")) if facts else None
+    ledger_count = facts.get("fill_count") if facts and isinstance(facts.get("fill_count"), int) else None
+    matches: Optional[bool] = None
+    if ledger_costs is not None and ledger_count is not None:
+        matches = abs(cost_total - ledger_costs) <= LEDGER_MATCH_TOLERANCE and ledger_count == len(fills)
+    return {
+        "fee_total": _round(fee_total),
+        "securities_tax_total": _round(tax_sec),
+        "futures_tax_total": _round(tax_fut),
+        "other_tax_total": _round(tax_other),
+        "cost_total": _round(cost_total),
+        "fills_without_cost_count": missing,
+        "avg_fee_bps": _round(fee_sum / fee_notional * 10000) if fee_notional else None,
+        "matches_ledger": matches,
+        "history_fill_count": len(fills),
+        "ledger_total_costs": ledger_costs,
+        "ledger_fill_count": ledger_count,
+    }
+
+
+def project_slippage() -> Dict[str, Any]:
+    """The paper runtime fills at the reference price; no owner models slippage."""
+    return {"status": "not_modeled", "value_bps": None,
+            "reason": "paper fills execute at the reference price; slippage is not modelled"}
+
+
+def project_account(summary: Dict[str, Any], currency: Optional[str]) -> Dict[str, Any]:
+    book = summary.get("ledger_book") if isinstance(summary.get("ledger_book"), dict) else {}
+    facts = book.get("account_facts") if isinstance(book.get("account_facts"), dict) else {}
+    return {
+        "initial_cash": _num(facts.get("initial_cash")) if facts else _num(summary.get("initial_cash")),
+        "cash": _num(facts.get("cash")),
+        "realized_pnl": _num(facts.get("realized_pnl")),
+        "total_costs": _num(facts.get("total_costs")),
+        "fill_count": facts.get("fill_count") if isinstance(facts.get("fill_count"), int) else None,
+        "currency": currency,
+    }
+
+
+def ledger_facts(summary: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    book = summary.get("ledger_book") if isinstance(summary, dict) else None
+    facts = book.get("account_facts") if isinstance(book, dict) else None
+    return facts if isinstance(facts, dict) and facts else None
+
+
+def project_equity(summary: Dict[str, Any]) -> Dict[str, Any]:
+    facts = ledger_facts(summary) or {}
+    initial_default = _num(facts.get("initial_cash")) or _num(summary.get("initial_cash"))
+    turnover = facts.get("turnover_by_session") if isinstance(facts.get("turnover_by_session"), dict) else {}
+    first_fill_session = min((k for k in turnover if isinstance(k, str)), default=None)
+    fill_count = facts.get("fill_count") if isinstance(facts.get("fill_count"), int) else None
+    # An account whose first fill is on or after the cutoff keeps every row. When
+    # the first fill cannot be told and the account has fills, stay on the safe side.
+    started_before_cutoff = (
+        first_fill_session < LEDGER_CONTINUOUS_FROM if first_fill_session is not None
+        else bool(fill_count) or fill_count is None
+    )
+    rows = [r for r in summary.get("pool_risk_snapshots") or [] if isinstance(r, dict) and isinstance(r.get("as_of"), str)]
+    rows.sort(key=lambda r: r["as_of"])
+    series: List[Dict[str, Any]] = []
+    excluded = invalid = 0
+    for row in rows:
+        session = row["as_of"][:10]
+        if started_before_cutoff and session < LEDGER_CONTINUOUS_FROM:
+            excluded += 1
+            continue
+        equity = _num(row.get("equity"))
+        initial = _num(row.get("initial_cash")) or initial_default
+        if equity is None or not initial:
+            invalid += 1
+            continue
+        pnl = equity - initial
+        series.append({"session": session, "equity": equity, "pnl": _round(pnl),
+                       "return_on_initial_cash": pnl / initial})
+    if started_before_cutoff:
+        start = LEDGER_CONTINUOUS_FROM
+        reason = ("Equity before 2026-12-03 was computed on books reset at each binding replacement; "
+                  "the ledger owner decided on 2026-12-06 not to repair it, so the series starts 2026-12-03.")
+    else:
+        start = series[0]["session"] if series else None
+        reason = "account started on or after 2026-12-03; every retained row is kept"
+    return {"series": series, "series_start": start, "series_start_reason": reason,
+            "excluded_row_count": excluded, "invalid_row_count": invalid}

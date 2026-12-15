@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Header, HTTPException, Query
 
 from .common import StrategyRouteContext, strategy_stub_reason, unavailable_lookup
+from .. import paper_results
 
 try:
     from services.control_plane.bff.models import ErrorCode
@@ -150,6 +151,129 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
         )
         meta["surfaces"] = surfaces
         return {"data": dto, "meta": meta}
+
+    @router.get("/bff/strategies/{strategy_id}/paper-results")
+    def bff_get_strategy_paper_results(
+        strategy_id: str,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        """BFF: paper fills, recorded costs and daily account equity for a strategy.
+
+        Lazy (opened by a tab), so the strategy detail and list gain no read.
+        Two owner reads, each failing on its own: the account fill history
+        (Telemetry, needs the admitted binding) and the runtime summary the
+        strategy list already reads (ledger facts and daily equity rows).
+        """
+        identity = ctx.extract_identity(authorization)
+        ctx.require_read_role(identity)
+        ctx.ensure_strategy_exists(strategy_id)
+        snapshot_at = ctx.utc_now()
+        from services.control_plane.bff.core import owner_reads
+        from services.control_plane.bff.personas.service import (
+            _PERSONA_FLEET_READ_EXECUTOR as executor,
+        )
+
+        futures: List[Future] = []
+
+        def _start(fn: Any) -> Future:
+            try:
+                fut = submit_owner_read(executor, fn)
+            except Exception as exc:  # noqa: BLE001
+                fut = Future()
+                fut.set_exception(exc)
+            futures.append(fut)
+            return fut
+
+        def _join(fut: Future) -> Any:
+            return fut.result(timeout=remaining_management_read_budget())
+
+        def _surface(source: str, error: Optional[BaseException] = None, reason: Optional[str] = None) -> Dict[str, Any]:
+            if error is None and reason is None:
+                return {"status": "ok", "source": source}
+            return {"status": "unavailable", "source": source,
+                    "reason": reason or getattr(error, "reason", None) or f"owner_read_failed:{type(error).__name__}"}
+
+        data: Dict[str, Any] = {
+            "strategy_id": strategy_id, "status": "ok", "reason": None,
+            "account": None, "fills": None, "fills_total": None, "fills_truncated": None,
+            "costs": None, "slippage": paper_results.project_slippage(), "equity": None,
+        }
+        surfaces: Dict[str, Any] = {}
+        try:
+            persona_f = _start(lambda: ctx.read_persona_state_lookup(identity, snapshot_at))
+            inputs_f = _start(ctx.read_strategy_runtime_truth_inputs)
+            try:
+                persona_lookup = _join(persona_f)
+            except Exception as exc:  # noqa: BLE001
+                persona_lookup = unavailable_lookup(f"persona directory read failed: {type(exc).__name__}")
+            try:
+                prefetched = _join(inputs_f)
+            except Exception:  # noqa: BLE001
+                prefetched = (None, [])
+            truth = ctx.read_strategy_runtime_truth(snapshot_at, persona_lookup, prefetched_inputs=prefetched)
+            entry = (truth.get("by_strategy") or {}).get(strategy_id)
+            account_ref = (entry or {}).get("paperAccount") or {}
+            if entry is None or account_ref.get("stage") != "paper" or not (
+                    account_ref.get("runtime_id") and account_ref.get("binding_id")):
+                if truth.get("status") != "ok":
+                    data.update(status="unavailable", reason=truth.get("reason") or "runtime_truth_unavailable")
+                    surfaces["paper_runtime_summary"] = _surface("telemetry_runtime_summaries", reason=data["reason"])
+                    surfaces["paper_account_history"] = _surface("telemetry_paper_account_history", reason=data["reason"])
+                else:
+                    data.update(status="empty", reason="no_admitted_binding" if entry is None else "not_paper_binding",
+                                fills=[], costs=None, equity=None)
+                    data["fills_total"], data["fills_truncated"] = 0, False
+                    surfaces["paper_runtime_summary"] = {"status": "not_applicable", "source": "telemetry_runtime_summaries",
+                                                         "reason": data["reason"]}
+                    surfaces["paper_account_history"] = {"status": "not_applicable", "source": "telemetry_paper_account_history",
+                                                         "reason": data["reason"]}
+                data["slippage"] = paper_results.project_slippage()
+            else:
+                history_f = _start(lambda: owner_reads.telemetry_paper_account_history(
+                    account_ref["runtime_id"], account_ref["binding_id"]))
+                summary = account_ref.get("summary")
+                summary_error: Optional[str] = None
+                if not isinstance(summary, dict):
+                    summary_error = ("runtime_summary_unavailable" if prefetched[0] is None or not prefetched[1]
+                                     else "runtime_summary_not_current")
+                try:
+                    history, history_error = _join(history_f), None
+                except Exception as exc:  # noqa: BLE001 - owner refusal, timeout or transport
+                    history, history_error = None, exc
+                facts = paper_results.ledger_facts(summary) if summary_error is None else None
+                currency = None
+                if history is not None:
+                    fills_all = paper_results.project_fills(history)
+                    currency = next((e["metadata"]["currency"] for e in history["events"]
+                                     if isinstance(e, dict) and isinstance(e.get("metadata"), dict)
+                                     and e["metadata"].get("currency")), None)
+                    data["fills"] = fills_all[:paper_results.FILL_RESPONSE_CAP]
+                    data["fills_total"] = len(fills_all)
+                    data["fills_truncated"] = len(fills_all) > paper_results.FILL_RESPONSE_CAP
+                    data["costs"] = paper_results.project_costs(fills_all, facts)
+                    surfaces["paper_account_history"] = _surface("telemetry_paper_account_history")
+                else:
+                    surfaces["paper_account_history"] = _surface(
+                        "telemetry_paper_account_history", history_error)
+                if summary_error is None:
+                    data["account"] = paper_results.project_account(summary, currency)
+                    data["equity"] = paper_results.project_equity(summary)
+                    surfaces["paper_runtime_summary"] = _surface("telemetry_runtime_summaries")
+                else:
+                    surfaces["paper_runtime_summary"] = _surface(
+                        "telemetry_runtime_summaries", reason=summary_error)
+                bad = [k for k, v in surfaces.items() if v.get("status") != "ok"]
+                if len(bad) == 2:
+                    data["status"], data["reason"] = "unavailable", "owner_reads_unavailable"
+                elif bad:
+                    data["status"], data["reason"] = "partial", f"{bad[0]}_unavailable"
+        finally:
+            for fut in futures:
+                if not fut.done():
+                    fut.cancel()
+        meta = dict(ctx.read_surface_meta("strategy_specs", "strategy_paper_results", snapshot_at=snapshot_at))
+        meta["surfaces"] = {**dict(meta.get("surfaces") or {}), **surfaces}
+        return {"data": data, "meta": meta}
 
     @router.patch("/bff/strategies/{strategy_id}")
     def bff_patch_strategy(
