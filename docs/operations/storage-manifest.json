@@ -3790,34 +3790,40 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_status": "bounded",
+   "cap": "frozen historical original: rows recorded before tenant and market attribution (one per dataset and card, one counter row per dataset); nothing writes or reads them since DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV, so they cannot grow",
+   "cleanup": "kept deliberately as the unattributable originals; never counted for any tenant or market; no deletion is planned",
+   "growth_driver": "none: no writer remains (the compiler writes needs_data_demand only)",
+   "growth_per_day": "0 rows",
    "kind": "table",
    "name": "needs_data_cards",
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/hypothesis_compiler.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+   "bound_proof": {
+    "file": "services/source_ingestion/hypothesis_compiler.py",
+    "contains": "no longer written or read"
+   }
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_status": "bounded",
+   "cap": "frozen historical original: rows recorded before tenant and market attribution (one per dataset and card, one counter row per dataset); nothing writes or reads them since DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV, so they cannot grow",
+   "cleanup": "kept deliberately as the unattributable originals; never counted for any tenant or market; no deletion is planned",
+   "growth_driver": "none: no writer remains (the compiler writes needs_data_demand only)",
+   "growth_per_day": "0 rows",
    "kind": "table",
    "name": "needs_data_counts",
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/hypothesis_compiler.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+   "bound_proof": {
+    "file": "services/source_ingestion/hypothesis_compiler.py",
+    "contains": "no longer written or read"
+   }
   },
   {
    "bound_status": "unreviewed",
@@ -6701,6 +6707,25 @@
    ],
    "register_class": "RC2 / RC3",
    "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "name": "services/source_ingestion/hypothesis_compiler.py::{DATA_NEEDS_TABLE}",
+   "kind": "table",
+   "owner": "source_ingestion",
+   "growth_driver": "one upsert per (tenant, market, dataset, card) when the compiler finds a card missing a dataset, inside the existing 60-second distillation tick compile call; a card already counted only refreshes seen_at. No new writer, schedule or call",
+   "growth_per_day": "at most the compile calls inside the 400 per day model call cap, times the datasets one card can miss (at most 12 prediction/idea inputs plus the declared one, about 30); worst case about 12,000 rows (about 3.6 MB with indexes at about 300 B per row) a day, typical a few dozen; measured on hosted: not yet (hosted proof stays with DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110)",
+   "cap": "DATA_NEEDS_ROW_CAP = 50,000 rows (about 15 MB with indexes); the oldest rows by seen_at beyond the cap are deleted in the same transaction as the write; the summary read lists at most 20 datasets per market and 3 markets",
+   "cleanup": "in the writing transaction: rows with seen_at older than DATA_NEEDS_RETENTION_SECONDS (30 days) are deleted, then rows beyond DATA_NEEDS_ROW_CAP; rows of tenant '' (unattributable) follow the same rules and are never read for any tenant",
+   "readers": [
+    "services/source_ingestion/discovery_summary.py",
+    "services/source_ingestion/hypothesis_compiler.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/hypothesis_compiler.py",
+    "contains": "DATA_NEEDS_ROW_CAP = 50_000"
+   },
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV"
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
