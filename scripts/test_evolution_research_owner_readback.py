@@ -7,10 +7,12 @@ dev_acceptance_stage.run_state, the path of ``dev_acceptance_stage.py state``.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,10 +22,6 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from scripts import dev_acceptance_stage as stage
-from scripts.test_verify_evolution_owner_recount import (
-    DEC_CREATED_STR, EVAL_AT_STR, NOW_STR, TENANT, _positive_snapshot,
-)
-from scripts.test_verify_research_alpha_owner_reads import NOW as RESEARCH_NOW, TENANT as RESEARCH_TENANT, sample
 
 REPO = Path(__file__).resolve().parents[1]
 PROBE_ID = "probe:evolution-research-owner-readback"
@@ -31,6 +29,22 @@ ITEMS = ("AC1", "AC2", "AC3", "AC4", "AC6")
 SHA_FE = "f" * 40
 SECRET = "viewer-secret-value"
 OWNER_TOKEN = "owner-token-value"
+
+
+# The samples belong to the two verifier test modules. A child process builds them, so their
+# imports never enter this process and disturb conftest.py's per-file module isolation.
+SAMPLES = """
+import json
+from scripts import test_verify_evolution_owner_recount as e, test_verify_research_alpha_owner_reads as r
+print(json.dumps({"evo": e._positive_snapshot(), "research": r.sample(), "tenant": e.TENANT,
+                  "stamps": [e.NOW_STR, e.EVAL_AT_STR, e.DEC_CREATED_STR, r.NOW, r.TENANT]}))
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _samples() -> str:
+    return subprocess.run([sys.executable, "-c", SAMPLES], cwd=REPO, check=True,
+                          capture_output=True, text=True).stdout.splitlines()[-1]
 
 
 def _stamp(delta_seconds: int = 0) -> str:
@@ -49,10 +63,13 @@ class World:
 
     def __init__(self):
         now = _stamp()
-        self.evo = _retime(_positive_snapshot(), {NOW_STR: now, EVAL_AT_STR: _stamp(60), DEC_CREATED_STR: _stamp(120)})
+        samples = json.loads(_samples())
+        now_str, eval_at, created_at, research_now, research_tenant = samples["stamps"]
+        self.tenant = samples["tenant"]
+        self.evo = _retime(samples["evo"], {now_str: now, eval_at: _stamp(60), created_at: _stamp(120)})
         # The later run's updated_at stays later than the rest, as in the sample.
-        self.research = _retime(sample(), {"2026-12-01T00:00:01Z": _stamp(-1), RESEARCH_NOW: now,
-                                           f'"{RESEARCH_TENANT}"': f'"{TENANT}"'})
+        self.research = _retime(samples["research"], {"2026-12-01T00:00:01Z": _stamp(-1), research_now: now,
+                                                      f'"{research_tenant}"': f'"{self.tenant}"'})
         items = [row for page in self.research["research_pages"] for row in page["body"]["items"]]
         page = self.research["research_pages"][0]["body"]
         page.update(items=items, data=items, tasks=items, next_page_token=None,
@@ -62,7 +79,7 @@ class World:
         alpha.update(items=cards, page_info={"page": 1, "page_size": 100, "total": len(cards), "next_page_token": None})
         alpha["data"]["items"] = cards
         self.research_page, self.alpha_page = page, alpha
-        self.denied: set[str] = set()
+        self.status: dict[str, int] = {}  # path -> answer this status instead of 200
         self.calls: list[tuple[str, str]] = []
         self.backend_sha = "b" * 40
 
@@ -139,16 +156,17 @@ def served():
         def do_POST(self):
             world.calls.append(("POST", self.path))
             self.rfile.read(int(self.headers["Content-Length"]))
-            claims = base64.urlsafe_b64encode(json.dumps({"tenant_id": TENANT}).encode()).decode().rstrip("=")
+            claims = base64.urlsafe_b64encode(json.dumps({"tenant_id": world.tenant}).encode()).decode().rstrip("=")
             self._send(200, {"access_token": f"h.{claims}.s"})
 
         def do_GET(self):
             url = urlsplit(self.path)
             world.calls.append(("GET", url.path))
-            if url.path in world.denied:
-                return self._send(403, {"error": "private-response-body"})
+            code = world.status.get(url.path, 200)
+            if code >= 300:
+                return self._send(code, {"error": "private-response-body"})
             try:
-                self._send(200, world.answer(url.path, parse_qs(url.query)))
+                self._send(code, world.answer(url.path, parse_qs(url.query)))
             except (KeyError, StopIteration):
                 self._send(404, {})
 
@@ -236,12 +254,49 @@ def test_one_missing_owner_holds_back_the_evolution_items(served, tmp_path, miss
     assert row["exit_code"] == 1
 
 
-def test_owner_read_denied_is_missing_without_echoing_the_body(served, tmp_path):
+@pytest.mark.parametrize("path,code,items,need", [
+    ("/evo/api/evolution/proposals", 403, ("AC3", "AC4", "AC6"), "evolution_owner"),
+    ("/pm/api/postmortems", 206, ("AC3", "AC4", "AC6"), "postmortem_owner"),
+    ("/bff/management/evolution-journal", 206, ("AC3", "AC4", "AC6"), "viewer"),
+    ("/bff/research-tasks", 206, ("AC1", "AC2"), "viewer"),
+    ("/bff/alpha-factory", 403, ("AC1", "AC2"), "viewer"),
+])
+def test_read_without_http_200_is_missing_and_names_its_source(served, tmp_path, path, code, items, need):
     world, url = served
-    world.denied.add("/evo/api/evolution/proposals")
+    world.status[path] = code
     _, row, report = _run(url, _env(url, world, tmp_path))
-    assert {_statuses(report)[n] for n in ("AC3", "AC4", "AC6")} == {"missing"}
+    assert row["exit_code"] == 1
+    for name in ITEMS:
+        expected = ("missing", [need]) if name in items else ("passed", None)
+        assert (report["items"][name]["status"], report["items"][name].get("needs")) == expected, report
+    assert need in report["needs"]
     assert "private-response-body" not in row["detail"]
+
+
+def test_absent_export_and_denied_viewer_read_are_both_named(served, tmp_path):
+    world, url = served
+    world.status["/bff/research-tasks"] = 403
+    _, _, report = _run(url, _env(url, world, tmp_path, research=False))
+    for name in ("AC1", "AC2"):
+        assert report["items"][name]["needs"] == ["research_export", "viewer"]
+        assert report["items"][name]["codes"] == ["http_403"]
+
+
+def test_record_ids_never_leave_in_diagnostic_codes(served, tmp_path):
+    world, url = served
+    world.evo = _retime(world.evo, {"dec-thresh-fail-2": "TestRecordAlice"})
+    changed = 0
+    for key in ("owner_qualification_pages", "bff_qualification_pages"):
+        for page in world.evo[key]:
+            for entry in page.get("data", page)["items"]:
+                if "TestRecordAlice" in json.dumps(entry):
+                    entry["first_failing_criterion"] = "real_threshold_signal"
+                    changed += 1
+    assert changed >= 2
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert report["items"]["AC4"]["status"] == "failed", report
+    assert "qualification_row_mismatch" in report["items"]["AC4"]["codes"]
+    assert "TestRecordAlice" not in row["detail"]
 
 
 def test_viewer_login_variables_missing(served, tmp_path):

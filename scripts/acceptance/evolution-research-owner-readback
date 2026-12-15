@@ -19,8 +19,11 @@ Sources:
     Any BFF section in the file is ignored; the probe reads those itself.
 An absent owner source makes its items "missing", which is never a pass.
 
-Output: one JSON line of statuses, counts and verifier-owned difference codes, under
-the stage's 2000-character detail limit. No token, response body or record id.
+Only HTTP 200 reads count. An item that could not be completed names the sources it
+still needs.
+
+Output: one JSON line of statuses, counts and fixed diagnostic codes, under the
+stage's 2000-character detail limit. No token, response body or record id.
 Writes nothing. Bounds per run: MAX_REQUESTS GETs after one login, MAX_BODY_BYTES
 per response, DEADLINE_SECONDS in total. Exit 0 only if every item passed, else 1.
 """
@@ -54,10 +57,36 @@ NEEDS = {
     "research_export": "RESEARCH_ALPHA_OWNER_EXPORT (owner tasks, runs, entries export)",
 }
 ITEMS = ("AC1", "AC2", "AC3", "AC4", "AC6")
+OWNER_VARIABLES = {"evolution_owner": "EVOLUTION_RECOUNT_OWNER_URL",
+                   "postmortem_owner": "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
+                   "research_export": "RESEARCH_ALPHA_OWNER_EXPORT"}
+# verify_http read labels served by an owner; every other label is a BFF read with the viewer.
+OWNER_LABELS = {"owner_decisions": "evolution_owner", "owner_qualification": "evolution_owner",
+                "owner_programs": "evolution_owner", "owner_postmortem_drafts": "postmortem_owner"}
+# The first segment of a verify_http failure. Later segments can carry record data and never leave.
+EVOLUTION_CODES = frozenset("""
+    conflicting_action_type conflicting_duplicate_decision conflicting_duplicate_postmortem
+    conflicting_duplicate_program conflicting_metric conflicting_status conflicting_target_id
+    dangling_program_link duplicate_auto_qualified_program duplicate_program duplicate_qualification_row
+    empty_sample forbidden_program_link forbidden_qualification_draft http_read_failed
+    journal_bff_parts_sum_mismatch journal_decision_mismatch journal_recount_invalid_field
+    journal_recount_mismatch malformed_decision malformed_decision_link malformed_journal_item
+    malformed_metric malformed_program malformed_program_link malformed_qualification_row
+    malformed_source malformed_status malformed_tenant missing_source non_draft_postmortem_in_draft_source
+    owner_bff_mismatch pagination_incomplete postmortem_draft_total_mismatch program_link_mismatch
+    program_qualification_mismatch qualification_infra_leak qualification_report_failed
+    qualification_row_mismatch qualification_summary_mismatch source_unavailable tenant_mismatch
+    tenant_missing tenant_unverifiable unresolved_incident_classification unresolved_persona_classification
+    untraceable_auto_qualified_program untraceable_program_decision_link window_drift
+""".split())
 
 
 class Unavailable(Exception):
     """A read that could not be completed; the message is probe-owned."""
+
+    def __init__(self, code: str, source: str | None = None):
+        super().__init__(code)
+        self.source = source
 
 
 def _load(name: str):
@@ -85,11 +114,13 @@ class Reader:
             raise Unavailable("deadline")
         try:
             with self.opener.open(request, timeout=min(REQUEST_TIMEOUT, remaining)) as response:
-                raw = response.read(MAX_BODY_BYTES + 1)
+                status, raw = response.status, response.read(MAX_BODY_BYTES + 1)
         except urllib.error.HTTPError as exc:
             raise Unavailable(f"http_{exc.code}") from None
         except Exception as exc:  # never echo URLs, headers or bodies
             raise Unavailable(type(exc).__name__.lower()) from None
+        if status != 200:  # 206 and other 2xx are not the complete read the contracts require
+            raise Unavailable(f"http_{status}")
         if len(raw) > MAX_BODY_BYTES:
             raise Unavailable("body_cap")
         try:
@@ -128,29 +159,31 @@ def login(reader: Reader, env) -> tuple[str, str, str]:
     return base, token, tenant
 
 
-def _codes(failures: list[str]) -> list[str]:
-    """The leading verifier-owned words of each failure; later segments can name records."""
-    found = []
-    for failure in failures:
-        words = []
-        for part in str(failure).split(":")[:2]:
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\[\]]{0,47}", part):
-                break
-            words.append(part)
-        found.append(":".join(words)[:48] or "unlabelled")
-    return list(dict.fromkeys(found))
+def _evolution_code(failure: str) -> str:
+    head = failure.split(":", 1)[0]
+    return head if head in EVOLUTION_CODES else "other"
 
 
-def item(status: str, counts=None, failures=(), needs=()) -> dict:
+def _research_code(failure: str) -> str:
+    """verify_snapshot failures are its own field locations; row positions are dropped."""
+    location = re.sub(r"\[\d+\]", "", failure)
+    return location if re.fullmatch(r"[a-z_]+(\.[a-z_]+)*", location) else "other"
+
+
+def item(status: str, counts=None, failures=(), needs=(), code=str) -> dict:
     result = {"status": status}
     if needs:
-        result["needs"] = list(needs)
+        result["needs"] = sorted(needs)
     if counts:
-        result["counts"] = {k: v for k, v in counts.items() if v is not None}
+        result["counts"] = {k: v for k, v in counts.items() if type(v) is int}
     if failures:
         result["diffs"] = len(failures)
-        result["codes"] = _codes(list(failures))[:MAX_CODES]
+        result["codes"] = list(dict.fromkeys(code(str(f))[:48] for f in failures))[:MAX_CODES]
     return result
+
+
+def absent(sources, env) -> set[str]:
+    return {need for need in sources if not env.get(OWNER_VARIABLES[need], "")}
 
 
 # --- Evolution: AC3, AC4, AC6 ----------------------------------------------------------------------
@@ -176,9 +209,6 @@ def evolution(reader: Reader, env, viewer) -> dict:
                             env.get("EVOLUTION_RECOUNT_OWNER_TOKEN", "")),
               "postmortems": (env.get("EVOLUTION_RECOUNT_POSTMORTEMS_URL", "").rstrip("/"),
                               env.get("EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN", ""))}
-    needs = [need for kind, need in (("evolution", "evolution_owner"), ("postmortems", "postmortem_owner"))
-             if not owners[kind][0]]
-
     def requester(kind: str, path: str):
         url, key = (base, token) if kind == "bff" else owners[kind]
         return reader.get(url, path, key, tenant)
@@ -199,17 +229,16 @@ def evolution(reader: Reader, env, viewer) -> dict:
                 "followup": links["incident_followup_linked_count"],
                 "severity1": links["incident_severity_linked_count"]},
     }
-    unread = any(f.startswith("http_read_failed") for f in failures)
+    unread = {OWNER_LABELS.get(f.split(":")[1], "viewer")
+              for f in failures if f.startswith("http_read_failed:")}
+    needs = absent(("evolution_owner", "postmortem_owner"), env) | unread
     result = {}
     for name in ("AC3", "AC4", "AC6"):
         mine = [f for f in failures if _own_group(f) in (name, None)]
         ok = not mine and (name != "AC6" or links["zero_forbidden_links_verified"] is True)
-        if needs:  # BFF-only run: its differences are shown, but it is not an owner recount
-            result[name] = item("missing", counts[name], mine, needs)
-        elif unread:
-            result[name] = item("missing", counts[name], mine)
-        else:
-            result[name] = item("passed" if ok else "failed", counts[name], mine)
+        # With a source absent or unread the differences are shown, but it is not an owner recount.
+        status = "missing" if needs else "passed" if ok else "failed"
+        result[name] = item(status, counts[name], mine, needs, _evolution_code)
     return result
 
 
@@ -231,7 +260,7 @@ def _owner_export(path: str, research) -> dict:
                               parse_constant=research.invalid_constant)
         return {k: document[k] for k in ("tasks", "runs", "entries", "personas") if k in document}
     except Exception:
-        raise Unavailable("owner_export_unreadable") from None
+        raise Unavailable("owner_export_unreadable", "research_export") from None
 
 
 def research_alpha(reader: Reader, env, viewer) -> dict:
@@ -241,7 +270,12 @@ def research_alpha(reader: Reader, env, viewer) -> dict:
 
     def fetch(route: str, query: dict):
         query = {k: str(v).lower() if isinstance(v, bool) else v for k, v in query.items() if v is not None}
-        return reader.get(base, route + ("?" + urllib.parse.urlencode(query) if query else ""), token, tenant)
+        url = route + ("?" + urllib.parse.urlencode(query) if query else "")
+        try:
+            return reader.get(base, url, token, tenant)
+        except Unavailable as exc:
+            exc.source = "viewer"
+            raise
 
     snapshot = _owner_export(path, research) if path else {}
     snapshot.update(research_pages=[], details=[], alpha_pages=[])
@@ -286,7 +320,9 @@ def research_alpha(reader: Reader, env, viewer) -> dict:
              "admission_cards")):
         # A structural failure stops the verifier early: an item it never reached did not pass.
         status = "failed" if mine else "passed" if report["passed"] or reached in counts else "missing"
-        result[name] = item(status, {k: counts.get(k) for k in keys}, mine)
+        lacking = not {"tasks", "runs", "entries"} <= set(snapshot)
+        needs = ["research_export"] if status == "missing" and lacking else []
+        result[name] = item(status, {k: counts.get(k) for k in keys}, mine, needs, _research_code)
     return result
 
 
@@ -294,17 +330,22 @@ def main(env=None) -> int:
     env = os.environ if env is None else env
     reader = Reader()
     results: dict = {}
+    groups = ((("AC1", "AC2"), research_alpha, ("research_export",)),
+              (("AC3", "AC4", "AC6"), evolution, ("evolution_owner", "postmortem_owner")))
     try:
         viewer = login(reader, env)
     except Unavailable as exc:
-        results = {name: item("missing", failures=[str(exc)], needs=["viewer"]) for name in ITEMS}
+        for names, _, sources in groups:
+            needs = absent(sources, env) | {"viewer"}
+            results.update({name: item("missing", failures=[str(exc)], needs=needs) for name in names})
     else:
-        for names, check in ((("AC1", "AC2"), research_alpha), (("AC3", "AC4", "AC6"), evolution)):
+        for names, check, sources in groups:
             try:
                 results.update(check(reader, env, viewer))
             except Exception as exc:  # fail closed; only probe-owned words or the type name leave
                 code = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
-                results.update({name: item("missing", failures=[code]) for name in names})
+                needs = absent(sources, env) | ({getattr(exc, "source", None)} - {None})
+                results.update({name: item("missing", failures=[code], needs=needs) for name in names})
     used = sorted({need for value in results.values() for need in value.get("needs", ())})
     report = {"schema": SCHEMA, "items": {name: results[name] for name in ITEMS},
               "needs": {need: NEEDS[need] for need in used}, "requests": reader.requests}
