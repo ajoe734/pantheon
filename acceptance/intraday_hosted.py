@@ -229,8 +229,19 @@ def check_identity(root, expected_backend=None, expected_frontend=None):
     need(profile in ("read-only", "operator-live"), "deployment_profile_invalid")
     mode = manifest.get("buildMode")
     need(isinstance(mode, dict), "build_mode_missing")
+    posture = version.get("config_posture")
+    posture = posture if isinstance(posture, dict) else {}
+    absent = [f"identity/deployment.json:buildMode.{k}" for k in ("VITE_BFF_MODE", "VITE_BFF_FALLBACK", "VITE_BFF_EMBEDDED_BEARER_TOKEN")
+              if mode.get(k) in (None, "")]
+    absent += [f"identity/version.json:config_posture.{k}" for k in ("auth_mode", "auth_stub") if posture.get(k) is None]
+    if absent:
+        raise Unproven("missing_native_fields", absent)
     need(mode.get("VITE_BFF_REAL_WRITES") == ("true" if profile == "operator-live" else "false")
          and mode.get("VITE_BFF_ALLOW_DEV_STUB_WRITES") == "false", "profile_build_mode_conflict")
+    # auto_deploy_dev_pair.inspect_pair: live, strict, no embedded token, strict non-stub auth
+    need(mode["VITE_BFF_MODE"] == "live" and mode["VITE_BFF_FALLBACK"] == "strict"
+         and mode["VITE_BFF_EMBEDDED_BEARER_TOKEN"] == "false"
+         and posture["auth_mode"] == "strict" and posture["auth_stub"] is False, "profile_auth_posture_inconsistent")
     need(expected_backend in (None, backend), "backend_not_expected")
     need(expected_frontend in (None, frontend), "frontend_not_expected")
     return {"backend_sha": backend, "frontend_sha": frontend}
@@ -778,14 +789,16 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
     # one strategy original: the producer's decision_id is hashed from these artifact fields, so all copies must carry one
     sd = settled["decision_out"]
-    art = {k: ids(k, decision, out, sd) for k in ("artifact_registry_id", "artifact_version", "artifact_checksum", "action")}
-    missing = [f"{chain.name}/{label}:metadata.{k}" for label, rec in
+    art = {k: ids(k, decision, out, sd) for k in ("artifact_registry_id", "artifact_id", "artifact_version", "artifact_checksum", "action", "strategy_id")}
+    top = ("action", "strategy_id")  # producer stamps these at top level, the rest under metadata
+    missing = [f"{chain.name}/{label}:{'' if k in top else 'metadata.'}{k}" for label, rec in
                (("decision.json", decision), ("pending.json:decision_out", out), ("settlement.json:decision_out", sd))
-               for k in art if (rec.get(k) if k == "action" else meta_of(rec).get(k)) in (None, "")]
-    missing += [f"{chain.name}/decision.json:metadata.{k}" for k, v in art.items() if v in (None, "")]
+               for k in art if (rec.get(k) if k in top else meta_of(rec).get(k)) in (None, "")]
     if missing:
         raise Unproven("missing_native_fields", missing)
     need(all(isinstance(v, str) for v in art.values()), "artifact_identity_invalid")
+    # producer loads the artifact with registry_id=artifact_id, so both must name the one registry record
+    need(art["artifact_id"] == art["artifact_registry_id"], "artifact_identity_conflict")
     ids("source_worker", decision, out, settled["decision_out"])  # producer identity must not contradict across copies
     ids("market_input_snapshot_id", decision, out)  # the producer's one snapshot id: any two layers differing conflict
     keys = ("persona_id", "persona_capital_binding_id")

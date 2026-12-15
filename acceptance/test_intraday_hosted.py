@@ -66,7 +66,10 @@ def write(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
-ART = {"artifact_registry_id": "reg-1", "artifact_version": "v1", "artifact_checksum": "a" * 64}
+ART = {"artifact_registry_id": "reg-1", "artifact_id": "reg-1", "artifact_version": "v1", "artifact_checksum": "a" * 64}
+
+
+LIVE = {"VITE_BFF_MODE": "live", "VITE_BFF_FALLBACK": "strict", "VITE_BFF_EMBEDDED_BEARER_TOKEN": "false"}
 
 
 def DMETA(plan, freq):
@@ -118,11 +121,11 @@ def build(root):
     add_day(store, "2317", days[0], quarantine=True)
     write(root / "identity" / "deployment.json", {"schemaVersion": 1, "app": "execute-plans", "repository": "ajoe734/execute-plans",
                                                   "sourceBranch": "dev", "deploymentState": "accepted", "deploymentProfile": "read-only",
-                                                  "buildMode": {"VITE_BFF_REAL_WRITES": "false", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false"}, "bffCommitEvidence": True,
+                                                  "buildMode": {**LIVE, "VITE_BFF_REAL_WRITES": "false", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false"}, "bffCommitEvidence": True,
                                                   "bffCommit": "b" * 40, "frontendSha": "f" * 40,
                                                   "releaseAdmission": {"backend": {"commitSha": "b" * 40},
                                                                        "frontend": {"commitSha": "f" * 40}}})
-    write(root / "identity" / "version.json", {"source_commit_sha": "b" * 40})
+    write(root / "identity" / "version.json", {"source_commit_sha": "b" * 40, "config_posture": {"auth_mode": "strict", "auth_stub": False}})
     write(root / "mount.json", {"df_source": "/dev/sdb", "df_mount": "/mnt/intraday", "hostname": HOST,
                                 "path": STORE_PATH, "measured_path": "/mnt/intraday/store", "measured_at": "2026-11-30T00:00:00Z",
                                 "df_size_bytes": 100 * 10**9, "df_avail_bytes": 60 * 10**9})
@@ -134,7 +137,7 @@ def build(root):
     pending = st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG")
     out = {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A", "timestamp": plan.decision_time,
            "direction": "LONG", "binding_id": "bind-1", "source_worker": "paper-signal-producer", "environment": "paper",
-           "action": "BUY", "metadata": {**ART, "is_real_order": False, "is_real_capital": False, "tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+           "action": "BUY", "strategy_id": "strategy-A", "metadata": {**ART, "is_real_order": False, "is_real_capital": False, "tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
                         "bar_availability_ts": plan.bar_availability_ts,
                         "market_input_bar_frequency": "1m", "decision_time": plan.decision_time,
                         "market_input_observed_at": plan.bar_availability_ts, "execution_target_bar_start": plan.execution_target_bar_start, **DBAR(plan)}}
@@ -144,7 +147,7 @@ def build(root):
     graded = st.grade(settled, t_rows, now="2026-11-11T18:00:00+08:00")
     chain = root / "chains" / "c1"
     write(chain / "decision.json", {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A",
-                                    "timestamp": plan.decision_time, "direction": "LONG", "binding_id": "bind-1", "action": "BUY",
+                                    "timestamp": plan.decision_time, "direction": "LONG", "binding_id": "bind-1", "action": "BUY", "strategy_id": "strategy-A",
                                     "source_worker": "paper-signal-producer", "environment": "paper",
                                     "metadata": DMETA(plan, "1m")})
     write(chain / "pending.json", pending)
@@ -1971,7 +1974,7 @@ def test_reconciliation_schema_must_be_formal(root):
 def test_profile_build_mode_conflict_is_rejected(root):
     path = root / "identity" / "deployment.json"
     value = json.loads(path.read_text())
-    value["buildMode"] = {"VITE_BFF_REAL_WRITES": "true", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "true"}
+    value["buildMode"] = {**LIVE, "VITE_BFF_REAL_WRITES": "true", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "true"}
     write(path, value)
     assert run(root)["checks"]["identity"]["reason"] == "profile_build_mode_conflict"
 
@@ -1979,6 +1982,56 @@ def test_profile_build_mode_conflict_is_rejected(root):
 def test_operator_live_profile_is_accepted(root):
     path = root / "identity" / "deployment.json"
     value = json.loads(path.read_text())
-    value.update(deploymentProfile="operator-live", buildMode={"VITE_BFF_REAL_WRITES": "true", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false"})
+    value.update(deploymentProfile="operator-live", buildMode={**LIVE, "VITE_BFF_REAL_WRITES": "true", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false"})
     write(path, value)
     assert run(root)["verdict"] == "passed"
+
+
+def _edit_json(root, rel, fn):
+    path = root / rel
+    value = json.loads(path.read_text())
+    fn(value)
+    write(path, value)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda v: v["buildMode"].update(VITE_BFF_MODE="mock"),
+    lambda v: v["buildMode"].update(VITE_BFF_FALLBACK="stub"),
+    lambda v: v["buildMode"].update(VITE_BFF_EMBEDDED_BEARER_TOKEN="true"),
+])
+def test_manifest_must_be_live_strict(root, fn):
+    _edit_json(root, "identity/deployment.json", fn)
+    assert run(root)["checks"]["identity"]["reason"] == "profile_auth_posture_inconsistent"
+
+
+@pytest.mark.parametrize("fn", [
+    lambda v: v["config_posture"].update(auth_stub=True),
+    lambda v: v["config_posture"].update(auth_mode="open"),
+])
+def test_version_posture_must_be_strict_non_stub(root, fn):
+    _edit_json(root, "identity/version.json", fn)
+    assert run(root)["checks"]["identity"]["reason"] == "profile_auth_posture_inconsistent"
+
+
+def test_missing_posture_is_unproven_and_named(root):
+    _edit_json(root, "identity/version.json", lambda v: v.pop("config_posture"))
+    res = run(root)
+    assert res["verdict"] != "passed"
+    assert "identity/version.json:config_posture.auth_mode" in json.dumps(res["missing"])
+
+
+def test_decision_strategy_id_conflict_is_rejected(root):
+    _chain_edit(root, "decision.json", lambda v: v.update(strategy_id="strategy-B"))
+    assert run(root)["verdict"] != "passed"
+
+
+def test_decision_artifact_id_conflict_is_rejected(root):
+    _chain_edit(root, "decision.json", lambda v: v["metadata"].update(artifact_id="reg-2"))
+    assert run(root)["verdict"] != "passed"
+
+
+def test_missing_action_names_top_level_path(root):
+    _chain_edit(root, "decision.json", lambda v: v.pop("action"))
+    res = run(root)
+    blob = json.dumps(res)
+    assert res["verdict"] != "passed" and "decision.json:action" in blob and "metadata.action" not in blob
