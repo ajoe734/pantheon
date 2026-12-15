@@ -33,7 +33,7 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 try:
     from services.source_ingestion.hypothesis_card import (
@@ -528,15 +528,67 @@ def stage_no_fallback_drafts(board: Dict[str, Any], now: datetime) -> Dict[str, 
     return _stage(name, "passed", "zero_new_fallback_drafts", count=0, **values)
 
 
-def _governed_snapshots(board: Dict[str, Any]) -> List[Tuple[datetime, str]]:
+class _EvaluationSnapshot(NamedTuple):
+    window_end: datetime
+    snapshot_id: str
+    window_start: Optional[str]
+    history_depth: Optional[int]
+
+
+def _governed_snapshots(board: Dict[str, Any]) -> List[_EvaluationSnapshot]:
     found = []
     for template in _list(_dict(board.get("data")).get("templates")):
         context = _dict(_dict(_dict(template).get("evaluation")).get("evaluation_context"))
         snapshot = str(context.get("governed_snapshot_id") or "").strip()
         day = _parse_time(context.get("window_end"))
         if snapshot and day:
-            found.append((day, snapshot))
-    return sorted(found)
+            depth = _int(context.get("history_depth"))
+            start = context.get("window_start")
+            found.append(_EvaluationSnapshot(
+                day, snapshot, str(start) if start is not None else None,
+                depth if depth is not None and depth > 0 else None,
+            ))
+    # Preserve the dataset stage's tie-break even when some depths are missing.
+    return sorted(found, key=lambda row: (row.window_end, row.snapshot_id))
+
+
+def _history_depth_summary(snapshots: List[_EvaluationSnapshot]) -> Dict[str, Any]:
+    """Report stored evidence for one latest window. Never backfill from older evaluations."""
+    summary: Dict[str, Any] = {
+        "governed_snapshot_id": None, "window_start": None, "history_depth": None,
+        "history_depth_status": "unavailable", "history_depth_samples": 0, "history_depth_missing": 0,
+    }
+    if not snapshots:
+        return summary
+    newest = snapshots[-1].window_end
+    latest = [row for row in snapshots if row.window_end == newest and row.snapshot_id.startswith("gmd-")]
+    if not latest:
+        return summary
+    # Lexical order can break a tie for the existing freshness check, but cannot
+    # establish which of two different evaluations supplied the history.
+    if len({row.snapshot_id for row in latest}) > 1:
+        return dict(summary, history_depth_status="ambiguous_snapshot")
+    first = latest[0]
+    summary["governed_snapshot_id"] = first.snapshot_id
+    if len({row.window_start for row in latest}) > 1:
+        return dict(summary, history_depth_status="ambiguous_window")
+    if first.window_start is not None:
+        start = _parse_time(first.window_start)
+        if start is None or start > newest:
+            return dict(summary, history_depth_status="invalid_window")
+        summary["window_start"] = start.date().isoformat()
+
+    depths = [row.history_depth for row in latest if row.history_depth is not None]
+    missing = len(latest) - len(depths)
+    summary.update(history_depth_samples=len(depths), history_depth_missing=missing)
+    if not depths:
+        return dict(summary, history_depth_status="missing")
+    low, high = min(depths), max(depths)
+    if low != high or missing:
+        # Keep the observed range without claiming a single depth for the window.
+        return dict(summary, history_depth_status="inconsistent" if low != high else "partial",
+                    history_depth_min=low, history_depth_max=high)
+    return dict(summary, history_depth_status="observed", history_depth=low)
 
 
 def stage_governed_market_dataset(board: Dict[str, Any], now: datetime) -> Dict[str, Any]:
@@ -547,7 +599,8 @@ def stage_governed_market_dataset(board: Dict[str, Any], now: datetime) -> Dict[
     snapshots = _governed_snapshots(board)
     if not snapshots:
         return _failed(name, "no_governed_snapshot_recorded")
-    day, snapshot = snapshots[-1]
+    latest = snapshots[-1]
+    day, snapshot = latest.window_end, latest.snapshot_id
     values = {"snapshot_id": snapshot, "day": day.strftime("%Y-%m-%d")}
     if not snapshot.startswith("gmd-"):
         return _failed(name, "snapshot_not_governed_market", **values)
@@ -633,9 +686,10 @@ def stage_templates_evaluated(board: Dict[str, Any], now: datetime) -> Dict[str,
         return _failed(name, reason)
     registered, _ = _count(board, "templates_registered")
     snapshots = _governed_snapshots(board)
-    newest = snapshots[-1][0] if snapshots else None
+    newest = snapshots[-1].window_end if snapshots else None
     values = {"evaluated": evaluated, "registered": registered,
-              "newest_evaluation_day": newest.strftime("%Y-%m-%d") if newest else None}
+              "newest_evaluation_day": newest.strftime("%Y-%m-%d") if newest else None,
+              **_history_depth_summary(snapshots)}
     if not evaluated:
         return _failed(name, "no_template_evaluated", **values)
     if newest is None:
