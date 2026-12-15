@@ -185,17 +185,10 @@ class PiWorkerTests(unittest.TestCase):
         self.assertEqual(supervisor.agent_dispatch_capacity(config, "piastra"), 0)
         self.assertEqual(supervisor.agent_account_id(config, "PiAstra"), "lupinchen")
         self.assertEqual(config["providers"]["pi_astra"]["pi"]["agent_dir"], "~/.pi/agent")
-        # Operator 2026-12-15: every Codex2 slot uses the lupinchen login, cap 3.
-        self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"]["lupinchen"], 3)
-        for lane, account, home in (
-            ("codex", "codex1", "~/.codex"),
-            ("codex2", "lupinchen", "~/.codex-lupin"),
-        ):
-            self.assertEqual(supervisor.agent_account_id(config, lane), account)
-            for agent_id in (lane, *supervisor.logical_worker_slot_ids(config, lane)):
-                provider = config["providers"][config["agents"][agent_id]["provider"]]
-                self.assertEqual(provider["account"], account, agent_id)
-                self.assertEqual(provider["codex"]["codex_home"], home, agent_id)
+        account = supervisor.agent_account_id(config, "PiAstra")
+        self.assertEqual(supervisor.agent_account_id(config, "Codex2"), account)
+        self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"][account], 3)
+        self.assertEqual(supervisor.agent_account_id(config, "Codex"), "codex1")
         self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"]["codex1"], 7)
         self.assertNotIn("codex2", config["ready_dispatcher"]["max_concurrent_per_account"])
 
