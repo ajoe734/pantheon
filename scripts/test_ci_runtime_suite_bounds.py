@@ -4,15 +4,17 @@
 background and prints their logs afterwards. Before this change a hung suite
 used up the 15-minute step limit, the logs were never printed, and the hung
 suite could not be identified (3 of 37 runs on 2026-12-01/02). These tests pin
-the bounds and run the real step script against throwaway suites.
+the bounds and run the real runtime and misc steps against throwaway suites.
 """
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,3 +105,156 @@ def test_the_test_sweep_does_not_run_these_suites_again():
     swept = ci_test_inventory.sweep_files(ROOT)
     doubled = [f for f in swept if f.startswith(tuple(f"services/{n}/" for n in SUITES[:3]))]
     assert doubled == []
+
+
+MISC = ("persona", "execution", "registry", "evolution", "policy-learning")
+
+
+def misc_step() -> dict:
+    workflow = yaml.safe_load(BRANCH_CI.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["service-suites-misc"]
+    (step,) = [s for s in job["steps"] if s.get("name") == "Run misc service tests (parallel per service)"]
+    assert job["timeout-minutes"] == 20
+    assert "MISC_JOB_STARTED=$EPOCHSECONDS" in job["steps"][0]["run"]
+    return step
+
+
+def test_misc_budget_and_inventory():
+    from scripts import ci_test_inventory
+
+    step = misc_step()
+    limit = int(step["env"]["SUITE_LIMIT_SECONDS"])
+    assert 0 < int(step["env"]["TEST_STACK_DUMP_SECONDS"]) < limit
+    assert limit + KILL_AFTER_SECONDS + 60 <= step["timeout-minutes"] * 60 == 900
+    script = step["run"]
+    assert f'timeout -s ABRT -k {KILL_AFTER_SECONDS} "$remaining"' in script
+    assert script.count("-m pytest") == len(MISC)
+    coverage = ci_test_inventory.covered_files(ROOT, with_sweep=False)
+    tracked = ci_test_inventory.tracked_test_files(ROOT)
+    for name in MISC:
+        assert (f'suite {name} python3 -X faulthandler -m pytest -q -p no:cacheprovider '
+                f'-o "$dump" services/{name}') in script
+        files = [f for f in tracked if f.startswith(f"services/{name}/")]
+        assert files and all(coverage.get(f) == "whole" for f in files)
+
+
+# Each file runs in its own real pytest process. The barrier fails if the
+# four slots become sequential. The marker checks the order within slot four.
+MISC_TEST = """
+import os, subprocess, sys, time
+from pathlib import Path
+
+def test_misc_suite():
+    name = Path(__file__).parent.name
+    data = Path(os.environ["RUNNER_TEMP"]) / "misc-data" / name
+    assert Path(os.environ["TMPDIR"]) == data / "tmp"
+    if name in ("persona", "evolution"):
+        assert Path(os.environ["EVOLUTION_DATA_DIR"]) == data / "evo"
+        assert Path(os.environ["INCIDENT_DATA_DIR"]) == data / "inc"
+    if name == "persona":
+        assert os.environ["COMPOSE_PROFILES"] == "core"
+    if name == "registry":
+        assert Path(os.environ["WANDB_LOCAL_STORE_DIR"]) == data / "data"
+    if name == "policy-learning":
+        assert Path(os.environ["POLICY_LEARNING_DATA_DIR"]) == data / "data"
+        assert Path("evolution.finished").exists()
+    Path(name + ".pid").write_text(str(os.getpid()))
+    while len(list(Path(".").glob("*.pid"))) < 4:
+        time.sleep(0.02)
+    if name == "evolution" and os.environ["HANG"] == "policy-learning":
+        time.sleep(1)
+    if name == os.environ["HANG"]:
+        # A child ignoring ABRT would keep the log pipe open after pytest dies.
+        child = subprocess.Popen([sys.executable, "-c",
+            "import signal,time; signal.signal(signal.SIGABRT, signal.SIG_IGN); time.sleep(60)"])
+        Path("child.pid").write_text(str(child.pid))
+        time.sleep(60)
+    Path(name + ".finished").touch()
+    assert name != os.environ["FAIL"], "misc assertion failure"
+"""
+
+
+def run_misc(tmp_path, *, fail="", hang="", empty_receipt=False, job_remaining=None):
+    step = misc_step()
+    for name in MISC:
+        directory = tmp_path / "services" / name
+        directory.mkdir(parents=True)
+        (directory / "test_case.py").write_text(MISC_TEST)
+    logs = tmp_path / "misc-logs"
+    logs.mkdir()
+    if empty_receipt:
+        (logs / "registry.result").symlink_to(os.devnull)
+    # Use this interpreter's pytest, without unrelated host plugins.
+    python3 = tmp_path / "python3"
+    python3.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    python3.chmod(0o755)
+    started = int(time.time())
+    if job_remaining is not None:
+        started -= 20 * 60 - job_remaining
+    env = {**os.environ, **step["env"], "RUNNER_TEMP": str(tmp_path),
+           "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+           "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "SUITE_LIMIT_SECONDS": "5",
+           "TEST_STACK_DUMP_SECONDS": "1", "MISC_JOB_STARTED": str(started),
+           "FAIL": fail, "HANG": hang}
+    done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, env=env,
+                          text=True, capture_output=True, timeout=12)
+    out = done.stdout + done.stderr
+    assert out.count("::group::services/") == len(MISC), out
+    for marker in tmp_path.glob("*.pid"):
+        # Linux may still have an already-dead orphan waiting for init to reap it.
+        stat = Path("/proc") / marker.read_text() / "stat"
+        try:
+            assert stat.read_text().split()[2] == "Z", marker
+        except FileNotFoundError:
+            pass
+    return done.returncode, out
+
+
+def test_misc_passes_only_after_all_five_suites_run(tmp_path):
+    code, out = run_misc(tmp_path)
+    assert code == 0, out
+    assert out.count("1 passed") == 5
+    for name in MISC:
+        assert f"::group::services/{name} (exit 0," in out
+        assert (tmp_path / f"{name}.finished").exists()
+
+
+def test_misc_assertion_failure_preserves_output_and_runs_next_suite(tmp_path):
+    code, out = run_misc(tmp_path, fail="evolution")
+    assert code == 1, out
+    assert "::error title=Misc suite failed::evolution exited 1" in out
+    assert "misc assertion failure" in out
+    assert "::group::services/policy-learning (exit 0," in out
+    assert out.count("1 passed") == 4
+
+
+@pytest.mark.parametrize("name", ["registry", "evolution", "policy-learning"])
+def test_misc_hang_reports_stack_and_respects_shared_deadline(tmp_path, name):
+    code, out = run_misc(tmp_path, hang=name)
+    assert code == 1, out
+    assert f"::error title=Misc suite hung::{name} ran past" in out
+    assert f"::group::services/{name} (exit 124," in out
+    assert "in test_misc_suite" in out and (tmp_path / "child.pid").exists()
+    if name == "evolution":
+        assert not (tmp_path / "policy-learning.pid").exists()
+        assert "::group::services/policy-learning (exit not-started," in out
+        assert out.count("1 passed") == 3
+    else:
+        assert out.count("1 passed") == 4
+    if name == "policy-learning":
+        logs = tmp_path / "misc-logs"
+        first = (logs / "evolution.result").read_text().split()
+        second = (logs / "policy-learning.result").read_text().split()
+        assert 0 < int(second[2]) <= int(first[2]) - int(first[1]) < 5
+
+
+def test_misc_empty_receipt_fails_even_if_pytest_passed(tmp_path):
+    code, out = run_misc(tmp_path, empty_receipt=True)
+    assert code == 1 and out.count("1 passed") == 5, out
+    assert "::error title=Misc suite failed::registry exited missing" in out
+
+
+def test_misc_exhausted_job_budget_never_launches_unbounded_timeout_zero(tmp_path):
+    code, out = run_misc(tmp_path, job_remaining=90)
+    assert code == 1 and out.count("exit not-started") == 5, out
+    assert not list(tmp_path.glob("*.pid"))
