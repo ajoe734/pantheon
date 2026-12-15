@@ -490,6 +490,135 @@ def test_denied_owner_read_keeps_a_read_data_difference_failed(served, tmp_path)
     assert report["items"]["AC2"]["status"] == "missing", report
 
 
+def _answer_with(world, target, change):
+    original = world.answer
+
+    def answer(path, query):
+        body = original(path, query)
+        return change(json.loads(json.dumps(body))) if path == target else body
+
+    world.answer = answer
+
+
+@pytest.mark.parametrize("path,need", [
+    ("/evo/api/evolution/proposals", "evolution_owner"),
+    ("/evo/api/evolution/programs", "evolution_owner"),
+    ("/evo/api/evolution/program-qualification", "evolution_owner"),
+    ("/pm/api/postmortems", "postmortem_owner"),
+    ("/bff/management/evolution-journal", "viewer"),
+    ("/bff/management/evolution-qualification", "viewer"),
+    ("/bff/evolution-programs", "viewer"),
+    ("/api/v1/postmortems", "viewer"),
+])
+def test_null_read_is_missing_names_its_source_and_reports_no_counts(served, tmp_path, path, need):
+    world, url = served
+    _answer_with(world, path, lambda body: None)
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert row["exit_code"] == 1
+    for name in ("AC3", "AC4", "AC6"):
+        result = report["items"][name]
+        assert (result["status"], result.get("needs")) == ("missing", [need]), report
+        assert "counts" not in result, report
+    assert report["items"]["AC1"]["status"] == report["items"]["AC2"]["status"] == "passed"
+
+
+def test_unavailable_journal_surface_is_missing_and_names_the_viewer(served, tmp_path):
+    world, url = served
+
+    def down(body):
+        body.setdefault("meta", {}).setdefault("surfaces", {})["postmortems"] = {"status": "unavailable"}
+        return body
+
+    _answer_with(world, "/bff/management/evolution-journal", down)
+    _, row, report = _run(url, _env(url, world, tmp_path))
+    assert row["exit_code"] == 1
+    for name in ("AC3", "AC4", "AC6"):
+        result = report["items"][name]
+        assert (result["status"], result["needs"]) == ("missing", ["viewer"]), report
+        assert "source_unavailable" in result["codes"] and "counts" not in result, report
+
+
+def _unavailable_research_list(body):
+    """The BFF's 200 answer when the Research owner cannot be read."""
+    body.update(items=[], data=[], tasks=[], next_page_token=None,
+                page_info={"page_size": 200, "total": 0, "next_page_token": None})
+    body["meta"]["status"] = body["meta"]["surfaces"]["research_tasks"]["status"] = "unavailable"
+    return body
+
+
+def _unavailable_alpha(surface):
+    def change(body):
+        body["meta"]["surfaces"][surface]["status"] = "unavailable"
+        return body
+
+    return change
+
+
+@pytest.mark.parametrize("research", [True, False], ids=["export", "viewer_only"])
+def test_unavailable_research_list_is_missing_not_an_empty_sample(served, tmp_path, research):
+    world, url = served
+    _answer_with(world, "/bff/research-tasks", _unavailable_research_list)
+    _, row, report = _run(url, _env(url, world, tmp_path, research=research))
+    assert row["exit_code"] == 1
+    needs = ["viewer"] if research else ["research_export", "viewer"]
+    for name in ("AC1", "AC2"):
+        result = report["items"][name]
+        assert (result["status"], result["needs"], result["codes"]) == \
+            ("missing", needs, ["source_unavailable"]), report
+    assert "bff_listed" not in report["items"]["AC1"].get("counts", {})
+    assert "viewer" in report["needs"]
+
+
+@pytest.mark.parametrize("surface", ["alpha_factory", "alpha_factory_runs"])
+@pytest.mark.parametrize("research", [True, False], ids=["export", "viewer_only"])
+def test_unavailable_alpha_read_holds_back_only_ac2(served, tmp_path, surface, research):
+    world, url = served
+    _answer_with(world, "/bff/alpha-factory", _unavailable_alpha(surface))
+    _, _, report = _run(url, _env(url, world, tmp_path, research=research))
+    result = report["items"]["AC2"]
+    assert (result["status"], result["codes"]) == ("missing", ["source_unavailable"]), report
+    assert "viewer" in result["needs"] and "bff_replicated" not in result.get("counts", {})
+    if research:
+        assert report["items"]["AC1"]["status"] == "passed", report
+    else:
+        assert report["items"]["AC1"]["needs"] == ["research_export"], report
+
+
+def test_unavailable_alpha_read_keeps_a_research_difference_failed(served, tmp_path):
+    world, url = served
+    _pairing_drift(world)
+    _answer_with(world, "/bff/alpha-factory", _unavailable_alpha("alpha_factory"))
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    assert report["items"]["AC1"]["status"] == "failed" and "needs" not in report["items"]["AC1"], report
+    assert report["items"]["AC2"]["status"] == "missing", report
+
+
+def test_truly_empty_research_sample_is_failed_without_needs(served, tmp_path):
+    world, url = served
+    for key in ("tasks", "runs"):
+        world.research[key].update(body=[], total=0)
+
+    def empty(body):
+        body.update(items=[], data=[], tasks=[], next_page_token=None,
+                    page_info={"page_size": 200, "total": 0, "next_page_token": None})
+        return body
+
+    _answer_with(world, "/bff/research-tasks", empty)
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    result = report["items"]["AC1"]
+    assert result["status"] == "failed" and "needs" not in result, report
+    assert "research.empty_sample" in result["codes"], report
+
+
+@pytest.mark.parametrize("path", ["/bff/research-tasks", "/bff/alpha-factory"])
+def test_null_research_read_names_the_viewer(served, tmp_path, path):
+    world, url = served
+    _answer_with(world, path, lambda body: None)
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    for name in ("AC1", "AC2"):
+        assert (report["items"][name]["status"], report["items"][name]["needs"]) == ("missing", ["viewer"]), report
+
+
 def test_served_revision_supplies_the_probe_and_its_verifiers(served, tmp_path):
     """Workflow checkout and served backend differ: the served verifiers judge."""
     world, url = served
