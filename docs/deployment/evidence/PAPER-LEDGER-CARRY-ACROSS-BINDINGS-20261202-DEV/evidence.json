@@ -1,0 +1,224 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202-DEV",
+  "development_for": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "register_class": "RC2 binding replacement",
+  "base_dev": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+  "validated_source": "6dbd677e68b4cc03f6d5263f51b1015f892e2ba4",
+  "delivery": {
+    "scope": "Offline source development extending acceptance/probes/paper-ledger-carry-across-bindings and scripts/test_dev_acceptance_stage.py; no changes to original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 or services/*.",
+    "hosted_operations": false,
+    "hosted_acceptance": "Pending original task PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202 (synthetic/offline tests are NOT hosted acceptance evidence).",
+    "entry": "acceptance/probes/paper-ledger-carry-across-bindings --verify-replacement --before-snapshot <before.json> --before-state-root <before-state/> --after-snapshot <after.json> --after-state-root <after-state/> [--after-trading-pulse <tp.json> --after-portfolio-book <pb.json> --after-portfolio-book-holdings <pbh.json>]"
+  },
+  "handback": [
+    {
+      "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "pr": 8333,
+      "resume": "Original owner/acceptor to supply real hosted read-only before/after owner exports, paper-performance directories, and BFF trading-pulse, portfolio-book, and portfolio-book/holdings readbacks for rt-3b65a843, rt-3252fa75, and rt-ad81501b to --verify-replacement."
+    }
+  ],
+  "scope_boundaries": {
+    "single_point_mode": "Retained as scope='ledger_invariants' for release-stage read-only checks; docstring and output explicitly keep single-point invariants separate from before/after replacement continuity.",
+    "continuity_mode": "Verifies explicit tenant/runtime/pool/paper identity (no silent 'default' tenant fallback), owner history paper_account/binding_lineage/bindings and ingest-aligned per-event/metadata attribution, step-by-step booked fill cash/position state and cumulative successor ledger_fill_count vs pre-adoption local counts, time-aligned pnl_snapshots, strict prefix history and corporate_actions immutability/ex-date carry, bidirectional forward lineage with per-segment effective_at/retired_at timeline, explicit owner captured_at (never borrowed from BFF), persisted ledger timestamps, retired_at replay continuity, cross-binding fills, time-aligned BFF trading-pulse, portfolio-book (including comparable totalCash/summary.total_cash), and portfolio-book/holdings (capital_scope, instrument_kind/id/multiplier/asset_class, runtime_id attribution, predecessor conflicts, meta.filters, source_coverage, pagination) consistency, plus duplicate --runtime-id rejection and replacement_continuity_subset (exit 77) vs full 3-account replacement_continuity (exit 0).",
+    "exit_semantics": "Exit 0 passed; exit 77 unverifiable (missing/incomplete/unaligned/unobserved/unavailable/unverified BFF filter coverage); exit 1 failed (reset/mismatch/broken lineage/wrong attribution/stale BFF last_fill_at/pre-effective fill/mixed failed+unverifiable)."
+  },
+  "review_remediation": {
+    "pr": 8916,
+    "reopened_heads": [
+      "15ad01e2c83b182108088e017f39cf431139f028",
+      "4acf79aba427db825902ea11997bbc7f76a9f4e7",
+      "82359f7e7ef3cf44292d2428e34e238ec35c49f3",
+      "adb795403be9316883c9208a80f645f910830e2e",
+      "3a0663a7265588c0121068e074284f06ca4af834",
+      "4789e54777f1e6d5f99b3df4b66e5c19fcd63532",
+      "bde47761ceffbf7f82193a35d38f24a55ce24147",
+      "1d78f84d904e0b169d5791fa14c3206d1698f150",
+      "100d3308326b4b2227f8b2ba3bed1d775a262f7b",
+      "248056e848b81734734c1e475f8933ae34712abd",
+      "c3a0fc8ee9d8f8a048d5c39711a518cafb115b64",
+      "09fbd6daaaf99d33d5cbfd4b75d28d31c87b61ad",
+      "a6a2ae729da74fb904f89a323f1712b572ff24a8",
+      "83d422b6564817e7829a4d533294740b34d29157",
+      "5653ac3c9bfcfcc94f2441edba4598f72790e242",
+      "ec47d8fa5e43a2769c03009eb9232c5083e87a0a",
+      "0f9d5e25461b41b266c76686bbad321d1e6477ca",
+      "8061ba76b3d7d04d065be2294590a95a6dc58df6",
+      "b343bf8765a927694d4d7231e81c76e189609187",
+      "b73a95fc131cff22a4b433b07d565c311e7a2188",
+      "23f4ebefb0ceb8e14af9c5ca33fe1dc464036bcf",
+      "eac7b7f95a2ecd6d3b7386aada1d4355eae0994f",
+      "5202b587f174c7744fee4bcf737aa9789eb148c5",
+      "0d2708328fea2df01d1337000098f786879f6116",
+      "dd1ccb65fe848d6513f71973a1f647185c892a2b",
+      "84020db81fff5f12e21ddd73a2be6645dbd64bed",
+      "bec1e221ff6d436e06884e7cfa3e7a55f979f549",
+      "beaf2a1e65cbc3026b43d909d57413f9284d751d",
+      "e9e39f2ee2a308baa1b6a5be88540caefe59e763",
+      "09f5d8a5721b9575e1225653879650fd6f3425fc",
+      "527da2659384d98a299115cd82196621de2fcdef",
+      "d69520620711b6ebd3f268c5331a5330c8d643bd",
+      "6aea7afce749fee216a147004604cf0b5371c9b8",
+      "29d3e8fa235b135e903843671d2ae599286e657b",
+      "ec105be105c126c750e66a6648bf8bd656fc5456"
+    ],
+    "fixes": [
+      "1_history_attribution_and_lineage: _verify_history_attribution and _verify_event_attribution cross-check before/after owner history paper_account, binding_lineage, bindings, and ingest-aligned event/metadata identity against catalog and ledger.",
+      "2_trading_pulse_ledger_parity_and_source_identity: _verify_bff_readbacks validates trading-pulse cash, initial_cash, fill_count, positions, position_count, nested telemetry_summary/performance_context/monitoring/last_fill source binding/stage/tenant/pool identity, and portfolio-book valuation_status and initial_cash.",
+      "3_holdings_filter_coverage_and_unattributed_rows: _verify_holdings_coverage checks meta.filters, data.summary.source_coverage, runtime_count == telemetry_runtime_count >= catalog-matched targets, zero degraded/stale counts, and pagination; unattributed holding/BFF rows missing runtime_id exit 77 attribution_missing while attributed contradictions exit 1.",
+      "4_timeline_ledger_timestamps_and_corporate_actions: _validate_lineage_timeline enforces per-segment effective_at/retired_at windows; _verify_ledger_against_history aligns persisted ledger_started_at/first_fill_at/last_fill_at and applied_corporate_action_ids; _audit_single_replacement_account enforces before->retired->after corporate_actions prefix immutability and Taiwan ex-date partition.",
+      "5_r3_instrument_positions_and_int_fill_count: _compare_ledger_to_replay and _audit_single_replacement_account validate persisted instrument_positions (persona_binding_id, unique keys, non-bool quantity, status consistency) and match ledger_book_from_state() against replay/retired rows, plus non-bool integer fill_count and finite holdings.",
+      "6_r3_pnl_snapshots_and_recorded_initial_cash: _verify_history_checkpoints_and_initial_cash and single-point audit() align pnl_snapshots and metadata.ledger_initial_cash with ingest_svc.py:1486-1589 (attribution, event_id uniqueness, global via paper_account vs per-binding fill_count, segment window, recorded initial cash; missing 77 vs contradiction 1).",
+      "7_r3_bff_nested_timestamps_and_trade_count: _verify_bff_readbacks validates performance_context.snapshot_at, pnl_at, latest_report_at, telemetry_summary.{collected_at,last_event_at,projection_updated_at}, portfolio_book.data.as_of, and telemetry_summary.{executed_trade_count,fill_count,total_trades}.",
+      "8_r3_missing_runtime_id_77_vs_ambiguous_1: _verify_bff_readbacks separates unique expected_binding_id match lacking runtime_id (validating row values first before exiting 77 attribution_missing) from true duplicates/conflicts (exit 1 bff_*_row_ambiguous).",
+      "9_r4_pnl_snapshots_event_id_and_time_aligned_replay: _verify_history_checkpoints_and_initial_cash enforces required event_id (exit 77 if missing/empty, exit 1 if duplicate/non-string), bounds global/local fill_count to events <= created_at (never borrowing future fills) and >= strictly-before count, and replays state at created_at to verify cash and open_position_count (marking successor pnl_snapshots without metadata.paper_account as attribution_missing).",
+      "10_r4_bff_summary_tenant_telemetry_times_and_predecessor_conflicts: _validate_bff_meta checks per-surface snapshot_at; _verify_bff_readbacks validates trading_pulse.data.summary.{operator_scope,snapshot_at}, requires row.tenant_id, rejects pre-effective_at collected_at/last_event_at/projection_updated_at/latest_report_at (exit 1 bff_telemetry_time_mismatch) and pre-retired_at timestamps (exit 77) while keeping valid predecessor last_fill_at, and fails closed when predecessor_binding_only rows coexist with successor rows in TP, PB, or holdings.",
+      "11_r4_duplicate_runtime_id_and_subset_vs_full_scope: _normalize_runtime_ids and audit() reject duplicate or empty --runtime-id inputs (exit 1 duplicate_runtime_id/invalid_runtime_id), and audit_replacement_continuity separates subset diagnostics (scope='replacement_continuity_subset', complete_proof=false, exit 77 incomplete_designated_runtime_sample) from full 3-account proof (scope='replacement_continuity', complete_proof=true).",
+      "12_r5_fill_booked_state_and_successor_cumulative_count: _verify_fill_event_booked_states replays committed fills step by step to verify metadata position_quantity_before/after, position_quantity, cash_before/after, ledger_cash, fill_quantity, and fill_price, distinguishes pre-adoption old-binding local ledger_fill_count from mandatory cumulative successor ledger_fill_count (failing closed exit 1 retired_state_carry_mismatch even if paper_account is omitted), and defers missing successor attribution/booked-state fields to exit 77.",
+      "13_r5_before_bff_readback_time_alignment: _resolve_bff_expected_candidates and _run_surface_with_candidates evaluate each BFF surface at its own meta.snapshot_at against known history (before_bff against pre-retirement history through after_captured_at_dt), exiting 77 on unalignable boundary timestamps and 1 on definite contradictions instead of matching late before_bff against an earlier before_ledger.",
+      "14_r5_holding_scope_instrument_and_portfolio_total_cash: _verify_capital_scope, _verify_position_instrument_attrs, and _verify_portfolio_book_total_cash reject live/cross-pool capital_scope and stock_future/ssf:/multiplier conflicts on holdings and trading-pulse positions (while allowing pm12 L1382 shapes lacking runtime_binding_id) and check data.totalCash and summary.total_cash when comparable.",
+      "15_r6_pnl_snapshot_position_facts: _parse_pnl_snapshot_position_facts and _verify_history_checkpoints_and_initial_cash verify metadata.position_facts per symbol (symbol, quantity, multiplier, mark_price, notional, and instrument attrs) against time-aligned replay (failing closed even on ambiguous timestamps when all candidates contradict).",
+      "16_r6_bff_summary_last_fill_status_avg_price_and_pb_max: _verify_bff_readbacks and audit_replacement_continuity verify trading_pulse.data.summary (runtime_count, operator_scope.runtime_count, telemetry_coverage_count, by_status, by_stage, total_trades) dynamically from runtime_rows, verify row/telemetry_summary.last_fill facts against committed fill events, reject terminal/mismatched status via _verify_bff_binding_status, enforce average_price aliases in _verify_position_instrument_attrs, and verify portfolio_book.data.last_fill_at exact max across covered rows.",
+      "17_r6_holdings_pagination_completeness_and_failure_precedence: _verify_holdings_coverage requires page_info (next_page_token, total), summary.holding_count, degraded/stale/unavailable counts, and meta.total consistency (exit 77 when incomplete), while _verify_bff_readbacks, _audit_single_replacement_account, and main (_MISSING_BFF_SURFACE) let positive-row and comparable-surface contradictions exit 1 ahead of missing/unverifiable readbacks.",
+      "18_r7_carried_flat_valuation_as_of_and_pnl_snapshot_valuation_time: _verify_bff_as_of and _verify_bff_readbacks separate carried flat valuation time (perf_ctx.pnl_at, row.as_of, pb_data.as_of) from readback snapshot_at when holdings are flat while keeping readback/telemetry/attribution/last_fill_at strict; _verify_history_checkpoints_and_initial_cash validates metrics.pnl_as_of and metadata.valuation_as_of without borrowing future fills.",
+      "19_r7_multihop_direct_parent_retirement_boundary: _lineage_parent_retired_map, _audit_single_replacement_account, _verify_history_checkpoints_and_initial_cash, and _validate_bff_meta enforce each binding's direct parent retired_at on multi-hop lineages (A->B->C) across fills, pnl_snapshots, and BFF readbacks while preserving legal effective_at overlap without premature fills/checkpoints.",
+      "20_r7_local_predecessor_pnl_snapshot_verification: _verify_history_checkpoints_and_initial_cash removes the map_idx>0 skip gate so predecessor pnl_snapshots lacking metadata.paper_account still verify cash/positions against local/global replay (exit 1 on contradiction, exit 0 when ancestors have 0 fills and local state aligns, exit 77 attribution_missing when ancestors carry fills).",
+      "21_r7_ledger_execution_prices_load_contract: _compare_ledger_to_replay enforces read-only PaperExecutionAlgorithm._load_state holdings and execution_prices contract (dict/positive-finite prices, instrument_positions mark_price fallback, missing execution_prices on non-flat holdings exits 1 ledger_execution_prices_mismatch, and open position count <= fill_count).",
+      "22_r7_portfolio_book_summary_scope_as_of_and_coverage: _verify_portfolio_book_summary validates portfolio_book.data.summary totals, unavailable_reasons, summary.as_of/latest_telemetry_at, and runtime/paper/live/active/paused/telemetry/persona/pool coverage counts per pm12/service.py:2260-2321 (contradictions exit 1 ahead of missing/incomplete coverage exit 77).",
+      "23_r8_execution_mode_conflict_chain: _validate_explicit_paper_execution_mode enforces explicit paper execution_mode consistency across before/after catalogs, lineage, history.bindings, history.paper_account, fill events, BFF payloads, and single-point audit() per services/runtime_manager/runtime_binding.py:214-226 while preserving legacy omitted compatibility.",
+      "24_r8_tp_telemetry_coverage_pb_total_trades_and_rankings: _verify_bff_readbacks and _verify_trading_pulse_rankings verify trading_pulse summary/summary.coverage/meta.coverage telemetry counts and missing_telemetry_runtime_ids (missing telemetry exits 77 bff_trading_pulse_telemetry_missing; contradictions exit 1) and data.rankings parity; _verify_portfolio_book_summary and audit_replacement_continuity enforce portfolio_book.data.summary.total_trades against persona_breakdown and comparable trading_pulse totals.",
+      "25_r8_readonly_ledger_load_state_contract: _validate_ledger_load_contract enforces read-only PaperExecutionAlgorithm._load_state invariants (ledger_revision, pending_performance_pair, pending_fill_publications, drawdown_ladder, turnover_by_session, performance_window, etc.) without instantiating any stateful ledger.",
+      "26_r9_global_event_id_uniqueness: _verify_cross_account_event_id_uniqueness and single-point audit() enforce globally unique immutable event_id across fills, pnl_snapshots, and corporate_actions across all audited accounts and both before/after snapshots (allowing unchanged repeated evidence, exiting 1 history_event_id_conflict / paper_account_probe_event_id_conflict on conflicting identity/content).",
+      "27_r9_pnl_snapshot_execution_mode: _verify_history_checkpoints_and_initial_cash and single-point audit() enforce _validate_explicit_paper_execution_mode across pnl_snapshots, their metadata, and metadata.paper_account while preserving omitted legacy compatibility.",
+      "28_r9_tp_operator_scope_and_pm12_holdings_consistency: _verify_bff_readbacks validates trading_pulse.data.summary.operator_scope.{by_stage,verified_runtime_count,persona_count}; _inspect_holding_item_health and _verify_holdings_coverage enforce pm12 holding item and summary/source_coverage/incidents/surface consistency (exit 1 on definite contradictions, exit 77 on consistent unresolved/stale evidence).",
+      "29_r10_ledger_revision_monotonicity: _audit_single_replacement_account rejects non-regressing ledger_revision regressions (after_rev < before_rev -> exit 1 ledger_revision_regression) after state-carry checks, matching services/telemetry/runtime_summary.py:_store_ledger_book while preserving equal, increasing, and omitted legacy revisions.",
+      "30_r10_pnl_snapshot_preservation_and_monotonicity: _audit_single_replacement_account enforces observed predecessor pnl_snapshots preservation (never backfilling dropped checkpoints from before_snapshot; exit 77 history_checkpoint_missing when dropped) and per-binding (created_at, event_id) monotonicity matching ingest_svc.py:1542-1562 (exit 1 history_checkpoint_regression on rollback).",
+      "31_r10_pm12_source_row_count_reconciliation: _verify_holdings_coverage reconciles pm12 portfolio-book/holdings item source_row_count against per-runtime item counts and summary/source_coverage.source_row_count (supporting multi-holding runtimes where k items each carry source_row_count=k and sum to k*k without assuming source_row_count==holding_count; exit 1 on contradiction, exit 77 if omitted).",
+      "32_r10_tp_operator_scope_status_and_rankings_timestamps: _verify_bff_readbacks requires trading_pulse.data.summary.operator_scope.status=='verified' (exit 77 attribution_missing when missing or unverified, exit 1 on verified+error reason) and _verify_trading_pulse_rankings enforces same-readback timestamps on rankings[*].last_updated_at and rankings[*].performance_context.{snapshot_at,as_of,pnl_at,latest_report_at}.",
+      "33_r11_explicit_inverse_pointers: _verify_lineage_inverse_pointers validates every explicit inverse replacement pointer (replacement_binding_id, replaced_by_binding_id, superseded_by_binding_id) across before/after catalogs, history bindings, and single-point audit(), rejecting active-tip back-pointers and cross-account pointers (exit 1) while preserving cutover omissions via unique-child lookup.",
+      "34_r11_pm12_source_row_count_without_item_field: _verify_holdings_coverage reconciles summary/source_coverage source_row_count against exact per-runtime sum(k*k) and empty-book 0 per pm12/service.py:2867-2889,2949 even when item.source_row_count is omitted (exit 1 on contradiction, exit 77 only when target-compatible unattributed items omit source_row_count).",
+      "35_r11_tp_last_updated_at_independent_verification: _collect_tp_last_updated_source_timestamps and _verify_tp_last_updated_at validate trading_pulse runtime_rows[*].last_updated_at and rankings[*].last_updated_at independently against the 12 source timestamps in management_read_models/service.py:1513-1536, cand_last_ts, and snapshot alignment rather than only row==ranking equality.",
+      "36_r11_unfunded_history_conflict: _verify_history_attribution and single-point audit() reject unfunded=true when lineage length != 1 or any events, initial_cash, pnl_snapshots, corporate_actions, or fills exist (exit 1 history_unfunded_conflict).",
+      "37_r11_last_fill_submitted_to_broker_parity: _verify_event_attribution, _verify_bff_last_fill_obj, _check_tp_candidate, and _verify_trading_pulse_rankings enforce submitted_to_broker parity between fill events and BFF last_fill objects while preserving valid paper sandbox fills.",
+      "38_r12_catalog_id_reuse_and_active_tip_parent: _verify_replacement_lineage rejects reusing any before-catalog binding_id as a successor in after.bindings, and _verify_lineage_inverse_pointers checks full before/after catalogs so no external binding can claim an active/paused lineage tip as replacement_parent_binding_id or rollback_parent (exit 1) while preserving omitted inverse pointers.",
+      "39_r12_tp_heartbeat_source_alignment_and_age_staleness: _collect_tp_last_updated_source_timestamps, _verify_tp_last_updated_at, and _check_tp_candidate enforce telemetry/monitoring last_heartbeat_at and source-timestamp alignment with snapshot_at even when last_updated_at is null (exit 77 unaligned vs exit 1 contradiction), and _inspect_bff_staleness enforces staleness age_seconds > threshold_seconds across trading_pulse and portfolio_book per trading_performance.py:490 (exit 77 stale vs exit 1 internal contradiction).",
+      "40_r12_tp_positions_attribution_conflicts: _parse_tp_positions validates optional tenant_id, runtime_id, capital_pool_id, persona_id, runtime_binding_id/binding_id/persona_binding_id, deployment_stage/mode/execution_mode, paper_account, metadata, and capital_scope on trading_pulse row/telemetry_summary/rankings positions (exit 1 on explicit attribution conflict) without requiring omitted fields.",
+      "41_r12_pm12_holdings_filter_upper_bound: _verify_holdings_coverage enforces portfolio_book_holdings meta.filters.runtime_id upper bound on summary/source_coverage runtime_count and telemetry_runtime_count as well as per-item filter membership (exit 1 when counts exceed explicit CSV runtime_id filter, preserving unfiltered queries).",
+      "42_r13_cash_share_instrument_id_and_side: _cash_share_instrument_id_matches_symbol and _verify_cash_share_fill_instrument_id enforce explicit cash-share instrument_id vs symbol consistency in strict/closed-segment fill checks, single-point audit(), _verify_position_instrument_attrs, and _verify_bff_last_fill_obj (exit 1 on conflict e.g. 2330.TWSE + eq:0050 while preserving legal aliases and omissions), and _verify_position_instrument_attrs rejects explicit position/holding side/direction contradictions (e.g. quantity=215 with side='flat').",
+      "43_r13_mixed_currency_numeric_total_cash: _verify_portfolio_book_total_cash aligns with trading_performance.py:953-990 by rejecting explicit mixed-currency or unavailable_reasons payloads carrying numeric totalCash/summary.total_cash (exit 1) while preserving legal null totals.",
+      "44_r13_zero_fill_recorded_starting_cash: _verify_history_checkpoints_and_initial_cash requires recorded_cash_present even when fills/pnl_snapshots/corporate_actions are all empty (exit 77 recorded_starting_cash_unavailable per ingest_svc.py:1483,1565), and zero-fill positive test fixtures supply valid zero-fill pnl_snapshots.",
+      "45_r13_tp_telemetry_positions_and_latest_report_at: _verify_bff_readbacks requires telemetry_summary.positions and telemetry_summary.position_count when telemetry_summary is present (exit 77 bff_trading_pulse_positions_missing on null, exit 1 on mismatch) and checks performance_context.latest_report_at == (telemetry_summary.last_event_at or telemetry_summary.collected_at) per management_read_models/service.py:2132 (exit 1 bff_telemetry_time_mismatch on conflict, exit 77 bff_snapshot_time_unaligned when missing).",
+      "46_r14_paper_safety_flags: _validate_explicit_paper_safety_flags enforces is_real_capital=False, is_real_order=False, capital_scale_pct==0, sim_fill_flag, and runtime_package='paper_execution_runtime' across _verify_event_attribution, _verify_history_checkpoints_and_initial_cash, single-point audit(), and _verify_bff_last_fill_obj per paper_runtime.py:11366-11376,12014-12021 while preserving omitted legacy fields and legal sandbox submitted_to_broker.",
+      "47_r14_readonly_effective_cash_and_reconciliation: _verify_ledger_reconciliation_readonly mirrors PaperExecutionAlgorithm.ledger_reconciliation_snapshot/assert_ledger_reconciliation read-only in _validate_ledger_load_contract, and _compare_ledger_to_replay plus _audit_single_replacement_account verify effective cash (cash - injected_equity_capital) without mutating or instantiating state_path ledgers.",
+      "48_r14_ledger_fill_replay_and_event_id_precedence: _verify_ledger_fill_replay validates persisted fill_replay (event_count, first_event_id, last_event_id, verified_closed_segments) against ordered replay event IDs per BindPerformanceAccount:7351-7359 (allowing omitted/null and valid prior prefixes), and audit_replacement_continuity preserves history_event_id_conflict precedence over derived ledger_fill_replay_mismatch.",
+      "49_r14_partial_missing_currency_total_cash: _verify_portfolio_book_total_cash aligns with trading_performance.py:953-990 by rejecting numeric totalCash/summary.total_cash when row currency is partially or explicitly missing or currency_status=='unknown'/missing_currency (exit 1) while preserving legal null totals.",
+      "50_r15_pending_fill_publications_crosscheck: _validate_pending_fill_publication_record, _check_pending_fill_matches_history_event, _reconcile_ledger_pending_fill_publications, _verify_cross_account_event_id_uniqueness Pass 2, and single-point audit() validate OrderEvent schema/paper_account/binding/safety/instrument attribution, reject cross-account event_id reuse and foreign or conflicting records (exit 1) while preserving ledger_load_state_mismatch on malformed _load_state entries, allow matching same-account redeliveries without double-counting (exit 0), and exit 77 (ledger_pending_fill_publications_unadmitted) on genuine unadmitted local fills.",
+      "51_r15_persona_capital_binding_id_parity: _extract_persona_capital_binding_id enforces same-binding_id persona_capital_binding_id parity/immutability across _verify_history_attribution, _verify_replacement_lineage, _audit_single_replacement_account 4-way check, and single-point audit() (exit 1 on mismatch) while bindings that are not forward parent/child may carry distinct authorizations (forward edges: see fix 59).",
+      "52_r15_portfolio_book_formal_aggregation: _normalize_iso_currency and _verify_portfolio_book_totals align portfolio-book currency resolution (rejecting placeholders like UNKNOWN and omitted row currencies when numeric totals are served) and formal row-sum/ratio checks for totalCash, totalNav, grossExposure, unrealizedPnl, pnlToday, total_pnl, and leverage with trading_performance.py:85-93,953-1006 while preserving legal null totals.",
+      "50_r15_top_level_pnl_as_of: _verify_history_checkpoints_and_initial_cash reads the formal top-level pnl_as_of, rejects conflicts with metrics.pnl_as_of or metadata.valuation_as_of, and replays at that time while keeping carried flat valuations.",
+      "51_r15_per_binding_governance_identity: fills and checkpoints are compared with each binding's declared persona_capital_binding_id, plan_id, artifact_id and artifact_version (ingest_svc RuntimeBinding identity fields); distinct bindings may differ in plan and artifact identity (forward edges keep authorization: see fix 59).",
+      "52_r15_pending_fill_redelivery_metadata: same-event_id pending redeliveries are compared on replay-affecting metadata (symbol, fee, tax, order type, instrument identity and kind, counts and account); identical redeliveries are not counted twice and pending stock-future records remain loadable.",
+      "53_r15_pending_performance_pair_facts: _verify_ledger_pending_performance_pair checks both legs' attribution, governance identity, event_id uniqueness and time-aligned cash, fill count and position facts without writing the ledger.",
+      "54_r16_committed_fill_lower_bound: _fills_required_by_valuation requires every fill created before a pnl_snapshot checkpoint or staged pending_performance_pair and timestamped at or before its valuation time; only a same-second fill that may postdate the record remains ambiguous.",
+      "55_r16_owner_tenant_stamped_redelivery: _tenant_bound_fingerprint compares outbox payloads and admitted snapshots on the verified account tenant (telemetry bind_event_tenant semantics) in the pair check, single-point audit() and cross-account uniqueness; foreign tenants and changed facts still conflict.",
+      "56_r16_formal_source_contradictions: _verify_formal_source_claims rejects conflicting correlation_envelope tenant/environment, non-paper environment, contradicting authority_refs and top-level vs metadata symbol on fills, checkpoints and pending pair legs.",
+      "57_r16_trading_pulse_governance_refs: _verify_bff_governance_refs compares row plan_ref and artifact_ref with the binding's declared plan_id, artifact_id and artifact_version.",
+      "58_r17_redelivery_owner_own_envelope_and_missing_attribution: pending fill redeliveries are checked with _verify_formal_source_claims; a top-level correlation_envelope must match its own event_id and UTC created_at (the upstream envelope in metadata is not compared); a fill missing tenant_id/runtime_id/capital_pool_id/deployment_stage/binding id is attribution_missing (exit 77) while a contradicting value stays exit 1.",
+      "59_r19_forward_edge_governance: every new forward parent/child edge keeps the declared persona_capital_binding_id (also across an undeclared intermediate) and changes the declared (artifact_id, artifact_version) pair, matching runtime_manager forward replace; declarations from catalog, owner history bindings, events and checkpoints are checked, a conflict is exit 1 replacement_identity_mismatch, and undeclared values are not guessed.",
+      "60_r19_conflict_before_missing_binding: an event without binding_id/runtime_binding_id is still checked for tenant, runtime, pool, stage, mode, safety-flag and source-claim contradictions (exit 1); a purely missing id stays exit 77 attribution_missing and does not stop later events from being checked.",
+      "61_r20_declared_binding_effective_at: _binding_effective_at_aligned compares every declared effective time read by telemetry/runtime_summary._binding_effective_boundary with the owning binding's window and the event created_at on fills, pnl_snapshots, pending fill redeliveries and pending pair legs; a contradiction is exit 1 binding_effective_at_mismatch, an unreadable value is exit 77 attribution_missing, omitted values and equivalent offsets pass.",
+      "62_r21_bff_cash_currency: _claim_bff_cash_currency requires every currency declared on one paper account's Trading Pulse and Portfolio Book rows, before and after the rebinding, to agree; a contradiction is exit 1 bff_cash_currency_mismatch. Undeclared values are not guessed and different accounts may use different currencies (totals stay null).",
+      "63_r22_bff_ranking_cash_currency: Trading Pulse data.rankings rows for the account (by runtime_id, or binding id when runtime_id is omitted) and their performance_context join the same per-account currency set, claimed before any check can defer the runtime row; a contradiction before or after the rebinding is exit 1 bff_cash_currency_mismatch.",
+      "64_r23_position_trade_sessions: --verify-replacement checks every open position's opened_session/last_fill_session in both ledgers against the fill replay. A date after the snapshot, an unreadable date, an after-ledger date later than the history (adoption rewrites it), or a date earlier than the history is exit 1 ledger_position_session_mismatch. An earlier date is exit 77 ledger_position_session_unverifiable when a market fill of that instrument records no market_price_as_of. Missing dates (legacy) and a not-yet-adopted before-ledger's later commit-clock date stay accepted. Single-point audit() is unchanged.",
+      "65_r24_market_price_time: --verify-replacement checks every market fill's explicit market_price_as_of (history fills of both snapshots, including closed positions, and pending redeliveries) against that record's created_at. A later time, or a later Taiwan date for a date-only value, is exit 1 market_price_after_fill; an unreadable or timezone-less value is exit 77 market_price_time_unverifiable. Earlier quotes, sub-second precision within the record second, omitted values and limit fills stay accepted.",
+      "r25_null_readback_price_precision_and_precedence: an explicit BFF override file containing JSON null exits 77 instead of falling back to the embedded surface; redelivery price times are compared at the coarser recorded precision (date-only by Taiwan date) and unreadable values exit 77 while single-point keeps accepting them; market_price_time_unverifiable is raised only after ledger and BFF checks, so provable conflicts still exit 1.",
+      "70_r27_one_booking_window_and_pending_owner_interval: _resolve_corporate_action_booking gives each action one booking window from owner history and both persisted ledgers, shared by the BFF, checkpoint, pending performance pair and retirement replays (no booking time: between effective date and the first snapshot citing it, unalignable replays exit 77); explicitly attributed pending records must be booked inside that binding's ownership interval (exit 1).",
+      "29_split_proof: stored applied_corporate_action_units must match the owner action of the same action_id (truncated history stays valid); a binding named on an owner corporate_actions row must be in the lineage, own the booking time and agree with pending records; a split that cannot be ordered against retirement is audited on both sides and exits 1 when both contradict, else 77; a shared booking second is unordered for the before-capture prefix check and every replay.",
+      "30_split_proof: each raw owner corporate_actions row's declared tenant/runtime/pool/paper, paper_account, binding aliases and governance identity are admitted before use (exit 1), and persona_binding_id counts as a binding claim; a BFF readback stamped equal to the owner capture no longer orders a fill or a booking (77, or 1 when both sides contradict); retained applied_corporate_action_units.pre_quantities must be produced by the replayed ex-date order or a live booking order inside each action's window, including late-fill adjustment, while omitted units or symbols stay valid.",
+      "31_split_proof: an unknown booking window's upper bound no longer orders a readback stamped in that second (77); fills stamped within a readback's second (owner times are truncated) are tried as every booked prefix and boundary corporate actions as every visible subset, so a feasible but unordered state exits 77 and only a state contradicting all of them exits 1. Two existing split carry cases now record applied_at, since they had relied on the equal-stamp bound.",
+      "32_same_second_reads: a predecessor fill stamped in the before capture's second no longer counts as missing from the before history (77); a truncated owner second is not treated as earlier than a sub-second valuation; checkpoints and pending pairs replay the fill-count prefix (every prefix when uncounted), so wrong cash still exits 1; a trading-pulse/portfolio-book total difference no larger than the fills sharing the equal read stamp's second is unordered (77), otherwise exit 1.",
+      "75_r33_holding_row_identity: _verify_holding_row_identity runs on every portfolio-book/holdings row before dispatch or skip; provided id and holding_id must be strings, equal each other, and start with '<runtime_id>:' when runtime_id is explicit (exit 1 bff_attribution_mismatch). A missing runtime_id is never inferred from the key.",
+      "76_r34_zero_duplicate_positions: trading-pulse positions, telemetry_summary.positions and portfolio-book/holdings record every seen symbol before zero rows are skipped, so a quantity=0 copy of a held position exits 1 in either order; holdings rows may not reuse a holding_id. A lone zero row stays valid. As before, one row per symbol is assumed.",
+      "77_r35_alias_duplicate_positions: trading-pulse positions, telemetry_summary.positions, portfolio-book/holdings and pnl_snapshot position_facts dedupe rows by the runtime holding identity (PaperExecutionAlgorithm._taiwan_underlying_key: code and exchange, else the symbol) before zero rows are skipped, so 0050.TW beside 0050.TWSE exits 1 in either order. A lone zero row and the same code on another exchange (0050.TWO) stay valid. Supersedes the one-row-per-symbol assumption in fix 76."
+    ]
+  },
+  "counterexample_reproduction": {
+    "test": "scripts/test_dev_acceptance_stage.py::test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample",
+    "finding": "Subcase A: isolated single-point audit() and CLI pass (exit 0, scope='ledger_invariants') on a reset successor (cash=100000.0, fill_count=0, holdings={}), whereas --verify-replacement fails closed (exit 1, scope='replacement_continuity_subset'). Subcase B: single-point audit() passes on carried ledger while BFF executed_trade_count=0 and empty holdings cause --verify-replacement to exit 1. Additional three-account CLI regression tests across 61 replacement continuity test functions reproduce and reject round-1 through round-14 PR #8916 review counterexamples via the 3-account CLI."
+  },
+  "runtime_budget": {
+    "cadence": "On-demand read-only CLI only; no new recurring job or deploy gate.",
+    "size_and_count_at_hosted_scale": "Three default paper accounts (rt-3b65a843, rt-3252fa75, rt-ad81501b); emits one bounded JSON report on stdout; zero persistent files written.",
+    "growth_per_day": "0 bytes",
+    "cap": "Existing MAX_INPUT_BYTES (32 MiB) per JSON read; no ledger instantiated with state_path.",
+    "cleanup": "Process exit releases in-memory structures; read-only verification leaves before/after state files byte-for-byte unchanged."
+  },
+  "validation": [
+    {
+      "command": "timeout 598 .venv-pantheon/bin/python -m pytest scripts/test_dev_acceptance_stage.py -q -p no:cacheprovider",
+      "exit_code": 0,
+      "result": "429 passed, 1 warning in 596s. The 12 alias cases (before/after x 3 BFF lists x 2 orders) failed against the previous probe and pass with this fix. A combined run with test_paper_runtime.py under timeout 595 was terminated (exit 124) and is not counted."
+    },
+    {
+      "command": "timeout 590 .venv-pantheon/bin/python -m pytest services/execution/lean_runtime/test_paper_runtime.py -q -p no:cacheprovider",
+      "exit_code": 0,
+      "result": "204 passed, 113 subtests passed."
+    },
+    {
+      "command": "timeout 60 python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "394 entries, 4 waivers, 0 failures."
+    },
+    {
+      "command": "timeout 30 env -u PANTHEON_PERFORMANCE_STATE_ROOT -u PANTHEON_RUNTIME_MANAGER_URL -u PANTHEON_TELEMETRY_URL $PANTHEON_DEPENDENCY_PYTHON acceptance/probes/paper-ledger-carry-across-bindings",
+      "exit_code": 77,
+      "result": "Unverifiable (paper_account_read_only_inputs_unavailable), preserving single-point stage skip contract."
+    },
+    {
+      "command": "timeout 30 $PANTHEON_DEPENDENCY_PYTHON acceptance/probes/paper-ledger-carry-across-bindings --verify-replacement",
+      "exit_code": 77,
+      "result": "Unverifiable (scope='replacement_continuity', code='missing_before_or_after_snapshot'), never falling back to ledger_invariants."
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "independent_review": "Codex to verify exact-head remediation of the ec105be1 finding (a zero-quantity Taiwan alias beside a held position, both snapshots, all three BFF position lists, both orders), the same rule on pnl_snapshot position_facts, a lone zero row and another exchange still passing, and absence of out-of-scope edits.",
+  "residual_findings": [
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "Actual before/after hosted snapshots, real retired_at ledger/BFF comparison for the three named accounts, and hosted acceptance remain on the original task."
+    },
+    {
+      "owner": "RC2 (coordinator triage)",
+      "finding": "Single-point audit() in acceptance/probes/paper-ledger-carry-across-bindings replays history['events'] without corporate_actions, so on ca_carried_pass split to 430 shares both base and head single-point CLI exit 1; out of scope for this task and logged for RC2 tracking."
+    },
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "Per-binding identity is compared only where it is explicitly declared: if a binding declares none of persona_capital_binding_id/plan_id/artifact_id/artifact_version and no other record on that binding contradicts the value, a fill's value cannot be checked and is accepted (legacy omitted compatibility). Hosted acceptance should confirm the owner export carries these fields on bindings."
+    },
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "The owner history export drops the corporate action booking time. Once the pending event is acked and a later mark replaces the action's mark, an action effective on or before retirement that was not already in the before export is unverifiable (77)."
+    },
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "A corporate action booked in the retirement second with no binding named on the owner row or a pending record (for example after ack) is unverifiable (77)."
+    },
+    {
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "finding": "Retained pre_quantities that match no replayed order are unverifiable (77), not a mismatch, when some admissible booking order cannot be replayed through the live commit path or there are more than 64 combinations."
+    },
+    {
+      "owner": "RC2 (coordinator triage)",
+      "finding": "services/execution/lean_runtime/paper_runtime.py replays fills by (created_at, event_id) while created_at is truncated to seconds and event_id is a random uuid4. Two same-symbol fills in one second whose ids sort against booking order were observed to make BindPerformanceAccount refuse adoption (paper_account_committed_fill_sequence_gap) in an offline fixture. Out of scope: services/* is not changed by this task."
+    }
+  ]
+}
