@@ -1,7 +1,7 @@
 {
   "task": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV",
   "owner": "Claude",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "original_task": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
   "plan_ref": "DEV_PLAN_STRATEGY_DISCOVERY_2026-11-10 §4 W5; SD_INTRADAY_MINUTE_BARS_2026-11-11 §6.3, §6.4, §9 W5",
   "base_commit": "1a8674948712c1263ad7f3157cde3fd7383a6e8e",
@@ -44,8 +44,8 @@
     "duplicate JSON keys"
   ],
   "verification": {
-    "command": "pytest acceptance/test_intraday_hosted.py by bounded sequential batches of collected node ids (70/55/45/39)",
-    "result": "300 collected = 300 passed in 10 bounded parallel shards (27-34 each, all exit 0) after round 18. Isolated fixtures only, offline, not hosted evidence."
+    "command": "pytest acceptance/test_intraday_hosted.py in 6 bounded batches of collected node ids (two concurrent, each <=560s)",
+    "result": "339 collected = 339 passed (61/55/55/56/54/58), every batch exit 0 after round 21. Isolated fixtures only, offline, not hosted evidence."
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -160,5 +160,10 @@
     "settlement.fill carrying a conflicting symbol, tenant, decision_id, persona or binding is rejected; native fills without these optional fields still pass",
     "minute manifest symbol_count, row_count and content_hash are recomputed as intraday_store._write_manifest does (manifest_summary_mismatch); the sidecar must carry waived=false and replication_eligible=true explicitly (missing_native_fields names the path)",
     "offline only; 319 verifier tests pass in 10 parallel shards, git diff --check clean"
+  ],
+  "review_round_21_fixes": [
+    "check_origin: artifact_registry_id/artifact_version/artifact_checksum must be present in decision.json and both decision_out copies and agree; action (BUY/SELL) must agree across copies and map to direction (BUY->LONG, SELL->SHORT)",
+    "read_manifest_strict / read_original_record: schema_version must equal intraday_store.MANIFEST_SCHEMA / intraday_reconcile.RECORD_SCHEMA",
+    "check_identity: deploymentProfile must be read-only or operator-live and buildMode VITE_BFF_REAL_WRITES must match the profile with VITE_BFF_ALLOW_DEV_STUB_WRITES false (auto_deploy_dev_pair)"
   ]
 }

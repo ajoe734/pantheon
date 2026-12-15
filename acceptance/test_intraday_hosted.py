@@ -66,9 +66,12 @@ def write(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+ART = {"artifact_registry_id": "reg-1", "artifact_version": "v1", "artifact_checksum": "a" * 64}
+
+
 def DMETA(plan, freq):
     return {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
-            "is_real_order": False, "is_real_capital": False,
+            "is_real_order": False, "is_real_capital": False, **ART,
             "market_input_bar_frequency": freq, "decision_time": plan.decision_time,
             "market_input_observed_at": plan.bar_availability_ts, "bar_availability_ts": plan.bar_availability_ts,
             **DBAR(plan)}
@@ -114,7 +117,8 @@ def build(root):
                 add_day(store, sym, d)
     add_day(store, "2317", days[0], quarantine=True)
     write(root / "identity" / "deployment.json", {"schemaVersion": 1, "app": "execute-plans", "repository": "ajoe734/execute-plans",
-                                                  "sourceBranch": "dev", "deploymentState": "accepted", "bffCommitEvidence": True,
+                                                  "sourceBranch": "dev", "deploymentState": "accepted", "deploymentProfile": "read-only",
+                                                  "buildMode": {"VITE_BFF_REAL_WRITES": "false", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false"}, "bffCommitEvidence": True,
                                                   "bffCommit": "b" * 40, "frontendSha": "f" * 40,
                                                   "releaseAdmission": {"backend": {"commitSha": "b" * 40},
                                                                        "frontend": {"commitSha": "f" * 40}}})
@@ -130,7 +134,7 @@ def build(root):
     pending = st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG")
     out = {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A", "timestamp": plan.decision_time,
            "direction": "LONG", "binding_id": "bind-1", "source_worker": "paper-signal-producer", "environment": "paper",
-           "metadata": {"is_real_order": False, "is_real_capital": False, "tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+           "action": "BUY", "metadata": {**ART, "is_real_order": False, "is_real_capital": False, "tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
                         "bar_availability_ts": plan.bar_availability_ts,
                         "market_input_bar_frequency": "1m", "decision_time": plan.decision_time,
                         "market_input_observed_at": plan.bar_availability_ts, "execution_target_bar_start": plan.execution_target_bar_start, **DBAR(plan)}}
@@ -140,7 +144,7 @@ def build(root):
     graded = st.grade(settled, t_rows, now="2026-11-11T18:00:00+08:00")
     chain = root / "chains" / "c1"
     write(chain / "decision.json", {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A",
-                                    "timestamp": plan.decision_time, "direction": "LONG", "binding_id": "bind-1",
+                                    "timestamp": plan.decision_time, "direction": "LONG", "binding_id": "bind-1", "action": "BUY",
                                     "source_worker": "paper-signal-producer", "environment": "paper",
                                     "metadata": DMETA(plan, "1m")})
     write(chain / "pending.json", pending)
@@ -1927,3 +1931,54 @@ def test_isolated_day_needs_its_own_valid_summary(root):
     sessions = run(root)["checks"]["sessions"]
     assert all(q["date"] != "2026-11-12" for q in sessions["quarantined"])
     assert any(b["date"] == "2026-11-12" and b.get("quarantine") for b in sessions["rejected_symbol_days"])
+
+
+def _chain_edit(root, name, fn):
+    path = root / "chains" / "c1" / name
+    value = json.loads(path.read_text())
+    fn(value)
+    write(path, value)
+
+
+@pytest.mark.parametrize("key,val", [("artifact_checksum", "b" * 64), ("artifact_registry_id", "reg-2")])
+def test_decision_json_artifact_identity_must_match_copies(root, key, val):
+    _chain_edit(root, "decision.json", lambda v: v["metadata"].update({key: val}))
+    assert run(root)["verdict"] != "passed"
+
+
+def test_action_direction_conflict_is_rejected(root):
+    for name in ("decision.json", "pending.json", "settlement.json"):
+        _chain_edit(root, name, lambda v: (v.get("decision_out") or v).update({"action": "SELL"}))
+    assert run(root)["verdict"] != "passed"
+
+
+def test_missing_artifact_identity_is_unproven(root):
+    _chain_edit(root, "decision.json", lambda v: v["metadata"].pop("artifact_checksum"))
+    assert run(root)["verdict"] != "passed"
+
+
+def test_manifest_schema_must_be_formal(root):
+    path = root / "store/normalized/tw_price_1m" / T / "manifest.json"
+    edit(path, schema_version="tw_price_daily_manifest.v1")
+    assert run(root)["verdict"] != "passed"
+
+
+def test_reconciliation_schema_must_be_formal(root):
+    edit(root / RECDIR_REL / D / (SYMBOL + ".json"), schema_version="tw_price_daily_reconciliation.v1")
+    assert run(root)["verdict"] != "passed"
+
+
+def test_profile_build_mode_conflict_is_rejected(root):
+    path = root / "identity" / "deployment.json"
+    value = json.loads(path.read_text())
+    value["buildMode"] = {"VITE_BFF_REAL_WRITES": "true", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "true"}
+    write(path, value)
+    assert run(root)["checks"]["identity"]["reason"] == "profile_build_mode_conflict"
+
+
+def test_operator_live_profile_is_accepted(root):
+    path = root / "identity" / "deployment.json"
+    value = json.loads(path.read_text())
+    value.update(deploymentProfile="operator-live", buildMode={"VITE_BFF_REAL_WRITES": "true", "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false"})
+    write(path, value)
+    assert run(root)["verdict"] == "passed"

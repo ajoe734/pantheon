@@ -56,10 +56,10 @@ from services.research.intraday_bars import IntradayBarsError, aggregate_session
 from services.source_ingestion.intraday_backfill import kbar_publication_time
 from services.source_ingestion.intraday_reconcile import (
     OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, aggregate_minutes, evaluate_aggregate, load_config,
-    read_reconciled_rows)
+    read_reconciled_rows, RECORD_SCHEMA)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
-    CONTENT_FIELDS, DATASET, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
+    CONTENT_FIELDS, DATASET, MANIFEST_SCHEMA, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
     _canonical, _sha256)
 
 MIN_SESSIONS = 20
@@ -224,6 +224,13 @@ def check_identity(root, expected_backend=None, expected_frontend=None):
         need(isinstance(admission.get(layer), dict) and admission[layer].get("commitSha") == served,
              "release_admission_sha_mismatch")
     need(version.get("source_commit_sha") == backend, "fe_bff_pair_mismatch")
+    # auto_deploy_dev_pair: the build mode must agree with the declared profile (never a write mode the profile forbids)
+    profile = manifest.get("deploymentProfile", manifest.get("profile"))
+    need(profile in ("read-only", "operator-live"), "deployment_profile_invalid")
+    mode = manifest.get("buildMode")
+    need(isinstance(mode, dict), "build_mode_missing")
+    need(mode.get("VITE_BFF_REAL_WRITES") == ("true" if profile == "operator-live" else "false")
+         and mode.get("VITE_BFF_ALLOW_DEV_STUB_WRITES") == "false", "profile_build_mode_conflict")
     need(expected_backend in (None, backend), "backend_not_expected")
     need(expected_frontend in (None, frontend), "frontend_not_expected")
     return {"backend_sha": backend, "frontend_sha": frontend}
@@ -285,6 +292,7 @@ def read_original_record(store_root, day, symbol):
             if rec.get(k) in (None, "")]
     if gaps:
         raise Unproven("invalid_or_missing_time", ", ".join(gaps))
+    need(rec.get("schema_version") == RECORD_SCHEMA, "reconciliation_schema_mismatch")
     need(rec.get("session_date") == day and native(rec.get("symbol")) == native(symbol), "record_identity_mismatch")
     for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "official_available_at"):
         ts(rec[k])
@@ -343,6 +351,7 @@ def read_manifest_strict(store, day):
         raise Unproven("unreadable_minute_manifest", label) from exc
     if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
         raise Unproven("unreadable_minute_manifest", label)
+    need(manifest.get("schema_version") == MANIFEST_SCHEMA, "manifest_schema_mismatch")
     return manifest
 
 
@@ -767,6 +776,16 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     for meta in (dmeta, out_meta):  # producer's raw_symbol is the original market-input symbol
         need(meta.get("raw_symbol") is None or native(meta["raw_symbol"]) == native(decision["symbol"]), "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
+    # one strategy original: the producer's decision_id is hashed from these artifact fields, so all copies must carry one
+    sd = settled["decision_out"]
+    art = {k: ids(k, decision, out, sd) for k in ("artifact_registry_id", "artifact_version", "artifact_checksum", "action")}
+    missing = [f"{chain.name}/{label}:metadata.{k}" for label, rec in
+               (("decision.json", decision), ("pending.json:decision_out", out), ("settlement.json:decision_out", sd))
+               for k in art if (rec.get(k) if k == "action" else meta_of(rec).get(k)) in (None, "")]
+    missing += [f"{chain.name}/decision.json:metadata.{k}" for k, v in art.items() if v in (None, "")]
+    if missing:
+        raise Unproven("missing_native_fields", missing)
+    need(all(isinstance(v, str) for v in art.values()), "artifact_identity_invalid")
     ids("source_worker", decision, out, settled["decision_out"])  # producer identity must not contradict across copies
     ids("market_input_snapshot_id", decision, out)  # the producer's one snapshot id: any two layers differing conflict
     keys = ("persona_id", "persona_capital_binding_id")
@@ -784,6 +803,7 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     need(all(v == pending["binding_id"] for v in bound), "decision_binding_mismatch")
     need(len({str(v).upper() for v in (decision["direction"], out["direction"], pending["direction"])}) == 1
          and str(decision["direction"]).upper() in ("LONG", "SHORT"), "decision_direction_mismatch")
+    need({"BUY": "LONG", "SELL": "SHORT"}.get(art["action"].upper()) == str(decision["direction"]).upper(), "action_direction_conflict")
     need(ts(out["timestamp"]) == ts(decision["timestamp"]), "decision_out_time")
     decided, available = ts(plan["decision_time"]), ts(plan["bar_availability_ts"])
     for label, meta in (("decision", dmeta), ("decision_out", out_meta)):
