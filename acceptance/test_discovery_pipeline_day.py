@@ -143,17 +143,34 @@ def hosted_shape_template_rows(symbol_count=65):
     return rows
 
 
-def test_discovery_stages_accept_hosted_shape_summary_templates():
+@pytest.mark.parametrize("depth", [151, 300])
+def test_discovery_stages_accept_hosted_shape_summary_templates(depth):
+    from services.control_plane.bff.research.discovery_projection import project_template_evaluation
     from services.research.alpha_templates import summarize_alpha_template_evaluation
 
     rows = hosted_shape_template_rows()
     for row in rows:
+        if row["evaluation"]:
+            row["evaluation"]["evaluation_context"]["history_depth"] = depth
         row["evaluation"] = summarize_alpha_template_evaluation(row["evaluation"])
         row["evaluation_detail"] = "summary"
     board = good_board()
-    board["data"]["templates"] = rows
-    for check in (dpd.stage_governed_market_dataset, dpd.stage_templates_evaluated):
-        assert check(board, NOW)["status"] == "passed"
+    board["data"]["templates"] = [project_template_evaluation(row) for row in rows]
+    report = run(board)
+    assert report["verdict"] == "passed"
+    assert stage(report, "governed_market_dataset")["values"] == {
+        "snapshot_id": "gmd-hosted-shape", "day": "2026-11-27",
+    }
+    assert stage(report, "templates_evaluated")["values"] == {
+        "evaluated": 171, "registered": 182, "newest_evaluation_day": "2026-11-27",
+        "governed_snapshot_id": "gmd-hosted-shape", "window_start": "2026-05-01",
+        "history_depth": depth, "history_depth_status": "observed",
+        "history_depth_samples": 171, "history_depth_missing": 0,
+    }
+    assert stage(report, "hypothesis_cards")["values"]["cap"] == 400
+    rendered = dpd.render(report)
+    assert f'"history_depth": {depth}' in rendered
+    assert "evaluation_context" not in rendered and "symbol_selection" not in rendered
 
 
 def good_health():
@@ -739,6 +756,82 @@ def test_no_template_evaluated_and_stale_evaluation_fail():
     assert stage(run(board), "templates_evaluated")["reason"] == "evaluation_stale"
 
 
+@pytest.mark.parametrize("invalid", [None, "151", 151.0, True, False, 0, -1, [151], {"bars": 300}])
+def test_invalid_history_depth_counts_as_missing_without_changing_verdict(invalid):
+    board = good_board()
+    context = board["data"]["templates"][0]["evaluation"]["evaluation_context"]
+    context.update(history_depth=invalid, symbol_count=300, window_start="2026-05-01")
+    report = run(board)
+    assert report["verdict"] == "passed"
+    values = stage(report, "templates_evaluated")["values"]
+    assert values["history_depth"] is None and values["history_depth_status"] == "missing"
+    assert values["history_depth_samples"] == 0 and values["history_depth_missing"] == 1
+
+
+@pytest.mark.parametrize("depth", [None, 151, 300])
+def test_history_depth_uses_only_latest_context_without_backfill(depth):
+    board = good_board()
+    rows = board["data"]["templates"]
+    context = rows[0]["evaluation"]["evaluation_context"]
+    if depth is not None:
+        context["history_depth"] = depth
+    for end, snapshot in (("2026-11-26", "gmd-abc123"), ("2026-11-26", "gmd-other"),
+                          ("bad-date", "gmd-other"), ("2026-11-28", "")):
+        rows.append({"evaluation": {"evaluation_context": {
+            "governed_snapshot_id": snapshot, "window_end": end, "history_depth": 999,
+        }}})
+    result = dpd.stage_templates_evaluated(board, NOW)
+    assert result["status"] == "passed"
+    values = result["values"]
+    assert values["newest_evaluation_day"] == "2026-11-27"
+    assert values["governed_snapshot_id"] == "gmd-abc123"
+    assert values["history_depth"] == depth
+    assert values["history_depth_status"] == ("missing" if depth is None else "observed")
+    assert values["history_depth_samples"] == (0 if depth is None else 1)
+    assert values["history_depth_missing"] == (1 if depth is None else 0)
+
+
+@pytest.mark.parametrize("change,status,samples,missing", [
+    ({"history_depth": None}, "partial", 1, 1),
+    ({"history_depth": 300}, "inconsistent", 2, 0),
+    ({"governed_snapshot_id": "gmd-other"}, "ambiguous_snapshot", 0, 0),
+    ({"window_start": "2026-05-02"}, "ambiguous_window", 0, 0),
+])
+def test_history_depth_never_combines_ambiguous_evidence(change, status, samples, missing):
+    board = good_board()
+    rows = board["data"]["templates"]
+    context = rows[0]["evaluation"]["evaluation_context"]
+    context.update(window_start="2026-05-01", history_depth=151)
+    rows.append({"template_id": "t2", "evaluation": {"evaluation_context": {**context, **change}}})
+    report = run(board)
+    rows.reverse()
+    assert report == run(board)
+    assert report["verdict"] == "passed"
+    values = stage(report, "templates_evaluated")["values"]
+    assert values["history_depth"] is None and values["history_depth_status"] == status
+    assert values["history_depth_samples"] == samples and values["history_depth_missing"] == missing
+    if samples:
+        assert values["history_depth_min"] == 151
+        assert values["history_depth_max"] == (300 if status == "inconsistent" else 151)
+    else:
+        assert "history_depth_min" not in values and "history_depth_max" not in values
+
+
+@pytest.mark.parametrize("change,status", [
+    ({"governed_snapshot_id": "persona-pool-1"}, "unavailable"),
+    ({"window_end": "invalid"}, "unavailable"),
+    ({"window_start": "invalid"}, "invalid_window"),
+    ({"window_start": "2026-11-28"}, "invalid_window"),
+])
+def test_history_depth_requires_a_governed_window(change, status):
+    board = good_board()
+    context = board["data"]["templates"][0]["evaluation"]["evaluation_context"]
+    context.update(history_depth=300, **change)
+    values = stage(run(board), "templates_evaluated")["values"]
+    assert values["history_depth"] is None and values["history_depth_status"] == status
+    assert values["history_depth_samples"] == 0
+
+
 def test_gate_counts_by_reason_and_passes():
     board = good_board()
     recent = "2026-11-27T01:00:00Z"
@@ -920,7 +1013,9 @@ def test_probe_runs_in_clean_stdlib_only_interpreter_without_site_packages(serve
     live_board["data"]["discovered"][0]["since"] = recent_iso
     live_board["data"]["discovered"][1]["since"] = iso(now_utc - timedelta(days=5))
     live_board["data"]["scaffolded"][0]["latest_at"] = recent_iso
-    live_board["data"]["templates"][0]["evaluation"]["evaluation_context"]["window_end"] = today_str
+    live_board["data"]["templates"][0]["evaluation"]["evaluation_context"].update(
+        window_end=today_str, history_depth=300,
+    )
     live_board["data"]["discovery_summary"]["llm_calls"].update(
         utc_day=today_str,
         release_switched_at=switch_iso,
@@ -947,6 +1042,7 @@ def test_probe_runs_in_clean_stdlib_only_interpreter_without_site_packages(serve
     )
     assert pass_done.returncode == 0, pass_done.stdout + pass_done.stderr
     assert "VERDICT passed" in pass_done.stdout
+    assert '"history_depth": 300' in pass_done.stdout
     assert '"ritual_events_since_switch": 0' in pass_done.stdout
 
     ritual_board = copy.deepcopy(live_board)
