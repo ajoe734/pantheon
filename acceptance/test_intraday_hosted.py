@@ -1112,3 +1112,84 @@ def test_binding_replacement_across_tenant_or_persona_is_rejected(root, change):
 def test_partial_binding_replacement_is_rejected(root):
     chain_edit(root, "settlement.json", lambda v: v.update(retired_binding_id="bind-1"))
     assert reason(run(root))["reason"] == "missing_native_fields"
+
+
+# ---- review round 11: native embedded settlement, replay in shared sources, live identity columns
+def embed(root, **changes):
+    pending = json.loads((root / CHAIN / "pending.json").read_text())
+    native_copy = {k: pending[k] for k in ("decision_id", "symbol", "direction", "status", "settlement_mode", "plan", "fill")}
+    native_copy.update(changes)
+    edit(root / CHAIN / "decision.json", intraday_settlement=native_copy)
+
+
+def test_native_embedded_pending_in_decision_json_is_accepted_when_identical(root):
+    embed(root)
+    assert reason(run(root))["status"] == "passed"
+
+
+@pytest.mark.parametrize("changes", [
+    {"decision_id": "dec-other"}, {"symbol": "2317"}, {"direction": "SHORT"}, {"status": "settled"},
+    {"settlement_mode": "replay"}, {"fill": {"price": 100.0}}, {"plan": None},
+])
+def test_embedded_pending_must_match_the_independent_pending(root, changes):
+    embed(root, **changes)
+    assert reason(run(root))["status"] != "passed"
+
+
+def test_embedded_pending_plan_horizon_change_is_rejected(root):
+    pending = json.loads((root / CHAIN / "pending.json").read_text())
+    embed(root, plan={**pending["plan"], "horizon_bars": 99})
+    assert reason(run(root))["reason"] == "embedded_pending_plan"
+
+
+@pytest.mark.parametrize("stamp", ["2026-11-10T17:59:00+08:00", "2026-11-10T16:00:00+08:00"])
+def test_market_input_observed_at_must_equal_bar_availability(root, stamp):
+    both(root, lambda v: v["decision_out"]["metadata"].update(market_input_observed_at=stamp))
+    edit(root / CHAIN / "decision.json", metadata={**json.loads((root / CHAIN / "decision.json").read_text())["metadata"],
+                                                    "market_input_observed_at": stamp})
+    assert reason(run(root))["reason"] == "market_input_observed_conflict"
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_replay_envelope_in_raw_source_is_rejected_for_both_days(root, day):
+    rewrite_raw(root, day, evidence_mode="replay", live_or_paper_evidence=False)
+    report = run(root)
+    assert reason(report)["reason"] == "replay_not_evidence" and report["verdict"] != "passed"
+
+
+def test_replay_raw_source_does_not_count_a_session(root):
+    day = "2026-10-13"
+    before = run(root)["checks"]["sessions"]["session_count"]
+    rewrite_raw(root, day, evidence_mode="replay", live_or_paper_evidence=False)
+    sessions = run(root)["checks"]["sessions"]
+    assert day not in sessions["sessions"] and sessions["session_count"] == before - 1
+    assert {"date": day, "symbol": SYMBOL, "reason": "replay_not_evidence"} in sessions["rejected_symbol_days"]
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_replay_manifest_top_level_is_rejected_for_both_days(root, day):
+    path = root / "store" / "normalized" / "tw_price_1m" / day / "manifest.json"
+    edit(path, evidence_mode="replay")
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def test_replacement_binding_environment_replay_is_rejected(root):
+    rebind(root, environment="replay")
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def test_replacement_binding_environment_paper_still_passes(root):
+    rebind(root, environment="paper")
+    assert reason(run(root))["status"] == "passed"
+
+
+@pytest.mark.parametrize("change", [{"persona_id": "persona-B"}, {"persona_capital_binding_id": "pcb-B"}])
+def test_live_observation_persona_columns_must_match_the_chain(root, change):
+    edit(root / "live_intraday.json", observation={**LIVE_OBS, **change})
+    assert run(root)["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
+
+
+def test_live_observation_with_matching_or_absent_persona_columns_passes(root):
+    assert run(root)["checks"]["live_intraday"]["status"] == "passed"
+    edit(root / "live_intraday.json", observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"})
+    assert run(root)["checks"]["live_intraday"]["status"] == "passed"

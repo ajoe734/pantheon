@@ -132,7 +132,7 @@ def no_replay_marks(*records):
         for node in replay_nodes(top):
             for mark in REPLAY_MARKS:
                 need(not node.get(mark), "replay_not_evidence")
-            for key in ("mode", "run_mode", "label", "evidence_mode", "settlement_mode"):
+            for key in ("mode", "run_mode", "label", "evidence_mode", "settlement_mode", "environment"):
                 need(str(node.get(key)).lower() != "replay", "replay_not_evidence")
             need(node.get("live_or_paper_evidence") is not False, "replay_not_evidence")
 
@@ -293,7 +293,7 @@ def check_store_origin(store, symbol, day, fetched):
     if not isinstance(entry, dict):
         raise Unproven("missing_original", f"{label}/manifest.json:symbols.{symbol}")
     need(entry.get("status") == "accepted", "manifest_entry_not_accepted")
-    no_replay_marks(entry)
+    no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
     refs, want = entry.get("raw_responses") or [], entry.get("raw_response_hash")
     named = f"raw/tw_price_1m/{day}/{symbol}.raw.jsonl.gz"
     if not want or not isinstance(refs, list) or not refs:
@@ -308,6 +308,7 @@ def check_store_origin(store, symbol, day, fetched):
             raise Unproven("missing_native_raw_source", named)
         need(raw.resolve().parent == raw_dir and raw.name.startswith(symbol + ".raw"), "raw_source_identity")
         header, raw_rows = read_raw_envelope(raw, str(rel))
+        no_replay_marks(header)  # the raw source envelope is shared by D, D+1 and the session count
         need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == symbol
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
@@ -509,6 +510,7 @@ def check_release_binding(settled, binding, tenant, decision, chain):
                if release.get(k) in (None, "")]
     if carried:
         raise Unproven("missing_native_fields", carried)
+    not_replay(release)
     need(release["tenant_id"] == tenant, "release_binding_other_tenant")
     for key in ("persona_capital_binding_id", "persona_id"):
         want = ids(key, decision)
@@ -549,7 +551,7 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
         need(meta["market_input_bar_frequency"] == plan["bar_frequency"], "decision_frequency_conflict")
         need(ts(meta["bar_availability_ts"]) == available, "decision_out_availability")
         need(ts(meta["decision_time"]) == decided, "decision_out_time")
-        need(available <= ts(meta["market_input_observed_at"]) <= decided, "market_input_observed_conflict")
+        need(ts(meta["market_input_observed_at"]) == available, "market_input_observed_conflict")  # producer takes both from observed_at
         for key, want in (("market_input_event_time", plan["bar_event_time"]),
                           ("execution_target_bar_start", plan["execution_target_bar_start"])):
             need(key not in meta or ts(meta[key]) == ts(want), "decision_out_" + key)
@@ -625,6 +627,15 @@ def check_chain(chain, store, now):
     need(freq in INTRADAY_FREQUENCIES, "not_intraday_frequency")
     frequency_minutes(freq)
     check_origin(chain, decision, pending, settled, plan, tenant, persona, did)
+    embedded = decision.get("intraday_settlement")  # producer's own copy; never a substitute for pending.json
+    if embedded is not None:
+        need(isinstance(embedded, dict), "embedded_pending_invalid")
+        no_replay_marks(embedded)
+        need(embedded.get("decision_id") == did and native(embedded.get("symbol")) == code, "embedded_pending_identity")
+        need(str(embedded.get("direction")).upper() == str(pending["direction"]).upper(), "embedded_pending_direction")
+        need(embedded.get("status") == STATUS_PENDING and embedded.get("settlement_mode") == SETTLEMENT_MODE
+             and embedded.get("fill") is None, "embedded_pending_state")
+        need(embedded.get("plan") == plan, "embedded_pending_plan")
     for record in (pending, settled, graded):
         same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
                       pending["binding_id"])
@@ -689,6 +700,7 @@ def check_chain(chain, store, now):
     need(graded["truncated"] is (plan["horizon_bars"] > per_session or horizon.get("half_bucket") is True), "grade_truncated_mismatch")
     need(graded_at <= now, "future_time")
     return {"decision_id": did, "tenant_id": tenant, "persona": persona, "binding_id": pending["binding_id"],
+            "persona_id": ids("persona_id", decision), "persona_capital_binding_id": ids("persona_capital_binding_id", decision),
             "symbol": symbol, "decision_day": d_day, "target_day": t_day, "fill_price": fill["price"],
             "price_observed_at": fill["price_observed_at"], "graded_at": graded["graded_at"]}
 
@@ -716,7 +728,9 @@ def check_live(root, identities=(), now=None):
     need(now is None or decided <= now, "future_time")
     need(seen <= decided and seen.astimezone(TAIPEI_TZ).date() == decided.astimezone(TAIPEI_TZ).date(), "live_observation_conflict")
     key = (obs["tenant_id"], obs["binding_id"], native(obs["symbol"]))
-    if key not in identities:
+    carried = {k: ids(k, obs) for k in ("persona_id", "persona_capital_binding_id")}
+    if not any(ident[:3] == key and all(v is None or v == dict(ident[3])[k] for k, v in carried.items())
+               for ident in identities):
         raise Unproven("live_observation_not_traceable", "live_intraday.json:observation.<passed chain identity>")
     return {"code": NO_LIVE, "source_ref": text(obs["source_ref"], "live_source_invalid")}
 
@@ -769,7 +783,9 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
             "reason": None}
     else:
         report["checks"]["chain"] = {"status": "unproven", "reason": "store_missing"}
-    idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"])) for k, c in report["checks"].items()
+    idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"]),
+               (("persona_id", c["persona_id"]), ("persona_capital_binding_id", c["persona_capital_binding_id"])))
+              for k, c in report["checks"].items()
               if k.startswith("chain:") and c["status"] == "passed"}
     section(report, "live_intraday", check_live, root, idents, now)
     statuses = {c["status"] for k, c in report["checks"].items() if not k.startswith("chain:")}

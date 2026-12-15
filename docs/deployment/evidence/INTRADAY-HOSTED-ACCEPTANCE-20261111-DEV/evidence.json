@@ -45,7 +45,7 @@
   ],
   "verification": {
     "command": "pytest acceptance/test_intraday_hosted.py (6 bounded parallel batches)",
-    "result": "151 passed (isolated fixtures only, not hosted evidence; offline, no live connection)"
+    "result": "175 passed (151 prior + 24 round-11 regressions; isolated fixtures only, not hosted evidence; offline, no live connection)"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -112,5 +112,11 @@
     "identity: releaseAdmission.backend/frontend.commitSha must exist and equal the served bffCommit/frontendSha (auto_deploy_dev_pair coherent_served); a present nested bff/frontend section must itself carry sourceCommitSha/commitSha (fetch_dev_artifact_evidence)",
     "replay: day_rows (shared by D, D+1 and the session count) rejects an explicit replay mark / live_or_paper_evidence=false on the sidecar, its manifest entry and stored rows",
     "release_binding: a settlement carrying retired/replacement/release_binding needs all three, retired==pending binding, replacement==release_binding.binding_id, and release_binding tenant_id/persona_capital_binding_id/persona_id equal to the decision's; a legitimate replacement passes, cross-tenant or cross-persona is rejected (paper_signal_producer retire path)"
+  ],
+  "review_round_11_fixes": [
+    "decision.json.intraday_settlement (producer-native embedded pending) when present must equal the independent pending.json on decision_id, symbol, direction, status pending, delayed_simulated, full plan and empty fill; it never replaces pending.json",
+    "market_input_observed_at must equal bar_availability_ts (producer takes both from observed_at); 17:59 vs 17:00 rejected",
+    "replay marks (evidence_mode, live_or_paper_evidence=false, environment=replay) are rejected in the D/D+1 raw _envelope, the minute manifest top level and the rebind release_binding, shared by the session count and the chain",
+    "live_intraday observation persona_id/persona_capital_binding_id, when carried, must equal the passed chain's; absent optional fields keep the native shape"
   ]
 }
