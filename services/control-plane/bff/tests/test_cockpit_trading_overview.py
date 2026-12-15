@@ -450,6 +450,13 @@ def _build_hosted_dev_store(
                 else {"status": "unknown", "reason": "no_submitted_orders", "numerator": 0.0, "denominator": 0.0}
             ),
             "fill_rate": 1.0 if include_fill_rate_obs else None,
+            "positions_source": "ledger_book",
+            "ledger_book": {
+                "account_facts": {
+                    "realized_pnl": trader["realized_pnl"],
+                    "total_costs": 0.0,
+                },
+            },
             "position_count": 1,
             "positions": [
                 {
