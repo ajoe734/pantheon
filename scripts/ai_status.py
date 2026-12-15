@@ -5005,6 +5005,13 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             )
         except ValueError as exc:
             raise SystemExit(f"Cannot reassign task {task_id}: {exc}") from exc
+        # Check the operator's snapshot against the same locked row used for
+        # the assignment. Roles alone cannot detect a new epoch on the pair.
+        old_generation = task_assignment_generation(task)
+        for field, current in (("status", task.get("status")), ("generation", old_generation)):
+            expected = os.environ.get(f"TASK_ASSIGN_EXPECTED_{field.upper()}", "").strip()
+            if expected and expected != str(current):
+                raise SystemExit(f"Cannot reassign task {task_id}: assignment {field} compare-and-swap mismatch")
         assignment_reason = (
             os.environ.get("TASK_ASSIGN_REASON", "").strip()
             or os.environ.get("HUMAN_OPS_REASON", "").strip()
@@ -5032,7 +5039,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             ) from exc
         validate_reassignment_runtime_admission(task_id)
         review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
-        old_generation = task_assignment_generation(task)
         if reviewer_authored_head_hold(task):
             if reviewer == old_reviewer:
                 raise SystemExit(f"Cannot reassign task {task_id}: {task['next']}")
