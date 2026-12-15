@@ -9404,10 +9404,22 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         }
         self.assertEqual(pair(exhausted), ("Codex", "Claude2"))
 
-    def _pending_integration(self):
+    def _unavailable_pair_state(self):
         self._add_agent("claude", "Claude")
         self._add_agent("claude2", "Claude2")
         self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Claude2"]}
+        state = self._state()
+        state["delivery_health"]["accounts"]["codex_account"] = {
+            "state": "retry_after", "reason_kind": "quota_terminal",
+            "retry_at": "2999-01-01T00:00:00Z",
+        }
+        state["delivery_health"]["endpoints"]["claude"].update(
+            state="unavailable", reason_kind="auth",
+        )
+        return state
+
+    def _pending_integration(self):
+        state = self._unavailable_pair_state()
         delivery = review_admission_binding()
         binding = {key: delivery[key] for key in ("pr", "head_sha", "head_branch", "base")}
         self.task.update(
@@ -9420,14 +9432,6 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             {"task_id": "TASK-1", "from": "Claude", "to": "Codex", "status": "pending"}
         ]
         supervisor.write_status(self.config, self.status, source="test-approved")
-        state = self._state()
-        state["delivery_health"]["accounts"]["codex_account"] = {
-            "state": "retry_after", "reason_kind": "quota_terminal",
-            "retry_at": "2999-01-01T00:00:00Z",
-        }
-        state["delivery_health"]["endpoints"]["claude"].update(
-            state="unavailable", reason_kind="auth",
-        )
         return state
 
     def _assert_integration_stable(self, state):
@@ -9463,17 +9467,91 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertNotIn("TASK-1", state["load_balance_watch"])
 
     def test_pending_integration_rejects_stale_assignment_under_lock(self) -> None:
-        self._pending_integration()
-        before = supervisor.load_status(self.config)
-        # The same roles, status and generation can now have a pending PR.
+        state = self._pending_integration()
+        approved = supervisor.load_status(self.config)
+        # A stale receipt made closeout eligible at plan time. Invalidate it
+        # before the CAS without changing any of the four expected fields.
+        landed = copy.deepcopy(approved)
+        landed["tasks"][0]["integration_receipt"] = {
+            "version": 1, "result": "landed", "observation": "performed_merge",
+            "task_generation": 1, "repository": "ajoe734/pantheon", "target_branch": "dev",
+            "pr": 42, "head_sha": "a" * 40, "merge_commit_sha": "b" * 40,
+            "observed_at": "2026-08-11T00:00:00Z", "source": "canonical_auto_integrator",
+        }
+        supervisor.write_status(self.config, landed, source="test-closeout")
+        persist = supervisor.persist_task_reassignment
+
+        def race(config, **kwargs):
+            supervisor.write_status(config, approved, source="test-pending")
+            return persist(config, **kwargs)
+
+        with (
+            mock.patch.object(supervisor, "persist_task_reassignment", side_effect=race) as attempt,
+            mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox),
+        ):
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        attempt.assert_called_once()
+        self.assertEqual(supervisor.load_status(self.config), approved)
+
+    def test_ordinary_quota_recovery_commits_once_for_owner_and_reviewer(self) -> None:
+        state = self._unavailable_pair_state()
+        review = task_fixture("TASK-2", status="review", reviewer="Claude")
+        review["delivery_binding"] = review_admission_binding("TASK-2")
+        self.status["tasks"] = [task_fixture(reviewer="Claude"), review]
+        supervisor.write_status(self.config, self.status, source="test-available-fallbacks")
         with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
-            self.assertFalse(supervisor.persist_task_reassignment(
-                self.config, task_id="TASK-1", new_owner="Codex2", new_reviewer="Claude2",
-                expected_owner="Codex", expected_reviewer="Claude",
-                expected_status="review_approved", expected_generation=1,
-                message="stale availability plan",
-            ))
-        self.assertEqual(supervisor.load_status(self.config), before)
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            after = supervisor.load_status(self.config)
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(supervisor.load_status(self.config), after)
+        self.assertEqual(
+            [(t["status"], t["owner"], t["reviewer"], t["generation"]) for t in after["tasks"]],
+            [("todo", "Codex2", "Claude2", 2), ("review", "Codex", "Claude2", 2)],
+        )
+        self.assertEqual(after["tasks"][1]["delivery_binding"], review["delivery_binding"])
+        self.assertEqual(after["handoffs"][0]["to"], "Claude2")
+        self.assertEqual(supervisor.queue_events(state), [])
+
+    def test_pending_integration_reviewer_mismatch_precedes_ci_red(self) -> None:
+        from scripts.git.test_auto_integrator import FakeRunner, green_pr
+
+        self._assert_integration_stable(self._pending_integration())
+        board = supervisor.load_status(self.config)
+        binding = board["tasks"][0]["review_binding"]
+        events = [{
+            "type": "review_approved", "agent": "Claude", "task_id": "TASK-1",
+            "ts": "2026-08-11T00:00:00Z", "review_binding": binding,
+        }]
+        pr = green_pr(number=binding["pr"], task_id="TASK-1")
+        pr["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        settings = auto_integrator.Settings(
+            status_identity_sha256=supervisor.canonical_task_state_identity(self.config)["identity_sha256"],
+            command_runtime_sha="b" * 40,
+        )
+        drifted = copy.deepcopy(board)
+        drifted["tasks"][0].update(owner="Codex2", reviewer="Claude2", generation=2)
+        for snapshot in (drifted, board):
+            candidate, = auto_integrator.integration_candidates(
+                snapshot, config=self.config, status_root=self.root,
+            )
+            gate = auto_integrator.ReviewGate(state=snapshot, events=events)
+            result = auto_integrator.integrate_candidate(
+                candidate, settings, FakeRunner(pr=pr), status_root=self.root, execute=True, gate=gate,
+            )
+            self.assertEqual(result.action, "blocked")
+            requests = list((self.root / auto_integrator.UNBLOCK_REQUEST_INBOX).glob("*.json"))
+            if snapshot is drifted:
+                self.assertIn("approval_reviewer_mismatch", result.detail)
+                self.assertEqual(requests, [])
+            else:
+                request, = requests
+                payload = json.loads(request.read_text(encoding="utf-8"))
+                self.assertEqual(payload["reason"], "ci-red")
+                self.assertEqual(payload["head_sha"], binding["head_sha"])
+                self.assertEqual(payload["source_task_generation"], 1)
+                self.assertTrue(supervisor.unblock_contract.requires_source_reopen(
+                    payload["reason"], payload["repository_id"],
+                ))
 
     def test_pending_integration_does_not_demand_fallback_health(self) -> None:
         state = self._pending_integration()
