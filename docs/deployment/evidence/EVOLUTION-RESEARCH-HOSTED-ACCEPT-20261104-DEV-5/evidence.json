@@ -1,0 +1,109 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-5",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "base_sha": "2ae9cb32e3957b4bcca4015bbc32dc6d7f71d379",
+  "source_blobs": {
+    "scripts/build_research_alpha_owner_export.py": "8a093a69b5bf8dded3591648d28c848f59ccd312",
+    "scripts/test_build_research_alpha_owner_export.py": "4f18f1d3843c41d58b4749fc930eb45f18331a9b"
+  },
+  "scope": "Offline synthetic verification only. No hosted reads, service changes, deployment, write to the original acceptance packet or change to its candidate.",
+  "usage": ".venv-pantheon/bin/python3 scripts/build_research_alpha_owner_export.py --authorized --tenant-id TENANT < approved-reads.json",
+  "input": {
+    "provenance": "The caller confirms prior authorization for the unfiltered owner reads. The converter cannot authenticate that statement or detect coordinated omission from the captures and their independent counts. Supply no headers, URLs, credentials or viewer data.",
+    "sections": "One JSON object with tasks, runs, entries and, when needed for rapid_eval lineage, personas. Each has source, tenant_id (the authorized target), captured_at (RFC 3339 with zone), http_status, request ({}), total (independent raw count), body (the complete original array). For tasks and runs also supply export_total (independent tenant count before filtering non-real or collector tasks). See _raw in the focused test.",
+    "sources": {
+      "tasks": "/api/research-orchestrator/tasks",
+      "runs": "/api/research-orchestrator/runs",
+      "entries": "/api/research-orchestrator/alpha-replication/entries",
+      "personas": "persona_directory"
+    },
+    "owners": "Use services/research/main.py list_tasks and list_runs without filters, cursor or limit. Resolve runs against the entire task set before excluding other tenants. A missing or null run tenant stamp stays absent in the export. A duplicate ID, orphan run, unscoped parent or conflicting stamp stops conversion. Count unscoped tasks separately.",
+    "entries": "Use every tenant admission from list_alpha_replication_entries. Preserve null versus empty lists and distinct authority and experiment references. Never construct gates or IDs.",
+    "personas": "Use the successful tenant directory records (records_by_id values), including tenant stamps, labels and classification metadata. The converter calls classify_persona_data_scope, _persona_label and strategy_stub_reason. Only persona_id, data_scope and release_probe leave this section."
+  },
+  "output": "Only #8918 export_contract owner sections on stdout. Preserve successful observation timestamps and HTTP statuses. DEV-3 Check validates the reduced reads, sorts runs and checks required lineage through hidden. No viewer sections are exported. Missing, stale, future, non-200, filtered, paginated, empty or count-mismatched reads fail without output. Conversion does not issue a verdict. DEV-4 research_alpha and DEV-3 verify_snapshot judge visibility, gate results, counts and page agreement.",
+  "isolated_results": {
+    "formal_entry": "#8931 scripts/acceptance/evolution-research-owner-readback via dev_acceptance_stage.run_state and the existing isolated viewer/owner fixture. The viewer uses the probe's requested page sizes. Only RESEARCH_ALPHA_OWNER_EXPORT changed between calls.",
+    "without_export": {
+      "exit": 1,
+      "AC1": "missing",
+      "AC2": "missing",
+      "needs": [
+        "research_export"
+      ]
+    },
+    "with_stdout": {
+      "exit": 0,
+      "AC1": {
+        "status": "passed",
+        "owner_tasks": 7,
+        "visible_tasks": 2,
+        "visible_runs": 2,
+        "listed": 2,
+        "detail_runs": 2
+      },
+      "AC2": {
+        "status": "passed",
+        "entries": 3,
+        "expected_replicated": 1,
+        "replicated": 1,
+        "admission_cards": 3
+      }
+    },
+    "two_page_check": "Separately, DEV-3 verified the original two research and two Alpha pages with the converted owner sections, one excluded unscoped task, four hidden tasks and one stamped run in the Alpha population."
+  },
+  "validations": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_build_research_alpha_owner_export.py",
+      "exit": 0,
+      "passed": 80,
+      "skipped": 0
+    },
+    {
+      "command": "timeout 320 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
+      "exit": 0,
+      "passed": 249,
+      "skipped": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_mgmt_strategy_meeting_research_readable.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/alpha_replication/test_replication_entries_read.py services/research/tests/test_research_runs_page.py",
+      "exit": 0,
+      "passed": 94,
+      "skipped": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
+      "exit": 0,
+      "passed": 75,
+      "skipped": 0
+    },
+    {
+      "command": "timeout -k 10s 960s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+      "exit": 0,
+      "passed": 429,
+      "skipped": 0
+    }
+  ],
+  "validation_note": "The DEV-3 and DEV-4 regression lists overlap on acceptance/test_mgmt_strategy_meeting_research_readable.py. Counts are per invocation. The initial focused run had one fixture timestamp mismatch and 69 passes. After synchronizing the synthetic timestamps across both sides all 70 passed. The expanded suite is listed above.",
+  "runtime_budget": "Only on explicit invocation. One supplied JSON stream, three or four owner reads in memory and one stdout document capped at 8 MiB including newline. No network, credential lookup, scheduled job or retained file, table, queue or cache. Zero hosted records and 0 bytes/day. Process memory is released on exit. Source retention and any authorized handling of stdout stay with the parent.",
+  "residual_findings": [
+    {
+      "owner_chain": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+      "finding": "The unfiltered HTTP response bodies in services/research/main.py are bare arrays. They carry no capture time, HTTP status, independent total or scoped export count. The limited run page only counts returned stamped runs and cannot prove the legacy denominator. Research entries do not supply a persona directory. Without the separately recorded observation metadata, totals and necessary directory reads, stop and leave AC1/AC2 unverified."
+    },
+    {
+      "owner_chain": "BFF Personas",
+      "finding": "Importing the existing persona classification package initializes the paper eligibility store and can create the configured BFF_DATA_DIR. The CLI pins this to the existing working directory in its own process. The offline audit test observed no new directory, write, connection or database open. No service was changed."
+    }
+  ],
+  "rejoin": "After merge the original acceptance owner supplies approved reads from one release, retains the originals and supplies stdout unchanged as RESEARCH_ALPHA_OWNER_EXPORT to #8931 within its shared 300 s window. Record hosted evidence under docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104/evidence.json. Evolution and Postmortems owner reads, browser checks, drafts, real human approval and protected execution remain with that owner.",
+  "validation_summary": {
+    "passed": 927,
+    "skipped": 0,
+    "failed": 0,
+    "repeated": 18,
+    "distinct_passed": 909
+  }
+}
