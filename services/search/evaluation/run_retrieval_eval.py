@@ -1897,20 +1897,24 @@ def replay_batch(
     for group in mismatched:  # no single label set to score against
         del batch[_query_identity(group[0])]
     contexts: Mapping[str, Any] = {}
-    backend = repository = None
     if contexts_path is not None:
         contexts = json.loads(contexts_path.read_text(encoding="utf-8"))
         if not isinstance(contexts, Mapping):
             raise ValueError("--replay-contexts must be a JSON object keyed by query_log_id")
-        from services.search.pg_store import build_search_evidence_repository
+    key = os.getenv(replay_rankings.SIGNING_KEY_ENV, "").encode("utf-8") or None
+    # Every recorded context is traced to its request before any document is opened.
+    prepared, refusals = replay_rankings.prepare(batch, contexts, key)
+    if refusals or not prepared:
+        return [], refusals
+    from services.search.pg_store import build_search_evidence_repository
 
-        if os.getenv("SEARCH_EVIDENCE_BACKEND", "jsonl").strip().lower() != "postgres":
-            if evidence_store is None or not evidence_store.is_file():
-                raise ValueError("--evidence-store must name the existing evidence JSONL used by the index")
-        backend = replay_rankings.ReplayReadOnlyBackend(dsn)
-        repository = build_search_evidence_repository(evidence_store or Path("unused"))
-    ranked, refusals = replay_rankings.replay(
-        batch, contexts, backend=backend, repository=repository, modes=COMPARISON_MODES)
+    if os.getenv("SEARCH_EVIDENCE_BACKEND", "jsonl").strip().lower() != "postgres":
+        if evidence_store is None or not evidence_store.is_file():
+            raise ValueError("--evidence-store must name the existing evidence JSONL used by the index")
+    ranked, refusals = replay_rankings._replay_prepared(
+        batch, prepared, backend=replay_rankings.ReplayReadOnlyBackend(dsn),
+        repository=build_search_evidence_repository(evidence_store or Path("unused")),
+        modes=COMPARISON_MODES)
     return [r for group in ranked.values() for r in group], refusals
 
 

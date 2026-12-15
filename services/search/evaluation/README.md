@@ -83,24 +83,35 @@ all of them as recorded for that request:
  "role_refs": [], "environment": "", "access_scopes": [], "license_scopes": [],
  "sensitivity_scopes": [], "capital_pool_scopes": [], "entitlements": [],
  "purpose": "", "require_citations": true, "as_of": null, "filters": {},
- "keyword_terms": []}
+ "keyword_terms": [], "signature": ""}
 ```
 
+`signature` is `replay_rankings.sign_context(key, query_text, entry)`: an
+HMAC-SHA256 over the query text and every other field, keyed by the secret in
+`PANTHEON_REPLAY_CONTEXT_KEY`, which only the party that held the original
+request can produce. Without the key, or if a field was edited or the entry
+belongs to another query, the context is refused (`access_context_untraceable`).
+Time filters (`event_time_*`, `available_time_lte`) must parse or the context is
+refused (`access_context_invalid`). All of this is checked before the evidence
+file or the database is opened.
+
 Nothing is defaulted or inferred, and the identity fields must match the logged
-row. State only values recorded from the request itself; the runner cannot
-verify that a stated scope is not wider than the original. Documents that became
+row. Documents that became
 available after `recorded_at` are excluded. If any batch query has a missing or
 unusable context, nothing is replayed (`access_context_*` in `missing`).
 
 For each query the authorized evidence objects must all be eligible rows of the
-index (`candidate_scope_mismatch`) and number at most 2000
+index and be the same document there: evidence item, bundle and source event
+must equal the repository's (`candidate_scope_mismatch`). They number at most 2000
 (`candidate_scope_exceeds_bound`). Replay ranks the index and evidence as they
 are now, not as they were when the request was served.
 
 ### Known gaps for real data
 
-- No producer records replay contexts, so a comparison of recorded live queries
-  stops at `access_context_unavailable`.
+- No producer records or signs replay contexts, so a comparison of recorded live
+  queries stops at `access_context_unavailable` / `access_context_untraceable`.
+- `keyword_fallback` cannot keep `keyword_terms`, so a query that has them makes
+  that mode `mode_unavailable` (exit 2, no metrics) rather than ranking without them.
 - The streaming Postgres evidence repository refuses to list more than 2000
   objects, so `keyword_fallback` cannot run over a larger corpus
   (`candidate_scope_unavailable`).

@@ -43,6 +43,13 @@
         "passed": 450,
         "skipped": 40,
         "failed": 1
+      },
+      {
+        "scope": "test_retrieval_eval_replay.py + test_retrieval_query_log.py, no manual DSN, round 2",
+        "passed": 85,
+        "skipped": 6,
+        "failed": 0,
+        "skip_reason": "6 query_log tests need a manual DSN; all pg replay tests ran on the isolated fixture"
       }
     ],
     "known_failure": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count fails in the whole-suite run and passes alone (16 passed in test_search_memory_bound.py); the #8933 evidence records the same",
@@ -57,9 +64,15 @@
   "capability_gaps_for_real_data": [
     "Neither the query log nor owner receipts keep the request access context, filters or keyword_terms, so recorded live queries stop at access_context_unavailable",
     "PostgresStreamingEvidenceRepository refuses to list more than 2000 objects, so keyword_fallback cannot run over a larger corpus",
-    "A stated replay context cannot be verified against the original request"
+    "No producer signs the request access context; replay verifies an HMAC (PANTHEON_REPLAY_CONTEXT_KEY) and refuses unsigned or edited contexts, so real data needs a request-time signer that does not exist yet"
   ],
   "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements and the keep or switch decision",
   "fixture_commit_note": "pgvector fixture image aligned to docker-compose.yml retrieval-postgres (pgvector/pgvector:0.8.0-pg16@sha256:a132765e...); test_pg_* reuse the dsn fixture of test_index_one_active_row_per_page.py",
-  "finding_fixed": "First real run of test_pg_rankers_are_independent_and_scoped failed: jieba's bundled dictionary cuts the query term into single characters that FullTextRetriever drops, so hybrid-bm25-rerank-v1 did not reorder. The test corpus is already space separated, so the test now uses whitespace tokens for pg_retrieval and replay_rankings instead of depending on the environment's dictionary. Production code unchanged."
+  "finding_fixed": "First real run of test_pg_rankers_are_independent_and_scoped failed: jieba's bundled dictionary cuts the query term into single characters that FullTextRetriever drops, so hybrid-bm25-rerank-v1 did not reorder. The test corpus is already space separated, so the test now uses whitespace tokens for pg_retrieval and replay_rankings instead of depending on the environment's dictionary. Production code unchanged.",
+  "review_round_2_fixed": [
+    "1: contexts are HMAC-bound to query text and validated (incl. time filters) before the evidence file or DB is opened",
+    "2: keyword_fallback with keyword_terms is mode_unavailable (exit 2, no metrics) instead of dropping the terms",
+    "3: index row must match repository evidence_item/bundle/source event, else candidate_scope_mismatch (pg regression with evi-other-version)",
+    "4: reported query_log_id is the row whose context/as_of was used"
+  ]
 }

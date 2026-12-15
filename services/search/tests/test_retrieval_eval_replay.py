@@ -80,15 +80,22 @@ def _row(index=0, query=None, tenant="default", **extra):
     }
 
 
+KEY = b"test-signing-key"
+
+
+def _sign(row, entry):
+    return {**entry, "signature": replay_rankings.sign_context(KEY, row["query_text"], entry)}
+
+
 def _context(row, **extra):
-    return {
+    return _sign(row, {
         "request_id": row["request_id"], "tenant_id": row["tenant_id"], "persona_id": row["persona_id"],
         "workspace_id": row["workspace_id"], "role_refs": ["researcher"], "environment": "paper",
         "access_scopes": ["research"], "license_scopes": ["internal", "open"],
         "sensitivity_scopes": ["public", "internal"], "capital_pool_scopes": [], "entitlements": [],
         "purpose": "research", "require_citations": True, "as_of": None, "filters": {},
         "keyword_terms": [], **extra,
-    }
+    })
 
 
 class _Index:
@@ -113,7 +120,8 @@ class _Index:
                   "hybrid": "postgres-hybrid-rrf-v1"}[mode]
         return [
             SimpleNamespace(id=o.knowledge_object_id, ranker_version=ranker, score=0.5, component_scores={},
-                            matched_terms=(), metadata={}, evidence_item_id=o.evidence_item_id)
+                            matched_terms=(), metadata={}, evidence_item_id=o.evidence_item_id,
+                            evidence_bundle_id=o.evidence_bundle_id)
             for o in self.objects if o.knowledge_object_id not in set(exclude_ids or ())
         ][:top_k]
 
@@ -122,6 +130,7 @@ class _Index:
 def _environment(monkeypatch, tmp_path):
     monkeypatch.setenv("IR_DATASETS_HOME", str(tmp_path / "ir"))
     monkeypatch.setenv("SEARCH_EVIDENCE_BACKEND", "jsonl")
+    monkeypatch.setenv(replay_rankings.SIGNING_KEY_ENV, KEY.decode())
 
 
 @pytest.fixture
@@ -133,7 +142,7 @@ def plain_text(monkeypatch):
 def _replay(rows, contexts, repository, backend):
     return replay_rankings.replay(
         {runner._query_identity(row): [row] for row in rows}, contexts,
-        backend=backend, repository=repository, modes=MODES)
+        backend=backend, repository=repository, modes=MODES, signing_key=KEY)
 
 
 def _by_mode(ranked):
@@ -162,7 +171,7 @@ def test_one_unusable_context_reads_no_document(broken, reason):
     elif broken == "missing_field":
         del contexts["q1"]["entitlements"]
     else:
-        contexts["q1"].update(broken)
+        contexts["q1"] = _sign(rows[1], {**contexts["q1"], **broken})
     # No backend and no repository: any read would fail this test.
     ranked, refusals = _replay(rows, contexts, repository=None, backend=None)
     assert ranked == {}
@@ -173,8 +182,80 @@ def test_one_query_with_two_recorded_scopes_is_not_replayed():
     rows = [_row(0), _row(1, query=QUERIES[0])]
     contexts = {"q0": _context(rows[0]), "q1": _context(rows[1], access_scopes=["research", "operator"])}
     ranked, refusals = replay_rankings.replay(
-        {runner._query_identity(rows[0]): rows}, contexts, backend=None, repository=None, modes=MODES)
+        {runner._query_identity(rows[0]): rows}, contexts, backend=None, repository=None, modes=MODES,
+        signing_key=KEY)
     assert ranked == {} and refusals[0]["reason"] == "access_context_conflict"
+
+
+def test_unsigned_edited_or_misbound_context_is_refused_before_any_read():
+    rows = [_row(0)]
+    good = _context(rows[0])
+    widened = {**good, "access_scopes": ["research", "risk-committee"]}  # edited after signing
+    bad_time = _sign(rows[0], {**good, "filters": {"available_time_lte": "invalid"}})
+    unsigned = {k: v for k, v in good.items() if k != "signature"}
+    other_query = _sign({**rows[0], "query_text": QUERIES[1]}, unsigned)  # signed for another query text
+    for entry, reason in ((widened, "access_context_untraceable"), (bad_time, "access_context_invalid"),
+                          (other_query, "access_context_untraceable"), ({**unsigned, "signature": ""},
+                                                                        "access_context_untraceable")):
+        ranked, refusals = _replay(rows, {"q0": entry}, repository=None, backend=None)
+        assert ranked == {} and [r["reason"] for r in refusals] == [reason]
+    # no key configured: nothing is traceable
+    ranked, refusals = replay_rankings.replay(
+        {runner._query_identity(rows[0]): rows}, {"q0": good}, backend=None, repository=None, modes=MODES)
+    assert ranked == {} and refusals[0]["reason"] == "access_context_untraceable"
+
+
+def test_cli_checks_contexts_before_opening_the_evidence_file(tmp_path, monkeypatch, capsys):
+    rows = [_row(0)]
+    store = tmp_path / "bad.jsonl"
+    store.write_text("not json\n", encoding="utf-8")
+    contexts = tmp_path / "contexts.json"
+    contexts.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (
+        rows, {"q0": {"evi-long"}}, {"queries_scanned": 1, "queries_truncated": False, "duplicate_source_event_ids": []}))
+    assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
+                        "--replay-contexts", str(contexts), "--evidence-store", str(store)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert {m["reason"] for m in report["comparison"]["missing"]} >= {"access_context_unavailable"}
+    assert "EvidenceValidationError" not in json.dumps(report) and report["comparison"]["metrics"] == []
+
+
+def test_keyword_terms_are_never_dropped_for_the_fallback_mode(tmp_path, plain_text):
+    repository = _corpus(tmp_path / "e.jsonl")
+    row = _row()
+    ranked, refusals = _replay([row], {"q0": _context(row, keyword_terms=["unmatchedword"])},
+                               repository, _Index(repository))
+    assert [(r["mode"], r["reason"]) for r in refusals] == [("keyword_fallback", "mode_unavailable")]
+    assert "keyword_terms_require_postgres_retrieval" in refusals[0]["detail"]
+
+
+def test_index_row_that_is_not_the_repository_document_is_a_scope_mismatch(tmp_path, plain_text):
+    repository = _corpus(tmp_path / "e.jsonl")
+    row = _row()
+
+    class _Swapped(_Index):
+        def search(self, **kwargs):
+            hits = super().search(**kwargs)
+            for hit in hits:
+                if hit.id == "ko-long":
+                    hit.evidence_item_id = "evi-other-version"
+            return hits
+
+    ranked, refusals = _replay([row], {"q0": _context(row)}, repository, _Swapped(repository))
+    assert ranked == {} and [r["reason"] for r in refusals] == ["candidate_scope_mismatch"]
+
+
+def test_rows_report_the_query_log_id_whose_context_was_used(tmp_path, plain_text):
+    repository = _corpus(tmp_path / "e.jsonl")
+    newer, older = _row(0, query=QUERIES[0]), _row(1, query=QUERIES[0])
+    older["recorded_at"] = NOW - timedelta(seconds=60)
+    contexts = {"q0": _context(newer), "q1": _context(older)}
+    ranked, refusals = replay_rankings.replay(
+        {runner._query_identity(newer): [newer, older]}, contexts, backend=_Index(repository),
+        repository=repository, modes=MODES, signing_key=KEY)
+    rows = [r for group in ranked.values() for r in group]
+    assert refusals == [] and {r["query_log_id"] for r in rows} == {"q1"}
+    assert all(abs((replay_rankings._timestamp(r["as_of"]) - older["recorded_at"]).total_seconds()) < 1 for r in rows)
 
 
 def test_every_mode_ranks_only_the_authorized_documents_as_of_the_request(tmp_path, plain_text):
@@ -277,11 +358,14 @@ def test_cli_replays_150_queries_through_all_five_modes(tmp_path, monkeypatch, c
 
 
 def test_cli_refuses_a_missing_evidence_store(tmp_path, monkeypatch, capsys):
+    rows = [_row(i) for i in range(150)]
     contexts = tmp_path / "contexts.json"
-    contexts.write_text("{}", encoding="utf-8")
+    contexts.write_text(json.dumps({r["query_log_id"]: _context(r) for r in rows}), encoding="utf-8")
     monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (
-        [], {}, {"queries_scanned": 0, "queries_truncated": False, "duplicate_source_event_ids": []}))
-    assert runner.main(["--dsn", "postgresql://unused/unused", "--replay-contexts", str(contexts)]) == 2
+        rows, {r["query_log_id"]: {"evi-long"} for r in rows},
+        {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}))
+    assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
+                        "--replay-contexts", str(contexts)]) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "unavailable" and "--evidence-store" in report["reason"]
 
@@ -381,3 +465,25 @@ def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path):
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert [m["mode"] for m in report["comparison"]["metrics"]] == list(MODES)
     assert len(pg_corpus.backend.list_query_log(context)) == len(logged) == 150
+
+
+def test_pg_keyword_terms_that_fallback_cannot_keep_make_that_mode_unavailable(pg_corpus):
+    row = _row(query="營收", tenant=pg_corpus.tenant)
+    ranked, refusals = _replay(
+        [row], {"q0": _context(row, keyword_terms=["unmatchedword"])}, pg_corpus.repository,
+        replay_rankings.ReplayReadOnlyBackend(pg_corpus.dsn))
+    assert [(r["mode"], r["reason"]) for r in refusals if r["mode"] == "keyword_fallback"] == [
+        ("keyword_fallback", "mode_unavailable")]
+    assert "keyword_fallback" not in {r["mode"] for rows in ranked.values() for r in rows}
+
+
+def test_pg_index_row_naming_another_evidence_item_is_a_scope_mismatch(pg_corpus):
+    import psycopg
+
+    with psycopg.connect(pg_corpus.dsn) as conn:
+        conn.execute("UPDATE search_retrieval_index SET evidence_item_id = 'evi-other-version' WHERE id = 'ko-long'")
+    row = _row(query="營收", tenant=pg_corpus.tenant)
+    ranked, refusals = _replay(
+        [row], {"q0": _context(row)}, pg_corpus.repository,
+        replay_rankings.ReplayReadOnlyBackend(pg_corpus.dsn))
+    assert ranked == {} and [r["reason"] for r in refusals] == ["candidate_scope_mismatch"]

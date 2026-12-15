@@ -15,6 +15,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from datetime import datetime
+import hashlib
+import hmac
+import json
 import time
 from typing import Any, Mapping, Sequence
 
@@ -49,8 +52,21 @@ _LIST_FIELDS = (
 _NON_EMPTY_FIELDS = ("role_refs", "access_scopes", "license_scopes", "sensitivity_scopes")
 _CONTEXT_FIELDS = frozenset({
     "request_id", "tenant_id", "persona_id", "workspace_id", "environment", "purpose",
-    "require_citations", "as_of", "filters", "keyword_terms", *_LIST_FIELDS,
+    "require_citations", "as_of", "filters", "keyword_terms", "signature", *_LIST_FIELDS,
 })
+SIGNING_KEY_ENV = "PANTHEON_REPLAY_CONTEXT_KEY"
+_TIME_FILTERS = ("event_time_gte", "event_time_lte", "available_time_lte")
+
+
+def sign_context(key: bytes, query_text: str, entry: Mapping[str, Any]) -> str:
+    """HMAC-SHA256 over the query text and every other context field.
+
+    The signer is whoever held the request at serving time; replay cannot recreate a context
+    value it was not given, so a value that is edited, moved to another query or unsigned is refused.
+    """
+    body = {k: v for k, v in entry.items() if k != "signature"}
+    raw = json.dumps([query_text, body], sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class ReplayReadOnlyBackend(PostgresRetrievalBackend):
@@ -77,7 +93,9 @@ def _timestamp(value: Any) -> datetime:
     return parsed
 
 
-def _recorded_context(row: Mapping[str, Any], entry: Any) -> tuple[SearchAccessContext, SearchRequest]:
+def _recorded_context(
+    row: Mapping[str, Any], entry: Any, signing_key: bytes | None = None,
+) -> tuple[SearchAccessContext, SearchRequest]:
     """The access context and request of one logged row, or a refusal."""
     if not isinstance(entry, Mapping):
         raise _Unreplayable("access_context_unavailable")
@@ -100,6 +118,18 @@ def _recorded_context(row: Mapping[str, Any], entry: Any) -> tuple[SearchAccessC
     unknown = set(entry["filters"]) - set(SearchFilters().to_dict())
     if unknown:  # a filter that would be silently ignored widens the candidate set
         raise _Unreplayable("access_context_invalid", "filters: " + ",".join(sorted(unknown)))
+    for key in _TIME_FILTERS:  # an unparsable bound would be ignored and widen the candidate set
+        if entry["filters"].get(key) is not None:
+            try:
+                _timestamp(entry["filters"][key])
+            except (TypeError, ValueError):
+                raise _Unreplayable("access_context_invalid", f"filters.{key}") from None
+    if not signing_key:
+        raise _Unreplayable("access_context_untraceable", "no signing key configured")
+    signature = entry["signature"]
+    if not isinstance(signature, str) or not hmac.compare_digest(
+            signature, sign_context(signing_key, str(row.get("query_text") or ""), entry)):
+        raise _Unreplayable("access_context_untraceable", "signature does not match the request")
     try:
         # Time boundary: nothing that became available after the request was served.
         as_of = _timestamp(row.get("recorded_at"))
@@ -140,7 +170,7 @@ def _authorized_scope(
     The keyword path reads the evidence repository and the other modes read the index. They
     compare the same documents only if every authorized object is also an eligible index row.
     """
-    authorized = set()
+    authorized: dict[str, Any] = {}
     for knowledge_object in (*repository.list_knowledge_objects(tenant_id=context.tenant_id),
                              *repository.list_knowledge_objects(tenant_id=None)):
         allowed, _ = context.permits(
@@ -153,7 +183,7 @@ def _authorized_scope(
             purpose=request.purpose,
         )
         if allowed:
-            authorized.add(knowledge_object.knowledge_object_id)
+            authorized[knowledge_object.knowledge_object_id] = knowledge_object
         if len(authorized) > MAX_CANDIDATES:
             raise _Unreplayable("candidate_scope_exceeds_bound", f"more than {MAX_CANDIDATES}")
     if not authorized:
@@ -165,13 +195,23 @@ def _authorized_scope(
     )
     if len(indexed) > MAX_CANDIDATES:
         raise _Unreplayable("candidate_scope_exceeds_bound", f"more than {MAX_CANDIDATES} index rows")
-    source_events = {
-        hit.id: str(hit.metadata.get("source_event_id") or hit.evidence_item_id or hit.id)
-        for hit in indexed if hit.id in authorized
-    }
-    absent = authorized - set(source_events)
+    by_id = {hit.id: hit for hit in indexed if hit.id in authorized}
+    absent = set(authorized) - set(by_id)
     if absent:
         raise _Unreplayable("candidate_scope_mismatch", f"{len(absent)} authorized objects not eligible in the index")
+    source_events: dict[str, str] = {}
+    differing = 0
+    for object_id, knowledge_object in authorized.items():
+        hit = by_id[object_id]
+        source = str(knowledge_object.metadata.get("source_event_id") or knowledge_object.evidence_item_id)
+        indexed_source = str(hit.metadata.get("source_event_id") or hit.evidence_item_id or hit.id)
+        # The index and the repository must be the same document, not only share an object id.
+        if (hit.evidence_item_id != knowledge_object.evidence_item_id or indexed_source != source
+                or (hit.evidence_bundle_id or knowledge_object.evidence_bundle_id) != knowledge_object.evidence_bundle_id):
+            differing += 1
+        source_events[object_id] = source
+    if differing:
+        raise _Unreplayable("candidate_scope_mismatch", f"{differing} indexed documents differ from the evidence repository")
     return source_events
 
 
@@ -206,13 +246,11 @@ def _rank(
     gateway_mode, expected_ranker = _SERVED_MODES["hybrid" if rerank else mode]
     served_by_backend = None if mode == "keyword_fallback" else backend
     gateway = SearchGateway(repository, retrieval_backend=served_by_backend)
-    request = replace(
-        request,
-        retrieval_mode=gateway_mode,
-        top_k=RERANK_DEPTH if rerank else METRIC_DEPTH,
-        # Only the PostgreSQL keyword leg implements any-term matching.
-        keyword_terms=() if mode == "keyword_fallback" else request.keyword_terms,
-    )
+    if mode == "keyword_fallback" and request.keyword_terms:
+        # Only the PostgreSQL keyword leg implements any-term matching; dropping the terms would
+        # rank a different request.
+        raise _Unreplayable("mode_unavailable", "keyword_terms_require_postgres_retrieval")
+    request = replace(request, retrieval_mode=gateway_mode, top_k=RERANK_DEPTH if rerank else METRIC_DEPTH)
     started = time.perf_counter()
     response = gateway.search(request, context)
     if response.results_incomplete:
@@ -227,6 +265,37 @@ def _rank(
     return ids, (time.perf_counter() - started) * 1000.0
 
 
+def _refusal(exc: _Unreplayable, rows: Sequence[Mapping[str, Any]], mode: str | None = None) -> dict[str, Any]:
+    return {
+        "reason": exc.reason, **({"mode": mode} if mode else {}), "detail": exc.detail,
+        "query_log_ids": [str(r["query_log_id"]) for r in rows],
+    }
+
+
+def prepare(
+    batch: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]],
+    contexts: Mapping[str, Any],
+    signing_key: bytes | None = None,
+) -> tuple[dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]], list[dict[str, Any]]]:
+    """Validate every recorded context without opening any document; refusals when any is unusable."""
+    refusals: list[dict[str, Any]] = []
+    prepared: dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]] = {}
+    for identity, rows in batch.items():
+        try:
+            recorded = [
+                (str(row["query_log_id"]), *_recorded_context(row, contexts.get(str(row["query_log_id"])), signing_key))
+                for row in rows
+            ]
+            if any(_scope_of(*other[1:]) != _scope_of(*recorded[0][1:]) for other in recorded[1:]):
+                raise _Unreplayable("access_context_conflict")
+        except _Unreplayable as exc:
+            refusals.append(_refusal(exc, rows))
+            continue
+        # The row whose context is used is the one reported.
+        prepared[identity] = min(recorded, key=lambda item: _timestamp(item[1].as_of))
+    return ({}, refusals) if refusals else (prepared, refusals)
+
+
 def replay(
     batch: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]],
     contexts: Mapping[str, Any],
@@ -234,6 +303,7 @@ def replay(
     backend: Any,
     repository: Any,
     modes: Sequence[str],
+    signing_key: bytes | None = None,
 ) -> tuple[dict[tuple[str, ...], list[dict[str, Any]]], list[dict[str, Any]]]:
     """Rank every query of ``batch`` with every mode.
 
@@ -241,29 +311,27 @@ def replay(
     recorded request context. Returns (rows by identity, refusals). All contexts are checked
     before anything is read, so a batch with an unusable context reads no document.
     """
+    prepared, refusals = prepare(batch, contexts, signing_key)
+    if refusals:
+        return {}, refusals
+    return _replay_prepared(batch, prepared, backend=backend, repository=repository, modes=modes)
+
+
+def _replay_prepared(
+    batch: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]],
+    prepared: Mapping[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]],
+    *,
+    backend: Any,
+    repository: Any,
+    modes: Sequence[str],
+) -> tuple[dict[tuple[str, ...], list[dict[str, Any]]], list[dict[str, Any]]]:
     refusals: list[dict[str, Any]] = []
 
     def _refuse(exc: _Unreplayable, rows: Sequence[Mapping[str, Any]], mode: str | None = None) -> None:
-        refusals.append({
-            "reason": exc.reason, **({"mode": mode} if mode else {}), "detail": exc.detail,
-            "query_log_ids": [str(r["query_log_id"]) for r in rows],
-        })
-
-    prepared: dict[tuple[str, ...], tuple[SearchAccessContext, SearchRequest]] = {}
-    for identity, rows in batch.items():
-        try:
-            recorded = [_recorded_context(row, contexts.get(str(row["query_log_id"]))) for row in rows]
-            if any(_scope_of(*other) != _scope_of(*recorded[0]) for other in recorded[1:]):
-                raise _Unreplayable("access_context_conflict")
-        except _Unreplayable as exc:
-            _refuse(exc, rows)
-            continue
-        prepared[identity] = min(recorded, key=lambda pair: _timestamp(pair[0].as_of))
-    if refusals:
-        return {}, refusals
+        refusals.append(_refusal(exc, rows, mode))
 
     ranked: dict[tuple[str, ...], list[dict[str, Any]]] = {}
-    for identity, (context, request) in prepared.items():
+    for identity, (used_id, context, request) in prepared.items():
         rows = batch[identity]
         try:
             source_events = _authorized_scope(repository, backend, context, request)
@@ -285,7 +353,7 @@ def replay(
                 continue
             embedding = mode in ("dense", "hybrid", "hybrid_rerank")
             ranked.setdefault(identity, []).append({
-                "query_log_id": str(rows[0]["query_log_id"]),
+                "query_log_id": used_id,
                 "tenant_id": identity[0], "persona_id": identity[1], "workspace_id": identity[2],
                 "query_text": identity[3], "mode": mode, "retrieval_mode": _SERVED_MODES[
                     "hybrid" if mode == "hybrid_rerank" else mode][0],
