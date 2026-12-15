@@ -1,0 +1,37 @@
+{
+  "task": "BFF-COCKPIT-PNL-TODAY-REASONS-20261215-DEV",
+  "development_for": "BFF-COCKPIT-PNL-TODAY-REASONS-20261215",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "scope": "RC6 WP6.1 / WP6.3, functional evidence for the capital card only",
+  "integration": {
+    "entry": "services/control-plane/bff/pm12/service.py::_control_room_capital_snapshot after _management_trading_capital_snapshot and before the slim persona_breakdown projection",
+    "consumer": "GET /bff/management/cockpit?view=overview at meta.surfaces.capital_snapshot and data.portfolio_book_summary",
+    "parent": "After merge, resume on dev with this projection. The parent supplies the session codes and flat-book valuation, other surface contributors, contract, integrated read-model tests and hosted acceptance. This development task made no hosted calls."
+  },
+  "fixture": "Three paper performance rows from the 2026-12-15 account shapes (cash 116455.28419624998, 101905.27712500001, 99411.2453125 and fills 8, 8, 6). The real compute_trading_portfolio_totals feeds the card via a stub at the shared valuation boundary. The tests supply session codes directly. NAV and cash both total 317771.806634.",
+  "reproduction": {
+    "base": "5f9a8019e1a10cff38c071157c0b9eb46e56fe9b, unchanged scoped Python files from a871709522",
+    "baseline": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_slim_views.py (11 passed, 1 opt-in measurement skipped)",
+    "before_fix": "With only the initial tests added, -k 'capital_ and not failure and not overview' failed both expected status cases and both mixed cases (4 failed, 1 valued zero passed). The separate -k test_capital_distinct_member_failures failed with KeyError on degraded_reasons."
+  },
+  "acceptance": [
+    "not_a_trading_day and session_not_open apply only to pnlToday. A sole expected gap keeps null and the full summary, with status ok and no degraded_reasons. A valued 0.0 also stays ok.",
+    "Each unexpected summary gets one entry in summary order. Member causes use nav/portfolio_value, cash, gross_exposure, unrealized_pnl, pnl_today, pnl and currency. Leverage inherits exposure or NAV causes. Currency failures also explain blocked sums. No admitted accounts yields empty member lists.",
+    "Different member causes stay in breakdown order. The original summary always keeps the first reason. When the first pnlToday reason is expected, only unexpected members appear in degraded_reasons and the first unexpected cause labels that entry.",
+    "The card never sets surface.reason for degraded or ok. Existing timeout and read-error tests additionally check the unavailable reason on the surface. No prior assertion was removed or relaxed.",
+    "The projected data matches every retained field and slim member value. The complete input totals remain unchanged."
+  ],
+  "runtime_budget": "Only in-memory projection of the existing totals. Tests assert one valuation, one runtime list, one persona list and one telemetry collection with runtimes, none for telemetry without runtimes. No additional reads, jobs, emitters, threads, caches or persistent writes. No new storage growth or cleanup.",
+  "residual_findings": [],
+  "verification": {
+    "python": "python3 scripts/dev/provision_python_distribution.py --print-python",
+    "checks": [
+      "CONTROL_ROOM_SLIM_VIEWS_OUTPUT=/tmp/BFF-COCKPIT-PNL-TODAY-REASONS-20261215-DEV-paired.json .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_slim_views.py --tb=short --durations=5 (21 passed, including all five paired rounds. Each four-route round recorded one runtime_bindings_collection, one telemetry_summaries_collection and no read_timeout surfaces.)",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py --tb=short (48 passed)",
+      "python3 scripts/check_storage_manifest.py (394 entries, 0 failures)",
+      "Rebased onto 01836c3eb78a7efc65f54c49e4f86fcd7f1b8ff1, verified identical BFF tree to the full suite run via git diff --exit-code 51ff5ee8f4 HEAD -- services/control-plane/bff",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_slim_views.py -k 'test_capital_ and not test_capital_failure' --tb=short (9 passed again after rebase)"
+    ]
+  }
+}
