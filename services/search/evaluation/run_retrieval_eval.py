@@ -13,10 +13,12 @@ Run: python -m services.search.evaluation.run_retrieval_eval --persona <id> ...
 (ranx is pinned in services/search/requirements.lock and ships in the search image).
 Reports status=unavailable with a reason while fewer than MIN_QUERIES real
 labelled queries exist or when the set looks templated.
-Per (model, logged mode) scores are diagnostics only. The comparison section is
-complete only when all five modes ranked the same queries with the same labels;
-otherwise it lists what is missing. Exit code 0 = complete comparison, 2 =
-unavailable or comparison_incomplete. This runner never replays or runs a ranker.
+Per (model, logged mode) scores are diagnostics only. The comparison section
+scores a read-only replay of the same labelled batch (replay_rankings.py) and is
+complete only when all five modes ranked every batch query; otherwise it lists
+what is missing. A query is replayed only with the recorded access context given
+by --replay-contexts. Exit code 0 = complete comparison, 2 = unavailable or
+comparison_incomplete.
 Scoring is evidence only, never authority to switch a model.
 """
 from __future__ import annotations
@@ -57,12 +59,12 @@ MAX_DECISION_INDEX_CHECK = 64
 
 COMPARISON_MODES = ("keyword_fallback", "lexical", "dense", "hybrid", "hybrid_rerank")
 # Ranking implementation (ranker_version) -> the only comparison mode it counts for.
-# No reranker is implemented, so nothing counts for hybrid_rerank.
 RANKER_MODES = {
     "keyword-v1": "keyword_fallback",  # SearchGateway KeywordRetriever
     "postgres-fts-v1": "lexical",
     "postgres-pgvector-v1": "dense",
     "postgres-hybrid-rrf-v1": "hybrid",
+    "hybrid-bm25-rerank-v1": "hybrid_rerank",  # BM25 second stage over hybrid candidates
 }
 # What each logged retrieval_mode executed. Only the Postgres backend writes the
 # query log, and it runs "keyword" and "full_text" through the same SQL.
@@ -1728,63 +1730,85 @@ def _evaluate(samples: Mapping[str, tuple[Mapping[str, Any], set[str]]]) -> dict
     }
 
 
+def query_batch(
+    rows: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, set[str]],
+) -> tuple[dict[tuple[str, str, str, str], list[Mapping[str, Any]]], list[list[Mapping[str, Any]]]]:
+    """(labelled queries by identity, identities whose logged rows disagree on labels)."""
+    grouped: dict[tuple[str, str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[_query_identity(row)].append(row)
+    batch: dict[tuple[str, str, str, str], list[Mapping[str, Any]]] = {}
+    mismatched: list[list[Mapping[str, Any]]] = []
+    for identity, group in sorted(grouped.items()):
+        label_sets = {frozenset(labels.get(str(r["query_log_id"])) or ()) for r in group}
+        if not any(label_sets):
+            continue
+        batch[identity] = group
+        if len(label_sets) > 1:
+            mismatched.append(group)
+    return batch, mismatched
+
+
 def assess_comparison(
     rows: Sequence[Mapping[str, Any]],
     labels: Mapping[str, set[str]],
+    ranked: Sequence[Mapping[str, Any]] = (),
     *,
+    refusals: Sequence[Mapping[str, Any]] = (),
     cohort_truncated: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[tuple[str, str, str, str], list[Mapping[str, Any]]]]]:
-    """Check five-mode coverage of one query batch; return (assessment, rows by mode and query)."""
+    """Check that the replayed rankings cover the logged batch; return (assessment, rankings by mode and query).
+
+    ``rows`` are the logged requests and only define the batch and its labels. ``ranked`` are
+    the replayed rankings; a logged ranking is never a comparison candidate.
+    """
+    batch, mismatched = query_batch(rows, labels)
     by_mode: dict[str, dict[tuple[str, str, str, str], list[Mapping[str, Any]]]] = {
         mode: defaultdict(list) for mode in COMPARISON_MODES
     }
-    batch: set[tuple[str, str, str, str]] = set()
     unrecognized = 0
-    for row in rows:
-        mode = RANKER_MODES.get(_ranker_version(row))
+    for row in ranked:
+        mode = RANKER_MODES.get(str(row.get("ranker_version") or ""))
         if mode is None:
             unrecognized += 1
             continue
-        identity = _query_identity(row)
-        by_mode[mode][identity].append(row)
-        if labels.get(str(row["query_log_id"])):
-            batch.add(identity)
+        by_mode[mode][_query_identity(row)].append(row)
 
     missing: list[dict[str, Any]] = []
 
     def _miss(reason: str, mode: str | None = None, affected: Sequence[Mapping[str, Any]] = (), **extra: Any) -> None:
         item: dict[str, Any] = {"reason": reason, **({"mode": mode} if mode else {}), **extra}
         if affected:
-            item["query_log_ids"] = sorted(str(r["query_log_id"]) for r in affected)[:MAX_LISTED_QUERY_IDS]
+            item["query_log_ids"] = sorted({str(r["query_log_id"]) for r in affected})[:MAX_LISTED_QUERY_IDS]
         missing.append(item)
 
+    refused: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
+    for refusal in refusals:
+        ids, details = refused.setdefault(
+            (str(refusal["reason"]), str(refusal.get("mode") or "")), (set(), set()))
+        ids.update(refusal["query_log_ids"])
+        if refusal.get("detail"):
+            details.add(str(refusal["detail"]))
+    for (reason, mode), (ids, details) in sorted(refused.items()):
+        _miss(reason, mode or None, [{"query_log_id": i} for i in ids],
+              rows=len(ids), **({"detail": sorted(details)[:3]} if details else {}))
+
     modes: dict[str, Any] = {}
-    recorded_rankers = set(LOGGED_MODE_RANKERS.values())
-    ordered = sorted(batch)
     for mode in COMPARISON_MODES:
-        samples = {q: by_mode[mode][q] for q in ordered if q in by_mode[mode]}
+        samples = {q: by_mode[mode][q] for q in batch if q in by_mode[mode]}
         served = [r for group in samples.values() for r in group]
         modes[mode] = {
             "queries": len(samples),
-            "ranker_versions": sorted({_ranker_version(r) for r in served}),
-            "logged_modes": sorted({str(r.get("retrieval_mode")) for r in served}),
+            "ranker_versions": sorted({str(r["ranker_version"]) for r in served}),
             "model_names": sorted({str(r.get("model_name") or "") for r in served}) if mode in EMBEDDING_MODES else [],
         }
         if not samples:
-            rankers = {v for v, m in RANKER_MODES.items() if m == mode}
-            if not rankers:
-                reason = "no_reranker_implementation" if mode == "hybrid_rerank" else "no_ranking_implementation"
-            elif not rankers & recorded_rankers:
-                reason = "ranker_not_recorded_in_query_log"
-            else:
-                reason = "no_recorded_sample"
-            _miss(reason, mode)
+            _miss("no_replayed_sample", mode)
             continue
-        absent = [q for q in ordered if q not in samples]
+        absent = [q for q in batch if q not in samples]
         if absent:
-            # Name the other modes' rows for the queries this mode never ranked.
-            _miss("missing_queries", mode, [r for q in absent for m in by_mode.values() for r in m.get(q, ())],
-                  queries=len(absent))
+            _miss("missing_queries", mode, [r for q in absent for r in batch[q]], queries=len(absent))
         duplicated = [group for group in samples.values() if len(group) > 1]
         if duplicated:
             _miss("duplicate_samples", mode, [r for g in duplicated for r in g], queries=len(duplicated))
@@ -1792,11 +1816,6 @@ def assess_comparison(
         if untimed:
             _miss("missing_latency", mode, untimed, queries=len({_query_identity(r) for r in untimed}))
 
-    mismatched: list[list[Mapping[str, Any]]] = []
-    for identity in ordered:
-        group = [r for samples in by_mode.values() for r in samples.get(identity, ())]
-        if len({frozenset(labels.get(str(r["query_log_id"])) or ()) for r in group}) > 1:
-            mismatched.append(group)
     if mismatched:
         _miss("label_mismatch", affected=[r for g in mismatched for r in g], queries=len(mismatched))
 
@@ -1825,11 +1844,13 @@ def assess_comparison(
 def score(
     rows: list[dict[str, Any]],
     labels: dict[str, set[str]],
+    ranked: Sequence[Mapping[str, Any]] = (),
     *,
+    refusals: Sequence[Mapping[str, Any]] = (),
     cohort_truncated: bool = False,
 ) -> dict[str, Any]:
     labelled = [r for r in rows if labels.get(str(r["query_log_id"]))]
-    # The same query ranked by several modes is one query: count each identity once
+    # The same query logged under several modes is one query: count each identity once
     # per repetition within its busiest mode.
     per_mode = Counter((RANKER_MODES.get(_ranker_version(r)), _query_identity(r)) for r in labelled)
     repeats: Counter[tuple[str, str, str, str]] = Counter()
@@ -1849,16 +1870,48 @@ def score(
         for (model, mode), group in sorted(by_group.items())
     ]
 
-    comparison, by_mode = assess_comparison(rows, labels, cohort_truncated=cohort_truncated)
+    comparison, by_mode = assess_comparison(
+        rows, labels, ranked, refusals=refusals, cohort_truncated=cohort_truncated)
     if comparison["status"] == "complete":
         for mode in COMPARISON_MODES:
             samples = {
                 str(i): (group[0], labels[str(group[0]["query_log_id"])])
                 for i, (_, group) in enumerate(sorted(by_mode[mode].items()))
-                if labels.get(str(group[0]["query_log_id"]))
             }
             comparison["metrics"].append({"mode": mode, **_evaluate(samples)})
     return {"labelled_queries": len(texts), "group_diagnostics": diagnostics, "comparison": comparison}
+
+
+def replay_batch(
+    rows: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, set[str]],
+    *,
+    dsn: str,
+    contexts_path: Path | None,
+    evidence_store: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Replay the labelled batch read-only; return (rankings, refusals)."""
+    from services.search.evaluation import replay_rankings
+
+    batch, mismatched = query_batch(rows, labels)
+    for group in mismatched:  # no single label set to score against
+        del batch[_query_identity(group[0])]
+    contexts: Mapping[str, Any] = {}
+    backend = repository = None
+    if contexts_path is not None:
+        contexts = json.loads(contexts_path.read_text(encoding="utf-8"))
+        if not isinstance(contexts, Mapping):
+            raise ValueError("--replay-contexts must be a JSON object keyed by query_log_id")
+        from services.search.pg_store import build_search_evidence_repository
+
+        if os.getenv("SEARCH_EVIDENCE_BACKEND", "jsonl").strip().lower() != "postgres":
+            if evidence_store is None or not evidence_store.is_file():
+                raise ValueError("--evidence-store must name the existing evidence JSONL used by the index")
+        backend = replay_rankings.ReplayReadOnlyBackend(dsn)
+        repository = build_search_evidence_repository(evidence_store or Path("unused"))
+    ranked, refusals = replay_rankings.replay(
+        batch, contexts, backend=backend, repository=repository, modes=COMPARISON_MODES)
+    return [r for group in ranked.values() for r in group], refusals
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1875,6 +1928,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="optional read-only OODA packet store path")
     parser.add_argument("--persona-memory-store", type=Path, default=None,
                         help="optional read-only persona memory JSON path")
+    parser.add_argument("--replay-contexts", type=Path, default=None,
+                        help="JSON {query_log_id: recorded access context}; without it nothing is replayed")
+    parser.add_argument("--evidence-store", type=Path, default=None,
+                        help="evidence JSONL behind the index (unused when SEARCH_EVIDENCE_BACKEND=postgres)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
     report: dict[str, Any] = {"task_id": "RETRIEVAL-BACKEND-ACTIVATION-R2-20261113", "accepted": False}
@@ -1909,9 +1966,20 @@ def main(argv: list[str] | None = None) -> int:
         # An excluded request is not coverage; an eligible unlabelled one still shows as a mismatch.
         personas = set(recovery["authorized_personas"])
         rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
-        # Listed even when scoring is refused below the threshold.
+        # Listed even when the replay or the scoring is refused.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
-        report.update(score(rows, labels, cohort_truncated=truncated))
+        ranked, refusals = replay_batch(
+            rows, labels, dsn=args.dsn, contexts_path=args.replay_contexts,
+            evidence_store=args.evidence_store)
+        # Query text stays out of the report; the query log already holds it under RLS.
+        report["replay"] = [
+            {k: v for k, v in r.items()
+             if k not in {"tenant_id", "persona_id", "workspace_id", "query_text", "filters"}}
+            for r in ranked
+        ]
+        report["comparison"] = assess_comparison(
+            rows, labels, ranked, refusals=refusals, cohort_truncated=truncated)[0]
+        report.update(score(rows, labels, ranked, refusals=refusals, cohort_truncated=truncated))
         if report["comparison"]["status"] == "complete":
             report["status"] = "comparison_complete_pending_independent_review"
             code = 0

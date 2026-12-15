@@ -1,13 +1,16 @@
 # Real-query retrieval evaluation
 
 `run_retrieval_eval.py` scores queries that the live Search path recorded in
-`retrieval_query_log`. It reads the log, `retrieval_query_labels` and owner
-receipts only. It does not replay queries, run a ranker, load an embedding
-model, write to any store or generate a query set.
+`retrieval_query_log`, using labels from `retrieval_query_labels` and owner
+receipts. It writes to no store and generates no query set. The five-mode
+comparison comes from `replay_rankings.py`, which re-ranks the same labelled
+batch read-only; without `--replay-contexts` nothing is replayed and no
+embedding model is loaded.
 
 ```bash
 python -m services.search.evaluation.run_retrieval_eval \
   --tenant <tenant> --persona <authorized-persona> [--persona ...] \
+  [--replay-contexts <contexts.json> [--evidence-store <evidence.jsonl>]] \
   --report <report.json>
 ```
 
@@ -26,6 +29,7 @@ Persona-private rows are read only under an explicit `--persona` scope with RLS.
 | Field | Meaning |
 | --- | --- |
 | `group_diagnostics` | recall@10, nDCG@10 and p95 per (model, logged mode). Each group covers its own queries, so groups are not comparable with each other. |
+| `replay` | per query and mode: `ranker_version`, model name and revision, measured latency, returned source ids, candidate count and time boundary. No query text. |
 | `comparison.status` | `complete` or `incomplete`; never `complete` when scoring is refused or fails (`scoring_unavailable` in `missing`) |
 | `comparison.missing` | reason, mode, affected query count and up to 20 `query_log_id`s |
 | `comparison.metrics` | one row per mode, filled only when `complete` |
@@ -41,33 +45,67 @@ several modes counts once towards 150.
 
 ## Complete comparison
 
-The five modes are `keyword_fallback`, `lexical`, `dense`, `hybrid` and
-`hybrid_rerank`. A query is identified by tenant, persona, workspace and exact
-query text. Requests that are not live, not in the authorized scope or synthetic
-are ignored; `label_recovery` counts them. An eligible request without a label
-still counts, and shows as a `label_mismatch` against a labelled one. The batch
-is every such query with a label in any mode. It is
-complete only if each mode has exactly one sample for every batch query, all
-samples of a query carry the same labels, every sample has a measured latency,
-`dense`, `hybrid` and `hybrid_rerank` name one embedding model, the batch has at
-least 150 queries and the log read was not truncated by `--max-queries`.
+The batch is every live, in-scope, non-synthetic query with a label. A query is
+identified by tenant, persona, workspace and exact query text, and is ranked
+once per mode. Logged rankings are never comparison candidates. The comparison
+is complete only if every mode ranked every batch query, all logged requests of
+a query carry the same labels, every ranking has a measured latency, `dense`,
+`hybrid` and `hybrid_rerank` name one embedding model, the batch has at least
+150 queries and the log read was not truncated by `--max-queries`.
 
-A mode is decided by the ranking implementation, not by the mode name:
-
-| Comparison mode | Ranker | Recorded in the query log |
+| Comparison mode | `ranker_version` | Replayed through |
 | --- | --- | --- |
-| `keyword_fallback` | `keyword-v1` (gateway, no Postgres backend) | no |
-| `lexical` | `postgres-fts-v1` | `full_text` and `keyword` (same SQL) |
-| `dense` | `postgres-pgvector-v1` | `semantic` |
-| `hybrid` | `postgres-hybrid-rrf-v1` | `hybrid` |
-| `hybrid_rerank` | none implemented | no |
+| `keyword_fallback` | `keyword-v1` | `SearchGateway` without a backend (`KeywordRetriever` over the evidence repository) |
+| `lexical` | `postgres-fts-v1` | `PostgresRetrievalBackend` `full_text` |
+| `dense` | `postgres-pgvector-v1` | `PostgresRetrievalBackend` `semantic` |
+| `hybrid` | `postgres-hybrid-rrf-v1` | `PostgresRetrievalBackend` `hybrid` |
+| `hybrid_rerank` | `hybrid-bm25-rerank-v1` | top 50 of `hybrid`, reordered |
 
-**So the query log alone cannot produce a complete comparison today.** Missing:
+`hybrid-bm25-rerank-v1` is Okapi BM25 (`FullTextRetriever`, k1 1.2, b 0.75) over
+the jieba-segmented query and document text. Term statistics come from the 50
+first-stage candidates, single-character tokens are ignored, and ties and
+non-matching candidates keep their first-stage order. It is not a neural
+reranker. The pinned `bge-reranker-v2-m3` belongs to the Hindsight image only;
+it is not packaged with Search.
 
-- `keyword_fallback` rankings are not logged.
-- No reranker exists.
-- The log does not keep the access context or filters of a request, so this
-  runner cannot reproduce the other modes for a recorded query.
+Replay calls the gateway with no snapshot store on read-only database sessions
+and never calls the HTTP query path, so no query is logged.
+
+### Replay contexts
+
+The query log does not keep a request's roles, scopes, entitlements,
+environment, purpose, filters or `keyword_terms`, and no receipt records them.
+`--replay-contexts` is a JSON object keyed by `query_log_id`; each value states
+all of them as recorded for that request:
+
+```json
+{"request_id": "", "tenant_id": "", "persona_id": "", "workspace_id": "",
+ "role_refs": [], "environment": "", "access_scopes": [], "license_scopes": [],
+ "sensitivity_scopes": [], "capital_pool_scopes": [], "entitlements": [],
+ "purpose": "", "require_citations": true, "as_of": null, "filters": {},
+ "keyword_terms": []}
+```
+
+Nothing is defaulted or inferred, and the identity fields must match the logged
+row. State only values recorded from the request itself; the runner cannot
+verify that a stated scope is not wider than the original. Documents that became
+available after `recorded_at` are excluded. If any batch query has a missing or
+unusable context, nothing is replayed (`access_context_*` in `missing`).
+
+For each query the authorized evidence objects must all be eligible rows of the
+index (`candidate_scope_mismatch`) and number at most 2000
+(`candidate_scope_exceeds_bound`). Replay ranks the index and evidence as they
+are now, not as they were when the request was served.
+
+### Known gaps for real data
+
+- No producer records replay contexts, so a comparison of recorded live queries
+  stops at `access_context_unavailable`.
+- The streaming Postgres evidence repository refuses to list more than 2000
+  objects, so `keyword_fallback` cannot run over a larger corpus
+  (`candidate_scope_unavailable`).
+- Latency is measured offline around the gateway call. It excludes
+  authentication and response handling and is not served latency.
 
 Do not fill these gaps by renaming another mode's rows. A complete comparison
 and the keep or switch decision remain with
