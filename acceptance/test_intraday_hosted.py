@@ -1485,3 +1485,92 @@ def test_snapshot_id_must_be_native(root, snap):
         m["market_data"]["source_ref"] = ref
     both_lineage(root, fn)
     assert run(root)["checks"]["chain:c1"]["reason"] == "snapshot_id_not_native"
+
+
+# ---- round 15: stamped shard originals, replay marks in native originals, per-file lineage gaps
+def resync_shard(root, day, mutate):
+    """Rewrite the stored shard rows and keep the manifest and sidecar shard hashes consistent with them."""
+    import gzip
+    shard = root / "store" / "normalized" / "tw_price_1m" / day / (SYMBOL + ".jsonl.gz")
+    with gzip.open(shard, "rt") as handle:
+        rows = [json.loads(x) for x in handle if x.strip()]
+    mutate(rows)
+    with gzip.open(shard, "wt") as handle:
+        handle.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    sha = hashlib.sha256(shard.read_bytes()).hexdigest()
+    manifest = shard.parent / "manifest.json"
+    value = json.loads(manifest.read_text())
+    value["symbols"][SYMBOL]["shard_sha256"] = sha
+    write(manifest, value)
+    sidecar = root / RECDIR / day / (SYMBOL + ".json")
+    rec = json.loads(sidecar.read_text())
+    rec["shard_sha256"] = rec["source_refs"]["minute"]["shard_sha256"] = sha
+    write(sidecar, rec)
+
+
+@pytest.mark.parametrize("day", [D, T])
+@pytest.mark.parametrize("index", [0, 4])
+@pytest.mark.parametrize("field", ["reconciled_at", "bar_availability_ts"])
+def test_original_shard_stamp_later_than_sidecar_is_rejected(root, day, index, field):
+    rebuild_day(root, day)  # sidecar stamps 17:00 +08
+    def late(rows):
+        rows[index][field] = f"{day}T19:00:00+08:00"
+    resync_shard(root, day, late)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["exit_code"] != 0
+    assert reason(report)["reason"] in {"original_reconciled_at_conflict", "original_availability_conflict"}
+
+
+def test_pre_reconciliation_null_shard_stamps_are_kept(root):
+    assert run(root)["verdict"] == "passed"
+
+
+@pytest.mark.parametrize("target", ["identity/deployment.json", "identity/version.json", "mount.json"])
+@pytest.mark.parametrize("mark", [{"evidence_mode": "replay"}, {"live_or_paper_evidence": False}])
+def test_replay_mark_in_identity_or_mount_original_is_rejected(root, target, mark):
+    edit(root / target, **mark)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["exit_code"] != 0
+    assert any(c.get("reason") == "replay_not_evidence" for c in report["checks"].values() if isinstance(c, dict))
+
+
+@pytest.mark.parametrize("mark", [{"evidence_mode": "replay"}, {"live_or_paper_evidence": False}])
+def test_replay_mark_in_raw_row_of_d1_is_rejected(root, mark):
+    def stamp(rows):
+        rows[0].update(mark)
+        return rows
+    resync_raw(root, T, stamp)
+    sidecar = root / RECDIR / T / (SYMBOL + ".json")
+    rec = json.loads(sidecar.read_text())
+    rec["source_refs"]["minute"]["raw_response_hash"] = json.loads(
+        (root / "store" / "normalized" / "tw_price_1m" / T / "manifest.json").read_text())["symbols"][SYMBOL]["raw_response_hash"]
+    write(sidecar, rec)
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["reason"] == "replay_not_evidence"
+
+
+def pop_lineage(root, key_for):
+    """key_for(file) -> the lineage key removed from that file's copy (None keeps it)."""
+    for name in ("decision.json", "pending.json", "settlement.json"):
+        key = key_for(name)
+        if key:
+            chain_edit(root, name, lambda v, k=key, n=name: (v["metadata"] if n == "decision.json"
+                       else v["decision_out"]["metadata"])["market_input_lineage"].pop(k))
+
+
+@pytest.mark.parametrize("key", ["ingest_run_ids", "source_ids", "connector_ids"])
+def test_lineage_gap_lists_decision_file_and_decision_out_with_full_names(root, key):
+    pop_lineage(root, lambda n: key if n != "settlement.json" else key)
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields"
+    assert {f"c1/decision.json:metadata.market_input_lineage.{key}",
+            f"c1/pending.json:decision_out:metadata.market_input_lineage.{key}"} <= set(report["missing"])
+
+
+def test_lineage_gap_with_different_keys_lists_each_file_and_key(root):
+    pop_lineage(root, lambda n: {"decision.json": "ingest_run_ids"}.get(n))
+    chain_edit(root, "pending.json", lambda v: v["decision_out"]["metadata"]["market_input_lineage"].pop("source_ids"))
+    chain_edit(root, "settlement.json", lambda v: v["decision_out"]["metadata"]["market_input_lineage"].pop("source_ids"))
+    miss = set(run(root)["missing"])
+    assert {"c1/decision.json:metadata.market_input_lineage.ingest_run_ids",
+            "c1/pending.json:decision_out:metadata.market_input_lineage.source_ids"} <= miss

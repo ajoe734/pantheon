@@ -182,6 +182,7 @@ def check_identity(root, expected_backend=None, expected_frontend=None):
         raise Unproven("missing_original", absent)
     manifest = read_json(root / "identity" / "deployment.json", "identity/deployment.json")
     version = read_json(root / "identity" / "version.json", "identity/version.json")
+    no_replay_marks(manifest, version)  # native originals, checked before any value is read from them
     need(manifest.get("schemaVersion") == 1 and manifest.get("app") == "execute-plans"
          and manifest.get("repository") == "ajoe734/execute-plans" and manifest.get("sourceBranch") == "dev",
          "manifest_not_formal_dev")
@@ -203,6 +204,7 @@ def check_identity(root, expected_backend=None, expected_frontend=None):
 
 def check_mount(root, expected_host=None, expected_store_path=None, now=None):
     mount = read_json(root / "mount.json", "mount.json")
+    no_replay_marks(mount)
     for key in ("df_source", "df_mount", "hostname", "path", "measured_path", "measured_at"):
         text(mount.get(key), "mount_missing_" + key)
     need("df_error" not in mount, "mount_df_unavailable")  # native measure_mount stamps df_error when df failed
@@ -317,7 +319,7 @@ def check_store_origin(store, symbol, day, fetched):
             raise Unproven("missing_native_raw_source", named)
         need(raw.resolve().parent == raw_dir and raw.name.startswith(symbol + ".raw"), "raw_source_identity")
         header, raw_rows = read_raw_envelope(raw, str(rel))
-        no_replay_marks(header)  # the raw source envelope is shared by D, D+1 and the session count
+        no_replay_marks(header, *raw_rows)  # original rows, before normalization; shared by D, D+1 and the count
         need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == symbol
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
@@ -420,6 +422,12 @@ def day_rows(store, symbol, day, now=None):
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
     check_volume_basis(rec, reconciled, f"reconciliation record {day}/{code}.json")
+    for row in shard_rows(store, code, day):  # read_reconciled_rows overwrites both stamps: a non-empty original must agree
+        if row.get("reconciled_at") not in (None, ""):
+            need(ts(row["reconciled_at"]) == reconciled, "original_reconciled_at_conflict")
+        if row.get("bar_availability_ts") not in (None, ""):
+            ends = [ts(row[k]) for k in ("bar_end", "fetched_at") if row.get(k) not in (None, "")]
+            need(ts(row["bar_availability_ts"]) == max(ends + [reconciled]), "original_availability_conflict")
     need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
     try:
         rows = read_reconciled_rows(store, code, day)
@@ -635,8 +643,12 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, deci
         gaps += [f"{chain.name}/{label}:metadata.{k}" for k, v in zip(
             ("market_input_snapshot_id", "market_input_ref", "market_data.source_ref", "market_input_lineage"),
             sources[label]) if v in (None, "", {}, [])]
-    if gaps:
-        raise Unproven("missing_native_fields", gaps)
+    lacking = [f"{chain.name}/{label}:metadata.market_input_lineage.{k}" for label, rec in
+               (("decision.json", decision), ("pending.json:decision_out", out))
+               for lineage in [meta_of(rec).get("market_input_lineage")] if isinstance(lineage, dict)
+               for k in LINEAGE_KEYS if lineage.get(k) in (None, "", [], {})]
+    if gaps or lacking:
+        raise Unproven("missing_native_fields", gaps + lacking)
     shas = {}
     for (snapshot, ref, data_ref, lineage) in sources.values():
         need(isinstance(snapshot, str) and ref == data_ref == f"source-ingest://snapshots/{snapshot}",
@@ -644,10 +656,6 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, deci
         need(SNAPSHOT_ID.fullmatch(snapshot) is not None, "snapshot_id_not_native")
         need(isinstance(lineage, dict) and lineage.get("source_ids") == [MINUTE_SOURCE_ID]
              and lineage.get("connector_ids") == [MINUTE_CONNECTOR_ID], "snapshot_lineage_not_minute")
-        lacking = [f"{chain.name}/{label}:metadata.market_input_lineage.{k}" for k in LINEAGE_KEYS
-                   if lineage.get(k) in (None, "", [], {})]
-        if lacking:
-            raise Unproven("missing_native_fields", lacking)
         for k in LINEAGE_KEYS:
             need(isinstance(lineage[k], list) and all(isinstance(v, str) and v.strip() and v != "unknown"
                                                        for v in lineage[k]), "snapshot_lineage_invalid")

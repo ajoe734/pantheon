@@ -129,5 +129,11 @@
     "provider_published_at: when the supplier stamped it on a stored shard row, a reconciled row or the raw envelope/quota_meta it must not be later than fetched_at (published_after_fetched); an absent value is never invented",
     "round 14: every symbol-day a snapshot's content_refs cites (not only D) now goes through the same day_rows verification as counted sessions (readable, passed, unwaived, non-replay, not withheld, raw/shard/time checks) at the decision time, with availability not later than the snapshot observation; the other 20 sessions cannot cover a bad cited day",
     "round 14: market_input_snapshot_id must be native mss-<24 lowercase hex>; all four lineage keys (source_ids, connector_ids, content_refs, ingest_run_ids) are required and named in missing when absent; ingest_run_ids must equal intraday-reconcile-<day> of the cited days; decision and decision_out lineage must be identical; 'unknown' values rejected. Two-day positive and negative tests added (227 collected = 227 passed in six bounded parallel batches, offline isolated fixtures)"
+  ],
+  "review_round_15_fixes": [
+    "round 15 (1): stored shard rows' non-empty reconciled_at / bar_availability_ts are checked against the sidecar (reconciled_at equal; availability equal to max(bar_end, fetched_at, reconciled_at)) before read_reconciled_rows overwrites them; a contradicting 19:00 value is rejected for D and D+1; legitimate pre-reconciliation null stays accepted",
+    "round 15 (2): no_replay_marks now applies to deployment.json, version.json, mount.json and every raw source row before normalization (D and D+1)",
+    "round 15 (3): lineage gaps (source_ids, connector_ids, content_refs, ingest_run_ids) are collected per file (decision.json and pending.json:decision_out) before any value comparison; tests assert full file and key names",
+    "verification: 248 collected = 248 passed in four bounded foreground batches, offline isolated fixtures; no hosted evidence"
   ]
 }
