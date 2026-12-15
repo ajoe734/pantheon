@@ -45,7 +45,7 @@
   ],
   "verification": {
     "command": "pytest acceptance/test_intraday_hosted.py by bounded sequential batches of collected node ids (70/55/45/39)",
-    "result": "209 collected = 209 passed in four bounded sequential batches (70/55/45/39). Batches 1-3 ran before a code-ordering-only change in check_volume_basis (component_available_at checked before status, so the existing component_after_reconciled reason stays); batch 4, which holds the affected tests, was re-run after it and passed in full. Isolated fixtures only, not hosted evidence; offline. Residual RC2 market-data finding (suffixed symbols not served by LatestMarketSnapshotStore.get) is left to the coordinator."
+    "result": "272 collected = 272 passed in three bounded sequential batches (96/88/88) after round 17. Isolated fixtures only, offline, not hosted evidence."
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -142,5 +142,11 @@
     "lineage_gaps": "native lineage gaps collected per file across decision.json, pending.json and settlement.json decision_out before any comparison",
     "contradictory_sources": "source_worker must agree across decision and both decision_out; live_intraday.json rejects any fill/price evidence at any depth",
     "verification": "259/259 acceptance tests passed in 6 bounded parallel batches (offline, no live connection)"
-  }
+  },
+  "review_round_17_fixes": [
+    "quarantine branch reads the minute manifest through the same strict parser as the normal path (duplicate key -> duplicate_key, no last-value wins)",
+    "D and D+1 reconciliation originals: content_hash/shard_sha256 verified against the stored minute rows and shard bytes in manifest, sidecar and source_refs.minute (content_hash_not_original); sidecar observed compared to formal aggregate_minutes of the stored rows (observed_not_original_minutes)",
+    "decision.json and both decision_out copies must each carry source_worker=paper-signal-producer, environment=paper and metadata.is_real_order/is_real_capital=false; absent ones are named per file (missing_native_fields), other values fail not_paper_signal_producer_record",
+    "live_intraday.json: any node with status other than unavailable, or a non-empty key containing fill/price/settle/execut, is rejected"
+  ]
 }

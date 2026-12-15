@@ -53,15 +53,18 @@ from services.source_ingestion.connectors.finmind_taiwan import (
     FINMIND_KBAR_DATASET, FinMindTaiwanKBarAdapter, _stable_hash)
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
 from services.source_ingestion.intraday_backfill import kbar_publication_time
-from services.source_ingestion.intraday_reconcile import RECONCILED_DIR, read_reconciled_rows
+from services.source_ingestion.intraday_reconcile import (
+    PRICE_FIELDS, RECONCILED_DIR, _fmt, aggregate_minutes, load_config, read_reconciled_rows)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
-    DATASET, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError)
+    CONTENT_FIELDS, DATASET, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
+    _canonical, _sha256)
 
 MIN_SESSIONS = 20
 DEPLOY_STATES = {"accepted", "functional-accepted"}
 NO_LIVE = "no_live_intraday_feed"
 BAR_CORE = ("symbol", "session_date", "bar_start", "bar_end", "open", "high", "low", "close", "volume")
+PAPER_PRODUCER = "paper-signal-producer"
 QUARANTINE_SCHEMA = "tw_price_1m_quarantine.v1"
 REPLAY_MARKS = ("replay", "is_replay", "replay_run")
 
@@ -322,22 +325,29 @@ def shard_rows(store, symbol, day):
     return rows
 
 
-def check_store_origin(store, symbol, day, fetched):
-    """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
-    label = f"normalized/tw_price_1m/{day}"
+def read_manifest_strict(store, day):
+    """The minute manifest original with a duplicate key refused (``store.read_manifest`` keeps the last one)."""
+    label = f"normalized/tw_price_1m/{day}/manifest.json"
     mpath = store.manifest_path(day)
     if not mpath.exists():
-        raise Unproven("missing_original", f"{label}/manifest.json")
+        raise Unproven("missing_original", label)
     try:
         manifest = strict_loads(mpath.read_text(encoding="utf-8"))
     except Unproven as exc:
         if exc.code == "duplicate_key":
             raise
-        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json") from exc
+        raise Unproven("unreadable_minute_manifest", label) from exc
     except (OSError, ValueError) as exc:
-        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json") from exc
+        raise Unproven("unreadable_minute_manifest", label) from exc
     if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
-        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json")
+        raise Unproven("unreadable_minute_manifest", label)
+    return manifest
+
+
+def check_store_origin(store, symbol, day, fetched):
+    """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
+    label = f"normalized/tw_price_1m/{day}"
+    manifest = read_manifest_strict(store, day)
     need(manifest.get("dataset") == DATASET and manifest.get("session_date") == day, "manifest_not_minute_dataset")
     entry = manifest["symbols"].get(symbol) if manifest.get("symbols") else None
     if not isinstance(entry, dict):
@@ -450,6 +460,27 @@ def check_volume_basis(rec, reconciled, label):
     need(ts(basis["component_available_at"]) == max(times), "component_available_at_mismatch")
 
 
+def check_original_minutes(store, code, day, rec, entry):
+    """Hashes and the sidecar's observed aggregate are verified against the stored original minutes.
+
+    Nothing is replaced by the recomputation: a stamp that differs from the original is a failure.
+    """
+    stored = shard_rows(store, code, day)
+    ordered = sorted(stored, key=lambda r: r["bar_start"])
+    content = _sha256(_canonical([[r["bar_start"], *(r.get(k) for k in CONTENT_FIELDS)] for r in ordered]))
+    shard = store.shard_path(code, day)
+    need(shard.is_file() and entry.get("content_hash") == content == rec.get("content_hash")
+         == (rec["source_refs"]["minute"].get("content_hash"))
+         and entry.get("shard_sha256") == _sha256(shard.read_bytes()) == rec.get("shard_sha256"),
+         "content_hash_not_original")
+    agg = aggregate_minutes(ordered, load_config())
+    want = {k: _fmt(agg.get(k)) for k in (*PRICE_FIELDS, "volume", "raw_volume", "bar_count", "coverage",
+                                        "longest_missing_run")}
+    got = rec.get("observed")
+    need(isinstance(got, dict) and all(got.get(k) == json.loads(_canonical(v)) for k, v in want.items()),
+         "observed_not_original_minutes")
+
+
 def day_rows(store, symbol, day, now=None):
     """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
     code = native(symbol)
@@ -467,6 +498,7 @@ def day_rows(store, symbol, day, now=None):
     need(isinstance(rec.get("content_hash"), str) and HEX64.fullmatch(rec["content_hash"]) and rec["content_hash"].strip("0")
          and rec["content_hash"] == entry.get("content_hash") and rec.get("shard_sha256") == entry.get("shard_sha256"),
          "minute_source_hash_mismatch")
+    check_original_minutes(store, code, day, rec, entry)
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
@@ -533,12 +565,7 @@ def check_sessions(store_root, now=None):
             need(date.fromisoformat(path.parent.name).isoformat() == path.parent.name
                  and is_trading_day(path.parent.name), "quarantine_not_trading_day")
             need(now is None or ts(rec.get("quarantined_at")) <= now, "quarantine_not_yet_recorded")
-            manifest = store.read_manifest(path.parent.name)
-            label = f"normalized/tw_price_1m/{path.parent.name}/manifest.json"
-            if manifest is None:
-                raise Unproven("missing_original", label)
-            if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
-                raise Unproven("unreadable_minute_manifest", label)
+            manifest = read_manifest_strict(store, path.parent.name)
             need(manifest.get("dataset") == DATASET and manifest.get("session_date") == path.parent.name,
                  "manifest_not_minute_dataset")
             entry = (manifest.get("symbols") or {}).get(native(path.stem))
@@ -755,17 +782,18 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, deci
 
 PLAN_FIELDS = ('bar_frequency', 'horizon_bars', 'decision_day', 'target_day', 'decision_time', 'bar_event_time', 'bar_availability_ts', 'window_closes_at', 'execution_target_bar_start', 'expires_at')
 OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts', 'metadata.market_input_event_time', 'metadata.market_input_bar', 'metadata.market_data.close', 'metadata.market_data.event_time')
+PAPER_KEYS = ("source_worker", "environment", "metadata.is_real_order", "metadata.is_real_capital")
 NATIVE_FIELDS = {
-    "decision": ("decision_id", "symbol", "tenant_id", "timestamp", "direction", "binding_id",
+    "decision": PAPER_KEYS + ("decision_id", "symbol", "tenant_id", "timestamp", "direction", "binding_id",
                  "metadata.decision_time", "metadata.market_input_observed_at",
                  "metadata.market_input_bar_frequency", "metadata.bar_availability_ts",
                  "metadata.market_input_event_time", "metadata.market_input_bar",
                  "metadata.market_data.close", "metadata.market_data.event_time"),
     "pending": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan", "decision_out")
-               + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
+               + tuple("decision_out." + k for k in PAPER_KEYS) + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
     "settlement": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan",
                    "decision_out", "fill.price", "fill.bar_start", "fill.price_observed_at",
-                   "fill.settlement_mode")
+                   "fill.settlement_mode") + tuple("decision_out." + k for k in PAPER_KEYS)
                   + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
     "grade": ("decision_id", "status", "graded_at", "entry_open", "exit_close", "gross_return", "signed_return",
               "horizon_bar_start", "truncated", "price_observed_at", "settlement_mode", "bar_frequency", "horizon_bars"),
@@ -808,6 +836,12 @@ def check_chain(chain, store, now):
         need(record.get("decision_id") == did, "decision_id_mismatch")
         need(native(record.get("symbol", symbol) if record is graded else record["symbol"]) == code, "symbol_mismatch")
     not_replay(decision, pending, settled, graded)
+    for rec in (decision, pending["decision_out"], settled["decision_out"]):
+        need(isinstance(rec, dict), "decision_out_invalid")
+        # paper_signal_producer stamps exactly these on every decision it emits (paper, never real order/capital)
+        need(rec["source_worker"] == PAPER_PRODUCER and rec["environment"] == "paper"
+             and rec["metadata"].get("is_real_order") is False and rec["metadata"].get("is_real_capital") is False,
+             "not_paper_signal_producer_record")
     need(isinstance(settled.get("fill"), dict), "missing_fill")
     not_replay(settled["fill"])
     plan = pending.get("plan")
@@ -919,9 +953,11 @@ def check_live(root, identities=(), now=None):
     need(live["code"] == NO_LIVE and not live.get("fill") and live.get("status", "unavailable") == "unavailable",
          "live_intraday_not_unavailable")
     text(live["detail"], "live_detail_invalid")
-    for node in replay_nodes(live):  # an unavailable feed can carry no fill/price evidence anywhere
+    for node in replay_nodes(live):  # an unavailable feed can carry no fill/price/settlement evidence anywhere
+        need(node.get("status", "unavailable") == "unavailable", "live_intraday_not_unavailable")
         for key, value in node.items():
-            need(not ("fill" in str(key).lower() and value not in (None, "", {}, [], False)), "live_intraday_not_unavailable")
+            need(not (any(t in str(key).lower() for t in ("fill", "price", "settle", "execut"))
+                      and value not in (None, "", {}, [], False)), "live_intraday_not_unavailable")
     not_replay(live, obs)
     seen, decided = ts(obs["observed_at"]), ts(obs["decision_time"])
     need(in_regular_session(seen) and in_regular_session(decided), "live_probe_outside_session")

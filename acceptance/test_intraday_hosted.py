@@ -68,6 +68,7 @@ def write(path, value):
 
 def DMETA(plan, freq):
     return {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+            "is_real_order": False, "is_real_capital": False,
             "market_input_bar_frequency": freq, "decision_time": plan.decision_time,
             "market_input_observed_at": plan.bar_availability_ts, "bar_availability_ts": plan.bar_availability_ts,
             **DBAR(plan)}
@@ -128,8 +129,8 @@ def build(root):
                                          decision_time="2026-11-10T18:00:00+08:00", bar_frequency="1m", horizon_bars=5)
     pending = st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG")
     out = {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A", "timestamp": plan.decision_time,
-           "direction": "LONG", "binding_id": "bind-1",
-           "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+           "direction": "LONG", "binding_id": "bind-1", "source_worker": "paper-signal-producer", "environment": "paper",
+           "metadata": {"is_real_order": False, "is_real_capital": False, "tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
                         "bar_availability_ts": plan.bar_availability_ts,
                         "market_input_bar_frequency": "1m", "decision_time": plan.decision_time,
                         "market_input_observed_at": plan.bar_availability_ts, "execution_target_bar_start": plan.execution_target_bar_start, **DBAR(plan)}}
@@ -140,6 +141,7 @@ def build(root):
     chain = root / "chains" / "c1"
     write(chain / "decision.json", {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A",
                                     "timestamp": plan.decision_time, "direction": "LONG", "binding_id": "bind-1",
+                                    "source_worker": "paper-signal-producer", "environment": "paper",
                                     "metadata": DMETA(plan, "1m")})
     write(chain / "pending.json", pending)
     write(chain / "settlement.json", settled)
@@ -1650,6 +1652,78 @@ def test_live_observation_fill_price_is_rejected(root):
     live = root / "live_intraday.json"
     value = json.loads(live.read_text())
     value["observation"]["fill"] = {"price": 101.5}
+    write(live, value)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["checks"]["live_intraday"]["status"] != "passed"
+
+
+# ---- review round 17: strict quarantine manifest, original minutes, native paper identity, unavailable live
+def test_quarantine_manifest_duplicate_key_is_rejected(root):
+    path = root / "store/normalized/tw_price_1m" / "2026-10-12" / "manifest.json"
+    text_ = path.read_text()
+    path.write_text(text_.rstrip().rstrip("}") + ', "replay": true, "replay": false}')
+    report = run(root)
+    assert report["verdict"] != "passed"
+    assert any(b["reason"] == "duplicate_key" for b in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def edit_d1_sidecar(root, fn):
+    path = root / RECDIR / T / (SYMBOL + ".json")
+    value = json.loads(path.read_text())
+    fn(value)
+    write(path, value)
+
+
+def test_d1_observed_open_not_from_original_minutes_is_rejected(root):
+    edit_d1_sidecar(root, lambda v: v["observed"].update(open="999"))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["status"] != "passed"
+    assert report["checks"]["sessions"]["rejected_symbol_days"][0]["reason"] == "observed_not_original_minutes"
+
+
+def test_content_hash_forged_in_all_three_places_is_rejected(root):
+    fake = "e" * 64
+    edit_d1_sidecar(root, lambda v: (v.update(content_hash=fake), v["source_refs"]["minute"].update(content_hash=fake)))
+    mpath = root / "store/normalized/tw_price_1m" / T / "manifest.json"
+    manifest = json.loads(mpath.read_text())
+    manifest["symbols"][SYMBOL]["content_hash"] = fake
+    write(mpath, manifest)
+    report = run(root)
+    assert report["verdict"] != "passed"
+    assert report["checks"]["sessions"]["rejected_symbol_days"][0]["reason"] == "content_hash_not_original"
+
+
+def test_replay_source_worker_in_all_three_copies_is_rejected(root):
+    chain_edit(root, "decision.json", lambda v: v.update(source_worker="replay"))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"].update(source_worker="replay"))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["status"] != "passed"
+
+
+@pytest.mark.parametrize("key", ["is_real_order", "is_real_capital"])
+def test_real_order_or_capital_decision_is_rejected(root, key):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update({key: True}))
+    report = run(root)
+    assert report["verdict"] != "passed" and reason(report)["reason"] == "not_paper_signal_producer_record"
+
+
+@pytest.mark.parametrize("name", ["decision.json", "pending.json", "settlement.json"])
+def test_missing_paper_identity_is_named_per_file(root, name):
+    def drop(v):
+        (v if name == "decision.json" else v["decision_out"]).pop("source_worker")
+    chain_edit(root, name, drop)
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields"
+    assert any(name in m and "source_worker" in m for m in report["missing"])
+
+
+@pytest.mark.parametrize("extra", [{"status": "settled"}, {"price": 101.5}, {"price_observed_at": "2026-11-11T10:00:00+08:00"},
+                                   {"settlement_mode": "delayed_simulated"}])
+def test_live_observation_with_settled_price_or_time_is_rejected(root, extra):
+    live = root / "live_intraday.json"
+    value = json.loads(live.read_text())
+    value["observation"].update(extra)
     write(live, value)
     report = run(root)
     assert report["verdict"] != "passed" and report["checks"]["live_intraday"]["status"] != "passed"
