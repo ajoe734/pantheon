@@ -1,0 +1,43 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-2",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "base_commit": "1a86749487",
+  "implementation_commit": "dd02b70136",
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "reproduced_on_base": "150 labelled hybrid rows through the 1a86749487 evaluator: comparison incomplete with keyword_fallback ranker_not_recorded_in_query_log, lexical and dense no_recorded_sample, hybrid_rerank no_reranker_implementation",
+  "delivered": {
+    "entry_point": "run_retrieval_eval.py --replay-contexts; comparison is computed only from replayed rankings, group_diagnostics unchanged",
+    "modes": "KeywordRetriever and PostgresRetrievalBackend full_text, semantic, hybrid through SearchGateway without a snapshot store; hybrid-bm25-rerank-v1 reorders the hybrid top 50",
+    "authorization": "replay needs the recorded access context of every logged row; as_of is capped at recorded_at; authorized evidence objects must all be eligible index rows",
+    "writes": "replay sessions are set read-only; the HTTP query path is not called"
+  },
+  "second_stage_assets": "FullTextRetriever BM25 is packaged with Search and was reused. The pinned bge-reranker-v2-m3 cross-encoder is packaged only in deploy/hindsight, and docker-compose.yml runs that service with the rrf reranker because the cross-encoder took 5-10 s per recall",
+  "verification": {
+    "environment": "Python 3.12.3, ranx 0.3.21, psycopg 3.3.6, pgvector client 0.5.0, jieba 0.42.1, pytest 9.2.0; existing local venv; no pgvector server",
+    "runs": [
+      {"scope": "tests/test_retrieval_eval_replay.py", "passed": 22, "skipped": 3, "failed": 0},
+      {"scope": "tests/test_retrieval_query_log.py", "passed": 53, "skipped": 6, "failed": 0},
+      {"scope": "tests/test_retrieval_activation.py", "passed": 18, "skipped": 2, "failed": 0},
+      {"scope": "tests/test_local_retrieval_isolation.py", "passed": 2, "skipped": 5, "failed": 0},
+      {"scope": "pytest services/search", "passed": 447, "skipped": 43, "failed": 1},
+      {"scope": "tests/test_search_memory_bound.py alone", "passed": 16, "skipped": 0, "failed": 0}
+    ],
+    "known_failure": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count fails in the whole-suite run and passes when its file runs alone; the #8933 evidence records the same on its base"
+  },
+  "not_verified": [
+    "No test against PostgreSQL or pgvector ran: starting the isolated container needed an approval this worker did not receive, and no local server with pgvector exists",
+    "The three test_pg_* tests in test_retrieval_eval_replay.py have never been executed, so the real lexical, dense and hybrid rankings, the read-only session and the candidate scope query are unverified (acceptance 2, 3 and 6)",
+    "The multilingual-e5-large model was not loaded; the replay tests use fixed test vectors",
+    "branch-ci runs services/search without pgvector and without ranx, so CI does not close these gaps"
+  ],
+  "offline_only": "Offline replay tests use a stand-in for the PostgreSQL backend; they check wiring and admission, not retrieval quality or hosted coverage",
+  "capability_gaps_for_real_data": [
+    "Neither the query log nor owner receipts keep the request access context, filters or keyword_terms, so recorded live queries stop at access_context_unavailable",
+    "PostgresStreamingEvidenceRepository refuses to list more than 2000 objects, so keyword_fallback cannot run over a larger corpus",
+    "A stated replay context cannot be verified against the original request"
+  ],
+  "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements and the keep or switch decision"
+}
