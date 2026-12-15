@@ -4,7 +4,7 @@
   "owner": "Codex2",
   "reviewer": "Claude",
   "root_cause_class": "RC4 WP4.3",
-  "source_base": "b0a29cd80425c6b79b6fb8a7c02dd61fa9c7db0a",
+  "source_base": "548c6c9833098f168b6d9102a2f465675f85125d",
   "reference": "5edf2a9953dae734fb49f9f3f5b4fdce903d0b17",
   "tested_source_blobs": {
     ".orchestrator/rewrite/dev_plan.py": "2b23ee007c7e363af2e06bcaaf91e084d6b19327",
@@ -31,8 +31,20 @@
       "test_external_board_settled_return_scope commits the single file addition through board.commit without resume. The blocker stays open and stale outer revision replay fails."
     ]
   },
+  "ci_return": {
+    "pr": 8973,
+    "returned_head": "078f327a1d6c6f612b4d94a4193bca545019f59e",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/49537904515/job/152547141297",
+    "failure": "Service suites (heavy installs) reported 1 failed and 66 passed in services/postmortems. test_real_http_resolve_publish_and_replay_chain waited 20 seconds for HTTP 200 at http://127.0.0.1:39503/readyz. The assertion reported last_error=None.",
+    "returned_head_replay": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short --disable-warnings services/postmortems/test_evochain_003_http_chain.py",
+    "returned_head_result": "1 passed, exit 0",
+    "refreshed_head": "292b84758e18c82447d990936d1f9e62d7a1dda9",
+    "refreshed_replay": "D=$(mktemp -d) && mkdir -p \"$D/http/tmp\" \"$D/http/data\" && TMPDIR=\"$D/http/tmp\" POSTMORTEMS_DATA_DIR=\"$D/http/data\" INCIDENTS_DATA_DIR=\"$D/http/data\" timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/postmortems",
+    "refreshed_result": "67 passed, 7 warnings, exit 0. The verification batch above also passed again after syncing dev. Both source blobs are unchanged. These local runs exercised the failing service suite separately from the other heavy CI suites."
+  },
   "external_adapter": {
-    "version": "18c567678cea",
+    "version": "34c846e2a85a",
+    "original_probe_version": "18c567678cea",
     "sha256": {
       "board.py": "fa573c91724279cc1b4462cc0adadc32ba5fd84503d8b0c4ba42126ffb4ff0a9",
       "plan.py": "a1691465dd9e09ea2b87596a47ccce7890a8ac1b367bbbfe7518704271aa819a",
@@ -48,6 +60,7 @@
     }
   },
   "residual_findings": [
+    "PR #8973 job 152547141297 timed out in the postmortems HTTP chain. Local replays passed. The test discards child output and omits the last HTTP status and body on timeout, so the failing service and cause remain unconfirmed. Route recurrence to the service test owner. No service or CI policy changes.",
     "RC4 WP4.3 shared development-supervisor rejects combined correction and resume for any truthy review_requeue_intent. Keep the independent native validation and use the existing authorized reopen lifecycle after the scope edit. A status-only transition leaves the old intent on a newer generation. The planner proposed one event but task_execution_dispatch_candidate rejected it during reservation and the queue remained empty. No external adapter or supervisor changes in this task."
   ],
   "original_case": {
@@ -55,7 +68,8 @@
     "pr": 8954,
     "observed_head": "51f63acfa8a6b1461602b3c264634d3049e55d2e",
     "missing_artifact": "services/telemetry/test_pool_risk_snapshot.py",
-    "handoff": "After integration and separate verification of native runtime promotion, the coordinator should reread the blocked original and current head, admit the missing path through the normal plan transaction and use authorized native reopen. Original owner Claude2 retains handoff of the current candidate to Codex for independent review. Original delivery and external acceptance stay on that task. Read-only observation only."
+    "follow_up_head": "080e14897134908ab15a4acae9e6c5638896ea7c",
+    "handoff": "Read-only follow-up on 2026-12-15 found generation 3 review_approved with owner Claude and reviewer Codex. The frozen review head matches the open PR. Both the canonical artifacts and PR files already include the previously missing test. No further plan edit or reopen is needed for that omission. Original delivery and external acceptance remain on that task. Its recovery does not prove activation of this change."
   },
   "runtime_budget": "On demand. No new writer, timer, store or hosted writes. Each successful revision uses the existing buffered audit event capped at 1 MiB before envelope, up to N MiB for N daily revisions plus existing journal deltas. Existing activity rotation at 5 MiB retains 1000 lines. Existing journal retention applies. Test state uses temporary directories.",
   "delivery_boundary": "Source verification only. Claude review, CI, supervisor integration, native runtime promotion and original task recovery require their own evidence. No live service, policy, original task or candidate modified."
