@@ -240,12 +240,10 @@ def test_unvalued_position_after_close_is_a_null_row_not_zero(tmp_path):
     assert row["nulls"]["equity"] == "no_known_owner_valuation"
 
 
-# Read-only display projections of the published rows (strategy detail paper results).
-# Exactly these two paths are excused, and only for the name pool_risk_snapshots.
-DISPLAY_ONLY_SNAPSHOT_READERS = frozenset({
-    "control-plane/bff/strategies/paper_results.py",
-    "control-plane/bff/strategies/routes/detail.py",
-})
+# No file outside telemetry may read these names: the snapshot is measurement-only. The strategy
+# paper-results route reads the compact pool_equity_history instead, so no path is excused.
+_PAPER_RESULTS_FILES = ("control-plane/bff/strategies/paper_results.py",
+                        "control-plane/bff/strategies/routes/detail.py")
 _SNAPSHOT_GUARD_NAMES = ("pool_risk_snapshots", "risk_budget_factor_inputs",
                          "_pool_risk_snapshot_rows", "risk_budget_factor")
 
@@ -255,32 +253,23 @@ def _snapshot_guard_hits(rel, text):
     longer guarded names removed, so risk_budget_factor_inputs is not double counted."""
     hits = []
     for name in _SNAPSHOT_GUARD_NAMES:
-        if name == "pool_risk_snapshots" and rel in DISPLAY_ONLY_SNAPSHOT_READERS:
-            continue
         if name == "risk_budget_factor":
-            # other files legitimately derive their own factor; only the two excused
-            # display paths must not read the snapshot's value
-            if rel in DISPLAY_ONLY_SNAPSHOT_READERS and "risk_budget_factor" in text.replace("risk_budget_factor_inputs", ""):
+            # other files legitimately derive their own factor; the strategy paper-results
+            # files must not read the snapshot's value
+            if rel in _PAPER_RESULTS_FILES and "risk_budget_factor" in text.replace("risk_budget_factor_inputs", ""):
                 hits.append(name)
         elif name in text:
             hits.append(name)
     return hits
 
 
-def test_snapshot_guard_excuses_only_pool_risk_snapshots_in_two_exact_paths():
-    p1, p2 = sorted(DISPLAY_ONLY_SNAPSHOT_READERS)
-    assert _snapshot_guard_hits(p1, "rows = summary['pool_risk_snapshots']") == []
-    assert _snapshot_guard_hits(p2, "rows = summary['pool_risk_snapshots']") == []
-    for path in (p1, p2):
-        assert _snapshot_guard_hits(path, "x = risk_budget_factor_inputs(a)") == ["risk_budget_factor_inputs"]
-        assert _snapshot_guard_hits(path, "x = _pool_risk_snapshot_rows(a)") == ["_pool_risk_snapshot_rows"]
-        assert _snapshot_guard_hits(path, "x = d['risk_budget_factor']") == ["risk_budget_factor"]
-    # any third file, including a sibling or same-name path elsewhere, still fails
-    assert _snapshot_guard_hits("capital/main.py", "factor = risk_budget_factor(h)") == []
-    for other in ("control-plane/bff/strategies/routes/common.py",
-                  "control-plane/bff/strategies/other/paper_results.py",
-                  "control-plane/bff/strategies/paper_results.py.bak"):
-        assert _snapshot_guard_hits(other, "rows = summary['pool_risk_snapshots']") == ["pool_risk_snapshots"]
+def test_snapshot_guard_has_no_excused_path_and_the_paper_results_files_are_clean():
+    root = Path(__file__).resolve().parents[1]
+    for rel in _PAPER_RESULTS_FILES:
+        assert _snapshot_guard_hits(rel, "x = d['risk_budget_factor']") == ["risk_budget_factor"]
+        assert "pool_risk_snapshots" in _snapshot_guard_hits(rel, "rows = summary['pool_risk_snapshots']")
+        text = (root / rel).read_text(encoding="utf-8")
+        assert _snapshot_guard_hits(rel, text) == [], rel
 
 
 def test_risk_budget_factor_changes_nothing_that_sizes_or_allocates():
@@ -290,8 +279,6 @@ def test_risk_budget_factor_changes_nothing_that_sizes_or_allocates():
         text = path.read_text(encoding="utf-8", errors="ignore")
         rel = path.relative_to(root).as_posix()
         if rel.startswith("telemetry/") or "/test_" in rel or rel.split("/")[-1].startswith("test_"):
-            continue
-        if rel in DISPLAY_ONLY_SNAPSHOT_READERS and not _snapshot_guard_hits(rel, text):
             continue
         hits = _snapshot_guard_hits(rel, text)
         if hits:
@@ -884,3 +871,90 @@ def test_idle_day_with_only_failed_policy_read_stays_fail_closed_while_heartbeat
     assert r3["drawdown_limit"] == 0.10 and r3["ladder_state"] == "normal"
     assert r3["policy_ref"]["risk_policy_id"] == "rp-paper-low-v2"
     assert "policy_unavailable" not in r3
+
+
+# -- include=pool_equity_history (TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215) -------------------
+
+def _history_store(tmp_path, count, start=date(2026, 12, 3)):
+    """Valuation events day by day until the owner retains ``count`` trading days (governed
+    calendar holidays write no row, so weekdays alone are not trading days)."""
+    store = make(tmp_path)
+    for i, d in enumerate(_weekdays(count + 10, start=start)):
+        store.project_event(valuation(d, 100000.0 + i * 10))
+        if store.get("rt-paper-001")["pool_risk_snapshot_retained_days"] == count:
+            break
+    assert store.get("rt-paper-001")["pool_risk_snapshot_retained_days"] == count
+    return store
+
+
+def test_sixty_retained_days_from_2026_12_03_are_all_in_the_history_and_the_served_20_cut_it(tmp_path):
+    store = _history_store(tmp_path, 60)
+    served = store.get("rt-paper-001")
+    assert len(served["pool_risk_snapshots"]) == prs.OBSERVATION_ROWS == 20
+    assert served["pool_risk_snapshots"][0]["as_of"] != "2026-12-03"  # the old read: start has moved
+    assert served["pool_risk_snapshot_retained_days"] == 60
+    full = store.get("rt-paper-001", include_pool_equity_history=True)
+    history = full["pool_equity_history"]
+    assert len(history) == 60 and history[0]["as_of"] == "2026-12-03"
+    assert [r["as_of"] for r in history] == sorted(r["as_of"] for r in history)
+    assert all(set(r) == {"as_of", "equity", "initial_cash"} for r in history)
+    assert history[0]["equity"] == 100000.0 and history[0]["initial_cash"] == 100000.0
+
+
+def test_default_response_is_identical_with_and_without_the_option_support(tmp_path):
+    store = _history_store(tmp_path, 30)
+    default = store.get("rt-paper-001")
+    assert "pool_equity_history" not in default
+    full = store.get("rt-paper-001", include_pool_equity_history=True)
+    assert {k: v for k, v in full.items() if k != "pool_equity_history"} == default
+    assert [s for s in store.list() if s["runtime_id"] == "rt-paper-001"] == [default]
+    assert all("pool_equity_history" not in s for s in store.list())
+
+
+def test_history_is_bounded_by_the_400_day_retention(tmp_path):
+    capped = RuntimeSummaryProjectionStore(path=str(tmp_path / "capped.json"))
+    day = _weekdays(1)[0]
+    capped.project_event(_idle_state_snapshot(
+        day, runtime="rt-capped", created=f"{day.isoformat()}T06:00:00Z",
+        effective_at="2023-01-02T00:00:00Z"))
+    full = capped.get("rt-capped", include_pool_equity_history=True)
+    assert len(full["pool_equity_history"]) == prs.RETENTION_TRADING_DAYS == 400
+    assert len(full["pool_risk_snapshots"]) == 20
+
+
+def test_history_excludes_other_pools_and_drops_superseded_placeholders():
+    def row(day, equity, pool="pool-a", cash=100000.0):
+        return {"as_of": day, "pool_id": pool, "equity": equity, "initial_cash": cash, "nulls": {}}
+    summary = {"capital_pool_id": "pool-a", prs.ROWS_KEY: [
+        row("2026-12-03", None),          # placeholder before a valued close: superseded
+        row("2026-12-04", 100100.0),
+        row("2026-12-04", 5.0, pool="pool-b"),   # another pool never appears
+        row("2026-12-07", 100200.0),
+        row("2026-12-08", None),          # placeholder after the last valued close: kept
+    ]}
+    history = prs.equity_history(summary)
+    assert [r["as_of"] for r in history] == ["2026-12-04", "2026-12-07", "2026-12-08"]
+    assert history[-1]["equity"] is None
+    assert history == [{"as_of": r["as_of"], "equity": r["equity"], "initial_cash": r["initial_cash"]}
+                       for r in prs.served_rows(summary)]
+    assert prs.equity_history({"capital_pool_id": "pool-a"}) is None
+
+
+def test_history_is_the_same_after_a_cold_restart_and_after_heartbeat_placeholders(tmp_path):
+    store = _history_store(tmp_path, 25)
+    before = store.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"]
+    restarted = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
+    assert restarted.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"] == before
+    # a heartbeat on a day that already holds an owner-valued row adds no row and changes none
+    last = date.fromisoformat(before[-1]["as_of"])
+    beat = _event("heartbeat", created_at=f"{last.isoformat()}T07:00:00Z")
+    beat.update(runtime_id="rt-paper-001", event_id="hb-after-close")
+    restarted.project_event(beat)
+    assert restarted.get("rt-paper-001", include_pool_equity_history=True)["pool_equity_history"] == before
+
+
+def test_history_read_is_taken_from_the_unclipped_rows_not_the_served_view(tmp_path):
+    store = _history_store(tmp_path, 40)
+    summary = next(iter(store._summaries.values()))
+    assert len(prs.served_view(summary)["pool_risk_snapshots"]) == 20
+    assert len(prs.equity_history(summary)) == 40

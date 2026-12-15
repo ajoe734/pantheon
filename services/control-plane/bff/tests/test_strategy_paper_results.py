@@ -778,3 +778,83 @@ def test_all_unvalued_rows_are_unavailable_not_an_empty_success(monkeypatch) -> 
         "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "equity_missing"}
     assert body["data"]["status"] == "partial"
     assert paper_results.equity_unavailable_reason(equity) == "equity_missing"
+
+
+# -- TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215: every retained day, never a shortened whole ---
+
+def _sixty_day_account() -> Dict[str, Any]:
+    """The recorded 0050 account with 60 trading days from 2026-12-03 (real row shape)."""
+    acct = copy.deepcopy(ACCOUNTS[RT_0050])
+    template = acct["summary"]["pool_risk_snapshots"][-1]
+    days, cursor = [], paper_results.datetime(2026, 12, 3)
+    while len(days) < 60:
+        if cursor.weekday() < 5:
+            days.append(cursor.date().isoformat())
+        cursor += paper_results.timedelta(days=1)
+    rows = []
+    for i, day in enumerate(days):
+        row = copy.deepcopy(template)
+        row.update(as_of=day, equity=100000.0 + i * 10, initial_cash=100000.0)
+        rows.append(row)
+    acct["summary"]["pool_risk_snapshots"] = rows
+    acct["summary"]["pool_risk_snapshot_retained_days"] = 60
+    return acct
+
+
+def test_sixty_retained_days_start_2026_12_03_and_every_row_is_returned(monkeypatch) -> None:
+    accounts = {RT_0050: _sixty_day_account()}
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_0050).json()
+    equity = body["data"]["equity"]
+    assert equity["series_start"] == "2026-12-03" and len(equity["series"]) == 60
+    assert equity["excluded_row_count"] == 0 and equity["owner_retained_days"] == 60
+    assert equity["history_incomplete_reason"] is None
+    assert "paper_equity_series" not in body["meta"]["surfaces"]
+
+
+def test_a_shortened_owner_list_is_named_incomplete_never_the_whole_history(monkeypatch) -> None:
+    """The old owner read (last 20 rows, retained day count 60): the start has moved."""
+    accounts = {RT_0050: _sixty_day_account()}
+    accounts[RT_0050]["summary"]["pool_risk_snapshots"] = accounts[RT_0050]["summary"]["pool_risk_snapshots"][-20:]
+    client = _client(_Store(accounts), _History(accounts), monkeypatch,
+                     equity_read=_EquityRead(accounts, retained={RT_0050: 60}))
+    body = _get(client, RT_0050).json()
+    equity = body["data"]["equity"]
+    assert equity["series"][0]["session"] != "2026-12-03" and len(equity["series"]) == 20
+    assert equity["owner_retained_days"] == 60
+    assert equity["history_incomplete_reason"] == "equity_history_incomplete"
+    assert body["meta"]["surfaces"]["paper_equity_series"] == {
+        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "equity_history_incomplete"}
+    assert body["data"]["status"] == "partial"
+
+
+def test_rows_plus_excluded_count_equal_the_owner_retained_days(env) -> None:
+    client, _store, _history = env
+    for rt, acct in ACCOUNTS.items():
+        equity = _get(client, rt).json()["data"]["equity"]
+        retained = len(acct["summary"]["pool_risk_snapshots"])
+        assert len(equity["series"]) + equity["invalid_row_count"] + equity["excluded_row_count"] == retained
+        assert equity["owner_retained_days"] == retained
+
+
+def test_equity_history_read_is_one_extra_owner_read_and_only_on_this_route(monkeypatch) -> None:
+    store, history = _Store(ACCOUNTS), _History(ACCOUNTS)
+    equity_read = _EquityRead(ACCOUNTS)
+    client = _client(store, history, monkeypatch, equity_read=equity_read)
+    assert _get(client, RT_0050).status_code == 200
+    assert equity_read.calls == [RT_0050]
+    assert len(history.calls) == 1 and store.calls == {"bindings": 1, "telemetry": 1, "personas": 1}
+    assert client.get(f"/bff/strategies/{_sid(RT_0050)}", headers=HEADERS).status_code == 200
+    assert client.get("/bff/strategies", headers=HEADERS).status_code in (200, 404)
+    assert equity_read.calls == [RT_0050]
+
+
+def test_equity_history_read_failure_is_a_typed_unavailable_equity_not_an_empty_series(monkeypatch) -> None:
+    def boom(runtime_id):
+        raise TimeoutError("owner slow")
+    client = _client(_Store(ACCOUNTS), _History(ACCOUNTS), monkeypatch, equity_read=boom)
+    body = _get(client, RT_0050).json()
+    assert body["data"]["equity"] is None
+    assert body["meta"]["surfaces"]["paper_equity_series"]["status"] == "unavailable"
+    assert body["meta"]["surfaces"]["paper_equity_series"]["reason"]
+    assert body["data"]["fills"]  # fills and costs still served

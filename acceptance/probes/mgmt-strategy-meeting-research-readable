@@ -15,8 +15,9 @@ token stays in memory and is never printed) and checks, with GET only:
     (GET /bff/management/persona-fleet?data_scope=test).
   * GET /bff/strategies/{id}/paper-results (BFF-STRATEGY-PAPER-RESULTS-20261215) for each listed strategy
     whose runtimeStatus is running: fails when a section is unavailable, costs.matches_ledger is not true,
-    the fill total differs from the strategy's totalTrades, slippage.status is not not_modeled, or an equity
-    row is earlier than equity.series_start.
+    the fill total differs from the strategy's totalTrades, slippage.status is not not_modeled, an equity
+    row is earlier than equity.series_start, or the returned equity rows plus excluded_row_count (and
+    invalid rows) differ from the owner's retained days (TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215).
 Exit 0 passed, 1 failed, 77 skipped (a variable is missing).
 """
 from __future__ import annotations
@@ -109,6 +110,10 @@ def _paper_results_failures(fetch, rows):
                      if start and str(p.get("session") or "") < str(start)]
             if early:
                 failures.append(f"paper_results_equity_before_series_start:{sid}:{early[0]}")
+            retained = equity.get("owner_retained_days")
+            counted = sum(int(equity.get(k) or 0) for k in ("excluded_row_count", "invalid_row_count")) + len(series)
+            if not isinstance(retained, int) or isinstance(retained, bool) or counted != retained:
+                failures.append(f"paper_results_equity_rows_differ_from_owner_retained_days:{sid}:{counted}!={retained}")
     return failures
 
 
