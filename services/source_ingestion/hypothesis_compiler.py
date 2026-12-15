@@ -55,10 +55,14 @@ MARKETS = ("CRYPTO", "TW", "US")
 # Whole-word market names a card may declare in its own ``universe``.
 _UNIVERSE_MARKETS = {
     "TW": re.compile(r"\b(?:taiwan|twse|tpex|taiex|tw_equity)\b|台股|臺股|台灣|臺灣|^tw$", re.I),
-    "US": re.compile(r"\b(?:us_equity|nasdaq|nyse)\b|美股|^us$", re.I),
+    "US": re.compile(r"\b(?:us_equity|nasdaq|nyse|united states|american)\b|(?-i:\bUS\b|\bU\.S\.)|美股|^us$", re.I),
     "CRYPTO": re.compile(r"\b(?:crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)\b|加密貨幣", re.I),
 }
 _UNIVERSE_EXCLUSION_RE = re.compile(r"\b(?:excluding|except|non|ex)\b|以外|除外", re.I)
+# A market named beside another one's exposure or revenue does not say what is traded.
+_UNIVERSE_INDIRECT_RE = re.compile(
+    r"\b(?:exposure|exposed|revenue|sales to|linked to|related to|tied to|china|chinese|hong kong|japan|japanese"
+    r"|korea|korean|europe|european|global|asia)\b|曝險|營收|中國|陸股|港股|日股|韓股", re.I)
 
 
 def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[str, Any]] = None) -> tuple[str, str]:
@@ -71,14 +75,13 @@ def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[
         return "", "source_market_unrecognized"
     universe = str(card.get("universe") or "").strip()
     named = {market for market, pattern in _UNIVERSE_MARKETS.items() if pattern.search(universe)}
-    if named and _UNIVERSE_EXCLUSION_RE.search(universe):
+    indirect = (named or declared) and _UNIVERSE_INDIRECT_RE.search(universe)
+    if len(named) > 1 or indirect or (named and _UNIVERSE_EXCLUSION_RE.search(universe)):
         return "", "market_ambiguous"
     if declared:
         return (declared, "") if not named or declared in named else ("", "market_conflict")
-    if len(named) == 1:
-        return named.pop(), ""
     if named:
-        return "", "market_ambiguous"
+        return named.pop(), ""
     return "", "universe_unrecognized" if universe else "market_not_declared"
 _PROPOSAL_KEYS = {"outcome", "reason", "dataset", "strategy_logic", "parameters", "mutation_surface"}
 _OUTCOMES = ("factor_rule", NOT_EXPRESSIBLE, NEEDS_DATA)
@@ -181,7 +184,7 @@ class CompilerStore:
     """SQLite store: drafts (fingerprint -> support_count), outcomes, attributed data needs.
 
     ``needs_data_counts`` / ``needs_data_cards`` hold history recorded without a
-    tenant or market. They are kept as they are and no longer written or read.
+    tenant or market. They are kept as they are: no longer written, never counted.
     """
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -287,12 +290,21 @@ class CompilerStore:
                 (DATA_NEEDS_ROW_CAP,),
             )
 
+    def refresh_need(self, dataset: str, card_key: str, *, tenant_id: str, market: str) -> bool:
+        """Refresh a need already recorded for this exact tenant, market and card; never create one."""
+        with self._tx() as c:
+            return c.execute(
+                f"UPDATE {DATA_NEEDS_TABLE} SET seen_at=?"
+                " WHERE tenant_id=? AND market=? AND dataset=? AND card_key=?",
+                (time.time(), tenant_id, market, dataset, card_key),
+            ).rowcount == 1
+
     def needs_data_report(self) -> list[dict[str, Any]]:
         """Service-wide operator view (distinct cards); never serve this to a tenant."""
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT dataset, COUNT(DISTINCT card_key) AS n FROM {DATA_NEEDS_TABLE}"
-                " GROUP BY dataset ORDER BY n DESC, dataset ASC"
+                " WHERE dataset <> '' GROUP BY dataset ORDER BY n DESC, dataset ASC"
             ).fetchall()
         return [{"dataset": d, "count": n} for d, n in rows]
 
@@ -754,8 +766,11 @@ class HypothesisCompiler:
             return CompileOutcome(SKIPPED, "unknown_testability")
         prior = self._store.get_outcome(key)
         if prior is not None:
-            if prior["status"] == NEEDS_DATA and prior["dataset"]:
-                count_need(prior["dataset"])
+            # The cached outcome carries no tenant or market, so it can only
+            # refresh a need this scope already recorded. Otherwise keep why.
+            if prior["status"] == NEEDS_DATA and prior["dataset"] and not self._store.refresh_need(
+                    prior["dataset"], key, tenant_id=tenant, market=market):
+                self._store.count_needs_data("", key, tenant_id=tenant, market_reason="cached_need_scope_unproven")
             draft = self._store.get_draft(prior["fingerprint"]) if prior["fingerprint"] else None
             return CompileOutcome(
                 prior["status"], prior["reason"], prior["dataset"], prior["fingerprint"],

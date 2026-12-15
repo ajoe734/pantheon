@@ -1663,6 +1663,13 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     ("", {}, ("", "market_not_declared")),
     ("TWSE", {"market": "US"}, ("", "market_conflict")),
     ("TWSE", {"market": "JP"}, ("", "source_market_unrecognized")),
+    ("US small caps", {}, ("US", "")),
+    ("US stocks with Taiwan exposure", {}, ("", "market_ambiguous")),
+    ("US stocks with Taiwan exposure", {"market": "TW"}, ("", "market_ambiguous")),
+    ("Taiwan-listed suppliers with US exposure", {}, ("", "market_ambiguous")),
+    ("Chinese firms with revenue from Taiwan", {}, ("", "market_ambiguous")),
+    ("China A-shares", {"market": "TW"}, ("", "market_ambiguous")),
+    ("Taiwan-listed NVIDIA supply-chain stocks", {}, ("TW", "")),
 ])
 def test_attribute_market(universe, metadata, expected):
     assert hc.attribute_market({"universe": universe}, metadata) == expected
@@ -1686,8 +1693,37 @@ def test_needs_are_distinct_cards_per_tenant_and_market_including_cached_outcome
         ("t1", "", "tw_tdcc_holders", 1, "universe_unrecognized"),
         ("t1", "TW", "tw_tdcc_holders", 1, ""),
         ("t1", "US", "tw_tdcc_holders", 1, ""),
-        ("t2", "TW", "tw_tdcc_holders", 1, ""),
+        # t2's identical card hits t1's cache entry: the reason is kept, t1's need is not re-attributed.
+        ("t2", "", "", 1, "cached_need_scope_unproven"),
     ]
+
+
+@pytest.mark.parametrize("tenant,source_market", [("t2", None), ("t1", "US"), ("", None)])
+def test_cached_need_is_never_reattributed_to_another_scope(tenant, source_market):
+    store = hc.CompilerStore()
+    compiler = hc.HypothesisCompiler(lambda card, catalogue: pytest.fail("no model call expected"), store)
+    card = {**_card(), "universe": "" if source_market else "TWSE"}
+    first = {"market": "TW"} if source_market else {}
+    compiler.compile({**card, "testability": "needs_data:t1_private"}, tenant_id="t1", source_metadata=first)
+    compiler.compile({**card, "testability": "testable"}, tenant_id=tenant,
+                     source_metadata={"market": source_market} if source_market else {})
+    assert [r[:3] for r in _need_rows(store) if r[2]] == [("t1", "TW", "t1_private")]
+    assert [r[4] for r in _need_rows(store) if not r[2]] == ["cached_need_scope_unproven"]
+    assert store.needs_data_report() == [{"dataset": "t1_private", "count": 1}]
+
+
+def test_cached_need_of_the_same_scope_is_refreshed(monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(hc.time, "time", lambda: clock[0])
+    store = hc.CompilerStore()
+    compiler = hc.HypothesisCompiler(
+        lambda card, catalogue: {"outcome": "needs_data", "dataset": "tw_tdcc_holders", "reason": "x"}, store)
+    card = {**_card(), "universe": "TWSE"}
+    compiler.compile(card, tenant_id="t1")
+    clock[0] += 100
+    assert compiler.compile(card, tenant_id="t1").extra == {"cached": True}
+    assert store._conn.execute("SELECT dataset,seen_at FROM needs_data_demand").fetchall() == [
+        ("tw_tdcc_holders", clock[0])]
 
 
 def test_need_rows_expire_and_stay_under_the_cap(monkeypatch):

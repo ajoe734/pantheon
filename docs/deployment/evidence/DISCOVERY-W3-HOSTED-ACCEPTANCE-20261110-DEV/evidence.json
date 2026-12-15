@@ -2,7 +2,7 @@
  "schema_version": "task_evidence.v1",
  "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
  "development_for": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
- "owner": "Claude2",
+ "owner": "Claude",
  "reviewer": "Codex",
  "base": "3c3b4ba5b0",
  "scope": "source evidence only; no hosted operation, no natural event; the original W3 acceptance is untouched",
@@ -11,26 +11,52 @@
   "worker_call": "services/source_ingestion/distillation_worker.py (tenant_id and source metadata passed to compile)",
   "source_read": "services/source_ingestion/discovery_summary.py (data_needs section of the existing discovery-summary)",
   "persona_read": "services/persona/pool_autonomy_cycle.py (HttpPoolCyclePorts._data_needs, missing_datasets)",
-  "operator_read": "services/control-plane/bff/console_gap/alpha_factory.py (discovery_summary.data_needs)"
+  "operator_read": "services/control-plane/bff/console_gap/alpha_factory.py (discovery_summary.data_needs)",
+  "research_matcher": "services/research/alpha_replication/card_production_wiring.py (build_matcher applies required_data_demand, the same filter the Persona path uses)"
  },
- "unchanged": ["candidate scoring", "admission", "paper conditions", "400 calls a day cap", "schedules", "permissions",
-               "persona_strategy_discovery candidate filter and backfill (see test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill)"],
+ "unchanged": [
+  "candidate scoring",
+  "admission",
+  "paper conditions",
+  "400 calls a day cap",
+  "schedules",
+  "permissions",
+  "persona_strategy_discovery candidate filter and backfill (see test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill)"
+ ],
  "attribution": {
   "tenant": "admitted source record metadata.tenant_id",
-  "market": "source metadata.market, else the card's own universe by whole-word market names; conflict, ambiguity, unrecognized or missing is kept as a reason",
-  "never": ["service-level needs_data_counts", "dataset names", "the TW-only catalogue", "default tenant", "default market"]
+  "market": "source metadata.market, else the card's own universe by market names; conflict, two markets, exposure/revenue or unsupported-market wording, unrecognized or missing is kept as a reason",
+  "never": [
+   "service-level needs_data_counts",
+   "dataset names",
+   "the TW-only catalogue",
+   "default tenant",
+   "default market"
+  ],
+  "cache": "a cached needs_data outcome only refreshes a need already held for the same tenant, market, dataset and card; otherwise a reason-only row (cached_need_scope_unproven) is recorded",
+  "persona_market": "persona market, market_scope and preferred_markets (record or metadata); data source markets are not read",
+  "history_only": "no attributed row but legacy counts exist reads as unavailable: only_unattributed_history"
  },
  "storage": {
   "table": "needs_data_demand in hypothesis_compiler.sqlite",
-  "cap_rows": 50000, "retention_days": 30, "worst_case_rows_per_day": 12000,
-  "frozen_history": ["needs_data_counts", "needs_data_cards"],
-  "manifest": "docs/operations/storage-manifest.json (scripts/check_storage_manifest.py passed)"
+  "cap_rows": 50000,
+  "retention_days": 30,
+  "frozen_history": [
+   "needs_data_counts",
+   "needs_data_cards"
+  ],
+  "manifest": "docs/operations/storage-manifest.json (scripts/check_storage_manifest.py passed)",
+  "write_operations_per_day": "one per missing dataset on every compile call, before the model-call reservation; not bounded by the 400 per day model cap",
+  "net_new_rows_per_day": "expected a few dozen; about 12,000 if 400 new cards a day each missed 30; hard bound is the 50,000 row cap; not measured on hosted"
  },
  "source_verification": {
-  "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_discovery_summary.py services/source_ingestion/tests/test_distillation_worker.py services/persona/test_pool_autonomy_cycle.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py scripts/test_check_storage_manifest.py",
-  "result": "385 passed",
-  "also_run": "persona demand discovery, persona cycle controller, hypothesis extraction, strategy discovery, persona main, seed review BFF: passed; test_bff_discovery_read_surfaces.py::test_alpha_factory_returns_templates_with_evaluation_metrics errors in its fixture (npm ENOENT in the sandbox), a path this change does not touch; not rerun on dev base"
+  "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_discovery_summary.py services/source_ingestion/tests/test_distillation_worker.py services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py services/research/alpha_replication/test_card_production_wiring.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py scripts/test_check_storage_manifest.py",
+  "result": "457 passed",
+  "also_run": "scripts/check_storage_manifest.py exit 0; git diff --check exit 0"
  },
  "residual_search": "needs_data_report is the only reader of the attributed table outside the summary, is service-wide, has no production caller and is documented as never tenant-facing",
- "hosted_evidence": "none in this task; hosted proof stays with DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110"
+ "hosted_evidence": "none in this task; hosted proof stays with DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+ "residuals": [
+  "pre-existing, unchanged: the compile cache key has no tenant or testability, so an identical card (same source record id) of another scope still gets the cached compile outcome, including its dataset name; this change only keeps it out of the attributed statistics"
+ ]
 }

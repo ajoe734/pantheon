@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -69,26 +70,49 @@ def dataset_ids(items: Any, reasons: list[str] | None = None) -> set[str]:
     return out
 
 
-_MARKETS = ("CRYPTO", "TW", "US")
+# A declared market is one of these names, optionally followed by an equity noun; nothing looser.
+_MARKET_NAMES = {
+    "TW": r"tw|twse|tpex|taiwan|tw_equity|台股|臺股",
+    "US": r"us|us_equity|nasdaq|nyse|美股",
+    "CRYPTO": r"crypto|crypto_spot|cryptocurrency|加密貨幣",
+}
+_MARKET_RES = {market: re.compile(rf"(?:{names})(?:[ _-](?:listed|equity|equities|stocks))?", re.I)
+               for market, names in _MARKET_NAMES.items()}
 
 
-def persona_markets(persona: Mapping[str, Any]) -> set[str]:
-    """Markets the persona record itself declares; never read from names or defaults."""
+def persona_markets(persona: Mapping[str, Any], reasons: list[str] | None = None) -> set[str]:
+    """Markets of the persona's mandate as its record declares them.
+
+    A data source's market says where data comes from, not what the persona trades, so
+    ``required_data_sources`` is not read. Unrecognized declarations are reported, not guessed.
+    """
     metadata = persona.get("metadata") or {}
-    values: list[Any] = [metadata.get("market"), persona.get("market"),
-                         persona.get("market_scope"), metadata.get("market_scope")]
-    required = persona.get("required_data_sources")
-    if isinstance(required, (list, tuple)):
-        values += [item.get("market") for item in required if isinstance(item, Mapping)]
     found: set[str] = set()
-    for value in values:
-        if isinstance(value, Mapping):
-            value = value.get("markets") or value.get("market")
-        for item in value if isinstance(value, (list, tuple)) else [value]:
-            name = str(item or "").strip().upper()
-            if name in _MARKETS:
-                found.add(name)
+    for record in (persona, metadata):
+        for field in ("market", "market_scope", "preferred_markets"):
+            value = record.get(field)
+            if isinstance(value, Mapping):
+                value = value.get("markets") or value.get("venues") or value.get("market")
+            for item in value if isinstance(value, (list, tuple)) else [value]:
+                name = str(item or "").strip()
+                if not name:
+                    continue
+                market = next((m for m, pattern in _MARKET_RES.items() if pattern.fullmatch(name)), None)
+                if market:
+                    found.add(market)
+                elif reasons is not None:
+                    reasons.append("data_needs_market_unrecognized:" + name[:40])
     return found
+
+
+def required_data_demand(persona: Mapping[str, Any], demand: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The demand as a candidate filter sees it: only datasets the persona itself requires.
+
+    Data needs describe research to do, not what a candidate must provide, so every
+    candidate path applies this before the discovery scorer.
+    """
+    required = dataset_ids(persona.get("required_data_sources"))
+    return {**demand, "missing_datasets": [d for d in demand.get("missing_datasets") or [] if d in required]}
 
 
 def _now() -> str:
@@ -770,13 +794,8 @@ class HttpPoolCyclePorts(PoolPublishPort):
         # own failed families arrive through the demand's tried_families.
         seeds = sources.get("seeds") or []
         specs = self.read_strategy_specs(persona) if sources.get("specs") is None else sources["specs"]
-        if self.data_needs_loader is not None:
-            # Data needs describe research to do, not what a candidate must provide: the
-            # candidate filter and backfill keep seeing only the persona's required datasets.
-            required = dataset_ids(persona.get("required_data_sources"))
-            demand = {**demand, "missing_datasets": [d for d in demand.get("missing_datasets") or [] if d in required]}
         found = module.discover_for_demand(
-            persona, demand, route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
+            persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
             strategy_seeds=seeds, strategy_specs=specs,
             created_at=self.now_iso(), discovery_session_id="psd-demand-" + demand["demand_id"])
         if isinstance(specs, StrategySpecRead):
@@ -1039,7 +1058,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         """
         if self.data_needs_loader is None:
             return set()
-        markets = persona_markets(persona)
+        markets = persona_markets(persona, reasons)
         if not markets:
             reasons.append("data_needs_skipped:persona_market_unattributed")
             return set()

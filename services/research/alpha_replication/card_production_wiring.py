@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from services.persona.pool_autonomy_cycle import required_data_demand
 from services.service_token_file import configured_service_token
 
 SOURCE_SERVICE = "alpha-replication-worker"
@@ -272,7 +273,7 @@ def build_matcher(env: Mapping[str, str], *,
                 raise
             raise OwnerCallError(str(exc)) from None
         found = _discovery_module().discover_for_demand(
-            view, demand, route_policy=route_policy, capability_snapshot=snapshot,
+            view, required_data_demand(view, demand), route_policy=route_policy, capability_snapshot=snapshot,
             strategy_specs=[_strategy_spec_view(entry)],
             created_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             discovery_session_id="card-admission-" + str(demand.get("demand_id")))

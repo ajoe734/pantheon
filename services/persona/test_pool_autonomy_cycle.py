@@ -1682,6 +1682,24 @@ def test_data_needs_that_cannot_be_attributed_add_nothing_and_say_why(summary, p
     assert ports.last_missing_reasons == [reason]
 
 
+@pytest.mark.parametrize("declared,expected,unrecognized", [
+    ({"market_scope": ["TWSE"]}, ["tdcc"], []),
+    ({"market_scope": ["Taiwan", "TWSE", "TPEx"]}, ["tdcc"], []),
+    ({"metadata": {"preferred_markets": ["TWSE listed"]}}, ["tdcc"], []),
+    ({"market_scope": {"venues": ["NASDAQ"]}}, ["us_only"], []),
+    ({"market_scope": ["TW", "US"]}, ["tdcc", "us_only"], []),
+    ({"market_scope": ["US stocks with Taiwan exposure"]}, [],
+     ["data_needs_market_unrecognized:US stocks with Taiwan exposure",
+      "data_needs_skipped:persona_market_unattributed"]),
+])
+def test_data_needs_follow_the_mandate_market_not_a_data_source_market(declared, expected, unrecognized):
+    ports = _need_ports(_needs(TW=["tdcc"], US=["us_only"]))
+    benchmark = {"dataset": "held", "market": "US"}
+    persona = {**PERSONA, "required_data_sources": [benchmark], **declared}
+    assert ports.missing_datasets(persona, pool(member("a"))) == expected
+    assert ports.last_missing_reasons == unrecognized
+
+
 def test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill(monkeypatch):
     import importlib
 

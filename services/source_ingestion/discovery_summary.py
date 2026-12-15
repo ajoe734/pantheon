@@ -672,6 +672,10 @@ def _read_data_needs(path: Path, tenant_id: str, now: float, deadline: float) ->
                 " WHERE tenant_id = ? AND market = '' AND seen_at >= ? GROUP BY market_reason",
                 (tenant_id, since),
             ).fetchall()
+            # Nothing attributed but unattributable history exists: not a valid zero.
+            if (not by_market and not unknown and "needs_data_counts" in tables
+                    and connection.execute("SELECT 1 FROM needs_data_counts LIMIT 1").fetchone()):
+                return _unavailable(NEEDS_SOURCE, "only_unattributed_history")
     except (sqlite3.Error, _ReadBudgetExceeded) as exc:
         return _unavailable(NEEDS_SOURCE, _failure_reason(exc, "compiler_store_unreadable"))
     return {

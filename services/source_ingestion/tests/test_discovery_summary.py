@@ -822,6 +822,8 @@ def test_data_needs_are_tenant_market_scoped_ordered_capped_and_never_zero_when_
     assert read()["reason"] == "data_needs_not_recorded_yet"
 
     store = CompilerStore(path)
+    # The new table exists but holds nothing: history without attribution is not a valid zero.
+    assert read() == {"status": "unavailable", "source": ds.NEEDS_SOURCE, "reason": "only_unattributed_history"}
     for i in range(ds.MAX_DATA_NEEDS_PER_MARKET + 2):
         store.count_needs_data(f"d{i:02d}", "c1", tenant_id="t1", market="TW")
     store.count_needs_data("d05", "c2", tenant_id="t1", market="TW")
