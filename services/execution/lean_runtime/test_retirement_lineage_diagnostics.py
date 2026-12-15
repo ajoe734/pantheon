@@ -45,6 +45,9 @@ def test_report_preserves_failure_and_adds_only_the_lineage_reason(target, chang
 
 
 @pytest.mark.parametrize("missing,reason", [
+    ("decision_id", "missing_required_field"),
+    ("replacement_binding_id", "missing_required_field"),
+    ("target_open_before_retirement", "missing_required_field"),
     ("retired_at", "missing_required_field"),
     ("effective_at", "missing_required_field"),
     ("destination", "missing_destination"),
@@ -53,6 +56,8 @@ def test_report_distinguishes_missing_field_from_absent_binding(missing, reason)
     report, bindings, records, _, worker = _case()
     if missing == "destination":
         bindings.pop(0)
+    elif missing == "decision_id":
+        del records[DID + psp.ENQUEUED_RECORD_SUFFIX][missing]
     elif missing == "effective_at":
         del bindings[0][missing]
     else:

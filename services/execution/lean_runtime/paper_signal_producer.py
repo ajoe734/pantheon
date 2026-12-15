@@ -4136,10 +4136,12 @@ def _release_destination(source, by_id, children, settled, marker, released, did
     origin = marker.get("decision_origin") or {}
     if not dest_id or dest_id not in by_id:
         raise _ReleaseLineageError("missing_destination")
-    if (dest_id == source["binding_id"] or marker.get("decision_id") != did
-            or settled.get("decision_id", did) != did or settled.get("replacement_binding_id") != dest_id
+    # Missing required keys have a separate diagnostic. Older records can
+    # legitimately omit the settlement decision ID and the origin projection.
+    if (dest_id == source["binding_id"] or marker["decision_id"] != did
+            or settled.get("decision_id", did) != did or settled["replacement_binding_id"] != dest_id
             or origin.get("replacement_binding_id", dest_id) != dest_id
-            or settled.get("target_open_before_retirement") is not True
+            or settled["target_open_before_retirement"] is not True
             or parse_ts(settled["retired_at"]) != parse_ts(source["retired_at"])
             or any(origin.get(k, source.get(k)) != source.get(k)
                    for k in ("binding_id", "artifact_id", "artifact_version", "retired_at"))):
