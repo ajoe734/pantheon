@@ -6999,12 +6999,12 @@
   },
   {
    "bound_proof": {
-    "contains": "def _drop_data_need_mark",
+    "contains": "DEMAND_TTL",
     "file": "services/research/research_demand.py"
    },
    "cadence": "once per demand open; at most one open demand per (tenant, persona, short_measure) and a new one only after it is satisfied or expires (DEMAND_TTL 30 days)",
    "cap": "evidence_ref data_need list: at most 20 datasets per market x 3 markets x 80 characters = 4,870 B worst case per demand; at most about 4.9 KB per persona per 30 days",
-   "cleanup": "ResearchDemandStore._drop_data_need_mark removes the #data_need= list from a closed demand 60 days after expiry (CLOSED_COMPACT_AFTER), with the attempt compaction",
+   "cleanup": "none verified: the #data_need= list stays in the closed demand row (rows are never deleted) because research_demand.py is outside this task's artifact contract; bounded by the cap above per persona per 30 days; a retention sweep by the research owner remains open follow-up",
    "name": "research_demands.json evidence_ref data_need list (compiler-added datasets)",
    "owner": "research",
    "register_class": "RC2",

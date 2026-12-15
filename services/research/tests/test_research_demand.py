@@ -107,14 +107,3 @@ def test_demand_case_file_search_carries_decision_type_and_owned_demand_id(tmp_p
     assert searched[0]["caller_decision_type"] == "research_demand"
     assert searched[0]["source_event_id"] == row["demand_id"]
     assert searched[0]["request_id"] == f"case-file-{row['demand_id']}"
-
-
-def test_closed_demand_drops_the_data_need_list_after_compaction_age(tmp_path):
-    clock = [T0]
-    s = store(tmp_path, clock)
-    row = s.open("t1", {**BODY, "evidence_ref": "ooda://p1#data_need=a,b"})
-    clock[0] = T0 + timedelta(days=30, hours=1)
-    assert s.list("t1", status="expired")[0]["evidence_ref"] == "ooda://p1#data_need=a,b"
-    clock[0] = T0 + timedelta(days=30) + timedelta(days=60, hours=1)
-    assert s.list("t1", status="expired")[0]["evidence_ref"] == "ooda://p1"
-    assert row["demand_id"]

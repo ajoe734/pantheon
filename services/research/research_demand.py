@@ -136,17 +136,7 @@ class ResearchDemandStore:
                 changed = True
             if row["status"] != "open" and _parse(row["expires_at"]) + CLOSED_COMPACT_AFTER <= now:
                 changed = self._compact_attempts(row) or changed
-                changed = self._drop_data_need_mark(row) or changed
         return changed
-
-    @staticmethod
-    def _drop_data_need_mark(row: dict[str, Any]) -> bool:
-        """A closed demand no longer filters candidates: drop the persona's ``#data_need=`` list from its evidence_ref."""
-        ref = row.get("evidence_ref")
-        if isinstance(ref, str) and "#data_need=" in ref:
-            row["evidence_ref"] = ref.partition("#data_need=")[0]
-            return True
-        return False
 
     @staticmethod
     def _compact_attempts(row: dict[str, Any]) -> bool:
