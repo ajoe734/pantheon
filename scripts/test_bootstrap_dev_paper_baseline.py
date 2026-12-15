@@ -191,7 +191,8 @@ def test_ensure_paper_baseline_creates_tw_without_contacting_source_ingest() -> 
     with patch.dict(os.environ, env, clear=True), patch.object(
         bootstrap, "_post_json", side_effect=responses
     ) as post, patch.object(
-        bootstrap, "_get_json", side_effect=AssertionError("No GET requests expected")
+        bootstrap.urllib.request, "urlopen",
+        side_effect=AssertionError("Only the mocked owner POSTs may make HTTP requests"),
     ):
         result = bootstrap.ensure_paper_baseline(
             base_url=bff_base_url,

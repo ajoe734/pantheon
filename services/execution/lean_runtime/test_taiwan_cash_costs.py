@@ -29,8 +29,14 @@ class TaiwanCashCostsTests(unittest.TestCase):
         self.assertIs(book._COMMISSION_RATE, costs.COMMISSION_RATE)
         self.assertIs(book._EQUITY_TAX_RATE, costs.EQUITY_TAX_RATE)
         self.assertIs(book._ETF_TAX_RATE, costs.ETF_TAX_RATE)
-        self.assertEqual(book._net_interval_costs("0050.TW", [{"exposure": 1.0}, {"exposure": 0.0}]),
-                         [costs.COMMISSION_RATE, costs.COMMISSION_RATE + costs.ETF_TAX_RATE])
+        returns, fills = book.next_open_net_returns("0050.TW", [
+            {"exposure": 1.0, "open": 100.0, "close": 100.0},
+            {"exposure": 0.0, "open": 100.0, "close": 100.0},
+            {"exposure": 0.0, "open": 100.0, "close": 100.0},
+        ])
+        self.assertEqual([fill["index"] for fill in fills], [1, 2])
+        self.assertEqual(returns, [-costs.COMMISSION_RATE,
+                                   -(costs.COMMISSION_RATE + costs.ETF_TAX_RATE)])
 
 
 if __name__ == "__main__":

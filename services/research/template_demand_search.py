@@ -30,7 +30,12 @@ from typing import Any, Collection, Mapping, Sequence
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
-from services.registry.candidate_pool import market_survivorship_attested, missing_survivorship_attestations
+from services.registry.candidate_pool import (
+    GATE_MARKET_FUNDAMENTAL_DATASETS,
+    GATE_MARKET_FUNDAMENTAL_FIELDS,
+    market_survivorship_attested,
+    missing_survivorship_attestations,
+)
 from services.registry.strategy_artifact import validate_strategy_artifact
 from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
 from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
@@ -318,11 +323,6 @@ def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
 # Reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS)
 # plus the fundamental datasets attached below; no second hand-written dataset list. Add a dataset here
 # only together with the code in ``market_from_dataset`` that attaches it.
-GATE_MARKET_FUNDAMENTAL_FIELDS: dict[str, tuple[str, ...]] = {
-    "tw_monthly_revenue": ("revenue", "mom", "yoy"),
-    "tw_quarterly_statements": ("eps", "gross_margin", "operating_margin", "roe"),
-}
-GATE_MARKET_FUNDAMENTAL_DATASETS: frozenset[str] = frozenset(GATE_MARKET_FUNDAMENTAL_FIELDS)
 GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS | GATE_MARKET_FUNDAMENTAL_DATASETS
 
 
@@ -342,10 +342,44 @@ def unserved_gate_market_datasets(
     return tuple(sorted(ds for ds in missing if ds not in available))
 
 
+def _fundamental_universe(symbols: Collection[str], store_path: Path) -> dict[str, Any]:
+    """Project the source owner's listing once, before reading any filings.
+
+    The listing is a sibling of market_data_store. Only boundary names and
+    the successful listing day survive this call, never the exchange tables.
+    """
+    from services.source_ingestion.security_listing import (
+        HOSTED_STATE_FILENAME, ListingState, _taipei_today, bare_symbol,
+    )
+
+    ordered = sorted(symbols)
+    try:
+        state = ListingState.load(store_path.parent / HOSTED_STATE_FILENAME)
+        fresh = state.status(_taipei_today()) == "fresh"
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError) as exc:
+        _LOGGER.warning("Security listing unavailable for card fundamentals (%s)", type(exc).__name__)
+        fresh = False
+    if not fresh:
+        return {"listing_date": None, "filers": [], "non_filers": [], "unknown_symbols": ordered}
+
+    filers, non_filers, unknown = [], [], []
+    for symbol in ordered:
+        code = bare_symbol(symbol)
+        if code in state.ordinary_share_registry:
+            filers.append(symbol)
+        elif code in state.allowlist:
+            non_filers.append(symbol)
+        else:
+            unknown.append(symbol)
+    return {"listing_date": state.last_success_date, "filers": filers,
+            "non_filers": non_filers, "unknown_symbols": unknown}
+
+
 def _attach_market_fundamentals(
     symbols: dict[str, dict],
     ordered_sessions: list[str],
     store_path: Path,
+    filers: Collection[str],
 ) -> tuple[dict[str, Any], list[str]]:
     """Attach stored point-in-time monthly revenue & quarterly statements via the shared feed reader."""
     from services.registry.candidate_pool import _cutoff
@@ -364,7 +398,8 @@ def _attach_market_fundamentals(
 
     first_session = date.fromisoformat(ordered_sessions[0])
     in_sample_cutoff = _cutoff(first_session)
-    boundary_symbols = sorted(symbols)
+    boundary_symbols = sorted(filers)
+    eligible = set(filers)
     boundary_count = len(boundary_symbols)
     fundamentals_meta: dict[str, Any] = {}
     extra_source_refs: list[str] = []
@@ -411,7 +446,7 @@ def _attach_market_fundamentals(
                 rev = obs.get("value_revision")
                 if isinstance(rev, str) and rev.strip():
                     fallback_revisions.add(rev.strip())
-                if symbol not in symbols:
+                if symbol not in eligible or symbol not in symbols:
                     continue
                 val = obs.get("value")
                 if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
@@ -629,7 +664,7 @@ def gate_market_fundamental_coverage_gaps(
     *,
     dataset: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return coverage gaps for fundamental inputs where any boundary symbol lacks a pre-IS observation."""
+    """Return coverage gaps for fundamental inputs where any filer lacks a pre-IS observation."""
     from services.registry.candidate_pool import _cutoff
 
     requested_lags: dict[tuple[str, str], tuple[str, int | None]] = {}
@@ -677,6 +712,20 @@ def gate_market_fundamental_coverage_gaps(
             market_first_day = min(d for d in parsed_sessions if d is not None)
 
     boundary = sorted(record_symbols | set(market_by_sym))
+    if boundary:
+        universe = market.get("fundamental_universe") if isinstance(market, Mapping) else None
+        if not isinstance(universe, Mapping) or not universe.get("listing_date"):
+            return [{"dataset": "instrument_type", "reason": "needs_data:instrument_type:listing_unavailable"}]
+        # A subset or inconsistent inline market cannot silently shrink the records boundary.
+        groups = [universe.get(key) for key in ("filers", "non_filers", "unknown_symbols")]
+        if not all(isinstance(group, list) and all(isinstance(s, str) for s in group) for group in groups):
+            return [{"dataset": "instrument_type", "reason": "needs_data:instrument_type:listing_unavailable"}]
+        filers, non_filers, unclassified = map(set, groups)
+        unknown = [s for s in boundary if s in unclassified or (s in filers) == (s in non_filers)]
+        if unknown:
+            return [{"dataset": "instrument_type", "reason": f"needs_data:instrument_type:{symbol}"}
+                    for symbol in unknown]
+        boundary = [symbol for symbol in boundary if symbol in filers]
     boundary_count = len(boundary)
     records_ok = (not has_records) or (bool(record_symbols) and record_first_day is not None)
     market_ok = bool(market_by_sym) and (market_first_day is not None)
@@ -753,23 +802,26 @@ def format_fundamental_coverage_reason(gaps: Sequence[Mapping[str, Any]]) -> str
 
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
                         timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS,
-                        project_non_traded: bool = False) -> dict:
+                        project_non_traded: bool = False, classify_filers: bool = True) -> dict:
     """``candidate_pool_market.v1`` of the governed boundary, from the dataset's own stored bars only.
 
     The source owner attests the exact sessions carried by this payload once,
     before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
-    Template search opts into non-traded code projection; other shared callers
-    retain the full owner response by default.
+    Card markets classify the whole boundary once. Template search keeps
+    its original unclassified market and projects only non-traded codes.
     """
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("invalid_survivorship_read_timeout")
     symbols: dict[str, dict] = {}
     sessions: set[str] = set()
+    skipped_symbols: set[str] = set()
     for r in dataset.get("records") or []:
         close, available = r.get("close"), r.get("available_time")
         if not isinstance(available, str) or not isinstance(close, (int, float)) or isinstance(close, bool) \
                 or not math.isfinite(close) or close <= 0:
+            if classify_filers and (symbol := _canonical_boundary_symbol(r.get("instrument"))):
+                skipped_symbols.add(symbol)
             continue
         bar: dict[str, Any] = {"event_time": f"{r['date']}T13:30:00+08:00", "available_time": available, "close": close}
         for field in ("open", "high", "low", "volume", "traded_value"):
@@ -791,7 +843,9 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     attestation, measurement = _read_survivorship(
         store_path, ordered, timeout_seconds,
         symbols=sorted(symbols) if project_non_traded else None)
-    fundamentals_meta, extra_source_refs = _attach_market_fundamentals(symbols, ordered, store_path)
+    universe = _fundamental_universe(symbols.keys() | skipped_symbols, store_path) if classify_filers else None
+    fundamentals_meta, extra_source_refs = _attach_market_fundamentals(
+        symbols, ordered, store_path, universe["filers"] if universe is not None else symbols)
     source_refs = list(dataset["source_dataset_refs"])
     for ref in extra_source_refs:
         if ref not in source_refs:
@@ -800,6 +854,7 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
             "source_refs": source_refs, "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
             "fundamentals": fundamentals_meta,
+            **({"fundamental_universe": universe} if universe is not None else {}),
             "non_traded_sessions": _non_traded_sessions(attestation),
             "corporate_action_halts": _corporate_action_halts(
                 store_path, sorted(symbols), ordered),
@@ -1055,7 +1110,7 @@ class TemplateDemandSearch:
             # A market supplied by the dataset owner is retained. Otherwise read
             # its exact-window attestation once before any template or trial.
             gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
-                            or market_from_dataset(dataset, project_non_traded=True)}
+                            or market_from_dataset(dataset, project_non_traded=True, classify_filers=False)}
             market = gate_dataset["candidate_pool_market"]
             record["survivorship"] = {
                 "window": (market.get("survivorship_attestation") or {}).get("window"),

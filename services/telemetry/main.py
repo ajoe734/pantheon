@@ -949,10 +949,6 @@ def _build_retention_job() -> HeartbeatRetentionJob:
     )
 
 
-def _get_retention_job() -> HeartbeatRetentionJob | None:
-    return _retention_job
-
-
 def run_heartbeat_retention_once(*, now: Any = None, timeout: float = 60.0) -> dict[str, Any]:
     """Execute one bounded heartbeat retention pass on the background loop."""
     if _retention_job is None:
@@ -1314,12 +1310,28 @@ def runtime_summaries():
     return jsonify({"summaries": summaries, "count": len(summaries)}), 200
 
 
+_RUNTIME_SUMMARY_INCLUDES = frozenset({"pool_equity_history"})
+
+
 @app.route("/api/telemetry/runtime-summaries/<runtime_id>", methods=["GET"])
 @require_telemetry_authority(("service", "operator", "reviewer", "admin", "viewer"))
 def runtime_summary(runtime_id: str):
     """Return one telemetry-owned runtime status summary."""
     svc = _get_service()
-    summary = svc.get_runtime_summary(runtime_id, tenant_id=request_tenant_id())
+    includes = [v.strip() for raw in request.args.getlist("include") for v in raw.split(",") if v.strip()]
+    unknown = sorted(set(includes) - _RUNTIME_SUMMARY_INCLUDES)
+    if unknown:
+        return jsonify({
+            "error": {
+                "code": "UNKNOWN_INCLUDE",
+                "message": f"Unknown include value(s): {', '.join(unknown)}",
+            }
+        }), 400
+    if "pool_equity_history" in includes:
+        summary = svc.get_runtime_summary(
+            runtime_id, tenant_id=request_tenant_id(), include_pool_equity_history=True)
+    else:
+        summary = svc.get_runtime_summary(runtime_id, tenant_id=request_tenant_id())
     if summary is None:
         return jsonify({
             "error": {

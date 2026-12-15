@@ -207,7 +207,8 @@ def first_fill_session(fills: Optional[List[Dict[str, Any]]]) -> Optional[str]:
     return min(sessions) if sessions else None
 
 
-def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]] = None,
+                   history: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Daily equity rows. ``fills`` is the complete projected history, or None when refused.
 
     Without complete first-fill evidence (history refused, or no fills) the
@@ -224,9 +225,11 @@ def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]
         started_before_cutoff = False
     else:
         started_before_cutoff = first_session < LEDGER_CONTINUOUS_FROM
-    rows = [r for r in summary.get("pool_risk_snapshots") or [] if isinstance(r, dict) and isinstance(r.get("as_of"), str)]
+    raw_rows = history.get("pool_equity_history") if isinstance(history, dict) else None
+    raw_rows = raw_rows if isinstance(raw_rows, list) else []
+    rows = [r for r in raw_rows if isinstance(r, dict) and isinstance(r.get("as_of"), str)]
     rows.sort(key=lambda r: r["as_of"])
-    malformed = len(summary.get("pool_risk_snapshots") or []) - len(rows)
+    malformed = len(raw_rows) - len(rows)
     series: List[Dict[str, Any]] = []
     excluded = valued = unvalued = 0
     invalid = malformed
@@ -237,13 +240,12 @@ def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]
             continue
         equity = _num(row.get("equity"))
         initial = _num(row.get("initial_cash")) or initial_default
-        nulls = row.get("nulls") if isinstance(row.get("nulls"), dict) else {}
         point: Dict[str, Any] = {"session": session, "equity": equity, "pnl": None,
                                  "return_on_initial_cash": None, "null_reason": None}
         if equity is None:
             # A dated owner row without a valuation stays in the series: the
             # session exists, its derived values are null, the owner reason is kept.
-            point["null_reason"] = str(nulls.get("equity") or "equity_missing")
+            point["null_reason"] = "equity_missing"
             unvalued += 1
         elif not initial:
             point["null_reason"] = "initial_cash_missing"
@@ -260,9 +262,17 @@ def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]
     else:
         start = series[0]["session"] if series else None
         reason = "account started on or after 2026-12-03; every retained row is kept"
+    retained = history.get("pool_risk_snapshot_retained_days") if isinstance(history, dict) else None
+    retained = retained if isinstance(retained, int) and not isinstance(retained, bool) else None
+    # The owner keeps more days than were received: never present the series as the whole history.
+    incomplete = (None if retained is None else
+                  "equity_history_incomplete" if retained > len(raw_rows) else None)
+    if retained is None:
+        incomplete = "owner_retained_days_missing"
     return {"series": series, "series_start": start, "series_start_reason": reason,
             "excluded_row_count": excluded, "invalid_row_count": invalid,
-            "valued_row_count": valued, "unvalued_row_count": unvalued}
+            "valued_row_count": valued, "unvalued_row_count": unvalued,
+            "owner_retained_days": retained, "history_incomplete_reason": incomplete}
 
 
 def equity_unavailable_reason(equity: Optional[Dict[str, Any]]) -> Optional[str]:

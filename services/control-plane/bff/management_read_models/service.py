@@ -361,8 +361,13 @@ def _aggregate_group_surface(
     snapshot_at: Optional[str] = None,
     unavailable_message: Optional[str] = None,
     degraded_message: Optional[str] = None,
+    contributor_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     now = snapshot_at or _utc_now_rfc3339()
+    named = (
+        [(name, surf) for name, surf in zip(contributor_names, surfaces) if isinstance(surf, dict)]
+        if contributor_names is not None else None
+    )
     valid_surfaces = [s for s in surfaces if isinstance(s, dict)]
     if not valid_surfaces:
         return {
@@ -381,17 +386,63 @@ def _aggregate_group_surface(
             "snapshot_at": now,
         }
     if any(st in ("degraded", "unavailable") for st in statuses):
-        return {
+        degraded_surface: Dict[str, Any] = {
             "status": "degraded",
             "source": "bff_composed",
             "message": degraded_message or f"One or more contributing surfaces for {group_name} are degraded.",
             "snapshot_at": now,
         }
+        if named is not None:
+            degraded_surface["degraded_contributors"] = _degraded_contributors(named)
+        return degraded_surface
     return {
         "status": "ok",
         "source": "bff_composed",
         "snapshot_at": now,
     }
+
+
+REASON_NOT_REPORTED = "reason_not_reported"
+
+# Set only while the cockpit overview is built, so other callers' payloads stay byte-identical.
+_NAME_DEGRADED_CONTRIBUTORS: ContextVar[bool] = ContextVar("name_degraded_contributors", default=False)
+
+
+def _overview_contributor_names(names: Sequence[str]) -> Optional[Sequence[str]]:
+    return names if _NAME_DEGRADED_CONTRIBUTORS.get() else None
+
+
+def _leaf_contributor(name: str, surface: Dict[str, Any]) -> Dict[str, Any]:
+    reason = surface.get("reason")
+    return {
+        "surface": name,
+        "status": surface.get("status"),
+        "reason": reason if isinstance(reason, str) and reason.strip() else REASON_NOT_REPORTED,
+    }
+
+
+def _degraded_contributors(named: Sequence[Tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Name the lowest failing contributors; a nested aggregate hands over its own list instead of itself."""
+    out: List[Dict[str, Any]] = []
+    for name, surf in named:
+        if surf.get("status") not in ("degraded", "unavailable"):
+            continue
+        nested = surf.get("degraded_contributors")
+        for entry in nested if isinstance(nested, list) and nested else [_leaf_contributor(name, surf)]:
+            if isinstance(entry, dict) and entry not in out:  # one failing source shared by two aggregates is named once
+                out.append(dict(entry))
+    return out
+
+
+def _with_degraded_contributors(name: str, surface: Any) -> Any:
+    """A degraded overview surface that no aggregate named is its own contributor."""
+    if (
+        not isinstance(surface, dict)
+        or surface.get("status") != "degraded"
+        or surface.get("degraded_contributors")
+    ):
+        return surface
+    return {**surface, "degraded_contributors": [_leaf_contributor(name, surface)]}
 
 
 # ---------------------------------------------------------------------------
@@ -4497,7 +4548,10 @@ class ManagementService:
         # overall_status/headline/group_counts follow the returned group status (real
         # pending governance, active incidents, triggered kill switch included, per
         # BFF-COCKPIT-HEALTH-SEMANTICS-20261023); meta.surfaces stays availability-only.
-        overall_surface = _aggregate_group_surface("health_status", list(group_surfaces.values()), snapshot_at=snap)
+        overall_surface = _aggregate_group_surface(
+            "health_status", list(group_surfaces.values()), snapshot_at=snap,
+            contributor_names=_overview_contributor_names(list(group_surfaces)),
+        )
         group_reasons = {s.get("reason") for s in group_surfaces.values() if isinstance(s, dict) and s.get("reason")}
         if "read_timeout" in group_reasons:
             overall_surface["reason"] = "read_timeout"
@@ -5053,6 +5107,7 @@ class ManagementService:
             snapshot_at=snap,
             unavailable_message="Trading pulse baseline comparison unavailable.",
             degraded_message="Trading pulse baseline comparison is degraded because one or more paper/live drift reports are missing.",
+            contributor_names=_overview_contributor_names(("runtime_bindings", "paper_live_drift_reports")),
         )
         row_health_surface = _trading_pulse_row_health_surface(
             runtime_rows,
@@ -5071,6 +5126,10 @@ class ManagementService:
             snapshot_at=snap,
             unavailable_message="Trading pulse aggregate unavailable.",
             degraded_message="Trading pulse aggregate is available, but runtime, telemetry, monitoring, row health, or baseline coverage is degraded.",
+            contributor_names=_overview_contributor_names((
+                "runtime_bindings", "telemetry_summaries", "paper_runtime_monitoring_sessions",
+                "paper_live_drift_reports", "baseline_comparison", "trading_pulse_row_health",
+            )),
         )
 
         pnl_groups = _pulse_pnl_groups(runtime_rows)
@@ -6390,6 +6449,7 @@ class ManagementService:
 
         deadline_token = management_read_deadline.set(time.monotonic() + BUILD_DEADLINE_SECONDS)
         referenced_token = referenced_personas_only.set(True)
+        naming_token = _NAME_DEGRADED_CONTRIBUTORS.set(True)
         try:
             store = self._resolve_store()
             results: Dict[str, Dict[str, Any]] = {}
@@ -6460,6 +6520,7 @@ class ManagementService:
                 results.setdefault(name, failure(name, deadline_reason))
             return results
         finally:
+            _NAME_DEGRADED_CONTRIBUTORS.reset(naming_token)
             referenced_personas_only.reset(referenced_token)
             management_read_deadline.reset(deadline_token)
 
@@ -6725,6 +6786,9 @@ class ManagementService:
         today_surface = today_section.get("meta", {}).get("surfaces", {}).get("today", {"status": "ok", "source": "persona_cycle_owner"})
         attention_surface = attention_section.get("meta", {}).get("surfaces", {}).get("attention", {"status": "ok", "source": "bff_composed"})
 
+        cockpit_contributor_names = [
+            "operator_home", "health_status", "alerts", "human_inbox", "trading_pulse", "management_anomalies",
+        ]
         cockpit_contributors = [
             operator_home.get("meta", {}).get("surfaces", {}).get("operator_home", {"status": "ok"}),
             runtime_health.get("meta", {}).get("surfaces", {}).get("health_status", {"status": "ok"}),
@@ -6733,9 +6797,14 @@ class ManagementService:
             tp_surface,
             anomalies_payload.get("meta", {}).get("surfaces", {}).get("management_anomalies", {"status": "ok"}),
         ]
-        cockpit_surface = _aggregate_group_surface("management_cockpit", [
-            surface for surface in cockpit_contributors if surface.get("status") != "not_requested"
-        ], snapshot_at=snap)
+        requested_contributors = [
+            (name, surface) for name, surface in zip(cockpit_contributor_names, cockpit_contributors)
+            if surface.get("status") != "not_requested"
+        ]
+        cockpit_surface = _aggregate_group_surface(
+            "management_cockpit", [surface for _, surface in requested_contributors], snapshot_at=snap,
+            contributor_names=[name for name, _ in requested_contributors] if view == "overview" else None,
+        )
 
         tp_data = trading_pulse.get("data") if isinstance(trading_pulse.get("data"), dict) else trading_pulse
 
@@ -6793,6 +6862,11 @@ class ManagementService:
             payload["data"]["attention"] = {
                 key: value for key, value in attention_section.items() if key not in {"active_items", "stale_items"}
             }
+            overview_surfaces = payload["meta"]["surfaces"]
+            for surface_name in (
+                "management_cockpit", "runtime_health", "trading_pulse", "management_trading_pulse", "today", "attention",
+            ):
+                overview_surfaces[surface_name] = _with_degraded_contributors(surface_name, overview_surfaces[surface_name])
             capital = section("capital_snapshot", "capital_snapshot")
             surface = capital["meta"]["surfaces"]["capital_snapshot"]
             payload["meta"]["surfaces"]["capital_snapshot"] = surface

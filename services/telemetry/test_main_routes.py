@@ -909,6 +909,28 @@ class TestMainRoutes(unittest.TestCase):
         self.assertEqual(list_resp.status_code, 200)
         self.assertGreaterEqual(list_resp.get_json()["count"], 1)
 
+    def test_runtime_summary_include_pool_equity_history_and_unknown_include(self):
+        base = "/api/telemetry/runtime-summaries/lean-worker-1"
+        default = self.client.get(base)
+        self.assertEqual(default.status_code, 200)
+        self.assertNotIn("pool_equity_history", default.get_json())
+        # unknown include value (alone or beside a known one) is a typed 400
+        for query in ("?include=nope", "?include=pool_equity_history,nope"):
+            bad = self.client.get(base + query)
+            self.assertEqual(bad.status_code, 400)
+            self.assertEqual(bad.get_json()["error"]["code"], "UNKNOWN_INCLUDE")
+        # the known include leaves every other field as the default response has it
+        ok = self.client.get(base + "?include=pool_equity_history")
+        self.assertEqual(ok.status_code, 200)
+        body = ok.get_json()
+        history = body.pop("pool_equity_history", None)
+        self.assertEqual(body, default.get_json())
+        self.assertTrue(history is None or isinstance(history, list))
+        # the list response takes no include and is unchanged
+        listed = self.client.get("/api/telemetry/runtime-summaries?include=pool_equity_history")
+        self.assertEqual(listed.status_code, 200)
+        self.assertTrue(all("pool_equity_history" not in item for item in listed.get_json()["summaries"]))
+
     def test_runtime_heartbeat_endpoint_accepts_payload_and_status_query(self):
         heartbeat = {
             "runtime_id": "lean-worker-1",

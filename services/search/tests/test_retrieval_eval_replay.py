@@ -21,7 +21,8 @@ import pytest
 from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, JsonlEvidenceRepository
 from services.knowledge.evidence.models import KnowledgeObject
 from services.search.evaluation import replay_rankings, run_retrieval_eval as runner
-from services.search.filters import SearchAccessContext
+from services.search.evaluation.replay_context import build_replay_context
+from services.search.filters import SearchAccessContext, SearchRequest
 from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
 from services.source_ingestion.connectors import SourceRecord
 
@@ -87,15 +88,16 @@ def _sign(row, entry):
     return {**entry, "signature": replay_rankings.sign_context(KEY, row["query_text"], entry)}
 
 
-def _context(row, **extra):
-    return _sign(row, {
-        "request_id": row["request_id"], "tenant_id": row["tenant_id"], "persona_id": row["persona_id"],
-        "workspace_id": row["workspace_id"], "role_refs": ["researcher"], "environment": "paper",
-        "access_scopes": ["research"], "license_scopes": ["internal", "open"],
-        "sensitivity_scopes": ["public", "internal"], "capital_pool_scopes": [], "entitlements": [],
-        "purpose": "research", "require_citations": True, "as_of": None, "filters": {},
-        "keyword_terms": [], **extra,
-    })
+def _context(row, *, access_scopes=("research",), as_of=None, keyword_terms=()):
+    context = SearchAccessContext(
+        tenant_id=row["tenant_id"], persona_id=row["persona_id"], workspace_id=row["workspace_id"],
+        access_scopes=access_scopes, as_of=as_of,
+    )
+    request = SearchRequest(
+        query=row["query_text"], request_id=row["request_id"], retrieval_mode=row["retrieval_mode"],
+        persona_id=context.persona_id, workspace_id=context.workspace_id, keyword_terms=keyword_terms,
+    )
+    return build_replay_context(request, context, signing_key=KEY, query_text=row["query_text"])
 
 
 class _Index:
@@ -452,18 +454,27 @@ def test_pg_replay_session_refuses_writes(pg_corpus):
 
 
 def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path):
-    context = SearchAccessContext(tenant_id=pg_corpus.tenant, persona_id="owner", workspace_id="w1")
+    context = SearchAccessContext(
+        tenant_id=pg_corpus.tenant, persona_id="owner", workspace_id="w1", access_scopes=("research",),
+    )
+    entries = {}
     hit = SimpleNamespace(id="ko-long", metadata={}, evidence_item_id="evi-long")
     for i, query in enumerate(QUERIES):
+        request = SearchRequest(
+            request_id=f"r-{i}", query=query, retrieval_mode="hybrid",
+            persona_id=context.persona_id, workspace_id=context.workspace_id,
+        )
+        entry = build_replay_context(request, context, signing_key=KEY, query_text=query)
         query_log_id = pg_corpus.backend.record_query(
-            context=context, request_id=f"r-{i}", query=query, retrieval_mode="hybrid", hits=[hit],
+            context=context, request_id=request.request_id, query=query, retrieval_mode=request.retrieval_mode, hits=[hit],
             latency_ms=3.0)
+        entries[query_log_id] = entry
         pg_corpus.backend.record_label(
             tenant_id=pg_corpus.tenant, query_log_id=query_log_id, source_event_id="evi-long",
             labelled_by="reviewer", persona_id="owner")
     logged = pg_corpus.backend.list_query_log(context)
     contexts = tmp_path / "contexts.json"
-    contexts.write_text(json.dumps({str(r["query_log_id"]): _context(r) for r in logged}), encoding="utf-8")
+    contexts.write_text(json.dumps(entries), encoding="utf-8")
     report_path = tmp_path / "report.json"
     assert runner.main([
         "--dsn", pg_corpus.dsn, "--tenant", pg_corpus.tenant, "--persona", "owner",
