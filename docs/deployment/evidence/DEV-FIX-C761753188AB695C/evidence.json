@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-C761753188AB695C",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "root_cause_class": "RC4 WP4.3",
+  "source_base": "b0a29cd80425c6b79b6fb8a7c02dd61fa9c7db0a",
+  "reference": "5edf2a9953dae734fb49f9f3f5b4fdce903d0b17",
+  "tested_source_blobs": {
+    ".orchestrator/rewrite/dev_plan.py": "2b23ee007c7e363af2e06bcaaf91e084d6b19327",
+    ".orchestrator/rewrite/test_dev_plan.py": "033bd1ec76903873ade707f05ced8a81ec0109dd"
+  },
+  "reproduction": {
+    "test": "test_settled_return_scope_revision",
+    "setup": "An isolated V2 TaskStore contains a generation 2 materialized review return. The original owner records a blocker through command_blocker with no active runtime lease. apply_dev_plan adds only services/telemetry/test_pool_risk_snapshot.py under both locks, a snapshot transaction and a buffered activity log.",
+    "before": "ValueError: reserved authority or delivery binding: review_requeue_intent",
+    "before_exit_code": 1,
+    "after": "The native validator accepts the settled blocked row. The plan advances generation to 3, keeping the entire original intent, owner, reviewer, wait, acceptance and blocker. Stale digest replay fails."
+  },
+  "verification": {
+    "adapter_setup": "adapter=$(mktemp -d) && cp \"$HOME/.local/share/development-supervisor/active/\"{board,plan,continuation,recheck}.py \"$adapter/\"",
+    "command": "AI_NAME=Codex2 DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py scripts/test_ai_status.py::DependencyContractBatchTests .orchestrator/test_supervisor.py::ReviewRequeueBatchTests .orchestrator/test_supervisor.py::DurableQueueContractTests::test_review_requeue_outbox_materializes_exactly_once_across_restart .orchestrator/rewrite/test_task_machine.py",
+    "exit_code": 0,
+    "passed": 285,
+    "subtests_passed": 126,
+    "skipped": 0,
+    "coverage": [
+      "Includes test_settled_materialized_review_requeue_allows_held_dependency_revision. Existing actor, bridge, project, transaction and delivery checks remain in force.",
+      "Pending, malformed, wrong generation or identity, non-blocked, manual hold, binding, recovery, unsettled handoff, active or borrowed workspace, worker, queue, reservation and unordered writer cases fail without state or log writes.",
+      "test_settled_return_dispatch_after_resume uses native owner preflight and command_reopen after the committed edit. Only reopen issues a fresh generation 3 intent. V2 journal replay retains the revision with the original materialized intent. Direct done is rejected. The real planner, reservation and reconciliation produce one queue event for the owner with the added test. After simulated completion, three further planner passes emit zero events. The isolated test drains the activity outbox in process and does not launch workers.",
+      "test_external_board_settled_return_scope commits the single file addition through board.commit without resume. The blocker stays open and stale outer revision replay fails."
+    ]
+  },
+  "external_adapter": {
+    "version": "18c567678cea",
+    "sha256": {
+      "board.py": "fa573c91724279cc1b4462cc0adadc32ba5fd84503d8b0c4ba42126ffb4ff0a9",
+      "plan.py": "a1691465dd9e09ea2b87596a47ccce7890a8ac1b367bbbfe7518704271aa819a",
+      "continuation.py": "0887a516c9151f50c6459eef5c3ec21b9d36021cfcd7c9c7c89e90459a5db23b",
+      "recheck.py": "ddf4616b426d951b09a0c609beb88705b879dd60da80d82a95c631e2c14d3a59"
+    },
+    "combined_resume_probe": {
+      "reproduce": "Use the same fresh blocked_return fixture, copied adapter, cfg, expected and plan as test_external_board_settled_return_scope. Before the first board.commit, import digest from plan and add the following fields.",
+      "variation": "plan.update(resume=True, cleared={'1-' + digest(before['blockers'][0])[:12]: 'Added ' + MISSING_TEST})",
+      "error": "ValueError: retain explicit holds, admission and delivery history",
+      "trace": "board.py commit:426 → transaction:330 → apply:321 → apply:377 → plan.py prepare:434 → check_dev_resume:293 (review_requeue_intent at line 296) → require:14",
+      "result": "Reproduced with an unmodified external adapter copy before the native editor runs. Journal, head, projection, activity and runtime bytes unchanged. The expected rejection and the separate scope-only control both passed in an isolated two-test batch."
+    }
+  },
+  "residual_findings": [
+    "RC4 WP4.3 shared development-supervisor rejects combined correction and resume for any truthy review_requeue_intent. Keep the independent native validation and use the existing authorized reopen lifecycle after the scope edit. A status-only transition leaves the old intent on a newer generation. The planner proposed one event but task_execution_dispatch_candidate rejected it during reservation and the queue remained empty. No external adapter or supervisor changes in this task."
+  ],
+  "original_case": {
+    "task_id": "BFF-STRATEGY-PAPER-RESULTS-20261215",
+    "pr": 8954,
+    "observed_head": "51f63acfa8a6b1461602b3c264634d3049e55d2e",
+    "missing_artifact": "services/telemetry/test_pool_risk_snapshot.py",
+    "handoff": "After integration and separate verification of native runtime promotion, the coordinator should reread the blocked original and current head, admit the missing path through the normal plan transaction and use authorized native reopen. Original owner Claude2 retains handoff of the current candidate to Codex for independent review. Original delivery and external acceptance stay on that task. Read-only observation only."
+  },
+  "runtime_budget": "On demand. No new writer, timer, store or hosted writes. Each successful revision uses the existing buffered audit event capped at 1 MiB before envelope, up to N MiB for N daily revisions plus existing journal deltas. Existing activity rotation at 5 MiB retains 1000 lines. Existing journal retention applies. Test state uses temporary directories.",
+  "delivery_boundary": "Source verification only. Claude review, CI, supervisor integration, native runtime promotion and original task recovery require their own evidence. No live service, policy, original task or candidate modified."
+}
