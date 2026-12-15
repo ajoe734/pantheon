@@ -1688,6 +1688,14 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     ("非US股票", {}, ("", "market_ambiguous")),
     ("台股與china曝險", {}, ("", "market_ambiguous")),
     ("let us trade", {}, ("", "universe_unrecognized")),
+    # dataset names are not market claims; bare us / USA mixed with another market is never attributed
+    ("tw_tdcc_holders", {}, ("", "universe_unrecognized")),
+    ("tw_tdcc_holders", {"market": "TW"}, ("TW", "")),
+    ("TW / us", {}, ("", "market_ambiguous")),
+    ("TW and USA equities", {}, ("", "market_ambiguous")),
+    ("tw_tdcc_holders and us_equity", {}, ("", "market_ambiguous")),
+    ("TW stocks", {"market": "TW"}, ("TW", "")),
+    ("CRYPTO_SPOT", {}, ("CRYPTO", "")),
 ])
 def test_attribute_market(universe, metadata, expected):
     assert hc.attribute_market({"universe": universe}, metadata) == expected

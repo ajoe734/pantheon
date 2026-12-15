@@ -470,8 +470,13 @@ def test_compiler_need_reaches_persona_open_demand_for_the_same_tenant_and_marke
     assert result["act"]["receipts"][0]["reasons"] == ["data_needs_excluded:universe_unrecognized"]
 
 
-@pytest.mark.parametrize("universe", ["台股與US股票", "TW and CRYPTO_SPOT", "TW and US equities", "台股與美股"])
-def test_mixed_market_card_never_reaches_a_tw_persona_open_demand(tmp_path, monkeypatch, universe):
+@pytest.mark.parametrize("universe,reason", [
+    ("台股與US股票", "market_ambiguous"), ("TW and CRYPTO_SPOT", "market_ambiguous"),
+    ("TW and US equities", "market_ambiguous"), ("台股與美股", "market_ambiguous"),
+    ("TW and USA equities", "market_ambiguous"), ("TW / us", "market_ambiguous"),
+    ("tw_tdcc_holders", "universe_unrecognized"),
+])
+def test_mixed_market_card_never_reaches_a_tw_persona_open_demand(tmp_path, monkeypatch, universe, reason):
     from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, PoolAutonomyCycle
     from services.persona.test_pool_autonomy_cycle import LOW, PERSONA, Ports, member, observe, pool
     from services.source_ingestion.discovery_summary import read_discovery_summary
@@ -504,4 +509,4 @@ def test_mixed_market_card_never_reaches_a_tw_persona_open_demand(tmp_path, monk
     result = PoolAutonomyCycle(Wired(), now=lambda: "2026-12-15T00:00:00Z").run(persona, observe(pool(), LOW), "pk1")
     assert result["status"] == "completed", result
     assert all("mixed_data" not in (body.get("missing_datasets") or []) for body in sent)
-    assert "data_needs_excluded:market_ambiguous" in result["act"]["receipts"][0]["reasons"]
+    assert f"data_needs_excluded:{reason}" in result["act"]["receipts"][0]["reasons"]

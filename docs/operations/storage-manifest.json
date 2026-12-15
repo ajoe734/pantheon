@@ -7002,9 +7002,9 @@
     "contains": "DEMAND_TTL",
     "file": "services/research/research_demand.py"
    },
-   "cadence": "once per demand open; at most one open demand per (tenant, persona, short_measure) and a new one only after it is satisfied or expires (DEMAND_TTL 30 days)",
-   "cap": "evidence_ref data_need list: at most 20 datasets per market x 3 markets x 80 characters = 4,870 B worst case per demand; at most about 4.9 KB per persona per 30 days",
-   "cleanup": "none verified: the #data_need= list stays in the closed demand row (rows are never deleted) because research_demand.py is outside this task's artifact contract; bounded by the cap above per persona per 30 days; a retention sweep by the research owner remains open follow-up",
+   "cadence": "once per demand open; the de-dup only covers a demand still open for the same (tenant, persona, short_measure), so the 30-day DEMAND_TTL is not a write interval: a demand satisfied the next day lets the next daily persona cycle open another; at most one open_demand per persona per cycle, so at most one write per persona per day",
+   "cap": "evidence_ref data_need list: at most 20 datasets per market x 3 markets x 80 characters = 4,870 B worst case per demand; daily budget 4,870 B per persona, 14,610 B (about 14.6 KB) for 3 enrolled personas; cumulative worst case about 14.6 KB/day, about 5.3 MB per year for 3 personas; there is NO total cap (measured locally: two daily cycles, one persona, 4,870 B + 4,870 B = 9,740 B)",
+   "cleanup": "none: the #data_need= list stays in every closed demand row (rows are never deleted) because research_demand.py belongs to the research owner and is outside this task's artifact contract; growth is unbounded in total (linear in days), so a retention sweep by the research owner remains an open Research follow-up and this task does not edit that owner file",
    "name": "research_demands.json evidence_ref data_need list (compiler-added datasets)",
    "owner": "research",
    "register_class": "RC2",
