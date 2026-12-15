@@ -978,12 +978,14 @@ def rewrite_row(records, did, *, plan=None, decided=None):
 
 @pytest.mark.parametrize("edit", [
     {"plan": {"target_day": "2026-12-03"}},
+    {"plan": {"target_day": "20261202"}},  # same date, but settle() matches no bar to it
+    {"plan": {"target_day": "2026-W49-3"}},
     {"plan": {"decision_time": "2026-12-03T03:00:00Z"}},  # after any release
     {"plan": {"decision_time": "2026-12-01T06:00:00Z"}},  # not the signal clock
     {"decided": "2026-12-02T08:00:00Z"},  # after the target open
     {"decided": "2026-11-30T07:00:00Z"},  # before the source took effect
     {"plan": {"execution_target_bar_start": "2026-12-02T00:59:00Z"}},  # not the session open
-], ids=["target-day", "late-plan-clock", "plan-clock", "after-open", "before-source", "open"])
+], ids=["target-day", "compact-day", "week-day", "late-plan-clock", "plan-clock", "after-open", "before-source", "open"])
 @pytest.mark.parametrize("shape", SETTLED_SHAPES)
 def test_every_settled_shape_checks_target_day_and_decision_clock(edit, shape):
     bindings, stores, records, did, other = settled_rows(shape)
@@ -1016,3 +1018,69 @@ def test_real_current_writer_row_cannot_contradict_its_decision(edit, replacemen
     assert run(bindings, stores)["exit_code"] == 0
     rewrite_row(records, did, **edit)
     assert_one_row_rejected(bindings, stores, did, other)
+
+
+def resumed_sample(writer):
+    """A passing row beside one that fails as paused_enqueued, and the resume clock."""
+    if writer == "released":
+        bindings, stores, records, did, destination = cut_over_world()
+        other = add_current_sample(stores, records, did, bindings, destination)
+        resumed = RESUMED
+    else:
+        bindings, stores, records, did = current_world(writer == "replacement")
+        other = add_sample(stores, records, did, bindings[0]["binding_id"], "-current")
+        resumed = NOW
+    return bindings, stores, records, did, other, resumed
+
+
+@pytest.mark.parametrize("copies", ["signal", "pending", "all"])
+@pytest.mark.parametrize("writer", ["released", "replacement", "standalone"])
+def test_signal_clock_alone_cannot_drop_a_row_as_post_resume(writer, copies):
+    bindings, stores, records, did, other, resumed = resumed_sample(writer)
+    if writer != "released":
+        records[did + "#intraday-enqueued"]["released_at"] = "2026-12-03T01:59:59Z"
+        assert run(bindings, stores)["failures"] == ["paused_enqueued:" + did]
+    if copies == "all":
+        rewrite_row(records, did, decided=resumed)
+    else:
+        record = records[did + "#intraday-pending"] = deepcopy(records[did + "#intraday-pending"])
+        record["decision_out"]["timestamp"] = resumed
+        if copies == "pending":
+            record["plan"]["decision_time"] = resumed
+    assert_one_row_rejected(bindings, stores, did, other)
+
+
+@pytest.mark.parametrize("resumed", ["2026-12-01T06:59:59.999999Z", "2026-12-01T07:00:00Z"])
+@pytest.mark.parametrize("settled", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_consistent_post_resume_trade_is_still_excluded(replacement, settled, resumed):
+    bindings, stores, records, did = current_world(replacement)
+    bindings[-1]["metadata"]["operator_pause_window"].update(
+        paused_at="2026-12-01T00:00:00Z", resumed_at=resumed)
+    if not settled:
+        del records[did + "#intraday-settlement"], records[did + "#intraday-enqueued"]
+    assert run(bindings, stores) == {"exit_code": 77, "decisions": [], "failures": [],
+                                     "waiting": [], "legacy": []}
+
+
+@pytest.mark.parametrize("record,path,value", [
+    ("#intraday-pending", ("plan", "target_day"), "20261202"),
+    ("#intraday-pending", ("plan", "target_day"), "2026-12-03"),
+    ("#intraday-pending", ("plan", "execution_target_bar_start"), "2026-12-02T00:59:00Z"),
+    ("#intraday-pending", ("plan", "decision_time"), "2026-12-01T06:00:00Z"),
+    ("#intraday-settlement", ("decision_out", "timestamp"), "2026-12-01T06:00:00Z"),
+    ("#intraday-settlement", ("plan", "decision_time"), "2026-12-01T06:00:00Z"),
+    ("#intraday-settlement", ("target_day",), "2026-12-03"),
+    ("#intraday-settlement", ("fill", "price_observed_at"), "2026-12-02T05:29:59.999999Z"),
+])
+def test_post_resume_exclusion_needs_compatible_clocks(record, path, value):
+    bindings, stores, records, did = current_world(True)
+    bindings[-1]["metadata"]["operator_pause_window"].update(
+        paused_at="2026-12-01T00:00:00Z", resumed_at="2026-12-01T07:00:00Z")
+    target = records[did + record] = deepcopy(records[did + record])
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    report = run(bindings, stores)
+    assert report["exit_code"] == 1
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]

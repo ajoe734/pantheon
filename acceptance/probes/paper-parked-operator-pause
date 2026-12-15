@@ -14,7 +14,8 @@ Check release and expiry against half-open operator and market pauses on the
 binding in effect at the event. Bar availability never dates a queue admission.
 Scope rules: (1) on an operator-window chain (when not a paused successor),
 decisions whose decision_out timestamp is at or after the window's resumed_at
-are ordinary post-resume trading and are skipped; (2) a superseded_by_publication
+are ordinary post-resume trading and are skipped once the signal clock agrees
+with its plan, target open and any settlement; (2) a superseded_by_publication
 expiry without target_open_before_retirement goes in the separate legacy list
 only when its source and immediate cutover prove a pre-R2 event;
 (3) a settled row whose enqueue marker has the pre-dbe3117e1 three-field shape
@@ -269,25 +270,39 @@ def _require_source_ownership(binding, out):
         raise ValueError("contradictory artifact or environment")
 
 
+def _require_decision_clock(pending, target):
+    """The plan names one session's open and the signal was decided no later than it."""
+    plan = pending["plan"]
+    day = plan["target_day"]
+    # settle() matches bars by this exact text, so another spelling of the date never fills.
+    if day != target.astimezone(TAIPEI_TZ).date().isoformat():
+        raise ValueError("inconsistent target day")
+    opened, closed = session_bounds(date.fromisoformat(day))
+    decided = parse_ts(pending["decision_out"]["timestamp"])
+    if target != opened or parse_ts(plan["decision_time"]) != decided or not decided <= target:
+        raise ValueError("inconsistent decision clock")
+    return decided, closed
+
+
+def _require_fill_after_close(settled, closed):
+    """The writer only fills from a bar reconciled after the target session closed."""
+    if parse_ts(settled["fill"]["price_observed_at"]) < closed:
+        raise ValueError("price observed before the session closed")
+
+
 def _require_original_decision(binding, did, pending, settled, target):
     """Both settled paths: this source's indexed decision, admitted before its target open."""
-    out, plan = pending["decision_out"], pending["plan"]
+    out = pending["decision_out"]
     _require_source_ownership(binding, out)
     for part, required in ((pending, True), (out, True), (out["metadata"], False)):
         for key, value in (("decision_id", did), ("binding_id", binding["binding_id"])):
             if (required or key in part) and part.get(key) != value:
                 raise ValueError("decision identity not proven")
-    day = plan["target_day"]
-    opened, closed = session_bounds(date.fromisoformat(day))
-    if settled.get("target_day", day) != day or target != opened:
-        raise ValueError("inconsistent target day")
-    decided = parse_ts(out["timestamp"])
-    if (parse_ts(plan["decision_time"]) != decided or not decided <= target
+    decided, closed = _require_decision_clock(pending, target)
+    if (settled.get("target_day", pending["plan"]["target_day"]) != pending["plan"]["target_day"]
             or (binding.get("effective_at") and parse_ts(binding["effective_at"]) > decided)):
         raise ValueError("inconsistent decision clock")
-    # The writer only fills from a bar reconciled after the target session closed.
-    if parse_ts(settled["fill"]["price_observed_at"]) < closed:
-        raise ValueError("price observed before the session closed")
+    _require_fill_after_close(settled, closed)
 
 
 def _judge_pre_r2_release(binding, by_id, pending, settled, marker, target, intervals, now):
@@ -390,14 +405,21 @@ def check(bindings, store_for, *, now):
                 pending = store.get_decision_record(did + "#intraday-pending")
                 if pending is None:
                     continue
-                decision_out = pending.get("decision_out") or {}
-                decided_at = decision_out.get("timestamp")
-                if (operator_window and window.get("resumed_at") and not paused_successor
-                        and decided_at and parse_ts(decided_at) >= parse_ts(window["resumed_at"])):
-                    continue
+                decided_at = (pending.get("decision_out") or {}).get("timestamp")
                 settled = store.get_decision_record(did + "#intraday-settlement")
                 if settled is not None:
                     _require_same_decision(pending, settled)
+                if (operator_window and window.get("resumed_at") and not paused_successor
+                        and decided_at and parse_ts(decided_at) >= parse_ts(window["resumed_at"])):
+                    # Ordinary trading leaves the sample only when its own clocks agree.
+                    _, closed = _require_decision_clock(
+                        pending, parse_ts(pending["plan"]["execution_target_bar_start"]))
+                    if settled is not None:
+                        if settled.get("target_day", pending["plan"]["target_day"]) != pending["plan"]["target_day"]:
+                            raise ValueError("inconsistent target day")
+                        if settled.get("status") == "settled":
+                            _require_fill_after_close(settled, closed)
+                    continue
                 marker = store.get_decision_record(did + "#intraday-enqueued")
                 target = parse_ts(pending["plan"]["execution_target_bar_start"])
                 pre = not retired or target < parse_ts(binding["retired_at"])

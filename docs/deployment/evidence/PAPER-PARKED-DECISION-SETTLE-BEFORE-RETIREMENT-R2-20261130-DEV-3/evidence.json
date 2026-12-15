@@ -32,7 +32,8 @@
     "settlement_consistency": "Every settlement record must repeat the pending record except status and fill. A fill must also carry the signal's symbol, the delayed_simulated mode and is_live_fill_evidence false; its direction must equal the signal's unless an expression closing leg (reason_code close_leg) rewrote it. For a closing leg the original direction is only checked between pending and settlement. A settled row must have a fill, and any fill must have exactly the writer's six keys, a finite positive numeric price and a null execution_latency_claim.",
     "marker_checks": "Both marker shapes need a non-negative integer enqueued and a dict or null decision_origin. A recorded origin must match the source binding's artifact_id and artifact_version and the frozen decision's artifact_checksum. A self-release origin must carry retired_at null, because only an active source releases to itself.",
     "row_boundary": "One handler around each decision reports invalid_outcome_evidence for an unreadable record and keeps the other rows. Index and binding read failures remain fatal.",
-    "hop_checks": "Old-marker and current settled receipts share the per-hop check in _destination_at. Each hop's child must be the parent's only forward publication naming that parent, carry no rollback_parent and match the source's tenant, persona, runtime and pool in both the record and its metadata (the producer's _retirement_scope). No intermediate binding may retire before it took effect or before the previous cutover. A contradiction fails only the rows that cross that hop. Expiry rows are unchanged."
+    "hop_checks": "Old-marker and current settled receipts share the per-hop check in _destination_at. Each hop's child must be the parent's only forward publication naming that parent, carry no rollback_parent and match the source's tenant, persona, runtime and pool in both the record and its metadata (the producer's _retirement_scope). No intermediate binding may retire before it took effect or before the previous cutover. A contradiction fails only the rows that cross that hop. Expiry rows are unchanged.",
+    "post_resume_exclusion": "A row leaves the sample as ordinary post-resume trading only after plan.target_day is the Taipei date of its target start in the writer's YYYY-MM-DD form, the target start is that session's open, plan.decision_time equals the signal timestamp and is not after the open, any settlement repeats the pending record and target day, and a settled fill was observed no earlier than that session's close. A contradiction fails that row as invalid_outcome_evidence and keeps the others. The excluded path does not read the enqueue marker or the day index, so a row rewritten consistently across pending and settlement, including its target and fill clocks, is still read as post-resume."
   },
   "tests": {
     "file": "services/execution/lean_runtime/test_parked_pause_legacy_release.py",
@@ -74,20 +75,24 @@
       "current receipt lifetime contradiction on an intermediate hop",
       "fill price missing, negative, zero, boolean, null, text or non-finite; latency claim or key set differing; settled without fill",
       "target day, target open and decision clock contradictions on old, current, markerless and mixed rows, including unmodified current-writer rows",
-      "price observed 1us before the session close, with the at-close control"
+      "price observed 1us before the session close, with the at-close control",
+      "compact and ISO-week spellings of the target day on old, current, markerless and mixed rows",
+      "signal clock moved to the resume, in the signal only, in pending only and in every copy, on old-shape and real current-writer rows",
+      "genuine post-resume trades still excluded, settled and unsettled, at and after the resume",
+      "post-resume exclusion refused on contradictory plan, settlement or fill clocks"
     ]
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_legacy_release.py",
       "exit_code": 0,
-      "passed": 446
+      "passed": 481
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q test_parked_pause_legacy_release.py test_parked_pause_history_probe.py test_paper_parked_operator_pause.py",
       "exit_code": 0,
-      "passed": 540,
-      "note": "446 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
+      "passed": 575,
+      "note": "481 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
@@ -200,5 +205,14 @@
       "target day, decision clock and source validity were checked only for old markers, so contradictory current rows passed"
     ],
     "resolution": "Both settled shapes now share these checks. The new suite against the reviewed probe: 94 failed, 352 passed."
+  },
+  "review_round_9": {
+    "reviewed_head": "d232c1947d334c8c1292d6f69e1fb8309b50bfba",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "a row was dropped from the sample on pending.decision_out.timestamp alone, before plan or settlement comparison",
+      "date.fromisoformat accepted compact and ISO-week target days that settle() never matches, so old rows were listed legacy"
+    ],
+    "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 27 failed, 454 passed."
   }
 }
