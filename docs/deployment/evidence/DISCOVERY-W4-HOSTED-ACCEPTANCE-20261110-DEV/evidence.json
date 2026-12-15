@@ -1,0 +1,57 @@
+{
+  "task": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV",
+  "development_for": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110",
+  "root_cause_class": "RC2",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "dev_base": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+  "source_commit": "274c851bdf34a50b6d0edfab8e271b45e183c050",
+  "scope": "僅開發離線唯讀核對工具和隔離測試。原卡保留自然收證、候選及 hosted 驗收。未操作 hosted、執行 E2E、觸發演化或變更 W3 與產品服務。",
+  "entrypoint": {
+    "command": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant \"$TENANT\" --persona \"$PERSONA\" --child \"$CHILD_DIR\" --retirement \"$RETIRE_DIR\" --pool-writer \"$AUTOMATIC_PERSONA_WRITER_ID\"",
+    "where": "在已依 AI_COLLABORATION_GUIDE.md 建置的工作樹根目錄執行。原卡在自然收證後、寫入 W4 驗收結論前執行。使用原收證線已獲授權的完整 owner 回應，不攜帶憑證。目錄名稱只是本機檔案對應，不是新服務契約。",
+    "scope": "每個目錄放一個決策的原始 JSON 和對應 JSONL 行。同次核對指定同一租戶及 persona，兩個見證可以屬於不同策略、日期及 pool 版本。可省略其中一個目錄，該項保留 pending。移除寫入者的非機密身分須由部署設定獨立確認，不能從移除紀錄反填。",
+    "output": "stdout JSON 的 child_oos 和 retirement 各自回報 passed 或 pending。只有兩項證據都成立時退出 0，任何待驗退出 1。結果只描述輸入的收據。原卡仍需確認來源、完整性、自動排程及 hosted release 身分。",
+    "existing_tools": "acceptance/discovery_pipeline_day.py 核對發現管線，persona_pool_refill_day.py 核對補池，test_mgmt_evolution_pages_readable.py 核對管理頁。三者均未驗證本卡兩個見證。"
+  },
+  "inputs_per_directory": {
+    "decision.json": "Evolution GET /api/evolution/proposals/{decision_id} 的完整 DecisionResponse，包含 review_chain 的原始 note。使用 pool_evolution_proposed 的 decision_id。",
+    "events.jsonl": "依原順序擷取 AUTO_CONSUMER_EVIDENCE_PATH 同一決策的 pool_evolution_proposed、auto_gate_approved 各一行。退休另取該決策在核准後第一筆 pool_member_removed，至此截取，保留行末換行。按 proposal.decision_id 或事件 decision_id 選取，不可跳過首筆改取後續成功行。若另附重試行，每行都須已移除、時間不倒退且核對同一決策、成員及 v+1 發布，混入後續版本則待驗。原卡須確認原始帳本完整，單靠摘錄無法辨識漏掉的首筆。來源為 services/evolution/pool_evolution_scheduler.py 和 auto_consumer.py。",
+    "parent.json": "Registry GET /api/registry/strategy-artifacts/{target_id} 完整回應，含 entry。核對 services/research/candidate_registration.py 記錄的 demand、template、persona、paper、嵌入策略 lineage 與 services/evolution/approved_baselines.py 的已驗證基準。",
+    "pool.json": "Persona GET /api/personas/{persona_id}/strategy-pool/versions/{v}，v 取自 decision.metadata.pool_member.pool_version。核對成員、加入時間、checksum、池摘要與 gate scope。",
+    "history.json": "BFF GET /bff/personas/{persona_id}/strategy-pool/publish-history 完整含 data 的回應。核對 published[v] 的釘選成員和整版 pool_digest，移除另核對 published[v+1]。摘要算法沿用 Persona 的 canonical_digest，對應 persona_pool_publisher.py。"
+  },
+  "child_only": {
+    "approval.json": "Governance GET /api/governance/approvals/{approval_decision_id}。核對 evolution_execute 的自動票、提案指紋、租戶、目標版本和派送時效。",
+    "run.json": "Research GET /api/research-orchestrator/runs/{execution_result.execution_ref_id} 完整紀錄。核對 dispatch_receipts.py 的參數、執行者和時序。mutate 讀 evolution_result.children 的 50 個位置，retrain 讀 out_of_sample_gate。只有在實際建立子策略且有完整 OOS 判定時才算見證。被拒的子策略可以證明已裁決，gate_passed 另列通過數。",
+    "backtest-{i}.json": "按已建立的子策略順序從 0 編號，retrain 使用 backtest-0.json。每份取自 Research GET /api/research-orchestrator/backtest-runs/{verdict.backtest_run_id}/owner-binding。此讀回有角色限制，缺少獲授權的原始收據時保留 pending。拒絕時以完整 Research run 為裁決來源，該端點只佐證回測與決策的關聯。",
+    "child-{j}.json": "僅通過者需要。依 run.registry_writebacks 順序從 0 編號，取 Registry GET /api/registry/strategy-artifacts/{registry_id} 完整回應。比對策略版本、父策略 lineage、決策、回測摘要、owner_verified_binding 和已核准基準。",
+    "limits": "僅接受可由 demand 與 template 直接追溯的 active 成員。短批次、缺少完整指標的提前拒絕、其他派送身分或人工作業均待驗。判定不代表子策略已勝過父策略。"
+  },
+  "retirement_only": {
+    "windows.jsonl": "在 AUTO_CONSUMER_DECAY_LEDGER_PATH 取當次決策時相同 tenant_id、persona_id、artifact_id 的 WindowLedger.windows 結果，保留 as_of 遞增的最後至多 12 行。只能使用加入後至提案當天的觀測。依 evaluate_paper_decay 重算衰退並比對提案內觀測值與原因。帳本本身沒有 checksum 或 pool 版本，由提案、Registry、成員加入時間及 gate scope 交叉核對。",
+    "removed.json": "Persona GET /api/personas/{persona_id}/strategy-pool/versions/{v+1}。只接受同一成員受自動治理批准後移除且重新發布的相鄰版本。核對前一版摘要、自動寫入者、時間、權重、其他成員及 change_reason 和 removal_reason 均為 evolution:<decision_id>。舊 binding retired、其他版本或僅管理頁可讀皆待驗。",
+    "retry": "PoolOwner.publish 收到 dispatched 會拋錯，AutoConsumer 此時沒有移除事件。下次確認成功時 already_removed 可為 true。兩種發布收據均須與同租戶及 persona 的 published[v+1] 核對 published 狀態、版本、摘要、成員、envelope、部署計畫及發布批准 ID，且 previous 必須指向 published[v] 的 envelope ID 和版本。",
+    "receipt": "一般回應須有符合的 persona_id、previous_envelope_id。persona_pool_publisher.py 的 _confirm_dispatched 回傳發布紀錄，沒有這兩欄，僅在 already_removed 和 idempotent_replay 均為 true 且 previous、published_at 完整符合歷史時採用。published_at 可沿用首次派送時間，仍須由 published 狀態與其後的移除事件證明確認。欄位缺漏或格式混用皆待驗。",
+    "authority": "依 auto_consumer.py 的 retire 分支，治理依據是 approved 的 Evolution 決策、自動 review 與 approve、auto_approval_id 和 pool_member_removed.governance_decision_id。evolution_execute 授權僅用於研究派送。"
+  },
+  "validation": [
+    {"command": "timeout 150 .venv-pantheon/bin/python -m pytest -q acceptance/test_discovery_evolution.py acceptance/test_discovery_pipeline_day.py --disable-warnings", "exit": 0, "passed": 200, "warnings": 4},
+    {"command": "timeout 150 .venv-pantheon/bin/python -m pytest -q services/evolution/test_auto_consumer.py services/evolution/test_auto_consumer_runtime.py services/evolution/test_pool_evolution_scheduler.py services/evolution/test_approved_baselines.py services/research/alpha_replication/test_evolution_search.py services/research/tests/test_backtest_owner_readback.py --disable-warnings", "exit": 0, "passed": 110, "subtests_passed": 18, "warnings": 396},
+    {"command": "timeout 60 .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/test_persona_pool_publisher.py -k 'dispatched or pending' --disable-warnings", "exit": 0, "passed": 2, "deselected": 19, "warnings": 1},
+    {"command": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant isolated --persona isolated", "exit": 1, "expected": "child_oos and retirement both pending with no_sample"}
+  ],
+  "hosted": {
+    "status": "pending",
+    "missing": ["自然排程產生並完成逐子策略 OOS 裁決的研究收據及對應 owner 讀回", "自然衰退窗口、治理批准、同一成員移除與後續發布收據及獨立的自動寫入者身分"],
+    "fixtures": "合成資料只用於隔離測試，沒有 hosted 驗收結論。"
+  },
+  "runtime_budget": {"new_recurring_jobs": 0, "new_emitters": 0, "new_persistent_writers": 0, "growth_bytes_per_day": 0},
+  "residual_findings": [
+    {
+      "class": "RC2",
+      "owner_followup": "請原卡協調者交由演化與部署身分負責鏈追蹤，確認 hosted 實際設定和自然收據。",
+      "finding": "scripts/issue_dev_paper_principals.py 的預設 Persona 與 BFF 自動消費者身分只具讀取角色。PoolEvolutionScheduler.tick 先呼叫 publish，BFF personas/routes/lifecycle.py 要求發布者或 operator。PoolOwner.remove_member 的版本寫入也需要 Persona 的 mutation 角色。這可能在提案或移除之前中止流程。靜態契約觀察，未探測 hosted 或調整權限。"
+    }
+  ]
+}
