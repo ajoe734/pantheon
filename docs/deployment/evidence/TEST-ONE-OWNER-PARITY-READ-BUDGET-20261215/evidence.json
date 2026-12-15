@@ -1,0 +1,327 @@
+{
+  "task_id": "TEST-ONE-OWNER-PARITY-READ-BUDGET-20261215",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_class": "RC1 required-check timing / TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261119",
+  "scope": "Only services/control-plane/bff/tests/test_control_room_cpu_inventory.py and this functional evidence manifest change against dev. Product defaults, workflows, skips and retries are unchanged.",
+  "comparison": {
+    "base_commit": "f2d52f585087d7e49ed2e7c2a913c03ae5cd267d",
+    "test_only_commit": "bd46837b3431bfcb425442d1898b02254641144b",
+    "base_test_blob": "8e417379094ae43309ea8f7c0c9ad8ee7c110f03",
+    "fixed_test_blob": "a5356cbdabf126a4a181878b178267a5fd527620",
+    "method": "Both runs use the same base tree. The test file is the entire difference. Each invocation builds the calibrated loopback fixture with 170 provisioning rows, three trading runtimes and 35 data sources.",
+    "python": "CPython 3.12.3, pytest 9.2.0. PY=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$D/venv\" --print-python) with D=$(mktemp -d).",
+    "load": "Start three processes with the load command before each series. Run pytest sequentially in fresh processes with a 180 s bound each. Check that all three loops are live after each run, terminate and wait in finally. Elapsed seconds include interpreter startup. Host scheduling can vary.",
+    "load_command": "taskset -c 4,5 \"$PY\" -c 'while True: pass'",
+    "command": "PYTHONPATH=\"$D\" taskset -c 4,5 \"$PY\" -m pytest -q --tb=short -p parity_diagnostic services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds",
+    "diagnostics": "The temporary pytest_exception_interact hook reads the failing frame after assertion failure only. It normalizes both bodies with the test function, compares sorted dictionary keys and list lengths before list elements, and finds paths whose value equals read_timeout. Omit -p parity_diagnostic to rerun without failure logging.",
+    "old_failures": 5,
+    "old_runs": [
+      {
+        "run": 1,
+        "exit": 1,
+        "elapsed_s": 83.266,
+        "round": 1,
+        "route": "/bff/management/cockpit",
+        "first_difference": ".data.human_inbox.data.items.length",
+        "legacy": 0,
+        "embedded": 12,
+        "legacy_read_timeout_paths": [
+          ".data.human_inbox.meta.surfaces.approval_queue.reason",
+          ".data.human_inbox.meta.surfaces.governance_review_queue.reason",
+          ".data.human_inbox.meta.surfaces.incidents.reason",
+          ".data.human_inbox.meta.surfaces.persona_readiness.reason"
+        ],
+        "embedded_read_timeout_paths": [],
+        "research_transport_timed_out": false
+      },
+      {
+        "run": 2,
+        "exit": 1,
+        "elapsed_s": 76.395,
+        "round": 1,
+        "route": "/bff/management/cockpit",
+        "first_difference": ".data.human_inbox.data.items.length",
+        "legacy": 8,
+        "embedded": 12,
+        "legacy_read_timeout_paths": [
+          ".data.human_inbox.meta.surfaces.persona_readiness.reason"
+        ],
+        "embedded_read_timeout_paths": [],
+        "research_transport_timed_out": true
+      },
+      {
+        "run": 3,
+        "exit": 1,
+        "elapsed_s": 66.076,
+        "round": 1,
+        "route": "/bff/management/cockpit",
+        "first_difference": ".data.human_inbox.data.items.length",
+        "legacy": 8,
+        "embedded": 12,
+        "legacy_read_timeout_paths": [],
+        "embedded_read_timeout_paths": [],
+        "research_transport_timed_out": true
+      },
+      {
+        "run": 4,
+        "exit": 1,
+        "elapsed_s": 45.297,
+        "round": 1,
+        "route": "/bff/management/cockpit",
+        "first_difference": ".data.human_inbox.data.items.length",
+        "legacy": 0,
+        "embedded": 12,
+        "legacy_read_timeout_paths": [
+          ".data.human_inbox.meta.surfaces.governance_review_queue.reason",
+          ".data.human_inbox.meta.surfaces.incidents.reason",
+          ".data.human_inbox.meta.surfaces.persona_readiness.reason"
+        ],
+        "embedded_read_timeout_paths": [],
+        "research_transport_timed_out": false
+      },
+      {
+        "run": 5,
+        "exit": 1,
+        "elapsed_s": 40.23,
+        "round": 1,
+        "route": "/bff/management/cockpit",
+        "first_difference": ".data.human_inbox.data.items.length",
+        "legacy": 8,
+        "embedded": 12,
+        "legacy_read_timeout_paths": [],
+        "embedded_read_timeout_paths": [],
+        "research_transport_timed_out": true
+      }
+    ],
+    "fixed_passes": 20,
+    "fixed_runs": [
+      {
+        "run": 1,
+        "exit": 0,
+        "elapsed_s": 41.155
+      },
+      {
+        "run": 2,
+        "exit": 0,
+        "elapsed_s": 40.612
+      },
+      {
+        "run": 3,
+        "exit": 0,
+        "elapsed_s": 41.706
+      },
+      {
+        "run": 4,
+        "exit": 0,
+        "elapsed_s": 42.92
+      },
+      {
+        "run": 5,
+        "exit": 0,
+        "elapsed_s": 40.682
+      },
+      {
+        "run": 6,
+        "exit": 0,
+        "elapsed_s": 40.431
+      },
+      {
+        "run": 7,
+        "exit": 0,
+        "elapsed_s": 41.588
+      },
+      {
+        "run": 8,
+        "exit": 0,
+        "elapsed_s": 43.598
+      },
+      {
+        "run": 9,
+        "exit": 0,
+        "elapsed_s": 41.248
+      },
+      {
+        "run": 10,
+        "exit": 0,
+        "elapsed_s": 39.915
+      },
+      {
+        "run": 11,
+        "exit": 0,
+        "elapsed_s": 42.935
+      },
+      {
+        "run": 12,
+        "exit": 0,
+        "elapsed_s": 63.542
+      },
+      {
+        "run": 13,
+        "exit": 0,
+        "elapsed_s": 60.975
+      },
+      {
+        "run": 14,
+        "exit": 0,
+        "elapsed_s": 48.945
+      },
+      {
+        "run": 15,
+        "exit": 0,
+        "elapsed_s": 41.491
+      },
+      {
+        "run": 16,
+        "exit": 0,
+        "elapsed_s": 43.102
+      },
+      {
+        "run": 17,
+        "exit": 0,
+        "elapsed_s": 41.6
+      },
+      {
+        "run": 18,
+        "exit": 0,
+        "elapsed_s": 41.027
+      },
+      {
+        "run": 19,
+        "exit": 0,
+        "elapsed_s": 40.036
+      },
+      {
+        "run": 20,
+        "exit": 0,
+        "elapsed_s": 42.519
+      }
+    ],
+    "observed": "All five failed at the cockpit equality in round one. Runs 1, 2 and 4 had literal read_timeout values in inbox contributor reasons. Runs 3 and 5 had no such literal, but the Research ticket request logged a transport timeout. The added check also recognizes named timeout reasons and timed out text."
+  },
+  "budget_decisions": {
+    "profile_settings": "Function-scoped monkeypatch sets cockpit, data sources and management read budgets to 60 s and RESEARCH_ORCHESTRATOR_TIMEOUT_SECONDS to 30 s. Patch human_inbox_surface_timeout_seconds to 30.0 in governance.service and management_read_models.service because the definition caps at 1.0 s and the consumer holds an imported alias.",
+    "test_calibrated_fixture_matches_hosted_shapes_and_six_read_contract": "Applied. The test checks the absence of cockpit surface timeouts, 12 embedded inbox items including four meetings, three ranking rows and 35 sources.",
+    "test_six_read_page_load_duplicate_owner_reads_are_deterministic": "Applied. Partial HTTP 200 responses can omit owner work or return before fan-out finishes, invalidating collection and 35 detail call counts.",
+    "test_one_owner_state_read_matches_legacy_on_five_paired_rounds": "Applied. Compare each route only after both reads have passed a recursive check for read_timeout and transport messages containing timed out in reason fields. An equal pair of partial reads could previously pass.",
+    "test_opt_in_control_room_cpu_inventory_profile": "Reuse the helper only inside the existing profiled monkeypatch context. Other measurement passes retain default budgets. This profile remains opt-in and was skipped.",
+    "settings_seconds": {
+      "PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS": 60,
+      "PANTHEON_BFF_DATA_SOURCES_READ_TIMEOUT_SECONDS": 60,
+      "PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS": 60,
+      "RESEARCH_ORCHESTRATOR_TIMEOUT_SECONDS": 30,
+      "management_read_models.service.human_inbox_surface_timeout_seconds": 30,
+      "governance.service.human_inbox_surface_timeout_seconds": 30
+    }
+  },
+  "assertions": {
+    "preserved": "AST comparison against base retained all existing assert statements, the volatile key set and normalize. Five alternating pairs still compare all six full bodies. Both sides require 35 data rows, one list call and zero definition calls. Legacy requires 35 detail calls and embedded zero (36 vs 1).",
+    "normalized_string_fields": [
+      "snapshot_at",
+      "observed_time",
+      "last_known_at",
+      "last_confirmed_at",
+      "checked_at",
+      "computed_at"
+    ],
+    "added": "Check each raw response before call counts and normalization so a timeout cannot be hidden by another assertion or equal degradation. Include the one-based round, side, route and nested section path."
+  },
+  "negative_controls": {
+    "exit": 1,
+    "elapsed_s": 33.929,
+    "command": "PYTHONPATH=\"$D\" taskset -c 1,2,3 \"$PY\" -m pytest -q --tb=short -p parity_diagnostic -p parity_controls services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds",
+    "method": "A temporary three-case pytest fixture wraps the actual _measure_unprofiled_concurrent return. In the mutation case append _changed to embedded cockpit data.human_inbox.data.items[0].kind only. In each timeout case set data.human_inbox.meta.surfaces.incidents.reason to read_timeout on just the named side.",
+    "result": "Three expected failures. The original equality failed on incident versus incident_changed in round 1. Both timeout cases failed at the new assertion. A pytest_runtest_protocol wrapper verified all four environment values and both function identities restored after each teardown.",
+    "failures": [
+      "E   AssertionError: (0, '/bff/management/cockpit')",
+      "E   AssertionError: round 1 legacy /bff/management/cockpit read_timeout: ['$.data.human_inbox.meta.surfaces.incidents (read_timeout)']",
+      "E   AssertionError: round 1 embedded /bff/management/cockpit read_timeout: ['$.data.human_inbox.meta.surfaces.incidents (read_timeout)']"
+    ],
+    "first_difference": [
+      ".data.human_inbox.data.items[0].kind",
+      "incident",
+      "incident_changed"
+    ]
+  },
+  "default_file": {
+    "exit": 0,
+    "elapsed_s": 45.183,
+    "command": "taskset -c 1,2,3 \"$PY\" -m pytest -q --durations=10 services/control-plane/bff/tests/test_control_room_cpu_inventory.py",
+    "result": "3 passed, 1 skipped (opt-in profile)."
+  },
+  "wall_clock_guard": {
+    "exit": 0,
+    "elapsed_s": 28.729,
+    "command": "taskset -c 1,2,3 python3 scripts/check_test_wall_clock.py check",
+    "result": "test wall-clock check: ok",
+    "unchanged_baseline_tree": "c6850ce6dd490d7ed2bfb9bd13fd35795e18b15a",
+    "guard_tests": {
+      "exit": 0,
+      "elapsed_s": 1.358,
+      "command": "taskset -c 1,2,3 \"$PY\" -m pytest -q scripts/test_check_test_wall_clock.py",
+      "passed": 24
+    }
+  },
+  "ci_batch": {
+    "selection": "scripts.ci_test_inventory.plan_batches over sweep_files with shard_of(path, 2) == 1, batch size 10. files.txt contains the following paths in order.",
+    "files": [
+      "services/control-plane/bff/tests/test_command_audit_scope.py",
+      "services/control-plane/bff/tests/test_command_store_multiprocess.py",
+      "services/control-plane/bff/tests/test_command_target_binding_entry_points.py",
+      "services/control-plane/bff/tests/test_confirm_token_lifecycle.py",
+      "services/control-plane/bff/tests/test_console_data_agora_projection.py",
+      "services/control-plane/bff/tests/test_console_data_ooda_projection.py",
+      "services/control-plane/bff/tests/test_control_room_cpu_inventory.py",
+      "services/control-plane/bff/tests/test_deployments_list_bounded_stage_truth.py",
+      "services/control-plane/bff/tests/test_dev_login_pantheon_local_tenant_contract.py",
+      "services/control-plane/bff/tests/test_development_route_boundary.py"
+    ],
+    "command": "taskset -c 0,1,2,3,6,7,8,9 \"$PY\" scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600 --files-from \"$D/files.txt\" --results \"$D/sweep-results.json\"",
+    "exit": 0,
+    "wall_s": 257.0,
+    "budget_s": 600,
+    "result": "All ten passed via existing per-file fallback. Local run of this batch only.",
+    "inventory_file_s": 44.9,
+    "diagnostic": "An extra local check requiring no fallback exited 1. run_batch returned all ten files OK in 227.9 s including fallback, with 48.9 s for the inventory file. Direct pytest confirmed the same three failures before and after the change.",
+    "direct_command": "PYTHONPATH=.orchestrator taskset -c 0,6,7,8,9 \"$PY\" -m pytest -q -p no:cacheprovider -o junit_family=xunit1 --junitxml=\"$D/report.xml\" -rfE --tb=short $(cat \"$D/files.txt\")",
+    "direct_base": {
+      "exit": 1,
+      "elapsed_s": 90.785,
+      "inventory_junit_s": 32.244
+    },
+    "direct_fixed": {
+      "exit": 1,
+      "elapsed_s": 80.851,
+      "inventory_junit_s": 32.288
+    }
+  },
+  "runtime_budget": "No new job, emitter, persistent writer or runtime file. Zero additional invocations, stored objects and bytes per day. No cap or cleanup changes. The evidence JSON is static.",
+  "residual_findings": [
+    "RC1 same-process isolation. Both direct ten-file runs produced 3 failed, 45 passed and 1 skipped. The shape test saw unavailable operator scope, duplicate reads counted two bindings collections and parity lacked source_mgmt_list_sources. All passed separately. Keep this with the existing BFF test isolation class.",
+    "Other consumers of calibrated_control_room_client with default budgets found by repository search. These are potential exposures, with no failure claimed.",
+    "services/control-plane/bff/tests/test_control_room_borrowed_reads.py wraps the fixture and checks shared owner counts across repeated six-read loads.",
+    "services/control-plane/bff/tests/test_control_room_slim_views.py compares complete cockpit sections and checks inbox content against overview behavior.",
+    "services/control-plane/bff/tests/test_cockpit_tenant_read_model.py checks complete overview surfaces, absence of read_timeout and agreement with the default view. Preserve intentional deadline cases.",
+    "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py defines the calibrated fixture. Its own tests use a different client."
+  ],
+  "acceptance": {
+    "status": "pending",
+    "required": "First dev push Branch CI containing the change that completes Test sweep (shard 1) must pass this file. Operator acceptance follows merge. No hosted claim."
+  },
+  "after_dev_sync": {
+    "commit": "cc59994ea6a9813edfabde473e391375c7cbd4eb",
+    "dev": "a49d877662c37482cea4cb58b380ae5f3fe8bb1e",
+    "test_blob": "a5356cbdabf126a4a181878b178267a5fd527620",
+    "command": "PYTHONPATH=\"$D\" taskset -c 4,5 \"$PY\" -m pytest -q --tb=short -p parity_diagnostic services/control-plane/bff/tests/test_control_room_cpu_inventory.py",
+    "load": "Same three competitors and CPU affinity as comparison. Full inventory file with default selection.",
+    "result": "3 passed, 1 skipped",
+    "run": 1,
+    "exit": 0,
+    "elapsed_s": 88.22,
+    "guard": {
+      "command": "python3 scripts/check_test_wall_clock.py check",
+      "exit": 0,
+      "elapsed_s": 28.887
+    }
+  }
+}
