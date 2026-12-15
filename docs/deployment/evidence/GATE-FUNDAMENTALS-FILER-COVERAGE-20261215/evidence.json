@@ -82,7 +82,45 @@
       "seconds": 949.43,
       "exit": 0
     },
-    "intermediate": "Initial fixtures omitted strategy_id. Restored the governed dataset field. Price-only diagnostics compared independently generated run IDs and a no-trade NaN. Confirmed these were the only differing window entries, then compared serialized metrics with run IDs excluded. The focused and full runs above cover the corrected cases."
+    "intermediate": "Initial fixtures omitted strategy_id. Restored the governed dataset field. Price-only diagnostics compared independently generated run IDs and a no-trade NaN. Confirmed these were the only differing window entries, then compared serialized metrics with run IDs excluded. The focused and full runs above cover the corrected cases.",
+    "ci_return": {
+      "prior_head": "d9650a97a63ef940adb8748f08e74fc190612242",
+      "misc_job": "https://github.com/ajoe734/pantheon/actions/runs/49571535988/job/152712769168",
+      "diagnosis": "GitHub stopped Run misc service tests (parallel per service) at 900 seconds. The workflow prints suite logs only after all children exit. No individual failing test or responsible suite was reported. This run remains a failure.",
+      "research_job": "https://github.com/ajoe734/pantheon/actions/runs/49571535988/job/152712769201",
+      "research_result": "Research passed on the prior PR head with 1722 passed, 117 skipped and 10 subtests passed in 662.75s. The local full-suite results above are from the original tested_head. Compared the Research and Registry tree IDs and probe blob to that validation, and verified branch-ci.yml unchanged.",
+      "action": "Refreshed the PR with dev and repeated local checks. No product code, test, workflow or timeout change in this refresh.",
+      "focused_first_attempt": "The locally selected 180s limit expired with exit 124 before pytest reported a result. Retried the same selection with a 720s bound and additional timing output.",
+      "base_at_validation": "f2d52f585087d7e49ed2e7c2a913c03ae5cd267d",
+      "tested_head": "83a836ee71dd97b8bbb90982f3962c6e110b4650",
+      "tested_tree": "edc46ecd70f35a3b7653f769e6ef463b11536c61",
+      "registry": {
+        "command": "TMPDIR=\"$RUNNER_TEMP/misc-data/registry/tmp\" WANDB_LOCAL_STORE_DIR=\"$RUNNER_TEMP/misc-data/registry/data\" python3 -m pytest -q -p no:cacheprovider services/registry",
+        "timeout_seconds": 900,
+        "passed": 763,
+        "skipped": 62,
+        "warnings": 45,
+        "subtests_passed": 7,
+        "seconds": 564.55,
+        "exit": 0,
+        "note": "Started on the cleanly resolved merge tree before correcting the merge subject and committing it. Verified identical tree ID after commit."
+      },
+      "focused": {
+        "command": "python3 -m pytest -q -p no:cacheprovider --durations=10 services/registry/test_candidate_pool.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_card_admission_unserved_inputs.py services/research/replication/tests/test_gate_screen_contribution.py::test_recorded_price_screen_selects_and_trades_0050",
+        "timeout_seconds": 720,
+        "passed": 109,
+        "warnings": 61,
+        "seconds": 319.06,
+        "exit": 0
+      },
+      "added_registry_test": {
+        "command": "python3 -m pytest -q -p no:cacheprovider --durations=0 --durations-min=0 services/registry/test_candidate_pool.py::test_filer_boundary_precedes_industry_neutralization_and_preserves_legacy_pool",
+        "passed": 1,
+        "call_seconds": 0.01,
+        "seconds": 1.06,
+        "exit": 0
+      }
+    }
   },
   "hosted_acceptance": "Pending coordinator after deployment. Run scripts/probe_gate_market_fundamentals.py read-only and inspect fundamental_universe, per-field filer coverage and held card reasons. No hosted data was read or written by this worker.",
   "residual_findings": [
