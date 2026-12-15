@@ -107,5 +107,15 @@
     "results": "test_strategy_paper_results.py 40 passed; with router isolation, persona contract, telemetry routes and acceptance probe tests: 153 passed, 5 failed; the same 5 fail on origin/dev (archive of origin/dev run), already listed above",
     "not_done": "the 146-test wide regression after #8962 and the 160 s timeout batch check, the original CI single-failure job/attempt lookup and CI/diff_budget on the new head are not run in this batch",
     "agent_trailer": "commits of this round carry LLM-Agent Claude; the task owner is Claude2, so the head commit carries Claude2"
+  },
+  "review_round_5": {
+    "findings": [
+      "AC2 binary-float sum and compare flipped matches_ledger at +0.01",
+      "AC9 booked_at string sort before the 500 cap mis-ordered fractional-second timestamps"
+    ],
+    "fix": "paper_results.py: Decimal sums and inclusive Decimal 0.01 tolerance; fills ordered by parsed instant (ties by reversed owner order), booked_at text unchanged",
+    "tests": "test_strategy_paper_results.py: +0.01/-0.01 pass, +-0.010001 fail, fill_count mismatch fails, instant ordering at 508 fills; file 46 passed",
+    "other_failures": "hide_retired_personas and other residuals reproduce on frozen base 2abfcc7be2 (not this task)",
+    "hosted_verification": "none; functional evidence only"
   }
 }

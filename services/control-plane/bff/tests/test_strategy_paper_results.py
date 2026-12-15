@@ -681,3 +681,35 @@ def test_summary_read_exception_keeps_its_reason(monkeypatch) -> None:
     body = _get(_client(store, _History(ACCOUNTS), monkeypatch), RT_0050).json()
     assert body["meta"]["surfaces"]["paper_runtime_summary"]["reason"] == "owner_read_failed:TimeoutError"
     assert len(body["data"]["fills"]) == 8
+
+
+# -- review r3: decimal-safe ledger match and instant ordering at the cap ----------------
+
+@pytest.mark.parametrize("delta,expected", [
+    (0.01, True), (-0.01, True), (0.010001, False), (-0.010001, False)])
+def test_ledger_match_tolerance_is_decimal_inclusive_at_both_signs(monkeypatch, delta, expected) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    facts = accounts[RT_2330]["summary"]["ledger_book"]["account_facts"]
+    facts["total_costs"] = float(paper_results._dec(facts["total_costs"]) + paper_results._dec(delta))
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    costs = _get(client, RT_2330).json()["data"]["costs"]
+    assert costs["matches_ledger"] is expected
+
+
+def test_fill_count_mismatch_alone_fails_the_match(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    accounts[RT_2330]["summary"]["ledger_book"]["account_facts"]["fill_count"] = 7
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    assert _get(client, RT_2330).json()["data"]["costs"]["matches_ledger"] is False
+
+
+def test_cap_orders_by_instant_not_by_string(monkeypatch) -> None:
+    accounts = {RT_0050: _extended_0050(500)}
+    events = accounts[RT_0050]["history"]["events"]
+    # newer by 500 ms but a shorter string prefix ordering would put it below "...20Z"
+    events[8]["created_at"] = "2026-12-03T23:36:20.500Z"
+    events[7]["created_at"] = "2026-12-03T23:36:20Z"
+    fills = paper_results.project_fills(accounts[RT_0050]["history"])
+    newer = [i for i, f in enumerate(fills) if f["booked_at"] == "2026-12-03T23:36:20.500Z"][0]
+    older = [i for i, f in enumerate(fills) if f["booked_at"] == "2026-12-03T23:36:20Z"][0]
+    assert newer < older

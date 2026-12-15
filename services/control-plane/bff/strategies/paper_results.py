@@ -7,6 +7,7 @@ values stay ``None``: a fill without fee and tax keys is "not recorded", never 0
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 # Paper equity before this Taipei session was computed on books that were reset
@@ -14,7 +15,7 @@ from typing import Any, Dict, List, Optional
 # not comparable. Pages must name the start date.
 LEDGER_CONTINUOUS_FROM = "2026-12-03"
 FILL_RESPONSE_CAP = 500
-LEDGER_MATCH_TOLERANCE = 0.01
+LEDGER_MATCH_TOLERANCE = Decimal("0.01")
 _TAIPEI = timezone(timedelta(hours=8))
 _SECURITIES_TAX_KINDS = {"cash_share"}
 _FUTURES_TAX_KINDS = {"stock_future"}
@@ -43,8 +44,8 @@ def taipei_session(market_price_as_of: Any) -> Optional[str]:
     return parsed.astimezone(_TAIPEI).date().isoformat() if parsed else None
 
 
-def _round(value: float) -> float:
-    return round(value, 6)
+def _round(value: Any) -> float:
+    return round(float(value), 6)
 
 
 def project_fill(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -83,18 +84,27 @@ def project_fills(history: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Every fill event, newest booking first (not capped)."""
     events = [e for e in history.get("events") or [] if isinstance(e, dict)]
     fills = [project_fill(e) for e in events]
-    return sorted(fills, key=lambda f: str(f.get("booked_at") or ""), reverse=True)
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    # Order by the parsed instant (not the string: "...20Z" vs "...20.500Z"), ties by
+    # the owner's chronological position reversed; booked_at keeps the owner's text.
+    keyed = [((_parse(f.get("booked_at")) or floor), i) for i, f in enumerate(fills)]
+    order = sorted(range(len(fills)), key=lambda i: keyed[i], reverse=True)
+    return [fills[i] for i in order]
+
+
+def _dec(value: Any) -> Decimal:
+    return Decimal(repr(float(value))) if not isinstance(value, Decimal) else value
 
 
 def project_costs(fills: List[Dict[str, Any]], account_facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    fee_total = tax_sec = tax_fut = tax_other = 0.0
-    fee_notional = fee_sum = 0.0
+    fee_total = tax_sec = tax_fut = tax_other = Decimal(0)
+    fee_notional = fee_sum = Decimal(0)
     missing = 0
     for fill in fills:
         if not fill["cost_recorded"]:
             missing += 1
             continue
-        fee, tax = fill["fee"] or 0.0, fill["tax"] or 0.0
+        fee, tax = _dec(fill["fee"] or 0.0), _dec(fill["tax"] or 0.0)
         fee_total += fee
         kind = fill["instrument_kind"]
         if kind in _SECURITIES_TAX_KINDS:
@@ -105,14 +115,14 @@ def project_costs(fills: List[Dict[str, Any]], account_facts: Optional[Dict[str,
             tax_other += tax
         if fill["notional"]:
             fee_sum += fee
-            fee_notional += fill["notional"]
+            fee_notional += _dec(fill["notional"])
     cost_total = fee_total + tax_sec + tax_fut + tax_other
     facts = account_facts if isinstance(account_facts, dict) else None
     ledger_costs = _num(facts.get("total_costs")) if facts else None
     ledger_count = facts.get("fill_count") if facts and isinstance(facts.get("fill_count"), int) else None
     matches: Optional[bool] = None
     if ledger_costs is not None and ledger_count is not None:
-        matches = abs(cost_total - ledger_costs) <= LEDGER_MATCH_TOLERANCE and ledger_count == len(fills)
+        matches = abs(cost_total - _dec(ledger_costs)) <= LEDGER_MATCH_TOLERANCE and ledger_count == len(fills)
     return {
         "fee_total": _round(fee_total),
         "securities_tax_total": _round(tax_sec),
