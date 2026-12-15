@@ -4,11 +4,11 @@
   "owner": "Claude",
   "reviewer": "Codex",
   "base_sha": "bd2f7a3a503c02b354aaec4a95ae7a2cb99da3a0",
-  "tested_source_sha": "b7175a5b7fa83425a07740745eafd05840b3a176",
+  "tested_source_sha": "4fb3e419f84e53549677cff334d96b3688909661",
   "source_blobs": {
     "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
-    "scripts/acceptance/evolution-research-owner-readback": "674011981d975154f14cadcf6a78290ade1fee54",
-    "scripts/test_evolution_research_owner_readback.py": "0f94833628be20e044d7b1e436997e8586f32ba1"
+    "scripts/acceptance/evolution-research-owner-readback": "7b4824d9df69d651cc1f1733c14671faf907e4e1",
+    "scripts/test_evolution_research_owner_readback.py": "adc40483911f0ac0a8a5d065da5bfc7ef594f9e7"
   },
   "reused_unchanged_blobs": {
     "scripts/verify_evolution_owner_recount.py": "6b6776da001e200bdd6a1d73f709ea0c46c2de85",
@@ -39,25 +39,25 @@
   "validations": [
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
-      "at": "b7175a5b7fa83425a07740745eafd05840b3a176",
+      "at": "4fb3e419f84e53549677cff334d96b3688909661",
       "exit": 0,
-      "passed": 236
+      "passed": 249
     },
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
-      "at": "b7175a5b7fa83425a07740745eafd05840b3a176",
+      "at": "4fb3e419f84e53549677cff334d96b3688909661",
       "exit": 0,
       "passed": 74
     },
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py, collected node ids 1-143",
-      "at": "b7175a5b7fa83425a07740745eafd05840b3a176",
+      "at": "4fb3e419f84e53549677cff334d96b3688909661",
       "exit": 0,
       "passed": 143
     },
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py, collected node ids 144-429",
-      "at": "b7175a5b7fa83425a07740745eafd05840b3a176",
+      "at": "4fb3e419f84e53549677cff334d96b3688909661",
       "exit": 0,
       "passed": 286
     }
@@ -97,5 +97,10 @@
   "review_corrections_5": {
     "reviewed_head": "82798fbda1eb5b9d44cc993605f498232f90678a",
     "alpha_isolation": "Research details are read before Alpha. A lost Alpha read (non-200, null, self-declared unavailable even without page_info, or page cap) leaves only AC2 missing and names the viewer; its pages are not judged. AC1 is still judged by verify_snapshot. What stops verify_snapshot after its research half completes is attributed to AC2."
+  },
+  "review_corrections_6": {
+    "reviewed_head": "6cb303b481d9f1d61969995281abb711a8610d6a",
+    "detail_isolation": "A lost research detail read (non-200 or self-declared unavailable) does not stop the other details or Alpha. AC1 is missing and names the viewer; differences in read details are still counted. AC2 is judged by verify_snapshot, passed or failed.",
+    "unavailable_list": "A research list that declares itself unavailable is handled before its rows are read, with items absent or null: AC1 and AC2 are missing with source_unavailable and name the viewer, keeping an absent research_export."
   }
 }
