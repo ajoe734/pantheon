@@ -705,7 +705,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         elif isinstance(current.get("positions"), list):
             flat = current.get("position_count") == 0 and len(current["positions"]) == 0
         else:
-            flat = never_filled and not current.get("_positions_by_symbol")
+            # No published book and no rows: never decide that the account is flat.
+            flat = False
 
         idle_valuation: Optional[dict[str, Any]] = None
         if flat:
