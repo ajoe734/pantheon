@@ -145,7 +145,8 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
     if marker is not None:
         if marker.get("released_to_binding_id") != dest_id or marker.get("decision_id") != pending["decision_id"]:
             raise ValueError("inconsistent release identity")
-        origin = marker.get("decision_origin")
+        # Writers store every key, null included. Only the whole old shape omits the origin.
+        origin = None if set(marker) == PRE_R2_MARKER_KEYS else marker["decision_origin"]
         if (type(marker.get("enqueued")) is not int or marker["enqueued"] < 0
                 or (origin is not None and not isinstance(origin, dict))):
             raise ValueError("malformed release marker")
@@ -158,7 +159,7 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
                     or parse_ts(origin["decision_time"]) != parse_ts(pending["decision_out"]["timestamp"])
                     # The writer copies these from the source binding and the frozen decision.
                     or any(not source.get(k) or origin.get(k) != source[k] for k in ("artifact_id", "artifact_version"))
-                    or origin.get("artifact_checksum")
+                    or origin["artifact_checksum"]
                         != (pending["decision_out"].get("metadata") or {}).get("artifact_checksum")):
                 raise ValueError("inconsistent decision origin")
     return destination, reached
@@ -365,7 +366,7 @@ def _require_same_decision(pending, settled):
     if (any(settled.get(key) != value for key, value in pending.items() if key not in {"status", "fill"})
             or pending.get("settlement_mode") != SETTLEMENT_MODE):
         raise ValueError("settlement contradicts the parked decision")
-    fill = settled.get("fill")
+    fill = settled["fill"]
     if fill is None:
         if settled.get("status") == "settled":
             raise ValueError("settled without a fill")
@@ -410,7 +411,7 @@ def check(bindings, store_for, *, now):
                 if pending is None:
                     continue
                 # Writers store this once and record every outcome on a separate settlement.
-                if pending.get("status") != STATUS_PENDING or pending.get("fill") is not None:
+                if pending.get("status") != STATUS_PENDING or pending["fill"] is not None:
                     raise ValueError("contradictory parked record")
                 decided_at = (pending.get("decision_out") or {}).get("timestamp")
                 settled = store.get_decision_record(did + "#intraday-settlement")

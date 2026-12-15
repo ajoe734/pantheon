@@ -372,7 +372,10 @@ def test_adjacent_pauses_covering_the_whole_window_fail(market_start, market_end
 def add_sample(stores, records, did, bid, suffix):
     """A second decision with its own identity on the same source queue."""
     new_did = did + suffix
-    for name in ("#intraday-pending", "#intraday-settlement", "#intraday-enqueued"):
+    for name in ("#intraday-pending", "#intraday-settlement", "#intraday-enqueued",
+                 "#journey", "#lifecycle-sent:expired_no_price"):
+        if did + name not in records:
+            continue
         record = deepcopy(records[did + name])
         record["decision_id"] = new_did
         if "decision_out" in record:
@@ -1146,3 +1149,83 @@ def test_self_release_settlement_carries_no_retirement_context(key, value):
     assert run(bindings, stores)["exit_code"] == 0
     records[did + "#intraday-settlement"] = {**records[did + "#intraday-settlement"], key: value}
     assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def current_self_release():
+    return current_world(False)
+
+
+def current_replacement():
+    return current_world(True)
+
+
+def cut_over():
+    bindings, stores, records, did, _ = cut_over_world()
+    return bindings, stores, records, did
+
+
+def daily_expired():
+    """The real writer closes a paused target as operator_paused."""
+    producer, stores, old, destination, pending = world("2026-12-02T00:30:00Z")
+    bindings = [old, destination]
+    resume(destination)
+    producer.tick(bindings, NOW)
+    for binding in bindings:
+        stores.setdefault(binding["binding_id"], type(stores[old["binding_id"]])())
+    return bindings, stores, stores[old["binding_id"]]._decision_records, pending["decision_id"]
+
+
+def assert_missing_key_fails(build, suffix, path, mixed):
+    """Every writer stores these keys, so a dropped key is not the null it may hold."""
+    bindings, stores, records, did = build()
+    if mixed:
+        other = add_sample(stores, records, did, bindings[0]["binding_id"], "-other")
+        if build is cut_over:
+            records[other + "#intraday-enqueued"].update(
+                released_at="2026-12-02T12:00:00Z", decision_origin=writer_origin(
+                    records[other + "#intraday-pending"], bindings, bindings[1]))
+    before = run(bindings, stores)
+    assert before["failures"] == []
+    record = records[did + suffix] = deepcopy(records[did + suffix])
+    for key in path[:-1]:
+        record = record[key]
+    del record[path[-1]]
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    if mixed:
+        assert other in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("build", [current_self_release, current_replacement, cut_over])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_pending_record_without_its_fill_key_fails(build, mixed):
+    assert_missing_key_fails(build, "#intraday-pending", ["fill"], mixed)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_expired_settlement_without_its_fill_key_fails(mixed):
+    assert_missing_key_fails(daily_expired, "#intraday-settlement", ["fill"], mixed)
+
+
+@pytest.mark.parametrize("key", ["decision_origin", "released_at"])
+@pytest.mark.parametrize("build", [current_self_release, current_replacement, null_origin_world])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_current_marker_without_a_written_key_fails(key, build, mixed):
+    assert_missing_key_fails(build, "#intraday-enqueued", [key], mixed)
+
+
+@pytest.mark.parametrize("key", ["artifact_checksum", "retired_at"])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_decision_origin_without_a_written_key_fails(key, replacement):
+    """Both values may be null, so the decision is left without a checksum to compare."""
+    bindings, stores, records, did = current_world(replacement)
+    if records[did + "#intraday-enqueued"]["decision_origin"] is None:
+        pytest.skip("this release stamps no origin")
+    edit_decision(records, did, lambda record: record["decision_out"]["metadata"].pop("artifact_checksum", None))
+    records[did + "#intraday-enqueued"]["decision_origin"]["artifact_checksum"] = None
+    assert run(bindings, stores)["failures"] == []
+    del records[did + "#intraday-enqueued"]["decision_origin"][key]
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
