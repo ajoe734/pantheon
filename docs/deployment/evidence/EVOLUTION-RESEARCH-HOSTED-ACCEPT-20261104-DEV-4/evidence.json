@@ -4,11 +4,11 @@
   "owner": "Claude",
   "reviewer": "Codex",
   "base_sha": "7d28c554c789f58a5c3ae0c5f5a6697f80d3c837",
-  "tested_source_sha": "ac573209225ae991ac78a03a3090d248b65db09d",
+  "tested_source_sha": "3b562c2b76136c3dccb5fbec03351542f0f7657d",
   "source_blobs": {
     "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
-    "scripts/acceptance/evolution-research-owner-readback": "2e16d0db8cff3e54f68696f7ac5e3a5b020c209e",
-    "scripts/test_evolution_research_owner_readback.py": "9f0ad74f41e7cde5981123c01ceb11e66e7e6a11"
+    "scripts/acceptance/evolution-research-owner-readback": "efda722ca596f482dd6cbfe2fb143e68b3e680be",
+    "scripts/test_evolution_research_owner_readback.py": "96e96452e23b7f15f171403b8f4533a540497d8b"
   },
   "reused_unchanged_blobs": {
     "scripts/verify_evolution_owner_recount.py": "6b6776da001e200bdd6a1d73f709ea0c46c2de85",
@@ -33,22 +33,22 @@
   "expected_hosted_result_today": "AC1, AC2, AC3, AC4 and AC6 report missing and the probe exits 1, so the state verdict counts it failed until an authorized owner source is supplied.",
   "needed_from_operator": [
     "Evolution and Postmortems owner read URL, and token if the owner requires one: EVOLUTION_RECOUNT_OWNER_URL/_TOKEN, EVOLUTION_RECOUNT_POSTMORTEMS_URL/_TOKEN.",
-    "RESEARCH_ALPHA_OWNER_EXPORT: owner tasks, runs, entries (and personas when lineage needs them) in the DEV-3 capture contract, with live tenant and record ids, captured within 300 s of the run.",
+    "RESEARCH_ALPHA_OWNER_EXPORT: owner tasks, runs, entries (and personas when lineage needs them) in the DEV-3 capture contract, with live tenant and record ids, captured within 300 s of the run. An absent section or lineage persona reports missing and names this export.",
     "The workflow passes none of these variables today; supplying them there is a separate change."
   ],
   "validations": [
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
-      "at": "ac573209225ae991ac78a03a3090d248b65db09d",
+      "at": "3b562c2b76136c3dccb5fbec03351542f0f7657d",
       "exit": 0,
-      "passed": 392
+      "passed": 404
     }
   ],
   "runtime_budget": {
     "schedule": "Existing persona-day-acceptance.yml state-probes job (weekdays); no new schedule.",
     "per_run": "One viewer login, at most 1000 GETs, 25 pages per paginated source, 8 MiB per response, 240 s.",
-    "output": "One JSON line under 2000 characters inside the state verdict artifact.",
-    "daily_growth": "Under 2 KB per scheduled run.",
+    "output": "One JSON line under 2000 characters. A failed row is stored twice in the state verdict (probes and failed).",
+    "daily_growth": "Uncompressed, per scheduled run, including the stateProbes registration: measured 2814 bytes for the viewer-only result (926 detail characters); at most 9 KB with a detail at the 2000-character limit.",
     "retention_and_cleanup": "Existing 30 day artifact retention; the probe writes no file or database."
   },
   "rejoin": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 keeps hosted evidence. After release, read this probe's row in the state verdict, check servedPair and probeRevision, and each item's status and counts. Experiments row opening, alpha card tracing, draft reload, isolated stimulus, human approval and the real research terminal run remain with the operator.",
@@ -58,5 +58,11 @@
     "diagnostic_codes": "verify_http failures emit only a first segment from a fixed list (else 'other'); verify_snapshot failures emit the field location without row positions. Counts are integers only.",
     "needs": "An incomplete item names the absent owner sources and the source of the read that did not complete.",
     "test_isolation": "Verifier samples are built in a child process; the new test imports no other test module."
+  },
+  "review_corrections_2": {
+    "reviewed_head": "180ca184c3f1d5b60d98feda73f8c19851851ece",
+    "owner_url": "Presence is judged on the same normalized value that is read, so a URL of only slashes is absent and the BFF does not stand in.",
+    "needs": "An export without tasks, runs, entries or a needed persona is missing and names research_export; page-capped reads name their source. Differences in data that was read stay failed without needs.",
+    "budget": "Daily growth corrected to the measured verdict increment."
   }
 }
