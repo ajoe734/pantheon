@@ -1,0 +1,49 @@
+{
+  "task_id": "BFF-STRATEGY-PAPER-RESULTS-20261215",
+  "kind": "functional_evidence_only",
+  "hosted_verification": "not done here; the operator acceptance task runs the probe against hosted",
+  "recorded_input": "services/control-plane/bff/tests/fixtures/hosted_paper_accounts_20261215.json (hosted dev, 2026-12-15T08:20Z, GET only, keys trimmed)",
+  "route": "GET /bff/strategies/{strategy_id}/paper-results",
+  "owner_reads_per_request": {
+    "paper_results": {"telemetry_account_history": 1, "runtime_summaries": 1, "runtime_bindings": 1, "persona_directory": 1},
+    "strategy_detail_and_list": "unchanged (test_strategy_detail_makes_no_history_read; bindings 1, telemetry 1)"
+  },
+  "acceptance_proof": {
+    "1_fills_and_trade_session": "test_0050_fills_newest_first_with_taipei_session: fill booked 2026-12-03T23:36:20Z has trade_session 2026-12-03",
+    "2_costs_and_ledger": "test_costs_are_recorded_sums_and_match_the_ledger (0050 8 fills 122.43+37.13, 2330 8 fills 43.88+45.84, 2317 6 fills 28.05+29.70) and test_altered_account_reports_mismatch_with_both_values",
+    "3_not_recorded": "test_fills_without_cost_keys_are_not_recorded_not_zero (2330 and 2317, 4 fills each: fee null, tax null, cost_recorded false, excluded from avg_fee_bps)",
+    "4_slippage": "test_slippage_is_not_modeled_even_when_the_summary_carries_zero",
+    "5_equity": "test_equity_starts_on_2026_12_03_and_never_shows_the_false_jump (100929.08 on 2026-12-02 is excluded; first point 116455.28 on 2026-12-03; last point equals ledger cash), test_account_started_later_keeps_every_row, test_unknown_first_fill_applies_the_cutoff",
+    "6_binding_and_tenant": "test_no_admitted_binding_is_200_empty_and_unknown_strategy_is_404, test_a_strategy_of_another_tenant_is_not_readable, test_binding_that_is_not_paper_returns_empty",
+    "7_separate_failures": "test_history_refused_still_returns_equity, test_history_timeout_is_unavailable_not_empty, test_summary_unavailable_still_returns_fills_and_costs, test_both_unavailable_is_unavailable",
+    "8_viewer": "services/telemetry/test_main_routes.py::test_paper_account_history_accepts_viewer_without_widening_other_routes (viewer 200, no token 401, foreign runtime and foreign tenant 404, viewer routes elsewhere unchanged); BFF test_a_viewer_can_read_the_route; response carries no binding id or proof URL",
+    "9_counts_and_cap": "test_one_history_read_and_one_summary_read_per_request, test_strategy_detail_makes_no_history_read, test_fills_are_capped_at_500_newest_with_the_total",
+    "10_probe": "acceptance/probes/mgmt-strategy-meeting-research-readable (no new probe id) checks every running strategy; acceptance/test_mgmt_strategy_meeting_research_readable.py",
+    "11_runtime_budget": "see runtime_budget",
+    "12_no_weakened_tests": "see changed_assertions"
+  },
+  "response_size_and_time": {
+    "note": "in-process FastAPI TestClient with the trimmed recorded rows; no network. Hosted timing is the operator acceptance task's to record.",
+    "rt-3b65a843_0050_8_fills": {"response_bytes": 5198, "in_process_seconds": 0.073},
+    "rt-ad81501b_2330_8_fills": {"response_bytes": 5091, "in_process_seconds": 0.057},
+    "rt-3252fa75_2317_6_fills": {"response_bytes": 4385, "in_process_seconds": 0.052},
+    "500_fills_cap": {"fills_returned": 500, "response_bytes": 182823, "in_process_seconds": 0.084, "owner_history_body_bytes_in_test": 483830},
+    "fill_cap": "500 newest fills returned with fills_total and fills_truncated; costs cover all fills"
+  },
+  "runtime_budget": {
+    "new_job_writer_table_file_cache": "none",
+    "read_size_per_request_current_hosted_scale": "Telemetry history body measured 2026-12-15 at 116 to 150 KB for 6 to 8 fills (owner brief), plus the runtime-summaries body the list already reads; BFF response about 4 to 5 KB",
+    "read_size_per_request_at_500_fills": "not measured on hosted. Linear extrapolation of the hosted history body (about 19 KB per fill) gives roughly 9 MB of owner body at 500 fills; the BFF response stays about 183 KB because it drops event metadata. The cap limits the response, not the owner read; if the history body becomes a problem the owner needs a paging or slimming change (out of scope).",
+    "request_scope_cache": "history read is held only in the existing per-request owner cache (not retained across requests)"
+  },
+  "changed_assertions": [
+    {"file": "services/control-plane/bff/strategies/test_router_isolation.py", "change": "expected route list gains GET /bff/strategies/{strategy_id}/paper-results (len check follows)", "why": "a route was added; no assertion was loosened"},
+    {"file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json", "change": "new test file registered, total_test_files 424 to 425", "why": "inventory must list every test file"}
+  ],
+  "pre_existing_failures_not_caused_by_this_task": [
+    "services/control-plane/bff/test_bff_strategy_persona_contract.py::test_bff_personas_list_returns_200_and_dto_shape (403 TENANT_MISMATCH)",
+    "services/control-plane/bff/strategies/test_router_isolation.py::test_hide_retired_personas_without_state_filter_avoids_17_page_scan_over_3400_strategies (0 registry reads)",
+    "both fail identically with this task's tracked changes reverted"
+  ],
+  "not_in_scope": ["slippage model", "paper_runtime.py", "benchmark", "weekly/monthly grouping", "strategy list", "frontend tabs"]
+}

@@ -194,3 +194,73 @@ def test_strategy_hidden_cohort_count_accepts_new_and_legacy_contracts(counts, p
     count, failures = probe._strategy_failures(lambda path: body)
     assert count == 0
     assert failures == ([] if passes else ["meta_hidden_persona_strategy_count_missing"])
+
+
+# -- BFF-STRATEGY-PAPER-RESULTS-20261215: paper-results of each running strategy ----------------
+_BFF = ROOT.parent / "services" / "control-plane" / "bff" / "tests" / "fixtures"
+PAPER = json.loads((_BFF / "hosted_paper_accounts_20261215.json").read_text())
+_ACCT = PAPER["accounts"][0]  # 0050, rt-3b65a843: 8 fills
+
+
+def _paper_body(**over):
+    """The route's data for the recorded 0050 account, built with the BFF projection itself."""
+    from services.control_plane.bff.strategies import paper_results as pr
+    fills = pr.project_fills(_ACCT["history"])
+    facts = pr.ledger_facts(_ACCT["summary"])
+    data = {"status": "ok", "account": pr.project_account(_ACCT["summary"], "TWD"), "fills": fills,
+            "fills_total": len(fills), "costs": pr.project_costs(fills, facts),
+            "slippage": pr.project_slippage(), "equity": pr.project_equity(_ACCT["summary"])}
+    data.update(over)
+    return {"data": data}
+
+
+def _paper_fetch(body, total_trades=8, status="running", raises=None):
+    rows = [{"id": "strategy-persona-a81b4fd15944698341aa", "name": "n", "runtimeStatus": status,
+             "totalTrades": total_trades}]
+    base = fetcher("strategies_after_fix", "meetings_after_fix", "research_after_fix")
+
+    def fetch(path):
+        if path.endswith("/paper-results"):
+            if raises:
+                raise RuntimeError(raises)
+            return body
+        if path.startswith("/bff/strategies"):
+            return {**FX["strategies_after_fix"], "items": rows}
+        return base(path)
+    return fetch
+
+
+def test_paper_results_pass_for_the_recorded_running_account():
+    report = probe.check(_paper_fetch(_paper_body()))
+    assert report["passed"], report
+
+
+def test_paper_results_are_skipped_for_strategies_that_are_not_running():
+    report = probe.check(_paper_fetch({"data": {}}, status="none"))
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("over,total,needle", [
+    ({"fills": None, "fills_total": None, "costs": None}, 8, "paper_results_section_unavailable"),
+    ({"equity": None}, 8, "paper_results_section_unavailable"),
+    ({}, 9, "paper_results_fill_count_differs"),
+    ({"slippage": {"status": "ok", "value_bps": 0.0}}, 8, "paper_results_slippage_not_not_modeled"),
+])
+def test_paper_results_failures(over, total, needle):
+    report = probe.check(_paper_fetch(_paper_body(**over), total_trades=total))
+    assert not report["passed"] and any(f.startswith(needle) for f in report["failed"]), report
+
+
+def test_paper_results_ledger_mismatch_and_early_equity_row_fail():
+    body = _paper_body()
+    body["data"]["costs"] = {**body["data"]["costs"], "matches_ledger": False}
+    assert any(f.startswith("paper_results_ledger_mismatch") for f in probe.check(_paper_fetch(body))["failed"])
+    body = _paper_body()
+    body["data"]["equity"]["series"] = [{"session": "2026-12-02", "equity": 100929.08}] + body["data"]["equity"]["series"]
+    assert any(f.startswith("paper_results_equity_before_series_start")
+               for f in probe.check(_paper_fetch(body))["failed"])
+
+
+def test_paper_results_read_failure_fails():
+    report = probe.check(_paper_fetch({}, raises="http_503"))
+    assert any(f.startswith("paper_results_read_failed") and f.endswith("http_503") for f in report["failed"])
