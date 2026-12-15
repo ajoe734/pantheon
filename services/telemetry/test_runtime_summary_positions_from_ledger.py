@@ -222,6 +222,20 @@ class Unavailable(Base):
 
 
 class Ownership(Base):
+    def test_forward_lineage_uses_revision_before_publication_time_in_both_arrival_orders(self):
+        for revision, second, superseded in ((9, 30, False), (10, 5, False), (10, 30, True), (11, 5, True)):
+            for reverse in (False, True):
+                with self.subTest(revision=revision, second=second, reverse=reverse):
+                    store = RuntimeSummaryProjectionStore(None)
+                    old = heartbeat(facts(10), n=10, at=at(10))
+                    new = heartbeat(facts(revision, binding_lineage=("rb", "rb2")), binding="rb2",
+                                    n=second, at=at(second))
+                    new["runtime_id"] = "rt-new"
+                    for event in ((new, old) if reverse else (old, new)):
+                        store.project_event(event)
+                    self.assertEqual(store.get("rt")["positions_source"], "recompute" if superseded else "ledger_book")
+                    self.assertEqual(store.get("rt-new")["positions_source"], "ledger_book")
+
     def test_book_kept_across_a_replacement_stays_in_use_without_a_new_book(self):
         current = {"binding_id": "rb2", "ledger_book": {
             "revision": 5, "event_time": at(1), "binding_id": "rb", "paper_account": None,
@@ -348,8 +362,9 @@ class Lineage(Base):
         self.summary()["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         out = self.send(facts(6, binding_lineage=("a", "b", "rb")))
         self.assertEqual(out["paper_account_lineage_binding_ids"], ["a", "b", "rb"])
-        out = self.send(facts(7, binding_lineage=None))  # a null lineage leaves the stored one
-        self.assertEqual(out["paper_account_lineage_binding_ids"], ["a", "b", "rb"])
+        out = self.send(facts(7, binding_lineage=None))
+        self.assertNotIn("paper_account_lineage_binding_ids", out)
+        self.assertEqual(self.send(facts(8))["paper_account_lineage_binding_ids"], ["rb"])
         one = RuntimeSummaryProjectionStore(None)
         one.project_event(heartbeat(facts(5, binding_lineage=("rb",))))
         self.assertEqual(next(iter(one._summaries.values()))["paper_account_lineage_binding_ids"], ["rb"])

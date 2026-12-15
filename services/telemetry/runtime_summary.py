@@ -393,13 +393,34 @@ def _later_than(a: Any, b: Any) -> bool:
     return pa > pb if pa is not None and pb is not None else str(a) > str(b)
 
 
+def _book_is_newer(candidate: dict[str, Any], stored: dict[str, Any], *, cross_summary: bool = False) -> bool:
+    """Order publications within a binding or its proven forward lineage."""
+    binding, previous = candidate.get("binding_id"), stored.get("binding_id")
+    if not binding or not previous:
+        return False
+    if binding != previous:
+        lineage = (candidate.get("account_facts") or {}).get("binding_lineage")
+        if not isinstance(lineage, (list, tuple)) or not lineage or lineage[-1] != binding or previous not in lineage:
+            return False
+    account, prior = candidate.get("paper_account"), stored.get("paper_account")
+    if account and prior:
+        # A forward lineage can span runtime summaries, never tenants or pools.
+        for key in _PAPER_ACCOUNT_IDENTITY_KEYS:
+            if key == "runtime_id" and cross_summary:
+                continue
+            if account.get(key) != prior.get(key):
+                return False
+    revision, old_revision = candidate.get("revision"), stored.get("revision")
+    if type(revision) is not int or type(old_revision) is not int:
+        return False
+    if revision != old_revision:
+        return revision > old_revision
+    return _later_than(candidate.get("event_time"), stored.get("event_time"))
+
+
 def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_time: str,
                        binding_id: str, paper_account: Any = None) -> None:
-    """Keep the newest published runtime ledger book; nothing reads it yet.
-
-    A book replaces the stored one unless it is a lower revision of the same
-    paper account; a refusal (no revision) is only recorded next to the book.
-    """
+    """Keep the latest book and any refusal still newer than its publication."""
     if "ledger_revision" not in facts:
         return  # an older runtime that publishes no book
     revision = facts.get("ledger_revision")
@@ -416,17 +437,7 @@ def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_
         ):
             current["ledger_book"] = {**stored, "refusal": {"code": code, "at": event_time}}
         return
-    if stored is not None:
-        old = stored.get("account_facts") or {}
-        lineage = facts.get("binding_lineage") or []
-        same_account = (
-            stored.get("binding_id") == binding_id
-            or stored.get("binding_id") in lineage
-            or binding_id in (old.get("binding_lineage") or [])
-        )
-        if same_account and isinstance(stored.get("revision"), int) and revision < stored["revision"]:
-            return
-    current["ledger_book"] = {
+    candidate = {
         "revision": revision,
         "event_time": event_time,
         "binding_id": binding_id,
@@ -434,6 +445,13 @@ def _store_ledger_book(current: dict[str, Any], facts: dict[str, Any], *, event_
         "account_facts": {key: facts.get(key) for key in _LEDGER_BOOK_KEYS},
         "refusal": None,
     }
+    if stored is not None:
+        if not _book_is_newer(candidate, stored):
+            return
+        refused = stored.get("refusal")
+        if isinstance(refused, dict) and _later_than(refused.get("at"), event_time):
+            candidate["refusal"] = refused
+    current["ledger_book"] = candidate
 
 
 _PAPER_ACCOUNT_RETRY_FIRST_SECONDS = 60.0
@@ -1347,7 +1365,7 @@ def _book_signature(current: Optional[dict[str, Any]]) -> Any:
     if not isinstance(stored, dict):
         return None
     refusal = stored.get("refusal")
-    return (stored.get("revision"), stored.get("binding_id"),
+    return (stored.get("revision"), stored.get("binding_id"), stored.get("event_time"),
             refusal.get("code") if isinstance(refusal, dict) else None,
             refusal.get("at") if isinstance(refusal, dict) else None)
 
@@ -1356,12 +1374,7 @@ def _book_supersedes(newer: dict[str, Any], older: dict[str, Any]) -> bool:
     """``newer`` (another summary's stored book) replaces ``older`` for the same account."""
     if not isinstance(newer, dict) or not isinstance(older, dict):
         return False
-    lineage = (newer.get("account_facts") or {}).get("binding_lineage") or []
-    if older.get("binding_id") not in lineage or newer.get("binding_id") == older.get("binding_id"):
-        return False
-    higher = (isinstance(newer.get("revision"), int) and isinstance(older.get("revision"), int)
-              and newer["revision"] > older["revision"])
-    return higher or _later_than(newer.get("event_time"), older.get("event_time"))
+    return newer.get("binding_id") != older.get("binding_id") and _book_is_newer(newer, older, cross_summary=True)
 
 
 def _rebuild_positions(
@@ -1400,6 +1413,8 @@ def _rebuild_positions(
     if book is not None:
         if isinstance(book.get("lineage"), list):
             current["paper_account_lineage_binding_ids"] = list(book["lineage"])
+        else:
+            current.pop("paper_account_lineage_binding_ids", None)
         if book["unavailable"]:
             current.update(positions=[], position_count=None, positions_status="unavailable",
                            positions_unavailable_reason=book["unavailable"])
@@ -3330,9 +3345,14 @@ class RuntimeSummaryProjectionStore:
                     current[_BINDING_SWITCH_KEY] = switch
                 rebuild_positions_needed = True
             if event_type in _STATE_CARRIER_EVENT_TYPES and isinstance(account_facts, dict):
+                account = {
+                    "tenant_id": incoming_tenant_id, "runtime_id": runtime_id,
+                    "capital_pool_id": str(event.get("capital_pool_id") or "").strip(),
+                    "deployment_mode": stage,
+                }
                 _store_ledger_book(
                     current, account_facts, event_time=event_time, binding_id=binding_id,
-                    paper_account=current.get("_paper_account"),
+                    paper_account=account if stage == "paper" and all(account.values()) else None,
                 )
                 af_fill_count = account_facts.get("fill_count")
                 if (
