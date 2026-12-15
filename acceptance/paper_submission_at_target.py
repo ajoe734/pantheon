@@ -170,23 +170,56 @@ def position_exposure(event, position, price, side):
     return number(units * multiplier * price + other + reserved)
 
 
-def submission(event, positions):
+def has_order_or_rejection(event):
+    """A simulated order can be a no-op, unlike the other scoped event types."""
+    if event["event_type"] != "paper_order_simulated":
+        return True
+    metrics = event.get("metrics")
+    parts = (event, event["metadata"], metrics if isinstance(metrics, dict) else {})
+    return not is_noop_order(event) or any(
+        part.get(key) in ("filled", "submitted", "accepted", "rejected") for part in parts
+        for key in ("broker_submission_status", "order_status")
+    ) or any(part.get(key) for part in parts for key in ORDER_IDS + ("order_quantity", "order_count", "fill_count"))
+
+
+def submission(event, positions, single_name):
     meta = event["metadata"]
+    kind = event["event_type"]
+    status = meta.get("broker_submission_status")
+    execution = has_order_or_rejection(event)
+    if (not execution and not meta.get("no_trade_at_submission") and "no_trade_sizing_evidence" not in meta
+            and (meta.get("duplicate_retry") is True or
+                 status in ("not_submitted_signal_noop", "not_submitted_signal_filtered"))):
+        return None
+    side = meta["side"].lower()
+    # The lifecycle children of a fill use the stage name as their action.
+    action = event["metrics"]["action"].lower()
+    require(side in ("buy", "sell") and (action == side or (
+        kind in ("order_submitted", "order_accepted") and action == "paper_" + kind
+    )) and all(part.get(key, side).lower() == side for part in (event, meta) for key in ("action", "side")),
+            "invalid_side")
+    if side == "sell" and not single_name:
+        return None
+    # The futures buy-to-close path exits before sizing when there is no
+    # unreserved short left. A reason string alone cannot prove this.
+    if (not execution and status == "position_already_closed" and meta["kind"] == "stock_future"
+            and meta.get("close_leg") is True and meta.get("no_trade_at_submission") is True
+            and meta["order_status"] == "not_submitted" and meta["decision_status"] == "no_order"
+            and count(meta["permitted_units"]) == 0 and "submission_sizing_evidence" not in meta
+            and "no_trade_sizing_evidence" not in meta
+            and number(meta["reserved_close_quantity"]) >= max(0, -number(meta["holding_quantity"]))):
+        return None
     sizing = meta["submission_sizing_evidence"]
     price = number(sizing["dated_price"], positive=True)
     if meta["kind"] == "cash_share" and meta.get("order_type", "MARKET").upper() == "MARKET":
         require(number(meta["market_price"]) == price, "inconsistent_market_price")
-    side = meta["side"].lower()
-    require(side in ("buy", "sell") and event["metrics"]["action"].lower() == side and all(
-        part.get(key, side).lower() == side for part in (event, meta) for key in ("action", "side")
-    ), "invalid_side")
     # Same precedence as _compute_submission_sizing_evidence. A stale decision
     # price or requested quantity cannot substitute for the submission book.
     target = next((part["target_notional"] for part in (
         meta, meta.get("pre_trade_sizing") or {}, meta.get("expression_decision") or {}
     ) if part.get("target_notional") is not None), None)
     target = number(target, positive=True)
-    if event["event_type"] == "order_rejection" or "no_trade_sizing_evidence" not in meta:
+    if execution or "no_trade_sizing_evidence" not in meta:
         exposure = position_exposure(event, positions[event["event_id"]], price, side)
     else:
         diag = meta["no_trade_sizing_evidence"]
@@ -195,7 +228,7 @@ def submission(event, positions):
         if event["event_id"] in positions:
             actual = position_exposure(event, positions[event["event_id"]], price, side)
             require(round(actual, 6) == exposure, "inconsistent_exposure")
-    return {"event_id": event["event_id"], "journey_id": event["journey_id"],
+    return {"event_id": event["event_id"], "event_type": kind, "journey_id": event["journey_id"],
             "persona_id": event["authority_refs"]["persona_id"], "binding_id": event["binding_id"],
             "signal_id": event["signal_id"], "created_at": event["created_at"], "side": side,
             "dated_price": price, "target_notional": target, "existing_same_direction_exposure": exposure,
@@ -302,49 +335,44 @@ def audit(batch, *, now=None):
         event = row["payload"]
         meta = event["metadata"]
         kind = event["event_type"]
+        single_name = False
         if kind == "order_rejection":
             reasons = [part.get(key) for part in (event, meta)
                        for key in ("reject_reason", "risk_reason", "reason", "broker_submission_status", "reason_code")]
-            if LIMIT not in reasons:
-                if not meta.get("reject_reason"):
-                    pending.append("missing_rejection_reason:" + event["event_id"])
-                continue
-        elif kind == "paper_order_simulated":
-            # A strategy HOLD can also say already_at_target. Only a submission
-            # event may supply the witness, even if it has the same reason.
-            if (meta.get("broker_submission_status") != "no_trade_at_submission"
-                    and not meta.get("no_trade_at_submission") and "no_trade_sizing_evidence" not in meta):
-                continue
-            if meta.get("side") == "sell" and isinstance(event.get("metrics"), dict) and event["metrics"].get("action") == "SELL":
-                continue
-        else:
-            continue
+            single_name = LIMIT in reasons
+            if not single_name and not meta.get("reject_reason"):
+                pending.append("missing_rejection_reason:" + event["event_id"])
         try:
-            sample = submission(event, batch.get("positions", {}))
+            sample = submission(event, batch.get("positions", {}), single_name)
         except EvidenceGap as exc:
             pending.append(str(exc) + ":" + event["event_id"])
             continue
         except INVALID:
             pending.append("submission_evidence_missing_or_invalid:" + event["event_id"])
             continue
-        if kind == "order_rejection":
+        if sample is None:
+            continue
+        if single_name:
             rejections.append(sample)
-            if sample["reached_buy"]:
-                failed.append("at_target_single_name_rejection:" + event["event_id"])
-        elif sample["reached_buy"] and first is None:
+        if not sample["reached_buy"]:
+            continue
+        if has_order_or_rejection(event):
+            reason = "single_name_rejection" if single_name else kind
+            failed.append("at_target_" + reason + ":" + event["event_id"])
+        if first is None:
             first = row
             result["first"] = sample
 
     if first is None:
         pending.append("no_natural_reached_buy")
-    else:
+    elif not has_order_or_rejection(first["payload"]):
         event = first["payload"]
         for row in rows:
             other = row["payload"]
             if (row is first or (other["journey_id"] != event["journey_id"]
                                  and other["signal_id"] != event["signal_id"])):
                 continue
-            if other["event_type"] != "paper_order_simulated":
+            if has_order_or_rejection(other):
                 failed.append("paired_" + other["event_type"] + ":" + other["event_id"])
             elif not (other["metadata"].get("duplicate_retry") is True and is_noop_order(other)):
                 pending.append("ambiguous_submission:" + other["event_id"])
