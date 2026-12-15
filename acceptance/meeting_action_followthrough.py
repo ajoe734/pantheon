@@ -19,12 +19,10 @@ PACKET_PATH = "/bff/ooda/packets/{}"
 MAX_ACTIONS, MAX_PACKETS = 24, 12
 EVIDENCE_STATES = {"submitted", "accepted", "returned"}
 OPEN_STATES = {"open", "in_progress", "waiting_for_input", "returned"}
-# Mirrors the Consultation owner's comparable evidence body: one item_id names one
-# such body. Arrival stamps are not identity, so an exact replay stays legal.
-EVIDENCE_IDENTITY_KEYS = ("kind", "source_owner", "excerpt", "source_id", "subject_fields",
-                          "ticket_id", "origin_meeting_id", "tenant_id", "source_context",
-                          "visibility_scope", "relevance_scope", "source_ref", "source_url",
-                          "evidence_bundle_id", "source_kind", "revision", "artifact_id", "checksum")
+# Provenance the Consultation owner compares when one item_id is recorded again.
+EVIDENCE_PROVENANCE_KEYS = ("ticket_id", "origin_meeting_id", "tenant_id", "source_context",
+                            "visibility_scope", "relevance_scope", "source_ref", "source_url",
+                            "evidence_bundle_id", "source_kind", "revision", "artifact_id", "checksum")
 Fetch = Callable[[str], Any]
 
 
@@ -1064,9 +1062,22 @@ def _item_id(item):
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _identity(item):
-    # Digest, not ==, so that 1, 1.0 and true remain different versions.
-    return _digest({k: item[k] for k in EVIDENCE_IDENTITY_KEYS if item.get(k) not in (None, "", {}, [])})
+def _alias_id(item):
+    return str(item.get("item_id") or item.get("id") or "")
+
+
+def _identity(item, chair):
+    # Same defaults as services/consultation/meetings.py::_evidence_body, so arrival stamps
+    # are ignored. Digest, not ==, so that revision 1, 1.0 and true remain different.
+    item_id = _alias_id(item)
+    return _digest({
+        "kind": str(item.get("kind") or "chair_new_evidence"),
+        "source_owner": str(item.get("source_owner") or chair),
+        "excerpt": str(item.get("excerpt") or item.get("claim") or item_id),
+        "source_id": str(item.get("source_id") or item_id),
+        "subject_fields": item.get("subject_fields") or {},
+        **{k: item[k] for k in EVIDENCE_PROVENANCE_KEYS if item.get(k) not in (None, "", {}, [])},
+    })
 
 
 def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_scope: tuple | None = None,
@@ -1145,8 +1156,8 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
         return finish()
     versions = {}
     for i in _rows(m.get("new_evidence")) + _rows(m.get("case_file_items")):
-        if _item_id(i) in report["in_round_item_ids"]:
-            versions.setdefault(i["item_id"], set()).add(_identity(i))
+        if _alias_id(i) in report["in_round_item_ids"]:  # preloaded items may carry only "id"
+            versions.setdefault(_alias_id(i), set()).add(_identity(i, m.get("chair_persona_id") or ""))
     if any(len(v) > 1 for v in versions.values()):
         fails.append("in_round_item_identity_conflict")
         return finish()

@@ -1014,6 +1014,52 @@ def test_formal_probe_rejects_conflicting_versions_without_printing_bodies(monke
     assert "PRIVATE-BODY" not in out
 
 
+ALIAS = {**{k: v for k, v in REQ.items() if k not in ("item_id", "received_after_round")}, "id": "research:req"}
+
+
+def _replayed(first, second):
+    """The same two versions as a new_evidence replay and as a preloaded `id`-only case file item."""
+    alias = {**{k: v for k, v in second.items() if k not in ("item_id", "received_after_round")},
+             "id": second["item_id"]}
+    return (_named_meeting([first, second], ["research:req"], chair_persona_id="chair"),
+            _named_meeting([first], ["research:req"], case_file_items=[alias], chair_persona_id="chair"))
+
+
+@pytest.mark.parametrize("first,second", [
+    ({"claim": "a"}, {"claim": "b"}),
+    ({"claim": "a"}, {"excerpt": "a"}),
+    ({"excerpt": "a", "claim": "b"}, {"excerpt": "a", "claim": "c"}),
+    ({}, {"source_id": "research:req"}),
+    ({}, {"excerpt": "research:req"}),
+    ({}, {"kind": "chair_new_evidence", "source_owner": "chair", "subject_fields": {}, "checksum": "c1"}),
+    ({}, {"kind": "other"}),
+    ({}, {"source_owner": "someone-else"}),
+    ({}, {"subject_fields": {"k": "v"}}),
+    ({"source_ref": None}, {"source_ref": ""}),
+    ({"claim": "a"}, {"claim": "a", "recorded_at": "later"}),
+])
+def test_identity_verdict_matches_consultation_owner_body(first, second):
+    from services.consultation.meetings import _evidence_body
+
+    first, second = {**REQ, **first}, {**REQ, **second}
+    same = _evidence_body(first, "chair") == _evidence_body(second, "chair")
+    for meeting in _replayed(first, second):
+        r = _named(meeting, revision=1, checksum="c1")
+        assert r["passed"] is same
+        assert r["failed"] == ([] if same else ["in_round_item_identity_conflict"])
+
+
+def test_preloaded_id_alias_conflicts_but_never_proves_in_round_use():
+    other = {**ALIAS, "ticket_id": "rt-other", "revision": 2, "checksum": "c2"}
+    r = _named(_named_meeting([REQ], ["research:req"], case_file_items=[other]))
+    assert r["failed"] == ["in_round_item_identity_conflict"] and r["named_ticket"]["status"] != "used"
+    stamped = {**ALIAS, "received_after_round": 1}
+    meeting = _named_meeting([REQ], ["research:req"])
+    meeting["new_evidence"] = [stamped]
+    r = _named(meeting)
+    assert r["failed"] == ["in_round_item_identity_missing"] and r["named_ticket"]["status"] != "used"
+
+
 def return_source_chain():
     data = returned_chain()
     row = data[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
