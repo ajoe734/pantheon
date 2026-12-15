@@ -86,18 +86,40 @@ all of them as recorded for that request:
  "keyword_terms": [], "signature": ""}
 ```
 
-`signature` is `replay_rankings.sign_context(key, query_text, entry)`: an
-HMAC-SHA256 over the query text and every other field, keyed by the secret in
-`PANTHEON_REPLAY_CONTEXT_KEY`, which only the party that held the original
-request can produce. Without the key, or if a field was edited or the entry
-belongs to another query, the context is refused (`access_context_untraceable`).
+At serving time, with the resolved `SearchAccessContext` and the exact
+`SearchRequest` passed to the gateway, the in-memory conversion is
+
+```python
+from services.search.evaluation.replay_context import build_replay_context
+
+entry = build_replay_context(request, context, signing_key=key, query_text=body.query)
+```
+
+The caller supplies a nonempty byte key. The helper performs no I/O. Supply
+the exact text that will go to `record_query` because the log retains outer
+whitespace and `SearchRequest.query` strips it. Omitting `query_text` signs
+`request.query`. A different effective query, conflicting request and access
+identities, or a structured alpha request raises `ReplayContextError`.
+
+The entry contains the effective `SearchFilters.to_dict()` after source type,
+time window and purpose normalization. The gateway uses these filters for
+eligibility. Replay checks the actor for consistency at capture and retains the
+resolved roles and scopes. The wire format excludes actor and trace metadata.
+Comparison modes set their own retrieval mode and depth. The original query
+text stays in the log and participates in the signature.
+
+`replay_context.sign_context` (also exported by `replay_rankings`) computes
+HMAC-SHA256 over the exact query text and all other entry fields. The evaluator
+reads the verification key from `PANTHEON_REPLAY_CONTEXT_KEY`. A missing key
+or a signature mismatch yields `access_context_untraceable`.
 Time filters (`event_time_*`, `available_time_lte`) must parse or the context is
 refused (`access_context_invalid`). All of this is checked before the evidence
-file or the database is opened.
+file or retrieval backend is opened for ranking.
 
-Nothing is defaulted or inferred, and the identity fields must match the logged
-row. Documents that became
-available after `recorded_at` are excluded. If any batch query has a missing or
+All top-level fields are required. The request, tenant, persona and workspace
+must match the logged row. The cutoff is the earlier of the signed `as_of`
+and `recorded_at`, or `recorded_at` alone when `as_of` is null.
+If any batch query has a missing or
 unusable context, nothing is replayed (`access_context_*` in `missing`).
 
 For each query the authorized evidence objects must all be eligible rows of the
@@ -108,8 +130,14 @@ are now, not as they were when the request was served.
 
 ### Known gaps for real data
 
-- No producer records or signs replay contexts, so a comparison of recorded live
-  queries stops at `access_context_unavailable` / `access_context_untraceable`.
+- The serving path does not yet call the converter or persist a receipt. The
+  next step for `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113` is to pass the
+  resolved request through `_record_served_query` and bind its signed entry
+  to the returned `query_log_id` inside the existing `record_query` transaction.
+  The signature alone cannot establish that association. Review the storage
+  budget, retention, cleanup and manifest before enabling any writer.
+  Never reconstruct contexts from historical rows. Evaluation still needs
+  actual request-time receipts.
 - `keyword_fallback` cannot keep `keyword_terms`, so a query that has them makes
   that mode `mode_unavailable` (exit 2, no metrics) rather than ranking without them.
 - The streaming Postgres evidence repository refuses to list more than 2000
@@ -125,9 +153,13 @@ Offline tests are wiring checks, not retrieval-quality or hosted evidence.
 
 ### Tests
 
+`services/search/tests/test_retrieval_replay_context.py` checks the domain
+objects, signed JSON, the existing `prepare` entry point and batch refusal
+using an isolated test key.
+
 `services/search/tests/test_retrieval_eval_replay.py` has two kinds of test.
 The offline ones use a stand-in for the PostgreSQL backend and check wiring and
-admission only. The seven `test_pg_*` tests run the real lexical, dense, hybrid
+admission only. The eight `test_pg_*` tests run the real lexical, dense, hybrid
 and second-stage rankings, the read-only session and the CLI against a throwaway
 container of the image `docker-compose.yml` pins for `retrieval-postgres`
 (`PGVECTOR_IMAGE` in `test_index_one_active_row_per_page.py`). The container
