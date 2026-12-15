@@ -16764,6 +16764,54 @@ class TaskMetadataTests(unittest.TestCase):
                     ["IDENTITY-PIN-001", "Codex", "Codex2"],
                 )
 
+    def test_assign_cannot_move_or_repair_an_approved_pr(self) -> None:
+        binding = {"pr": 42, "head_sha": "a" * 40, "head_branch": "task/BOUND", "base": "dev"}
+        task = {
+            "id": "BOUND", "owner": "Claude2", "reviewer": "Codex2", "generation": 1,
+            "status": "review_approved", "delivery_binding": {"kind": "pull_request", **binding},
+            "review_binding": binding,
+            "github_review_bridge": {**binding, "decision": "approve", "actor": "Codex2"},
+        }
+        self.state["tasks"].append(task)
+        with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
+            for pair in (("Claude", "Codex2"), ("Claude2", "Codex"), ("Claude", "Codex"),
+                         ("Claude2", "Codex2")):
+                before = deepcopy(self.state)
+                with self.subTest(pair=pair), self.assertRaisesRegex(SystemExit, "PR approval"):
+                    ai_status.command_assign(self.state, ["BOUND", *pair])
+                self.assertEqual(self.state, before)
+            task.update(owner="Claude", reviewer="Codex", generation=2)
+            before = deepcopy(self.state)
+            with self.assertRaisesRegex(SystemExit, "PR approval"):
+                ai_status.command_assign(self.state, ["BOUND", "Claude2", "Codex2"])
+            self.assertEqual(self.state, before)
+            self.assertEqual(self._test_log_file.read_bytes(), b"")
+            # The native recovery gives up approval before a new assignment.
+            _command_reopen(self.state, ["BOUND", "Return for fresh independent review"])
+            self.assertEqual(task["status"], "in_progress")
+            for key in ("review_binding", "delivery_binding", "github_review_bridge"):
+                self.assertNotIn(key, task)
+            ai_status.command_assign(self.state, ["BOUND", "Claude2", "Codex2"])
+            self.assertEqual(task["generation"], 3)
+
+    def test_assign_checks_expected_status_and_generation_before_mutation(self) -> None:
+        task = {"id": "CAS", "owner": "Claude2", "reviewer": "Codex2",
+                "status": "in_progress", "generation": 2, "github_review_bridge": {"decision": "reopen"}}
+        self.state["tasks"].append(task)
+        before = deepcopy(self.state)
+        with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
+            for status, generation in (("todo", "2"), ("in_progress", "1")):
+                with mock.patch.dict(os.environ, TASK_ASSIGN_EXPECTED_STATUS=status,
+                                     TASK_ASSIGN_EXPECTED_GENERATION=generation):
+                    with self.assertRaisesRegex(SystemExit, "compare-and-swap mismatch"):
+                        ai_status.command_assign(self.state, ["CAS", "Claude", "Codex"])
+                    self.assertEqual(self.state, before)
+                    self.assertEqual(self._test_log_file.read_bytes(), b"")
+            with mock.patch.dict(os.environ, TASK_ASSIGN_EXPECTED_STATUS="in_progress",
+                                 TASK_ASSIGN_EXPECTED_GENERATION="2"):
+                ai_status.command_assign(self.state, ["CAS", "Claude", "Codex"])
+            self.assertEqual(task["generation"], 3)
+
     def test_reassignment_rejects_legacy_identity_pinned_acceptance(self) -> None:
         self.state["tasks"].append(
             {

@@ -1,0 +1,87 @@
+{
+ "task_id": "PANTHEON-WORK-PACKAGES-20261215",
+ "repository": "ajoe734/pantheon",
+ "base_branch": "dev",
+ "change_type": "documentation only; no code, workflow, configuration or task state changes",
+ "source": {
+  "pull_request": "https://github.com/ajoe734/pantheon/pull/8928",
+  "head_sha": "f76facbdab744cf2b30ded9d97d9cd02189c73c5",
+  "note": "First version of the specifications, written by ChatGPT. Every item was re-read against the code, the task records and the workflow runs, and corrected in place. The structured copy (work_items.json) is not carried over, so there is one source for each item."
+ },
+ "read_at": {
+  "date": "2026-12-15",
+  "pantheon_dev": "ec258f0cd7a2507d81dc4c2cb333f4e5ab4e23ef (first full reading); 548c6c9833098f168b6d9102a2f465675f85125d (second reading)",
+  "execute_plans_dev": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b (reading); 122eb1f43ac5e2162c295c26ce21f58e2510958b (item F06 after #1241 merged)",
+  "task_records": "live TaskStore and archive, read only",
+  "refreshed": [
+   "2026-12-15 about 09:40Z: items L03, L04, L07 and L10",
+   "2026-12-15 about 12:55Z: item L05 after the operator decision and the ledger owner ruling; L03 after #8955 merged; L10 after the first minute-bar intake; #8890 closed",
+   "2026-12-15 between 14:03Z and 14:10Z: every item compared with all live tasks and with tasks archived since 2026-12-14 12:00Z by artifact path; every quoted task and pull request state compared with the task records and GitHub; items P01-P04, P07-P09, F02, F04, F06, L01, L02, L04-L06, L10, L12 and L15 corrected"
+  ]
+ },
+ "items": {
+  "total": 36,
+  "new_task_needed": 17,
+  "continues_existing_task": 9,
+  "no_new_task": 6,
+  "roadmap": 4
+ },
+ "register": {
+  "pull_request": "https://github.com/ajoe734/pantheon/pull/8945",
+  "note": "Defects confirmed here that had no row are recorded there, so each item that needs a new task points to an existing register row."
+ },
+ "checks": [
+  {
+   "check": "relative links and anchors in the work-package folder",
+   "result": "0 broken"
+  },
+  {
+   "check": "every item has a priority, a disposition and a register line; the index is generated from the item files",
+   "result": "36 of 36"
+  },
+  {
+   "check": "every item has acceptance, resource-limit and pinned-source sections",
+   "result": "36 of 36"
+  },
+  {
+   "check": "quoted task states and pull request states against the task records and GitHub, last run between 14:06Z and 14:10Z",
+   "result": "no mismatch; no task id without a record"
+  },
+  {
+   "check": "Markdown table column counts",
+   "result": "consistent"
+  },
+  {
+   "check": "git diff --check",
+   "result": "clean"
+  }
+ ],
+ "limits": [
+  "Hosted was not accessed; hosted statements come from workflow artifacts, task records and the problem register.",
+  "Task states are a 2026-12-15 reading and go out of date.",
+  "Resource fields marked as to be measured have no number yet.",
+  "Findings that could not be confirmed are marked as open inside the item."
+ ],
+ "residual_findings": [
+  "The 1-minute bar reconciliation rule cannot pass any day until it is changed; the change needs an operator decision (item L10, register row of RC2 1-minute KBar).",
+  "The WP1.6 register row does not yet record the results of steps 4b and 4c and still says step 4c skips an unchanged frontend; its owner updates it before step 4d (item L12).",
+  "The frontend maintenance record (execute-plans, item F06) still says that per-file hashes are in its evidence file; they were removed when the file was shortened."
+ ],
+ "decisions": [
+  {
+   "decision": "Replacing a binding that holds positions is proven on hosted only from a natural event (item L05).",
+   "by": "operator",
+   "at": "2026-12-15"
+  },
+  {
+   "decision": "One account with a passed row and non-empty retired_holdings is enough for that acceptance item; an overall exit 77 is still reported as 77.",
+   "by": "persona-loop owner 77b586b6",
+   "at": "2026-12-15"
+  },
+  {
+   "decision": "Pull request 8890 (2026-12-14 system audit) is closed without merging; its branch is kept.",
+   "by": "operator",
+   "at": "2026-12-15"
+  }
+ ]
+}
