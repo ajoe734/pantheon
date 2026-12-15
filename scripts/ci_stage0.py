@@ -698,11 +698,6 @@ def _split_nightly_issues(
     return opened, closed
 
 
-def _normalize_open_nightly_issues(open_issues: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    opened, _ = _split_nightly_issues(open_issues)
-    return opened
-
-
 def _format_nightly_failure_body(
     *,
     conclusion: str,

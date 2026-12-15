@@ -1,0 +1,219 @@
+Validation log excerpts — 2026-12-15 Asia/Taipei
+These are labelled excerpts with ANSI codes, workspace prefixes and trailing whitespace normalized, not full logs. Raw log SHA-256 values are in cleanup_evidence.json.
+No hosted or browser acceptance is implied.
+
+## root_agora_tests.log
+..................................                                       [100%]
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+services/research/strategy_spec/normalizer.py:21
+services/research/strategy_spec/normalizer.py:21
+  <workspace>/pantheon_1215/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+178 passed, 4 warnings in 63.80s (0:01:03)
+
+## persona_cleanup_pricing_tests.log
+<workspace>/work_1215/be-venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+.............................................                            [100%]
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+45 passed, 1 warning in 2.16s
+
+## persona_cleanup_terminal_tests.log
+>           raise AssertionError(
+                f"{case_id} expected {len(signals)} terminal outcomes, got "
+                f"{len(fills)} fills, {len(outcomes['rejections'])} rejections, "
+                f"{len(outcomes['no_trades'])} no trades: {snapshot}"
+            )
+E           AssertionError: case-terminal expected 1 terminal outcomes, got 0 fills, 0 rejections, 0 no trades: {'runtime_role': 'pantheon-paper-execution-runtime', 'runtime_mode': 'paper', 'runtime_id': 'runtime-case-terminal', 'runtime_manager_url': 'http://runtime-manager:8081', 'telemetry_url': None, 'workspace_ref': None, 'auth_profile_ref': None, 'persona_id': None, 'session_id': None, 'trace_id': 'trace-case-terminal', 'request_id': 'request-case-terminal', 'isolation_ready': False, 'binding_context_complete': False, 'runtime_manager_auth': {'configured': True, 'source': 'env', 'token_length': 24, 'used_default': False, 'token_env': 'PANTHEON_RUNTIME_MANAGER_TOKEN', 'token_file_env': 'PANTHEON_RUNTIME_MANAGER_TOKEN_FILE'}, 'authority_refs': {'write_owner': 'runtime-manager', 'authority_source': 'runtime_binding', 'runtime_role': 'pantheon-paper-execution-runtime', 'runtime_mode': 'paper', 'trace_id': 'trace-case-terminal', 'request_id': 'request-case-terminal'}, 'status': 'ok', 'runtime_package': 'paper_execution_runtime', 'runtime_package_version': 'ep4', 'paper_execution_ready': True, 'signal_consumer_ready': True, 'signal_store': {'kind': 'memory_pending_signal_store', 'queue_depth': 0, 'batch_size': 1}, 'runtime_context': {'loaded': False, 'context_source': 'unavailable', 'runtime_binding_id': None, 'deployment_stage': None}, 'binding_lookup': {'resolved': True, 'binding_id': 'binding-case-terminal', 'status': 'active', 'deployment_mode': 'paper', 'capital_pool_id': 'pool-usability-persona-terminal', 'plan_id': 'plan-usability-persona-terminal', 'artifact_id': 'artifact-strat-terminal', 'artifact_version': '3000.1.0', 'persona_capital_binding_id': 'pcb-usability-persona-terminal', 'source': 'runtime_manager', 'last_sync_at': '2026-12-15T01:00:11Z', 'last_error': None}, 'telemetry': {'enabled': True, 'url': 'memory://agent-usability-validation', 'sent': 3, 'failed': 0, 'last_error': None}, 'queue_lag_ms': 0.0, 'event_delivery_lag_ms': None, 'delivery_lag_ms': None, 'lifecycle_outbox': {'schema_version': 'paper_lifecycle_telemetry_outbox.v1', 'path': '/tmp/pytest-of-agent/pytest-5/test_execute_signals_accepts_a0/lifecycle-outbox.json', 'status': 'ok', 'pending_count': 0, 'chain_count': 0, 'oldest_admission_no': None, 'last_error': None, 'persistence_error': None, 'delivery_error': None}, 'pending_fill_publication_count': 0, 'fill_publication_error': None, 'paper_state': {'started_at': '2026-12-15T01:00:11Z', 'last_poll_at': '2026-12-15T01:00:11Z', 'last_drain_at': '2026-12-15T01:00:11Z', 'last_skipped_status': None, 'last_heartbeat_at': '2026-12-15T01:00:11Z', 'poll_count': 1, 'processed_signal_count': 1, 'execution_event_count': 1, 'queue_lag_ms': 0.0, 'event_delivery_lag_ms': None, 'delivery_lag_ms': None, 'bracket_order_execution_enabled': True, 'bracket_order_execution_stage': 'paper', 'positions': [], 'open_bracket_orders': [], 'recent_order_events': [{'event_id': '37335bf7-27e1-48b1-b4d5-fc98b34def70', 'event_type': 'order_rejection', 'symbol': 'AAPL', 'quantity': 0.0, 'fill_price': 100.0, 'action': 'market_order', 'submitted_to_broker': False, 'created_at': '2026-12-15T01:00:11Z', 'broker_submission_status': 'invalid_paper_fill', 'metadata': {'signal_id': 'sig-sell-1', 'strategy_id': 'strat-terminal', 'source_worker': 'persona-terminal-acceptance', 'binding_id': 'binding-case-terminal', 'quantity_type': 'SHARES', 'order_type': 'MARKET', 'market_price': 100.0, 'requested_quantity': 3.0, 'reject_reason': 'invalid_market_fill', 'rejection_status': 'rejected', 'order_status': 'rejected', 'rejected_order_count': 1, 'diagnostic': 'starting cash unavailable: capital pool pool-usability-persona-terminal not readable'}}], 'futures_mark_diagnostic': None, 'performance_telemetry': {'status': 'no_fills', 'attempted_at': '2026-12-15T01:00:11Z', 'valuation_method': 'fill_cash_ledger_mark_to_market', 'fill_count': 0, 'mark_source': {'source': 'source_ingest', 'url': None, 'enabled': False, 'last_refresh_at': None, 'last_error': None, 'indexed_mark_count': 0, 'max_mark_age_seconds': 172800.0, 'requested_symbols': []}, 'code': 'performance_no_fills'}, 'member_virtual_books': [], 'last_error': None}, 'stub_mode': False}
+
+services/persona/agent_usability_validation.py:10119: AssertionError
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED scripts/test_probe_dev_runtime_paper_lifecycle.py::test_execute_signals_accepts_a_real_negative_sell_fill
+1 failed, 5 passed, 73 deselected, 1 warning in 1.86s
+
+## persona_cleanup_terminal_baseline.log
+            "signed_return": round(signed_return, 10),
+            "drawdown": round(drawdown, 10),
+            "turnover": round(turnover, 10),
+            "leg_evaluations": leg_evaluations,
+>       }
+E       AssertionError: case-terminal expected 1 terminal outcomes, got 0 fills, 0 rejections, 0 no trades: {'runtime_role': 'pantheon-paper-execution-runtime', 'runtime_mode': 'paper', 'runtime_id': 'runtime-case-terminal', 'runtime_manager_url': 'http://runtime-manager:8081', 'telemetry_url': None, 'workspace_ref': None, 'auth_profile_ref': None, 'persona_id': None, 'session_id': None, 'trace_id': 'trace-case-terminal', 'request_id': 'request-case-terminal', 'isolation_ready': False, 'binding_context_complete': False, 'runtime_manager_auth': {'configured': True, 'source': 'env', 'token_length': 24, 'used_default': False, 'token_env': 'PANTHEON_RUNTIME_MANAGER_TOKEN', 'token_file_env': 'PANTHEON_RUNTIME_MANAGER_TOKEN_FILE'}, 'authority_refs': {'write_owner': 'runtime-manager', 'authority_source': 'runtime_binding', 'runtime_role': 'pantheon-paper-execution-runtime', 'runtime_mode': 'paper', 'trace_id': 'trace-case-terminal', 'request_id': 'request-case-terminal'}, 'status': 'ok', 'runtime_package': 'paper_execution_runtime', 'runtime_package_version': 'ep4', 'paper_execution_ready': True, 'signal_consumer_ready': True, 'signal_store': {'kind': 'memory_pending_signal_store', 'queue_depth': 0, 'batch_size': 1}, 'runtime_context': {'loaded': False, 'context_source': 'unavailable', 'runtime_binding_id': None, 'deployment_stage': None}, 'binding_lookup': {'resolved': True, 'binding_id': 'binding-case-terminal', 'status': 'active', 'deployment_mode': 'paper', 'capital_pool_id': 'pool-usability-persona-terminal', 'plan_id': 'plan-usability-persona-terminal', 'artifact_id': 'artifact-strat-terminal', 'artifact_version': '3000.1.0', 'persona_capital_binding_id': 'pcb-usability-persona-terminal', 'source': 'runtime_manager', 'last_sync_at': '2026-12-15T01:01:14Z', 'last_error': None}, 'telemetry': {'enabled': True, 'url': 'memory://agent-usability-validation', 'sent': 3, 'failed': 0, 'last_error': None}, 'queue_lag_ms': 0.0, 'event_delivery_lag_ms': None, 'delivery_lag_ms': None, 'lifecycle_outbox': {'schema_version': 'paper_lifecycle_telemetry_outbox.v1', 'path': '/tmp/pytest-of-agent/pytest-6/test_execute_signals_accepts_a0/lifecycle-outbox.json', 'status': 'ok', 'pending_count': 0, 'chain_count': 0, 'oldest_admission_no': None, 'last_error': None, 'persistence_error': None, 'delivery_error': None}, 'pending_fill_publication_count': 0, 'fill_publication_error': None, 'paper_state': {'started_at': '2026-12-15T01:01:14Z', 'last_poll_at': '2026-12-15T01:01:14Z', 'last_drain_at': '2026-12-15T01:01:14Z', 'last_skipped_status': None, 'last_heartbeat_at': '2026-12-15T01:01:14Z', 'poll_count': 1, 'processed_signal_count': 1, 'execution_event_count': 1, 'queue_lag_ms': 0.0, 'event_delivery_lag_ms': None, 'delivery_lag_ms': None, 'bracket_order_execution_enabled': True, 'bracket_order_execution_stage': 'paper', 'positions': [], 'open_bracket_orders': [], 'recent_order_events': [{'event_id': 'c39b25b1-3a48-4a0c-91c3-e634ff95248a', 'event_type': 'order_rejection', 'symbol': 'AAPL', 'quantity': 0.0, 'fill_price': 100.0, 'action': 'market_order', 'submitted_to_broker': False, 'created_at': '2026-12-15T01:01:14Z', 'broker_submission_status': 'invalid_paper_fill', 'metadata': {'signal_id': 'sig-sell-1', 'strategy_id': 'strat-terminal', 'source_worker': 'persona-terminal-acceptance', 'binding_id': 'binding-case-terminal', 'quantity_type': 'SHARES', 'order_type': 'MARKET', 'market_price': 100.0, 'requested_quantity': 3.0, 'reject_reason': 'invalid_market_fill', 'rejection_status': 'rejected', 'order_status': 'rejected', 'rejected_order_count': 1, 'diagnostic': 'starting cash unavailable: capital pool pool-usability-persona-terminal not readable'}}], 'futures_mark_diagnostic': None, 'performance_telemetry': {'status': 'no_fills', 'attempted_at': '2026-12-15T01:01:14Z', 'valuation_method': 'fill_cash_ledger_mark_to_market', 'fill_count': 0, 'mark_source': {'source': 'source_ingest', 'url': None, 'enabled': False, 'last_refresh_at': None, 'last_error': None, 'indexed_mark_count': 0, 'max_mark_age_seconds': 172800.0, 'requested_symbols': []}, 'code': 'performance_no_fills'}, 'member_virtual_books': [], 'last_error': None}, 'stub_mode': False}
+
+services/persona/agent_usability_validation.py:10162: AssertionError
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED scripts/test_probe_dev_runtime_paper_lifecycle.py::test_execute_signals_accepts_a_real_negative_sell_fill
+1 failed, 1 warning in 0.57s
+
+## ledger_ops_script_tests_final.log
+........................................................................ [ 82%]
+..............................                                           [100%]
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+scripts/test_bootstrap_dev_paper_baseline.py::test_deployment_owner_read_auth_boundary_with_default_bff_consumer
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] scripts/test_bootstrap_dev_paper_baseline.py:756: docker is not available in this environment
+SKIPPED [1] scripts/test_bootstrap_dev_paper_baseline.py:866: docker is not available in this environment
+SKIPPED [1] scripts/test_bootstrap_dev_paper_baseline.py:911: docker is not available in this environment
+171 passed, 3 skipped, 2 warnings in 43.73s
+
+## ledger_ops_runtime_tests_final.log
+<workspace>/work_1215/be-venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+...........s............................................................ [ 49%]
+......................................................... [ 88%]
+sssssssssssssssss                                                        [100%]
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] services/execution/lean_runtime/test_member_virtual_book.py:189: vectorbt not installed
+SKIPPED [17] ../work_1215/be-venv/lib/python3.12/site-packages/_pytest/unittest.py:521: No owned disposable PostgreSQL available for durable lineage restart test
+128 passed, 18 skipped, 1 warning, 15 subtests passed in 8.40s
+
+## ledger_ops_ci_bridge_tests.log
+<workspace>/work_1215/be-venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+............................                                   [100%]
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+28 passed, 220 deselected, 1 warning, 10 subtests passed in 1.55s
+
+## fe_cleanup_typecheck.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> vite_react_shadcn_ts@0.0.0 typecheck
+> tsc -p tsconfig.app.json --noEmit
+
+
+## fe_cleanup_build.log
+dist/assets/vue-vine-CQOfvN7w.js                        190.05 kB │ gzip:  17.98 kB
+dist/assets/evidence-Bj_QbP3d.js                        200.27 kB │ gzip:  48.10 kB
+dist/assets/wolfram-lXgVvXCa.js                         262.39 kB │ gzip:  77.14 kB
+dist/assets/cytoscape.esm-CUqq0XTU.js                   443.69 kB │ gzip: 142.35 kB
+dist/assets/wardley-L42UT6IY-CUP-N95p.js                615.21 kB │ gzip: 148.58 kB
+dist/assets/wasm-CG6Dc4jp.js                            622.34 kB │ gzip: 230.29 kB
+dist/assets/cpp-CofmeUqb.js                             626.08 kB │ gzip:  44.82 kB
+dist/assets/registry-DvR-iFyr.js                        705.61 kB │ gzip: 175.04 kB
+dist/assets/VegaLiteChartAdapter-BAPsz8vQ.js            741.31 kB │ gzip: 257.63 kB
+dist/assets/emacs-lisp-C9XAeP06.js                      779.85 kB │ gzip: 196.03 kB
+dist/assets/agora-p6hpNHG6.js                         1,027.77 kB │ gzip: 243.59 kB
+dist/assets/EChartsAdapter-CSHkng--.js                1,149.63 kB │ gzip: 387.22 kB
+dist/assets/index-B5IcLbA7.js                         1,244.53 kB │ gzip: 419.72 kB
+dist/assets/mermaid-GHXKKRXX-BgX2PTuz.js              1,768.44 kB │ gzip: 511.21 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 39.05s
+
+## fe_cleanup_standard_tests.log
+⎯⎯⎯⎯⎯⎯ Unhandled Error ⎯⎯⎯⎯⎯⎯⎯
+Error: Playwright browser executable(s) missing: /home/agent/.cache/ms-playwright/chromium-1255 (chromium executable), /home/agent/.cache/ms-playwright/chromium_headless_shell-1255 (chrome-headless-shell executable). Install them in a workflow step before `npm run test` (npx --no-install playwright install chromium chromium-headless-shell).
+ ❯ Object.setup src/test/playwright-browsers.global-setup.ts:76:15
+     72|     );
+     73|   }
+     74| }
+       |  ^
+     75|
+ ❯ TestProject._initializeGlobalSetup node_modules/vitest/dist/chunks/cli-api.DVe0nWUx.js:7084:50
+ ❯ Vitest.initializeGlobalSetup node_modules/vitest/dist/chunks/cli-api.DVe0nWUx.js:9734:35
+ ❯ node_modules/vitest/dist/chunks/cli-api.DVe0nWUx.js:9646:5
+ ❯ Vitest.runFiles node_modules/vitest/dist/chunks/cli-api.DVe0nWUx.js:9676:10
+ ❯ Vitest.start node_modules/vitest/dist/chunks/cli-api.DVe0nWUx.js:9564:18
+ ❯ startVitest node_modules/vitest/dist/chunks/cli-api.DVe0nWUx.js:10520:8
+ ❯ start node_modules/vitest/dist/chunks/cac.BfaZ95xE.js:1414:15
+ ❯ CAC.run node_modules/vitest/dist/chunks/cac.BfaZ95xE.js:1393:2
+
+
+
+
+
+## fe_cleanup_jsdom_tests.log
+⚠️ React Router Future Flag Warning: Relative route resolution within Splat routes is changing in v7. You can use the `v7_relativeSplatPath` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_relativesplatpath.
+
+stderr | src/management/pages/oversight/CockpitOverview.test.tsx > cockpit from hosted-shape payloads > issues exactly five hooks (was seven; countdown replaces list) and the real loaders request none of the dropped routes
+⚠️ React Router Future Flag Warning: React Router will begin wrapping state updates in `React.startTransition` in v7. You can use the `v7_startTransition` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_starttransition.
+⚠️ React Router Future Flag Warning: Relative route resolution within Splat routes is changing in v7. You can use the `v7_relativeSplatPath` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_relativesplatpath.
+
+ ✓ src/management/components/cockpit/__tests__/ControlRoomSlimViews.test.tsx (12 tests) 418ms
+ ✓ src/management/pages/oversight/CockpitOverview.test.tsx (10 tests) 651ms
+ ✓ src/management/navigation/managementRouteManifest.test.ts (23 tests) 12ms
+ ✓ src/lib/stateMachines/coverage.test.ts (25 tests) 20ms
+ ✓ src/test/srcm-p1-mgmt-ui-hosted-source-contract.test.ts (6 tests) 5ms
+ ✓ src/test/persona-hosted-proof-env.test.ts (6 tests) 451ms
+ ✓ src/test/ppl-alloc-009-hosted-auth-source-contract.test.ts (3 tests) 3ms
+ ✓ src/components/layout/LiveStatusBanner.test.tsx (4 tests) 88ms
+
+ Test Files  11 passed (11)
+      Tests  152 passed (152)
+   Start at  09:02:46
+   Duration  9.64s (transform 3.14s, setup 1.14s, collect 7.29s, tests 3.54s, environment 3.75s, prepare 792ms)

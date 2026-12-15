@@ -1,0 +1,1439 @@
+{
+  "record_id": "PANTHEON-DELIVERY-CLEANUP-20261215",
+  "date": "2026-12-15",
+  "timezone": "Asia/Taipei",
+  "source_baselines": {
+    "pantheon": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+    "execute-plans": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b"
+  },
+  "classification": "Mixed product runtime, frontend and delivery-support cleanup; not tooling-only. Same-family peer checks are not canonical review approval.",
+  "review_scope": "Caller and import graph verification, AST comparison, targeted existing tests, cross-review of task/source semantics. No claim of exhaustive whole-repo dead-code absence.",
+  "source_changes": {
+    "backend_removed_functions": 17,
+    "backend_changed_files": 16,
+    "backend_test_files_migrated": 3,
+    "frontend_removed_source_modules": 40,
+    "frontend_removed_workflow_wrappers": 3,
+    "frontend_removed_direct_dependencies": 15,
+    "frontend_removed_lock_nodes": 38,
+    "frontend_added_lock_nodes": 0,
+    "frontend_changed_retained_lock_nodes": 0
+  },
+  "root_agora": {
+    "removed": [
+      {
+        "path": "services/control-plane/bff/agora/widget_registry.py",
+        "symbols": [
+          "_apply_layout_ops"
+        ],
+        "orphan_constants": [
+          "_VALID_LAYOUT_OPS",
+          "SUPPORTED_WIDGET_SPEC_VERSIONS"
+        ],
+        "orphan_imports": [
+          "copy"
+        ],
+        "canonical": "TradingRoomService.update_workspace_layout → routes/common._apply_workspace_layout_ops → validated ETag/CAS/idempotent workspace transaction",
+        "reason": "Uncalled legacy recipe mutation helper; full tracked source/config/tests have no runtime caller. Active workspace implementation and immutable registry releases are retained.",
+        "full_snapshot_reference_inventory": [
+          {
+            "symbol": "_apply_layout_ops",
+            "path": "services/control-plane/bff/agora/widget_registry.py",
+            "line": 195,
+            "kind": "definition_or_source"
+          },
+          {
+            "symbol": "_VALID_LAYOUT_OPS",
+            "path": "services/control-plane/bff/agora/widget_registry.py",
+            "line": 38,
+            "kind": "definition_or_source"
+          },
+          {
+            "symbol": "SUPPORTED_WIDGET_SPEC_VERSIONS",
+            "path": "services/control-plane/bff/agora/widget_registry.py",
+            "line": 287,
+            "kind": "definition_or_source"
+          }
+        ]
+      },
+      {
+        "path": "services/control-plane/bff/agora/interaction/persona_client.py",
+        "symbols": [
+          "_bool_from_env"
+        ],
+        "orphan_constants": [],
+        "orphan_imports": [
+          "os"
+        ],
+        "canonical": "build_canonical_persona_client → create_read_surface_ports → canonical Persona owner",
+        "reason": "Uncalled environment helper; no production or test caller. Canonical read client construction is unchanged.",
+        "full_snapshot_reference_inventory": [
+          {
+            "symbol": "_bool_from_env",
+            "path": ".orchestrator/reviews/SVC-BLUEPRINT-BFF-READ-CUTOFF-WAVE4-review-claude.md",
+            "line": 35,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "ai-task-archive/tasks/SVC-SURFACES.json",
+            "line": 54,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/02-architecture/product-aggregate-ownership.yaml",
+            "line": 2790,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7820,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7821,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7822,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7823,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7824,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7825,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7826,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7827,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7828,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7829,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7830,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7831,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7832,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7833,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7834,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7835,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7836,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7837,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7841,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7866,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 7868,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/04/pantheon_full_product_operation_audit_2026-08-29/EXECUTION_TASK_CATALOG_2026-08-30.json",
+            "line": 69192,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/deployment/evidence/BFF-AUDIT-ADMISSION-PERSONA-DUPLICATE-CORRECTIVE-001/evidence.json",
+            "line": 58,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/deployment/evidence/BFF-AUDIT-ADMISSION-PERSONA-DUPLICATE-CORRECTIVE-001/evidence.json",
+            "line": 67,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/deployment/evidence/BFF-AUDIT-ADMISSION-PERSONA-DUPLICATE-CORRECTIVE-001/evidence.json",
+            "line": 219,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/deployment/evidence/BFF-AUDIT-ADMISSION-PERSONA-DUPLICATE-CORRECTIVE-001/evidence.json",
+            "line": 1242,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/deployment/evidence/BFF-AUDIT-ADMISSION-PERSONA-DUPLICATE-CORRECTIVE-001/evidence.json",
+            "line": 1252,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/deployment/evidence/BFF-AUDIT-ADMISSION-PERSONA-DUPLICATE-CORRECTIVE-001/evidence.json",
+            "line": 1270,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "docs/reviews/2026-04-28-svc-surfaces-claude-review.md",
+            "line": 37,
+            "kind": "historical_text_or_other_module_reviewed"
+          },
+          {
+            "symbol": "_bool_from_env",
+            "path": "services/control-plane/bff/agora/interaction/persona_client.py",
+            "line": 34,
+            "kind": "definition_or_source"
+          }
+        ]
+      }
+    ],
+    "ast_proof": [
+      {
+        "path": "services/control-plane/bff/agora/widget_registry.py",
+        "remaining_ast_identical": true,
+        "remaining_ast_sha256": "bb59c6b6e3e1fa0cd15514e607950c0b37c7e8fd9af9a5828f690aedfaa87a84"
+      },
+      {
+        "path": "services/control-plane/bff/agora/interaction/persona_client.py",
+        "remaining_ast_identical": true,
+        "remaining_ast_sha256": "ae697f0a0afe2ff83dae46f431a69624e51c090d9a0ea7bef0eeb1fa4f66a408"
+      }
+    ],
+    "validation": {
+      "command": "python -m pytest -q services/control-plane/bff/agora/interaction/test_persona_client.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/agora/trading_room/test_trading_room.py services/control-plane/bff/agora/trading_room/test_workspace_atomic_cas.py",
+      "passed": 178,
+      "failed": 0,
+      "warnings": 4,
+      "exit_code": 0,
+      "seconds": 63.8
+    }
+  },
+  "persona": {
+    "base": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+    "deleted_symbols": 5,
+    "deleted_lines": 57,
+    "ast_proof": [
+      {
+        "path": "services/persona/agent_usability_validation.py",
+        "removed": [
+          "_build_valid_no_leakage_windows",
+          "_window_from_rows"
+        ],
+        "remaining_ast_sha256": "69161b0f6c13f56b29a5ccd03f9a827c9f52629683304ab9c033e7d9c089e3b7",
+        "remaining_ast_identical": true
+      },
+      {
+        "path": "services/persona/ooda_cycle_runtime.py",
+        "removed": [
+          "_research_stage"
+        ],
+        "remaining_ast_sha256": "358538244ecf9d83a474efff4c369aa14d7675d1760c832a6d4efab94bf84c51",
+        "remaining_ast_identical": true
+      },
+      {
+        "path": "services/research/quantlib/production_option_chain.py",
+        "removed": [
+          "_norm_cdf",
+          "_norm_pdf"
+        ],
+        "remaining_ast_sha256": "fba1af8f6fc3ee19db3da702dc9fe887307f5e83e9cf5ce557356aaea86eb02f",
+        "remaining_ast_identical": true
+      }
+    ],
+    "future_window_cases": 2,
+    "future_direction_flip_does_not_change_admission": true,
+    "pricing_regime_tests": {
+      "passed": 45,
+      "failed": 0
+    },
+    "selected_terminal_tests": {
+      "passed": 5,
+      "failed": 1,
+      "deselected": 73,
+      "same_failure_in_original_module": true
+    },
+    "deletion_inventory": [
+      {
+        "path": "services/persona/agent_usability_validation.py",
+        "symbol": "_build_valid_no_leakage_windows",
+        "base_line_start": 1083,
+        "base_line_end": 1086,
+        "base_utf8_byte_start_0": 47635,
+        "base_utf8_byte_end_exclusive": 47828,
+        "definition_sha256": "9edd05efb80d59d128908f08c1103a6644802247c495c584685c6083eb8fe606"
+      },
+      {
+        "path": "services/persona/agent_usability_validation.py",
+        "symbol": "_window_from_rows",
+        "base_line_start": 1211,
+        "base_line_end": 1245,
+        "base_utf8_byte_start_0": 54291,
+        "base_utf8_byte_end_exclusive": 56089,
+        "definition_sha256": "13070be57648dbbd8a46dabf7acb3517cdc79a3a1a1ce67ea61edbc62a785b8d"
+      },
+      {
+        "path": "services/persona/ooda_cycle_runtime.py",
+        "symbol": "_research_stage",
+        "base_line_start": 891,
+        "base_line_end": 894,
+        "base_utf8_byte_start_0": 37403,
+        "base_utf8_byte_end_exclusive": 37693,
+        "definition_sha256": "b05de04ef044b658e98d7f2069d88e8d79d993d8d3d182c07dfef35ce8448b11"
+      },
+      {
+        "path": "services/research/quantlib/production_option_chain.py",
+        "symbol": "_norm_cdf",
+        "base_line_start": 561,
+        "base_line_end": 562,
+        "base_utf8_byte_start_0": 21512,
+        "base_utf8_byte_end_exclusive": 21608,
+        "definition_sha256": "674497ab1859ebcbdd78c58f4fedec024ed6eda6461b46ae07a277f89702385b"
+      },
+      {
+        "path": "services/research/quantlib/production_option_chain.py",
+        "symbol": "_norm_pdf",
+        "base_line_start": 565,
+        "base_line_end": 566,
+        "base_utf8_byte_start_0": 21610,
+        "base_utf8_byte_end_exclusive": 21717,
+        "definition_sha256": "4690cae3a4bab30819ba373a85f41b6dba44762eca5fea4fbc112d1ee7b52c34"
+      }
+    ],
+    "full_git_grep_exact_word_matches": [
+      {
+        "path": "docs/04/pantheon_regime_state_2026-11-14/SD_REGIME_STATE_ENGINE_2026-11-14.md",
+        "line": 74,
+        "kind": "immutable_historical_document"
+      },
+      {
+        "path": "docs/04/pantheon_regime_state_2026-11-14/SD_REGIME_STATE_ENGINE_2026-11-14.md",
+        "line": 204,
+        "kind": "immutable_historical_document"
+      },
+      {
+        "path": "docs/deployment/evidence/SD-REGIME-STATE-ENGINE-20261114/evidence.json",
+        "line": 8,
+        "kind": "immutable_historical_document"
+      },
+      {
+        "path": "services/persona/agent_usability_validation.py",
+        "line": 1083,
+        "kind": "definition"
+      },
+      {
+        "path": "services/persona/agent_usability_validation.py",
+        "line": 1211,
+        "kind": "definition"
+      },
+      {
+        "path": "services/persona/ooda_cycle_runtime.py",
+        "line": 891,
+        "kind": "definition"
+      },
+      {
+        "path": "services/research/quantlib/production_option_chain.py",
+        "line": 561,
+        "kind": "definition"
+      },
+      {
+        "path": "services/research/quantlib/production_option_chain.py",
+        "line": 565,
+        "kind": "definition"
+      }
+    ],
+    "remaining_canonical_paths": {
+      "agent_usability_windows": "validation entry calls _build_future_blind_window_admission -> _window_from_rows_without_future_admission; audit also uses same future-blind builder",
+      "regime": "active OODA runtime keeps real owner evidence; obsolete _research_stage had no code caller after regime-reference removal",
+      "pricing": "production_option_chain uses existing QuantLib adapter; math stays for math.isfinite"
+    },
+    "checks": {
+      "diff_check_passed": true,
+      "remaining_ast_identical": true,
+      "pytest_passed_total": 50,
+      "pytest_failed_preexisting": 1,
+      "plain_python_behavior_checks": 2,
+      "new_tests_written": 0,
+      "broad_backend_suite_run": false
+    },
+    "terminal_baseline_residual": {
+      "work_item": "R01",
+      "test": "scripts/test_probe_dev_runtime_paper_lifecycle.py::test_execute_signals_accepts_a_real_negative_sell_fill",
+      "same_failure_reproduced_with_original_persona_module": true,
+      "diagnosis": "Fixture lacks readable capital-pool starting cash; invalid_market_fill before expected signed SELL. Product policy was not relaxed.",
+      "detailed_spec": "01_PERSONA_RESEARCH_TASKS.md#r01"
+    },
+    "verification_commands": [
+      "python -m pytest -q services/persona/test_regime_reference_removal.py services/research/quantlib/test_production_option_chain.py services/research/quantlib/test_adapter.py",
+      "python -m pytest -q scripts/test_probe_dev_runtime_paper_lifecycle.py -k 'classifier_keeps_signed or execute_signals_'",
+      "git diff --check -- services/persona/agent_usability_validation.py services/persona/ooda_cycle_runtime.py services/research/quantlib/production_option_chain.py",
+      "git grep -n -w -e _build_valid_no_leakage_windows -e _window_from_rows -e _research_stage -e _norm_cdf -e _norm_pdf 3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad"
+    ],
+    "environment": {
+      "python": "3.12",
+      "pytest": "9.2",
+      "pytest_asyncio": "1.5",
+      "QuantLib": "1.43",
+      "note": "shared scratch venv; no dependency/lockfile changes"
+    }
+  },
+  "ledger_ops": {
+    "schema": "pantheon.audit.ledger_ops_cleanup.v1",
+    "date": "2026-12-15",
+    "timezone": "Asia/Taipei",
+    "base_sha": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+    "scope": "Local source cleanup and task specifications only. No hosted writes, deployment, trade, TaskStore mutation, commit, push or PR performed by this agent.",
+    "search_method": {
+      "baseline": "Full git grep against pinned HEAD, including all tracked files outside sparse checkout, then module-specific import/dotted-call/config/CLI and dynamic registration inspection.",
+      "count_tracked": 19097,
+      "generic_names": "Generic _get_json matches in unrelated modules were not classified as this module callers; full module/import references were checked.",
+      "test_policy": "Preserved substantive assertions on production behavior; no integration assertion bypasses."
+    },
+    "removed": [
+      {
+        "path": "services/execution/lean_runtime/member_virtual_book.py",
+        "symbols": [
+          "_net_interval_costs"
+        ],
+        "reason": "Unused observation-time cost helper. Full HEAD symbol references were its definition and one test; production daily fills use next_open_net_returns.",
+        "replacement": "next_open_net_returns",
+        "validation": "Existing shared-rate test now runs the production D+1 function and retains commission/ETF tax expectations plus fill indices [1,2]."
+      },
+      {
+        "path": "services/execution/lean_runtime/paper_runtime.py",
+        "symbols": [
+          "_is_installed_bridge_path"
+        ],
+        "reason": "Definition-only constant False helper; historical evidence references retained. No runtime/CLI/config registration found.",
+        "replacement": "Keep _extract_verified_bridge and its emitter/reconciler callers unchanged.",
+        "validation": "Existing bridge/emitter tests retain unverified/conflicting provenance rejection."
+      },
+      {
+        "path": "services/telemetry/main.py",
+        "symbols": [
+          "_get_retention_job"
+        ],
+        "reason": "Definition-only accessor; run_heartbeat_retention_once/startup/shutdown directly use the owned job.",
+        "replacement": "run_heartbeat_retention_once and existing lifecycle",
+        "validation": "Existing telemetry route/unit tests; disposable PG integration cases remain unexecuted due to environment."
+      },
+      {
+        "path": "services/telemetry/lineage_read/service.py",
+        "symbols": [
+          "_matches_any_ref",
+          "_data_refs",
+          "_as_str_set"
+        ],
+        "reason": "Closed helper group: _matches_any_ref has no caller; _data_refs and _as_str_set only call within this dead group. No dynamic/config references found.",
+        "replacement": "Existing scoped lineage reader logic remains unchanged.",
+        "validation": "Existing lineage service and telemetry route unit tests; no assertion removal."
+      },
+      {
+        "path": "scripts/bootstrap_dev_paper_baseline.py",
+        "symbols": [
+          "_get_json"
+        ],
+        "reason": "Unused legacy HTTP GET wrapper. Only module-specific external reference was the negative test patch; unrelated same-name helpers in other modules retained.",
+        "replacement": "Existing owner POST transport",
+        "validation": "Negative test now patches real urllib.request.urlopen, allowing only separately mocked owner POSTs and rejecting unexpected HTTP."
+      },
+      {
+        "path": "scripts/dev_acceptance_stage.py",
+        "symbols": [
+          "read_compose_service"
+        ],
+        "reason": "Test-only wrapper discarded _parse_compose_service validation errors. discover_probes already calls _parse_compose_service directly.",
+        "replacement": "discover_probes → _parse_compose_service",
+        "validation": "Removed only duplicate direct-wrapper assertion. Existing valid/late/invalid/conflicting header checks remain and pass."
+      },
+      {
+        "path": "scripts/ci_stage0.py",
+        "symbols": [
+          "_normalize_open_nightly_issues"
+        ],
+        "reason": "Definition-only wrapper; no import, dotted, CLI, workflow or config callers in full tracked HEAD.",
+        "replacement": "Existing _split_nightly_issues caller",
+        "validation": "Existing nightly CI tests pass."
+      },
+      {
+        "path": "scripts/replay_telemetry_incidents.py",
+        "symbols": [
+          "_build_drift_report_from_event"
+        ],
+        "reason": "Definition-only dynamic-import helper; active replay uses its HTTP incident/drift flow. _REPO_ROOT remains for fixture paths.",
+        "replacement": "Existing replay HTTP flow unchanged",
+        "validation": "AST parse and --help import/CLI smoke only; no HTTP replay executed."
+      }
+    ],
+    "ast_proof": [
+      {
+        "path": "services/execution/lean_runtime/member_virtual_book.py",
+        "symbol": "_net_interval_costs",
+        "base_start_line": 27,
+        "base_end_line": 35,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "services/execution/lean_runtime/paper_runtime.py",
+        "symbol": "_is_installed_bridge_path",
+        "base_start_line": 1015,
+        "base_end_line": 1016,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "services/telemetry/main.py",
+        "symbol": "_get_retention_job",
+        "base_start_line": 952,
+        "base_end_line": 953,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "services/telemetry/lineage_read/service.py",
+        "symbol": "_matches_any_ref",
+        "base_start_line": 941,
+        "base_end_line": 942,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "services/telemetry/lineage_read/service.py",
+        "symbol": "_data_refs",
+        "base_start_line": 934,
+        "base_end_line": 938,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "services/telemetry/lineage_read/service.py",
+        "symbol": "_as_str_set",
+        "base_start_line": 924,
+        "base_end_line": 931,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "scripts/bootstrap_dev_paper_baseline.py",
+        "symbol": "_get_json",
+        "base_start_line": 136,
+        "base_end_line": 160,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "scripts/dev_acceptance_stage.py",
+        "symbol": "read_compose_service",
+        "base_start_line": 267,
+        "base_end_line": 270,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "scripts/ci_stage0.py",
+        "symbol": "_normalize_open_nightly_issues",
+        "base_start_line": 701,
+        "base_end_line": 703,
+        "absent_from_edited_module": true
+      },
+      {
+        "path": "scripts/replay_telemetry_incidents.py",
+        "symbol": "_build_drift_report_from_event",
+        "base_start_line": 82,
+        "base_end_line": 97,
+        "absent_from_edited_module": true
+      }
+    ],
+    "modified_tests": [
+      "services/execution/lean_runtime/test_taiwan_cash_costs.py",
+      "scripts/test_bootstrap_dev_paper_baseline.py",
+      "scripts/test_dev_acceptance_stage.py"
+    ],
+    "removed_function_count": 10,
+    "changed_file_count": 11,
+    "diffstat": "11 files changed, 10 insertions(+), 101 deletions(-)",
+    "classification": {
+      "classifier_file": "ledger_ops_component_classification.json",
+      "manifest_result": "All 11 paths are currently unmapped; tooling_only=false. This is not a tooling-only change.",
+      "human_scope": "execution/telemetry are product runtime; CI/acceptance/bootstrap/replay are supporting delivery or development utilities. Manifest gap does not authorize skipping product gates.",
+      "manifest_modified": false
+    },
+    "validation": {
+      "script_suite": {
+        "command": "python -m pytest -q -rs scripts/test_bootstrap_dev_paper_baseline.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py",
+        "exit_code": 0,
+        "passed": 171,
+        "skipped": 3,
+        "seconds": 43.73,
+        "log": "ledger_ops_script_tests_final.log"
+      },
+      "runtime_suite": {
+        "command": "python -m pytest -q -rs services/execution/lean_runtime/test_taiwan_cash_costs.py services/execution/lean_runtime/test_member_virtual_book.py services/telemetry/lineage_read/test_service.py services/telemetry/test_main_routes.py",
+        "exit_code": 0,
+        "passed": 128,
+        "skipped": 18,
+        "subtests_passed": 15,
+        "seconds": 8.4,
+        "log": "ledger_ops_runtime_tests_final.log"
+      },
+      "ci_bridge_suite": {
+        "command": "python -m pytest -q scripts/test_ci_stage0.py services/execution/lean_runtime/test_paper_runtime.py -k 'nightly or bridge or emitter'",
+        "exit_code": 0,
+        "passed": 28,
+        "deselected": 220,
+        "subtests_passed": 10,
+        "seconds": 1.55,
+        "log": "ledger_ops_ci_bridge_tests.log"
+      },
+      "total_distinct_passed": 327,
+      "total_skipped": 21,
+      "subtests_passed_separate": 25,
+      "skipped": [
+        {
+          "suite": "runtime",
+          "count": 17,
+          "scope": "services/telemetry/test_main_routes.py::TestTelemetryDurableLineageReadRestart",
+          "reason": "No owned disposable PostgreSQL available. asyncpg installed, but docker/postgres/initdb executables absent.",
+          "coverage_claim": "No durable restart/PostgreSQL-index/lock integration acceptance claimed."
+        },
+        {
+          "suite": "runtime",
+          "count": 1,
+          "scope": "services/execution/lean_runtime/test_member_virtual_book.py:189",
+          "reason": "vectorbt is not installed.",
+          "coverage_claim": "No optional vectorbt parity coverage claimed."
+        },
+        {
+          "suite": "scripts",
+          "count": 3,
+          "scope": [
+            "scripts/test_bootstrap_dev_paper_baseline.py:756",
+            "scripts/test_bootstrap_dev_paper_baseline.py:866",
+            "scripts/test_bootstrap_dev_paper_baseline.py:911"
+          ],
+          "reason": "Docker is not available in this environment.",
+          "coverage_claim": "No Docker-backed bootstrap/owner integration acceptance claimed."
+        }
+      ],
+      "static": {
+        "ast_parse": {
+          "files": 11,
+          "passed": true
+        },
+        "git_diff_check": {
+          "exit_code": 0
+        },
+        "replay_cli_help": {
+          "exit_code": 0,
+          "network_replay_executed": false
+        }
+      },
+      "initial_environment_issues": [
+        "Initial script suite had two failures solely because sparse checkout omitted the tracked docs/deployment/evidence/DEV-ACCEPTANCE-RELEASE-VS-STATE-PROBES-20261209/evidence.json. Restored exact HEAD blob, both individual cases passed, then full same suite passed 171/3.",
+        "Initial runtime collection lacked Flask; initial post-Flask run had 17 setup errors due to missing asyncpg. After dependency installation the unchanged test class reports its designed no-disposable-PostgreSQL skip. No product assertion was changed to obtain success."
+      ],
+      "limits": [
+        "No durable PG integration acceptance, Docker integration acceptance, vectorbt parity or hosted runtime acceptance from this local cleanup.",
+        "No full repository test suite was run; scope was existing tests relevant to deleted helpers and their retained behavior."
+      ]
+    },
+    "retained": [
+      {
+        "path": "services/telemetry/runtime_summary.py",
+        "item": "Second ledger recompute/backfill",
+        "why": "Active event consumers and startup callers remain. Must migrate consumers/fact coverage then remove under L02/L04 and existing WP4.4 step3b-2."
+      },
+      {
+        "path": "services/execution/lean_runtime/paper_runtime.py",
+        "item": "_extract_verified_bridge",
+        "why": "Still called by telemetry emitter and paper-fleet reconciler; explicit fail-closed guard retained."
+      },
+      {
+        "path": "services/execution/lean_runtime/member_virtual_book.py",
+        "item": "Member virtual attribution",
+        "why": "Different responsibility from canonical cash/asset ledger, used by persona attribution and official-open probe."
+      },
+      {
+        "path": "scripts/deploy_nonprod_vm.sh",
+        "item": "refresh-only / component bff / compensation paths",
+        "why": "Current scheduled refresh/backfill/controller callers remain. Existing WP1.6 migration must precede retirement."
+      },
+      {
+        "path": "services/execution/shioaji_adapter.py",
+        "item": "Symbol/contract helper vs services/broker/sinopac/adapter.py SDK adapter",
+        "why": "Different live responsibilities, both retained; non-paper health-only and simulation-only boundaries are explicit capability limits."
+      },
+      {
+        "path": "acceptance/persona_day.py",
+        "item": "trading_day compatibility alias",
+        "why": "evaluate_persona_day still calls it; correct calendar rules first, migrate caller before any deletion."
+      },
+      {
+        "path": "services/persona",
+        "item": "Unwired P3 product features",
+        "why": "Planned features must be connected under existing owners, not deleted as unused code."
+      }
+    ],
+    "artifact_hashes": [
+      {
+        "name": "ledger_ops_candidate_references.txt",
+        "bytes": 117386,
+        "sha256": "7e9f354a9eaf50f139a072e48e9fd201bf08c921379b85416d3a3b82f15e5a43"
+      },
+      {
+        "name": "ledger_ops_extra_refs.txt",
+        "bytes": 3958,
+        "sha256": "2f17b6fb960856fe4d4cba9b2a95592150a4937f3fd0d85ad1e0abeeb9c72f6a"
+      },
+      {
+        "name": "ledger_ops_script_tests_final.log",
+        "bytes": 2506,
+        "sha256": "fbee23bc2b1bf1be4a6830d9d7500300b23e660b42572af8a2fc064a22fc561a"
+      },
+      {
+        "name": "ledger_ops_runtime_tests_final.log",
+        "bytes": 2040,
+        "sha256": "8cd8a01bff6633a6fb8751d4d43a307e0ff6bfb9a3cae1329e1effa0308afdc7"
+      },
+      {
+        "name": "ledger_ops_ci_bridge_tests.log",
+        "bytes": 1545,
+        "sha256": "6314cab5798ac17d9f85bbc525c40fb0a2f4fe3b2e111cd03a225d84e315434c"
+      },
+      {
+        "name": "ledger_ops_script_tests.log",
+        "bytes": 6517,
+        "sha256": "8328af43ec87bc21641c01d7d5cb3ba8a98e985bf78b98ff4678f7d073d5bab6"
+      },
+      {
+        "name": "ledger_ops_script_fixture_recheck.log",
+        "bytes": 1534,
+        "sha256": "d775abebdbf0597fd0d6da45b1159f6f146ed9355ab6303f92bb37a37a1ea72d"
+      },
+      {
+        "name": "ledger_ops_runtime_tests.log",
+        "bytes": 27052,
+        "sha256": "4f7cd3236d27329e309be818f39947cb6f093274be92d2c122c5dcf8cb4cf0b0"
+      }
+    ],
+    "task_spec": {
+      "json": "ledger_ops_tasks.json",
+      "markdown": "ledger_ops_tasks_cleanup.md",
+      "count": 15,
+      "kind": "Local document IDs L01–L15, mapped to existing owners; not new canonical tasks."
+    }
+  },
+  "frontend": {
+    "record_id": "FE-DEAD-CODE-CLEANUP-20261215",
+    "status": "SOURCE_COMPLETE_PENDING_REVIEW_MERGE",
+    "date_timezone": "2026-12-15 Asia/Taipei",
+    "repository": "ajoe734/execute-plans",
+    "base_branch": "dev",
+    "base_commit": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "local_branch": "task/FE-DEAD-CODE-CLEANUP-20261215",
+    "authorization": "User requested detailed taskization, duplicate-flow inspection and actual removal of unused code.",
+    "method": {
+      "tracked_js_ts_files_before": 1096,
+      "app_reachable_modules_before": 517,
+      "initial_zero_inbound_non_test_source_modules": 37,
+      "graph_scope": "TypeScript compiler API imports/exports, literal dynamic imports, require, import types, @ alias and bundler module resolution over all tracked JS/TS; supplemented by repository-wide config/workflow/script/docs reference searches and explicit Vite alias checks.",
+      "source_modules_deleted": 40,
+      "zero_inbound_deleted": 30,
+      "cascade_deleted": 10,
+      "remaining_known_importers_of_deleted_modules": 0,
+      "review_note": "Static orphan count alone was not used as permission to delete. Candidate proof and filesystem aliases were retained for concrete consumers.",
+      "full_prechange_graph_sha256": "2af02a3f05542ad63e7bff087706f4cd7edfaf6e98a1fa4c9118d966e6d12c34"
+    },
+    "deleted_modules": [
+      {
+        "path": "src/components/NavLink.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "c09f73102288d8a89e5e7b728715ba0697783c43b687e20dedce3536aa7049df",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ai-elements/code-block.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "691ccd82abf8c573b7b1f9393527990fe26a3d6b98999597b98974054668d8e9",
+        "before_importers": [
+          "src/components/ai-elements/tool.tsx"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/components/ai-elements/tool.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "4e920248cf250ca34dc2e77792922bd8e393e26f8ba81c0e100008a285b73878",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/alert-dialog.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "c8b01137c7552e63c9ccf2c38ef92e5417bd6616b6980d56d3015db027465283",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/aspect-ratio.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "d72c73d629e37995a0a71647d851d68d6fdcd7ec120797f36ab83a8ee89f2cab",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/avatar.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "4a8bc00e5514912c54d414e207266fa100906aec2754d590adcc8ccc46d4c5c9",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/calendar.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "845a0b0fdec33d8d49ab8ed05dd29a12c10b5bbcf60f24d0b9fc0a731ab18621",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/carousel.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "90397f1547a0bcaa0f1472c6cb982f7afeb40fc5c36a506145ea382b048813c6",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/chart.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "a759d32aa240fa6e929f204b04252e45d6ae458558eebd37dccf4ae9e05ab5e2",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/collapsible.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "fbe07841b794e0d7d08e87ddaaafadf1dc0c63ecc8389cd2c5b4a0a3f5500df1",
+        "before_importers": [
+          "src/components/ai-elements/tool.tsx"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/components/ui/context-menu.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "2d294c5e421c41b817f1644f2d54bfdde628cffae2682e69ca504ae754739ad6",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/drawer.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "3739cdfc80503412db604efb3ac0149db5f7cd5fec18508839d18dec195720e1",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/form.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "7f6f3b157f0c08880937ae41d5e61647703c7163c3d8444656de711fb0576faf",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/input-otp.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "a301658db5430d30108004cf05cb9469457a882f93dc057097f777ade4ca5423",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/menubar.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "9a44756ba91e4c486b30574910b72f58c136c7a9281ccf0c13bf366962c7cdaf",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/navigation-menu.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "92736fbbe66e31d1b981d10436f9048c76f4b91d8b89e93b679ef2eb54204770",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/pagination.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "854966184d52c43bdb53736f6f0f923a89dbfebc9911e21dddac51da98828c32",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/radio-group.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "995ec983735b204597f11ae5dd22ba0175dfc633da2ddecf222847bbca387adb",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/resizable.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "a31af34c14c7c86612d1c2e51c90da59e0edae37dab5210bc1dd2c91dc2f3edd",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/components/ui/sidebar.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "2b06a9f0c574a9a60dbc7c8b2cfe04e5a8ac5d3e19c9ade7b811f1f279990bec",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/hooks/use-mobile.tsx",
+        "group": "unused component scaffolds and their private helper chain",
+        "before_sha256": "21eff740f9e5c965c7f0782925a7e8f67ddfcdf0f58b6613550f99c3e1c454e9",
+        "before_importers": [
+          "src/components/ui/sidebar.tsx"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/lib/stateMachine.ts",
+        "group": "unused legacy singleton state machine; entity stateMachines remain",
+        "before_sha256": "0dc725c36e2275b49dbe4762bf4658fb4158ff610aa65177c222005439d66def",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/lib/v3/evolutionSchemas.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "808d1e8529f6b6969753cff5595fd293ad5a4c5aee2ff25a9265d24c0c0ad99a",
+        "before_importers": [
+          "src/lib/v3/index.ts"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/lib/v3/index.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "7a29ad78f6968e146c4ac7e6cec7ea43f638c45f691cad9aef28254cb2ef8714",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/lib/v3/medium-low/index.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "374e97eb36a15f8e28d1c05c31b45dcfde36e57a112b1a6c1200a5a85b406e72",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/lib/v3/pageTabs.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "621cdc796f053f54ac65cd48e69618412f285959b45b83bd9a4d9c567f22c827",
+        "before_importers": [
+          "src/lib/v3/index.ts"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/lib/v3/processMapping.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "4e8210c74ce3a993bac04dbe8ce9bba3b6f222fa32448bd7c00aeb92de328167",
+        "before_importers": [
+          "src/lib/v3/index.ts"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/lib/v3/routes.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "be26424841c38abc1939e791ff27c7914f57e9c5706898d3615dec0ad26c6bca",
+        "before_importers": [
+          "src/lib/v3/index.ts"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/lib/v4/mandateBreachDefaults.ts",
+        "group": "unused normative duplicate helper; active v4 runtime modules remain",
+        "before_sha256": "100c677c5c4aa73e68d1cec0ce11984e3cb6b8e6e3f7f0f763f7ccf9f36f9249",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/lib/v4/stateConflictToast.ts",
+        "group": "unused normative duplicate helper; active v4 runtime modules remain",
+        "before_sha256": "9b6fdda5acfbbe4b41d4f85a7f88cad30e13a41ef9cb64731052f2d7c76b3ccd",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/lib/v5/management/index.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "6fbd6cc17c0624db234042d5182fb48a4479a0ce9902513f2d7e805b08ffe297",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/management/components/anomaly/AnomalyBadge.tsx",
+        "group": "unmounted legacy Cockpit components and their private anomaly chain",
+        "before_sha256": "ea230220dc659fc31064983540bc2211598a17812f3a535173f9856ccf2a3eef",
+        "before_importers": [
+          "src/management/components/anomaly/AnomalyCard.tsx"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/management/components/anomaly/AnomalyCard.tsx",
+        "group": "unmounted legacy Cockpit components and their private anomaly chain",
+        "before_sha256": "ed0154852ad08cb076448bd4671ae62c799c34aabff07f7f9f2167b8cdcd28f3",
+        "before_importers": [
+          "src/management/components/anomaly/AnomalyList.tsx"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/management/components/anomaly/AnomalyList.tsx",
+        "group": "unmounted legacy Cockpit components and their private anomaly chain",
+        "before_sha256": "439ed05ad6155c617a9061f533c2d208829f7f5a4e37a8032c571ef26b1487f2",
+        "before_importers": [
+          "src/management/components/cockpit/CriticalAnomalyPanel.tsx"
+        ],
+        "remaining_importers_after_cleanup": [],
+        "classification": "cascade_only_deleted_consumers"
+      },
+      {
+        "path": "src/management/components/cockpit/CriticalAnomalyPanel.tsx",
+        "group": "unmounted legacy Cockpit components and their private anomaly chain",
+        "before_sha256": "17ca9eb45cca2888f5fedbafbd764ee1002b4c6a5e837f5df0028631a921cc2d",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/management/components/cockpit/LoopFlowMap.tsx",
+        "group": "unmounted legacy Cockpit components and their private anomaly chain",
+        "before_sha256": "84214821ff0b61923bbca3700818bfc6a3dfb2ea0ce4a067a7da057c591bbd48",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/management/components/cockpit/PersonaOodaMatrix.tsx",
+        "group": "unmounted legacy Cockpit components and their private anomaly chain",
+        "before_sha256": "4a7a1324f096276b77bd57ff2001d06070f6bde5bf0f2f0d5fdf29ff34a887ab",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/management/components/detail/EvolutionRunsPanel.tsx",
+        "group": "unmounted legacy Evolution runs UI; current EvolutionDetail remains",
+        "before_sha256": "67394e76af71a2d1e6ea1747d3b402dc725f32480d82a55d871d7be16144a04e",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/management/components/ooda/index.ts",
+        "group": "unused export barrel or private cascading v3 helper",
+        "before_sha256": "ec5cd53a1cda2257474f9945923958388453e6d6fb7e3e4cac135461364facc2",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      },
+      {
+        "path": "src/platform/components/LiveBffBanner.tsx",
+        "group": "unmounted legacy live/mock banner; current LiveStatusBanner remains",
+        "before_sha256": "c37f3cd619530136e04e9e1f3e24933130f4c90b2947390c1f009e7a8719ea56",
+        "before_importers": [],
+        "remaining_importers_after_cleanup": [],
+        "classification": "zero_inbound"
+      }
+    ],
+    "deleted_retired_dispatch_workflows": [
+      {
+        "path": ".github/workflows/agora-hosted-acceptance.yml",
+        "before_sha256": "9eb3fffb7ba9c41dc33a6f417c90fe6ee14565a807acb30f373fca7fa87f4c5e",
+        "reason": "workflow_dispatch-only wrapper defaults and restricts targets to retired 35.201.204.12 sslip hosts; not workflow_call; unique acceptance algorithms retained and continuation documented."
+      },
+      {
+        "path": ".github/workflows/ppl-alloc-009-hosted-acceptance.yml",
+        "before_sha256": "c30e1f807c493e7ca012e9978dabf6f7d81b4cbb3e724739d6ef9389f3837d9e",
+        "reason": "workflow_dispatch-only wrapper defaults and restricts targets to retired 35.201.204.12 sslip hosts; not workflow_call; unique acceptance algorithms retained and continuation documented."
+      },
+      {
+        "path": ".github/workflows/srcm-p1-mgmt-ui-hosted-acceptance.yml",
+        "before_sha256": "e60f6723394a0f19323d3f3f22cf2a5961685ce1617b22c580bf399be5147282",
+        "reason": "workflow_dispatch-only wrapper defaults and restricts targets to retired 35.201.204.12 sslip hosts; not workflow_call; unique acceptance algorithms retained and continuation documented."
+      }
+    ],
+    "dependencies_removed": [
+      "@radix-ui/react-alert-dialog",
+      "@radix-ui/react-aspect-ratio",
+      "@radix-ui/react-avatar",
+      "@radix-ui/react-collapsible",
+      "@radix-ui/react-context-menu",
+      "@radix-ui/react-menubar",
+      "@radix-ui/react-navigation-menu",
+      "@radix-ui/react-radio-group",
+      "embla-carousel-react",
+      "input-otp",
+      "react-day-picker",
+      "react-hook-form",
+      "react-resizable-panels",
+      "shiki",
+      "vaul"
+    ],
+    "lockfile": {
+      "removed_nodes": 38,
+      "added_nodes": 0,
+      "changed_retained_nodes": [],
+      "changed_surviving_direct_versions": []
+    },
+    "preserved_concrete_consumers": [
+      {
+        "path": "src/agora/plugins/candidates/candidateFunnelBars.1.2.0.ts",
+        "reason": "candidateArtifact test/builder and pending D1 formal admission"
+      },
+      {
+        "path": "src/mocks/strictLiveFixtureUnavailable.ts",
+        "reason": "explicit filesystem alias in vite.config.ts strict-live build"
+      },
+      {
+        "path": "src/mocks/strictLiveMockAdaptersUnavailable.ts",
+        "reason": "explicit filesystem alias in vite.config.ts strict-live build"
+      },
+      {
+        "path": "src/mocks/strictLiveMockMutationsUnavailable.ts",
+        "reason": "explicit filesystem alias in vite.config.ts strict-live build"
+      },
+      {
+        "path": "src/mocks/strictLiveMockRegistryUnavailable.ts",
+        "reason": "explicit filesystem alias in vite.config.ts strict-live build"
+      },
+      {
+        "path": "src/mocks/strictLiveMockScenariosUnavailable.ts",
+        "reason": "explicit filesystem alias in vite.config.ts strict-live build"
+      },
+      {
+        "path": "src/mocks/strictLiveWriteOverlayUnavailable.ts",
+        "reason": "explicit filesystem alias in vite.config.ts strict-live build"
+      }
+    ],
+    "preserved_canonical_workflows": [
+      {
+        "path": ".github/workflows/pantheon-integration-gate.yml",
+        "sha256_before_and_after": "588c9e7ff527c18be5e67e8bae1a4f02c771028c4a1d4c0d95eb33310af2b604"
+      },
+      {
+        "path": ".github/workflows/pantheon-dev-fe-deploy.yml",
+        "sha256_before_and_after": "144d17e6d4d7d9c80f5c4bfdcc637a22695380a8418cb055432f74b7b630c0b0"
+      },
+      {
+        "path": ".github/workflows/pantheon-proof-watchdog.yml",
+        "sha256_before_and_after": "7339ffaf074d9960154e035d68bd7f674cf1d8000087752b5910ea381e063b18"
+      },
+      {
+        "path": ".github/workflows/pfg-agora-journey-e2e-hosted-acceptance.yml",
+        "sha256_before_and_after": "22562bc2f7e262d2bc408046efd0d9640fa74fa23fb3c92caf4afc926b5d5c04"
+      },
+      {
+        "path": ".github/workflows/pfg-mgmt-journey-e2e-hosted-acceptance.yml",
+        "sha256_before_and_after": "e90eb2434d51755947271eb4b6a0cb0374dcb31a65ed3341c89d96d6f8a3dbe5"
+      }
+    ],
+    "preserved_plugin_contracts": [
+      {
+        "path": "src/agora/plugins/reviewed/candidateFunnelBars.1.0.0.ts",
+        "sha256_before_and_after": "ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d"
+      },
+      {
+        "path": "src/agora/plugins/reviewed/candidateFunnelBars.1.1.0.ts",
+        "sha256_before_and_after": "f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f"
+      },
+      {
+        "path": "src/agora/plugins/candidates/candidateFunnelBars.1.2.0.ts",
+        "sha256_before_and_after": "d653a512439e611a07d1cc5a4c0c639882c3201c4cd13e305320597014c7a012"
+      },
+      {
+        "path": "src/agora/plugins/loaderMap.generated.ts",
+        "sha256_before_and_after": "885b6cc17bca85ded8c5d781a99a7d2fc626545242558c7d23f6e96ac3d9c787"
+      },
+      {
+        "path": "docs/contracts/agora/widget-plugin-catalog.v1.json",
+        "sha256_before_and_after": "f3a9ec35def04dd73e144f384e9649b89c8ef5b9acb4093bb8fe0f189096c1af"
+      }
+    ],
+    "all_e2e_files_byte_identical_to_base": true,
+    "e2e_files_checked": 71,
+    "test_source_adjustments": [
+      {
+        "path": "src/test/persona-hosted-proof-env.test.ts",
+        "change": "Removed reading/asserting deleted legacy Agora wrapper; existing E2E source and current PFG workflow checks retained; no test case removed."
+      },
+      {
+        "path": "src/test/srcm-p1-mgmt-ui-hosted-source-contract.test.ts",
+        "change": "Removed two assertions that tested deleted wrapper text; six existing spec/session/pair/status/evidence/mock-isolation checks retained."
+      }
+    ],
+    "verification": [
+      {
+        "command": "npm run typecheck",
+        "exit": 0,
+        "scope": "tsc -p tsconfig.app.json --noEmit; after all dependency changes"
+      },
+      {
+        "command": "VITE_BFF_MODE=live VITE_BFF_BASE_URL=https://api.dev.mvl-cap.tw VITE_BFF_FALLBACK=strict VITE_BFF_REAL_WRITES=false npm run build",
+        "exit": 0,
+        "scope": "production bundle, 39.05s; existing large-chunk warning observed"
+      },
+      {
+        "command": "node scripts/generate-plugin-manifest.mjs --check dist",
+        "exit": 0,
+        "scope": "emitted artifact graph parity OK"
+      },
+      {
+        "command": "CI=1 npm run test -- <focused cleanup suites>",
+        "exit": 1,
+        "tests_executed": 0,
+        "scope": "Blocked in existing globalSetup: chromium-1255 and chromium_headless_shell-1255 executables absent; no CDN failure claimed"
+      },
+      {
+        "command": "CI=1 npx --no-install vitest run --config <external-jsdom-config> --maxWorkers=2 --testTimeout=15000 --hookTimeout=30000 src/components/layout/LiveStatusBanner.test.tsx src/lib/stateMachines src/management/components/cockpit/__tests__/ControlRoomSlimViews.test.tsx src/management/pages/oversight/CockpitOverview.test.tsx src/management/pages/EvolutionDetail.test.tsx src/management/navigation/managementRouteManifest.test.ts src/routes/agora.test.tsx src/test/persona-hosted-proof-env.test.ts src/test/srcm-p1-mgmt-ui-hosted-source-contract.test.ts src/test/ppl-alloc-009-hosted-auth-source-contract.test.ts",
+        "exit": 0,
+        "files_passed": 11,
+        "tests_passed": 152,
+        "scope": "External config imports original vitest.config.ts and preserves environment, setupFiles, transforms and aliases; overrides only test.globalSetup=[] for selected jsdom suites. No browser/hosted verification claim. React Router/act warnings observed."
+      },
+      {
+        "command": "git diff --check",
+        "exit": 0,
+        "scope": "whitespace validation; repeated after maintenance/evidence files generated"
+      }
+    ],
+    "continuations": {
+      "F01": "formal Plugin1.2 admission/graph/ABI; candidate and immutable prior releases retained",
+      "F02": "Library pin/lifecycle frontend seam; depends on G01 shared BE resolver for same-pair positive proof",
+      "F03": "Library10/program13 hosted closure; ordinary cases parallel, Plugin/Factor/budget cases stage-specific dependencies",
+      "F04": "unique retired-wrapper acceptance obligations, PPL current-host/auth migration, still-called proposal probe target repair",
+      "F05": "StrategyPerformancePage.healthClass confirmed false-green bug; separate functional task",
+      "F06": "this source cleanup done locally, normal review/merge delivery pending"
+    },
+    "boundaries": [
+      "This evidence records local source validation only. Publication/review/merge status is determined by the associated PR. No canonical TaskStore mutation, deployment or hosted write was performed.",
+      "No production UI behavior change or new feature implemented; confirmed unreferenced modules and obsolete wrapper entrypoints only.",
+      "No historical evidence or immutable release bytes modified.",
+      "No full Vitest suite, real browser or hosted acceptance success claimed.",
+      "Canonical integration/deploy/watchdog and their RC1 step4 orchestration remain untouched.",
+      "PPL unique spec and proposal probe remain because they have acceptance obligations / live callers; their retired-host source assumptions are taskized, not silently broadened."
+    ]
+  },
+  "validation_rollup": [
+    {
+      "scope": "Agora client, registry and workspace/CAS",
+      "passed": 178,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "scope": "Persona regime/QuantLib",
+      "passed": 45,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "scope": "Persona terminal selection",
+      "passed": 5,
+      "failed": 1,
+      "deselected": 73,
+      "baseline_failure_same_as_before_cleanup": true
+    },
+    {
+      "scope": "Scripts bootstrap/acceptance/imports",
+      "passed": 171,
+      "failed": 0,
+      "skipped": 3,
+      "skip_reason": "Docker absent"
+    },
+    {
+      "scope": "Member book/cost, lineage/telemetry",
+      "passed": 128,
+      "failed": 0,
+      "skipped": 18,
+      "skip_reason": "17 disposable PostgreSQL unavailable, 1 vectorbt absent",
+      "subtests_passed": 15
+    },
+    {
+      "scope": "Nightly CI, bridge/emitter selection",
+      "passed": 28,
+      "failed": 0,
+      "deselected": 220,
+      "subtests_passed": 10
+    },
+    {
+      "scope": "FE focused jsdom",
+      "test_files": 11,
+      "passed": 152,
+      "failed": 0,
+      "global_setup_difference": "External config disabled browser-install globalSetup only; original setupFiles/transforms/aliases/environment retained"
+    }
+  ],
+  "other_validation": {
+    "fe_typecheck": "passed",
+    "fe_strict_live_production_build": "passed",
+    "fe_emitted_graph_parity": "passed",
+    "diff_check": "passed",
+    "fe_standard_vitest": "Stopped before test execution: required Chromium binaries absent. No full-suite, browser or hosted acceptance claimed.",
+    "persona_plain_python_behavior_checks": 2
+  },
+  "publication_boundaries": {
+    "canonical_taskstore_changed": false,
+    "deployment_performed": false,
+    "hosted_trading_or_broker_action_performed": false,
+    "all_functionality_complete": false,
+    "required_canonical_review_satisfied_by_this_document": false
+  },
+  "log_excerpt": "validation_excerpt.txt",
+  "log_hashes": {
+    "root_agora_tests.log": "577d3c593dedb611b4a2aae6b1cb14475e9aa3aa16009ea0037bb06e98a1e509",
+    "persona_cleanup_pricing_tests.log": "899bc1999bd15f20dc538d7458c6b7eb64c562e2e0b79e24736fce18ae5e15a3",
+    "persona_cleanup_terminal_tests.log": "5d619ba5ab8ada86db14d32ff84f3ed1faac4580aaa5298ff2fc748af7474ec5",
+    "persona_cleanup_terminal_baseline.log": "288b8a5c6d442fe1929d660c6129c8082a5451408e1897cd28fb37ba97995f3c",
+    "ledger_ops_script_tests_final.log": "fbee23bc2b1bf1be4a6830d9d7500300b23e660b42572af8a2fc064a22fc561a",
+    "ledger_ops_runtime_tests_final.log": "8cd8a01bff6633a6fb8751d4d43a307e0ff6bfb9a3cae1329e1effa0308afdc7",
+    "ledger_ops_ci_bridge_tests.log": "6314cab5798ac17d9f85bbc525c40fb0a2f4fe3b2e111cd03a225d84e315434c",
+    "fe_cleanup_typecheck.log": "b5eb914d58cdce3894de08489d0ffe541d24e55e308e7e98e5c7bca7cd5234a1",
+    "fe_cleanup_build.log": "1dca00517d332ac6e7bb667d5b71b5a8686771b02ce638b2e17796eb26c84cce",
+    "fe_cleanup_standard_tests.log": "441c86c4bd01c6c79fb68e78707753c8ca04bd7c805beb07e9dd3383f54ea8e8",
+    "fe_cleanup_jsdom_tests.log": "e7c874e8846033cd43d28f990c74f143eaa75aa235f798e5328d1234fc2f4550"
+  },
+  "peer_quality_review": {
+    "family": "GPT",
+    "is_canonical_independent_family_approval": false,
+    "reviewed_production_files": 13,
+    "remaining_ast_identical_after_removing_17_functions_2_constants_2_imports": true,
+    "module_importer_reference_files_checked": 380,
+    "three_test_migrations_preserve_existing_contract_assertions": true,
+    "task_review_corrections": [
+      "at-target no-trade semantics",
+      "refusal ledger_revision=null fixture",
+      "Library source-TX synchronous deletion contract",
+      "one refresh implementation owner L12",
+      "preserve existing dated/null fixes",
+      "exact Research Demand and pool refill probe owners",
+      "natural no-pass versus qualified candidate delivery",
+      "dedicated broker-window caller inventory",
+      "full Library10/program13 coverage"
+    ]
+  }
+}

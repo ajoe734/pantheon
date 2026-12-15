@@ -79,24 +79,6 @@ def _load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _build_drift_report_from_event(event: dict) -> dict | None:
-    import importlib.util
-    key = "_replay_recon_consumer"
-    spec = importlib.util.spec_from_file_location(
-        key,
-        _REPO_ROOT / "services" / "reconciliation-drift" / "consumer.py",
-    )
-    assert spec and spec.loader
-    import sys
-    if key not in sys.modules:
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[key] = module
-        spec.loader.exec_module(module)
-    else:
-        module = sys.modules[key]
-    return module.build_drift_report_from_event(event, existing_report_ids=set())
-
-
 def replay(incidents_url: str, drift_url: str) -> dict:
     results: list[dict] = []
     passed = 0

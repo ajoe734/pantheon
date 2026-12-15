@@ -264,12 +264,6 @@ def _parse_compose_service(path: Path) -> tuple[str | None, str | None]:
     return found, None
 
 
-def read_compose_service(path: Path) -> str | None:
-    """Optional compose service declared in the first lines of a probe file."""
-    service, _ = _parse_compose_service(path)
-    return service
-
-
 def discover_probes(directory: Path) -> list[dict]:
     """Executable regular files directly inside ``directory`` (no recursion, no dotfiles)."""
     if not directory.is_dir():
