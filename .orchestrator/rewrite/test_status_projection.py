@@ -7,34 +7,54 @@ resolves for the functions that need shared infrastructure.
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from textwrap import dedent
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+REWRITE_DIR = Path(__file__).resolve().parent
+ORCHESTRATOR_DIR = REWRITE_DIR.parent
+SCRIPTS_DIR = ORCHESTRATOR_DIR.parent / "scripts"
 
-import status_projection
+with patch.dict(sys.modules), patch.object(
+    sys, "path", [str(REWRITE_DIR), str(ORCHESTRATOR_DIR), *sys.path]
+):
+    import status_projection
+
+
+def _run_import_probe(import_root: Path, code: str) -> None:
+    # Neither import order may inherit or populate the test runner's module cache.
+    probe = "import sys\nsys.path.insert(0, sys.argv[1])\n" + dedent(code)
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe, str(import_root)],
+        check=True,
+        timeout=30,
+    )
 
 
 class StatusProjectionModuleTests(unittest.TestCase):
     def test_module_imports_with_no_circular_dependency(self) -> None:
-        # A second, independent interpreter-level import path: importing
-        # ai_status first (which itself imports this module at its own
-        # top level) must not raise, proving the dependency graph is a DAG
-        # (ai_status -> status_projection -> {common, task_archive}, with
-        # the reverse edge only ever taken lazily, at call time).
-        import ai_status  # noqa: F401
-        import importlib
+        _run_import_probe(SCRIPTS_DIR, """
+            import importlib
+            import ai_status
+            from rewrite import status_projection
 
-        importlib.reload(status_projection)
+            assert ai_status.write_current_work is status_projection.write_current_work
+            importlib.reload(status_projection)
+        """)
 
     def test_lazy_ai_status_handback_resolves(self) -> None:
-        ai_status = status_projection._ai_status_module()
-        self.assertTrue(hasattr(ai_status, "canonical_agent_name"))
-        self.assertTrue(hasattr(ai_status, "load_config"))
-        self.assertTrue(hasattr(ai_status, "task_resolver"))
+        _run_import_probe(ORCHESTRATOR_DIR, """
+            from rewrite import status_projection
+
+            assert "ai_status" not in sys.modules
+            ai_status = status_projection._ai_status_module()
+            assert hasattr(ai_status, "canonical_agent_name")
+            assert hasattr(ai_status, "load_config")
+            assert hasattr(ai_status, "task_resolver")
+        """)
 
     def test_pure_rendering_helpers_work_standalone(self) -> None:
         self.assertEqual(status_projection.display_task_title({"title": "X"}), "X")

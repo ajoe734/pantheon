@@ -8,6 +8,7 @@ and asserts no value that only the recovery could supply. Event shapes follow th
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -17,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from services.execution.lean_runtime.expression_inputs import build_expression_inputs
-from services.execution.lean_runtime.paper_runtime import ledger_book_from_state
+from services.execution.lean_runtime.paper_runtime import ledger_book_from_state, paper_account_identity
 from services.execution.lean_runtime.test_expression_inputs import POLICY, _pool
 from services.capital.risk_policy import RiskPolicy
 from services.telemetry import runtime_summary as rs
@@ -108,6 +109,73 @@ def held_account(feed):
     feed.fill(1, 10.0, 2140.0, cash=978_000.0)
     feed.snapshot(facts(5), perf={"status": "marks_unavailable", "attempted_at": "2026-12-04T02:00:00Z"})
     return feed.summary
+
+
+class PublishedSplitMarks(unittest.TestCase):
+    action = {
+        "action_id": "TWSE:0050:split:2025-06-18", "action_type": "split", "venue": "TWSE",
+        "symbol": "0050", "effective_date": "2025-06-18", "kind": "cash_share",
+        "quantity_factor": 4.0, "price_factor": 47.16 / 188.65, "reference_price": 47.16,
+        "capital_return": 0.0, "ledger_committed": True, "ledger_fill_count": 1, "ledger_cash": 811350.0,
+    }
+
+    def setUp(self):
+        # Keep the historical Taiwan market session fixed for the price assertions.
+        fresh = patch.object(rs, "is_portfolio_mark_fresh", return_value=True)
+        fresh.start()
+        self.addCleanup(fresh.stop)
+
+    @staticmethod
+    def book(feed, split):
+        row = dict(ROW_2330, instrument_id="eq:0050", symbol="0050.TW", normalised_underlying="0050",
+                   quantity=4000.0 if split else 1000.0, average_entry_price=47.16 if split else 188.65,
+                   costs=0.0, opened_session="2025-06-10", last_fill_session="2025-06-10")
+        book = dict(facts(6 if split else 5, cash=811350.0, rows=(row,)), total_costs=0.0,
+                    turnover_by_session={"2025-06-10": 188650.0})
+        return feed.snapshot(book, at="2025-06-18T01:00:10Z" if split else "2025-06-10T01:05:10Z")
+
+    @staticmethod
+    def mark(feed, price, at, *, as_of="2025-06-17T05:30:00Z", ids=None):
+        ref = {"symbol": "0050.TW", "price": price, "as_of": as_of, "source_ref": f"source-ingest://q/{as_of}"}
+        if ids is not None:
+            ref["adjusted_action_ids"] = ids
+        return feed.send(feed.event("pnl_snapshot", at=at, metadata={"valuation_as_of": as_of, "mark_refs": [ref]},
+                                    metrics={"pnl": 0.0, "fill_count": 1, "initial_cash": 1e6}))
+
+    def assert_adjusted(self, summary):
+        row, = summary["positions"]
+        self.assertEqual((row["quantity"], row["mark_price"], row["market_value"]), (4000, 47.16, 188640))
+        self.assertEqual(summary["_marks_by_symbol"]["0050.TW"]["_adjusted_action_ids"], [self.action["action_id"]])
+
+    def test_split_is_applied_once_with_an_older_or_missing_quote_and_on_replay(self):
+        for prior in (True, False):
+            with self.subTest(older_quote=prior):
+                feed = Feed()
+                feed.fill(1, 1000.0, 188.65, cash=811350.0, symbol="0050.TW", at="2025-06-10T01:05:00Z")
+                self.book(feed, False)
+                if prior:
+                    self.mark(feed, 188.65, "2025-06-17T05:21:00Z", as_of="2025-06-17T05:20:00Z")
+                action = feed.event("paper_corporate_action_adjusted", at="2025-06-18T01:00:00Z",
+                                    metadata=self.action, metrics={"action": "corporate_action_adjusted"})
+                self.assertIn(self.action["action_id"], feed.send(action)["_applied_corporate_action_ids"])
+                self.book(feed, True)
+                self.assert_adjusted(self.mark(feed, 47.16, "2025-06-18T01:00:20Z", ids=[self.action["action_id"]]))
+                self.assert_adjusted(feed.send(action))
+                ex = self.mark(feed, 47.5, "2025-06-18T06:50:00Z", as_of="2025-06-18T05:30:00Z")
+                self.assertEqual(ex["positions"][0]["market_value"], 190000)
+                self.assertNotIn("_adjusted_action_ids", ex["_marks_by_symbol"]["0050.TW"])
+
+    def test_same_quote_time_prefers_the_adjusted_units_in_either_order_without_local_action(self):
+        for adjusted_first in (False, True):
+            feed = Feed()
+            self.book(feed, True)
+            for adjusted in (adjusted_first, not adjusted_first):
+                self.mark(feed, 47.16 if adjusted else 188.65,
+                          "2025-06-18T01:00:20Z" if adjusted else "2025-06-17T06:50:00Z",
+                          ids=[self.action["action_id"]] if adjusted else None)
+            self.assert_adjusted(feed.summary)
+            for ids in (None, [], ["unrelated"], [self.action["action_id"]], [None]):
+                self.assert_adjusted(self.mark(feed, 188.65, "2025-06-18T01:00:30Z", ids=ids))
 
 
 class BookCash(unittest.TestCase):
@@ -392,6 +460,20 @@ class MarginFromTheValuation(unittest.TestCase):
 
 
 class FillIdentity(unittest.TestCase):
+    def test_single_binding_book_uses_event_identity_and_refuses_another_pools_fill_without_recovery(self):
+        feed = Feed()
+        account = paper_account_identity({"tenant_id": "default", "runtime_id": "rt",
+                                          "capital_pool_id": "pool", "deployment_mode": "paper"})
+        out = feed.snapshot(facts(5, rows=(), fill_count=0, cash=1_000_000))
+        self.assertNotIn("_paper_account", out)
+        self.assertEqual(out["ledger_book"]["paper_account"], account)
+        out = feed.fill(1, 10, 2140, extra={"paper_account": account})
+        self.assertEqual(out["executed_trade_count"], 1)
+        out = feed.fill(2, 5, 220, symbol="2317.TW", extra={"paper_account": {**account, "capital_pool_id": "other"}})
+        self.assertEqual(out["_paper_account_recovery_error"], "paper_account_fill_account_mismatch")
+        self.assertEqual((out["executed_trade_count"], out["last_fill"]["symbol"]), (1, "2330.TW"))
+        self.assertNotIn("2317.TW", out["_currency_by_symbol"])
+
     def test_a_replayed_fill_event_counts_once_even_when_the_cost_state_is_withheld(self):
         feed = Feed()
         feed.fill(1, 10.0, 2140.0, event_id="fill-1")
@@ -434,6 +516,66 @@ HOSTED_ACCOUNTS = (
     ("rt-3252fa75", 99_411.2453125, 6), ("rt-3b65a843", 116_455.28419624998, 8),
     ("rt-ad81501b", 101_905.27712500001, 8), ("rt-persona-paper-9a93b9d77c9fb6cbafb8", 9_978_569.505, 1),
 )
+
+
+class RecordedBookReplay(unittest.TestCase):
+    """Dec 10 saved ledgers with Dec 15 bindings and totals. Pool names and revisions are fixture values."""
+
+    # Gross PnL, costs, binding IDs (shortened), SHA-256 of the entire served JSON from 53435be0a8.
+    cases = (
+        (-531.0, 57.754687499999996, ["rb-7f3c1be5", "rb-a2cb762c", "rb-8d0d3156", "rb-37140a33"],
+         "54d5c4c4e1605b272ba900ba52eea7d3e2865cd15af2510cd55456549048fecc"),
+        (16614.850000000002, 159.56580375, ["rb-3516fc86", "rb-2b0df305", "rb-d2ad01c5", "rb-2a0ee9b3"],
+         "0835a15ddd8868071272e83e817c5f9839ff7d42748a956ee299309d6707b171"),
+        (1995.0, 89.722875, ["rb-3823397e", "rb-eb74118d", "rb-4da67abc", "rb-202ac7f5"],
+         "f3b70a3581d8106e24b41e7eaa225455c23ac29dc4a0d692ffa8f518b40ccf9e"),
+        (0.0, 30.495, ["rb-95ca4efd"],
+         "117246f27219abb707d27272e390ce734cd643255a7cc2603425860267fa324e"),
+    )
+
+    @staticmethod
+    def replay(index):
+        runtime, cash, fills = HOSTED_ACCOUNTS[index]
+        gross, costs, lineage, _ = RecordedBookReplay.cases[index]
+        held = len(lineage) == 1
+        account = {"tenant_id": "tenant-dev", "runtime_id": runtime,
+                   "capital_pool_id": f"pool-{index}", "deployment_mode": "paper"}
+        saved = {
+            "initial_cash": 10_000_000.0 if held else 100_000.0, "cash": cash, "fill_count": fills,
+            "realized_pnl": gross, "total_costs": costs, "binding_lineage": lineage,
+            "instrument_positions": [dict(ROW_2330, opened_session="2026-12-07", last_fill_session="2026-12-07")]
+            if held else [],
+            "turnover_by_session": {"2026-12-07": 21400.0} if held else None,
+        }
+        book = dict(ledger_book_from_state(saved), ledger_revision=1797317730000 + index)
+        feed = Feed()
+        base = {k: v for k, v in account.items() if k != "deployment_mode"}
+        with patch.object(rs, "utc_now_rfc3339", return_value="2026-12-15T06:56:00Z"):
+            feed.send({**feed.event("heartbeat", binding=lineage[-1], at="2026-12-15T06:55:29Z",
+                                    metadata={"runtime_heartbeat": {"connectivity_status": "connected",
+                                                                    "broker_status": "not_applicable"}}), **base})
+            if not held:  # the three multi-binding accounts already had recovered identities
+                feed.summary.update(_paper_account=account, _paper_account_lineage=lineage)
+            feed.send({**feed.event("runtime_state_snapshot", binding=lineage[-1],
+                                    at="2026-12-15T06:55:44Z" if held else "2026-12-15T06:55:30Z",
+                                    metrics={"state_snapshot": 1},
+                                    metadata={"runtime_package": "paper_execution_runtime", "account_facts": book,
+                                              "member_virtual_books": []}), **base})
+            return feed.store.get(runtime, tenant_id="tenant-dev",
+                                  now=datetime(2026, 12, 15, 6, 56, tzinfo=timezone.utc)), account
+
+    def test_every_served_key_matches_dev_except_the_previously_missing_identity(self):
+        for index, (_, _, lineage, digest) in enumerate(self.cases):
+            with self.subTest(runtime=HOSTED_ACCOUNTS[index][0]):
+                served, account = self.replay(index)
+                self.assertEqual(served["ledger_book"]["paper_account"], account)
+                self.assertEqual(served["paper_account_lineage_binding_ids"], lineage)
+                if len(lineage) == 1:
+                    served["ledger_book"]["paper_account"] = None
+                encoded = json.dumps(served, sort_keys=True, separators=(",", ":")).encode()
+                self.assertEqual(hashlib.sha256(encoded).hexdigest(), digest)
+
+
 # Keys that name the binding generation or an event clock of the replaced or new binding.
 BINDING_SCOPED_KEYS = {"projection_updated_at", "ledger_cash_as_of"}
 # Recompute and recovery state: the candidate runs without it (3b-2 deletes it).
