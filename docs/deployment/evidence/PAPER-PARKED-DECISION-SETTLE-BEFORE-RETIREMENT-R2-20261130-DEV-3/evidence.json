@@ -26,7 +26,7 @@
   "design": {
     "single_path": "One classification branch in check() before _outcome_times, keyed on the exact old marker key set. No second reader. Current-shape markers (any extra key, including decision_origin null) go through the unchanged path, so a deleted or malformed released_at still fails and test_early_price_is_not_proof_of_early_release keeps its assertion.",
     "era_proof": "The release went to a destination that was current, so the destination binding's own retired_at (runtime-manager record) is an exclusive upper bound on the release. retired_at <= 2026-12-02T23:11:46Z proves the old writer. Destination still current or closed later: waiting, never legacy. A recorded settled_at selects the destination current at that time, and every cutover on the chain bounds the release from below.",
-    "ownership": "pending, decision_out and settlement agree on decision_id and binding_id, plan and decision_out are identical, target day matches, no expired_at, fill clock consistent (target <= observed <= upper bound, settled_at when present), marker destination equals the walked destination, every edge is forward lineage with the parent id, replacement snapshot and retirement match through _destination_at. plan.decision_time equals the signal timestamp, is not after the target open, and is not before the source binding took effect. The source binding proves decision ownership: decision_out must carry its tenant_id, runtime_id and capital_pool_id (the parked writer always stamped all three), and no metadata copy of those or of persona_id may name another owner, even when pending and settlement agree with each other.",
+    "ownership": "pending, decision_out and settlement agree on decision_id and binding_id, plan and decision_out are identical, target day matches, no expired_at, fill clock consistent (target <= observed <= upper bound, settled_at when present), marker destination equals the walked destination, every edge is forward lineage with the parent id, replacement snapshot and retirement match through _destination_at. plan.decision_time equals the signal timestamp, is not after the target open, and is not before the source binding took effect. The source binding proves decision ownership: decision_out must carry its tenant_id, runtime_id and capital_pool_id (the parked writer always stamped all three), and no metadata copy of those or of persona_id may name another owner, even when pending and settlement agree with each other. The source binding also bounds the identity the writer copied from it: strategy_id, artifact_id and artifact_version must be proven by the source and stamped identically; persona_capital_binding_id must match when the source names one; artifact_registry_id, a pinned artifact_checksum, sponsor_persona_id and the paper environment may not be contradicted. decision_out.metadata must be an object, and a non-object decision_out fails its own row.",
     "pause_checks": "settled_at inside a recorded pause fails settled_while_paused. Half-open pauses whose union covers the whole possible window [latest of the verified decision clock, binding records and any settled_at; upper bound] fails paused_enqueued. Partial overlap waits. Older pre-R2 pause history is not recorded, so legacy rows stay out of the pass count and legacy-only or waiting samples return 77.",
     "contradictions": "A settled row carrying expired_at, reason, hold_reason or operator_pause_window fails invalid_outcome_evidence before any legacy or waiting verdict, for old, current and absent markers. On the legacy chain, each intermediate binding must not retire before it took effect or before the previous cutover."
   },
@@ -52,20 +52,24 @@
       "intermediate binding lifetime, with legal and zero-length controls",
       "decision ownership contradicting the source binding, alone and beside a passing row",
       "source tenant recorded only in binding metadata",
-      "decision clock as release lower bound, with a 1us gap control"
+      "decision clock as release lower bound, with a 1us gap control",
+      "decision strategy, artifact, capital-binding, sponsor and environment identity contradicting or missing against the source",
+      "source missing a stamped identity",
+      "pinned source checksum, matching and contradicting",
+      "non-object decision_out or metadata, alone and beside a passing row"
     ]
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_legacy_release.py",
       "exit_code": 0,
-      "passed": 135
+      "passed": 185
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q test_parked_pause_legacy_release.py test_parked_pause_history_probe.py test_paper_parked_operator_pause.py",
       "exit_code": 0,
-      "passed": 229,
-      "note": "135 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
+      "passed": 279,
+      "note": "185 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
@@ -130,5 +134,14 @@
       "the verified decision clock was not a release lower bound, so a fully paused window waited instead of failing"
     ],
     "resolution": "Both fixed in the probe. The new suite against the reviewed probe: 31 failed, 104 passed."
+  },
+  "review_round_4": {
+    "reviewed_head": "85aaf6ead21798ad304f064af3f510cb7085ad5a",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "decision strategy_id, persona_capital_binding_id, artifact_id and artifact_version contradicting the source binding were listed legacy",
+      "a non-object decision_out.metadata raised an uncaught AttributeError and aborted check"
+    ],
+    "resolution": "Both fixed in the probe, including a non-object decision_out. The new suite against the reviewed probe: 48 failed, 137 passed."
   }
 }

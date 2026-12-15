@@ -556,3 +556,95 @@ def test_decision_clock_bounds_the_release_from_below(pause_start, covered):
     else:
         assert report["waiting"] == ["release_pause_unproven:" + did]
         assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []
+
+
+def edit_decision(records, did, edit):
+    """Apply one edit to both frozen copies so they still agree with each other."""
+    for name in ("#intraday-pending", "#intraday-settlement"):
+        edit(records[did + name])
+
+
+def assert_only_row_failed(bindings, stores, records, did, destination, edit, mixed):
+    if mixed:
+        current = add_current_sample(stores, records, did, bindings, destination)
+        assert run(bindings, stores)["exit_code"] == 0
+    edit_decision(records, did, edit)
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    assert report["waiting"] == []
+    if mixed:
+        assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("part,field,value", [
+    ("out", "strategy_id", "another-strategy"),
+    ("out", "strategy_id", None),
+    ("metadata", "strategy_id", "another-strategy"),
+    ("metadata", "persona_capital_binding_id", "another-pcb"),
+    ("metadata", "persona_capital_binding_id", None),
+    ("out", "persona_capital_binding_id", "another-pcb"),
+    ("metadata", "artifact_id", "another-artifact"),
+    ("metadata", "artifact_id", None),
+    ("out", "artifact_id", "another-artifact"),
+    ("metadata", "artifact_version", "9.9.9"),
+    ("metadata", "artifact_version", None),
+    ("metadata", "artifact_registry_id", "another-artifact"),
+    ("metadata", "sponsor_persona_id", "another-sponsor"),
+    ("out", "environment", "live"),
+    ("metadata", "environment", "live"),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_old_decision_identity_must_match_the_source(part, field, value, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+    bindings[0]["sponsor_persona_id"] = "persona-sponsor"
+
+    def edit(record):
+        target = record["decision_out"]
+        if part == "metadata":
+            target = target["metadata"]
+        if value is None:
+            target.pop(field)
+        else:
+            target[field] = value
+
+    assert_only_row_failed(bindings, stores, records, did, destination, edit, mixed)
+
+
+@pytest.mark.parametrize("field", ["strategy_id", "artifact_id", "artifact_version"])
+def test_source_without_the_stamped_identity_proves_nothing(field):
+    bindings, stores, _, did, _ = cut_over_world()
+    bindings[0].pop(field)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("pinned,legacy", [
+    ("sha256:ABC", True), ("abc", True), ("sha256:def", False),
+])
+def test_pinned_source_checksum_bounds_the_decision_artifact(pinned, legacy):
+    bindings, stores, records, did, _ = cut_over_world()
+    bindings[0]["artifact_checksum"] = pinned
+    edit_decision(records, did, lambda record: record["decision_out"]["metadata"].update(
+        artifact_checksum="sha256:abc"))
+    report = run(bindings, stores)
+    if legacy:
+        assert_legacy_only(report, did)
+    else:
+        assert_failed(report, "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("metadata", ["bad"]), ("metadata", "bad"), ("metadata", 1), ("metadata", []),
+    ("metadata", None), ("decision_out", ["bad"]), ("decision_out", "bad"),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_malformed_decision_fails_only_its_own_row(key, value, mixed):
+    bindings, stores, records, did, destination = cut_over_world()
+
+    def edit(record):
+        if key == "metadata":
+            record["decision_out"]["metadata"] = value
+        else:
+            record["decision_out"] = value
+
+    assert_only_row_failed(bindings, stores, records, did, destination, edit, mixed)
