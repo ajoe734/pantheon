@@ -722,6 +722,38 @@ class StrategyRouteContext:
         except Exception:  # noqa: BLE001 - a failed read is unknown, never idle
             return None, []
 
+    def read_strategy_bindings(self) -> Any:
+        """RuntimeBinding owner read alone; None when unavailable."""
+        from services.control_plane.bff.management_read_models.service import read_strategy_bindings
+
+        return read_strategy_bindings(self.get_read_store_port())
+
+    def read_strategy_telemetry(self) -> Any:
+        """Telemetry summaries owner read alone; None when unavailable."""
+        from services.control_plane.bff.management_read_models.service import read_strategy_telemetry
+
+        return read_strategy_telemetry(self.get_read_store_port())
+
+    def select_strategy_paper_account(
+        self, bindings: Any, strategy_id: str, persona_lookup: Optional[PersonaStateLookup] = None
+    ) -> Dict[str, Any]:
+        """The admitted binding the strategy list uses, without any metric read."""
+        from services.control_plane.bff.management_read_models.service import (
+            select_strategy_paper_account,
+        )
+
+        try:
+            records = persona_lookup.records if persona_lookup is not None and persona_lookup.available else None
+            return select_strategy_paper_account(
+                self.get_read_store_port(), bindings, strategy_id, persona_directory=records)
+        except Exception:  # noqa: BLE001
+            return {"status": "unavailable", "reason": "runtime_truth_read_failed", "binding": None}
+
+    def select_binding_summary(self, binding: Dict[str, Any], telemetry: Any, snapshot_at: str) -> Any:
+        from services.control_plane.bff.management_read_models.service import select_binding_summary
+
+        return select_binding_summary(binding, telemetry, snapshot_at)
+
     def read_strategy_runtime_truth(
         self,
         snapshot_at: str,

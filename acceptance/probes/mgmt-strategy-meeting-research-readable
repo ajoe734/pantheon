@@ -78,8 +78,12 @@ def _paper_results_failures(fetch, rows):
             failures.append(f"paper_results_read_failed:{sid}:{exc}")
             continue
         data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+        if data.get("status") == "empty" and data.get("reason") == "not_paper_binding":
+            continue  # a confirmed non-paper binding: nothing to compare
         if data.get("status") == "empty":
-            continue  # running without a paper account (not a paper strategy): nothing to compare
+            # A running strategy with no admitted binding is a discrepancy, never a skip.
+            failures.append(f"paper_results_{data.get('reason') or 'empty'}:{sid}:totalTrades={row.get('totalTrades')}")
+            continue
         for section in ("account", "fills", "costs", "equity"):
             if data.get(section) is None:
                 failures.append(f"paper_results_section_unavailable:{sid}:{section}")

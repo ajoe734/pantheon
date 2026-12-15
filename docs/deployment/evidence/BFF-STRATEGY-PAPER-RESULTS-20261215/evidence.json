@@ -5,7 +5,12 @@
   "recorded_input": "services/control-plane/bff/tests/fixtures/hosted_paper_accounts_20261215.json (hosted dev, 2026-12-15T08:20Z, GET only, keys trimmed)",
   "route": "GET /bff/strategies/{strategy_id}/paper-results",
   "owner_reads_per_request": {
-    "paper_results": {"telemetry_account_history": 1, "runtime_summaries": 1, "runtime_bindings": 1, "persona_directory": 1},
+    "paper_results": {
+      "telemetry_account_history": 1,
+      "runtime_summaries": 1,
+      "runtime_bindings": 1,
+      "persona_directory": 1
+    },
     "strategy_detail_and_list": "unchanged (test_strategy_detail_makes_no_history_read; bindings 1, telemetry 1)"
   },
   "acceptance_proof": {
@@ -24,10 +29,24 @@
   },
   "response_size_and_time": {
     "note": "in-process FastAPI TestClient with the trimmed recorded rows; no network. Hosted timing is the operator acceptance task's to record.",
-    "rt-3b65a843_0050_8_fills": {"response_bytes": 5198, "in_process_seconds": 0.073},
-    "rt-ad81501b_2330_8_fills": {"response_bytes": 5091, "in_process_seconds": 0.057},
-    "rt-3252fa75_2317_6_fills": {"response_bytes": 4385, "in_process_seconds": 0.052},
-    "500_fills_cap": {"fills_returned": 500, "response_bytes": 182823, "in_process_seconds": 0.084, "owner_history_body_bytes_in_test": 483830},
+    "rt-3b65a843_0050_8_fills": {
+      "response_bytes": 5198,
+      "in_process_seconds": 0.073
+    },
+    "rt-ad81501b_2330_8_fills": {
+      "response_bytes": 5091,
+      "in_process_seconds": 0.057
+    },
+    "rt-3252fa75_2317_6_fills": {
+      "response_bytes": 4385,
+      "in_process_seconds": 0.052
+    },
+    "500_fills_cap": {
+      "fills_returned": 500,
+      "response_bytes": 182823,
+      "in_process_seconds": 0.084,
+      "owner_history_body_bytes_in_test": 483830
+    },
     "fill_cap": "500 newest fills returned with fills_total and fills_truncated; costs cover all fills"
   },
   "runtime_budget": {
@@ -37,13 +56,34 @@
     "request_scope_cache": "history read is held only in the existing per-request owner cache (not retained across requests)"
   },
   "changed_assertions": [
-    {"file": "services/control-plane/bff/strategies/test_router_isolation.py", "change": "expected route list gains GET /bff/strategies/{strategy_id}/paper-results (len check follows)", "why": "a route was added; no assertion was loosened"},
-    {"file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json", "change": "new test file registered, total_test_files 424 to 425", "why": "inventory must list every test file"}
+    {
+      "file": "services/control-plane/bff/strategies/test_router_isolation.py",
+      "change": "expected route list gains GET /bff/strategies/{strategy_id}/paper-results (len check follows)",
+      "why": "a route was added; no assertion was loosened"
+    },
+    {
+      "file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+      "change": "new test file registered, total_test_files 424 to 425",
+      "why": "inventory must list every test file"
+    }
   ],
   "pre_existing_failures_not_caused_by_this_task": [
     "services/control-plane/bff/test_bff_strategy_persona_contract.py::test_bff_personas_list_returns_200_and_dto_shape (403 TENANT_MISMATCH)",
     "services/control-plane/bff/strategies/test_router_isolation.py::test_hide_retired_personas_without_state_filter_avoids_17_page_scan_over_3400_strategies (0 registry reads)",
     "both fail identically with this task's tracked changes reverted"
   ],
-  "not_in_scope": ["slippage model", "paper_runtime.py", "benchmark", "weekly/monthly grouping", "strategy list", "frontend tabs"]
+  "not_in_scope": [
+    "slippage model",
+    "paper_runtime.py",
+    "benchmark",
+    "weekly/monthly grouping",
+    "strategy list",
+    "frontend tabs"
+  ],
+  "review_round_2": {
+    "ac7_independent_reads": "route reads bindings and telemetry concurrently; history starts when the binding is selected; summary joined separately. tests: test_slow_summary_does_not_block_or_discard_history, test_summary_without_pool_risk_snapshots_marks_equity_unavailable, test_valid_empty_pool_risk_snapshots_is_an_ok_empty_series, test_summary_without_ledger_facts_marks_account_unavailable",
+    "ac4_no_metric_read": "select_strategy_paper_account shares _admitted_strategy_bindings with read_strategy_runtime_truth and projects no metric; test_paper_results_never_reads_the_slippage_metric records 0 reads of avg_slippage_bps",
+    "ac10_probe": "only reason not_paper_binding is skipped; a running strategy with no_admitted_binding fails. tests added in acceptance/test_mgmt_strategy_meeting_research_readable.py",
+    "tests": "test_strategy_paper_results.py + acceptance probe test: 59 passed; test_strategy_metrics_truth, telemetry routes unchanged; 4 persona-contract and hide_retired failures reproduce on unmodified HEAD"
+  }
 }

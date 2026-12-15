@@ -264,3 +264,15 @@ def test_paper_results_ledger_mismatch_and_early_equity_row_fail():
 def test_paper_results_read_failure_fails():
     report = probe.check(_paper_fetch({}, raises="http_503"))
     assert any(f.startswith("paper_results_read_failed") and f.endswith("http_503") for f in report["failed"])
+
+
+def test_running_strategy_with_trades_but_no_admitted_binding_fails():
+    body = {"data": {"status": "empty", "reason": "no_admitted_binding", "fills": [], "fills_total": 0}}
+    report = probe.check(_paper_fetch(body, total_trades=8))
+    assert not report["passed"]
+    assert any(f.startswith("paper_results_no_admitted_binding") for f in report["failed"]), report
+
+
+def test_running_confirmed_non_paper_binding_is_skipped():
+    body = {"data": {"status": "empty", "reason": "not_paper_binding", "fills": [], "fills_total": 0}}
+    assert probe.check(_paper_fetch(body, total_trades=0))["passed"]

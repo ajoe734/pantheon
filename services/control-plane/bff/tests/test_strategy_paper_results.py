@@ -390,3 +390,110 @@ def test_taipei_session_boundaries() -> None:
     assert paper_results.taipei_session("2026-12-03T16:30:00Z") == "2026-12-04"
     assert paper_results.taipei_session(None) is None
     assert paper_results.taipei_session("garbage") is None
+
+
+# -- review r2: independent reads, absent vs empty owner data, no metric read ----------
+
+def _with_deadline(client: TestClient, seconds: float) -> TestClient:
+    """Wrap the app so every request carries a management read deadline."""
+    import time
+
+    inner = client.app
+
+    async def app(scope, receive, send):
+        token = owner_reads.management_read_deadline.set(time.monotonic() + seconds)
+        try:
+            await inner(scope, receive, send)
+        finally:
+            owner_reads.management_read_deadline.reset(token)
+
+    return TestClient(app)
+
+
+def test_slow_summary_does_not_block_or_discard_history(monkeypatch) -> None:
+    """Bindings answer at once, history starts then, the summary overruns the deadline."""
+    import time
+
+    store = _Store({RT_0050: ACCOUNTS[RT_0050]})
+    inner = store.list_telemetry_summaries
+
+    def slow():
+        time.sleep(1.2)
+        return inner()
+
+    store.list_telemetry_summaries = slow
+    history = _History(ACCOUNTS)
+    client = _with_deadline(_client(store, history, monkeypatch), 0.5)
+    body = _get(client, RT_0050).json()
+    data, surfaces = body["data"], body["meta"]["surfaces"]
+    assert len(history.calls) == 1, "history must start once the binding is known"
+    assert data["status"] == "partial" and data["reason"] != "runtime_bindings_unavailable"
+    assert len(data["fills"]) == 8 and data["costs"]["cost_total"] == pytest.approx(159.57, abs=0.01)
+    assert data["equity"] is None and data["account"] is None
+    assert surfaces["paper_account_history"]["status"] == "ok"
+    assert surfaces["paper_runtime_summary"]["status"] == "unavailable"
+
+
+def _without(key_path, account=RT_0050):
+    acct = copy.deepcopy(ACCOUNTS[account])
+    node = acct["summary"]
+    for key in key_path[:-1]:
+        node = node[key]
+    node.pop(key_path[-1])
+    return {account: acct}
+
+
+def test_summary_without_pool_risk_snapshots_marks_equity_unavailable(monkeypatch) -> None:
+    accounts = _without(["pool_risk_snapshots"])
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_0050).json()
+    data, surfaces = body["data"], body["meta"]["surfaces"]
+    assert data["equity"] is None and data["status"] == "partial"
+    assert surfaces["paper_equity_series"] == {
+        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "pool_risk_snapshots_missing"}
+    assert len(data["fills"]) == 8 and data["account"]["fill_count"] == 8
+
+
+def test_valid_empty_pool_risk_snapshots_is_an_ok_empty_series(monkeypatch) -> None:
+    accounts = {RT_0050: copy.deepcopy(ACCOUNTS[RT_0050])}
+    accounts[RT_0050]["summary"]["pool_risk_snapshots"] = []
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_0050).json()
+    assert body["data"]["equity"]["series"] == [] and body["data"]["status"] == "ok"
+    assert "paper_equity_series" not in body["meta"]["surfaces"]
+
+
+def test_summary_without_ledger_facts_marks_account_unavailable(monkeypatch) -> None:
+    accounts = _without(["ledger_book", "account_facts"])
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_0050).json()
+    data, surfaces = body["data"], body["meta"]["surfaces"]
+    assert data["account"] is None and data["status"] == "partial"
+    assert data["costs"]["matches_ledger"] is None
+    assert surfaces["paper_ledger_facts"]["reason"] == "ledger_account_facts_missing"
+    assert len(data["equity"]["series"]) > 0
+
+
+def test_paper_results_never_reads_the_slippage_metric(monkeypatch) -> None:
+    """The route selects the binding without projecting any telemetry metric."""
+    accounts = {RT_0050: copy.deepcopy(ACCOUNTS[RT_0050])}
+    read = []
+
+    class _Tracking(dict):
+        def get(self, key, default=None):
+            if key in ("avg_slippage_bps", "avg_slippage"):
+                read.append(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            if key in ("avg_slippage_bps", "avg_slippage"):
+                read.append(key)
+            return super().__getitem__(key)
+
+    accounts[RT_0050]["summary"]["avg_slippage_bps"] = 0.0
+    store = _Store(accounts)
+    store.list_telemetry_summaries = lambda: [_Tracking(copy.deepcopy(accounts[RT_0050]["summary"]))]
+    client = _client(store, _History(accounts), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["slippage"]["status"] == "not_modeled" and data["slippage"]["value_bps"] is None
+    assert read == []
