@@ -202,6 +202,13 @@ PAPER = json.loads((_BFF / "hosted_paper_accounts_20261215.json").read_text())
 _ACCT = PAPER["accounts"][0]  # 0050, rt-3b65a843: 8 fills
 
 
+def _history_of(summary):
+    """The owner's include=pool_equity_history body for a recorded summary (three columns per row)."""
+    rows = summary["pool_risk_snapshots"]
+    return {"pool_equity_history": [{k: r.get(k) for k in ("as_of", "equity", "initial_cash")} for r in rows],
+            "pool_risk_snapshot_retained_days": len(rows)}
+
+
 def _paper_body(**over):
     """The route's data for the recorded 0050 account, built with the BFF projection itself."""
     from services.control_plane.bff.strategies import paper_results as pr
@@ -209,7 +216,7 @@ def _paper_body(**over):
     facts = pr.ledger_facts(_ACCT["summary"])
     data = {"status": "ok", "account": pr.project_account(_ACCT["summary"], "TWD"), "fills": fills,
             "fills_total": len(fills), "costs": pr.project_costs(fills, facts),
-            "slippage": pr.project_slippage(), "equity": pr.project_equity(_ACCT["summary"])}
+            "slippage": pr.project_slippage(), "equity": pr.project_equity(_ACCT["summary"], None, _history_of(_ACCT["summary"]))}
     data.update(over)
     return {"data": data}
 
@@ -261,18 +268,46 @@ def test_paper_results_ledger_mismatch_and_early_equity_row_fail():
                for f in probe.check(_paper_fetch(body))["failed"])
 
 
+def test_paper_results_rows_plus_excluded_must_equal_the_owner_retained_days():
+    body = _paper_body()
+    retained = body["data"]["equity"]["owner_retained_days"]
+    assert retained == len(body["data"]["equity"]["series"]) + body["data"]["equity"]["excluded_row_count"]
+    body["data"]["equity"]["series"] = body["data"]["equity"]["series"][1:]  # one row lost on the way
+    failed = probe.check(_paper_fetch(body))["failed"]
+    assert any(f.startswith("paper_results_equity_rows_differ_from_owner_retained_days") for f in failed), failed
+    body = _paper_body()
+    body["data"]["equity"]["owner_retained_days"] = retained + 40  # the owner keeps more than was returned
+    failed = probe.check(_paper_fetch(body))["failed"]
+    assert any(f.startswith("paper_results_equity_rows_differ_from_owner_retained_days") for f in failed), failed
+
+
+def test_paper_results_an_undated_owner_row_is_not_counted_and_fails_the_probe():
+    """Recorded 0050 rows with the last as_of null: rows + excluded (+ the invalid row) must not hide it."""
+    from services.control_plane.bff.strategies import paper_results as pr
+    history = _history_of(_ACCT["summary"])
+    history["pool_equity_history"][-1]["as_of"] = None
+    body = _paper_body()
+    body["data"]["equity"] = pr.project_equity(_ACCT["summary"], None, history)
+    equity = body["data"]["equity"]
+    assert equity["invalid_row_count"] == 1 and equity["owner_retained_days"] == 16
+    assert len(equity["series"]) + equity["excluded_row_count"] == 15
+    failed = probe.check(_paper_fetch(body))["failed"]
+    assert any(f.startswith("paper_results_equity_rows_differ_from_owner_retained_days") for f in failed), failed
+
+
 def test_paper_results_all_unvalued_equity_fails_but_empty_list_passes():
     body = _paper_body()
     body["data"]["equity"] = {"series": [{"session": "2026-12-10", "equity": None, "pnl": None,
                                           "null_reason": "no_known_owner_valuation"}],
-                              "series_start": "2026-12-10", "valued_row_count": 0, "unvalued_row_count": 1}
+                              "series_start": "2026-12-10", "valued_row_count": 0, "unvalued_row_count": 1,
+                              "owner_retained_days": 1}
     failed = probe.check(_paper_fetch(body))["failed"]
     assert any(f.startswith("paper_results_equity_unvalued") for f in failed), failed
     body["data"]["equity"]["series"][0]["equity"] = 1.0
     body["data"]["equity"]["valued_row_count"] = 1
     assert probe.check(_paper_fetch(body))["passed"]
     empty = _paper_body()
-    empty["data"]["equity"] = {"series": [], "series_start": None, "valued_row_count": 0}
+    empty["data"]["equity"] = {"series": [], "series_start": None, "valued_row_count": 0, "owner_retained_days": 0}
     assert probe.check(_paper_fetch(empty))["passed"]
 
 

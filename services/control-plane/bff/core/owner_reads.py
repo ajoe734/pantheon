@@ -972,6 +972,34 @@ def telemetry_paper_account_history(runtime_id: str, binding_id: str):
     return cached_owner_call(("paper_account_history", url, token, tenant), _fetch)
 
 
+def telemetry_pool_equity_history(runtime_id: str):
+    """One runtime summary with every retained daily equity row (``include=pool_equity_history``).
+
+    The one extra owner read of the strategy paper-results route. Returns the owner body
+    only when it carries a ``pool_equity_history`` list; a transport failure raises.
+    """
+    from urllib.parse import quote
+    from ..command_adapters.base import get_base_url
+
+    auth = authorization.get()
+    if not auth:
+        raise RuntimeError("Owner reads require the caller's authorization")
+    token = auth.removeprefix("Bearer ")
+    tenant = selected_tenant.get()
+    url = (get_base_url("PANTHEON_TELEMETRY_API_URL", "PANTHEON_TELEMETRY_URL")
+           + f"/api/telemetry/runtime-summaries/{quote(str(runtime_id), safe='')}?include=pool_equity_history")
+
+    def _fetch():
+        rem = remaining_management_read_budget()
+        body = http_request_json(
+            url, auth_token=token, tenant_id=tenant, **({"timeout": rem} if rem is not None else {}))
+        if not isinstance(body, dict):
+            raise RuntimeError("pool_equity_history_invalid_body")
+        return body
+
+    return cached_owner_call(("pool_equity_history", url, token, tenant), _fetch)
+
+
 def approval_records():
     if not authorization.get():
         raise RuntimeError("Governance reads require the caller's authorization")

@@ -3188,9 +3188,13 @@ class TelemetryIngestService:
         runtime_id: str,
         *,
         tenant_id: Optional[str] = None,
+        include_pool_equity_history: bool = False,
     ) -> Optional[dict[str, Any]]:
         if self._runtime_summary_store is None:
             return None
+        if include_pool_equity_history:
+            return self._runtime_summary_store.get(
+                runtime_id, tenant_id=tenant_id, include_pool_equity_history=True)
         return self._runtime_summary_store.get(runtime_id, tenant_id=tenant_id)
 
     def list_runtime_summaries(
