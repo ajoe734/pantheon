@@ -16,6 +16,12 @@
       "snapshot_mismatch"
     ]
   },
+  "review_fix": {
+    "reopened_head": "273e15baaad5f6ba3dbed6f9c0ab1de1dd7a8a97",
+    "source_commit": "8a941a179c608262cf41c95a964acfba98908036",
+    "reproduction": "In _case(), point both records at rb-elsewhere outside the forward chain. Test both the same tenant and another tenant with active and paused tails. All four outside_forward_chain cases returned invalid_format on the reopened head because the traversal parsed the tail's null retired_at.",
+    "result": "The traversal now checks status before reading retirement fields and applies the same scope and rollback check to the unreachable destination. All four cases still exit 1 with release_lineage:dec-retired-sell-2330, no waiting and no worker lookup. The other tenant yields cross_chain and the same scope yields invalid_forward_cutover."
+  },
   "report": {
     "field": "decisions[].release_lineage_reason",
     "codes": [
@@ -48,29 +54,37 @@
     "residual_findings": [
       "The original task must classify the 25 release_lineage failures individually on hosted data. No cause counts are inferred from fixtures. Recheck the four runtime_outcome failures separately. hold_signal still fails.",
       "The 2026-12-02 23:37Z 青禾 2330 SELL and 澄川 2317 SELL both reported position_already_closed. Each still lacks release time, the release worker and original quantity (release_time_missing, release_worker_missing, runtime_quantity_not_retained). Neither counts as a proven no-trade.",
-      "The prior hosted history read approached the 20-second timeout. Hosted timing after #8932 remains unverified here."
+      "The prior hosted history read approached the 20-second timeout. Hosted timing after #8932 remains unverified here.",
+      "Separate malformed input check outside the per-decision traversal. A destination with metadata set to a nonempty string raises AttributeError while indexing children on both #8932 and 8a941a179c. The CLI fails the entire report before it can produce decision rows. This input was excluded from the 234 report comparisons."
     ]
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider services/execution/lean_runtime/test_retirement_release_history.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_retirement_lineage_diagnostics.py",
       "exit_code": 0,
-      "result": "127 passed, 0 skipped"
+      "result": "131 passed, 0 skipped, including four regressions for the re-review."
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider services/execution/lean_runtime/test_paper_parked_operator_pause.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py services/trade_journey/test_hosted_lifecycle_probe.py services/trade_journey/test_signal_snapshot_query_plan.py",
       "exit_code": 0,
-      "result": "438 passed, 15 subtests passed, 3 dependency deprecation warnings, 0 skipped. The first run before rebase skipped the opt-in case-source test. Both final runs used PROBE_TEST_POSTGRES_DSN from scripts.disposable_container.postgres_container on loopback."
+      "result": "438 passed, 15 subtests passed, 3 dependency deprecation warnings, 0 skipped. Both suites used PROBE_TEST_POSTGRES_DSN from scripts.disposable_container.postgres_container on loopback."
     },
     {
       "command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check",
       "exit_code": 0,
-      "result": "Both passed before the unrelated #8933 search rebase."
+      "result": "Both passed on 8a941a179c."
     },
     {
-      "method": "Offline differential run against git show 5ce9db8c8c:services/execution/lean_runtime/paper_signal_producer.py. Vary one of 23 fields across marker, settlement, snapshot and source/destination bindings in _retirement_inputs, using deletion, null, empty string, other string, false, 42, empty list, empty object, cutover and future timestamps. Compare complete reports and history scopes after removing only release_lineage_reason, requiring it exactly on lineage failures.",
+      "method": "Offline differential run against git show 5ce9db8c8c:services/execution/lean_runtime/paper_signal_producer.py. Vary one of 23 fields in _retirement_inputs using deletion, null, empty string, other string, false, 42, empty list, empty object, cutover and future timestamps. Add the four cases in review_fix. Compare complete reports, history scopes and worker calls after removing only release_lineage_reason, requiring a listed code exactly on lineage failures.",
+      "fields": {
+        "marker": "decision_id released_at released_to_binding_id decision_origin",
+        "settlement": "decision_id replacement_binding_id target_open_before_retirement retired_at release_binding retired_binding_id",
+        "snapshot": "binding_id effective_at tenant_id",
+        "source": "replacement_binding_id effective_at tenant_id",
+        "destination": "effective_at status tenant_id persona_id artifact_version deployment_mode rollback_parent"
+      },
       "exit_code": 0,
-      "result": "230 matched, including 205 failed, 9 waiting, 16 passed."
+      "result": "234 matched, including 209 failed, 9 waiting, 16 passed."
     }
   ]
 }
