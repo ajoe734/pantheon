@@ -1,12 +1,12 @@
 {
   "schema_version": "pantheon.task-evidence.v1",
   "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-4",
-  "owner": "Claude2",
+  "owner": "Claude",
   "reviewer": "Codex",
   "development_for": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
   "previous_delivery": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203-DEV-3",
-  "base_dev": "7d28c554c7 (contains 530b5159004eeb1ea9192e04b77ab753138440a8)",
-  "stage": "ready for independent review",
+  "base_dev": "5ddd7f56f8 (merged; contains 530b5159004eeb1ea9192e04b77ab753138440a8)",
+  "stage": "resubmitted for independent review after CI return",
   "delivered": "AsyncpgTelemetrySource.snapshot_signals now issues one statement (_SIGNAL_SNAPSHOT_SQL) in the existing read-only repeatable-read transaction. A MATERIALIZED, unordered candidate set filters the signal scope once and stops at row_limit+1; server-side COUNT and SUM(OCTET_LENGTH(payload::text)) come from that set; rows are joined back only when count <= row_limit and bytes <= 32 MiB, otherwise the single result row has only the two statistics and null columns. The outer query keeps ORDER BY ingested_seq ASC. The candidate set is deliberately not ordered: ordering before LIMIT lets the planner walk idx_telemetry_events_ingested_seq (measured below as the old row query's plan).",
   "unchanged": {
     "signal_ids": 2000,
@@ -105,6 +105,16 @@
       "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_pool_market_inputs_integration.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py services/telemetry/test_heartbeat_retention.py",
       "exit_code": 0,
       "result": "first run 485 passed, 4 skipped, 1 failed because the local venv lacked psycopg; after installing it test_heartbeat_retention.py passed 31/31. The other five files passed in the first run."
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_retirement_release_history.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/trade_journey/test_hosted_lifecycle_probe.py services/trade_journey/test_signal_snapshot_query_plan.py scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py",
+      "exit_code": 0,
+      "result": "363 passed, 1 skipped, after merging dev 5ddd7f56f8"
+    },
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "both ok"
     }
   ],
   "handback": {
@@ -112,5 +122,12 @@
     "reattach_at": "After this merges and is deployed to hosted dev, rerun on the original card: ACCEPTANCE_RETIREMENTS_SINCE=2026-12-02T10:00:00Z python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
     "still_open_on_original_card": "Row-by-row check of the 25 lineage rows, four runtime outcomes, historical release times, workers, admissions and quantities. hold_signal is not one of the three reasons AC1 allows. None of this was done or fabricated here."
   },
-  "evidence_limits": "Offline, synthetic data on a disposable database. Hosted query time is unmeasured; if the hosted table is much larger than 300k rows the single O(table) scan can still reach the 20 s limit and then fails closed with source_query_error (no timeout was raised). CI and independent review had not run when this file was written."
+  "evidence_limits": "Offline, synthetic data on a disposable database. Hosted query time is unmeasured; if the hosted table is much larger than 300k rows the single O(table) scan can still reach the 20 s limit and then fails closed with source_query_error (no timeout was raised). CI on the new head and independent review of it had not completed when this file was written.",
+  "ci_return": {
+    "pr": 8932,
+    "returned_head": "b2ca57bbf34ab190d5de7586db9598b6dc81c07e",
+    "failed_check": "Test inventory guard",
+    "cause": "scripts/check_test_wall_clock.py: test_signal_snapshot_reads_one_readonly_snapshot asserted on time.monotonic() while waiting for the advisory lock",
+    "fix": "the deadline now ends the wait with pytest.fail; no runtime code, limit or timeout changed"
+  }
 }
