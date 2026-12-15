@@ -3,12 +3,12 @@
   "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
   "owner": "Claude",
   "reviewer": "Codex",
-  "base_sha": "ee3d18244e2e5f83a48753994869517646e8be68",
-  "tested_source_sha": "c4fd4104e9d0d9bf24d2a20649f7863d6b72fc3e",
+  "base_sha": "bd2f7a3a503c02b354aaec4a95ae7a2cb99da3a0",
+  "tested_source_sha": "4bfc2e60db1ee79ddd617554d71ff5000bf20d37",
   "source_blobs": {
     "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
-    "scripts/acceptance/evolution-research-owner-readback": "c9a97a406ad26c03efddc86659bccc26f1a52f55",
-    "scripts/test_evolution_research_owner_readback.py": "5030cb232ea4a3bd3387a583da09ca4da9bbae76"
+    "scripts/acceptance/evolution-research-owner-readback": "df6342d1b24ede683459c5e10fb4ecafd09a0329",
+    "scripts/test_evolution_research_owner_readback.py": "5cb3c2d79c614a0bc76ba45ec6466e11c2351bbe"
   },
   "reused_unchanged_blobs": {
     "scripts/verify_evolution_owner_recount.py": "6b6776da001e200bdd6a1d73f709ea0c46c2de85",
@@ -38,10 +38,28 @@
   ],
   "validations": [
     {
-      "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
-      "at": "c4fd4104e9d0d9bf24d2a20649f7863d6b72fc3e",
+      "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
+      "at": "4bfc2e60db1ee79ddd617554d71ff5000bf20d37",
       "exit": 0,
-      "passed": 411
+      "passed": 227
+    },
+    {
+      "command": "pytest -q -p no:cacheprovider scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
+      "at": "4bfc2e60db1ee79ddd617554d71ff5000bf20d37",
+      "exit": 0,
+      "passed": 74
+    },
+    {
+      "command": "pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py, collected node ids 1-143",
+      "at": "4bfc2e60db1ee79ddd617554d71ff5000bf20d37",
+      "exit": 0,
+      "passed": 143
+    },
+    {
+      "command": "pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py, collected node ids 144-429",
+      "at": "4bfc2e60db1ee79ddd617554d71ff5000bf20d37",
+      "exit": 0,
+      "passed": 286
     }
   ],
   "runtime_budget": {
@@ -69,5 +87,11 @@
     "reviewed_head": "df8ebc92fe6388cc5cbbb9eaee863228a14614c0",
     "shared_window": "Read times and every observation stamp either verifier collects must fit one 300 s window. Beyond it each item carries the code shared_window and none passes; missing items stay missing. The verifier files are unchanged; the probe observes their stamps.",
     "owner_read": "An export section whose http_status is not 200 leaves the items that need it missing with research_export (tasks, runs, personas: AC1 and AC2; entries: AC2). Differences in an unaffected item stay failed."
+  },
+  "validation_note": "One run of all nine files hit the 580 s bound and was terminated (exit 124); it is not counted. The batches above cover the same files.",
+  "review_corrections_4": {
+    "reviewed_head": "fdf9cf27901590d351d6535b86ae2afb9f3c2ece",
+    "evolution": "A source verify_http reports missing or unavailable, and a null source page, leaves AC3, AC4 and AC6 missing and names evolution_owner, postmortem_owner or viewer. A missing item reports no counts, so a BFF substitute is never shown as an owner denominator.",
+    "research": "A 200 answer declaring itself or a required surface unavailable is missing with source_unavailable and names the viewer (the research list holds back AC1 and AC2; the alpha read only AC2). A truly empty sample and differences in an unaffected item stay failed."
   }
 }
