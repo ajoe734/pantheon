@@ -91,5 +91,21 @@
     "ac7_reasons": "paper_results.owner_error_reason keeps a typed string reason and names a wrapped transport error after the inner exception (owner_read_failed:TimeoutError); never an exception object. read_strategy_telemetry(raise_errors=True) used by this route keeps the summary failure reason. tests: test_wrapped_transport_timeout_is_a_nonempty_string_reason, test_summary_read_exception_keeps_its_reason",
     "changed_assertions": "none",
     "verification": "test_strategy_paper_results.py and strategies/ pass; the same 5 pre-existing failures listed above also fail on the unmodified head"
+  },
+  "review_round_4": {
+    "first_fill": "equity boundary = earliest trade_session over the complete uncapped history (paper_results.first_fill_session); the turnover_by_session window inference is removed",
+    "history_refused": "equity is still returned and the 2026-12-03 boundary is applied conservatively; no substitute source is built; series_start_reason names 2026-12-03",
+    "tests": [
+      "test_first_fill_comes_from_history_not_the_turnover_window (0050 + 30 follow-up fills, ledger count/costs updated, turnover starts 2026-12-16, first fill still 2026-11-10; no 100929.08, series_start 2026-12-03)",
+      "test_refused_history_still_serves_equity_with_the_conservative_cutoff",
+      "test_first_fill_beyond_the_500_row_cap_still_sets_the_boundary",
+      "test_account_started_later_keeps_every_row (fills, turnover and rows moved together to 2026-12-10)",
+      "test_unknown_first_fill_applies_the_cutoff (history refused)",
+      "test_ledger_refusal_keeps_equity_from_complete_history"
+    ],
+    "changed_assertions": "test_account_started_later_keeps_every_row and test_unknown_first_fill_applies_the_cutoff were rewritten: they relied on turnover_by_session, the removed inference path",
+    "results": "test_strategy_paper_results.py 40 passed; with router isolation, persona contract, telemetry routes and acceptance probe tests: 153 passed, 5 failed; the same 5 fail on origin/dev (archive of origin/dev run), already listed above",
+    "not_done": "the 146-test wide regression after #8962 and the 160 s timeout batch check, the original CI single-failure job/attempt lookup and CI/diff_budget on the new head are not run in this batch",
+    "agent_trailer": "commits of this round carry LLM-Agent Claude; the task owner is Claude2, so the head commit carries Claude2"
   }
 }

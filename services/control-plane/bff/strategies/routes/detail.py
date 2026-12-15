@@ -252,6 +252,7 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                 facts = paper_results.ledger_facts(summary) if summary_error is None else None
                 refusal = paper_results.current_ledger_refusal(summary) if summary_error is None else None
                 currency = None
+                fills_all: Optional[List[Dict[str, Any]]] = None
                 if history is not None:
                     fills_all = paper_results.project_fills(history)
                     currency = next((e["metadata"]["currency"] for e in history["events"]
@@ -276,7 +277,7 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                         surfaces["paper_ledger_facts"] = _surface(
                             "telemetry_runtime_summaries", reason=refusal or "ledger_account_facts_missing")
                     if isinstance(summary.get("pool_risk_snapshots"), list):
-                        data["equity"] = paper_results.project_equity(summary)
+                        data["equity"] = paper_results.project_equity(summary, fills_all)
                     else:
                         surfaces["paper_equity_series"] = _surface(
                             "telemetry_runtime_summaries", reason="pool_risk_snapshots_missing")

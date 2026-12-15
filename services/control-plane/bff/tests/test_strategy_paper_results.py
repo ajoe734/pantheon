@@ -240,23 +240,129 @@ def test_equity_starts_on_2026_12_03_and_never_shows_the_false_jump(env) -> None
     assert max(day_moves) < 0.05
 
 
+def _shift_day(text: str, days: int) -> str:
+    from datetime import datetime, timedelta
+
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00")) + timedelta(days=days)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _late_start_account(runtime_id: str, days: int = 30) -> Dict[str, Any]:
+    """A real late start: fills, ledger turnover and equity rows all move together."""
+    acct = copy.deepcopy(ACCOUNTS[runtime_id])
+    for event in acct["history"]["events"]:
+        event["created_at"] = _shift_day(event["created_at"], days)
+        event["metadata"]["market_price_as_of"] = _shift_day(event["metadata"]["market_price_as_of"], days)
+        if event["metadata"].get("as_of_trading_day"):
+            event["metadata"]["as_of_trading_day"] = _shift_day(event["metadata"]["as_of_trading_day"], days)[:10]
+    facts = acct["summary"]["ledger_book"]["account_facts"]
+    facts["turnover_by_session"] = {_shift_day(k + "T00:00:00Z", days)[:10]: v
+                                    for k, v in facts["turnover_by_session"].items()}
+    first = min(taipei for taipei in (paper_results.taipei_session(e["metadata"]["market_price_as_of"])
+                                      for e in acct["history"]["events"]))
+    rows = acct["summary"]["pool_risk_snapshots"][-5:]
+    for i, row in enumerate(rows):
+        row["as_of"] = _shift_day(first + "T00:00:00Z", i)[:10]
+    acct["summary"]["pool_risk_snapshots"] = rows
+    return acct
+
+
 def test_account_started_later_keeps_every_row(monkeypatch) -> None:
     accounts = copy.deepcopy(ACCOUNTS)
-    facts = accounts[RT_2330]["summary"]["ledger_book"]["account_facts"]
-    facts["turnover_by_session"] = {"2026-12-04": 1000.0}
-    client = _client(_Store(accounts), _History(accounts), monkeypatch)
-    equity = _get(client, RT_2330).json()["data"]["equity"]
+    accounts[RT_2330] = _late_start_account(RT_2330)
+    history = _History(accounts)
+    client = _client(_Store(accounts), history, monkeypatch)
+    data = _get(client, RT_2330).json()["data"]
+    equity = data["equity"]
     raw = accounts[RT_2330]["summary"]["pool_risk_snapshots"]
+    assert min(f["trade_session"] for f in data["fills"]) == "2026-12-10"
+    assert data["costs"]["matches_ledger"] is True
     assert equity["excluded_row_count"] == 0 and len(equity["series"]) == len(raw)
-    assert equity["series_start"] == min(r["as_of"] for r in raw)
+    assert equity["series_start"] == min(r["as_of"][:10] for r in raw) == "2026-12-10"
+    assert "started on or after" in equity["series_start_reason"]
+
+
+def _extended_0050(follow_up: int = 30) -> Dict[str, Any]:
+    """0050 with follow-up fills; the ledger turnover window now begins 2026-12-16."""
+    acct = copy.deepcopy(ACCOUNTS[RT_0050])
+    template = acct["history"]["events"][-1]
+    fee, tax = template["metadata"].get("fee") or 0.0, template["metadata"].get("tax") or 0.0
+    for i in range(follow_up):
+        e = copy.deepcopy(template)
+        e["event_id"] = f"followup-{i}"
+        e["created_at"] = _shift_day("2026-12-16T05:00:00Z", i)
+        e["metadata"]["market_price_as_of"] = _shift_day("2026-12-16T00:00:00Z", i)
+        acct["history"]["events"].append(e)
+    facts = acct["summary"]["ledger_book"]["account_facts"]
+    facts["fill_count"] += follow_up
+    facts["total_costs"] = round(facts["total_costs"] + follow_up * (fee + tax), 6)
+    facts["turnover_by_session"] = {k: v for k, v in facts["turnover_by_session"].items() if k >= "2026-12-16"}
+    facts["turnover_by_session"]["2026-12-16"] = 1000.0
+    return acct
+
+
+def _assert_no_false_jump(equity: Dict[str, Any]) -> None:
+    values = [round(p["equity"], 2) for p in equity["series"]]
+    assert 100929.08 not in values
+    assert equity["series_start"] == "2026-12-03" and equity["series"][0]["session"] == "2026-12-03"
+    assert equity["excluded_row_count"] > 0
+
+
+def test_first_fill_comes_from_history_not_the_turnover_window(monkeypatch) -> None:
+    accounts = {RT_0050: _extended_0050()}
+    # the ledger window no longer reaches the first fill, which is still 2026-11-10
+    assert min(accounts[RT_0050]["summary"]["ledger_book"]["account_facts"]["turnover_by_session"]) == "2026-12-16"
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["fills_total"] == 38 and min(f["trade_session"] for f in data["fills"]) == "2026-11-10"
+    assert data["costs"]["matches_ledger"] is True
+    _assert_no_false_jump(data["equity"])
+    first = data["equity"]["series"][0]
+    assert first["equity"] == pytest.approx(116455.28, abs=0.01)
+
+
+def test_refused_history_still_serves_equity_with_the_conservative_cutoff(monkeypatch) -> None:
+    accounts = {RT_0050: _extended_0050()}
+    client = _client(_Store(accounts), _History(accounts, refuse={RT_0050}), monkeypatch)
+    body = _get(client, RT_0050).json()
+    data = body["data"]
+    assert data["fills"] is None and data["status"] == "partial"
+    _assert_no_false_jump(data["equity"])
+    assert "2026-12-03" in data["equity"]["series_start_reason"]
+    assert body["meta"]["surfaces"]["paper_account_history"]["reason"] == "paper_account_history_page_limit"
+
+
+def test_first_fill_beyond_the_500_row_cap_still_sets_the_boundary(monkeypatch) -> None:
+    accounts = {RT_0050: copy.deepcopy(ACCOUNTS[RT_0050])}
+    events = accounts[RT_0050]["history"]["events"]
+    for i in range(600):
+        e = copy.deepcopy(events[-1])
+        e["event_id"] = f"later-{i}"
+        e["created_at"] = f"2027-01-02T00:{i // 60:02d}:{i % 60:02d}Z"
+        e["metadata"]["market_price_as_of"] = "2027-01-02T00:00:00Z"
+        events.append(e)
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert len(data["fills"]) == 500 and data["fills_truncated"] is True
+    assert min(f["trade_session"] for f in data["fills"]) == "2027-01-02"  # first fill is not in the page
+    _assert_no_false_jump(data["equity"])
 
 
 def test_unknown_first_fill_applies_the_cutoff(monkeypatch) -> None:
     accounts = copy.deepcopy(ACCOUNTS)
-    accounts[RT_2330]["summary"]["ledger_book"]["account_facts"].pop("turnover_by_session")
-    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    client = _client(_Store(accounts), _History(accounts, refuse={RT_2330}), monkeypatch)
     equity = _get(client, RT_2330).json()["data"]["equity"]
     assert equity["series_start"] == "2026-12-03" and equity["excluded_row_count"] > 0
+
+
+def test_ledger_refusal_keeps_equity_from_complete_history(monkeypatch) -> None:
+    accounts = copy.deepcopy(ACCOUNTS)
+    book = accounts[RT_0050]["summary"]["ledger_book"]
+    book["refusal"] = {"code": "ledger_replay_failed", "at": "2099-01-01T00:00:00Z"}
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    data = _get(client, RT_0050).json()["data"]
+    assert data["account"] is None and data["costs"]["matches_ledger"] is None
+    _assert_no_false_jump(data["equity"])
 
 
 # -- 6. binding, 404, tenant -------------------------------------------------------

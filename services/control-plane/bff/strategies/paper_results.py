@@ -187,18 +187,33 @@ def ledger_facts(summary: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return facts if isinstance(facts, dict) and facts else None
 
 
-def project_equity(summary: Dict[str, Any]) -> Dict[str, Any]:
+def first_fill_session(fills: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """Earliest trade_session over every fill of a complete history, else None.
+
+    Must be given the full (uncapped) projected fills; the 500-row response cap
+    never applies to it. None means "no first-fill evidence".
+    """
+    sessions = [f["trade_session"] for f in fills or [] if isinstance(f.get("trade_session"), str)]
+    return min(sessions) if sessions else None
+
+
+def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Daily equity rows. ``fills`` is the complete projected history, or None when refused.
+
+    Without complete first-fill evidence (history refused, or no fills) the
+    boundary is applied conservatively; no first fill is inferred from the
+    ledger turnover window or any other source. A complete history with no
+    fills at all means the account never traded, so every row is kept.
+    """
     facts = ledger_facts(summary) or {}
     initial_default = _num(facts.get("initial_cash")) or _num(summary.get("initial_cash"))
-    turnover = facts.get("turnover_by_session") if isinstance(facts.get("turnover_by_session"), dict) else {}
-    first_fill_session = min((k for k in turnover if isinstance(k, str)), default=None)
-    fill_count = facts.get("fill_count") if isinstance(facts.get("fill_count"), int) else None
-    # An account whose first fill is on or after the cutoff keeps every row. When
-    # the first fill cannot be told and the account has fills, stay on the safe side.
-    started_before_cutoff = (
-        first_fill_session < LEDGER_CONTINUOUS_FROM if first_fill_session is not None
-        else bool(fill_count) or fill_count is None
-    )
+    first_session = first_fill_session(fills)
+    if fills is None:
+        started_before_cutoff = True
+    elif first_session is None:
+        started_before_cutoff = False
+    else:
+        started_before_cutoff = first_session < LEDGER_CONTINUOUS_FROM
     rows = [r for r in summary.get("pool_risk_snapshots") or [] if isinstance(r, dict) and isinstance(r.get("as_of"), str)]
     rows.sort(key=lambda r: r["as_of"])
     series: List[Dict[str, Any]] = []
