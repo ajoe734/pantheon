@@ -1,0 +1,73 @@
+{
+  "task_id": "PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "scope": "RC4 WP4.4 before step 3b-2. Local functional evidence only. Runtime publication, recovery and the existing recomputation remain in place.",
+  "validation": {
+    "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary*.py acceptance/test_paper_ledger_published_positions.py --tb=short",
+    "result": "Exit 0. 294 passed, 132 subtests passed, one opt-in benchmark skipped by default and run separately below.",
+    "checks": ["python3 scripts/dev/provision_python_distribution.py", "git diff --check origin/dev", "python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-PUBLISHED-FACTS-RULES-20261215/evidence.json"]
+  },
+  "residual_findings": [
+    {
+      "finding": "The opt-in test_ac5_local_measurement_4mb_store_cpu_and_write_bytes_before_and_after exceeded the local 0.1-core target on the base and candidate. Route to the telemetry persistence cost owner for a controlled benchmark.",
+      "command": "PANTHEON_RUN_PERSIST_COST_BENCHMARK=1 timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary*.py acceptance/test_paper_ledger_published_positions.py --tb=short",
+      "result": "Exit 1. 294 passed, 132 subtests passed, one opt-in benchmark failed at 0.1394 cores.",
+      "control": "Ran run_local_persist_cost_benchmark() separately in fresh processes using runtime_summary.py from 5d1622fe5b and this branch. With a 4124741-byte store and 40 ingest, 14 infrastructure health and two GET requests per 12 seconds, the base used 0.1281 cores and this branch used 0.1216. Both wrote 684032 bytes (0.0544 MiB/s), with 40 deltas and zero full rewrites. No performance threshold was changed."
+    }
+  ],
+  "acceptance": {
+    "AC1": {
+      "function": "services.telemetry.runtime_summary._book_is_newer",
+      "callers": ["_store_ledger_book", "_book_supersedes"],
+      "rule": "Within a binding or proven forward lineage, compare integer revisions first and publication times only on ties. Equal revision and time is a replay. The publication time participates in _book_signature so a later publication of the same saved revision can change fields and rerender positions.",
+      "restore": "Restoring an older ledger file leaves the higher stored revision in use until a subsequent ledger change advances the revision."
+    },
+    "AC2_AC3_AC5": {
+      "tests": [
+        "StoreRules.test_revision_refusal_and_replay_survive_delta_and_full_reload",
+        "StoreRules.test_later_same_or_higher_revision_clears_refusal_after_replay"
+      ],
+      "result": "Revision 10 at second 10, null-revision persist refusal at 20, replay at 10 and revision 9 at 30 retain the same refused book. Revision 11 at 15 advances the book and retains the refusal, including on duplicate delivery. A later publication at 25 clears it. Separate runs clear the refusal with revision 10 or 11. Reopening before delta compaction and after graceful close gives the same full summary. The ordering applies to ledger facts, not the independent last-event diagnostics."
+    },
+    "AC4": {
+      "tests": [
+        "StoreRules.test_other_account_or_unproven_binding_neither_replaces_nor_supersedes",
+        "Ownership.test_forward_lineage_uses_revision_before_publication_time_in_both_arrival_orders",
+        "Ownership.test_republication_without_lineage_stops_superseding_only_after_last_proof_is_gone"
+      ],
+      "result": "Distinct binding IDs require a forward lineage ending at the candidate and naming the predecessor. Known tenant, pool and mode must agree. Only cross-summary comparison allows a change of runtime ID with that proof, preserving the existing rt-old to rt-new contract. A legitimate new account starts independently after the binding rollover clears the old book. A lost proof restores the predecessor when no other summary supersedes it, including reads without a clock."
+    },
+    "AC6": "test_null_lineage_and_republication_match_the_saved_book uses a runtime ledger, ledger_book_from_state and the existing probe. Null lineage removes paper_account_lineage_binding_ids and a later list restores it. compare_account returns [] both times.",
+    "AC7": "StoreRules.test_row_limit_publication_has_a_revision_and_never_reads_as_flat uses ledger_book_from_state with 201 open rows. Revision 11 wins over 10 with null positions, no refusal, position_count null and paper_account_position_row_limit.",
+    "AC8_AC9": {
+      "tests": "PublishedSplitMarks",
+      "result": "0050.TW splits 1 to 4. With an older mark and with none, the real store sees the corporate action and values 4000 shares at 47.16 for 188640, including replay. The first ex-date mark at 47.5 gives 190000. Without local action state, the adjusted version wins in either arrival order at the same as_of. Only a strict superset of action IDs permits a price change at the same time. Source, currency and provenance checks still apply. The historical market freshness check is held true to isolate unit conversion."
+    },
+    "AC10": "FillIdentity.test_single_binding_book_uses_event_identity_and_refuses_another_pools_fill_without_recovery compares the event-derived identity to paper_account_identity, accepts the matching fill and rejects a wrong pool without counting or labeling it. deployment_stage supplies deployment_mode. Summary _paper_account remains absent without recovery.",
+    "AC11": {
+      "test": "RecordedBookReplay.test_every_served_key_matches_dev_except_the_previously_missing_identity",
+      "baseline": "53435be0a8544020a7a10b60880d8c9a5f82e298",
+      "inputs": "Local recorded shapes from hosted_ledgers_20261210.json and hosted-accept-3b1/book-20261215T0656Z.json in the coordinator's paper-ledger-publish-positions-20261210 evidence. Replayed cash, fill counts, gross, costs, open row, lineage and current binding with shortened IDs. Pool names, revisions, heartbeat and turnover inputs are fixtures. This is an offline replay, not a live comparison.",
+      "method": "Run RecordedBookReplay.replay for indexes 0 through 3 with rs and RuntimeSummaryProjectionStore from the baseline and again from this branch. Compare the complete store.get results with the same UTC clock. The test pins SHA-256 of sorted compact JSON for every baseline field and checks the new identity before restoring the single expected null for comparison.",
+      "differences": {
+        "rt-3252fa75": [],
+        "rt-3b65a843": [],
+        "rt-ad81501b": [],
+        "rt-persona-paper-9a93b9d77c9fb6cbafb8": ["ledger_book.paper_account changed from null to the four event fields"]
+      }
+    },
+    "AC12": {
+      "new_summary_keys": [],
+      "runtime_budget": "No new recurring job, emitter, writer, table, cache or runtime file. No additional publication cadence. The existing store replaces the latest book on state snapshots and the current per-symbol mark on valuation events. The recorded fleet has 169 summaries, four active books, one open row and no corporate actions.",
+      "sizes": "Compact JSON in the replay has a 106-byte existing paper_account object on each multi-binding book and a 132-byte object replacing null on the single-binding book (+128 bytes with the fixture pool name). Existing _marks_by_symbol[symbol]._adjusted_action_ids is reused for runtime IDs. One 0050 action costs 54 bytes including the field and separator, zero on ordinary marks. Additional IDs cost their JSON string bytes plus one separator each.",
+      "retention": "One identity per current book, one deduplicated ID list per current adjusted mark, no append across quote times. List size follows the action IDs in the current quote plus applicable local actions (existing local log limit 256). A fresh unadjusted quote or binding reset drops the IDs. No cumulative daily growth at a fixed book and mark set. Existing deltas fold into the full summary after 60 seconds on write, on reload or on close."
+    },
+    "AC13": "Pending separate operator acceptance after a release containing the change. Run acceptance/probes/paper-ledger-published-positions on hosted dev and require exit 0. This worker had no hosted access.",
+    "AC14": [
+      "StoreRules previously allowed an unrelated revision 3 to replace stored revision 99. AC4 requires retaining 99. The test now also proves that an independent account accepts 3, and tests higher unproven revisions and conflicting pools.",
+      "Lineage previously expected a stale list after null publication. AC6 requires absence and restoration on the next list. The recovery-error assertion for a valid list remains.",
+      "The probe fixture returns store.get instead of exposing the mutable internal dictionary. Corrupting a simulated stale read must not corrupt the authoritative store now that identical replays are idempotent. All existing probe assertions including retry counts remain."
+    ]
+  }
+}
