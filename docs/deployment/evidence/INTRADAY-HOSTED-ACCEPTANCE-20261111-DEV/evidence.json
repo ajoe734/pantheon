@@ -169,5 +169,8 @@
   "review_round_22_fixes": [
     "identity: build mode must be VITE_BFF_MODE=live, VITE_BFF_FALLBACK=strict, VITE_BFF_EMBEDDED_BEARER_TOKEN=false and version.config_posture auth_mode=strict, auth_stub=false (auto_deploy_dev_pair.inspect_pair); absent fields listed by original in missing",
     "chain: top-level strategy_id and metadata.artifact_id are checked across decision.json, pending decision_out and settlement decision_out; artifact_id must equal artifact_registry_id; a missing top-level action/strategy_id is reported at its real path (not metadata.action)"
+  ],
+  "ci_round_23_fix": [
+    "Test sweep (shard 0) timed out at 25 min (not a test failure): governed session_bounds re-read the holiday catalog per row (~12s per evaluate), so acceptance/test_intraday_hosted.py ran >1h. Verifier now memoizes session_bounds; tests memoize the pure session check by store-content digest. 348 passed in ~3 min locally; verdict logic unchanged."
   ]
 }
