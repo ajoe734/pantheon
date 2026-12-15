@@ -233,6 +233,9 @@ def test_all_hidden_and_no_passing_run_cannot_pass_dev3(raw, snapshot):
 
 
 def test_offline_cli_has_no_network_or_writes(raw, tmp_path):
+    # A checkout installed in the test interpreter can mask missing CLI imports.
+    # The converter must prefer its own services package over the caller's.
+    (tmp_path / "services.py").write_text("raise AssertionError('imported caller services')\n")
     # Observe imports too. A pre-existing directory may be checked with exist_ok.
     audit = """
 import os, runpy, sys
@@ -245,7 +248,6 @@ def observe(event, args):
         raise AssertionError(event)
 sys.addaudithook(observe)
 sys.argv.pop(0)
-sys.path.insert(0, os.path.dirname(sys.argv[0]))
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
     result = subprocess.run([sys.executable, "-c", audit, builder.__file__, "--tenant-id", "tenant-a",

@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -19,10 +20,12 @@ if __name__ == "__main__":
     # ensures its parent exists. Use the existing cwd, never a runtime data dir.
     os.environ["BFF_DATA_DIR"] = "."
 
-if __package__:
-    from . import verify_research_alpha_owner_reads as check
-else:
-    import verify_research_alpha_owner_reads as check
+if not __package__:
+    # Direct execution puts scripts/ on the path, but the persona classifiers
+    # live under services/. Resolve both from this checkout regardless of cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import verify_research_alpha_owner_reads as check
 
 
 SOURCES = {
