@@ -85,7 +85,8 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "passed": 129,
+      "passed": 429,
+      "batches": "After merging origin/dev the suite exceeds one 550 s run: the collected node ids ran as 240 passed and 189 passed, both exit 0",
       "warnings": "one existing Starlette TestClient deprecation"
     },
     {
