@@ -127,7 +127,7 @@ def replay_nodes(node):
             yield from replay_nodes(value)
 
 
-def not_replay(*records):
+def no_replay_marks(*records):
     for top in records:
         for node in replay_nodes(top):
             for mark in REPLAY_MARKS:
@@ -135,6 +135,10 @@ def not_replay(*records):
             for key in ("mode", "run_mode", "label", "evidence_mode", "settlement_mode"):
                 need(str(node.get(key)).lower() != "replay", "replay_not_evidence")
             need(node.get("live_or_paper_evidence") is not False, "replay_not_evidence")
+
+
+def not_replay(*records):
+    no_replay_marks(*records)
     for record in records:
         need(record.get("settlement_mode") in (None, SETTLEMENT_MODE), "settlement_mode_conflict")
         meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
@@ -163,9 +167,9 @@ SHA40 = re.compile(r"[0-9a-f]{40}")
 def sha_of(manifest, keys, nested, code):
     """One complete lowercase SHA; every present alias must agree (mirrors capture_frontend)."""
     found = [manifest[k] for k in keys if k in manifest]
-    if nested[0] in manifest:
-        need(isinstance(manifest[nested[0]], dict), code)
-        found += [manifest[nested[0]][nested[1]]] if nested[1] in manifest[nested[0]] else []
+    if nested[0] in manifest:  # a present nested section must itself name its SHA (fetch_dev_artifact_evidence)
+        need(isinstance(manifest[nested[0]], dict) and nested[1] in manifest[nested[0]], code)
+        found.append(manifest[nested[0]][nested[1]])
     need(found, code)
     need(all(isinstance(v, str) and SHA40.fullmatch(v) for v in found) and len(set(found)) == 1, code)
     return found[0]
@@ -184,6 +188,12 @@ def check_identity(root, expected_backend=None, expected_frontend=None):
     need(manifest.get("deploymentState") in DEPLOY_STATES, "deployment_not_accepted")
     backend = sha_of(manifest, ("bffCommit", "bffSourceCommitSha"), ("bff", "sourceCommitSha"), "missing_or_ambiguous_bff_sha")
     frontend = sha_of(manifest, ("frontendSha", "commit"), ("frontend", "commitSha"), "missing_or_ambiguous_frontend_sha")
+    # auto_deploy_dev_pair coherent_served: the admission record of each layer must carry the served SHA
+    admission = manifest.get("releaseAdmission")
+    need(isinstance(admission, dict), "release_admission_missing")
+    for layer, served in (("backend", backend), ("frontend", frontend)):
+        need(isinstance(admission.get(layer), dict) and admission[layer].get("commitSha") == served,
+             "release_admission_sha_mismatch")
     need(version.get("source_commit_sha") == backend, "fe_bff_pair_mismatch")
     need(expected_backend in (None, backend), "backend_not_expected")
     need(expected_frontend in (None, frontend), "frontend_not_expected")
@@ -283,6 +293,7 @@ def check_store_origin(store, symbol, day, fetched):
     if not isinstance(entry, dict):
         raise Unproven("missing_original", f"{label}/manifest.json:symbols.{symbol}")
     need(entry.get("status") == "accepted", "manifest_entry_not_accepted")
+    no_replay_marks(entry)
     refs, want = entry.get("raw_responses") or [], entry.get("raw_response_hash")
     named = f"raw/tw_price_1m/{day}/{symbol}.raw.jsonl.gz"
     if not want or not isinstance(refs, list) or not refs:
@@ -357,6 +368,7 @@ def day_rows(store, symbol, day, now=None):
     """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
     code = native(symbol)
     rec = read_original_record(store.root, day, code)
+    no_replay_marks(rec)  # shared by D and D+1 and by the session count
     need(rec.get("outcome") == "pass" and not rec.get("waived") and rec.get("kind") == "reconciled", "reconciliation_not_pass")
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
     check_source_refs(rec, check_store_origin(store, code, day, fetched), day, code)
@@ -372,6 +384,7 @@ def day_rows(store, symbol, day, now=None):
             for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "bar_end") if r.get(k) in (None, "")]
     if gaps:
         raise Unproven("invalid_or_missing_time", gaps)
+    no_replay_marks(*rows)
     check_row_times(rows, rec)
     need(max(ts(r["bar_availability_ts"]) for r in rows) == available, "record_availability_mismatch")
     need(max(ts(r.get("fetched_at")) for r in rows) == fetched, "row_fetched_at_mismatch")
@@ -481,6 +494,28 @@ def same_identity(record, tenant, persona_id, pcb, binding):
         need(src.get("binding_id") in (None, binding), "identity_conflict")
 
 
+def check_release_binding(settled, binding, tenant, decision, chain):
+    """A native binding replacement (paper_signal_producer retire path) must keep tenant and persona."""
+    keys = ("retired_binding_id", "replacement_binding_id", "release_binding")
+    if not any(k in settled for k in keys):
+        return
+    gaps = [f"{chain.name}/settlement.json:{k}" for k in keys if settled.get(k) in (None, "", {})]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    release = settled["release_binding"]
+    need(isinstance(release, dict) and settled["retired_binding_id"] == binding
+         and settled["replacement_binding_id"] == release.get("binding_id") != binding, "release_binding_conflict")
+    carried = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("tenant_id", "persona_capital_binding_id")
+               if release.get(k) in (None, "")]
+    if carried:
+        raise Unproven("missing_native_fields", carried)
+    need(release["tenant_id"] == tenant, "release_binding_other_tenant")
+    for key in ("persona_capital_binding_id", "persona_id"):
+        want = ids(key, decision)
+        have = [v for v in (release.get(key), meta_of(release).get(key)) if v is not None]
+        need(all(v == want for v in have) and (key != "persona_capital_binding_id" or have), "release_binding_other_persona")
+
+
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     """Native producer record: decision.json, both decision_out copies and the plan agree; nothing is filled in."""
     need(pending["binding_id"] == settled["binding_id"] and isinstance(pending["binding_id"], str), "binding_id_mismatch")
@@ -527,11 +562,13 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
 
 
 PLAN_FIELDS = ('bar_frequency', 'horizon_bars', 'decision_day', 'target_day', 'decision_time', 'bar_event_time', 'bar_availability_ts', 'window_closes_at', 'execution_target_bar_start', 'expires_at')
-OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts', 'metadata.market_input_event_time')
+OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts', 'metadata.market_input_event_time', 'metadata.market_input_bar', 'metadata.market_data.close', 'metadata.market_data.event_time')
 NATIVE_FIELDS = {
     "decision": ("decision_id", "symbol", "tenant_id", "timestamp", "direction", "binding_id",
                  "metadata.decision_time", "metadata.market_input_observed_at",
-                 "metadata.market_input_bar_frequency", "metadata.bar_availability_ts"),
+                 "metadata.market_input_bar_frequency", "metadata.bar_availability_ts",
+                 "metadata.market_input_event_time", "metadata.market_input_bar",
+                 "metadata.market_data.close", "metadata.market_data.event_time"),
     "pending": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan", "decision_out")
                + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
     "settlement": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan",
@@ -591,6 +628,7 @@ def check_chain(chain, store, now):
     for record in (pending, settled, graded):
         same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
                       pending["binding_id"])
+    check_release_binding(settled, pending["binding_id"], tenant, decision, chain)
     need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
     need(type(plan.get("horizon_bars")) is int and plan["horizon_bars"] >= 1, "horizon_invalid")
     d_day, t_day = plan["decision_day"], plan["target_day"]
@@ -609,6 +647,13 @@ def check_chain(chain, store, now):
     end = ts(plan["bar_event_time"])
     d_bar = [b for b in d_bars if ts(b["bar_end"]) == end and b.get("partial") is not True]
     need(len(d_bar) == 1 and ts(d_bar[0]["bar_availability_ts"]) == available, "decision_bar_availability_mismatch")
+    # The producer's own decision price and bar identity (market_input_bar, market_data) must be that D bucket.
+    for rec in (decision, pending["decision_out"]):
+        meta, data = meta_of(rec), meta_of(rec).get("market_data")
+        need(isinstance(data, dict), "decision_market_data_invalid")
+        need(ts(meta["market_input_bar"]) == end and ts(data["event_time"]) == end
+             and ts(meta["market_input_event_time"]) == end, "decision_bar_identity_mismatch")
+        need(number(data["close"]) == number(d_bar[0]["close"]), "decision_price_not_d_bucket_close")
     # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
     t_rows = day_rows(store, symbol, t_day, now)
     t_bars = session_bars(t_rows, freq, code, t_day)

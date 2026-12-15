@@ -69,7 +69,14 @@ def write(path, value):
 def DMETA(plan, freq):
     return {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
             "market_input_bar_frequency": freq, "decision_time": plan.decision_time,
-            "market_input_observed_at": plan.bar_availability_ts, "bar_availability_ts": plan.bar_availability_ts}
+            "market_input_observed_at": plan.bar_availability_ts, "bar_availability_ts": plan.bar_availability_ts,
+            **DBAR(plan)}
+
+
+def DBAR(plan, close=104.0):
+    """The producer's own decision-bar stamps: market_input_bar, event time and the decision close."""
+    return {"market_input_event_time": plan.bar_event_time, "market_input_bar": plan.bar_event_time,
+            "market_data": {"close": close, "open": 100.0, "event_time": plan.bar_event_time}}
 
 
 LIVE_OBS = {"source_ref": "paper-signal-producer log 2026-11-11T10:00:00+08:00", "observed_at": "2026-11-11T10:00:00+08:00",
@@ -92,7 +99,9 @@ def build(root):
     add_day(store, "2317", days[0], quarantine=True)
     write(root / "identity" / "deployment.json", {"schemaVersion": 1, "app": "execute-plans", "repository": "ajoe734/execute-plans",
                                                   "sourceBranch": "dev", "deploymentState": "accepted", "bffCommitEvidence": True,
-                                                  "bffCommit": "b" * 40, "frontendSha": "f" * 40})
+                                                  "bffCommit": "b" * 40, "frontendSha": "f" * 40,
+                                                  "releaseAdmission": {"backend": {"commitSha": "b" * 40},
+                                                                       "frontend": {"commitSha": "f" * 40}}})
     write(root / "identity" / "version.json", {"source_commit_sha": "b" * 40})
     write(root / "mount.json", {"df_source": "/dev/sdb", "df_mount": "/mnt/intraday", "hostname": HOST,
                                 "path": STORE_PATH, "measured_path": "/mnt/intraday/store", "measured_at": "2026-11-30T00:00:00Z",
@@ -107,8 +116,7 @@ def build(root):
            "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
                         "bar_availability_ts": plan.bar_availability_ts,
                         "market_input_bar_frequency": "1m", "decision_time": plan.decision_time,
-                        "market_input_observed_at": plan.bar_availability_ts, "market_input_event_time": plan.bar_event_time,
-                        "execution_target_bar_start": plan.execution_target_bar_start}}
+                        "market_input_observed_at": plan.bar_availability_ts, "execution_target_bar_start": plan.execution_target_bar_start, **DBAR(plan)}}
     pending = {**pending, "binding_id": "bind-1", "decision_out": out}
     t_rows = read_reconciled_rows(store, SYMBOL, T)
     settled = st.settle(pending, t_rows, now="2026-11-11T18:00:00+08:00")
@@ -381,7 +389,7 @@ def five_minute_chain(root):
     pending["decision_out"]["metadata"].update(
         market_input_bar_frequency="5m", market_input_observed_at=plan.bar_availability_ts,
         bar_availability_ts=plan.bar_availability_ts, decision_time=plan.decision_time,
-        market_input_event_time=plan.bar_event_time)
+        **DBAR(plan))
     settled = st.settle(pending, t_bars, now="2026-11-11T18:00:00+08:00")
     graded = st.grade(settled, t_bars, now="2026-11-11T18:00:00+08:00")
     edit(chain / "decision.json", metadata=DMETA(plan, "5m"))
@@ -1022,3 +1030,85 @@ def test_first_row_without_fetched_at_names_file_row_field(root):
     report = run(root)
     assert reason(report)["status"] == "unproven"
     assert any(T in m and "row[0].fetched_at" in m for m in report["missing"])
+
+
+# ---- review round 10: decision price/bar identity, release admission, replay sources, release binding
+def both_decisions(root, fn):
+    for name in ("decision.json", "pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: fn(v["decision_out"]["metadata"] if "decision_out" in v else v["metadata"]))
+
+
+def test_decision_price_must_be_the_d_bucket_close(root):
+    both_decisions(root, lambda m: m["market_data"].update(close=140.0))
+    assert reason(run(root))["reason"] == "decision_price_not_d_bucket_close"
+
+
+@pytest.mark.parametrize("key", ["market_input_bar", "market_input_event_time"])
+def test_decision_bar_identity_must_be_the_d_bucket(root, key):
+    both_decisions(root, lambda m: m.update({key: "2026-11-11T09:01:00+08:00"}))
+    assert run(root)["checks"]["chain:c1"]["status"] != "passed"
+
+
+def test_decision_market_data_event_time_must_be_the_d_bucket(root):
+    both_decisions(root, lambda m: m["market_data"].update(event_time="2026-11-11T09:01:00+08:00"))
+    assert reason(run(root))["reason"] == "decision_bar_identity_mismatch"
+
+
+def test_missing_decision_price_is_listed(root):
+    both_decisions(root, lambda m: m.pop("market_data"))
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields"
+    assert "c1/decision.json:metadata.market_data.close" in report["missing"]
+
+
+@pytest.mark.parametrize("edit_fn", [
+    lambda m: m.__setitem__("releaseAdmission", {"backend": {"commitSha": "c" * 40}, "frontend": {"commitSha": "f" * 40}}),
+    lambda m: m.__setitem__("releaseAdmission", {"backend": {"commitSha": "b" * 40}, "frontend": {"commitSha": "e" * 40}}),
+    lambda m: m.__setitem__("releaseAdmission", {"backend": {"commitSha": "b" * 40}}),
+    lambda m: m.pop("releaseAdmission"),
+    lambda m: m.update(frontend={}),
+    lambda m: m.update(bff={}),
+])
+def test_release_admission_and_nested_layers_must_agree(root, edit_fn):
+    path = root / "identity" / "deployment.json"
+    value = json.loads(path.read_text())
+    edit_fn(value)
+    write(path, value)
+    report = run(root)
+    assert report["checks"]["identity"]["status"] == "unproven" and report["exit_code"] == 1
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_replay_sidecar_is_not_counted_or_chained(root, day):
+    path = root / "store" / "normalized" / "tw_price_1m_reconciled" / day / (SYMBOL + ".json")
+    if not path.is_file():
+        path = next((root / "store").rglob(f"{day}/{SYMBOL}.json"))
+    edit(path, evidence_mode="replay", live_or_paper_evidence=False)
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] == 20
+    assert report["checks"]["chain:c1"]["status"] != "passed" and report["exit_code"] == 1
+
+
+def rebind(root, **release):
+    def put(v):
+        v.update(retired_binding_id="bind-1", replacement_binding_id="bind-2",
+                 release_binding={"binding_id": "bind-2", "tenant_id": "tenant-A",
+                                  "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A", **release})
+    chain_edit(root, "settlement.json", put)
+
+
+def test_legitimate_binding_replacement_passes(root):
+    rebind(root)
+    assert run(root)["checks"]["chain:c1"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("change", [{"tenant_id": "tenant-B"}, {"persona_capital_binding_id": "pcb-B"},
+                                    {"persona_id": "persona-B"}, {"tenant_id": None}])
+def test_binding_replacement_across_tenant_or_persona_is_rejected(root, change):
+    rebind(root, **change)
+    assert run(root)["checks"]["chain:c1"]["status"] != "passed"
+
+
+def test_partial_binding_replacement_is_rejected(root):
+    chain_edit(root, "settlement.json", lambda v: v.update(retired_binding_id="bind-1"))
+    assert reason(run(root))["reason"] == "missing_native_fields"

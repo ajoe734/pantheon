@@ -44,8 +44,8 @@
     "duplicate JSON keys"
   ],
   "verification": {
-    "command": "pytest acceptance/test_intraday_hosted.py (serial, three bounded batches)",
-    "result": "132 passed (10 bounded parallel batches, isolated fixtures only, not hosted evidence; offline, no live connection)"
+    "command": "pytest acceptance/test_intraday_hosted.py (6 bounded parallel batches)",
+    "result": "151 passed (isolated fixtures only, not hosted evidence; offline, no live connection)"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -106,5 +106,11 @@
     "producer identity: raw_symbol in decision or decision_out metadata must normalize to the decision symbol (2330.TW accepted, 2317.TW rejected); decision_out.metadata.market_input_event_time is a required native field and must equal the plan event time",
     "quarantine: the day's minute manifest must be dataset tw_price_1m with the same session_date as the record path; any rejected quarantine record keeps sessions unproven (quarantine_record_rejected)",
     "corruption: truncated shard gzip and rows lacking fetched_at/reconciled_at/bar_availability_ts become structured unproven results naming file, row index and field instead of raising"
+  ],
+  "review_round_10_fixes": [
+    "decision price/bar: decision.json and both decision_out copies must carry the producer's market_input_bar, market_input_event_time, market_data.event_time and market_data.close; all must equal the D reconciled bucket (bar_end and close). A 140 close against a 104 bucket, or a D+1 09:01 bar identity, is rejected; absent stamps are listed as missing paths",
+    "identity: releaseAdmission.backend/frontend.commitSha must exist and equal the served bffCommit/frontendSha (auto_deploy_dev_pair coherent_served); a present nested bff/frontend section must itself carry sourceCommitSha/commitSha (fetch_dev_artifact_evidence)",
+    "replay: day_rows (shared by D, D+1 and the session count) rejects an explicit replay mark / live_or_paper_evidence=false on the sidecar, its manifest entry and stored rows",
+    "release_binding: a settlement carrying retired/replacement/release_binding needs all three, retired==pending binding, replacement==release_binding.binding_id, and release_binding tenant_id/persona_capital_binding_id/persona_id equal to the decision's; a legitimate replacement passes, cross-tenant or cross-persona is rejected (paper_signal_producer retire path)"
   ]
 }
