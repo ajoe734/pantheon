@@ -36,7 +36,9 @@ from services.execution.lean_runtime.intraday_settlement import (
     PENDING_DISCOVERY_DAYS, SETTLEMENT_MODE, index_slot_id, operator_pause_covers_target, parse_ts,
 )
 from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ
-from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer, fetch_eligible_paper_bindings
+from services.execution.lean_runtime.paper_signal_producer import (
+    PaperSignalProducer, _retirement_scope, fetch_eligible_paper_bindings,
+)
 from services.execution.lean_runtime.pending_signal_store import RedisPendingSignalStore, binding_queue_key
 
 
@@ -89,16 +91,35 @@ def _pause_intervals(binding, now):
     return intervals
 
 
+def _require_forward_hop(source, parent, child, by_id):
+    """The child is the parent's only forward publication and stays in the source's scope."""
+    published = [b["binding_id"] for b in by_id.values()
+                 if (b.get("metadata") or {}).get("replacement_kind") == "forward"
+                 and b["metadata"].get("replacement_parent_binding_id") == parent["binding_id"]]
+    if (published != [child["binding_id"]] or child.get("rollback_parent")
+            or _retirement_scope(child) != _retirement_scope(source)):
+        raise ValueError("unproven forward lineage")
+
+
 def _destination_at(source, by_id, terminal, released, settled, marker, pending):
-    """Follow the already validated shared chain only as far as the event clock."""
-    destination = source
+    """Follow the shared chain to the event clock, verifying each hop of a settled receipt.
+
+    Returns the destination and the last cutover passed to reach it.
+    """
+    destination, reached = source, None
     while destination.get("status") == "retired":
         cutover = parse_ts(destination["retired_at"])
         if terminal < cutover:
             if released and released >= cutover:
                 raise ValueError("release after retirement")
             break
-        destination = by_id[destination["replacement_binding_id"]]
+        child = by_id[destination["replacement_binding_id"]]
+        if settled["status"] == "settled":
+            _require_forward_hop(source, destination, child, by_id)
+            if ((destination.get("effective_at") and cutover < parse_ts(destination["effective_at"]))
+                    or (reached and cutover < reached)):
+                raise ValueError("contradictory lineage clocks")
+        destination, reached = child, cutover
         if parse_ts(destination["effective_at"]) > terminal:
             raise ValueError("destination not yet effective")
     bid = source["binding_id"]
@@ -137,7 +158,7 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
                     or origin.get("artifact_checksum")
                         != (pending["decision_out"].get("metadata") or {}).get("artifact_checksum")):
                 raise ValueError("inconsistent decision origin")
-    return destination
+    return destination, reached
 
 
 def _outcome_times(settled, marker, target, now):
@@ -278,24 +299,13 @@ def _judge_pre_r2_release(binding, by_id, pending, settled, marker, target, inte
         raise ValueError("inconsistent decision clock")
     settled_at = parse_ts(settled["settled_at"]) if "settled_at" in settled else None
     # A recorded settlement clock fixes which destination was current when it was written.
-    destination = _destination_at(binding, by_id, settled_at or latest, None, settled, marker, pending)
+    destination, cutover = _destination_at(binding, by_id, settled_at or latest, None, settled, marker, pending)
     # Lower bounds: the verified decision clock, binding records and a recorded settlement clock.
     lower = [decided]
     if destination.get("effective_at"):
         lower.append(parse_ts(destination["effective_at"]))
-    step, previous = binding, None
-    while step is not destination:
-        child = by_id[step["replacement_binding_id"]]
-        metadata = child.get("metadata") or {}
-        if (metadata.get("replacement_kind") != "forward"
-                or metadata.get("replacement_parent_binding_id") != step["binding_id"]):
-            raise ValueError("unproven forward lineage")
-        cutover = parse_ts(step["retired_at"])
-        if ((step.get("effective_at") and cutover < parse_ts(step["effective_at"]))
-                or (previous and cutover < previous)):
-            raise ValueError("contradictory lineage clocks")
+    if cutover:  # Cutovers are ordered, so the last one is the tightest bound.
         lower.append(cutover)
-        step, previous = child, cutover
     observed = parse_ts(fill["price_observed_at"])
     if (not target <= observed <= latest
             or (settled_at and not observed <= settled_at <= latest)):
@@ -472,7 +482,7 @@ def check(bindings, store_for, *, now):
                 terminal, released = _outcome_times(settled, marker, target, now)
                 if pending["decision_id"] != did or pending["binding_id"] != bid or parse_ts(decided_at) > terminal:
                     raise ValueError("inconsistent pending decision")
-                historical = _destination_at(binding, by_id, terminal, released, settled, marker, pending)
+                historical, _ = _destination_at(binding, by_id, terminal, released, settled, marker, pending)
                 if historical is not destination:
                     intervals.extend(_pause_intervals(historical, now))
                 if settled.get("reason") == "operator_paused":

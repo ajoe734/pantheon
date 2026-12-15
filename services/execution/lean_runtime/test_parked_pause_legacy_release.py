@@ -819,3 +819,83 @@ def test_self_release_origin_cannot_claim_a_retirement(retired_at, mixed):
     assert report["failures"] == ["invalid_outcome_evidence:" + did]
     if mixed:
         assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+# Each edit leaves the settled receipts alone and contradicts only the hop to the destination.
+HOP_DEFECTS = {
+    "rollback_parent": lambda bindings, child: child.update(
+        rollback_parent=bindings[0]["binding_id"], rollback_action_type="replace"),
+    **{"metadata_" + field: lambda bindings, child, field=field: child["metadata"].update({field: "other"})
+       for field in ("tenant_id", "persona_id", "runtime_id", "capital_pool_id")},
+    "other_parent": lambda bindings, child: child["metadata"].update(replacement_parent_binding_id="other"),
+    "rollback_kind": lambda bindings, child: child["metadata"].update(replacement_kind="rollback"),
+    "forked_parent": lambda bindings, child: bindings.append(
+        {**deepcopy(child), "binding_id": "rb-fork", "status": "retired",
+         "retired_at": child["effective_at"], "replacement_binding_id": None}),
+}
+
+
+@pytest.mark.parametrize("defect", HOP_DEFECTS.values(), ids=HOP_DEFECTS)
+@pytest.mark.parametrize("shape", ["old", "current", "no_marker", "mixed"])
+def test_both_settled_receipts_verify_the_hop_to_the_destination(defect, shape):
+    if shape == "current":
+        bindings, stores, records, did = current_world(True)
+        dids = [did]
+    else:
+        bindings, stores, records, did, destination = cut_over_world()
+        dids = [did]
+        if shape == "mixed":
+            dids.append(add_current_sample(stores, records, did, bindings, destination))
+        elif shape == "no_marker":
+            del records[did + "#intraday-enqueued"]
+            records[did + "#intraday-settlement"]["settled_at"] = "2026-12-02T12:00:00Z"
+    bindings[0]["effective_at"] = "2026-12-01T00:00:00Z"
+    assert run(bindings, stores)["failures"] == []
+    defect(bindings, bindings[1])
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + row for row in dids]
+
+
+def two_hop_world():
+    """The old row is released two cutovers on; a current row was released after the first."""
+    bindings, stores, records, did, middle = cut_over_world()
+    current = add_current_sample(stores, records, did, bindings, middle)
+    records[current + "#intraday-enqueued"]["released_at"] = "2026-12-02T10:30:00Z"
+    final = bindings[-1]
+    middle["retired_at"] = final["effective_at"] = "2026-12-02T11:00:00Z"
+    retire_destination(bindings, child="rb-third")
+    settlement = records[did + "#intraday-settlement"]
+    settlement["replacement_binding_id"] = final["binding_id"]
+    settlement["release_binding"] = load_probe(
+        "paper-parked-operator-pause").PaperSignalProducer._lifecycle_binding(final)
+    records[did + "#intraday-enqueued"]["released_to_binding_id"] = final["binding_id"]
+    return bindings, stores, records, did, current
+
+
+@pytest.mark.parametrize("defect", HOP_DEFECTS.values(), ids=HOP_DEFECTS)
+@pytest.mark.parametrize("receipt", ["old", "current"])
+def test_a_contradiction_on_a_later_hop_keeps_the_earlier_row(defect, receipt):
+    bindings, stores, records, did, current = two_hop_world()
+    if receipt == "current":
+        records[did + "#intraday-enqueued"].update(released_at="2026-12-02T12:00:00Z",
+            decision_origin=writer_origin(records[did + "#intraday-pending"], bindings, bindings[2]))
+    assert run(bindings, stores)["failures"] == []
+    defect(bindings, bindings[2])
+    report = run(bindings, stores)
+    assert_failed(report, "invalid_outcome_evidence", did)
+    assert report["failures"] == ["invalid_outcome_evidence:" + did]
+    assert current in [row["decision_id"] for row in report["decisions"]]
+
+
+@pytest.mark.parametrize("patch", [
+    {"effective_at": "2026-12-02T12:30:00Z"},  # retired before it took effect
+    {"retired_at": "2026-12-02T09:30:00Z"},  # retired before the previous cutover
+])
+def test_current_receipt_needs_a_possible_lifetime_on_every_hop(patch):
+    bindings, stores, records, did, _ = two_hop_world()
+    records[did + "#intraday-enqueued"].update(released_at="2026-12-02T12:00:00Z",
+        decision_origin=writer_origin(records[did + "#intraday-pending"], bindings, bindings[2]))
+    assert run(bindings, stores)["exit_code"] == 0
+    bindings[1].update(patch)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)

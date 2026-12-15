@@ -31,7 +31,8 @@
     "contradictions": "A settled row carrying expired_at, reason, hold_reason or operator_pause_window fails invalid_outcome_evidence before any legacy or waiting verdict, for old, current and absent markers. On the legacy chain, each intermediate binding must not retire before it took effect or before the previous cutover.",
     "settlement_consistency": "Every settlement record must repeat the pending record except status and fill. A fill must also carry the signal's symbol, the delayed_simulated mode and is_live_fill_evidence false; its direction must equal the signal's unless an expression closing leg (reason_code close_leg) rewrote it. For a closing leg the original direction is only checked between pending and settlement.",
     "marker_checks": "Both marker shapes need a non-negative integer enqueued and a dict or null decision_origin. A recorded origin must match the source binding's artifact_id and artifact_version and the frozen decision's artifact_checksum. A self-release origin must carry retired_at null, because only an active source releases to itself.",
-    "row_boundary": "One handler around each decision reports invalid_outcome_evidence for an unreadable record and keeps the other rows. Index and binding read failures remain fatal."
+    "row_boundary": "One handler around each decision reports invalid_outcome_evidence for an unreadable record and keeps the other rows. Index and binding read failures remain fatal.",
+    "hop_checks": "Old-marker and current settled receipts share the per-hop check in _destination_at. Each hop's child must be the parent's only forward publication naming that parent, carry no rollback_parent and match the source's tenant, persona, runtime and pool in both the record and its metadata (the producer's _retirement_scope). No intermediate binding may retire before it took effect or before the previous cutover. A contradiction fails only the rows that cross that hop. Expiry rows are unchanged."
   },
   "tests": {
     "file": "services/execution/lean_runtime/test_parked_pause_legacy_release.py",
@@ -67,26 +68,29 @@
       "current marker enqueued and origin shape",
       "unreadable row alone and beside a passing row",
       "current rows whose copies agree on another decision, binding or owner",
-      "self-release origin claiming a retirement"
+      "self-release origin claiming a retirement",
+      "rollback, scope-metadata, parent, kind and forked-parent contradictions on the hop, for old, current, absent and mixed receipts",
+      "a contradiction on a later hop fails only the row crossing it, for old and current receipts",
+      "current receipt lifetime contradiction on an intermediate hop"
     ]
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_parked_pause_legacy_release.py",
       "exit_code": 0,
-      "passed": 283
+      "passed": 333
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q test_parked_pause_legacy_release.py test_parked_pause_history_probe.py test_paper_parked_operator_pause.py",
       "exit_code": 0,
-      "passed": 377,
-      "note": "283 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
+      "passed": 427,
+      "note": "333 new-suite plus 94 existing, including the legacy supersession and operator expiry and historical destination regressions"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
       "passed": 429,
-      "batches": "After merging origin/dev the suite exceeds one 550 s run: the collected node ids ran as 240 passed and 189 passed, both exit 0",
+      "batches": "The suite exceeds one 580 s run: the collected node ids ran as 214 passed and 215 passed, both exit 0",
       "warnings": "one existing Starlette TestClient deprecation"
     },
     {
@@ -175,5 +179,14 @@
       "a self-release origin with a bad or earlier retired_at passed"
     ],
     "resolution": "Both settled paths now share one original-decision check and a self-release origin must carry retired_at null. The new suite against the reviewed probe: 33 failed, 250 passed."
+  },
+  "review_round_7": {
+    "reviewed_head": "bd2f82fcf61d1810f346814e7f873a4298c23617",
+    "verdict": "reopen (Codex)",
+    "findings": [
+      "a destination with rollback_parent or metadata tenant_id contradicting the record was listed legacy and passed beside a current row",
+      "a current receipt whose destination named another parent or a rollback kind passed"
+    ],
+    "resolution": "Both settled shapes now share one per-hop check. The new suite against the reviewed probe: 39 failed, 294 passed."
   }
 }
