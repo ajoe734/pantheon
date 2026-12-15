@@ -25,7 +25,7 @@ from services.search.filters import SearchAccessContext
 from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
 from services.source_ingestion.connectors import SourceRecord
 
-NOW = datetime.now(timezone.utc)
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 VOCAB = ("營收", "法說", "毛利", "訂單", "庫存", "匯率", "殖利", "擴產")
 QUERIES = [" ".join(words) for words in permutations(VOCAB, 3)][:150]
 MODES = runner.COMPARISON_MODES
