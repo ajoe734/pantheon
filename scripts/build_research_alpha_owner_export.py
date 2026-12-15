@@ -56,12 +56,14 @@ def _capture(raw, name, tenant):
 
 
 def _pick(row, *fields):
+    check.require(isinstance(row, dict), "record")
     result = {k: row[k] for k in fields if k in row}
     check.require(all(v is None or isinstance(v, str) for v in result.values()), "scalar_field")
     return result
 
 
 def _stamp(*records):
+    check.require(all(isinstance(row, dict) for row in records), "tenant_record")
     stamps = {check.identifier(row[key], "tenant_id") for row in records
               for key in ("tenant_id", "tenantId") if row.get(key) is not None}
     check.require(len(stamps) <= 1, "conflicting_tenant")
@@ -96,18 +98,21 @@ def _research_row(row, *, task):
         out["tenant_id"] = row["tenant_id"]
     if task:
         out.update(_pick(row, "task_type"))
+        check.require("constraints" in row, "tasks.constraints")
         out["constraints"] = _pick(row["constraints"], "data_scope")
         if row["constraints"].get("tenant_id") is not None:
             out["constraints"]["tenant_id"] = row["constraints"]["tenant_id"]
         if "title" in row:
             marker = "ACCEPTANCE TEST"
-            out["title"] = marker if (row["title"] or "").strip().upper().startswith(marker) else None
+            title = _pick(row, "title")["title"] or ""
+            out["title"] = marker if title.strip().upper().startswith(marker) else None
     else:
         out.update(_pick(row, "run_id", "adapter", "dispatch_mode", "requested_mode", "updated_at"))
         if "parameters" in row:
             out["parameters"] = _pick(row["parameters"], "data_scope")
     _lineage(row, out)
     if row.get("metadata") is not None:
+        check.require(isinstance(row["metadata"], dict), "metadata")
         meta = {}
         _lineage(row["metadata"], meta)
         if not task:
@@ -121,16 +126,15 @@ def _research(raw, export, tenant):
     # Resolve identity against the entire unfiltered list BEFORE removing any
     # tenants. Otherwise duplicate task IDs could silently acquire legacy runs.
     tasks, runs = raw["tasks"]["body"], raw["runs"]["body"]
-    task_ids = check.index_by(tasks, "task_id", "tasks", owner_ids=True)
+    check.index_by(tasks, "task_id", "tasks", owner_ids=True)
     check.index_by(runs, "run_id", "runs", owner_ids=True)
     owners = {}
     excluded = 0
-    for tid, row in zip(task_ids, tasks):
+    for row in tasks:
         constraints = row.get("constraints", {})
-        check.require(isinstance(constraints, dict), "constraints")
-        owner = _stamp(row, constraints)
+        owner = _stamp(row, constraints, row.get("metadata") or {})
         check.require(owner == (row.get("tenant_id") or constraints.get("tenant_id")), "task.tenant")
-        owners[tid] = owner
+        owners[row.get("task_id", row.get("id"))] = owner
         if owner is None:
             excluded += 1
         elif owner == tenant:
@@ -147,8 +151,10 @@ def _research(raw, export, tenant):
             export["runs"]["body"].append(_research_row(row, task=False))
 
 
-def _entry(row):
+def _entry(row, tenant):
     check.require(set(ENTRY_FIELDS) <= row.keys() and "lane" not in row, "entries.fields")
+    check.require(_stamp(row) == tenant, "entries.tenant")
+    check.identifier(row["strategy_id"], "entries.strategy_id")
     out = _pick(row, *(k for k in ENTRY_FIELDS if not k.endswith("_run_ids")))
     for key in ("experiment_run_ids", "authority_run_ids"):
         ids = row[key]
@@ -194,7 +200,7 @@ def build_export(raw, tenant):
                   "sources")
     export = {k: _capture(v, k, tenant) for k, v in raw.items()}
     _research(raw, export, tenant)
-    export["entries"]["body"] = [_entry(row) for row in raw["entries"]["body"]]
+    export["entries"]["body"] = [_entry(row, tenant) for row in raw["entries"]["body"]]
     if "personas" in raw:
         export["personas"]["body"] = list(_personas(raw["personas"]["body"], tenant))
     validator = _OwnerCheck(tenant)
@@ -205,7 +211,7 @@ def build_export(raw, tenant):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--authorized", action="store_true", required=True,
                         help="confirm authorization for these previously captured owner reads")
     parser.add_argument("--tenant-id", required=True)

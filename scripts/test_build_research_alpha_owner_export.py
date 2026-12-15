@@ -198,3 +198,58 @@ def test_cli_rejects_unconfirmed_or_invalid_without_partial_output(raw, tmp_path
     invalid = _cli(raw, tmp_path)
     assert invalid.returncode == 1 and not invalid.stdout
     assert "private" not in invalid.stderr
+
+
+def test_consistently_stale_or_future_window_is_not_restamped(raw):
+    for age in (301, -300):
+        for capture in raw.values():
+            capture["captured_at"] = probe._stamp(age)
+        with pytest.raises(ValueError, match="window"):
+            builder.build_export(raw, "tenant-a")
+
+
+@pytest.mark.parametrize("section,change", [
+    ("tasks", {"metadata": {"tenant_id": "other"}}),
+    ("tasks", {"title": {"secret": True}}),
+    ("runs", {"metadata": {"tenantId": "other"}}),
+    ("runs", {"parameters": []}),
+    ("entries", {"tenantId": "other"}),
+    ("entries", {"strategy_id": None}),
+    ("personas", {"metadata": {"tenantId": "other"}}),
+])
+def test_reject_conflicts_before_reduction(raw, section, change):
+    raw[section]["body"][0].update(change)
+    with pytest.raises(ValueError):
+        builder.build_export(raw, "tenant-a")
+
+
+def test_all_hidden_and_no_passing_run_cannot_pass_dev3(raw, snapshot):
+    for task in raw["tasks"]["body"][:2]:
+        task["data_scope"] = "synthetic"
+    raw["runs"]["body"][0]["metadata"]["replication_gate"]["passed"] = False
+    out = builder.build_export(raw, "tenant-a")
+    report = verify_snapshot({**snapshot, **out}, "tenant-a")
+    assert {"research.empty_sample", "alpha.empty_sample"} <= set(report["failures"])
+
+
+def test_offline_cli_has_no_network_or_writes(raw, tmp_path):
+    # Observe imports too. A pre-existing directory may be checked with exist_ok.
+    audit = """
+import os, runpy, sys
+def observe(event, args):
+    if event in ('socket.connect', 'socket.getaddrinfo', 'subprocess.Popen', 'sqlite3.connect'):
+        raise AssertionError(event)
+    if event == 'os.mkdir' and not os.path.isdir(args[0]):
+        raise AssertionError(event)
+    if event == 'open' and args[2] & (os.O_CREAT | os.O_RDWR | os.O_WRONLY | os.O_TRUNC):
+        raise AssertionError(event)
+sys.addaudithook(observe)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    result = subprocess.run([sys.executable, "-c", audit, builder.__file__, "--tenant-id", "tenant-a",
+                             "--authorized"], input=json.dumps(raw), text=True, cwd=tmp_path, timeout=35,
+                            capture_output=True, env={"BFF_DATA_DIR": str(tmp_path / "unused")})
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["runs"]["total"] == 3
