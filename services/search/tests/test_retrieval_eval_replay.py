@@ -521,3 +521,36 @@ def test_pg_index_row_without_its_bundle_is_a_scope_mismatch(pg_corpus):
         [row], {"q0": _context(row)}, pg_corpus.repository,
         replay_rankings.ReplayReadOnlyBackend(pg_corpus.dsn))
     assert ranked == {} and [r["reason"] for r in refusals] == ["candidate_scope_mismatch"]
+
+
+def test_pg_legacy_tenantless_twin_is_not_compared_with_the_current_tenant_document(
+        tmp_path, monkeypatch, pgvector_dsn):
+    """A tenant-less document is projected into 'default' but the gateway refuses it there."""
+    pytest.importorskip("ranx")
+    from services.search import pg_retrieval
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+
+    monkeypatch.setattr(pg_retrieval, "LocalEmbeddingEngine", _FixedVectors)
+    monkeypatch.setattr(pg_retrieval, "lexical_text", str)
+    monkeypatch.setattr(replay_rankings, "lexical_text", str)
+    suffix = uuid.uuid4().hex[:8]
+    repository = JsonlEvidenceRepository(tmp_path / "legacy.jsonl")
+    common = " ".join(VOCAB)
+    _add(repository, None, f"legacy-{suffix}", common)
+    _add(repository, "default", f"local-{suffix}", common)
+    backend = pg_retrieval.PostgresRetrievalBackend(pgvector_dsn)
+    backend.setup_schema()
+    records = [_knowledge_object_to_retrieval_record(ko, repository)
+               for ko in repository.list_knowledge_objects()]
+    backend.upsert_documents([
+        record.__class__(**{**record.__dict__, "embedding": _FixedVectors().embed_documents([record.search_text])[0]})
+        for record in records])
+    try:
+        row = _row(query=QUERIES[0], tenant="default")
+        ranked, refusals = _replay(
+            [row], {"q0": _context(row)}, repository, replay_rankings.ReplayReadOnlyBackend(pgvector_dsn))
+        assert ranked == {}
+        assert [r["reason"] for r in refusals] == ["candidate_scope_mismatch"]
+    finally:
+        for record in records:
+            backend.delete_document(record.id, tenant_id=record.tenant_id, hard=True)

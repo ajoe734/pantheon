@@ -183,7 +183,19 @@ def _authorized_scope(
             purpose=request.purpose,
         )
         if allowed:
-            authorized[knowledge_object.knowledge_object_id] = knowledge_object
+            object_id = knowledge_object.knowledge_object_id
+            # Every mode serves a candidate through the gateway's tenant key. The candidate must
+            # resolve to this very document under it; a legacy (tenant-less) twin, an id collision
+            # or an unresolvable object cannot be proven the same original, so refuse to compare.
+            resolved = repository.get_knowledge_object(object_id, tenant_id=context.tenant_id)
+            if (object_id in authorized or resolved is None
+                    or resolved.tenant_id != knowledge_object.tenant_id
+                    or resolved.evidence_item_id != knowledge_object.evidence_item_id
+                    or resolved.evidence_bundle_id != knowledge_object.evidence_bundle_id):
+                raise _Unreplayable(
+                    "candidate_scope_mismatch",
+                    f"{object_id} does not resolve to one original under tenant {context.tenant_id}")
+            authorized[object_id] = knowledge_object
         if len(authorized) > MAX_CANDIDATES:
             raise _Unreplayable("candidate_scope_exceeds_bound", f"more than {MAX_CANDIDATES}")
     if not authorized:
