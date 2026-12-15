@@ -45,7 +45,7 @@
   ],
   "verification": {
     "command": "pytest acceptance/test_intraday_hosted.py",
-    "result": "51 passed (shared worker test python); isolated fixtures only, not hosted evidence; 12 new negative tests"
+    "result": "73 passed in 345s (single batch, /tmp/ih-venv); isolated fixtures only, not hosted evidence; offline, no live connection"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -65,5 +65,11 @@
     "decision_out: embedded replay marks rejected; native tenant required (missing -> unproven, named); binding_id from decision top-level/metadata/decision_out must equal the native pending binding; decision_out timestamp required and availability, if present, equals the plan's",
     "store origin: minute manifest dataset must be tw_price_1m with matching session_date, entry accepted, native raw source file and hash present (else unproven, named); quarantine record symbol/session_date must match its path",
     "reporting: all missing chain originals listed together; unreadable/corrupt manifests surface as structured unproven/failed instead of IntradayStoreError"
+  ],
+  "review_round_4_fixes": [
+    "replay: evidence_mode=replay and live_or_paper_evidence=false (alpha_templates.evaluator marks) rejected in decision, pending.decision_out and settlement.decision_out, top level or metadata",
+    "raw source: every manifest raw ref is opened as a gzip envelope; dataset TaiwanStockKBar, symbol, session_date, response_content_hash (finmind _stable_hash of raw_rows), raw_row_count must match; max envelope fetched_at must equal sidecar fetched_at and max row fetched_at; applied to D and D+1 via the shared day_rows. Non-object/empty manifest reported as unproven with the manifest path; sidecar kind must be reconciled",
+    "producer identity/time: persona_id and persona_capital_binding_id may not conflict between decision.metadata and decision_out.metadata; decision_out.metadata.decision_time must equal plan.decision_time; market_input_observed_at must lie in [D bar bar_availability_ts, decision_time]; market_input_event_time/execution_target_bar_start must match the plan when present; absent stamps are unproven and named",
+    "grade: native truncated=true (horizon beyond session or half bucket, e.g. 1m horizon_bars=272) is accepted when it equals the native rule; truncated=false in that case is rejected; gross_return/signed_return must match exit_close/entry_open and direction; every required decision/pending/settlement/grade field is checked up front and all absent paths (e.g. grade.json:gross_return, settlement.json:fill.price_observed_at) are listed in missing"
   ]
 }

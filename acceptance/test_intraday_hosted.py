@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from acceptance import intraday_hosted as probe
+from services.source_ingestion.connectors.finmind_taiwan import _stable_hash
 from services.execution.lean_runtime import intraday_settlement as st
 from services.execution.lean_runtime.instrument_candidates import is_trading_day
 from services.source_ingestion.intraday_reconcile import (
@@ -41,7 +42,9 @@ def official(symbol, day):
 
 
 def add_day(store, symbol, day, *, quarantine=False):
-    envelope = {"source": "kbar", "response_content_hash": f"raw-{symbol}-{day}", "raw_rows": bars(symbol, day)[:2]}
+    raw_rows = [{"date": day, "minute": i} for i in range(2)]
+    envelope = {"dataset": "TaiwanStockKBar", "symbol": symbol, "session_date": day, "fetched_at": f"{day}T08:00:00Z",
+                "response_content_hash": _stable_hash({"rows": raw_rows}), "raw_row_count": 2, "raw_rows": raw_rows}
     store.put_symbol_day(symbol, day, bars(symbol, day), raw_envelope=envelope)
     now = datetime.fromisoformat(f"{day}T09:00:00+00:00")
     row = official(symbol, day)
@@ -82,7 +85,10 @@ def build(root):
                                          decision_time="2026-11-10T18:00:00+08:00", bar_frequency="1m", horizon_bars=5)
     pending = st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG")
     out = {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A", "timestamp": plan.decision_time,
-           "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "market_input_bar_frequency": "1m"}}
+           "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+                        "market_input_bar_frequency": "1m", "decision_time": plan.decision_time,
+                        "market_input_observed_at": plan.bar_availability_ts, "market_input_event_time": plan.bar_event_time,
+                        "execution_target_bar_start": plan.execution_target_bar_start}}
     pending = {**pending, "binding_id": "bind-1", "decision_out": out}
     t_rows = read_reconciled_rows(store, SYMBOL, T)
     settled = st.settle(pending, t_rows, now="2026-11-11T18:00:00+08:00")
@@ -90,7 +96,8 @@ def build(root):
     chain = root / "chains" / "c1"
     write(chain / "decision.json", {"decision_id": "dec-1", "symbol": SYMBOL, "tenant_id": "tenant-A",
                                     "timestamp": plan.decision_time,
-                                    "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "market_input_bar_frequency": "1m"}})
+                                    "metadata": {"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+                                                "market_input_bar_frequency": "1m"}})
     write(chain / "pending.json", pending)
     write(chain / "settlement.json", settled)
     write(chain / "grade.json", graded)
@@ -352,10 +359,13 @@ def five_minute_chain(root):
     old = json.loads((chain / "pending.json").read_text())
     pending = {**st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG"),
                "binding_id": "bind-1", "decision_out": old["decision_out"]}
-    pending["decision_out"]["metadata"]["market_input_bar_frequency"] = "5m"
+    pending["decision_out"]["metadata"].update(
+        market_input_bar_frequency="5m", market_input_observed_at=plan.bar_availability_ts,
+        market_input_event_time=plan.bar_event_time)
     settled = st.settle(pending, t_bars, now="2026-11-11T18:00:00+08:00")
     graded = st.grade(settled, t_bars, now="2026-11-11T18:00:00+08:00")
-    edit(chain / "decision.json", metadata={"tenant_id": "tenant-A", "persona_id": "persona-A", "market_input_bar_frequency": "5m"})
+    edit(chain / "decision.json", metadata={"tenant_id": "tenant-A", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A",
+                                            "market_input_bar_frequency": "5m"})
     for name, value in (("pending", pending), ("settlement", settled), ("grade", graded)):
         write(chain / (name + ".json"), value)
     return graded
@@ -503,3 +513,118 @@ def test_corrupt_d1_manifest_is_structured_not_raised(root):
     report = run(root)
     assert reason(report)["status"] == "unproven" and report["verdict"] == "unproven"
     assert any(T in m and "manifest.json" in m for m in report["missing"])
+
+
+def both(root, fn):
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, fn)
+
+
+@pytest.mark.parametrize("marks", [{"evidence_mode": "replay", "live_or_paper_evidence": False}, {"live_or_paper_evidence": False}])
+def test_native_replay_marker_is_rejected_in_every_decision_original(root, marks):
+    edit(root / CHAIN / "decision.json", **marks)
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+    edit(root / CHAIN / "decision.json", **{k: None for k in marks})
+    both(root, lambda v: v["decision_out"].update(marks))
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def raw_file(root, day):
+    return root / "store" / "raw" / "tw_price_1m" / day / (SYMBOL + ".raw.jsonl.gz")
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_native_raw_envelope_is_opened_for_both_days(root, day):
+    raw_file(root, day).unlink()
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_raw_source" and report["verdict"] == "unproven"
+    assert any(day in m for m in report["missing"])
+
+
+def rewrite_raw(root, day, **header_changes):
+    import gzip
+    path = raw_file(root, day)
+    with gzip.open(path, "rt") as handle:
+        lines = [json.loads(x) for x in handle]
+    lines[0]["_envelope"].update(header_changes)
+    with gzip.open(path, "wt") as handle:
+        handle.write("\n".join(json.dumps(x) for x in lines) + "\n")
+
+
+@pytest.mark.parametrize("changes,why", [
+    ({"fetched_at": "2026-11-10T08:00:00Z"}, "raw_source_fetched_at_mismatch"),
+    ({"symbol": "2317"}, "raw_source_identity"), ({"session_date": D}, "raw_source_identity"),
+    ({"dataset": "TaiwanStockPrice"}, "raw_source_identity"), ({"response_content_hash": "x" * 16}, "raw_source_hash_mismatch"),
+])
+def test_raw_envelope_identity_hash_and_time_must_match(root, changes, why):
+    rewrite_raw(root, T, **changes)
+    assert reason(run(root))["reason"] == why
+
+
+def test_sidecar_fetched_at_must_match_rows_and_raw(root):
+    path = root / RECDIR / T / (SYMBOL + ".json")
+    edit(path, fetched_at="2026-11-10T08:00:00Z")
+    assert reason(run(root))["status"] != "passed"
+
+
+def test_empty_or_non_object_manifest_is_structured(root):
+    for payload in ([], "x"):
+        write(root / "store" / "normalized" / "tw_price_1m" / T / "manifest.json", payload)
+        report = run(root)
+        assert reason(report)["status"] == "unproven" and any(T in m for m in report["missing"])
+
+
+def test_decision_and_out_persona_binding_must_agree(root):
+    both(root, lambda v: v["decision_out"]["metadata"].update(persona_capital_binding_id="pcb-B"))
+    assert reason(run(root))["reason"] == "decision_out_persona"
+
+
+@pytest.mark.parametrize("key,value,why", [
+    ("decision_time", "2026-11-10T09:30:00+08:00", "decision_out_time"),
+    ("market_input_observed_at", "2026-11-11T17:30:00+08:00", "market_input_observed_conflict"),
+    ("market_input_observed_at", "2026-11-10T13:00:00+08:00", "market_input_observed_conflict"),
+])
+def test_producer_stamps_must_agree_with_plan(root, key, value, why):
+    both(root, lambda v: v["decision_out"]["metadata"].update({key: value}))
+    assert reason(run(root))["reason"] == why
+
+
+def test_missing_producer_stamp_is_named(root):
+    both(root, lambda v: v["decision_out"]["metadata"].pop("market_input_observed_at"))
+    report = run(root)
+    assert report["verdict"] == "unproven" and any(m.endswith("market_input_observed_at") for m in report["missing"])
+
+
+def test_native_truncated_grade_is_accepted_and_closing_cut_is_native(root):
+    store = IntradayStore(root / "store")
+    t_rows = read_reconciled_rows(store, SYMBOL, T)
+    chain = root / CHAIN
+    pending = json.loads((chain / "pending.json").read_text())
+    pending["plan"]["horizon_bars"] = 272
+    settled = st.settle(pending, t_rows, now="2026-11-11T18:00:00+08:00")
+    graded = st.grade(settled, t_rows, now="2026-11-11T18:00:00+08:00")
+    assert graded["truncated"] is True
+    for name, value in (("pending", pending), ("settlement", settled), ("grade", graded)):
+        write(chain / (name + ".json"), value)
+    assert reason(run(root))["status"] == "passed"
+    edit(chain / "grade.json", truncated=False)
+    assert reason(run(root))["reason"] == "grade_truncated_mismatch"
+
+
+@pytest.mark.parametrize("name,path", [("grade.json", "gross_return"), ("grade.json", "signed_return"),
+                                       ("grade.json", "graded_at"), ("settlement.json", "fill.price_observed_at")])
+def test_missing_grade_or_fill_field_is_listed_not_empty(root, name, path):
+    def drop(v):
+        node = v
+        *head, last = path.split(".")
+        for part in head:
+            node = node[part]
+        del node[last]
+    chain_edit(root, name, drop)
+    report = run(root)
+    assert report["verdict"] == "unproven" and f"c1/{name}:{path}" in report["missing"]
+
+
+def test_grade_returns_must_match_native_values(root):
+    edit(root / CHAIN / "grade.json", gross_return=0.5)
+    assert reason(run(root))["reason"] == "grade_return_mismatch"
