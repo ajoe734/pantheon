@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from jsonschema import Draft7Validator
 
 from persona_registry import Persona
 from persona_strategy_discovery import (
     PersonaStrategyDiscoveryService,
+    discover_for_demand,
     extract_persona_strategy_profile,
 )
+from services.search.filters import E2E_CONNECTOR_ID_PREFIXES
 from services.source_ingestion.strategy_seed_builder import (
     StrategySpecSeed,
     StrategySpecSeedStatus,
@@ -283,6 +286,70 @@ def _admitted_spec(strategy_id: str, **mechanism) -> dict:
         "citation_bundle": {"evidence_refs": [{"ref_id": "evref-momentum-001"}]},
         **mechanism,
     }
+
+
+def test_stored_empty_pool_demand_skips_dataset_filter_and_preserves_scorer_backfill() -> None:
+    demand = {"short_measure": "no_live_members", "missing_datasets": ["tw_broker_top", "tw_price_daily"]}
+    result = discover_for_demand(_persona(), demand, strategy_seeds=[_seed(required_data=["order book"])])
+    assert result["excluded"] == []
+    assert result["backfill_datasets"] == []
+    match, = result["matches"]
+    assert match["recommended_action"]["type"] == "request_data_backfill"
+    assert [row["dataset"] for row in match["missing_data"]] == ["order book"]
+    assert demand["missing_datasets"] == ["tw_broker_top", "tw_price_daily"]
+
+
+def test_empty_pool_keeps_the_scorers_ranking_scores_and_actions() -> None:
+    persona = _persona()
+    inputs = {
+        "strategy_seeds": [_seed(), _seed(seed_id="other", required_data=["order book"])],
+        "strategy_specs": [_admitted_spec("spec")],
+        "created_at": "2026-12-15T00:00:00Z",
+        "discovery_session_id": "test-demand",
+    }
+    expected = PersonaStrategyDiscoveryService().match_candidates(extract_persona_strategy_profile(persona), **inputs)
+    demand = {"short_measure": "no_live_members", "missing_datasets": ["tw_price_daily"]}
+    assert discover_for_demand(persona, demand, **inputs)["matches"] == [m.to_dict() for m in expected]
+
+
+def test_live_pool_compares_dataset_ids_on_both_sides() -> None:
+    demand = {"short_measure": "effective_bets", "missing_datasets": ["dataset:tw_price_daily.open"]}
+    result = discover_for_demand(
+        _persona(), demand,
+        strategy_seeds=[
+            _seed(seed_id="field", required_data=["tw_price_daily.close"]),
+            _seed(seed_id="adjusted", required_data=["tw_price_daily_adjusted"]),
+            _seed(seed_id="placeholder", required_data=["governed source evidence"]),
+        ],
+        strategy_specs=[_admitted_spec("spec", data_dependencies=[{"ref": "source-ingest:tw_price_daily"}])],
+    )
+    assert {m["matched_object_id"] for m in result["matches"]} == {"field", "spec"}
+    assert result["excluded"] == [
+        {"matched_object_id": name, "reason": "missing_datasets_not_required"}
+        for name in ("adjusted", "placeholder")
+    ]
+
+
+@pytest.mark.parametrize("measure", ["no_live_members", "effective_bets"])
+def test_demand_excludes_test_and_provisioning_provenance_only(measure: str) -> None:
+    specs = [
+        _admitted_spec(f"spec-{i}", provenance={"source_refs": ["normal", prefix + "probe"]})
+        for i, prefix in enumerate((*E2E_CONNECTOR_ID_PREFIXES, "persona-provisioning:"))
+    ]
+    specs.append(_admitted_spec("simulation", metadata={"risk_notes": ["source is_real=false"]}))
+    result = discover_for_demand(
+        _persona(), {"short_measure": measure, "missing_datasets": ["ohlcv"]},
+        strategy_seeds=[
+            _seed(seed_id="probe", source_id=E2E_CONNECTOR_ID_PREFIXES[0] + "probe"),
+            _seed(seed_id="fixture", risk_notes=["medium", "fixture not_market_evidence"]),
+        ],
+        strategy_specs=[*specs, _admitted_spec("real", title="persona-provisioning: is_real=false")],
+    )
+    assert [m["matched_object_id"] for m in result["matches"]] == ["real"]
+    assert result["excluded"] == [
+        {"matched_object_id": name, "reason": "test_or_provisioning"}
+        for name in ("probe", "fixture", *(spec["strategy_id"] for spec in specs))
+    ]
 
 
 def test_mechanism_support_feeds_evidence_quality_and_untested_ranks_lower() -> None:

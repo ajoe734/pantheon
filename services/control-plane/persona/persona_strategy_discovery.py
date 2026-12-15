@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from services.search.filters import E2E_CONNECTOR_ID_PREFIXES
+
 try:  # Imported directly by persona-plane tests and by the BFF via sys.path.
     from persona_registry import Persona
 except Exception:  # pragma: no cover - defensive for tooling imports.
@@ -528,6 +530,20 @@ class PersonaStrategyDiscoveryService:
             _candidate_from_strategy_spec(spec)
             for spec in strategy_specs
         ]
+        return self._rank_candidates(
+            profile, candidates, timestamp=timestamp,
+            discovery_session_id=discovery_session_id, include_blocked=include_blocked,
+        )
+
+    def _rank_candidates(
+        self,
+        profile: PersonaStrategyProfile,
+        candidates: Sequence[StrategyCandidate],
+        *,
+        timestamp: str,
+        discovery_session_id: str | None,
+        include_blocked: bool,
+    ) -> list[PersonaStrategyMatch]:
         matches = [
             self._score_candidate(
                 profile,
@@ -1349,10 +1365,29 @@ def _utc_now() -> str:
 
 # --- research-demand driven discovery (PERSONA-DISCOVERY-DEMAND-LINK-20261112) ---
 DEMAND_DISCOVERY_MAX_MATCHES = 3
+_NON_MARKET_SOURCE_PREFIXES = (*E2E_CONNECTOR_ID_PREFIXES, "persona-provisioning:")
 
 
 def _demand_candidate(raw: Any, kind: str) -> StrategyCandidate:
     return _candidate_from_seed(raw) if kind == "seed" else _candidate_from_strategy_spec(raw)
+
+
+def _dataset_id(ref: str) -> str:
+    # Keep ids distinct even when their names happen to be scorer token aliases.
+    name = ref.strip().lower().partition(".")[0]
+    return name.removeprefix("dataset:").removeprefix("source-ingest:")
+
+
+def _is_test_or_provisioning(candidate: StrategyCandidate, raw: Mapping[str, Any]) -> bool:
+    # Seed source_ids and spec provenance are projected into candidate.source_refs.
+    # Raw notes retain punctuation that the scorer strips from risk terms.
+    refs = _flatten_strings(candidate.metadata.get("source_refs"))
+    if candidate.matched_object_type == "strategy_spec_seed":
+        refs.extend(_flatten_strings([raw.get("source_refs"), _mapping(raw.get("provenance")).get("source_refs")]))
+    if any(ref.lower().startswith(_NON_MARKET_SOURCE_PREFIXES) for ref in (*candidate.source_refs, *refs)):
+        return True
+    notes = _flatten_strings([raw.get("risk_notes"), candidate.metadata.get("risk_notes")])
+    return any("is_real=false" in note.lower() or "not_market_evidence" in note.lower() for note in notes)
 
 
 def discover_for_demand(
@@ -1372,9 +1407,10 @@ def discover_for_demand(
     No second scorer: candidates are pre-filtered, then ``PersonaStrategyDiscoveryService``
     scores them unchanged. Exclusions, each recorded with its reason:
 
+    * ``test_or_provisioning``: recorded sources or risk notes identify non-market records;
     * ``tried_family``: the candidate's family is in the demand's ``tried_families``;
     * ``negative_memory``: the seed store matched it to rejected or retired work (warning or blocking level; ``info`` is no match);
-    * ``missing_datasets_not_required``: the demand lists missing datasets and the
+    * ``missing_datasets_not_required``: a nonempty pool lists missing datasets and the
       candidate requires none of them (it cannot relieve the shortage).
 
     Matches that the scorer itself ignores are dropped. With no match left the result
@@ -1384,28 +1420,34 @@ def discover_for_demand(
     profile = extract_persona_strategy_profile(
         persona, route_policy=route_policy, capability_snapshot=capability_snapshot)
     tried = {_normalize_token(f) for f in demand.get("tried_families") or [] if f}
-    wanted = {_normalize_token(d) for d in demand.get("missing_datasets") or [] if d}
-    kept_seeds: list[Any] = []
-    kept_specs: list[Any] = []
+    # An empty pool reports every required dataset as missing because no member
+    # supplies it. Ignore that list for both filtering and demand-level backfill.
+    missing = [] if demand.get("short_measure") == "no_live_members" else demand.get("missing_datasets") or []
+    wanted = {_dataset_id(d) for d in missing if d}
+    # Reuse the parsed candidates. An empty pool can send the whole page to scoring.
+    kept: list[StrategyCandidate] = []
     excluded: list[dict[str, str]] = []
     considered = 0
-    for kind, rows, bucket in (("seed", strategy_seeds, kept_seeds), ("spec", strategy_specs, kept_specs)):
+    for kind, rows in (("seed", strategy_seeds), ("spec", strategy_specs)):
         for raw in rows:
             considered += 1
-            candidate = _demand_candidate(raw, kind)
+            record = _to_mapping(raw)
+            candidate = _demand_candidate(record, kind)
             reason = None
-            if tried.intersection(_normalize_token(f) for f in candidate.strategy_families):
+            if _is_test_or_provisioning(candidate, record):
+                reason = "test_or_provisioning"
+            elif tried.intersection(_normalize_token(f) for f in candidate.strategy_families):
                 reason = "tried_family"
             elif str(_mapping(candidate.metadata.get("negative_memory_match")).get("warning_level") or "").lower() in {"warning", "blocking"}:
                 reason = "negative_memory"
-            elif wanted and not wanted.intersection(_normalize_token(d) for d in candidate.required_data):
+            elif wanted and not wanted.intersection(_dataset_id(d) for d in candidate.required_data):
                 reason = "missing_datasets_not_required"
             if reason:
                 excluded.append({"matched_object_id": candidate.matched_object_id, "reason": reason})
             else:
-                bucket.append(raw)
-    scored = PersonaStrategyDiscoveryService().match_candidates(
-        profile, strategy_seeds=kept_seeds, strategy_specs=kept_specs, created_at=created_at,
+                kept.append(candidate)
+    scored = PersonaStrategyDiscoveryService()._rank_candidates(
+        profile, kept, timestamp=created_at or _utc_now(),
         discovery_session_id=discovery_session_id, include_blocked=True)
     usable = [m for m in scored if m.status != "ignored"][:max(0, max_matches)]
     matches = [m.to_dict() for m in usable]
@@ -1420,5 +1462,5 @@ def discover_for_demand(
     data_blocked = any(m["recommended_action"]["type"] == "request_data_backfill" for m in matches)
     return {
         "matches": matches, "excluded": excluded, "reason": reason, "candidates_considered": considered,
-        "backfill_datasets": sorted(demand.get("missing_datasets") or []) if (matches == [] or data_blocked) else [],
+        "backfill_datasets": sorted(missing) if not matches or data_blocked else [],
     }

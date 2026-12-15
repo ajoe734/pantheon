@@ -563,68 +563,17 @@ def _extract_known_ledger_observations(
 
 
 def _extract_fill_ledger_realized_pnl(raw: Mapping[str, Any]) -> Tuple[Optional[float], Optional[str]]:
-    """Read net realized PnL from the fill ledger projection without inventing 0.
-
-    ``positions_source`` is telemetry's decision whether the summary uses the
-    stored runtime ledger book; only the net of the book totals is exact.
-    """
-    source = raw.get("positions_source")
-    if "positions_source" in raw and source not in ("ledger_book", "recompute"):
-        # Only an absent key or the explicit recompute marker may use the legacy order;
-        # unavailable, null or any unknown marker never falls back to the recompute.
+    """Trust telemetry's source decision even when an older book is still stored."""
+    if raw.get("positions_source") != "ledger_book":
         return None, "ledger_book_unavailable"
-    if source == "ledger_book":
-        book = raw.get("ledger_book")
-        facts = book.get("account_facts") if isinstance(book, Mapping) else None
-        gross = finite_number(facts.get("realized_pnl")) if isinstance(facts, Mapping) else None
-        costs = finite_number(facts.get("total_costs")) if isinstance(facts, Mapping) else None
-        if gross is None or costs is None:
-            return None, "ledger_book_realized_pnl_unavailable"
-        return round(gross - costs, 6), None
 
-    direct = finite_number(raw.get("realized_pnl"))
-    if direct is not None:
-        return round(direct, 6), None
-
-    cost_by_symbol = raw.get("_cost_by_symbol")
-    if isinstance(cost_by_symbol, Mapping) and cost_by_symbol and not raw.get("_cost_withheld"):
-        total = 0.0
-        for entry in cost_by_symbol.values():
-            if not isinstance(entry, Mapping):
-                return None, "malformed_cost_ledger"
-            if entry.get("costs_known") is False:
-                return None, "unknown_fill_costs"
-            gross_realized = finite_number(entry.get("realized_pnl"))
-            costs = finite_number(entry.get("costs"))
-            if gross_realized is None:
-                gross_realized = 0.0
-            total += gross_realized - (costs or 0.0)
-        return round(total, 6), None
-
-    if raw.get("positions_status") == "unavailable":
-        return None, "positions_unavailable"
-
-    positions = raw.get("positions")
-    if isinstance(positions, list):
-        if positions:
-            values: List[float] = []
-            for pos in positions:
-                if not isinstance(pos, Mapping):
-                    return None, "realized_pnl_unavailable"
-                val = finite_number(pos.get("realized_pnl"))
-                if val is None:
-                    return None, "realized_pnl_unavailable"
-                values.append(val)
-            return round(sum(values), 6), None
-        pos_count = raw.get("position_count")
-        fill_count = finite_number(raw.get("ledger_fill_count"))
-        if fill_count is None:
-            fill_count = finite_number(raw.get("executed_trade_count"))
-        if pos_count == 0 and fill_count == 0:
-            return 0.0, None
-        return None, "realized_pnl_unavailable"
-
-    return None, "realized_pnl_unavailable"
+    book = raw.get("ledger_book")
+    facts = book.get("account_facts") if isinstance(book, Mapping) else None
+    gross = finite_number(facts.get("realized_pnl")) if isinstance(facts, Mapping) else None
+    costs = finite_number(facts.get("total_costs")) if isinstance(facts, Mapping) else None
+    if gross is None or costs is None or not math.isfinite(gross - costs):
+        return None, "ledger_book_realized_pnl_unavailable"
+    return round(gross - costs, 6), None
 
 
 def _extract_ledger_cash(
@@ -737,21 +686,21 @@ def extract_binding_ledger_performance(
     }
 
     if not isinstance(raw, Mapping) or not raw:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "unrealized_pnl", "pnl_today", "currency"):
+        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today", "currency"):
             reasons[field] = "telemetry_unavailable"
         return base
 
     # Check binding ownership on the telemetry summary
     raw_bid = str(raw.get("runtime_binding_id") or raw.get("binding_id") or "").strip()
     if bid and raw_bid and raw_bid != bid:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "unrealized_pnl", "pnl_today"):
+        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today"):
             reasons[field] = "binding_mismatch"
         base["valuation_status"] = "binding_mismatch"
         return base
 
     pnl_binding = str(raw.get("pnl_binding_id") or "").strip()
     if bid and pnl_binding and pnl_binding != bid:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "unrealized_pnl", "pnl_today"):
+        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today"):
             reasons[field] = "binding_mismatch"
         base["valuation_status"] = "binding_mismatch"
         return base
@@ -838,7 +787,7 @@ def extract_binding_ledger_performance(
         reasons["return"] = "missing_initial_cash" if pnl is not None else "missing_pnl"
 
     realized_pnl, realized_reason = _extract_fill_ledger_realized_pnl(raw)
-    if realized_reason and realized_reason.startswith("ledger_book"):
+    if realized_reason:
         reasons["realized_pnl"] = realized_reason
     unrealized_pnl: Optional[float] = None
     if pnl is not None and realized_pnl is not None:

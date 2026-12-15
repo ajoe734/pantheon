@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -42,6 +44,7 @@ class SettingsTests(HostStorageTestCase):
             "archive_max_total_gb",
             "worker_temp_idle_hours",
             "antigravity_cli_retention_days",
+            "host_temp_idle_hours",
         ):
             self.assertEqual(settings[key], 0.0, key)
 
@@ -52,6 +55,7 @@ class SettingsTests(HostStorageTestCase):
         self.assertEqual(settings["archive_retention_days"], 14)
         self.assertEqual(settings["archive_max_total_gb"], 20)
         self.assertEqual(settings["worker_temp_idle_hours"], 72)
+        self.assertEqual(settings["host_temp_idle_hours"], 48)
         self.assertEqual(settings["antigravity_cli_retention_days"], 14)
 
     def test_low_state_has_a_recovery_margin(self) -> None:
@@ -168,6 +172,95 @@ class IdleEntryTests(HostStorageTestCase):
         self.assertEqual(len(list(temp.iterdir())), 3)
 
 
+class HostTempTests(HostStorageTestCase):
+    """The change time cannot be set, so idle entries are made by moving ``now``."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.temp = self.root / "tmp"
+        self.temp.mkdir()
+        self.later = self.now + 3 * DAY
+
+    def sweep(self, **overrides: object) -> dict:
+        options = {"idle_seconds": 2 * DAY, "references": set(), "now": self.later, **overrides}
+        return host_storage.sweep_host_temp(self.temp, **options)
+
+    def test_idle_one_off_entries_are_removed_and_owned_ones_kept(self) -> None:
+        review_copy = self.make(self.temp / "rc3-review.AbC" / "repo" / "readonly" / "f", age_days=0)
+        review_copy.parent.chmod(0o555)
+        self.make(self.temp / "rc3-review.AbC" / "repo" / ".git" / "HEAD", age_days=0)
+        self.make(self.temp / "git-index-task-OLD", age_days=0)
+        outside = self.make(self.root / "outside" / "keep.txt", age_days=0)
+        (self.temp / "link-out").symlink_to(outside.parent)
+        kept = [
+            self.make(self.temp / f"claude-{os.getuid()}" / "s" / "scratchpad" / "note", age_days=0),
+            self.make(self.temp / "tmux-1000" / "default", age_days=0),
+            self.make(self.temp / "oauth-refresh.lock", age_days=0),
+            self.make(self.temp / "pantheon-worker-worktrees" / "pantheon" / "task" / "f", age_days=0),
+            self.make(self.temp / "mounted-by-container" / "store" / "f", age_days=0),
+            self.make(self.temp / "review-worktree" / ".git", age_days=0),
+            self.make(self.temp / "review-pair" / "base" / ".git", age_days=0),
+        ]
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.temp / "ide"))
+
+        summary = self.sweep(
+            protected=[self.temp / "pantheon-worker-worktrees" / "pantheon"],
+            references={self.temp / "mounted-by-container" / "store"},
+        )
+
+        self.assertEqual(sorted(summary["removed"]), ["git-index-task-OLD", "link-out", "rc3-review.AbC"])
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(sorted(summary["linked_worktrees"]), ["review-pair", "review-worktree"])
+        self.assertGreater(summary["freed_bytes"], 0)
+        self.assertTrue(outside.exists(), "a symlink is unlinked, never followed")
+        for path in (*kept, self.temp / "ide"):
+            self.assertTrue(path.exists(), path)
+
+    def test_a_fresh_copy_with_old_mtimes_is_not_idle(self) -> None:
+        unpacked = self.make(self.temp / "venv" / "lib" / "mod.py", age_days=400)
+        for path in (unpacked.parent, unpacked.parent.parent):
+            self.age(path, 400)
+        self.assertEqual(self.sweep(now=self.now)["removed"], [])
+        self.assertTrue(unpacked.exists())
+        self.assertEqual(self.sweep()["removed"], ["venv"])
+
+    def test_other_users_entries_and_a_symlinked_root_are_left_alone(self) -> None:
+        mine = self.make(self.temp / "copy" / "f", age_days=0)
+        with mock.patch.object(host_storage.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self.sweep()["removed"], [])
+        link = self.root / "tmp-link"
+        link.symlink_to(self.temp)
+        summary = host_storage.sweep_host_temp(link, idle_seconds=DAY, references=set(), now=self.later)
+        self.assertEqual(summary["removed"], [])
+        self.assertTrue(mine.exists())
+
+    def test_a_pass_is_bounded_by_count_and_time(self) -> None:
+        for index in range(4):
+            self.make(self.temp / f"old-{index}" / "f", age_days=0)
+        self.assertEqual(self.sweep(max_seconds=0)["removed"], [])
+        self.assertEqual(len(self.sweep(max_deletions=3)["removed"]), 3)
+        self.assertEqual(len(self.sweep()["removed"]), 1)
+
+    def test_files_of_another_uid_are_reported_and_the_rest_is_freed(self) -> None:
+        stuck = self.make(self.temp / "container-out" / "root-owned", age_days=0)
+        mine = self.make(self.temp / "container-out" / "z" / "mine", age_days=0, payload=b"x" * 100)
+        real_unlink = os.unlink
+
+        def unlink(path: object, *args: object, **kwargs: object) -> None:
+            if os.path.basename(os.fspath(path)) == "root-owned":
+                raise PermissionError(1, "Operation not permitted")
+            real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(host_storage.os, "unlink", side_effect=unlink):
+            summary = self.sweep()
+        self.assertEqual((summary["removed"], summary["failed"]), ([], ["container-out"]))
+        self.assertEqual(summary["freed_bytes"], 100)
+        self.assertTrue(stuck.exists())
+        self.assertFalse(mine.exists())
+
+
 class AntigravityHistoryTests(HostStorageTestCase):
     def test_only_old_history_is_removed(self) -> None:
         cli = self.root / ".gemini" / "antigravity-cli"
@@ -220,6 +313,12 @@ class LiveReferenceTests(HostStorageTestCase):
         self.fake_process(11, environ=b"PATH=/usr/bin:" + str(temp / "venv-b/bin").encode() + b"\0HOME=/home/u")
         self.fake_process(12, cwd=temp / "pgdata")
         self.fake_process(13, fds=(temp / "cache/index.lock",))
+        # A running container shows a bind mount only in its mountinfo.
+        self.fake_process(15)
+        (self.root / "proc" / "15" / "mountinfo").write_text(
+            f"812 790 8:1 {str(temp).replace(' ', chr(92) + '040')}/ignored /x rw - ext4 /dev/root rw\n"
+            f"813 790 8:1 {temp}/store /app/store rw - ext4 /dev/root rw\n"
+        )
         # Exporting the root itself pins nothing under it.
         self.fake_process(14, environ=b"PANTHEON_WORKER_TEMP_ROOT=" + str(temp).encode())
 
@@ -232,6 +331,7 @@ class LiveReferenceTests(HostStorageTestCase):
                 temp / "venv-b/bin",
                 temp / "pgdata",
                 temp / "cache/index.lock",
+                temp / "store",
             },
         )
         self.assertTrue(host_storage.path_in_use(temp / "venv-a", references))

@@ -216,6 +216,7 @@ from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_identity import task_generation
 from rewrite.task_contract import (
     _ai_status_module,
+    has_bound_pr_approval,
     requires_pr_delivery_binding,
     validate_reassignment_against_acceptance,
 )
@@ -11785,7 +11786,7 @@ def unavailable_assignment_fallback_refresh_targets(
     for task in status.get("tasks", []) or []:
         if not isinstance(task, dict):
             continue
-        if is_non_default_repository_finalization_pending(config, task):
+        if has_bound_pr_approval(task) or is_non_default_repository_finalization_pending(config, task):
             continue
         task_status = str(task.get("status") or "").strip().lower()
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
@@ -11905,6 +11906,11 @@ def zero_fleet_assignment_refresh_targets(
             continue
         task_status = str(task.get("status") or "").strip().lower()
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
+        if has_bound_pr_approval(task):
+            # A landed PR can still need its incumbent for closeout.
+            if task_status == "review_approved":
+                demand_refresh(owner)
+            continue
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
         pending_recovery = task_has_pending_worker_recovery(task)
         owner_side = pending_recovery or task_status in eligible_owner_statuses
@@ -12241,7 +12247,7 @@ def reconcile_unavailable_assignments(
             canonical_pending_agent or str(pending_agent).strip()
         )
     eligible_owner_statuses = {"todo", "in_progress", "review_approved", "blocked"}
-    # Only unstarted work or dispatchable closeout can move for capacity.
+    # Only unstarted work or non-PR closeout can move for capacity.
     load_balance_eligible_statuses = {"todo", "review_approved"}
     review_statuses = normalized_status_set(
         ready_dispatch_settings(config).get("review_statuses"), ["review"]
@@ -12260,9 +12266,8 @@ def reconcile_unavailable_assignments(
             break
         task_id = str(task.get("id") or "").strip()
         task_status = str(task.get("status") or "").strip().lower()
-        # The integrator owns the approved PR until its exact receipt lands.
-        # Discard any saturation timer inherited from an earlier phase.
-        if is_non_default_repository_finalization_pending(config, task):
+        # Discard inherited saturation timers even after the receipt lands.
+        if has_bound_pr_approval(task) or is_non_default_repository_finalization_pending(config, task):
             if task_id in load_balance_watch:
                 load_balance_watch.pop(task_id)
                 changed = True
