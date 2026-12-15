@@ -808,6 +808,11 @@ _DECISION_TELEMETRY = frozenset({
 def _removed_members(observe):
     removed, live = {}, set()
     for member in (observe.get("pool") or {}).get("members") or []:
+        if isinstance(member, str):
+            live.add(member)
+            continue
+        if not isinstance(member, Mapping):
+            continue
         mid = member.get("artifact_ref") or member.get("artifact_id") or member.get("member_id")
         if mid and member.get("stage") == "removed":
             removed[mid] = member
@@ -817,7 +822,7 @@ def _removed_members(observe):
 
 
 def _final_book(book, member):
-    fields = ("member_id", "artifact_id", "symbol", "basis", "total_return", "max_drawdown",
+    fields = ("member_id", "artifact_id", "binding_id", "version", "symbol", "basis", "total_return", "max_drawdown",
               "sharpe_ratio", "sharpe_undefined_reason", "observation_count", "as_of", "checksum")
     summary = {k: book[k] for k in fields if k in book}
     summary.update(stage="removed", removed_at=member.get("removed_at"), removal_reason=member.get("removal_reason"))
@@ -845,8 +850,6 @@ def _decision_observe(observe, removed):
                     b for b in current["member_virtual_books"]
                     if (b.get("member_id") or b.get("artifact_id")) not in removed]
             view["telemetry"].append(current)
-        if omitted:
-            view["telemetry_omitted_fields"] = sorted(omitted)
     # Compact source lists before the generic packet list cap can lose the
     # newest entry. Retain the most recent valuation even on pre-bounded rows.
     for key in ("books", "telemetry"):
@@ -855,9 +858,16 @@ def _decision_observe(observe, removed):
     bounded = bound_observe(view)
     if isinstance(rows, list):
         for row in bounded["telemetry"]:
+            # Generic packet bounds can themselves create history summaries.
+            for key in row.keys() - _DECISION_TELEMETRY:
+                omitted.add(key)
+                del row[key]
             valuation = row.get("quarter_equity_observations_elided")
             if isinstance(valuation, dict) and valuation.get("latest_valued") is not None:
                 valuation.pop("last_valued", None)
+        if omitted:
+            # Field names must survive even beyond the generic packet list cap.
+            bounded["telemetry_omitted_fields"] = sorted(omitted)
     return _project_observe_for_prompt(bounded)
 
 
@@ -928,7 +938,7 @@ def _project_case_history_for_prompt(case_file: Mapping[str, Any], root: str = "
                 continue
             if not isinstance(snapshot, dict) or not snapshot.get("member_id"):
                 continue
-            member = (removed or {}).get(snapshot["member_id"])
+            member = (removed or {}).get(snapshot["member_id"]) if isinstance(snapshot["member_id"], str) else None
             projected = _final_book(snapshot, member) if member else _project_owner_history(snapshot, snapshot=True)
             if not _json_equal(projected, snapshot):
                 item["excerpt"] = _prompt_json(projected)

@@ -2210,6 +2210,11 @@ def test_utf8_budget_refuses_the_complete_prompt_before_broker_or_model(system, 
     assert cycle["failure_reason"] == "turn_input_budget_exceeded"
     assert cycle["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
     assert state["turns"] == 0 and state["broker_runs"] == {}
+    assert cycle["turn_input_floor_bytes"] > TURN_INPUT_BYTES_BUDGET
+    parts = cycle["turn_input_floor_parts_bytes"]
+    assert sum(parts.values()) == cycle["turn_input_floor_bytes"]
+    assert parts["case_file"] > 0 and parts["persona"] > 0
+    assert parts["case_file" if payload == "case_file" else "persona"] >= len(extra.encode())
     if payload == "case_file":
         assert next(iter(cycle["case_files"].values()))["uncut_case_file"] == extra
     else:
@@ -4950,3 +4955,317 @@ def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system)
     day = evaluate_persona_day(persona["persona_id"], lifecycle_state="paper_owner", cron_jobs=None,
                                packets=[packet], now=now)
     assert day["capability_status"] == "cycle_not_run" and day["capabilities"] == {}
+
+
+# JSON byte widths measured on the two largest initial turns (11 and 14 Dec).
+# Use neutral values throughout. Opaque subobjects keep their measured size,
+# while every list or field used by the fitter is constructed explicitly.
+def _neutral_turn(day):
+    from services.consultation.meeting_outputs import source_identity
+
+    later = day == 14
+    n = 24 if later else 23
+
+    def text(size, prefix=""):
+        return prefix.ljust(size - 2, "x")
+
+    def obj(size):
+        return {"data": text(size - 10)} if size > 2 else {}
+
+    def note(size):
+        return dict(kind="research_note", artifact_id=text(46), checksum=text(66), excerpt=text(size))
+
+    mid = text(45, "member")
+    member = dict(artifact_ref=mid, stage="removed", checksum=text(73), joined_at=text(22), removed_at=text(34),
+                  removal_reason=text(25), demand_ref=None, parent_ref=None, risk_weight=0.0, baseline_ref=text(49))
+    pool = dict(digest=text(73), members=[member], decision=obj(3178 if later else 3122), tenant_id=text(12),
+                created_at=text(34), created_by=text(26), persona_id=text(30), pool_version=10,
+                change_reason=text(32), schema_version=text(26), previous_digest=text(73))
+    fills = [dict(decided_exposure=0.0, decision_time=text(27), exposure_after=0.0, fill_time=text(27),
+                  filled=True, price=10.5, reason=None, symbol=text(11)) for _ in range(n)]
+    widths = ([207, 207, 237, 239, 237, 209, 209, 233, 241, 209, 209, 209,
+               209, 207, 207, 207, 241, 209, 207, 209, 209, 207, 239, 209] if later else
+              [208, 208, 208, 210, 240, 210, 210, 238, 210, 210, 208, 208,
+               208, 242, 208, 208, 210, 208, 240, 210, 210, 240, 240])
+    for fill, width in zip(fills, widths):
+        fill["reason"] = text(4 + width - regime_consumer._prompt_json_bytes(fill))
+    series = [text(21)] * 8 + [text(20)] * (n - 8)
+    gross_series = [text(21)] * (13 if later else 12) + [text(20)] * 11
+    book = dict(member_id=mid, artifact_id=mid, binding_id=text(37), as_of=text(27), checksum=text(73),
+                observation_count=n, basis=text(62), total_return=text(20), sharpe_ratio=text(19),
+                max_drawdown=text(19), sharpe_undefined_reason=None, since_inception=True,
+                since_inception_reason=None, virtual_only=False, is_real_order=False, periods_per_year=252,
+                version=text(7), envelope_checksum=text(73), aggregation=text(31), baseline=obj(243),
+                baseline_comparison=obj(68), fill_convention=text(44), carried_from=[text(95)],
+                source_ref=[text(96)] * 2 + [text(56, str(i)) for i in range(n - 11)],
+                admitted_at=text(22), admission_fill=obj(523), official_open=obj(183), marks_complete=True,
+                open_mismatch=[], fill_gaps=[], dates=[text(12)] * n, returns=series, return_series=series,
+                fills=fills)
+    book["net_of_costs"] = {k: book[k] for k in (
+        "basis", "is_real_order", "max_drawdown", "observation_count", "periods_per_year", "return_series",
+        "returns", "sharpe_ratio", "sharpe_undefined_reason", "total_return")}
+    metrics = dict(book["net_of_costs"], basis=text(26), total_return=text(21), sharpe_ratio=text(19 if later else 20),
+                   return_series=gross_series, returns=gross_series)
+    gross = dict(book, **metrics)
+    metrics.pop("returns")
+    gross["underlyings"] = book["underlyings"] = [dict(metrics, symbol=text(11), as_of=text(27))]
+    points = [obj(452 if later else 457) for _ in range(5)]
+    observations = [obj(i) for i in ([207]*7 + [214, 215, 223, 223, 224, 224] + [215]*6 if later
+                                     else [216]*8 + [225] + [216]*5)]
+    telemetry = dict(
+        member_virtual_books=[gross], positions=[], pool_observations=observations[-1:],
+        quarter_equity_observations_elided=dict(elided=True, length=115, sha256=text(66), source_ref=text(43),
+                                              first_as_of=text(22), last_as_of=text(22),
+                                              latest_valued=points[-1], last_valued=points),
+        aggregate_id=text(41), aggregate_type=text(15), artifact_id=text(48), artifact_version=text(8),
+        authority_refs=obj(185), avg_slippage_bps=text(3), avg_slippage_bps_at=text(22),
+        avg_slippage_bps_binding_id=text(37), avg_slippage_bps_event_id=text(38), binding_id=text(37),
+        broker_status=text(16), capital_pool_id=text(41), causal_parent_id=text(38), collected_at=text(22),
+        connectivity_status=text(11), correlation_envelope=obj(528), deployment_plan_id=text(44),
+        deployment_stage=text(7), drawdown=text(20), drawdown_at=text(22), drawdown_binding_id=text(37),
+        drawdown_event_id=text(38), environment=text(7), event_delivery_lag_ms=text(6), executed_trade_count=0,
+        execution_mode=text(7), fill_rate=text(3), fill_rate_at=text(22), fill_rate_binding_id=text(37),
+        fill_rate_details=obj(635) if later else obj(924), health_summary=obj(98), id=text(13),
+        initial_cash=text(8), instrument_counterfactuals_elided=obj(167),
+        instrument_counterfactuals=[obj(466)] if later else [obj(461)], journey_id=text(41),
+        last_event_at=text(22), last_event_id=text(38), last_event_type=text(11) if later else text(24),
+        last_fill=obj(168), last_heartbeat_at=text(22), last_heartbeat_event_id=text(38),
+        last_lifecycle_identity=obj(2261), ledger_book=obj(838) if later else obj(883),
+        ledger_cash=text(13) if later else text(18), ledger_cash_as_of=text(22), ledger_cash_fill_count=0,
+        ledger_fill_count=0, loop_run_id=text(69), order_execution_observations_elided=obj(244),
+        order_execution_observations=[obj(311)] if later else [obj(310)],
+        paper_account_lineage_binding_ids=[text(37)]*3, persona_capital_binding_id=text(40), plan_id=text(44),
+        pnl=text(18), pnl_at=text(22), pnl_binding_id=text(37), pnl_event_id=text(38),
+        pnl_period_start_at=text(22), pool_observations_elided=obj(167), pool_risk_snapshot_retained_days=10,
+        pool_risk_snapshots_elided=obj(224), pool_risk_snapshots=[obj(1757)] if later else [obj(1773)],
+        position_count=0, projection_diagnostics=obj(424), projection_source=text(18),
+        projection_updated_at=text(22), queue_lag_ms=text(3),
+        recent_lifecycle_event_ids=[text(38)]*38 if later else [text(38)]*34, run_id=text(66),
+        runtime_binding_id=text(37), runtime_id=text(13), runtime_package=text(25), sequence_no=0,
+        signal_id=text(38), source_mode=text(6), state=text(8), tenant_id=text(12), total_trades=0,
+        trace_id=text(38), window=text(8),
+    )
+    if later:
+        telemetry["positions_source"] = text(13)
+    returned_refs = [(53, 374)] + [(109, 162)] * (3 if later else 4)
+    if not later:
+        returned_refs = [(66, 451), (52, 405), (71, 431)] + returned_refs
+    refs = [dict(kind="meeting_case_item", checksum=text(66, str(int(i < 3 and not later))),
+                 meeting_id=text(22), case_file_id=text(35), artifact_id=text(width, str(i)), excerpt=text(length))
+            for i, (width, length) in enumerate(returned_refs)]
+    tickets = [
+        ("returned", 15, 876, 67, 436), ("open", 15, 804, 67, 15),
+        ("submitted", 561, 489, 67, 402), ("submitted", 220, 559, 64, 406),
+    ] if later else [
+        ("open", 207, 761, 116, 207), ("returned", 15, 674, 93, 444), ("submitted", 394, 417, 64, 402),
+    ]
+    actions = dict(status=text(9), runnable=[], verified_results=[], cursors=obj(44), page_size=4,
+                   pending_pages=obj(46), unavailable=[obj(785 if later else 203)], chair_review_readback=obj(82))
+
+    def item(kind, group, index, width, owner, source, excerpt, fields):
+        return dict(item_id=text(width, group + str(index)), group=group, kind=kind, source_owner=text(owner),
+                    source_id=source, excerpt=text(excerpt), retrieval_score=None, retrieval_mode=text(12),
+                    subject_fields=fields)
+
+    facts = [item("strategy_pool", "facts", 0, 53, 9, text(33), 374, obj(264)),
+             item("member_virtual_book", "facts", 1, 71, 11, mid, 451, obj(85))]
+    for i, (state, deliverable, criterion, review, excerpt) in enumerate(tickets):
+        tid = text(44, str(i))
+        result = state == "submitted"
+        fields = dict(ticket_id=tid, revision=1, state=state, review_status=state, accepted=False,
+                      owner=text(30), assignee=text(30), assignee_kind="persona", accountable_persona_id=text(30),
+                      meeting_id=text(22), meeting_type=text(6), subject_ref=text(38 if review == 64 else 35),
+                      acceptance_criterion=text(criterion), next_review=text(review), reviewer_id=text(18),
+                      human_input=False)
+        sources = []
+        if state == "open":
+            fields.update(missing_sources=[obj(152)], source_unavailable=text(37))
+        if state == "returned":
+            fields.update(review_decision=dict(decision="return", reason=text(515 if later else 1257),
+                                               review_source=text(22), reviewed_by=text(18), reviewed_at=text(22),
+                                               submission_revision=1),
+                          prior_submission=dict(status=text(21), revision=1,
+                                                evidence_refs=[note(2278 if later else 2336)]),
+                          reviewer_sources=obj(361))
+            if later:
+                fields.update(missing_sources=[obj(427)], source_unavailable=text(23))
+            sources = refs
+        if result:
+            sources = [note((2560 if i == 2 else 2184) if later else 3919)]
+        actions["verified_results" if result else "runnable"].append(
+            dict(fields, action_id=tid, due_at=None, deliverable=text(deliverable), evidence_refs=sources))
+        if result:
+            fields["awaiting_chair_review"] = True
+        fact = item("meeting_action_result" if result else "meeting_action_ticket",
+                    "facts", len(facts), 72, 14, tid, excerpt, fields)
+        fact["evidence_refs"] = [source_identity(ref) for ref in sources]
+        facts.append(fact)
+    for i in range(len(facts), 11):
+        facts.append(item("lesson_candidate_status", "facts", i, 68, 8, text(38), 166, obj(360)))
+    history = [item("removed_member", "similar_history", i, 109, 9, text(78), 162, {}) for i in range(6 if later else 5)]
+    widths = ([(40, 5, 42, 54), (202, 6, 146, 39), (273, 6, 211, 39), (650, 3, 93, 41),
+               (533, 6, 244, 39), (601, 6, 92, 41), (558, 6, 80, 41), (99, 6, 101, 39)] if later else
+              [(599, 3, 89, 41), (98, 3, 100, 40), (618, 6, 79, 43), (404, 6, 86, 40),
+               (618, 6, 79, 43), (498, 6, 243, 40), (106, 6, 109, 40), (680, 6, 79, 43)])
+    evidence = []
+    for i, (excerpt, score, citations, page) in enumerate(widths):
+        row = item("search_excerpt", "evidence", i, 62, 8, text(38, str(i)), excerpt, obj(73 if later else 76))
+        row.update(retrieval_score=text(score), retrieval_mode=text(8), citations=[text(citations - 2)],
+                   evidence_bundle_id=text(43), page_ref=text(page))
+        evidence.append(row)
+    groups = {name: dict(status="ok" if items else "empty", items=items, truncated=False, unavailable=[])
+              for name, items in dict(facts=facts, similar_history=history, lessons=[], evidence=evidence).items()}
+    groups["evidence"]["question"] = text(232 if later else 238)
+    case = dict(case_file_id=text(35), digest=text(66), schema_version=text(23), composed_at=text(27),
+                subject=obj(275), caller=obj(68), lesson_query=obj(136), budgets=obj(109), groups=groups,
+                execution_may_read=False)
+    observe = dict(persona_id=text(30), tenant_id=text(12), harness=obj(1583 if later else 1580), harness_version=1,
+                   books={mid: book}, observations=observations, telemetry_refs=[text(67)], incident_refs=[text(39)],
+                   human_feedback_refs=[], unavailable=[], human_feedback=obj(199), persona_capital_binding_id=text(40),
+                   telemetry=[telemetry], incidents=obj(22), pool=pool, pool_health=obj(551), cycle_subject=obj(338),
+                   retrieved_memory=obj(688), meeting_actions=actions, lesson_endorsement_waiting=obj(1611 if later else 1817),
+                   tool_capability_requests=[obj(667)] if later else [obj(676), obj(652), obj(667)], research_child_agent_id=text(45),
+                   regime=obj(204), pending_lesson_candidates=1, pool_exposures=obj(1226 if later else 1330))
+    return {"persona_id": text(30)}, observe, case
+
+
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115365, 32592), (14, 115580, 32434)])
+@pytest.mark.parametrize("revision", [False, True])
+def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
+    c = regime_consumer
+    persona, obs, case = _neutral_turn(day)
+    assert len(c._render_case_file_prompt(persona, obs, case).encode()) == raw
+    assert c._prompt_json_bytes(case) == case_size
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Wait for evidence", evidence_refs=[],
+        case_file_item_ids=[case["groups"]["facts"]["items"][0]["item_id"]])])
+    proposal = copy.deepcopy(case)
+    extra = dict(item_id="evidence:revision:1", kind="search_excerpt", source_owner="research",
+                 source_id="s"*36, checksum="a"*64, excerpt="界"*200)
+    proposal["groups"]["evidence"]["items"].append(extra)
+    before = copy.deepcopy((obs, case, proposal))
+
+    def build(persona):
+        if revision:
+            return c.build_proposal_case_prompt(persona, obs, case, draft, {0: proposal})
+        return c.build_case_file_prompt(persona, obs, case)
+
+    prompt = build(persona)
+    assert len(prompt.encode()) <= 65536
+    assert (obs, case, proposal) == before
+    view = json.loads(prompt.split("Observe:\n")[1].split("\nCaseFile")[0])
+    mid, book = next(iter(obs["books"].items()))
+    summary = view["books"][mid]
+    member = obs["pool"]["members"][0]
+    assert summary["symbol"] == book["underlyings"][0]["symbol"]
+    for k in ("member_id", "artifact_id", "total_return", "max_drawdown", "sharpe_ratio",
+              "observation_count", "as_of", "checksum"):
+        assert summary[k] == book[k]
+    for k in ("removed_at", "removal_reason", "stage"):
+        assert summary[k] == member[k]
+    assert not {"fills", "dates", "returns", "return_series", "underlyings", "net_of_costs"} & summary.keys()
+    telemetry = view["telemetry"][0]
+    assert telemetry["member_virtual_books"] == []
+    for key in ("pool_risk_snapshots", "positions", "ledger_book", "last_fill", "fill_rate_details",
+                "instrument_counterfactuals"):
+        assert telemetry[key] == obs["telemetry"][0][key]
+    assert telemetry["quarter_equity_observations_elided"]["latest_valued"] == (
+        obs["telemetry"][0]["quarter_equity_observations_elided"]["latest_valued"])
+    for row, original in zip(view["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"]):
+        assert row["acceptance_criterion"] == original["acceptance_criterion"]
+        assert row.get("review_decision") == original.get("review_decision")
+    cycle = json.loads(prompt.split("\nRevision:")[0].rsplit("\n", 1)[1])
+    assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
+    if revision:
+        assert all("excerpt" not in r for row in view["meeting_actions"]["runnable"] for r in row["evidence_refs"])
+        revised = json.loads(prompt.split("ProposalCaseFiles: ")[1])["0"]
+        assert c.case_file_item_ids(revised) == c.case_file_item_ids(proposal)
+        sent = revised["groups"]["evidence"]["items"][-1]
+        assert sent.get("excerpt_truncated") or sent.get("excerpt_omitted")
+        assert extra["excerpt"].startswith(sent["excerpt"])
+        for key in ("item_id", "kind", "source_owner", "source_id", "checksum"):
+            assert sent[key] == extra[key]
+        c.check_case_file_citations(draft, proposal)
+    else:
+        assert cycle["groups"]["evidence"] == case["groups"]["evidence"]
+
+
+@pytest.mark.parametrize("revision", [False, True])
+@pytest.mark.parametrize("stage", ["removed", "active"])
+def test_decision_floor_history_growth_and_unknown_telemetry(monkeypatch, revision, stage):
+    from integrations.openclaw.persona_ooda_runtime import _digest
+    c = regime_consumer
+    persona, obs, case = _neutral_turn(11)
+    obs["pool"]["members"][0]["stage"] = stage
+    mid, book = next(iter(obs["books"].items()))
+    row = obs["telemetry"][0]
+    row["future_owner_key"] = "unreviewed"*1000
+    row["ledger_book"]["source_ref"] = book["source_ref"]
+    row["positions"] = [{"symbol": "A", "quantity": 10, "source_ref": ["a", "b", "c"]}]
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Wait", evidence_refs=[], none_applicable_reason="No evidence")])
+    original_fit = c._fit_prompt_within_budget
+    details = {}
+
+    def measure(*args, **kwargs):
+        # Run the same builder to its final tier, irrespective of early fits.
+        return original_fit(*args, budget=0, failure_details=details)
+
+    monkeypatch.setattr(c, "_fit_prompt_within_budget", measure)
+    floors = []
+    for sessions in (23, 253):
+        if sessions > 23:
+            for owner in (book, row["member_virtual_books"][0]):
+                for obj in (owner, owner["net_of_costs"], *owner["underlyings"]):
+                    for key in ("dates", "returns", "return_series", "fills", "source_ref"):
+                        if key in obj:
+                            obj[key] = obj[key] + obj[key][-1:] * 230
+            row["ledger_book"]["source_ref"] = book["source_ref"]
+        prompt = (c.build_proposal_case_prompt(persona, obs, case, draft, {0: case})
+                  if revision else c.build_case_file_prompt(persona, obs, case))
+        floors.append(details["turn_input_floor_bytes"])
+        assert sum(details["turn_input_floor_parts_bytes"].values()) == floors[-1]
+        assert details["turn_input_floor_stage"] == ("revision" if revision else "initial")
+        assert c._prompt_json_bytes(details) < 1024
+        assert prompt.count("future_owner_key") == 1 and "unreviewed" not in prompt
+        view = json.loads(prompt.split("Observe:\n")[1].split("\nCaseFile")[0])
+        t = view["telemetry"][0]
+        assert t["positions"] == row["positions"]
+        assert set(view["telemetry_omitted_fields"]) == row.keys() - t.keys()
+        for key in ("correlation_envelope", "projection_diagnostics", "paper_account_lineage_binding_ids",
+                    "last_lifecycle_identity", "recent_lifecycle_event_ids"):
+            assert key not in t
+        refs = book["source_ref"]
+        expected = {"count": len(refs), "sha256": _digest(refs), "last": refs[-1]}
+        assert t["ledger_book"]["source_ref"] == expected
+        if stage == "active":
+            current = view["books"][mid]
+            assert current["source_ref"] == expected
+            assert current["fills"] == book["fills"][-5:]
+            assert "source_ref" not in current["fills_elided"]
+            assert "source_ref" not in current["net_of_costs"]["returns_elided"]
+            assert t["member_virtual_books"]
+    assert abs(floors[1] - floors[0]) < 256
+
+
+def test_search_preview_only_cuts_evidence_text_and_marks_omission():
+    item = dict(item_id="e1", kind="search_excerpt", source_id="search", source_owner="owner",
+                excerpt="界"*80, checksum="original", citations=["citation"])
+    other = dict(item, kind="research_note")
+    case = {"groups": {"facts": {"items": [item]}, "evidence": {"items": [item, other]}}}
+    sent = regime_consumer._bound_search_excerpts(case, 0)["groups"]
+    assert sent["facts"]["items"] == [item]
+    assert sent["evidence"]["items"] == [dict(item, excerpt="", excerpt_omitted=True), other]
+    assert item["excerpt"] == "界"*80
+
+
+def test_decision_view_requires_explicit_unambiguous_removal_and_lists_every_omission_once():
+    c = regime_consumer
+    members = [{"artifact_ref": "same", "stage": "removed"}, "same"]
+    books = {key: {"member_id": key, "fills": [1]} for key in ("same", "absent")}
+    unknown = {f"future_{i}": "private" for i in range(70)}
+    obs = {"pool": {"members": members}, "books": books, "telemetry": [unknown, unknown]}
+    projected = c._decision_observe(obs, c._removed_members(obs))
+    assert projected["books"] == books
+    assert projected["telemetry"] == [{}, {}]
+    assert projected["telemetry_omitted_fields"] == sorted(unknown)
