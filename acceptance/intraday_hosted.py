@@ -49,7 +49,7 @@ from services.execution.lean_runtime.intraday_settlement import (
 )
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
 from services.source_ingestion.intraday_reconcile import RECONCILED_DIR, read_reconciled_rows
-from services.source_ingestion.intraday_store import QUARANTINE_DIR, IntradayStore
+from services.source_ingestion.intraday_store import DATASET, QUARANTINE_DIR, IntradayStore, IntradayStoreError
 
 MIN_SESSIONS = 20
 DEPLOY_STATES = {"accepted", "functional-accepted"}
@@ -63,6 +63,10 @@ class Unproven(ValueError):
     def __init__(self, code, missing=None):
         super().__init__(code)
         self.code, self.missing = code, missing
+
+
+def as_list(value):
+    return [] if not value else ([value] if isinstance(value, str) else list(value))
 
 
 def need(condition, code):
@@ -185,15 +189,52 @@ def read_original_record(store_root, day, symbol):
     gaps = [f"{label}:{k}" for k in ("fetched_at", "reconciled_at", "bar_availability_ts") if rec.get(k) in (None, "")]
     if gaps:
         raise Unproven("invalid_or_missing_time", ", ".join(gaps))
-    need(rec.get("session_date") == day and str(rec.get("symbol", "")).upper() == symbol.upper(), "record_identity_mismatch")
+    need(rec.get("session_date") == day and native(rec.get("symbol")) == native(symbol), "record_identity_mismatch")
     for k in ("fetched_at", "reconciled_at", "bar_availability_ts"):
         ts(rec[k])
     return rec
 
 
-def day_rows(store, symbol, day, record=None):
-    rows = read_reconciled_rows(store, native(symbol), day)
-    check_row_times(rows, record)
+def check_store_origin(store, symbol, day):
+    """Minute manifest, native KBar raw source and accepted entry for one symbol-day."""
+    label = f"normalized/tw_price_1m/{day}"
+    try:
+        manifest = store.read_manifest(day)
+    except IntradayStoreError as exc:
+        raise Unproven("unreadable_minute_manifest", f"{label}/manifest.json") from exc
+    if manifest is None:
+        raise Unproven("missing_original", f"{label}/manifest.json")
+    need(manifest.get("dataset") == DATASET and manifest.get("session_date") == day, "manifest_not_minute_dataset")
+    entry = (manifest.get("symbols") or {}).get(symbol)
+    if not isinstance(entry, dict):
+        raise Unproven("missing_original", f"{label}/manifest.json:symbols.{symbol}")
+    need(entry.get("status") == "accepted", "manifest_entry_not_accepted")
+    refs = entry.get("raw_responses") or []
+    want = entry.get("raw_response_hash")
+    if not want or not refs:
+        raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{symbol}.raw.jsonl.gz")
+    hashes = set()
+    for ref in refs:
+        raw = Path(store.root) / str(ref.get("path") or "")
+        if not str(ref.get("path") or "") or not raw.is_file():
+            raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{symbol}.raw.jsonl.gz")
+        hashes.add(ref.get("hash"))
+    need(want in hashes, "raw_source_hash_mismatch")
+
+
+def day_rows(store, symbol, day):
+    """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
+    code = native(symbol)
+    check_store_origin(store, code, day)
+    rec = read_original_record(store.root, day, code)
+    need(rec.get("outcome") == "pass" and not rec.get("waived"), "reconciliation_not_pass")
+    fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
+    need(fetched <= reconciled <= available, "record_time_order")
+    need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
+    rows = read_reconciled_rows(store, code, day)
+    check_row_times(rows, rec)
+    need(max(ts(r["bar_availability_ts"]) for r in rows) == available, "record_availability_mismatch")
+    need(all(ts(r["reconciled_at"]) == reconciled for r in rows), "record_reconciled_mismatch")
     return rows
 
 
@@ -210,28 +251,29 @@ def check_sessions(store_root):
             if rec.get("waived"):
                 waived += 1
                 continue
-            need(rec.get("outcome") == "pass", "reconciliation_not_pass")
-            rec = read_original_record(store_root, day, symbol)
             key = (day, native(symbol))
             need(key not in seen, "duplicate_symbol_day")
             seen.add(key)
-            day_rows(store, symbol, day, rec)
+            day_rows(store, symbol, day)
             good.setdefault(day, set()).add(key[1])
-        except (Unproven, ValueError, OSError) as exc:
+        except (Unproven, ValueError, OSError, IntradayStoreError) as exc:
             bad.append({"date": day, "symbol": symbol, "reason": getattr(exc, "code", type(exc).__name__)})
-            if getattr(exc, "missing", None):
-                missing.append(exc.missing)
+            missing.extend(as_list(getattr(exc, "missing", None)))
     quarantined = []
     qdir = Path(store_root) / QUARANTINE_DIR
     for path in sorted(qdir.glob("*/*.json")) if qdir.is_dir() else []:
         try:
             rec = read_json(path, "quarantine_record")
             text(rec.get("reason"), "quarantine_without_reason")
+            need(rec.get("session_date") == path.parent.name and native(rec.get("symbol")) == native(path.stem),
+                 "quarantine_identity_mismatch")
             ts(rec.get("quarantined_at"))
             need(native(path.stem) not in good.get(path.parent.name, ()), "quarantined_day_counted")
             quarantined.append({"date": path.parent.name, "symbol": path.stem, "reason": rec["reason"]})
-        except (Unproven, OSError) as exc:
-            bad.append({"date": path.parent.name, "symbol": path.stem, "reason": getattr(exc, "code", "unreadable")})
+        except (Unproven, OSError, ValueError, IntradayStoreError) as exc:
+            bad.append({"date": path.parent.name, "symbol": path.stem, "reason": getattr(exc, "code", "unreadable"),
+                        "quarantine": True})
+            missing.extend(as_list(getattr(exc, "missing", None)))
     return {"sessions": sorted(good), "session_count": len(good), "symbol_days": sum(map(len, good.values())),
             "rejected_symbol_days": bad, "waived_symbol_days": waived, "quarantined": quarantined,
             "missing_originals": missing}
@@ -265,23 +307,37 @@ def session_bars(rows, freq, symbol, day):
 
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     """Native producer record: binding, decision_out and plan frequency agree across D and D+1."""
+    absent = []
     for name, record in (("pending", pending), ("settlement", settled)):
         for key in ("binding_id", "decision_out"):
             if record.get(key) in (None, "", {}):
-                raise Unproven("missing_native_" + key, f"{chain.name}/{name}.json:{key}")
+                absent.append(f"{chain.name}/{name}.json:{key}")
+    if absent:
+        raise Unproven("missing_native_origin", absent)
     need(pending["binding_id"] == settled["binding_id"] and isinstance(pending["binding_id"], str), "binding_id_mismatch")
     need(pending["decision_out"] == settled["decision_out"], "decision_out_mismatch")
     need(pending.get("direction") == settled.get("direction"), "direction_mismatch")
     out = pending["decision_out"]
     need(isinstance(out, dict), "decision_out_invalid")
+    need(isinstance(out.get("metadata", {}), dict), "decision_out_invalid")
+    not_replay(out)
     out_meta = meta_of(out)
     need(out.get("decision_id") == did and native(out.get("symbol")) == native(decision["symbol"]), "decision_out_identity")
-    need(out.get("tenant_id", tenant) == tenant and out_meta.get("tenant_id", tenant) == tenant, "decision_out_tenant")
+    tenants = [v for v in (out.get("tenant_id"), out_meta.get("tenant_id")) if v is not None]
+    if not tenants:
+        raise Unproven("missing_native_tenant_id", f"{chain.name}/pending.json:decision_out.tenant_id")
+    need(all(t == tenant for t in tenants), "decision_out_tenant")
     out_persona = out_meta.get("persona_id") or out_meta.get("persona_capital_binding_id")
     need(out_persona == persona, "decision_out_persona")
     dmeta = meta_of(decision)
-    need(dmeta.get("binding_id", pending["binding_id"]) == pending["binding_id"], "decision_binding_mismatch")
-    need(ts(out.get("timestamp", decision.get("timestamp"))) == ts(decision.get("timestamp")), "decision_out_time")
+    bound = [v for v in (decision.get("binding_id"), dmeta.get("binding_id"), out.get("binding_id"),
+                         out_meta.get("binding_id")) if v is not None]
+    need(all(v == pending["binding_id"] for v in bound), "decision_binding_mismatch")
+    if out.get("timestamp") in (None, ""):
+        raise Unproven("missing_native_decision_time", f"{chain.name}/pending.json:decision_out.timestamp")
+    need(ts(out["timestamp"]) == ts(decision.get("timestamp")), "decision_out_time")
+    avails = [ts(v) for v in (out.get("bar_availability_ts"), out_meta.get("bar_availability_ts")) if v is not None]
+    need(all(a == ts(plan["bar_availability_ts"]) for a in avails), "decision_out_availability")
     freqs = [m.get("market_input_bar_frequency") for m in (dmeta, out_meta) if "market_input_bar_frequency" in m]
     if not freqs:
         raise Unproven("missing_native_market_input_bar_frequency", f"{chain.name}/pending.json:decision_out.metadata.market_input_bar_frequency")
@@ -290,11 +346,19 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
 
 def check_chain(chain, store, now):
     names = ("decision", "pending", "settlement", "grade")
-    docs = {}
+    docs, absent = {}, []
     for name in names:
-        docs[name] = read_json(chain / (name + ".json"), f"{chain.name}/{name}.json")
+        try:
+            docs[name] = read_json(chain / (name + ".json"), f"{chain.name}/{name}.json")
+        except Unproven as exc:
+            if exc.code != "missing_original":
+                raise
+            absent.append(exc.missing)
+    if absent:
+        raise Unproven("missing_original", absent)
     decision, pending, settled, graded = (docs[n] for n in names)
     tenant, persona = person(decision)
+    graded_at = ts(graded.get("graded_at"))
     did, symbol = text(decision.get("decision_id"), "missing_decision_id"), text(decision.get("symbol"), "missing_symbol")
     code = native(symbol)
     for record in (pending, settled, graded):
@@ -348,7 +412,6 @@ def check_chain(chain, store, now):
     horizon = native_bar(t_bars, want)
     need(ts(graded.get("horizon_bar_start")) == want, "grade_horizon_bar_mismatch")
     need(graded.get("entry_open") == fill["price"] and graded.get("exit_close") == horizon.get("close"), "grade_not_from_observed_bars")
-    graded_at = ts(graded.get("graded_at"))
     need(graded_at >= ts(horizon["bar_availability_ts"]) and graded_at >= observed, "graded_before_horizon_available")
     need(graded_at <= now, "future_time")
     return {"decision_id": did, "tenant_id": tenant, "persona": persona, "binding_id": pending["binding_id"],
@@ -371,9 +434,8 @@ def section(report, name, fn, *args):
         report["checks"][name] = {"status": "passed", **fn(*args)}
     except Unproven as exc:
         report["checks"][name] = {"status": "unproven", "reason": exc.code}
-        if exc.missing:
-            report["missing"].append(exc.missing)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        report["missing"].extend(as_list(exc.missing))
+    except (OSError, ValueError, KeyError, TypeError, IntradayStoreError) as exc:
         report["checks"][name] = {"status": "failed", "reason": type(exc).__name__}
 
 
@@ -390,9 +452,11 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
         report["missing"].append("store/")
     else:
         sessions = check_sessions(store_root)
-        enough = sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
+        enough = (sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
+                  and not sessions["missing_originals"])
         reason = (None if enough else
-                  "fewer_than_20_distinct_sessions" if sessions["session_count"] < MIN_SESSIONS else "no_quarantine_with_reason")
+                  "fewer_than_20_distinct_sessions" if sessions["session_count"] < MIN_SESSIONS else
+                  "original_missing" if sessions["missing_originals"] else "no_quarantine_with_reason")
         report["checks"]["sessions"] = {"status": "passed" if enough else "unproven", "reason": reason, **sessions}
         report["missing"].extend(sessions["missing_originals"])
         if not enough and not sessions["quarantined"]:

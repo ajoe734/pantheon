@@ -41,7 +41,8 @@ def official(symbol, day):
 
 
 def add_day(store, symbol, day, *, quarantine=False):
-    store.put_symbol_day(symbol, day, bars(symbol, day))
+    envelope = {"source": "kbar", "response_content_hash": f"raw-{symbol}-{day}", "raw_rows": bars(symbol, day)[:2]}
+    store.put_symbol_day(symbol, day, bars(symbol, day), raw_envelope=envelope)
     now = datetime.fromisoformat(f"{day}T09:00:00+00:00")
     row = official(symbol, day)
     if quarantine:
@@ -158,7 +159,9 @@ def test_fill_before_target_day_reconciled_is_rejected(root):
 
 def test_unreconciled_target_day_is_not_fillable(root):
     shutil.rmtree(root / "store" / "normalized" / "tw_price_1m_reconciled" / T)
-    assert run(root)["checks"]["chain:c1"]["reason"] == "no_reconciled_rows"
+    report = run(root)
+    assert report["checks"]["chain:c1"]["reason"] == "missing_original"
+    assert any("reconciliation record 2026-11-11/2330.json" in m for m in report["missing"])
 
 
 def test_final_state_without_pending_original_is_unproven(root):
@@ -394,3 +397,109 @@ def test_live_available_or_replay_is_rejected(root):
     assert run(root)["checks"]["live_intraday"]["reason"] == "live_status_not_unavailable"
     edit(root / "live_intraday.json", status="unavailable", replay=True)
     assert run(root)["checks"]["live_intraday"]["reason"] == "replay_not_evidence"
+
+
+CHAIN = "chains/c1"
+RECDIR = "store/normalized/tw_price_1m_reconciled"
+
+
+def chain_edit(root, name, fn):
+    path = root / CHAIN / name
+    value = json.loads(path.read_text())
+    fn(value)
+    write(path, value)
+
+
+def reason(report):
+    return report["checks"]["chain:c1"]
+
+
+@pytest.mark.parametrize("field", ["bar_availability_ts", "fetched_at", "reconciled_at"])
+def test_missing_d1_original_stamp_fails_chain_and_names_it(root, field):
+    path = root / RECDIR / T / (SYMBOL + ".json")
+    rec = json.loads(path.read_text())
+    rec[field] = None
+    write(path, rec)
+    report = run(root)
+    assert report["verdict"] == "unproven" and report["exit_code"] == 1
+    assert reason(report)["status"] == "unproven" and reason(report)["reason"] == "invalid_or_missing_time"
+    assert any(m.endswith(":" + field) and T in m for m in report["missing"])
+
+
+def test_d1_wrong_symbol_or_late_availability_is_rejected(root):
+    path = root / RECDIR / T / (SYMBOL + ".json")
+    edit(path, symbol="2317")
+    assert reason(run(root))["reason"] == "record_identity_mismatch"
+    edit(path, symbol=SYMBOL, bar_availability_ts="2026-11-11T19:00:00+08:00")
+    assert reason(run(root))["reason"] in {"record_availability_mismatch", "row_availability_after_record"}
+
+
+def test_d_day_original_gets_the_same_checks(root):
+    path = root / RECDIR / D / (SYMBOL + ".json")
+    edit(path, fetched_at=None)
+    report = run(root)
+    assert reason(report)["status"] == "unproven" and any(D in m for m in report["missing"])
+
+
+def test_embedded_replay_in_decision_out_is_rejected(root):
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(replay=True))
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def test_decision_out_without_native_tenant_is_unproven(root):
+    def drop(v):
+        v["decision_out"].pop("tenant_id", None)
+        v["decision_out"]["metadata"].pop("tenant_id", None)
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, drop)
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_tenant_id" and report["verdict"] == "unproven"
+    assert "c1/pending.json:decision_out.tenant_id" in report["missing"]
+
+
+def test_decision_binding_must_match_native_binding(root):
+    edit(root / CHAIN / "decision.json", binding_id="bind-other")
+    assert reason(run(root))["reason"] == "decision_binding_mismatch"
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"].update(binding_id="bind-other"))
+    edit(root / CHAIN / "decision.json", binding_id="bind-1")
+    assert reason(run(root))["reason"] == "decision_binding_mismatch"
+
+
+def test_manifest_must_be_minute_dataset(root):
+    for path in (root / "store" / "normalized" / "tw_price_1m").glob("*/manifest.json"):
+        edit(path, dataset="tw_price_daily")
+    report = run(root)
+    assert reason(report)["reason"] == "manifest_not_minute_dataset"
+    assert report["checks"]["sessions"]["session_count"] == 0 and report["verdict"] == "unproven"
+
+
+def test_missing_native_raw_source_is_unproven_and_named(root):
+    shutil.rmtree(root / "store" / "raw")
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] == 0 and report["verdict"] == "unproven"
+    assert reason(report)["reason"] == "missing_native_raw_source"
+    assert any(m.startswith("raw/tw_price_1m/") for m in report["missing"])
+
+
+def test_quarantine_identity_must_match_path(root):
+    for path in (root / "store" / "normalized" / "tw_price_1m_quarantine").glob("*/*.json"):
+        edit(path, symbol="9999")
+    report = run(root)
+    assert report["checks"]["sessions"]["status"] == "unproven" and not report["checks"]["sessions"]["quarantined"]
+    assert any(b["reason"] == "quarantine_identity_mismatch" for b in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_every_missing_chain_original_is_listed(root):
+    (root / CHAIN / "pending.json").unlink()
+    (root / CHAIN / "grade.json").unlink()
+    report = run(root)
+    assert {"c1/pending.json", "c1/grade.json"} <= set(report["missing"]) and report["verdict"] == "unproven"
+
+
+def test_corrupt_d1_manifest_is_structured_not_raised(root):
+    (root / "store" / "normalized" / "tw_price_1m" / T / "manifest.json").write_text("{not json")
+    report = run(root)
+    assert reason(report)["status"] == "unproven" and report["verdict"] == "unproven"
+    assert any(T in m and "manifest.json" in m for m in report["missing"])

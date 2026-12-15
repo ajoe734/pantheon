@@ -44,8 +44,8 @@
     "duplicate JSON keys"
   ],
   "verification": {
-    "command": "pytest acceptance/test_intraday_hosted.py acceptance/test_discovery_evolution.py",
-    "result": "151 passed (python3.12 venv); isolated fixtures only, not hosted evidence"
+    "command": "pytest acceptance/test_intraday_hosted.py",
+    "result": "51 passed (shared worker test python); isolated fixtures only, not hosted evidence; 12 new negative tests"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -59,5 +59,11 @@
     "chain: pending/settlement must carry the native producer binding_id and decision_out (equal to each other; tenant/persona/decision_id/symbol/timestamp agree with decision.json); market_input_bar_frequency must exist and equal plan frequency; grade bar_frequency/horizon_bars must equal the plan; absent originals stay unproven and are named",
     "symbols resolved with normalize_underlying_code (2330.TW -> 2330); fill/horizon/decision bars come from aggregate_session of the planned frequency (5m 54th bucket close 104 accepted), partial buckets refused",
     "identity: manifest must be formal dev (schemaVersion 1, app, repository, sourceBranch dev, bffCommitEvidence true), unique complete 40-hex FE and BFF SHA with all aliases agreeing (same rules as dev_release_artifacts.capture_frontend); mount needs pinned --host and --store-path, df_mount not '/' and containing the path; live readback needs status unavailable and no replay"
+  ],
+  "review_round_3_fixes": [
+    "D and D+1 chain days now go through the same day_rows: sidecar original (fetched_at/reconciled_at/bar_availability_ts present, ordered, symbol/session_date match, outcome pass, not waived, availability after close) and row availability/reconciled_at must equal the sidecar's; derived read_reconciled_rows values no longer substitute for a missing original; sessions with missing originals are not 'passed'",
+    "decision_out: embedded replay marks rejected; native tenant required (missing -> unproven, named); binding_id from decision top-level/metadata/decision_out must equal the native pending binding; decision_out timestamp required and availability, if present, equals the plan's",
+    "store origin: minute manifest dataset must be tw_price_1m with matching session_date, entry accepted, native raw source file and hash present (else unproven, named); quarantine record symbol/session_date must match its path",
+    "reporting: all missing chain originals listed together; unreadable/corrupt manifests surface as structured unproven/failed instead of IntradayStoreError"
   ]
 }
