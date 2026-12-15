@@ -5,7 +5,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "dev_base": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
-  "source_commit": "f68b1ed039aa84bb15a8423a6dcb0a3f1a3756cc",
+  "source_commit": "274c851bdf34a50b6d0edfab8e271b45e183c050",
   "scope": "僅開發離線唯讀核對工具和隔離測試。原卡保留自然收證、候選及 hosted 驗收。未操作 hosted、執行 E2E、觸發演化或變更 W3 與產品服務。",
   "entrypoint": {
     "command": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant \"$TENANT\" --persona \"$PERSONA\" --child \"$CHILD_DIR\" --retirement \"$RETIRE_DIR\" --pool-writer \"$AUTOMATIC_PERSONA_WRITER_ID\"",
@@ -16,7 +16,7 @@
   },
   "inputs_per_directory": {
     "decision.json": "Evolution GET /api/evolution/proposals/{decision_id} 的完整 DecisionResponse，包含 review_chain 的原始 note。使用 pool_evolution_proposed 的 decision_id。",
-    "events.jsonl": "依原順序擷取 AUTO_CONSUMER_EVIDENCE_PATH 同一決策的 pool_evolution_proposed、auto_gate_approved。退休另附首次成功的 pool_member_removed。從 proposal.decision_id 或事件 decision_id 選取，保留換行。重複或缺行皆待驗。來源為 services/evolution/pool_evolution_scheduler.py 和 auto_consumer.py。",
+    "events.jsonl": "依原順序擷取 AUTO_CONSUMER_EVIDENCE_PATH 同一決策的 pool_evolution_proposed、auto_gate_approved 各一行。退休另取該決策在核准後第一筆 pool_member_removed，至此截取，保留行末換行。按 proposal.decision_id 或事件 decision_id 選取，不可跳過首筆改取後續成功行。若另附重試行，每行都須已移除、時間不倒退且核對同一決策、成員及 v+1 發布，混入後續版本則待驗。原卡須確認原始帳本完整，單靠摘錄無法辨識漏掉的首筆。來源為 services/evolution/pool_evolution_scheduler.py 和 auto_consumer.py。",
     "parent.json": "Registry GET /api/registry/strategy-artifacts/{target_id} 完整回應，含 entry。核對 services/research/candidate_registration.py 記錄的 demand、template、persona、paper、嵌入策略 lineage 與 services/evolution/approved_baselines.py 的已驗證基準。",
     "pool.json": "Persona GET /api/personas/{persona_id}/strategy-pool/versions/{v}，v 取自 decision.metadata.pool_member.pool_version。核對成員、加入時間、checksum、池摘要與 gate scope。",
     "history.json": "BFF GET /bff/personas/{persona_id}/strategy-pool/publish-history 完整含 data 的回應。核對 published[v] 的釘選成員和整版 pool_digest，移除另核對 published[v+1]。摘要算法沿用 Persona 的 canonical_digest，對應 persona_pool_publisher.py。"
@@ -30,12 +30,15 @@
   },
   "retirement_only": {
     "windows.jsonl": "在 AUTO_CONSUMER_DECAY_LEDGER_PATH 取當次決策時相同 tenant_id、persona_id、artifact_id 的 WindowLedger.windows 結果，保留 as_of 遞增的最後至多 12 行。只能使用加入後至提案當天的觀測。依 evaluate_paper_decay 重算衰退並比對提案內觀測值與原因。帳本本身沒有 checksum 或 pool 版本，由提案、Registry、成員加入時間及 gate scope 交叉核對。",
-    "removed.json": "Persona GET /api/personas/{persona_id}/strategy-pool/versions/{v+1}。只接受同一成員受自動治理批准後移除且重新發布的相鄰版本。比對前一版摘要、寫入者、移除原因、時間、權重、其他成員、發布及移除收據。僅有舊 binding retired、重試 already_removed、其他版本或僅管理頁可讀皆待驗。",
+    "removed.json": "Persona GET /api/personas/{persona_id}/strategy-pool/versions/{v+1}。只接受同一成員受自動治理批准後移除且重新發布的相鄰版本。核對前一版摘要、自動寫入者、時間、權重、其他成員及 change_reason 和 removal_reason 均為 evolution:<decision_id>。舊 binding retired、其他版本或僅管理頁可讀皆待驗。",
+    "retry": "PoolOwner.publish 收到 dispatched 會拋錯，AutoConsumer 此時沒有移除事件。下次確認成功時 already_removed 可為 true。兩種發布收據均須與同租戶及 persona 的 published[v+1] 核對 published 狀態、版本、摘要、成員、envelope、部署計畫及發布批准 ID，且 previous 必須指向 published[v] 的 envelope ID 和版本。",
+    "receipt": "一般回應須有符合的 persona_id、previous_envelope_id。persona_pool_publisher.py 的 _confirm_dispatched 回傳發布紀錄，沒有這兩欄，僅在 already_removed 和 idempotent_replay 均為 true 且 previous、published_at 完整符合歷史時採用。published_at 可沿用首次派送時間，仍須由 published 狀態與其後的移除事件證明確認。欄位缺漏或格式混用皆待驗。",
     "authority": "依 auto_consumer.py 的 retire 分支，治理依據是 approved 的 Evolution 決策、自動 review 與 approve、auto_approval_id 和 pool_member_removed.governance_decision_id。evolution_execute 授權僅用於研究派送。"
   },
   "validation": [
-    {"command": "timeout 150 .venv-pantheon/bin/python -m pytest -q acceptance/test_discovery_evolution.py acceptance/test_discovery_pipeline_day.py --disable-warnings", "exit": 0, "passed": 171, "warnings": 4},
+    {"command": "timeout 150 .venv-pantheon/bin/python -m pytest -q acceptance/test_discovery_evolution.py acceptance/test_discovery_pipeline_day.py --disable-warnings", "exit": 0, "passed": 200, "warnings": 4},
     {"command": "timeout 150 .venv-pantheon/bin/python -m pytest -q services/evolution/test_auto_consumer.py services/evolution/test_auto_consumer_runtime.py services/evolution/test_pool_evolution_scheduler.py services/evolution/test_approved_baselines.py services/research/alpha_replication/test_evolution_search.py services/research/tests/test_backtest_owner_readback.py --disable-warnings", "exit": 0, "passed": 110, "subtests_passed": 18, "warnings": 396},
+    {"command": "timeout 60 .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/test_persona_pool_publisher.py -k 'dispatched or pending' --disable-warnings", "exit": 0, "passed": 2, "deselected": 19, "warnings": 1},
     {"command": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant isolated --persona isolated", "exit": 1, "expected": "child_oos and retirement both pending with no_sample"}
   ],
   "hosted": {
