@@ -1,0 +1,144 @@
+{
+  "task_id": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215-DEV",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "development_for": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215",
+  "scope": "RC4 WP4.4. The parent task can reuse criterion 12 at extract_binding_ledger_performance after independent review and merge. Parent prerequisites, telemetry state migration, binding and counter rules, marks, retention, and hosted acceptance stay with the parent.",
+  "baseline": "970e5b784bf09539f92273697ebd327636cb7efa",
+  "includes": [
+    "#8840 9d37dcf7db",
+    "#8876 ae0e9b9dd5"
+  ],
+  "validation_base": "0151672a6561a8955c5685478001ddb87abe4472",
+  "source_commit": "d3f76c1b150c6d6f4c5fc5cfe04a629603966376",
+  "contract": {
+    "source": "Only positions_source=ledger_book selects ledger_book.account_facts. A retained book alone cannot authorize use. Round gross realized_pnl minus total_costs to six decimals and normalize negative zero.",
+    "reasons": "Other or absent source gives ledger_book_unavailable. A selected book with missing data, invalid totals or a nonfinite net gives ledger_book_realized_pnl_unavailable. Early exits also report telemetry_unavailable or binding_mismatch for realized_pnl. Explicit unrealized_pnl remains independently available.",
+    "caller_search": [
+      {
+        "command": "git grep -nE '(_extract_fill_ledger_realized_pnl|extract_binding_ledger_performance)\\(' -- '*.py' ':!*test*.py'",
+        "result": "Only extract_binding_ledger_performance calls the reader. The callers in management_read_models/service.py, personas/service.py and pm12/service.py consume the projection. compute_trading_portfolio_totals copies realized_pnl and the reasons into persona_breakdown."
+      },
+      {
+        "command": "git grep -nE 'recompute|_cost_by_symbol|_cost_withheld|raw.get\\(\"realized_pnl\"\\)|pos.get\\(\"realized_pnl\"\\)' -- services/control-plane/bff/management_read_models/trading_performance.py",
+        "result": "Exit 1, no matches. The empty-position check in _extract_ledger_cash belongs to cash. PM12 per-holding fields and Agora readers are separate from account performance."
+      }
+    ]
+  },
+  "four_accounts": {
+    "basis": "Existing 2026-12-12 net values. The gross and cost splits, pool grouping and mark are synthetic. Each run uses RuntimeSummaryProjectionStore, with and without legacy data.",
+    "absolute_tolerance": 0.000001,
+    "realized_pnl": {
+      "rt-3252fa75": -588.754688,
+      "rt-3b65a843": 16455.284196,
+      "rt-ad81501b": 1905.277125,
+      "rt-persona-paper-9a93b9d77c9fb6cbafb8": -30.495
+    },
+    "open_position": "2330.TW quantity 10, unrealized 100",
+    "pool_net": {
+      "pool-a": 1316.522437,
+      "pool-b": 16424.789196
+    },
+    "total_pnl": 17841.311633
+  },
+  "changed_existing_assertions": [
+    {
+      "test": "test_four_hosted_accounts_and_their_sums_are_the_same_before_and_after",
+      "basis": "Criteria 1, 2, 4 and 5 replace #8840's missing-source compatibility. Keep every account, pool and portfolio amount for selected books, with conflicting and absent legacy data. For missing markers keep total PnL but require null splits and reasons in the breakdown."
+    },
+    {
+      "test": "test_recompute_or_a_missing_key_keeps_todays_order",
+      "basis": "Criteria 1–3 retire #8840's fallback order. The same direct 12.5, symbol net 1905.277125 and position 3.0 must all be rejected. Added flat zero-count, superseded and unknown inputs. The telemetry supersession case uses #8876's current recompute marker."
+    },
+    {
+      "test": "test_a_used_book_without_totals_gives_no_value_instead_of_the_recompute",
+      "basis": "Criteria 1 and 5 retain null and the same missing-total reason. Expanded to both totals, absent keys, invalid values, missing book and missing facts with conflicting legacy values. Existing refusal and conflict tests remain."
+    }
+  ],
+  "validation": {
+    "setup": "python3 scripts/dev/provision_python_distribution.py",
+    "reproduction": {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_trading_performance_ledger_book.py -k test_recompute_or_a_missing_key_keeps_todays_order",
+      "passed": 2,
+      "deselected": 11,
+      "skipped": 0,
+      "exit": 0
+    },
+    "before_reader_edit": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings --tb=line services/control-plane/bff/tests/test_trading_performance_ledger_book.py",
+      "passed": 30,
+      "failed": 4,
+      "skipped": 0,
+      "exit": 1,
+      "observed": "The new rejection checks exposed -588.754688 with no marker and 12.5 with recompute, no marker or an older superseded book."
+    },
+    "comparison": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py services/control-plane/bff/tests/test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons",
+      "baseline": {
+        "passed": 10,
+        "skipped": 0,
+        "exit": 0
+      },
+      "after": {
+        "passed": 8,
+        "failed": 2,
+        "skipped": 0,
+        "exit": 1
+      }
+    },
+    "wall_clock_guard": {
+      "command": ".venv-pantheon/bin/python scripts/check_test_wall_clock.py check",
+      "first_timeout_seconds": 30,
+      "retry_timeout_seconds": 180,
+      "exit": 0
+    },
+    "focused": {
+      "command": ".venv-pantheon/bin/python -m pytest -q -rs --disable-warnings services/control-plane/bff/tests/test_trading_performance_{ledger_book,account_lineage}.py services/telemetry/test_runtime_summary_{ledger_book,positions_from_ledger}.py acceptance/test_paper_ledger_published_positions.py",
+      "passed": 110,
+      "subtests_passed": 4,
+      "skipped": 0,
+      "exit": 0
+    },
+    "pm12": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rs --tb=short services/control-plane/bff/test_bff_pm12_*.py services/control-plane/bff/tests/test_*pm12_*.py services/control-plane/bff/pm12/test_*.py",
+      "passed": 206,
+      "skipped": 0,
+      "exit": 0
+    },
+    "consumer_regression": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_{portfolio_book_flat_exposure,cockpit_trading_overview,cockpit_tenant_read_model}.py",
+      "first_attempt": "Timeout at 180 seconds, exit 124. No pass credited.",
+      "retry_timeout_seconds": 420,
+      "passed": 60,
+      "failed": 2,
+      "skipped": 0,
+      "exit": 1
+    },
+    "final_refresh": {
+      "base": "d6853379e15ce0aa932c6c9f2ddc342b5d5dd2ef",
+      "source_commit": "5312d2c4bf9c8f3f48fcab768755f3d2b238b7d0",
+      "note": "Only #8940 discovery probe and evidence paths changed upstream. git diff --exit-code verified identical BFF source and test blobs against the validated commit.",
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rs services/control-plane/bff/tests/test_trading_performance_ledger_book.py",
+      "passed": 38,
+      "skipped": 0,
+      "exit": 0
+    }
+  },
+  "residual_findings": [
+    {
+      "test": "services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py::test_realized_pnl_negative_residue_is_served_as_positive_zero",
+      "line": 132,
+      "required_ci": "Test sweep shard 0",
+      "finding": "The fixture supplies -1e-9 only at summary level. The row now returns null. With the same amount in a selected book and zero costs, the row and persona breakdown both yield positive zero."
+    },
+    {
+      "test": "services/control-plane/bff/tests/test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons",
+      "line": 897,
+      "required_ci": "Test sweep shard 1",
+      "finding": "Position-only zero realized values no longer justify unrealizedPnl=1403.22. Calling _management_trading_capital_snapshot with copies of the three records gave null with ledger_book_unavailable, then 1403.22 with selected zero-net books. Total PnL stayed 1403.22."
+    }
+  ],
+  "resolution": "Both fixtures are outside the artifact contract. The coordinator must arrange fixture updates to supply published books while retaining the original assertions. Only in-memory copies were used for diagnosis. Both files are collected by the required Service suites check per scripts.ci_test_inventory.covered_files and shard_of(path, 2).",
+  "runtime_budget": "No additional I/O, recurring work, emitters, persistent writers or storage. Zero incremental records and bytes per day. Existing retention and cleanup are unchanged.",
+  "hosted_acceptance": "No hosted operations. The parent coordinator owns acceptance/probes/paper-ledger-published-positions and the first pool publish."
+}
