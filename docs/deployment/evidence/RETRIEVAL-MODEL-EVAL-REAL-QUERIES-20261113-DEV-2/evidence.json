@@ -87,5 +87,12 @@
     "2: keyword_fallback with keyword_terms is mode_unavailable (exit 2, no metrics) instead of dropping the terms",
     "3: index row must match repository evidence_item/bundle/source event, else candidate_scope_mismatch (pg regression with evi-other-version)",
     "4: reported query_log_id is the row whose context/as_of was used"
-  ]
+  ],
+  "review_round_4_fixed": {
+    "finding": "tenant_id=None legacy twin merged with current-tenant document by bare id; gateway (get_knowledge_object tenant_id=context.tenant_id) would refuse the legacy original while fallback still ranked it",
+    "fix": "_authorized_scope requires every authorized object to resolve under the gateway tenant key to the same tenant/evidence item/bundle; legacy twin, id collision or unresolvable object -> candidate_scope_mismatch before any scoring (no wider read)",
+    "regression": "test_pg_legacy_tenantless_twin_is_not_compared_with_the_current_tenant_document (isolated pgvector, default tenant, both documents indexed): no ranked rows, refusal candidate_scope_mismatch",
+    "verification": "ranx 0.3.21 + isolated pgvector: test_retrieval_eval_replay.py + test_index_one_active_row_per_page.py 48 passed, 0 skipped; test_retrieval_query_log.py not rerun here (6 skipped without DSN, 59 passed with ranx-skips only earlier)",
+    "hosted": "offline only, not counted toward hosted acceptance"
+  }
 }
