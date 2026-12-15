@@ -1291,6 +1291,14 @@ def test_only_the_exact_old_key_sets_are_accepted(keys):
     assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
 
 
+@pytest.mark.parametrize("build", [current_self_release, current_replacement])
+def test_five_field_marker_with_an_extra_key_fails(build):
+    bindings, stores, records, did = build()
+    assert run(bindings, stores)["failures"] == []
+    records[did + "#intraday-enqueued"] = {**records[did + "#intraday-enqueued"], "unexpected": 1}
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
 def test_five_field_marker_without_released_at_still_fails():
     bindings, stores, records, did = two_field_world()
     records[did + "#intraday-enqueued"].update(released_to_binding_id=bindings[0]["binding_id"], decision_origin=None)
@@ -1358,21 +1366,39 @@ def retarget(records, did, day):
     return decided
 
 
+HOSTED_SETTLEMENT_KEYS = {"binding_id", "decision_id", "decision_out", "direction", "fill", "plan",
+                          "settlement_mode", "status", "symbol"}
+
+
 def test_hosted_shape_replay_has_no_failure_and_exits_77():
-    bindings, stores, records, base = two_field_world()
+    # The base row is the three-field row of 2026-12-02, released to the still open replacement.
+    bindings, stores, records, base = released_world(replacement=True)
     source = bindings[0]
     source["effective_at"] = "2026-11-18T07:00:02Z"
-    retire_destination(bindings, "2026-12-02T10:12:43Z")
-    # The base row is the three-field row of 2026-12-02; the others are the two-field rows.
-    records[base + "#intraday-enqueued"]["released_to_binding_id"] = source["binding_id"]
+    source["retired_at"] = "2026-12-02T10:12:43Z"
+    assert set(records[base + "#intraday-enqueued"]) == OLD_KEYS
+    records[base + "#intraday-settlement"]["retired_at"] = source["retired_at"]
+    two_field = []
     for number, day in enumerate(HOSTED_DAYS):
         did = add_sample(stores, records, base, source["binding_id"], f"-{number}")
         del records[did + "#intraday-enqueued"]["released_to_binding_id"]
-        retarget(records, did, day)
-        records[index_slot_id(source["binding_id"], "2026-11-18", number)] = {"decision_id": did}
+        decided = retarget(records, did, day)
+        # Each decision sits in its own decision-day slot, as the writer indexes it.
+        del records[index_slot_id(source["binding_id"], "2026-12-01", 1)]
+        records[index_slot_id(source["binding_id"], decided[:10], 0)] = {"decision_id": did}
+        settlement = records[did + "#intraday-settlement"]
+        for key in set(settlement) - HOSTED_SETTLEMENT_KEYS:
+            del settlement[key]
+        if number:  # the hosted rows carry grading_marks on five of the six
+            settlement["grading_marks"] = {}
+        if day == "2026-11-30":
+            settlement["fill"]["price_observed_at"] = "2026-12-01T07:37:54+08:00"
         assert set(records[did + "#intraday-enqueued"]) == TWO_KEYS
-    del records[index_slot_id(source["binding_id"], "2026-12-01", 1)]  # helper slot for the cloned row
+        two_field.append(did)
     report = run(bindings, stores)
     assert report["failures"] == []
     assert report["exit_code"] == 77
-    assert len(report["waiting"]) + len(report["legacy"]) == len(HOSTED_DAYS) + 1
+    # The two-field rows can only be released to the source; the pause history leaves them unproven.
+    assert sorted(report["waiting"]) == sorted(["release_time_missing:" + base]
+                                               + ["release_pause_unproven:" + did for did in two_field])
+    assert report["legacy"] == []

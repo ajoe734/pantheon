@@ -143,6 +143,8 @@ def _destination_at(source, by_id, terminal, released, settled, marker, pending)
     elif RETIREMENT_CONTEXT_KEYS & set(settled):
         raise ValueError("unexpected replacement")
     if marker is not None:
+        if set(marker) not in (*OLD_MARKER_SHAPES, CURRENT_MARKER_KEYS):
+            raise ValueError("unknown marker shape")
         if _marker_destination(marker, bid) != dest_id or marker.get("decision_id") != pending["decision_id"]:
             raise ValueError("inconsistent release identity")
         # Writers store every key, null included. Only the whole old shape omits the origin.
@@ -229,8 +231,8 @@ def _is_legacy_pre_r2_superseded(binding, by_id, did, pending, settled, marker, 
 # earlier than that source commit cannot have come from the current writer.
 R2_RELEASE_CLOCK_START = parse_ts("2026-12-02T23:11:46Z")
 # The producer on dev has written three marker shapes. Only these exact key sets
-# are old shapes (list them: git log --format='%h %s' -S'released_to_binding_id'
-# -S'released_at' -S'decision_origin' -- services/execution/lean_runtime/paper_signal_producer.py):
+# are old shapes (list them: git log --first-parent -p -G '"(enqueued|released_to_binding_id|released_at|decision_origin)":' 2ae9cb32e3
+# -- services/execution/lean_runtime/paper_signal_producer.py; it lists 455f776534, 1a245a5ab6, 900169d0ff):
 #   two fields   decision_id enqueued                         from 455f776534, ended by 1a245a5ab6
 #   three fields + released_to_binding_id                     from 1a245a5ab6 (#8124), ended by 900169d0ff
 #   five fields  + released_at and decision_origin            from 900169d0ff (current writer)
@@ -238,6 +240,7 @@ R2_RELEASE_CLOCK_START = parse_ts("2026-12-02T23:11:46Z")
 # two-field marker releases to its own source and never to a replacement.
 TWO_FIELD_MARKER_KEYS = {"decision_id", "enqueued"}
 PRE_R2_MARKER_KEYS = {"decision_id", "enqueued", "released_to_binding_id"}
+CURRENT_MARKER_KEYS = PRE_R2_MARKER_KEYS | {"released_at", "decision_origin"}
 OLD_MARKER_SHAPES = (TWO_FIELD_MARKER_KEYS, PRE_R2_MARKER_KEYS)
 
 
