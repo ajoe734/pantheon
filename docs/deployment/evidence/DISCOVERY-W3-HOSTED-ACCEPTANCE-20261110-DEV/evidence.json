@@ -5,7 +5,7 @@
  "owner": "Claude2",
  "reviewer": "Codex",
  "start_base": "3c3b4ba5b0",
- "handoff_base": "a130a996d9",
+ "handoff_base": "b0a29cd804",
  "scope": "source evidence only; no hosted operation, no natural event; the original W3 acceptance is untouched",
  "reconnect_points": {
   "compiler_write": "services/source_ingestion/hypothesis_compiler.py (needs_data_demand, attribute_market)",
@@ -78,5 +78,11 @@
    "services/research/test_research_demand_case_file_search.py"
   ],
   "result": "all passed in bounded batches (221, 174, 43, 9 passed)"
+ },
+ "review_round_3_fixes": {
+  "declared_vs_mentioned": "attribute_market: a source-declared market with any different market word in the universe (TW source + 'USA equities' / 'us stocks') is market_conflict; reason only, never in summary counts or open_demand",
+  "us_right_boundary": "the 'us ' look-ahead now requires a full-word right boundary, so 'us_equity_prices' is no market claim (universe_unrecognized) while US_EQUITY, 'us stocks' remain valid",
+  "tests": "test_conflicting_or_dataset_named_universe_keeps_only_reason_through_worker_to_post (worker -> summary -> HttpPoolCyclePorts POST)",
+  "result": "129 + 163 + 178 passed in bounded batches (compiler/wiring; summary/worker; persona/bff/card_production)"
  }
 }

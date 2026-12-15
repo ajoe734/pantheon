@@ -63,7 +63,7 @@ def _universe_patterns(boundary: str) -> dict[str, "re.Pattern[str]"]:
         "US": re.compile(
             left + r"(?:us_equity|nasdaq|nyse|united states|american)" + right
             + r"|" + left + r"(?-i:US|U\.S\.)" + right
-            + r"|" + left + r"us(?=[ _-](?:stocks?|equity|equities|shares|listed|market))"
+            + r"|" + left + r"us(?=[ _-](?:stocks?|equity|equities|shares|listed|market)" + right + r")"
             + r"|美股|美國|^us$", re.I),
         "CRYPTO": re.compile(
             left + r"(?:crypto_spot|crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)" + right
@@ -103,7 +103,8 @@ def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[
     if len(mentioned) > 1 or indirect or (mentioned and _UNIVERSE_EXCLUSION_RE.search(universe)):
         return "", "market_ambiguous"
     if declared:
-        return (declared, "") if not named or declared in named else ("", "market_conflict")
+        # A market word that disagrees with the declared source market is a conflict (reason only).
+        return (declared, "") if not (mentioned - {declared}) else ("", "market_conflict")
     if named:
         return named.pop(), ""
     return "", "universe_unrecognized" if universe else "market_not_declared"
