@@ -68,7 +68,7 @@
     },
     {
       "file": "services/telemetry/test_pool_risk_snapshot.py",
-      "change": "test_risk_budget_factor_changes_nothing_that_sizes_or_allocates now skips two named display-only readers (bff/strategies/paper_results.py and routes/detail.py); every other reader outside telemetry still fails the test",
+      "change": "narrowed 2026-12-15 per operator: the two exact paths bff/strategies/paper_results.py and routes/detail.py are excused ONLY for the name pool_risk_snapshots. In those two files risk_budget_factor_inputs, _pool_risk_snapshot_rows and risk_budget_factor still fail; every other file is checked as before. Proof test: test_snapshot_guard_excuses_only_pool_risk_snapshots_in_two_exact_paths (both paths fail on each of the three names; a third file, a sibling path and a .bak path fail on pool_risk_snapshots).",
       "why": "CI Service suites (runtime) failed on the new read-only equity projection. The guard protects sizing and allocation consumers; the paper-results route only projects published rows for display. Allow-list is exact paths, not a pattern."
     }
   ],
