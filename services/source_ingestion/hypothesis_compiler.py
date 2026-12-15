@@ -18,6 +18,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 
 import jsonschema
 from contextlib import contextmanager
@@ -52,49 +53,49 @@ DATA_NEEDS_TABLE = "needs_data_demand"
 DATA_NEEDS_RETENTION_SECONDS = 30 * 86400
 DATA_NEEDS_ROW_CAP = 50_000
 MARKETS = ("CRYPTO", "TW", "US")
-# Market names a card may declare in its own ``universe``. Two readings of the same text:
-# ``_UNIVERSE_MENTIONS`` (any ASCII alnum boundary, ``_`` included as a separator) finds every market
-# word so that mixed or conflicting universes are never attributed; ``_UNIVERSE_CLAIMS`` also treats
-# ``_`` as part of the word, so a dataset name such as ``tw_tdcc_holders`` is never a market claim.
-def _universe_patterns(boundary: str) -> dict[str, "re.Pattern[str]"]:
-    left, right = rf"(?<![A-Za-z0-9{boundary}])", rf"(?![A-Za-z0-9{boundary}])"
-    return {
-        "TW": re.compile(left + r"(?:taiwan|twse|tpex|taiex|tw)" + right + r"|台股|臺股|台灣|臺灣", re.I),
-        "US": re.compile(
-            left + r"(?:us_equity|nasdaq|nyse|united states|american)" + right
-            + r"|" + left + r"(?-i:US|U\.S\.)" + right
-            + r"|" + left + r"us(?=[ _-](?:stocks?|equity|equities|shares|listed|market)" + right + r")"
-            + r"|美股|美國|^us$", re.I),
-        "CRYPTO": re.compile(
-            left + r"(?:crypto_spot|crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)" + right
-            + r"|加密貨幣|加密幣", re.I),
-    }
 
-
-_UNIVERSE_CLAIMS = _universe_patterns("_")
-_UNIVERSE_MENTIONS = _universe_patterns("")
+# Mentions can veto a declaration, even inside a joined identifier. A positive
+# claim must instead match a whole market phrase, never a substring of prose.
 _L = r"(?<![A-Za-z0-9])"
 _R = r"(?![A-Za-z0-9])"
-# These aliases can contradict a market without being enough to establish one.
-_US_MENTION_RE = re.compile(_L + r"(?:usa|u\.s\.a|america|us|s&p(?:500)?|sp_?500)" + _R, re.I)
+_MARKET_NAMES = {
+    "TW": (r"taiwan|twse|tpex|taiex|tw", r"[台臺]股|[台臺]灣"),
+    "US": (r"us_equity|nasdaq|nyse|united states|american|us|u\.s\.", r"美股|美國"),
+    "CRYPTO": (r"crypto_spot|crypto|cryptocurrenc(?:y|ies)|bitcoin|btc", r"加密貨幣|加密幣"),
+}
+_UNIVERSE_MENTIONS = {
+    market: re.compile(rf"{_L}(?:{latin}){_R}|{cjk}", re.I)
+    for market, (latin, cjk) in _MARKET_NAMES.items()
+}
+# Index aliases can contradict a source even when the number abuts the name.
+_US_MENTION_RE = re.compile(
+    _L + r"(?:usa|u\.s\.a|america|s&p|djia|ndx|(?:nasdaq|s&p|sp|russell|djia|ndx)[ _-]?\d+)" + _R, re.I)
 _UNIVERSE_EXCLUSION_RE = re.compile(
-    _L + r"(?:exclude[ds]?|excluding|except|non|ex|not|without)" + _R
-    + r"|以外|除外|排除|不含|不包含|(?<![A-Za-z])非", re.I)
-# A market named beside another one's exposure or revenue does not say what is traded.
+    _L + r"(?:exclude[ds]?|excluding|exclusion|except|non|ex|no|not|without|outside|neither|nor|omit(?:ted|ting)?)"
+    + _R + r"|以外|除外|排除|不(?:含|包[含括]|納入|適用)|未包含|剔除|非", re.I)
+# Indirect exposure and unsupported exchanges cannot establish a single mandate.
 _UNIVERSE_INDIRECT_RE = re.compile(
     _L + r"(?:exposure|exposed|revenue|sales to|linked to|related to|tied to|china|chinese|hong kong|japan|japanese"
-    r"|korea|korean|europe|european|global|asia)" + _R + r"|曝險|營收|中國|陸股|港股|日股|韓股", re.I)
+    r"|korea|korean|europe|european|global|asia|hk|hkex|sehk|sse|szse|sgx|tse|jpx|krx|lse|asx|tsx|euronext"
+    r"|(?:hsi|hang seng|nikkei|topix|ftse|dax|csi|kospi)\d*)" + _R
+    + r"|曝險|營收|中國|陸股|香港|港股|港交所|日股|韓股|A股", re.I)
+_UNRESOLVED_SCOPE_RE = re.compile(
+    r"\b(?:and|or|versus|vs|alongside|listed|constituents|exchange)\b|[/+&,;與和或、]|上市|成分股", re.I)
 
-
-# Mask joined identifiers anywhere in prose before looking for positive claims.
-# Underscores alone are already covered by the stricter claim boundaries.
-_JOINED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9_]+(?:[.-]+[A-Za-z0-9_]+)+")
-_MARKET_TERM_RE = re.compile(r"U\.S|[A-Za-z]+-(?:listed|stocks?|equity|equities|shares|market)", re.I)
-
-
-def _mask_identifier(match: re.Match[str]) -> str:
-    token = match.group()
-    return token if _MARKET_TERM_RE.fullmatch(token) else "#"
+# Only explicit market labels or a separate "for <market>" clause can
+# introduce a claim. In particular, dataset: TW-listed is still a dataset.
+_CLAIM_PREFIX = r"(?:(?:universe|market)\s*[:=]\s*|[A-Za-z0-9_.-]+\s+for\s+|all\s+(?:governed\s+)?)?"
+_CLAIM_SUFFIX = (
+    r"(?:[- ]listed)?(?: (?:small|mid|large)[ -]caps?)?"
+    r"(?: (?:[A-Za-z]+ )?supply[ -]chain| (?:technology|semiconductor|financial|energy))?"
+    r"(?: (?:stocks?|equity|equities|shares|market|constituents|index))?"
+    r"(?:, (?:[A-Za-z]+ )?supply[ -]chain)?"
+    r"|(?:上市|上櫃|股票|電子類|加權指數|半導體|市場)"
+)
+_UNIVERSE_CLAIMS = {
+    market: re.compile(rf"{_CLAIM_PREFIX}(?:{latin}|{cjk})(?:{_CLAIM_SUFFIX})", re.I)
+    for market, (latin, cjk) in _MARKET_NAMES.items()
+}
 
 
 def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[str, Any]] = None) -> tuple[str, str]:
@@ -105,23 +106,25 @@ def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[
     declared = str((source_metadata or {}).get("market") or "").strip().upper()
     if declared and declared not in MARKETS:
         return "", "source_market_unrecognized"
-    universe = str(card.get("universe") or "").strip()
-    # Check the original text first. Masking US-only, non-TW or TW-US here
-    # would let a conflicting source declaration silently win.
+    universe = unicodedata.normalize("NFKC", str(card.get("universe") or ""))
+    universe = " ".join(universe.split())
+    # Check the entire text for contradictions before accepting either source.
     mentioned = {market for market, pattern in _UNIVERSE_MENTIONS.items() if pattern.search(universe)}
     if _US_MENTION_RE.search(universe):
         mentioned.add("US")
-    indirect = (mentioned or declared) and _UNIVERSE_INDIRECT_RE.search(universe)
-    if len(mentioned) > 1 or indirect or (mentioned and _UNIVERSE_EXCLUSION_RE.search(universe)):
+    if not (mentioned or declared):
+        return "", "universe_unrecognized" if universe else "market_not_declared"
+    if len(mentioned) > 1 or _UNIVERSE_INDIRECT_RE.search(universe) or _UNIVERSE_EXCLUSION_RE.search(universe):
         return "", "market_ambiguous"
-    if declared:
-        # A market word that disagrees with the declared source market is a conflict (reason only).
-        return (declared, "") if not (mentioned - {declared}) else ("", "market_conflict")
-    claims = _JOINED_TOKEN_RE.sub(_mask_identifier, universe)
-    for market in mentioned:
-        if _UNIVERSE_CLAIMS[market].search(claims):
-            return market, ""
-    return "", "universe_unrecognized" if universe else "market_not_declared"
+    if declared and mentioned - {declared}:
+        return "", "market_conflict"
+    market = declared or next(iter(mentioned))
+    if _UNIVERSE_CLAIMS[market].fullmatch(universe):
+        return market, ""
+    # A second, unknown venue must not inherit the first venue's market.
+    if declared and _UNRESOLVED_SCOPE_RE.search(universe):
+        return "", "market_ambiguous"
+    return (declared, "") if declared else ("", "universe_unrecognized")
 
 
 _PROPOSAL_KEYS = {"outcome", "reason", "dataset", "strategy_logic", "parameters", "mutation_surface"}
