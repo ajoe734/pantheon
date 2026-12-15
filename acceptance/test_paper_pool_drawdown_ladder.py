@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from services.telemetry import pool_risk_snapshot
+
 PATH = Path(__file__).parent / "probes" / "paper-pool-drawdown-ladder"
 loader = importlib.machinery.SourceFileLoader("paper_pool_drawdown_ladder_probe", str(PATH))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -69,6 +71,97 @@ def run(summaries, policies):
                                            {"resolved": False, "reason_code": "risk_policy_profile_mapping_unapproved",
                                             "reason": "free text", "policy": {"x": 1}}))
     return code, report
+
+
+def placeholder(day):
+    return {**row(as_of=day, limit=None, dd=None, state=None),
+            "equity": None, "equity_basis": "owner_valuation_missing"}
+
+
+def test_one_pending_day_counts_once_and_older_placeholders_do_not_count():
+    pool = "pool-persona-paper-a"
+    pending = placeholder("2026-12-07")
+    rows = [pending, placeholder("2026-12-03"), row(), pending, row(as_of="2026-12-02", limit=None)]
+    code, report = run([_summary(pool, rows)], {pool: policy()})
+    assert (code, report["pools"], report["failed"]) == (0, 1, {})
+    assert report["pending_valuation"] == {pool: "2026-12-07"}
+
+
+def test_two_pending_days_are_overdue():
+    pool = "pool-persona-paper-a"
+    rows = [placeholder("2026-12-08"), row(), placeholder("2026-12-07")]
+    code, report = run([_summary(pool, rows)], {pool: policy()})
+    assert (code, report["failed"]) == (1, {pool: "snapshot_valuation_overdue"})
+
+
+def test_only_placeholders_have_no_snapshot_to_judge():
+    assert probe.snapshot_failure(policy(), [placeholder("2026-12-07"), placeholder("2026-12-08")]) == "no_snapshot_row"
+
+
+@pytest.mark.parametrize("fields", [
+    {"equity": None, "equity_basis": "owner_valuation"},
+    {"equity": 100, "equity_basis": "owner_valuation_missing"},
+    {"equity_basis": "owner_valuation_missing"},
+])
+def test_only_explicit_null_equity_with_missing_valuation_basis_is_skipped(fields):
+    newest = {**row(as_of="2026-12-07", limit=None), **fields}
+    assert probe.snapshot_failure(policy(), [row(), newest]) == "snapshot_drawdown_limit_not_policy_risk_off"
+
+
+@pytest.mark.parametrize("limit", [None, 0.08])
+def test_pending_day_does_not_hide_bad_limit_even_with_unavailable_policy_ref(limit):
+    pool = "pool-persona-paper-a"
+    bad = {**row(as_of="2026-12-07", limit=limit), "equity": 100, "equity_basis": "owner_valuation",
+           "policy_ref": {"unavailable_reason": "risk_policy_facts_missing"}}
+    code, report = run([_summary(pool, [bad, placeholder("2026-12-08"), row()])], {pool: policy()})
+    assert (code, report["failed"]) == (1, {pool: "snapshot_drawdown_limit_not_policy_risk_off"})
+    assert report["pending_valuation"] == {pool: "2026-12-08"}
+
+
+def test_pending_day_cannot_print_arbitrary_as_of_text():
+    pool = "pool-persona-paper-a"
+    code, report = run([_summary(pool, [row(), placeholder("2026-12-07/private")])], {pool: policy()})
+    assert code == 1 and "private" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("holding", [True, False], ids=["holding", "flat"])
+def test_post_close_heartbeat_then_official_valuation(holding):
+    pool = "pool-persona-paper-agora"
+    positions = [{"symbol": "2330.TW", "quantity": 1}] if holding else []
+    current = {"capital_pool_id": pool, "deployment_stage": "paper", "positions": positions,
+               "position_count": len(positions), "ledger_fill_count": len(positions),
+               "quarter_equity_observations": []}
+
+    def value(day):
+        at = f"{day}T00:00:00Z"
+        observation = {"status": "known", "as_of": at, "initial_cash": 10000, "equity": 10000,
+                       "cash": 9000 if holding else 10000,
+                       "mark_refs": [{"symbol": "2330.TW", "as_of": at}] if holding else []}
+        current["quarter_equity_observations"].append(observation)
+        pool_risk_snapshot.apply_event(
+            current, {"event_type": "pnl_snapshot", "created_at": f"{day}T06:49:41Z"},
+            observation=observation, metadata={
+                "position_facts": [{"symbol": "2330.TW", "notional": 1000}] if holding else [],
+                "risk_policy_facts": {"risk_policy_id": "rp", "risk_policy_version": "1",
+                                      "risk_policy_digest": "d" * 64, "gross_limit": 2.0,
+                                      "drawdown_warn": 0.05, "drawdown_risk_off": 0.10}})
+
+    value("2026-12-14")
+    pool_risk_snapshot.apply_event(current, {"event_type": "heartbeat", "created_at": "2026-12-15T05:31:00Z"},
+                                   observation=None, metadata={})
+    summary = pool_risk_snapshot.served_view(current)
+    latest = summary["pool_risk_snapshots"][-1]
+    assert latest["as_of"] == "2026-12-15"
+    assert latest["equity_basis"] == ("owner_valuation_missing" if holding else "flat_never_filled_initial_cash")
+    code, report = run([summary], {pool: policy()})
+    assert (code, report["pools"]) == (0, 1)
+    assert report["pending_valuation"] == ({pool: "2026-12-15"} if holding else {})
+
+    value("2026-12-15")
+    summary = pool_risk_snapshot.served_view(current)
+    assert summary["pool_risk_snapshots"][-1]["equity_basis"] == "owner_valuation"
+    code, report = run([summary], {pool: policy()})
+    assert (code, report["pools"], report["pending_valuation"]) == (0, 1, {})
 
 
 def test_run_passes_when_every_trading_pool_conforms_and_ignores_other_pools():
