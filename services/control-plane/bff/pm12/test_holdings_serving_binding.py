@@ -54,6 +54,60 @@ def _make_read_store(
     return SimpleNamespace(**attrs)
 
 
+def _publish_book(
+    store: RuntimeSummaryProjectionStore,
+    scope: Dict[str, Any],
+    *,
+    row: Dict[str, Any],
+    cash: float,
+    binding_id: str,
+) -> Dict[str, Any]:
+    """Publish the runtime ledger book the way the paper runtime does: the only source of positions."""
+    return store.project_event(
+        {
+            **scope,
+            "event_id": f"evt-{scope['runtime_id']}-book-1",
+            "event_type": "runtime_state_snapshot",
+            "created_at": "2026-11-20T06:00:01Z",
+            "metrics": {"state_snapshot": 1},
+            "metadata": {
+                "account_facts": {
+                    "initial_cash": 100000.0,
+                    "cash": cash,
+                    "fill_count": 1,
+                    "ledger_revision": 1,
+                    "realized_pnl": 0.0,
+                    "total_costs": row["costs"],
+                    "positions": [row],
+                    "binding_lineage": [binding_id],
+                    "turnover_by_session": {},
+                    "unavailable_reason": None,
+                }
+            },
+        }
+    )
+
+
+def _book_row(*, symbol: str, instrument_id: str, kind: str, quantity: float, price: float,
+              costs: float, multiplier: float = 1.0, contract_month: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "instrument_id": instrument_id,
+        "symbol": symbol,
+        "normalised_underlying": symbol.split(".")[0],
+        "kind": kind,
+        "contract": None,
+        "contract_month": contract_month,
+        "multiplier": multiplier,
+        "quantity": quantity,
+        "average_entry_price": price,
+        "costs": costs,
+        "realized_pnl": 0.0,
+        "status": "open",
+        "opened_session": "2026-11-19",
+        "last_fill_session": "2026-11-19",
+    }
+
+
 def _project_equity_position(
     store: RuntimeSummaryProjectionStore,
     *,
@@ -95,7 +149,7 @@ def _project_equity_position(
             },
         }
     )
-    return store.project_event(
+    store.project_event(
         {
             **scope,
             "event_id": f"evt-{runtime_id}-pnl-1",
@@ -119,6 +173,14 @@ def _project_equity_position(
                 ]
             },
         }
+    )
+    return _publish_book(
+        store,
+        scope,
+        row=_book_row(symbol=symbol, instrument_id=instrument_id, kind="cash_share",
+                      quantity=quantity, price=fill_price, costs=fee),
+        cash=100000.0 - quantity * fill_price - fee,
+        binding_id=binding_id,
     )
 
 
@@ -343,7 +405,7 @@ def test_multi_persona_distinct_runtimes_project_one_row_per_serving_binding() -
             },
         }
     )
-    summary_b = projection_store.project_event(
+    projection_store.project_event(
         {
             **scope_b,
             "event_id": "evt-b-pnl-1",
@@ -367,6 +429,14 @@ def test_multi_persona_distinct_runtimes_project_one_row_per_serving_binding() -
                 ]
             },
         }
+    )
+    summary_b = _publish_book(
+        projection_store,
+        scope_b,
+        row=_book_row(symbol="0050.TWSE", instrument_id=future_id, kind="stock_future", quantity=2.0,
+                      price=97.1, costs=19.884, multiplier=1000.0, contract_month="202611"),
+        cash=99980.116,
+        binding_id="rb-b-active",
     )
 
     bindings_list = [
