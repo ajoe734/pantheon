@@ -1,0 +1,61 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-4",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "base_sha": "7d28c554c789f58a5c3ae0c5f5a6697f80d3c837",
+  "tested_source_sha": "15fd14030484f2fcb2a1cbc81462d97a59576302",
+  "source_blobs": {
+    "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
+    "scripts/acceptance/evolution-research-owner-readback": "f5f08034957a32f35624de9f6232b6cb8214219a",
+    "scripts/test_evolution_research_owner_readback.py": "7a6e3c6b93d7fb0d28a35695d50a232c5d02a8de"
+  },
+  "reused_unchanged_blobs": {
+    "scripts/verify_evolution_owner_recount.py": "6b6776da001e200bdd6a1d73f709ea0c46c2de85",
+    "scripts/verify_research_alpha_owner_reads.py": "5601a689e425dfec4c4ebd37216086d19cd2cc93",
+    "scripts/dev_acceptance_stage.py": "a24632c2a2a5cdcb2441567feba9307e2e9f32da",
+    ".github/workflows/persona-day-acceptance.yml": "3113c7ebd823fb926609259898f51270f1835691"
+  },
+  "scope": "Development only, isolated loopback data. No hosted read, login, deployment, workflow run, approval or change to the parent task or its candidate.",
+  "entry": "dev_acceptance_stage.py state discovers scripts/acceptance/evolution-research-owner-readback through DEFAULT_PROBE_DIRS and acceptance/state_probes.json; release mode does not run it. It calls #8912 verify_http and #8918 verify_snapshot and adds no data judgement of its own.",
+  "items": {
+    "AC1": "research task and run part of verify_snapshot",
+    "AC2": "alpha part of verify_snapshot",
+    "AC3": "journal codes of verify_http",
+    "AC4": "qualification codes of verify_http; draft-after-reload stays with the operator",
+    "AC6": "forbidden program link result of verify_http"
+  },
+  "visible_sources": {
+    "basis": "Repository source only (deploy/caddy/dev.Caddyfile.tmpl, persona-day-acceptance.yml); not probed live.",
+    "viewer": "The public host proxies only the BFF. BFF projections are never used as owner data.",
+    "owners": "Evolution, Postmortems and Research owner GETs are not published by the edge proxy. The state job sets only the viewer variables. No container environment or secret is read and no credential is created."
+  },
+  "expected_hosted_result_today": "AC1, AC2, AC3, AC4 and AC6 report missing and the probe exits 1, so the state verdict counts it failed until an authorized owner source is supplied.",
+  "needed_from_operator": [
+    "Evolution and Postmortems owner read URL, and token if the owner requires one: EVOLUTION_RECOUNT_OWNER_URL/_TOKEN, EVOLUTION_RECOUNT_POSTMORTEMS_URL/_TOKEN.",
+    "RESEARCH_ALPHA_OWNER_EXPORT: owner tasks, runs, entries (and personas when lineage needs them) in the DEV-3 capture contract, with live tenant and record ids, captured within 300 s of the run.",
+    "The workflow passes none of these variables today; supplying them there is a separate change."
+  ],
+  "validations": [
+    {
+      "command": "pytest -q scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
+      "at": "9eb34077894a791b848711a377111a4bb9d74c89",
+      "exit": 0,
+      "passed": 368
+    },
+    {
+      "command": "pytest -q scripts/test_evolution_research_owner_readback.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py",
+      "at": "after merging base_sha",
+      "exit": 0,
+      "passed": 170
+    }
+  ],
+  "runtime_budget": {
+    "schedule": "Existing persona-day-acceptance.yml state-probes job (weekdays); no new schedule.",
+    "per_run": "One viewer login, at most 1000 GETs, 25 pages per paginated source, 8 MiB per response, 240 s.",
+    "output": "One JSON line under 2000 characters inside the state verdict artifact.",
+    "daily_growth": "Under 2 KB per scheduled run.",
+    "retention_and_cleanup": "Existing 30 day artifact retention; the probe writes no file or database."
+  },
+  "rejoin": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 keeps hosted evidence. After release, read this probe's row in the state verdict, check servedPair and probeRevision, and each item's status and counts. Experiments row opening, alpha card tracing, draft reload, isolated stimulus, human approval and the real research terminal run remain with the operator."
+}
