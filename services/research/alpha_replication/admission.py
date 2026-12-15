@@ -262,7 +262,7 @@ def card_fundamental_coverage_reason(
     *,
     dataset: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Formatted ``needs_data:...`` reason when any fundamental input lacks full pre-IS boundary coverage."""
+    """Formatted ``needs_data:...`` reason when any fundamental input lacks pre-IS coverage of every filer."""
     from services.research import template_demand_search as tds
 
     return tds.format_fundamental_coverage_reason(
