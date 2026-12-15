@@ -22,7 +22,7 @@
 
 ### 修改與核對檔案
 
-- `services/control-plane/bff/agora/widget_registry.py`（`plugin_pin_errors`，`:590-624`）
+- `services/control-plane/bff/agora/widget_registry.py`（`plugin_pin_errors`，`:590-622`）
 - `services/control-plane/bff/agora/widget_runtime_status.py`（頂層比對，`:1180-1198`）
 - `services/control-plane/bff/agora/trading_room/routes/common.py`（`plugin_pin_errors` 的另一個呼叫者，`:1038`）
 - `services/control-plane/bff/agora/test_widget_runtime_status.py`
@@ -37,7 +37,7 @@ Registry v4 的 candidate-funnel-bars 頂層是 1.1.0，`approved_versions` 有 
 
 ### 已完成與仍缺內容
 
-兩套判斷仍並存。`test_widget_runtime_status.py:144-170` 的 registry resolver 是只有頂層 descriptor 的假資料，沒有任何測試用真實 v4 驗證已核准的舊版本。
+兩套判斷仍並存。`test_widget_runtime_status.py:145-170` 的 registry resolver 是只有頂層 descriptor 的假資料，沒有任何測試用真實 v4 驗證已核准的舊版本。
 
 本項完成後，已核准的版本不再因版本解析被擋，但 1.0.0／1.1.0 仍不會得到 `allow`：runtime status 接著要求 release record 的 `artifact_digest` 等於 pin 的 digest（`widget_runtime_status.py:1225-1231`）。release record 的 digest 是整張 artifact graph 的 canonical manifest digest，且不得等於 source digest（`widget_runtime_records.py:242-252`）；Registry v4 descriptor 放的是前端 source digest。這個 digest 語意由 F01 步驟 1 決定，不在本項。
 
@@ -100,7 +100,7 @@ Registry v4 的 candidate-funnel-bars 頂層是 1.1.0，`approved_versions` 有 
 
 - AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207（已封存 done）：`_reindex_asset` 的來源任務。
 - AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208（已封存 done）：正規化儲存。
-- AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212（已封存 done，#8884）：審查時發現本項，evidence 的 `residual_findings` 要求把它掛到 RC4；登記簿沒有記載。
+- AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212（已封存 done，#8884）：它的 evidence `residual_findings` 記下本項並要求掛到 RC4。
 
 ### 修改與核對檔案
 
@@ -109,14 +109,15 @@ Registry v4 的 candidate-funnel-bars 頂層是 1.1.0，`approved_versions` 有 
 - `services/control-plane/bff/agora/trading_room/library_budgets.py`
 - `services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py`
 - `docs/operations/storage-manifest.json`（Library 項目，`:7967`）
+- `docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json`（`writer_budget_sql` 的 `search_row_changes_per_mutation`，`:22`）
 
 ### 缺口與影響
 
 `_reindex_asset`（`library_service.py:768-789`）每次被呼叫都重寫該 asset 的 private 列，並對該 asset 的每一筆 release 各做一次 put 或 delete。呼叫點：`create_asset`（`:949`）、`update_asset`（`:1003`）、`delete_asset`（`:1046`）、`publish_release`（`:1208`）、deprecate／unlist／revoke 共用的 `_lifecycle`（`:1369`）、`put_grant`（`:1433`）、`revoke_grant`（`:1462`）、`import_package`（`:1789`）、`_save_copied_draft`（`:2071`）。
 
-凍結的預算是每個 admitted 操作最多 8 列、16 KiB（`SD_FREEZE_LIBRARY_PERSISTENCE.md:760`）。每個 asset 最多 20 個 revision（`library_budgets.py` 的 `LIBRARY_MAX_REVISIONS_PER_ASSET`），#8884 的 evidence 量到一次 PATCH 改 20 列、36,483 bytes，並推得每次操作最多 20 列（1 列 private 加最多 19 列 release；`docs/deployment/evidence/AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212/evidence.json:136-142`、`:167`、`:194-196`）。程式裡沒有「每次操作 8 列」的常數或檢查，這個上限只寫在 freeze 與 program verifier（`scripts/verify_agora_viz_v22_hosted_acceptance.py:74`）。
+凍結的預算是每個 admitted 操作最多 8 列、16 KiB（`SD_FREEZE_LIBRARY_PERSISTENCE.md:760`）。每個 asset 最多 20 個 revision（`library_budgets.py` 的 `LIBRARY_MAX_REVISIONS_PER_ASSET`），#8884 的 evidence 量到一次 PATCH 改 20 列、36,483 bytes，並推得每次操作最多 20 列（1 列 private 加最多 19 列 release；`docs/deployment/evidence/AGORA-VIZ-R2-LIB-SEARCH-RESTORE-BE-20261212/evidence.json:136-142`、`:167`、`:194-196`）。程式裡沒有「每次操作 8 列」的常數或檢查，這個上限只寫在 freeze、storage manifest（`docs/operations/storage-manifest.json:7972`）與 program verifier（`scripts/verify_agora_viz_v22_hosted_acceptance.py:74`）。
 
-program 驗收量的是 hosted 上單一 asset 的搜尋列數最大值（`docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json:22`）。hosted 上任何一個 asset 超過 8 列，resource_operation 區就會失敗，除非 evidence 帶有 `evidence_ref` 的 `ceiling_override`（verifier `:549-563`）。
+program 驗收量的是 hosted 上單一 asset 的搜尋列數最大值（`docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json:22`）。hosted 上任何一個 asset 超過 8 列，resource_operation 區就會失敗，除非 evidence 帶有 `evidence_ref` 的 `ceiling_override`（verifier `:549-563`）。在現行的全量重寫下，這個數字等於一次操作改寫的列數；本項改成差異寫入之後兩者不再相等，搜尋列超過 8 列的 asset 仍會讓這個檢查失敗。所以本項要在同一個變更裡，與 live 任務的 owner 一起把 fixture 的量法改成量單次操作。
 
 ### 已完成與仍缺內容
 
@@ -522,25 +523,25 @@ digest 有兩種，現在共用同一個欄位名：
 
 program 驗收還沒有通過。live 任務的驗收條件是 `verify_agora_viz_v22_hosted_acceptance.py` 對實際服務的那一對 FE／BFF exit 0 且 `overall_status=accepted`。證據由 `agora-viz-v23-hosted-proof.yml`（手動 `workflow_dispatch`）執行 `run_agora_viz_v23_hosted_proof.py` 產生，runner 自己呼叫 verifier。
 
-runner 在登入之前先比對 plugin fixture 與 Registry 身分；不符就把失敗記入 `problems`，而登入與之後所有的檢查只在 `problems` 為空時執行（`run_agora_viz_v23_hosted_proof.py:1297-1308`）。現在 1.1.0 釘的是 source digest、正式整圖是另一個 digest，所以 runner 在登入前就停，與 Plugin 無關的 Library 旅程也不會執行。
+runner 在登入之前先檢查 plugin fixture：fixture 與 Registry 釘的 digest 必須等於前端 build manifest 的整圖 digest（`run_agora_viz_v23_hosted_proof.py:306-367`）。不符就記入 `problems`，而登入與之後所有的檢查只在 `problems` 為空時執行（`:1296-1305`）。現在 1.1.0 釘的是 source digest、整圖是另一個 digest，所以 runner 在登入前就停，與 Plugin 無關的 Library 旅程也不會執行。
 
-前端的 `e2e/agora-shell-hosted.spec.ts` 不是 program 驗收的機制。它的 hosted 分支（`:1438-1445`）要把前端 base URL 設成外部環境並提供短效 token 才會跑（`:20-39`），execute-plans 沒有任何 workflow 執行這個檔案，Pantheon 的 runner 也不呼叫它。前端最近的 evidence 記 hosted WP8 library run 0、skipped 1、accepted false（`execute-plans:docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json:65-68`）。
+前端的 `execute-plans:e2e/agora-shell-hosted.spec.ts` 不是 program 驗收的機制。它的 hosted 分支（`:1438-1445`）要把前端 base URL 設成外部環境並提供短效 token 才會跑（`:20-39`），execute-plans 沒有任何 workflow 執行這個檔案，Pantheon 的 runner 也不呼叫它。前端最近的 evidence 記 hosted WP8 library run 0、skipped 1、accepted false（`execute-plans:docs/deployment/evidence/AGORA-VIZ-R2-BROWSER-VERDICTS-FE-20261212/evidence.json:65-68`）。
 
 ### 已完成與仍缺內容
 
-runner、verifier、fixtures 與 workflow 都已合併；Root 49156094829（FE `ec0eef45c`、BFF `36c0597d1`）已包含 #8891 與 #8901。還缺的是 Plugin 的正式身分（F01 與後繼 Registry），以及之後的一次完整執行。accepted 為 0。
+runner、verifier、fixtures 與 workflow 都已合併。live 任務的 `next` 記載 Root 49156094829（FE `ec0eef45c`、BFF `36c0597d1`）已包含 #8891 與 #8901。還缺的是 Plugin 的正式身分（F01 與後繼 Registry），以及之後的一次完整執行。accepted 為 0。
 
 ### 保留的正式流程
 
-live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23-hosted-proof.yml` → runner 以 dev-login 的 operator、peer、viewer（另有選用的 admin）身分，對 dev 的 FE／BFF 依序執行 edge、Library、並發 tenant、plugin status lease、Postgres、fixture probes、source checks（在已部署的 FE／BE revision 上跑 pytest 與 vitest）、browser checks → cleanup → writer budget → verifier（`:1308-1344`）。
+live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23-hosted-proof.yml` → runner 以 dev-login 的 operator、peer、viewer（另有選用的 admin）身分，對 dev 的 FE／BFF 依序執行 edge、Library、並發 tenant、plugin status lease、Postgres、fixture probes、source checks（pytest、vitest 與 plugin manifest parity）、browser checks → cleanup → writer budget → verifier（`:1305-1344`）。
 
 ### 執行步驟
 
 1. 解除阻擋：F01 完成（1.2.0 的 D1 與正式 graph 身分），Pantheon 的後繼 Registry 與前端鏡像合併，且這一對版本 deployed。G01 要在後繼 Registry 之前合併。
-2. live 任務的 owner 以實際服務的 FE／BFF SHA 觸發 workflow。執行中途若部署換版，runner 會把前後讀到的身分差異記為 `delivery_truth` 失敗（`:1325-1339`），該次作廢重跑。
+2. live 任務的 owner 以實際服務的 FE／BFF SHA 觸發 workflow。執行中途若部署換版，runner 會把前後讀到的身分差異記為 `delivery_truth` 失敗（`:1330-1341`），該次作廢重跑。
 3. 依下面兩張表逐列核對 verifier 要求的 key 是否都有 hosted 觀測。只有 attestation、沒有觀測的 key 不會變成通過（`:1245-1246`）。
 4. 失敗的區域重開對應的工作，不整包報 done。
-5. 是否在 `e2e/agora-shell-hosted.spec.ts` 補 hosted 的 upgrade／rollback／revoke assertion 並接上 workflow，由 live 任務的 owner 決定。live 任務的 `next` 寫明這一輪維持 Pantheon 範圍、不重做驗證器、不做跨庫操作或新旅程；要做就先改 live 任務的範圍，不另開平行任務。
+5. 是否在 `execute-plans:e2e/agora-shell-hosted.spec.ts` 補 hosted 的 upgrade／rollback／revoke assertion 並接上 workflow，由 live 任務的 owner 決定。live 任務的 `next` 寫明這一輪維持 Pantheon 範圍、不重做驗證器、不做跨庫操作或新旅程；要做就先改 live 任務的範圍，不另開平行任務。
 
 ### 真正的前置條件
 
@@ -548,7 +549,7 @@ live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23
 - **G01**：在後繼 Registry 之前合併。
 - **Factor 正向**：資料授權只發給 dev-login 身分（`services/control-plane/bff/core/app_factory.py:2084-2095`），資料限 `tw_price_daily`／`tw_price_volume` 的 `1d`。runner 用 dev-login 登入（`:273-275`），符合。live 任務的驗收文字同時列了 Firebase auth；Firebase 身分拿不到 Factor 資料（見 G04）。
 - **搜尋列預算**：`search_row_changes_per_mutation` 量的是 hosted 上單一 asset 的搜尋列數最大值，上限 8（見 G02）。
-- **strategy lens**：至少兩個不同的 lens（verifier `:504-508`），由 `static-evidence.json` 的 `strategy_lenses` 提供（runner `:1244`）。
+- **strategy lens**：至少兩個不同的 lens（verifier `:504-508`），由 `static-evidence.json` 的 `strategy_lenses` 提供（runner `:1244`）；該檔現列 3 個。
 - **部署**：這一對版本要 deployed。觸發 hosted proof 是 live 任務 owner 的手動動作，不屬於 RC1 WP1.6 的部署步驟。
 
 ### 驗收條件
@@ -558,7 +559,7 @@ live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23
 3. 執行前後 served FE／BFF、profile 與 Registry 身分一致。
 4. 另一個身分讀 private asset 得到真實的 404；缺 operator、缺 activation、錯的 release／digest／ETag／status、空的 Factor、撤銷後的 readback 失敗，都導出 fail 或 blocked。
 5. 新 Plugin 完成實際的 DOM 互動；升級、回滾、重新開啟時比對完整 identity；撤銷只接受同一個 installation 的精確終態。
-6. cleanup：proof 建立的 release 已撤銷或下架、asset 已刪除（runner `:688-714`）；失敗時列出殘留的 ID。
+6. cleanup：proof 建立的 release 已撤銷或下架、asset 已刪除（runner `:688-715`）；失敗時列出殘留的 ID。
 
 ### 遷移與刪除條件
 
@@ -570,8 +571,8 @@ live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23
 - **cadence**：手動觸發，沒有排程；同一時間只跑一個（concurrency group，`agora-viz-v23-hosted-proof.yml:34`）。
 - **每次執行**：job 上限 45 分鐘（`:42`）；artifact 保留 90 天（`:295`）。
 - **每次建立的 asset、release、installation 數量與 bytes**：開單前必須量測後填入。
-- **累積**：proof 發布的 release 以撤銷收尾；revoked tombstone 永不清除（`SD_FREEZE_LIBRARY_PERSISTENCE.md:394`），計入每個 tenant 10,000 筆 release 的上限（`:759`）。每次執行留下幾筆，開單前必須量測後填入。
-- **cleanup**：runner 的 `cleanup` 在 `finally` 執行（`:688-714`）；證據不含 token 或密碼。
+- **累積**：proof 發布的 release 以撤銷（有 admin 身分時）或下架收尾；revoked tombstone 永不清除（`SD_FREEZE_LIBRARY_PERSISTENCE.md:394`），計入每個 tenant 10,000 筆 release 的上限（`:759`）。每次執行留下幾筆，開單前必須量測後填入。
+- **cleanup**：runner 的 `cleanup` 在 `finally` 執行（`:1324-1325`）；證據不含 token 或密碼。
 
 ### 固定版本來源
 
@@ -639,7 +640,7 @@ live 任務的 owner 以實際服務的 FE／BFF SHA 手動觸發 `agora-viz-v23
 
 ### 既有任務與負責範圍
 
-- 沒有任務擁有本項。RC1 WP1.6 第 4 步（4b–4e）是部署管線的工作：4b 部署接受 push 產物、4c controller 直接派部署、4d 刪 gate 的 dispatch 模式與 watchdog、4e 刪 ACM；不含 hosted 驗收 spec 的遷移。4b 已 accepted（FE-DEPLOY-ACCEPT-PUSH-CANDIDATE-20261213，已封存 done），4c–4e 還沒有任務。
+- 沒有任務擁有本項。RC1 WP1.6 第 4 步（4b–4e）是部署管線的工作：4b 部署接受 push 產物、4c controller 直接派部署、4d 刪 gate 的 dispatch 模式與 watchdog、4e 刪 ACM；不含 hosted 驗收 spec 的遷移。4b 是 FE-DEPLOY-ACCEPT-PUSH-CANDIDATE-20261213（已封存 done），4c–4e 還沒有任務。
 - FE-DEAD-CODE-CLEANUP-R2-20261215（execute-plans PR #1241，open）：刪除三個 wrapper，並在該分支的 `docs/maintenance/frontend-dead-code-cleanup-2026-12-15.md` 把下列義務交給本項。合併之前，三個 wrapper 仍在 `origin/dev`。
 - execute-plans PR #729「DEV-HOSTED-JOURNEY: retire the pinned dev host」（open，2026-09-04 之後沒有更新，TaskStore 沒有對應的任務）：改過同一批檔案。開單時先決定沿用或關閉。
 - PPL-ALLOC-009、AG-DYNUI-FULL-006（皆已封存 done）：PPL spec 與 winner-branch spec 所屬的任務。
