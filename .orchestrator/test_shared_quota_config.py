@@ -834,8 +834,9 @@ class SharedQuotaConfigTests(unittest.TestCase):
         fallbacks = policy["reviewer_fallbacks"]
         for name in ("Codex", "Codex2"):
             self.assertEqual(fallbacks[name], ["Claude", "Claude2", "Antigravity", "Antigravity2"])
-        # Existing quotas, routing, permissions, and owner fallbacks remain intact.
-        self.assertEqual(
+        # Existing routing, permissions, and owner fallbacks remain intact.
+        # Operator 2026-12-15: Codex2 moved to its own account.
+        self.assertNotEqual(
             supervisor.agent_account_id(self.config, "codex"),
             supervisor.agent_account_id(self.config, "codex2"),
         )

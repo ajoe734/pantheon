@@ -280,10 +280,10 @@ export const codexWorkerSlots = [
   { id: "codex1-2", agent_id: "codex1_2", logical_agent_id: "codex", quota_group: "codex1", account_label: "Codex1", auth_home: "~/.codex" },
   { id: "codex1-3", agent_id: "codex1_3", logical_agent_id: "codex", quota_group: "codex1", account_label: "Codex1", auth_home: "~/.codex" },
   { id: "codex1-4", agent_id: "codex1_4", logical_agent_id: "codex", quota_group: "codex1", account_label: "Codex1", auth_home: "~/.codex" },
-  { id: "codex2-1", agent_id: "codex2_1", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex2" },
-  { id: "codex2-2", agent_id: "codex2_2", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex2" },
-  { id: "codex2-3", agent_id: "codex2_3", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex2" },
-  { id: "codex2-4", agent_id: "codex2_4", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex2" },
+  { id: "codex2-1", agent_id: "codex2_1", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex-lupin" },
+  { id: "codex2-2", agent_id: "codex2_2", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex-lupin" },
+  { id: "codex2-3", agent_id: "codex2_3", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex-lupin" },
+  { id: "codex2-4", agent_id: "codex2_4", logical_agent_id: "codex2", quota_group: "codex2", account_label: "Codex2", auth_home: "~/.codex-lupin" },
 ];
 
 function normalizeCodexSlotId(value) {
