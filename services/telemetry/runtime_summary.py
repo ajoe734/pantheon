@@ -3677,7 +3677,7 @@ class RuntimeSummaryProjectionStore:
 
             _sync_ledger_cash_from_book(current)
 
-            if book_changed and isinstance(current.get("ledger_book"), dict):
+            if book_changed:
                 self._rebuild_superseded_books(summary_key, current)
 
             if bridge_repo is not None:
@@ -4339,14 +4339,15 @@ class RuntimeSummaryProjectionStore:
             "broker": broker_status if broker_status in {"ok", "degraded", "unavailable"} else "not_applicable",
         }
 
-    def _book_superseded(self, current: dict[str, Any]) -> bool:
+    def _book_superseded(self, current: dict[str, Any], *, exclude_key: Optional[str] = None) -> bool:
         """Another summary of this tenant stores a newer book of the same account."""
         book = current.get("ledger_book")
         if not isinstance(book, dict):
             return False
-        for other in self._summaries.values():
+        for key, other in self._summaries.items():
             if (
-                other.get("runtime_id") != current.get("runtime_id")
+                key != exclude_key
+                and other.get("runtime_id") != current.get("runtime_id")
                 and other.get("tenant_id") == current.get("tenant_id")
                 and _book_supersedes(other.get("ledger_book"), book)
             ):
@@ -4354,18 +4355,24 @@ class RuntimeSummaryProjectionStore:
         return False
 
     def _rebuild_superseded_books(self, summary_key: str, current: dict[str, Any]) -> None:
-        """A newly stored book supersedes the older summaries of its account: rebuild them."""
-        newer = current["ledger_book"]
+        """Update predecessors when a publication supplies or withdraws lineage proof."""
+        previous = self._summaries.get(summary_key, {}).get("ledger_book")
+        newer = current.get("ledger_book")
         for key, other in list(self._summaries.items()):
-            if (
-                key != summary_key
-                and other.get("tenant_id") == current.get("tenant_id")
-                and _book_supersedes(newer, other.get("ledger_book"))
-            ):
-                rebuilt = dict(other)
-                _rebuild_positions(rebuilt, book_superseded=True)
-                self._summaries[key] = rebuilt
-                self._persist_summary_change(key, other, rebuilt)
+            if key == summary_key or other.get("tenant_id") != current.get("tenant_id"):
+                continue
+            book = other.get("ledger_book")
+            superseded = _book_supersedes(newer, book)
+            if superseded == _book_supersedes(previous, book):
+                continue
+            # The old publication is still in the store until project_event commits.
+            if not superseded and self._book_superseded(other, exclude_key=summary_key):
+                continue
+            rebuilt = dict(other)
+            _rebuild_positions(rebuilt, book_superseded=superseded)
+            _sync_ledger_cash_from_book(rebuilt)
+            self._summaries[key] = rebuilt
+            self._persist_summary_change(key, other, rebuilt)
 
     def _apply_staleness(
         self,

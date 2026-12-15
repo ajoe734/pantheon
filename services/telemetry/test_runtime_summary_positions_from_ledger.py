@@ -222,6 +222,19 @@ class Unavailable(Base):
 
 
 class Ownership(Base):
+    def test_republication_without_lineage_stops_superseding_only_after_last_proof_is_gone(self):
+        self.send(facts(10))
+        for binding in ("next", "last"):
+            self.send(facts(11, binding_lineage=("rb", binding)), runtime=f"rt-{binding}", binding=binding)
+        for binding, source in (("next", "recompute"), ("last", "ledger_book")):
+            self.send(facts(11, binding_lineage=None), runtime=f"rt-{binding}", binding=binding)
+            for now in (None, rs._parse_rfc3339(at(50))):
+                summary = self.store.get("rt", now=now)
+                self.assertEqual(summary["positions_source"], source)
+                if source == "ledger_book":
+                    self.assertEqual(summary["paper_account_lineage_binding_ids"], ["rb"])
+                    self.assertEqual(summary["position_count"], 1)
+
     def test_forward_lineage_uses_revision_before_publication_time_in_both_arrival_orders(self):
         for revision, second, superseded in ((9, 30, False), (10, 5, False), (10, 30, True), (11, 5, True)):
             for reverse in (False, True):
