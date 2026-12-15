@@ -1,4 +1,5 @@
 """Isolated fixtures built with the real store and reconciler. Nothing here is hosted evidence."""
+import copy
 import hashlib
 import json
 import shutil
@@ -170,8 +171,33 @@ def root(base, tmp_path):
     return target
 
 
+_SESSIONS_MEMO = {}
+_real_check_sessions = probe.check_sessions
+
+
+def _store_digest(store_root):
+    h = hashlib.sha256()
+    for path in sorted(Path(store_root).rglob("*")):
+        h.update(str(path.relative_to(store_root)).encode())
+        if path.is_file():
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def _memo_check_sessions(store_root, now=None):
+    """Test-speed only: the session check is a pure function of the store bytes and ``now``; key on both."""
+    key = (_store_digest(store_root), now)
+    if key not in _SESSIONS_MEMO:
+        _SESSIONS_MEMO[key] = _real_check_sessions(store_root, now)
+    return copy.deepcopy(_SESSIONS_MEMO[key])
+
+
 def run(root):
-    return probe.evaluate(root, now=NOW_TS, expected_host=HOST, expected_store_path=STORE_PATH)
+    probe.check_sessions = _memo_check_sessions
+    try:
+        return probe.evaluate(root, now=NOW_TS, expected_host=HOST, expected_store_path=STORE_PATH)
+    finally:
+        probe.check_sessions = _real_check_sessions
 
 
 def edit(path, **changes):

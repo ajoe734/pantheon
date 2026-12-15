@@ -27,6 +27,7 @@ import json
 import math
 import re
 import sys
+from functools import lru_cache
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -37,7 +38,7 @@ from services.execution.lean_runtime.instrument_candidates import (
     in_regular_session,
     is_trading_day,
     next_trading_day,
-    session_bounds,
+    session_bounds as _session_bounds,
     submission_cutoff,
 )
 from services.execution.lean_runtime.intraday_settlement import (
@@ -50,6 +51,7 @@ from services.execution.lean_runtime.intraday_settlement import (
     frequency_minutes,
     parse_ts,
 )
+
 from services.source_ingestion.connectors.finmind_taiwan import (
     FINMIND_KBAR_DATASET, FinMindTaiwanKBarAdapter, _stable_hash)
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
@@ -61,6 +63,13 @@ from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNEC
 from services.source_ingestion.intraday_store import (
     CONTENT_FIELDS, DATASET, MANIFEST_SCHEMA, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
     _canonical, _sha256)
+
+
+@lru_cache(maxsize=None)
+def session_bounds(day):
+    """Memoized governed session bounds (pure per date; avoids re-reading the holiday catalog per row)."""
+    return _session_bounds(day)
+
 
 MIN_SESSIONS = 20
 DEPLOY_STATES = {"accepted", "functional-accepted"}
