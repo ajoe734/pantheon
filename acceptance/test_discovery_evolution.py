@@ -32,7 +32,7 @@ def registry(artifact, bt, **summary_fields):
     details = dict(metrics, status="passed", checks={"oos_sharpe_exceeds_deflated_threshold": True},
                    failed_checks=[], deflated_sharpe_threshold=1.0)
     binding = dict(metrics, producer_verified=True, status="completed", artifact_checksum=checksum,
-                   out_of_sample_round_trips=8, evaluation_digest="sha256:synthetic", gate_verdict=dict(admission_status="admitted"))
+                   out_of_sample_round_trips=8, evaluation_digest="sha256:synthetic", gate_verdict=dict(admission_status="admitted", family_id="strategy"))
     proof = dict(admission_status="admitted", backtest_run_id=bt, evaluation_summary=summary,
                  owner_verified_binding=binding, replication_results=[
                      dict(criterion_id="real_backtest_validation", passed=True, details=details)])
@@ -44,7 +44,7 @@ def registry(artifact, bt, **summary_fields):
 
 def pool_and_publication(member, version, previous=None):
     pool = dict(WHO, schema_version="persona_strategy_pool.v1", pool_version=version, members=[member],
-                created_at=at(7 if previous else 0), previous_digest=previous and previous["digest"],
+                created_by="pool-worker", created_at=at(7 if previous else 0), previous_digest=previous and previous["digest"],
                 change_reason=member.get("removal_reason") or "initial", decision=None)
     pool["digest"] = probe.canonical_digest(pool)
     pins = [] if previous else [dict(member, virtual_only=False, version="1.0.0")]
@@ -105,7 +105,7 @@ def research(files, d, artifact, passed):
     did, action = d["decision_id"], d["action_type"]
     grant = build_execution_approval_body(d, content_digest=immutable_decision_fingerprint(d))
     subject = grant.pop("subject")
-    grant.update(decision="approved", decision_state="decided", metadata=dict(subject=subject, approvals=[dict(actor_id="gate", actor_role="automated_gate")]), decided_at=at(3),
+    grant.update(expires_at="2026-01-12T10:00:00Z", decision="approved", decision_state="decided", metadata=dict(subject=subject, approvals=[dict(actor_id="gate", actor_role="automated_gate")]), decided_at=at(3),
                  actor_role="automated_gate", actor_id="gate")
     files["approval.json"] = grant
     d.update(decision_state="executed", execution_result=dict(plane="research", status="succeeded",
@@ -145,7 +145,7 @@ def research(files, d, artifact, passed):
     files["backtest-0.json"] = dict(tenant_id=TENANT, decision_id=did, backtest_run_id="new-bt",
                                     status="completed", artifact_checksum=strategy_artifact_checksum(child),
                                     evaluation_digest="sha256:synthetic",
-                                    gate_verdict=dict(admission_status="admitted") if passed else None)
+                                    gate_verdict=dict(admission_status="admitted", family_id="strategy") if passed else None)
     files["run.json"] = run
 
 
@@ -162,7 +162,7 @@ def export(root, files):
 def test_independent_receipts_and_real_oos_shape(tmp_path, capsys, action, passed):
     child = export(tmp_path / "child", sample(action, passed))
     retire = export(tmp_path / "retire", sample("retire"))
-    args = ["--tenant", TENANT, "--persona", PERSONA, "--child", str(child), "--retirement", str(retire)]
+    args = ["--tenant", TENANT, "--persona", PERSONA, "--child", str(child), "--retirement", str(retire), "--pool-writer", "pool-worker"]
     assert probe.main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["child_oos"]["gate_passed"] == int(passed)
@@ -193,6 +193,7 @@ def test_independent_receipts_and_real_oos_shape(tmp_path, capsys, action, passe
     ("parent.json/entry/metadata/demand_ref", "other"),
     ("parent.json/entry/metadata/persona_id", "other"),
     ("approval.json/actor_role", "operator"),
+    ("approval.json/expires_at", at(5)),
     ("approval.json/metadata/subject/proposal_content_digest", "other"),
     ("approval.json/metadata/approvals/0/actor_role", "operator"),
     ("run.json/parameters/pool_member/checksum", "different"),
@@ -257,6 +258,7 @@ def change(files, path, bad):
     ("removed.json/members/0/joined_at", at(0)),
     ("removed.json/members/0/removed_at", at(1)),
     ("removed.json/previous_digest", "other"),
+    ("removed.json/created_by", "operator"),
 ])
 def test_retirement_needs_same_decayed_member_and_publication(tmp_path, path, bad):
     files = sample("retire")
@@ -269,7 +271,7 @@ def test_retirement_needs_same_decayed_member_and_publication(tmp_path, path, ba
         digest = probe.canonical_digest(pool)
         files["history.json"]["data"]["published"]["2"]["pool_digest"] = digest
         files["events.jsonl"][2]["receipt"]["pool_digest"] = digest
-    assert probe.evaluate(export(tmp_path, files), TENANT, PERSONA, True)["status"] == "pending"
+    assert probe.evaluate(export(tmp_path, files), TENANT, PERSONA, True, pool_writer="pool-worker")["status"] == "pending"
 
 
 @pytest.mark.parametrize("problem", ["short", "no_built", "no_verdict", "version", "wrong_parent", "missing_write"])
@@ -310,3 +312,24 @@ def test_truncated_jsonl_and_no_receipt_leak(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "private-note" not in output
     assert json.loads(output)["retirement"]["status"] == "pending"
+
+
+def test_rejected_child_needs_its_own_completed_backtest_and_reason(tmp_path):
+    files = sample()
+    files["backtest-0.json"]["decision_id"] = "another"
+    assert probe.evaluate(export(tmp_path, files), TENANT, PERSONA, False)["status"] == "pending"
+    files = sample()
+    files["run.json"]["out_of_sample_gate"]["failed_checks"] = []
+    assert probe.evaluate(export(tmp_path, files), TENANT, PERSONA, False)["status"] == "pending"
+
+
+def test_removal_needs_independent_writer_identity(tmp_path):
+    export(tmp_path, sample("retire"))
+    assert probe.evaluate(tmp_path, TENANT, PERSONA, True)["reason"] == "missing_automatic_pool_writer_identity"
+
+
+def test_incomplete_ledger_cannot_confirm_retirement(tmp_path):
+    files = sample("retire")
+    files["windows.jsonl"].pop()
+    result = probe.evaluate(export(tmp_path, files), TENANT, PERSONA, True, pool_writer="pool-worker")
+    assert result == {"status": "pending", "reason": "decay_unproven"}

@@ -41,9 +41,9 @@ def number(value):
     return value
 
 
-def instant(value):
+def instant(value, *, expiry=False):
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    require(parsed.utcoffset() is not None and parsed <= datetime.now(timezone.utc), "invalid_time")
+    require(parsed.utcoffset() is not None and (expiry or parsed <= datetime.now(timezone.utc)), "invalid_time")
     # Evolution and Research store seconds. The scheduler and Persona also emit fractions.
     return parsed.astimezone(timezone.utc).replace(microsecond=0)
 
@@ -222,11 +222,14 @@ class Snapshot:
         require(verdict.decayed, "decay_unproven")
         return {"decay": verdict.observed, "decay_reasons": verdict.reasons}
 
-    def retirement(self):
+    def retirement(self, pool_writer):
         pool = read(self.root, "removed.json")
         after = publication(pool, self.history, self.pool["tenant_id"], self.pool["persona_id"], self.version + 1)
         reason = "evolution:" + self.did
-        match(pool, previous_digest=self.pool["digest"], change_reason=reason)
+        require(pool_writer, "missing_automatic_pool_writer_identity")
+        match(pool, previous_digest=self.pool["digest"], change_reason=reason,
+              created_by=identifier(pool_writer), decision=None)
+        require(after["envelope_artifact_id"] != self.before["envelope_artifact_id"], "unchanged_envelope")
         old, new = members(self.pool), members(pool)
         removed = new.pop(self.ref)
         old.pop(self.ref)
@@ -284,6 +287,7 @@ class Snapshot:
               emitted_at=run["completed_at"], sequence_number=len(events))
         require(self.approved <= instant(run["created_at"]) <= instant(run["completed_at"])
                 <= instant(execution["executed_at"]), "execution_time")
+        require(instant(run["created_at"]) < instant(grant["expires_at"], expiry=True), "expired_at_dispatch")
         return run
 
     def verdicts(self, run):
@@ -327,7 +331,7 @@ class Snapshot:
         verified = entry["replication_proof"]["owner_verified_binding"]
         match(binding, artifact_checksum=entry["checksum"], evaluation_digest=verified["evaluation_digest"],
               gate_verdict=verified["gate_verdict"])
-        match(binding["gate_verdict"], admission_status="admitted")
+        match(binding["gate_verdict"], admission_status="admitted", family_id=self.family)
         require(proof["oos_sharpe"] == verdict["out_of_sample_sharpe_ratio"], "registry_oos_mismatch")
 
     def child(self):
@@ -358,6 +362,7 @@ class Snapshot:
                 self.registered(len(passed), v, version, binding)
                 passed.append(child)
             else:
+                require(binding.get("gate_verdict") is None, "contradictory_rejection")
                 require(failures and all(identifier(f) for f in failures), "missing_rejection_checks")
         match(run, outcome="candidate_created" if passed else "no_candidate")
         writes = run["registry_writebacks"]
@@ -367,12 +372,12 @@ class Snapshot:
                     child_artifact_ids=children, backtest_run_ids=sorted(backtests))
 
 
-def evaluate(root, tenant, persona, retirement):
+def evaluate(root, tenant, persona, retirement, *, pool_writer=None):
     if root is None:
         return dict(status="pending", reason="no_sample")
     try:
         sample = Snapshot(root, identifier(tenant), identifier(persona), retirement)
-        proof = sample.retirement() if retirement else sample.child()
+        proof = sample.retirement(pool_writer) if retirement else sample.child()
         return dict(status="passed", decision_id=sample.did, pool_version=sample.version,
                     parent=sample.ref, approval_id=sample.approval, **proof)
     except Pending as exc:
@@ -387,9 +392,10 @@ def main(argv=None):
     parser.add_argument("--persona", required=True)
     parser.add_argument("--child", type=Path, help="directory of mutate or retrain receipts")
     parser.add_argument("--retirement", type=Path, help="directory of retire receipts")
+    parser.add_argument("--pool-writer", help="expected automatic Persona writer subject from deployment configuration")
     args = parser.parse_args(argv)
     child = evaluate(args.child, args.tenant, args.persona, False)
-    retirement = evaluate(args.retirement, args.tenant, args.persona, True)
+    retirement = evaluate(args.retirement, args.tenant, args.persona, True, pool_writer=args.pool_writer)
     print(json.dumps(dict(tenant=args.tenant, persona=args.persona, child_oos=child, retirement=retirement)))
     return 0 if child["status"] == retirement["status"] == "passed" else 1
 
