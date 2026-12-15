@@ -9404,6 +9404,89 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         }
         self.assertEqual(pair(exhausted), ("Codex", "Claude2"))
 
+    def _pending_integration(self):
+        self._add_agent("claude", "Claude")
+        self._add_agent("claude2", "Claude2")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Claude2"]}
+        delivery = review_admission_binding()
+        binding = {key: delivery[key] for key in ("pr", "head_sha", "head_branch", "base")}
+        self.task.update(
+            status="review_approved", reviewer="Claude", review_binding=binding,
+            delivery_binding=delivery, review_file=delivery["evidence_manifest"]["path"],
+            github_review_bridge={**binding, "actor": "Claude", "decision": "approve"},
+            next="Wait for the canonical integration receipt.",
+        )
+        self.status["handoffs"] = [
+            {"task_id": "TASK-1", "from": "Claude", "to": "Codex", "status": "pending"}
+        ]
+        supervisor.write_status(self.config, self.status, source="test-approved")
+        state = self._state()
+        state["delivery_health"]["accounts"]["codex_account"] = {
+            "state": "retry_after", "reason_kind": "quota_terminal",
+            "retry_at": "2999-01-01T00:00:00Z",
+        }
+        state["delivery_health"]["endpoints"]["claude"].update(
+            state="unavailable", reason_kind="auth",
+        )
+        return state
+
+    def _assert_integration_stable(self, state):
+        before = supervisor.load_status(self.config)
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            for _ in range(2):
+                supervisor.reconcile_unavailable_assignments(self.config, state)
+                after = supervisor.load_status(self.config)
+                self.assertEqual(after, before)
+                plan = supervisor.build_dispatch_plan(
+                    self.config, state, after, supervisor.queue_events(state),
+                    live_total=len(state["workers"]),
+                )
+                self.assertEqual(plan["events"], [])
+                self.assertEqual(supervisor.queue_events(state), [])
+
+    def test_pending_integration_survives_terminal_quota(self) -> None:
+        self._assert_integration_stable(self._pending_integration())
+
+    def test_pending_integration_survives_saturated_owner(self) -> None:
+        state = self._pending_integration()
+        self.config["worker_reassignment"]["load_balance"] = {
+            "enabled": True, "min_saturated_seconds": 900,
+        }
+        state["delivery_health"]["accounts"] = healthy_delivery_health(self.config)["accounts"]
+        state["workers"] = {
+            key: self._worker(run_id=key, task_id=key) for key in ("other-a", "other-b")
+        }
+        state["load_balance_watch"] = {
+            "TASK-1": {"first_seen_at": "2000-01-01T00:00:00Z", "owner": "Codex"}
+        }
+        self._assert_integration_stable(state)
+        self.assertNotIn("TASK-1", state["load_balance_watch"])
+
+    def test_pending_integration_rejects_stale_assignment_under_lock(self) -> None:
+        self._pending_integration()
+        before = supervisor.load_status(self.config)
+        # The same roles, status and generation can now have a pending PR.
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertFalse(supervisor.persist_task_reassignment(
+                self.config, task_id="TASK-1", new_owner="Codex2", new_reviewer="Claude2",
+                expected_owner="Codex", expected_reviewer="Claude",
+                expected_status="review_approved", expected_generation=1,
+                message="stale availability plan",
+            ))
+        self.assertEqual(supervisor.load_status(self.config), before)
+
+    def test_pending_integration_does_not_demand_fallback_health(self) -> None:
+        state = self._pending_integration()
+        state["delivery_health"]["endpoints"].pop("codex2")
+        state["delivery_health"]["endpoints"].pop("claude2")
+        board = supervisor.load_status(self.config)
+        self.assertEqual(supervisor.unavailable_assignment_fallback_refresh_targets(
+            self.config, state, board,
+        ), [])
+        self.assertEqual(supervisor.zero_fleet_assignment_refresh_targets(
+            self.config, state, board, live_total=0,
+        ), [])
+
     def test_approved_closeout_recovery_preserves_exact_reviewer_binding(self) -> None:
         self.task.update(
             {
