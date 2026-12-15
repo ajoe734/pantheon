@@ -303,7 +303,7 @@ def test_difference_in_exported_data_is_failed_without_needs(served, tmp_path):
 
 @pytest.mark.parametrize("path,items", [
     ("/bff/research-tasks", ("AC1", "AC2")),
-    ("/bff/alpha-factory", ("AC1", "AC2")),
+    ("/bff/alpha-factory", ("AC2",)),
     ("/api/v1/evolution-decisions", ("AC3", "AC4", "AC6")),
 ])
 def test_page_cap_is_missing_and_names_the_viewer(served, tmp_path, path, items):
@@ -331,7 +331,7 @@ def test_page_cap_is_missing_and_names_the_viewer(served, tmp_path, path, items)
     ("/pm/api/postmortems", 206, ("AC3", "AC4", "AC6"), "postmortem_owner"),
     ("/bff/management/evolution-journal", 206, ("AC3", "AC4", "AC6"), "viewer"),
     ("/bff/research-tasks", 206, ("AC1", "AC2"), "viewer"),
-    ("/bff/alpha-factory", 403, ("AC1", "AC2"), "viewer"),
+    ("/bff/alpha-factory", 403, ("AC2",), "viewer"),
 ])
 def test_read_without_http_200_is_missing_and_names_its_source(served, tmp_path, path, code, items, need):
     world, url = served
@@ -610,13 +610,56 @@ def test_truly_empty_research_sample_is_failed_without_needs(served, tmp_path):
     assert "research.empty_sample" in result["codes"], report
 
 
-@pytest.mark.parametrize("path", ["/bff/research-tasks", "/bff/alpha-factory"])
-def test_null_research_read_names_the_viewer(served, tmp_path, path):
+@pytest.mark.parametrize("path,items", [
+    ("/bff/research-tasks", ("AC1", "AC2")), ("/bff/alpha-factory", ("AC2",)),
+])
+def test_null_research_read_names_the_viewer(served, tmp_path, path, items):
     world, url = served
     _answer_with(world, path, lambda body: None)
     _, _, report = _run(url, _env(url, world, tmp_path))
-    for name in ("AC1", "AC2"):
+    for name in items:
         assert (report["items"][name]["status"], report["items"][name]["needs"]) == ("missing", ["viewer"]), report
+    if "AC1" not in items:
+        assert report["items"]["AC1"]["status"] == "passed", report
+
+
+def _lose_alpha(world, how):
+    if how == "denied":
+        world.status["/bff/alpha-factory"] = 403
+    elif how == "null":
+        _answer_with(world, "/bff/alpha-factory", lambda body: None)
+    elif how == "bare_unavailable":
+        _answer_with(world, "/bff/alpha-factory", lambda body: {"meta": {"status": "unavailable"}})
+    else:  # page_cap
+        _answer_with(world, "/bff/alpha-factory", lambda body: {
+            **body, "page_info": {**body["page_info"], "next_page_token": "2"}})
+
+
+@pytest.mark.parametrize("drift,ac1", [(False, "passed"), (True, "failed")], ids=["normal", "drift"])
+@pytest.mark.parametrize("how,code", [
+    ("denied", "http_403"), ("null", "not_object"), ("bare_unavailable", "source_unavailable"),
+    ("page_cap", "page_cap"),
+])
+def test_lost_alpha_read_still_judges_the_research_details(served, tmp_path, how, code, drift, ac1):
+    world, url = served
+    if drift:
+        _pairing_drift(world)
+    _lose_alpha(world, how)
+    outcome, row, report = _run(url, _env(url, world, tmp_path))
+    first, second = report["items"]["AC1"], report["items"]["AC2"]
+    assert (first["status"], first.get("needs")) == (ac1, None), report
+    assert first["counts"]["detail_runs"] == 2, report
+    assert (second["status"], second["needs"], second["codes"]) == ("missing", ["viewer"], [code]), report
+    assert (outcome["status"], row["exit_code"]) == ("failed", 1)
+    assert sum(path.startswith("/bff/research-tasks/") for _, path in world.calls) == 2
+
+
+def test_malformed_alpha_page_fails_ac2_and_not_the_research_item(served, tmp_path):
+    world, url = served
+    del world.alpha_page["page_info"]
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    assert report["items"]["AC1"]["status"] == "passed", report
+    assert report["items"]["AC2"]["status"] == "failed" and "needs" not in report["items"]["AC2"], report
 
 
 def test_served_revision_supplies_the_probe_and_its_verifiers(served, tmp_path):
