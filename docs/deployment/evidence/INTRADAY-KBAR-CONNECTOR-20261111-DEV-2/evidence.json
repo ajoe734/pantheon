@@ -25,7 +25,7 @@
   "verification": {
     "reproduction": "Same stub (`docker system df` stalls, query answers), cap_dev_docker_builder_cache_after_build run twice with timeout=1: base script made 4 system df calls, all rc124, both builds not_done cache_size_unverifiable; new script made 0 system df calls and 4 queries, both builds status=done with numeric before/after.",
     "bash_n": "bash -n scripts/deploy_nonprod_vm.sh passed",
-    "deploy_vm_tests": "Review-round-3 candidate, scripts/test_deploy_nonprod_vm.py with provisioned dependencies, three bounded batches covering all 343 tests: -k 'build_cache or diagnostics_bound or docker_storage' 54 passed (32s); the other 289 split in two halves, 148 passed 2 skipped (159s) and 135 passed 4 skipped (310s); all exit 0. bash -n and git diff --check passed.",
+    "deploy_vm_tests": "Review-round-4 candidate, scripts/test_deploy_nonprod_vm.py with provisioned dependencies, three bounded batches covering all 350 tests: -k 'build_cache or diagnostics_bound or docker_storage' 61 passed (35s); the other 289 split in two, 148 passed 2 skipped (170s) and 139 passed (364s); all exit 0. bash -n and git diff --check passed.",
     "adjacent_tests": "telemetry_prune, management_ai_postgres_bootstrap, deploy bootstrap, env parity, source_ingest diagnostics, runtime state, compensation, release gate and measure_hosted_storage tests: 247 passed, 16 skipped, 8 failed.",
     "pre_existing_failures": "The same 8 test ids (3 bootstrap_contract, 3 env_parity, 2 source_ingest_deploy_diagnostics) fail on an export of the base SHA in the same venv."
   },
@@ -52,5 +52,12 @@
     "findings": "Two false passes read as 1 byte: a duplicate TotalSize key (the last one won), and a record without Size counted as 0 beside a 20000000000-byte one. A legal zero (TotalSize omitted, TotalCount 1, record Size 0) read as unknown.",
     "fix": "Duplicate JSON keys are rejected; every record in either list needs an explicit non-negative integer Size; an omitted TotalSize is zero when the cache is empty or a complete record list proves it. No added query or prune.",
     "regressions": "Both reviewer responses, related duplicate / missing-Size cases and the two zero shapes run through cap_dev_docker_builder_cache_after_build. Against the c3b9a3de script, 6 of the new cases fail."
+  },
+  "review_round_4": {
+    "reviewed_head": "4bdd2cb8404e3856f35e81a78f44f6fd477ad0f9",
+    "findings": "Three false passes read as 0 bytes: lower-case totalSize/totalCount beside an empty BuildCache or Items list (an empty list let the absent-TotalSize check pass), and lower-case totalSize beside TotalCount 1 with a Size 0 record.",
+    "fix": "A field name differing only in case from a canonical one, including a case-variant pair, is rejected like a duplicate key. An absent TotalSize is zero only with a non-empty record list or when every usage value is zero or empty. No added query or prune.",
+    "regressions": "The three reviewer responses plus case-conflict, record-level size, top-level buildCache and unknown-field cases run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage. All 7 fail against the 4bdd2cb8 script and pass now.",
+    "local_check": "Read-only on the development host: the function returned 7507044522 while `docker system df` printed `Build Cache|7.507GB`."
   }
 }

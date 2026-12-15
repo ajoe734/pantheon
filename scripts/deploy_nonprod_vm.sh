@@ -8062,18 +8062,21 @@ dev_docker_builder_cache_bytes() {
   # On stdin: the response lists every record and can exceed the argv limit.
   # Docker omits a zero TotalSize, so its absence is zero only for an empty cache
   # or when complete records add up to zero; every record carries Size.
-  # Duplicate keys, mistyped, contradictory or beyond-int64 (Bash arithmetic) usage
-  # is unknown, as are record lists that disagree with the totals.
+  # Duplicate or wrong-case field names, mistyped, contradictory or beyond-int64
+  # (Bash arithmetic) usage is unknown, as are record lists that disagree with the
+  # totals. An empty record list proves no zero.
   printf '%s' "${usage}" | python3 -c '
 import json, sys
-def unique_keys(pairs):
+names = "BuildCacheUsage BuildCache TotalSize TotalCount ActiveCount Reclaimable Items Size".split()
+canonical = {k.casefold(): k for k in names}
+def strict_keys(pairs):
     d = dict(pairs)
-    if len(d) != len(pairs):
-        raise ValueError("duplicate key")
+    if len(d) != len(pairs) or any(canonical.get(k.casefold(), k) != k for k in d):
+        raise ValueError("ambiguous key")
     return d
 
 try:
-    r = json.load(sys.stdin, object_pairs_hook=unique_keys)
+    r = json.load(sys.stdin, object_pairs_hook=strict_keys)
     u = r["BuildCacheUsage"]
     n = [u.get(k, 0) for k in ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")]
     size, count, active, reclaimable = n
@@ -8083,7 +8086,7 @@ try:
         and reclaimable <= size
         and active <= count
         and (count > 0 or size == 0)
-        and ("TotalSize" in u or details or not any(u.values()))
+        and ("TotalSize" in u or any(details) or not any(u.values()))
         and all(
             type(d) is list
             and len(d) == count
