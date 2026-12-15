@@ -12,7 +12,11 @@ are not. No RLS bypass exists. Without --persona only non-private rows are read.
 Run: python -m services.search.evaluation.run_retrieval_eval --persona <id> ...
 (ranx is pinned in services/search/requirements.lock and ships in the search image).
 Reports status=unavailable with a reason while fewer than MIN_QUERIES real
-labelled queries exist or when the set looks templated. Exit code 2 = unavailable.
+labelled queries exist or when the set looks templated.
+Per (model, logged mode) scores are diagnostics only. The comparison section is
+complete only when all five modes ranked the same queries with the same labels;
+otherwise it lists what is missing. Exit code 0 = complete comparison, 2 =
+unavailable or comparison_incomplete. This runner never replays or runs a ranker.
 Scoring is evidence only, never authority to switch a model.
 """
 from __future__ import annotations
@@ -50,6 +54,26 @@ MAX_LOCAL_STORE_RECORDS = 5000
 MAX_RUN_PAGES = 20
 RUN_PAGE_SIZE = 50
 MAX_DECISION_INDEX_CHECK = 64
+
+COMPARISON_MODES = ("keyword_fallback", "lexical", "dense", "hybrid", "hybrid_rerank")
+# Ranking implementation (ranker_version) -> the only comparison mode it counts for.
+# No reranker is implemented, so nothing counts for hybrid_rerank.
+RANKER_MODES = {
+    "keyword-v1": "keyword_fallback",  # SearchGateway KeywordRetriever
+    "postgres-fts-v1": "lexical",
+    "postgres-pgvector-v1": "dense",
+    "postgres-hybrid-rrf-v1": "hybrid",
+}
+# What each logged retrieval_mode executed. Only the Postgres backend writes the
+# query log, and it runs "keyword" and "full_text" through the same SQL.
+LOGGED_MODE_RANKERS = {
+    "keyword": "postgres-fts-v1",
+    "full_text": "postgres-fts-v1",
+    "semantic": "postgres-pgvector-v1",
+    "hybrid": "postgres-hybrid-rrf-v1",
+}
+EMBEDDING_MODES = ("dense", "hybrid", "hybrid_rerank")
+MAX_LISTED_QUERY_IDS = 20
 
 CALLER_PATHS = (
     "persona_cycle",
@@ -1448,6 +1472,33 @@ def _recover_for_evolution_child(
     return refs, None
 
 
+def _ineligible_reason(row: Mapping[str, Any], tenant_id: str, authorized_personas: set[str]) -> str | None:
+    """Why a logged request is not an eligible query at all, labelled or not."""
+    # 1. Live request origin check.
+    if str(row.get("origin") or "") != "live_request":
+        return "non_live_origin"
+
+    # 2. Strict tenant + authorized persona scope check.
+    row_persona = str(row.get("persona_id") or "").strip()
+    if not tenant_id or str(row.get("tenant_id") or "").strip() != tenant_id:
+        return "unverified_scope"
+    if bool(row.get("persona_private")) and not row_persona:
+        return "unverified_scope"
+    if row_persona and row_persona not in authorized_personas:
+        return "unverified_scope"
+
+    # 3. Synthetic request check (never promote synthetic/probe/smoke requests into labels).
+    req_id = str(row.get("request_id") or "").strip()
+    if (
+        not req_id
+        or _is_synthetic_identifier(req_id)
+        or _is_synthetic_identifier(row.get("source_event_id"))
+        or _is_synthetic_identifier(row.get("caller_decision_type"))
+    ):
+        return "synthetic_request"
+    return None
+
+
 def recover_owner_labels(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -1505,37 +1556,14 @@ def recover_owner_labels(
             bucket["excluded"] += 1
             bucket["excluded_by_reason"][reason] += 1
 
-        # 1. Live request origin check.
-        if str(row.get("origin") or "") != "live_request":
-            _exclude("non_live_origin")
+        # 1-3. Only a live, in-scope, non-synthetic request is an eligible query.
+        ineligible = _ineligible_reason(row, eff_tenant, authorized_personas)
+        if ineligible:
+            _exclude(ineligible)
             continue
-
-        # 2. Strict tenant + authorized persona scope check.
         row_tenant = str(row.get("tenant_id") or "").strip()
-        row_persona = str(row.get("persona_id") or "").strip()
-        persona_private = bool(row.get("persona_private"))
-        if not eff_tenant or row_tenant != eff_tenant:
-            _exclude("unverified_scope")
-            continue
-        if persona_private and (not row_persona or row_persona not in authorized_personas):
-            _exclude("unverified_scope")
-            continue
-        if row_persona and row_persona not in authorized_personas:
-            _exclude("unverified_scope")
-            continue
-
-        # 3. Synthetic request check (never promote synthetic/probe/smoke requests into labels).
         req_id = str(row.get("request_id") or "").strip()
         source_event_id = str(row.get("source_event_id") or "").strip()
-        decision_type = str(row.get("caller_decision_type") or "").strip()
-        if (
-            not req_id
-            or _is_synthetic_identifier(req_id)
-            or _is_synthetic_identifier(source_event_id)
-            or _is_synthetic_identifier(decision_type)
-        ):
-            _exclude("synthetic_request")
-            continue
 
         # 4. Existing explicit DB label (already RLS-filtered by load_recorded_cohort), intersected with returned items.
         direct_returned, id_to_returned = _build_returned_resolver(row)
@@ -1663,32 +1691,174 @@ def recover_owner_labels(
     return dict(combined_labels), summary
 
 
-def score(rows: list[dict[str, Any]], labels: dict[str, set[str]]) -> dict[str, Any]:
-    labelled = [r for r in rows if labels.get(str(r["query_log_id"]))]
-    if len(labelled) < MIN_QUERIES:
-        raise ValueError(f"Only {len(labelled)} real labelled queries recorded; need at least {MIN_QUERIES}")
-    refuse_templated([r["query_text"] for r in labelled])
+def _ranker_version(row: Mapping[str, Any]) -> str:
+    # Query-log rows carry no ranker_version; a candidate record may state it.
+    return str(row.get("ranker_version") or LOGGED_MODE_RANKERS.get(str(row.get("retrieval_mode"))) or "")
+
+
+def _query_identity(row: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """The same question asked under the same scope; query_log_id differs per served request."""
+    return tuple(str(row.get(k) or "") for k in ("tenant_id", "persona_id", "workspace_id", "query_text"))
+
+
+def _latency_ms(row: Mapping[str, Any]) -> float | None:
+    try:
+        value = float(row.get("latency_ms"))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _evaluate(samples: Mapping[str, tuple[Mapping[str, Any], set[str]]]) -> dict[str, Any]:
+    """recall@10, nDCG@10 and p95 latency for {query key: (served row, relevant source ids)}."""
     from ranx import Qrels, Run, evaluate
+
+    qrels = Qrels({key: {s: 1 for s in relevant} for key, (_, relevant) in samples.items()})
+    run = Run({
+        key: {sid: float(len(r["returned_source_event_ids"]) - i)
+              for i, sid in enumerate(r["returned_source_event_ids"])} or {"": 0.0}
+        for key, (r, _) in samples.items()
+    })
+    result = evaluate(qrels, run, ["recall@10", "ndcg@10"])
+    times = [_latency_ms(r) for r, _ in samples.values()]
+    return {
+        "queries": len(samples),
+        **{k: float(v) for k, v in result.items()},
+        "p95_latency_ms": None if None in times else sorted(times)[math.ceil(len(times) * 0.95) - 1],
+    }
+
+
+def assess_comparison(
+    rows: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, set[str]],
+    *,
+    cohort_truncated: bool = False,
+) -> tuple[dict[str, Any], dict[str, dict[tuple[str, str, str, str], list[Mapping[str, Any]]]]]:
+    """Check five-mode coverage of one query batch; return (assessment, rows by mode and query)."""
+    by_mode: dict[str, dict[tuple[str, str, str, str], list[Mapping[str, Any]]]] = {
+        mode: defaultdict(list) for mode in COMPARISON_MODES
+    }
+    batch: set[tuple[str, str, str, str]] = set()
+    unrecognized = 0
+    for row in rows:
+        mode = RANKER_MODES.get(_ranker_version(row))
+        if mode is None:
+            unrecognized += 1
+            continue
+        identity = _query_identity(row)
+        by_mode[mode][identity].append(row)
+        if labels.get(str(row["query_log_id"])):
+            batch.add(identity)
+
+    missing: list[dict[str, Any]] = []
+
+    def _miss(reason: str, mode: str | None = None, affected: Sequence[Mapping[str, Any]] = (), **extra: Any) -> None:
+        item: dict[str, Any] = {"reason": reason, **({"mode": mode} if mode else {}), **extra}
+        if affected:
+            item["query_log_ids"] = sorted(str(r["query_log_id"]) for r in affected)[:MAX_LISTED_QUERY_IDS]
+        missing.append(item)
+
+    modes: dict[str, Any] = {}
+    recorded_rankers = set(LOGGED_MODE_RANKERS.values())
+    ordered = sorted(batch)
+    for mode in COMPARISON_MODES:
+        samples = {q: by_mode[mode][q] for q in ordered if q in by_mode[mode]}
+        served = [r for group in samples.values() for r in group]
+        modes[mode] = {
+            "queries": len(samples),
+            "ranker_versions": sorted({_ranker_version(r) for r in served}),
+            "logged_modes": sorted({str(r.get("retrieval_mode")) for r in served}),
+            "model_names": sorted({str(r.get("model_name") or "") for r in served}) if mode in EMBEDDING_MODES else [],
+        }
+        if not samples:
+            rankers = {v for v, m in RANKER_MODES.items() if m == mode}
+            if not rankers:
+                reason = "no_reranker_implementation" if mode == "hybrid_rerank" else "no_ranking_implementation"
+            elif not rankers & recorded_rankers:
+                reason = "ranker_not_recorded_in_query_log"
+            else:
+                reason = "no_recorded_sample"
+            _miss(reason, mode)
+            continue
+        absent = [q for q in ordered if q not in samples]
+        if absent:
+            # Name the other modes' rows for the queries this mode never ranked.
+            _miss("missing_queries", mode, [r for q in absent for m in by_mode.values() for r in m.get(q, ())],
+                  queries=len(absent))
+        duplicated = [group for group in samples.values() if len(group) > 1]
+        if duplicated:
+            _miss("duplicate_samples", mode, [r for g in duplicated for r in g], queries=len(duplicated))
+        untimed = [r for r in served if _latency_ms(r) is None]
+        if untimed:
+            _miss("missing_latency", mode, untimed, queries=len({_query_identity(r) for r in untimed}))
+
+    mismatched: list[list[Mapping[str, Any]]] = []
+    for identity in ordered:
+        group = [r for samples in by_mode.values() for r in samples.get(identity, ())]
+        if len({frozenset(labels.get(str(r["query_log_id"])) or ()) for r in group}) > 1:
+            mismatched.append(group)
+    if mismatched:
+        _miss("label_mismatch", affected=[r for g in mismatched for r in g], queries=len(mismatched))
+
+    models = {name for mode in EMBEDDING_MODES for name in modes[mode]["model_names"]}
+    if "" in models:
+        _miss("missing_model_identity")
+    if len(models - {""}) > 1:
+        _miss("mixed_model_identity", model_names=sorted(models - {""}))
+    if len(batch) < MIN_QUERIES:
+        _miss("batch_below_threshold", queries=len(batch), required=MIN_QUERIES)
+    if cohort_truncated:
+        _miss("cohort_truncated")
+
+    assessment = {
+        "status": "incomplete" if missing else "complete",
+        "required_modes": list(COMPARISON_MODES),
+        "batch_queries": len(batch),
+        "modes": modes,
+        "unrecognized_ranker_rows": unrecognized,
+        "missing": missing,
+        "metrics": [],
+    }
+    return assessment, by_mode
+
+
+def score(
+    rows: list[dict[str, Any]],
+    labels: dict[str, set[str]],
+    *,
+    cohort_truncated: bool = False,
+) -> dict[str, Any]:
+    labelled = [r for r in rows if labels.get(str(r["query_log_id"]))]
+    # The same query ranked by several modes is one query: count each identity once
+    # per repetition within its busiest mode.
+    per_mode = Counter((RANKER_MODES.get(_ranker_version(r)), _query_identity(r)) for r in labelled)
+    repeats: Counter[tuple[str, str, str, str]] = Counter()
+    for (_, identity), count in per_mode.items():
+        repeats[identity] = max(repeats[identity], count)
+    texts = [identity[3] for identity in repeats.elements()]
+    if len(texts) < MIN_QUERIES:
+        raise ValueError(f"Only {len(texts)} real labelled queries recorded; need at least {MIN_QUERIES}")
+    refuse_templated(texts)
 
     by_group: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in labelled:
         by_group[(r["model_name"], r["retrieval_mode"])].append(r)
-    metrics = []
-    for (model, mode), group in sorted(by_group.items()):
-        qrels = Qrels({str(r["query_log_id"]): {s: 1 for s in labels[str(r["query_log_id"])]} for r in group})
-        run = Run({
-            str(r["query_log_id"]): {sid: float(len(r["returned_source_event_ids"]) - i)
-                                      for i, sid in enumerate(r["returned_source_event_ids"])} or {"": 0.0}
-            for r in group
-        })
-        result = evaluate(qrels, run, ["recall@10", "ndcg@10"])
-        times = sorted(float(r["latency_ms"]) for r in group)
-        metrics.append({
-            "model_name": model, "mode": mode, "queries": len(group),
-            **{k: float(v) for k, v in result.items()},
-            "p95_latency_ms": times[math.ceil(len(times) * 0.95) - 1],
-        })
-    return {"labelled_queries": len(labelled), "metrics": metrics}
+    diagnostics = [
+        {"model_name": model, "mode": mode,
+         **_evaluate({str(r["query_log_id"]): (r, labels[str(r["query_log_id"])]) for r in group})}
+        for (model, mode), group in sorted(by_group.items())
+    ]
+
+    comparison, by_mode = assess_comparison(rows, labels, cohort_truncated=cohort_truncated)
+    if comparison["status"] == "complete":
+        for mode in COMPARISON_MODES:
+            samples = {
+                str(i): (group[0], labels[str(group[0]["query_log_id"])])
+                for i, (_, group) in enumerate(sorted(by_mode[mode].items()))
+                if labels.get(str(group[0]["query_log_id"]))
+            }
+            comparison["metrics"].append({"mode": mode, **_evaluate(samples)})
+    return {"labelled_queries": len(texts), "group_diagnostics": diagnostics, "comparison": comparison}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1735,10 +1905,25 @@ def main(argv: list[str] | None = None) -> int:
             duplicate_source_event_ids=cohort_meta["duplicate_source_event_ids"],
         )
         report["label_recovery"] = recovery
-        report.update(score(rows, labels), status="measured_pending_independent_review")
-        code = 0
+        truncated = cohort_meta["queries_truncated"]
+        # An excluded request is not coverage; an eligible unlabelled one still shows as a mismatch.
+        personas = set(recovery["authorized_personas"])
+        rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
+        # Listed even when scoring is refused below the threshold.
+        report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
+        report.update(score(rows, labels, cohort_truncated=truncated))
+        if report["comparison"]["status"] == "complete":
+            report["status"] = "comparison_complete_pending_independent_review"
+            code = 0
+        else:
+            report.update(status="comparison_incomplete",
+                          reason="Five-mode comparison is incomplete; see comparison.missing")
+            code = 2
     except Exception as exc:  # unavailable is a recorded reason, never a silent pass
         report.update(status="unavailable", reason=str(exc))
+        if "comparison" in report:  # coverage alone is not a comparison without scores
+            report["comparison"]["status"] = "incomplete"
+            report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": str(exc)})
         code = 2
     raw = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.report:
