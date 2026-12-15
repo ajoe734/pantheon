@@ -3,12 +3,12 @@
   "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
   "owner": "Claude",
   "reviewer": "Codex",
-  "base_sha": "501cf63910f18ce2c5cc569bc8b13a5de92ea718",
-  "tested_source_sha": "ab0d8729ddf672b20c65df267cdb5b6a82d4dd62",
+  "base_sha": "ee3d18244e2e5f83a48753994869517646e8be68",
+  "tested_source_sha": "c4fd4104e9d0d9bf24d2a20649f7863d6b72fc3e",
   "source_blobs": {
     "acceptance/state_probes.json": "b9425b98be0196619d82c55c78a0d8dee5cc0cc7",
-    "scripts/acceptance/evolution-research-owner-readback": "efda722ca596f482dd6cbfe2fb143e68b3e680be",
-    "scripts/test_evolution_research_owner_readback.py": "96e96452e23b7f15f171403b8f4533a540497d8b"
+    "scripts/acceptance/evolution-research-owner-readback": "c9a97a406ad26c03efddc86659bccc26f1a52f55",
+    "scripts/test_evolution_research_owner_readback.py": "5030cb232ea4a3bd3387a583da09ca4da9bbae76"
   },
   "reused_unchanged_blobs": {
     "scripts/verify_evolution_owner_recount.py": "6b6776da001e200bdd6a1d73f709ea0c46c2de85",
@@ -39,9 +39,9 @@
   "validations": [
     {
       "command": "pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_dev_acceptance_stage.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py acceptance/test_mgmt_evolution_pages_readable.py acceptance/test_mgmt_strategy_meeting_research_readable.py acceptance/test_paper_ledger_published_positions.py",
-      "at": "ab0d8729ddf672b20c65df267cdb5b6a82d4dd62",
+      "at": "c4fd4104e9d0d9bf24d2a20649f7863d6b72fc3e",
       "exit": 0,
-      "passed": 404
+      "passed": 411
     }
   ],
   "runtime_budget": {
@@ -64,5 +64,10 @@
     "owner_url": "Presence is judged on the same normalized value that is read, so a URL of only slashes is absent and the BFF does not stand in.",
     "needs": "An export without tasks, runs, entries or a needed persona is missing and names research_export; page-capped reads name their source. Differences in data that was read stay failed without needs.",
     "budget": "Daily growth corrected to the measured verdict increment."
+  },
+  "review_corrections_3": {
+    "reviewed_head": "df8ebc92fe6388cc5cbbb9eaee863228a14614c0",
+    "shared_window": "Read times and every observation stamp either verifier collects must fit one 300 s window. Beyond it each item carries the code shared_window and none passes; missing items stay missing. The verifier files are unchanged; the probe observes their stamps.",
+    "owner_read": "An export section whose http_status is not 200 leaves the items that need it missing with research_export (tasks, runs, personas: AC1 and AC2; entries: AC2). Differences in an unaffected item stay failed."
   }
 }
