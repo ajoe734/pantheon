@@ -45,7 +45,7 @@
   ],
   "verification": {
     "command": "pytest acceptance/test_intraday_hosted.py (serial, three bounded batches)",
-    "result": "125 passed; isolated fixtures only, not hosted evidence; offline, no live connection"
+    "result": "132 passed (10 bounded parallel batches, isolated fixtures only, not hosted evidence; offline, no live connection)"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -100,5 +100,11 @@
     "reconciliation record source_refs, official_row_hash, source_refs.official.path/line_sha256 and source_refs.minute raw_response_hash/shard_sha256/content_hash required for D, D+1 and every counted day (missing_native_source_refs lists each path); official hash must be 64-hex, non-zero and equal official_row_hash (official_source_hash_mismatch); minute hashes must equal the manifest entry (minute_source_hash_mismatch)",
     "quarantine quarantined_at and mount measured_at later than now rejected; mount measured_path must be a non-root ancestor of the store path within df_mount; df_error rejected (mount_df_unavailable); test store clock fixed",
     "identity: both identity/deployment.json and identity/version.json listed when absent"
+  ],
+  "review_round_9_fixes": [
+    "replay: every nested object of decision/pending/settlement/grade (including fill) is scanned for replay marks and replay modes; top-level settlement_mode must be absent or delayed_simulated",
+    "producer identity: raw_symbol in decision or decision_out metadata must normalize to the decision symbol (2330.TW accepted, 2317.TW rejected); decision_out.metadata.market_input_event_time is a required native field and must equal the plan event time",
+    "quarantine: the day's minute manifest must be dataset tw_price_1m with the same session_date as the record path; any rejected quarantine record keeps sessions unproven (quarantine_record_rejected)",
+    "corruption: truncated shard gzip and rows lacking fetched_at/reconciled_at/bar_availability_ts become structured unproven results naming file, row index and field instead of raising"
   ]
 }

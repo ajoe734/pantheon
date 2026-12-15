@@ -801,7 +801,7 @@ def test_row_fetched_at_must_come_from_the_supplying_response(root):
 
 def test_pending_replay_mode_is_rejected(root):
     edit(root / "chains" / "c1" / "pending.json", settlement_mode="replay")
-    assert run(root)["checks"]["chain:c1"]["reason"] == "not_delayed_simulated"
+    assert run(root)["checks"]["chain:c1"]["reason"] in {"not_delayed_simulated", "replay_not_evidence"}
 
 
 @pytest.mark.parametrize("name,field", [("pending.json", "status"), ("pending.json", "settlement_mode"),
@@ -961,3 +961,64 @@ def test_both_identity_originals_are_listed_when_absent(root):
         (root / "identity" / (n + ".json")).unlink()
     report = run(root)
     assert {"identity/deployment.json", "identity/version.json"} <= set(report["missing"])
+
+
+# ---- round 9: replay at every layer, raw symbol, quarantine identity, structured corruption
+def test_replay_only_in_fill_or_decision_top_level_is_rejected(root):
+    chain_edit(root, "settlement.json", lambda v: v["fill"].update(evidence_mode="replay"))
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def test_decision_top_level_replay_settlement_mode_is_rejected(root):
+    edit(root / CHAIN / "decision.json", settlement_mode="replay")
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+def test_raw_symbol_must_match_the_decision_symbol(root):
+    edit_meta = lambda v: v["metadata"].update(raw_symbol="2317.TW")
+    chain_edit(root, "decision.json", edit_meta)
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(raw_symbol="2317.TW"))
+    assert reason(run(root))["reason"] == "decision_out_identity"
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(raw_symbol="2330.TW"))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].update(raw_symbol="2330.TW"))
+    assert reason(run(root))["status"] == "passed"
+
+
+def test_missing_market_input_event_time_is_listed(root):
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].pop("market_input_event_time"))
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields" and report["verdict"] == "unproven"
+    assert "c1/pending.json:decision_out.metadata.market_input_event_time" in report["missing"]
+
+
+def test_quarantine_needs_minute_manifest_and_day_identity(root):
+    manifest = root / "store" / "normalized" / "tw_price_1m" / "2026-10-12" / "manifest.json"
+    edit(manifest, dataset="tw_price_daily", session_date="2026-10-14")
+    sessions = run(root)["checks"]["sessions"]
+    assert sessions["status"] == "unproven" and not sessions["quarantined"]
+    assert any(b.get("quarantine") and b["reason"] == "manifest_not_minute_dataset" for b in sessions["rejected_symbol_days"])
+
+
+def test_truncated_d1_shard_is_structured_not_raised(root):
+    shard = root / "store" / "normalized" / "tw_price_1m" / T / (SYMBOL + ".jsonl.gz")
+    data = shard.read_bytes()
+    shard.write_bytes(data[:-12])
+    report = run(root)
+    assert reason(report)["status"] == "unproven" and reason(report)["reason"] == "unreadable_minute_shard"
+    assert any(T in m and SYMBOL in m for m in report["missing"])
+
+
+def test_first_row_without_fetched_at_names_file_row_field(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    rows = store.read_rows(SYMBOL, T)
+    rows[0].pop("fetched_at")
+    import gzip
+    with gzip.open(store.shard_path(SYMBOL, T), "wt", encoding="utf-8") as handle:
+        for r in rows:
+            handle.write(json.dumps(r) + "\n")
+    report = run(root)
+    assert reason(report)["status"] == "unproven"
+    assert any(T in m and "row[0].fetched_at" in m for m in report["missing"])

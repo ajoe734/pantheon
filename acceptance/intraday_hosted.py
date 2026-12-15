@@ -116,8 +116,27 @@ def text(value, code):
     return value
 
 
+def replay_nodes(node):
+    """Every nested object of a native record; a replay mark at any depth is not evidence."""
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from replay_nodes(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from replay_nodes(value)
+
+
 def not_replay(*records):
+    for top in records:
+        for node in replay_nodes(top):
+            for mark in REPLAY_MARKS:
+                need(not node.get(mark), "replay_not_evidence")
+            for key in ("mode", "run_mode", "label", "evidence_mode", "settlement_mode"):
+                need(str(node.get(key)).lower() != "replay", "replay_not_evidence")
+            need(node.get("live_or_paper_evidence") is not False, "replay_not_evidence")
     for record in records:
+        need(record.get("settlement_mode") in (None, SETTLEMENT_MODE), "settlement_mode_conflict")
         meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
         for mark in REPLAY_MARKS:
             need(not record.get(mark) and not meta.get(mark), "replay_not_evidence")
@@ -234,6 +253,20 @@ def read_raw_envelope(path, label):
     return lines[0]["_envelope"], lines[1:]
 
 
+def shard_rows(store, symbol, day):
+    """Stored minute rows; a corrupt shard or a row without its stamp is a structured, named gap."""
+    label = f"normalized/tw_price_1m/{day}/{symbol}"
+    try:
+        rows = store.read_rows(symbol, day)
+    except (OSError, EOFError, ValueError, IntradayStoreError) as exc:
+        raise Unproven("unreadable_minute_shard", f"{label}:shard") from exc
+    gaps = [f"{label}:row[{i}].{k}" for i, r in enumerate(rows)
+            for k in ("bar_start", "fetched_at") if not isinstance(r, dict) or r.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("invalid_or_missing_time", gaps)
+    return rows
+
+
 def check_store_origin(store, symbol, day, fetched):
     """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
     label = f"normalized/tw_price_1m/{day}"
@@ -286,10 +319,11 @@ def check_store_origin(store, symbol, day, fetched):
             supplied.setdefault(parsed["bar_start"], set()).add(got)
     need(want in seen, "raw_source_hash_mismatch")
     need(max(stamps) == fetched, "raw_source_fetched_at_mismatch")
-    shard = {r.get("bar_start"): tuple(r.get(k) for k in BAR_CORE) for r in store.read_rows(symbol, day)}
+    stored = shard_rows(store, symbol, day)
+    shard = {r.get("bar_start"): tuple(r.get(k) for k in BAR_CORE) for r in stored}
     need(shard and shard == expected and entry.get("row_count") == len(expected), "raw_source_shard_mismatch")
     # Each stored row is stamped by the response that actually supplied that minute.
-    for row in store.read_rows(symbol, day):
+    for row in stored:
         need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
     return entry
 
@@ -330,7 +364,14 @@ def day_rows(store, symbol, day, now=None):
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
     need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
-    rows = read_reconciled_rows(store, code, day)
+    try:
+        rows = read_reconciled_rows(store, code, day)
+    except (OSError, EOFError, ValueError, IntradayStoreError) as exc:
+        raise Unproven("unreadable_minute_shard", f"normalized/tw_price_1m/{day}/{code}:shard") from exc
+    gaps = [f"normalized/tw_price_1m/{day}/{code}:reconciled_row[{i}].{k}" for i, r in enumerate(rows)
+            for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "bar_end") if r.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("invalid_or_missing_time", gaps)
     check_row_times(rows, rec)
     need(max(ts(r["bar_availability_ts"]) for r in rows) == available, "record_availability_mismatch")
     need(max(ts(r.get("fetched_at")) for r in rows) == fetched, "row_fetched_at_mismatch")
@@ -356,7 +397,7 @@ def check_sessions(store_root, now=None):
             seen.add(key)
             day_rows(store, symbol, day, now)
             good.setdefault(day, set()).add(key[1])
-        except (Unproven, ValueError, OSError, AttributeError, TypeError, IntradayStoreError) as exc:
+        except (Unproven, ValueError, OSError, EOFError, AttributeError, TypeError, IntradayStoreError) as exc:
             bad.append({"date": day, "symbol": symbol, "reason": getattr(exc, "code", type(exc).__name__)})
             missing.extend(as_list(getattr(exc, "missing", None)))
     quarantined = []
@@ -377,6 +418,8 @@ def check_sessions(store_root, now=None):
                 raise Unproven("missing_original", label)
             if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
                 raise Unproven("unreadable_minute_manifest", label)
+            need(manifest.get("dataset") == DATASET and manifest.get("session_date") == path.parent.name,
+                 "manifest_not_minute_dataset")
             entry = (manifest.get("symbols") or {}).get(native(path.stem))
             if not isinstance(entry, dict):
                 raise Unproven("missing_original", f"normalized/tw_price_1m/{path.parent.name}/manifest.json:symbols.{path.stem}")
@@ -449,6 +492,8 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     not_replay(out, settled["decision_out"])
     out_meta, dmeta = meta_of(out), meta_of(decision)
     need(out["decision_id"] == did and native(out["symbol"]) == native(decision["symbol"]), "decision_out_identity")
+    for meta in (dmeta, out_meta):  # producer's raw_symbol is the original market-input symbol
+        need(meta.get("raw_symbol") is None or native(meta["raw_symbol"]) == native(decision["symbol"]), "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
     keys = ("persona_id", "persona_capital_binding_id")
     for key in keys:
@@ -473,6 +518,8 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
         for key, want in (("market_input_event_time", plan["bar_event_time"]),
                           ("execution_target_bar_start", plan["execution_target_bar_start"])):
             need(key not in meta or ts(meta[key]) == ts(want), "decision_out_" + key)
+        if label == "decision_out":
+            need(ts(meta.get("market_input_event_time")) == ts(plan["bar_event_time"]), "decision_out_market_input_event_time")
     need(ts(dmeta["market_input_observed_at"]) == ts(out_meta["market_input_observed_at"]), "market_input_observed_conflict")
     for top in (decision, out):
         if top.get("bar_availability_ts") is not None:
@@ -480,7 +527,7 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
 
 
 PLAN_FIELDS = ('bar_frequency', 'horizon_bars', 'decision_day', 'target_day', 'decision_time', 'bar_event_time', 'bar_availability_ts', 'window_closes_at', 'execution_target_bar_start', 'expires_at')
-OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts')
+OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts', 'metadata.market_input_event_time')
 NATIVE_FIELDS = {
     "decision": ("decision_id", "symbol", "tenant_id", "timestamp", "direction", "binding_id",
                  "metadata.decision_time", "metadata.market_input_observed_at",
@@ -532,6 +579,8 @@ def check_chain(chain, store, now):
         need(record.get("decision_id") == did, "decision_id_mismatch")
         need(native(record.get("symbol", symbol) if record is graded else record["symbol"]) == code, "symbol_mismatch")
     not_replay(decision, pending, settled, graded)
+    need(isinstance(settled.get("fill"), dict), "missing_fill")
+    not_replay(settled["fill"])
     plan = pending.get("plan")
     need(isinstance(plan, dict), "missing_plan")
     need(pending.get("status") == STATUS_PENDING and pending.get("fill") is None, "pending_original_not_pending")
@@ -652,10 +701,13 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
     else:
         sessions = check_sessions(store_root, now)
         enough = (sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
-                  and not sessions["missing_originals"])
+                  and not sessions["missing_originals"]
+                  and not any(b.get("quarantine") for b in sessions["rejected_symbol_days"]))
         reason = (None if enough else
                   "fewer_than_20_distinct_sessions" if sessions["session_count"] < MIN_SESSIONS else
-                  "original_missing" if sessions["missing_originals"] else "no_quarantine_with_reason")
+                  "original_missing" if sessions["missing_originals"] else
+                  "quarantine_record_rejected" if any(b.get("quarantine") for b in sessions["rejected_symbol_days"]) else
+                  "no_quarantine_with_reason")
         report["checks"]["sessions"] = {"status": "passed" if enough else "unproven", "reason": reason, **sessions}
         report["missing"].extend(sessions["missing_originals"])
         if not enough and not sessions["quarantined"]:
