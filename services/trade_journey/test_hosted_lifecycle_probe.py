@@ -293,28 +293,52 @@ def test_signal_snapshot_fails_closed_on_bad_rows(signal_db, payload, code):
 
 
 def test_signal_snapshot_reads_one_readonly_snapshot(signal_db, monkeypatch):
-    """A commit between the count and the read is invisible to both."""
+    """A commit while the statement runs is invisible to its count and rows.
+
+    The patched join condition waits on an advisory lock after the statistics
+    were computed, so the writer commits between filtering and returning rows.
+    """
     import asyncpg
 
     dsn, _ = signal_db
-    fetchrow = asyncpg.Connection.fetchrow
+    lock_key = uuid.uuid4().int % 2**62
+    join = "ON stats.row_count <= $4"
+    assert probe._SIGNAL_SNAPSHOT_SQL.count(join) == 1
+    monkeypatch.setattr(probe, "_SIGNAL_SNAPSHOT_SQL", probe._SIGNAL_SNAPSHOT_SQL.replace(
+        join, f"ON pg_advisory_xact_lock_shared({lock_key}) IS NOT NULL AND stats.row_count <= $4"
+    ))
+    fetch = asyncpg.Connection.fetch
     seen: list[tuple[str, str]] = []
 
-    async def fetchrow_then_commit(self, query, *args, **kwargs):
-        result = await fetchrow(self, query, *args, **kwargs)
+    async def recording_fetch(self, query, *args, **kwargs):
         seen.append((
             await self.fetchval("SHOW transaction_isolation"),
             await self.fetchval("SHOW transaction_read_only"),
         ))
+        return await fetch(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", recording_fetch)
+
+    async def read_across_a_commit():
         writer = await asyncpg.connect(dsn)
         try:
+            await writer.execute("SELECT pg_advisory_lock($1)", lock_key)
+            reader = asyncio.create_task(_signal_source(dsn).snapshot_signals(["sig-a"]))
+            deadline = time.monotonic() + 10
+            while not await writer.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)"
+            ):
+                assert not reader.done()
+                if time.monotonic() > deadline:
+                    pytest.fail("the reader never reached the advisory lock")
+                await asyncio.sleep(0.02)
             await _insert_signal_rows(writer, [_signal_row("concurrent", signal_id="sig-a")])
+            await writer.execute("SELECT pg_advisory_unlock($1)", lock_key)
+            return await reader
         finally:
             await writer.close()
-        return result
 
-    monkeypatch.setattr(asyncpg.Connection, "fetchrow", fetchrow_then_commit)
-    rows = asyncio.run(_signal_source(dsn).snapshot_signals(["sig-a"]))
+    rows = asyncio.run(read_across_a_commit())
     assert seen == [("repeatable read", "on")]
     assert [r["event_id"] for r in rows] == ["late-fill", "late-duplicate", "early"]
     monkeypatch.undo()
