@@ -713,3 +713,44 @@ def test_cap_orders_by_instant_not_by_string(monkeypatch) -> None:
     newer = [i for i, f in enumerate(fills) if f["booked_at"] == "2026-12-03T23:36:20.500Z"][0]
     older = [i for i, f in enumerate(fills) if f["booked_at"] == "2026-12-03T23:36:20Z"][0]
     assert newer < older
+
+
+# -- unvalued owner rows (equity null, nulls.equity = no_known_owner_valuation) ------
+
+def _unvalued_row(as_of: str) -> Dict[str, Any]:
+    """The real RuntimeSummaryProjectionStore heartbeat row (test_pool_risk_snapshot)."""
+    return {"as_of": as_of, "equity": None, "initial_cash": None, "gross_exposure": None,
+            "nulls": {"equity": "no_known_owner_valuation"}}
+
+
+def test_unvalued_first_row_keeps_session_start_and_owner_reason(monkeypatch) -> None:
+    accounts = {RT_2330: _late_start_account(RT_2330)}
+    rows = accounts[RT_2330]["summary"]["pool_risk_snapshots"]
+    first = rows[0]["as_of"]
+    rows[0] = _unvalued_row(first)
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_2330).json()
+    equity = body["data"]["equity"]
+    assert len(equity["series"]) == len(rows) == 5
+    assert equity["series_start"] == first == "2026-12-10"
+    head = equity["series"][0]
+    assert head["session"] == "2026-12-10" and head["equity"] is None
+    assert head["pnl"] is None and head["return_on_initial_cash"] is None
+    assert head["null_reason"] == "no_known_owner_valuation"
+    assert equity["unvalued_row_count"] == 1 and equity["valued_row_count"] == 4
+    assert equity["invalid_row_count"] == 0
+    assert "paper_equity_series" not in body["meta"]["surfaces"]
+
+
+def test_all_unvalued_rows_are_unavailable_not_an_empty_success(monkeypatch) -> None:
+    accounts = {RT_2330: _late_start_account(RT_2330)}
+    accounts[RT_2330]["summary"]["pool_risk_snapshots"] = [_unvalued_row("2026-12-10")]
+    client = _client(_Store(accounts), _History(accounts), monkeypatch)
+    body = _get(client, RT_2330).json()
+    equity = body["data"]["equity"]
+    assert [p["session"] for p in equity["series"]] == ["2026-12-10"] and equity["series_start"] == "2026-12-10"
+    assert equity["valued_row_count"] == 0
+    assert body["meta"]["surfaces"]["paper_equity_series"] == {
+        "status": "unavailable", "source": "telemetry_runtime_summaries", "reason": "no_known_owner_valuation"}
+    assert body["data"]["status"] == "partial"
+    assert paper_results.equity_unavailable_reason(equity) == "no_known_owner_valuation"

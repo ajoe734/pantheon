@@ -122,5 +122,14 @@
     "tests": "test_strategy_paper_results.py: +0.01/-0.01 pass, +-0.010001 fail, fill_count mismatch fails, instant ordering at 508 fills; file 46 passed",
     "other_failures": "hide_retired_personas and other residuals reproduce on frozen base 2abfcc7be2 (not this task)",
     "hosted_verification": "none; functional evidence only"
+  },
+  "review_round_6": {
+    "findings": [
+      "AC5/7/10: paper_results.project_equity dropped dated owner rows with equity=null (nulls.equity=no_known_owner_valuation): late-start account lost a session and shifted series_start; an all-unvalued list returned ok with series=[] and the probe passed"
+    ],
+    "fix": "project_equity keeps every in-range dated row; null equity/pnl/return with null_reason from the owner; counters valued_row_count/unvalued_row_count; equity_unavailable_reason marks meta.surfaces.paper_equity_series unavailable when no retained row is valued (truly empty list stays a valid empty series); probe fails on paper_results_equity_unvalued and paper_results_equity_surface_unavailable",
+    "tests": "test_strategy_paper_results.py: mixed (first row unvalued, 5 sessions, series_start 2026-12-10) and all-unvalued (unavailable, partial) with the real heartbeat row shape; legitimate [] case retained; acceptance probe tests for all-unvalued fail, empty pass, surface unavailable fail; 113 passed across paper results + probe + pool_risk_snapshot",
+    "other_failures": "test_bff_strategy_persona_contract persona tests fail with this task's changes as before (see pre_existing_failures_not_caused_by_this_task)",
+    "hosted_verification": "none; functional evidence only"
   }
 }

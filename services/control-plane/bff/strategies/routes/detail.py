@@ -278,6 +278,12 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                             "telemetry_runtime_summaries", reason=refusal or "ledger_account_facts_missing")
                     if isinstance(summary.get("pool_risk_snapshots"), list):
                         data["equity"] = paper_results.project_equity(summary, fills_all)
+                        no_valuation = paper_results.equity_unavailable_reason(data["equity"])
+                        if no_valuation is not None:
+                            # Dated rows with no owner valuation are not a drawable
+                            # series and not an empty one: name the owner reason.
+                            surfaces["paper_equity_series"] = _surface(
+                                "telemetry_runtime_summaries", reason=no_valuation)
                     else:
                         surfaces["paper_equity_series"] = _surface(
                             "telemetry_runtime_summaries", reason="pool_risk_snapshots_missing")

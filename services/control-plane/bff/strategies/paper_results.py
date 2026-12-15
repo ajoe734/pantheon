@@ -226,8 +226,10 @@ def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]
         started_before_cutoff = first_session < LEDGER_CONTINUOUS_FROM
     rows = [r for r in summary.get("pool_risk_snapshots") or [] if isinstance(r, dict) and isinstance(r.get("as_of"), str)]
     rows.sort(key=lambda r: r["as_of"])
+    malformed = len(summary.get("pool_risk_snapshots") or []) - len(rows)
     series: List[Dict[str, Any]] = []
-    excluded = invalid = 0
+    excluded = valued = unvalued = 0
+    invalid = malformed
     for row in rows:
         session = row["as_of"][:10]
         if started_before_cutoff and session < LEDGER_CONTINUOUS_FROM:
@@ -235,12 +237,22 @@ def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]
             continue
         equity = _num(row.get("equity"))
         initial = _num(row.get("initial_cash")) or initial_default
-        if equity is None or not initial:
-            invalid += 1
-            continue
-        pnl = equity - initial
-        series.append({"session": session, "equity": equity, "pnl": _round(pnl),
-                       "return_on_initial_cash": pnl / initial})
+        nulls = row.get("nulls") if isinstance(row.get("nulls"), dict) else {}
+        point: Dict[str, Any] = {"session": session, "equity": equity, "pnl": None,
+                                 "return_on_initial_cash": None, "null_reason": None}
+        if equity is None:
+            # A dated owner row without a valuation stays in the series: the
+            # session exists, its derived values are null, the owner reason is kept.
+            point["null_reason"] = str(nulls.get("equity") or "equity_missing")
+            unvalued += 1
+        elif not initial:
+            point["null_reason"] = "initial_cash_missing"
+            unvalued += 1
+        else:
+            pnl = equity - initial
+            point.update(pnl=_round(pnl), return_on_initial_cash=pnl / initial)
+            valued += 1
+        series.append(point)
     if started_before_cutoff:
         start = LEDGER_CONTINUOUS_FROM
         reason = ("Equity before 2026-12-03 was computed on books reset at each binding replacement; "
@@ -249,4 +261,19 @@ def project_equity(summary: Dict[str, Any], fills: Optional[List[Dict[str, Any]]
         start = series[0]["session"] if series else None
         reason = "account started on or after 2026-12-03; every retained row is kept"
     return {"series": series, "series_start": start, "series_start_reason": reason,
-            "excluded_row_count": excluded, "invalid_row_count": invalid}
+            "excluded_row_count": excluded, "invalid_row_count": invalid,
+            "valued_row_count": valued, "unvalued_row_count": unvalued}
+
+
+def equity_unavailable_reason(equity: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why a projected equity section cannot be drawn, else None.
+
+    A truly empty owner list (no rows at all, or none after the boundary) is a
+    legitimate empty series. Retained rows with no valuation at all are not.
+    """
+    if not isinstance(equity, dict) or not equity.get("series"):
+        return None
+    if equity.get("valued_row_count"):
+        return None
+    reasons = sorted({p.get("null_reason") for p in equity["series"] if p.get("null_reason")})
+    return reasons[0] if len(reasons) == 1 else "no_known_owner_valuation"

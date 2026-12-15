@@ -261,6 +261,28 @@ def test_paper_results_ledger_mismatch_and_early_equity_row_fail():
                for f in probe.check(_paper_fetch(body))["failed"])
 
 
+def test_paper_results_all_unvalued_equity_fails_but_empty_list_passes():
+    body = _paper_body()
+    body["data"]["equity"] = {"series": [{"session": "2026-12-10", "equity": None, "pnl": None,
+                                          "null_reason": "no_known_owner_valuation"}],
+                              "series_start": "2026-12-10", "valued_row_count": 0, "unvalued_row_count": 1}
+    failed = probe.check(_paper_fetch(body))["failed"]
+    assert any(f.startswith("paper_results_equity_unvalued") for f in failed), failed
+    body["data"]["equity"]["series"][0]["equity"] = 1.0
+    body["data"]["equity"]["valued_row_count"] = 1
+    assert probe.check(_paper_fetch(body))["passed"]
+    empty = _paper_body()
+    empty["data"]["equity"] = {"series": [], "series_start": None, "valued_row_count": 0}
+    assert probe.check(_paper_fetch(empty))["passed"]
+
+
+def test_paper_results_equity_surface_unavailable_fails():
+    body = _paper_body()
+    body["meta"] = {"surfaces": {"paper_equity_series": {"status": "unavailable", "reason": "no_known_owner_valuation"}}}
+    assert any(f.startswith("paper_results_equity_surface_unavailable")
+               for f in probe.check(_paper_fetch(body))["failed"])
+
+
 def test_paper_results_read_failure_fails():
     report = probe.check(_paper_fetch({}, raises="http_503"))
     assert any(f.startswith("paper_results_read_failed") and f.endswith("http_503") for f in report["failed"])

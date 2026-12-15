@@ -84,6 +84,9 @@ def _paper_results_failures(fetch, rows):
             # A running strategy with no admitted binding is a discrepancy, never a skip.
             failures.append(f"paper_results_{data.get('reason') or 'empty'}:{sid}:totalTrades={row.get('totalTrades')}")
             continue
+        eq_surface = ((body.get("meta") or {}).get("surfaces") or {}).get("paper_equity_series")
+        if isinstance(eq_surface, dict) and eq_surface.get("status") != "ok" and data.get("equity") is not None:
+            failures.append(f"paper_results_equity_surface_unavailable:{sid}:{eq_surface.get('reason')}")
         for section in ("account", "fills", "costs", "equity"):
             if data.get(section) is None:
                 failures.append(f"paper_results_section_unavailable:{sid}:{section}")
@@ -97,6 +100,10 @@ def _paper_results_failures(fetch, rows):
             failures.append(f"paper_results_slippage_not_not_modeled:{sid}")
         equity = data.get("equity") if isinstance(data.get("equity"), dict) else None
         if equity is not None:
+            series = equity.get("series") or []
+            if series and not equity.get("valued_row_count"):
+                # Dated owner rows with no valuation are not a legitimate empty series.
+                failures.append(f"paper_results_equity_unvalued:{sid}:{series[0].get('null_reason')}")
             start = equity.get("series_start")
             early = [p.get("session") for p in equity.get("series") or []
                      if start and str(p.get("session") or "") < str(start)]
