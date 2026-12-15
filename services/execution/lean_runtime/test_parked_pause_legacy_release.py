@@ -1229,3 +1229,150 @@ def test_decision_origin_without_a_written_key_fails(key, replacement):
     report = run(bindings, stores)
     assert_failed(report, "invalid_outcome_evidence", did)
     assert report["failures"] == ["invalid_outcome_evidence:" + did]
+
+
+# Two-field markers: the writer before 1a245a5ab6 enqueued with the source binding only.
+TWO_KEYS = {"decision_id", "enqueued"}
+SOURCE_RETIRED_END = "2026-12-02T20:00:00Z"
+
+
+def two_field_world(*, replacement=False):
+    bindings, stores, records, did = released_world(replacement=replacement)
+    marker = records[did + "#intraday-enqueued"]
+    records[did + "#intraday-enqueued"] = {key: marker[key] for key in TWO_KEYS}
+    return bindings, stores, records, did
+
+
+def test_two_field_marker_is_judged_like_a_self_release_and_waits_for_a_clock():
+    bindings, stores, _, did = two_field_world()
+    report = run(bindings, stores)
+    assert report["failures"] == [] and report["legacy"] == []
+    assert report["waiting"] == ["release_time_missing:" + did]
+    assert report["exit_code"] == 77
+
+
+def test_two_field_marker_matches_the_three_field_self_release_verdict():
+    for closed in (False, True):
+        three = released_world(replacement=False)
+        two = two_field_world()
+        if closed:
+            retire_destination(three[0])
+            retire_destination(two[0])
+        a, b = run(three[0], three[1]), run(two[0], two[1])
+        assert [k.split(":")[0] for k in a["waiting"]] == [k.split(":")[0] for k in b["waiting"]]
+        assert (a["exit_code"], bool(a["legacy"]), bool(a["failures"])) == (b["exit_code"], bool(b["legacy"]), bool(b["failures"]))
+
+
+def test_two_field_marker_on_a_retired_source_is_unproven_not_invalid():
+    bindings, stores, _, did = two_field_world()
+    retire_destination(bindings)
+    report = run(bindings, stores)
+    assert report["waiting"] == ["release_pause_unproven:" + did]
+    assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []
+
+
+@pytest.mark.parametrize("keys", [
+    {"decision_id", "enqueued", "released_at"},
+    {"decision_id", "enqueued", "decision_origin"},
+    {"decision_id", "enqueued", "released_to_binding_id", "released_at"},
+    {"decision_id", "enqueued", "released_to_binding_id", "decision_origin"},
+    {"decision_id", "released_to_binding_id"},
+    {"decision_id"},
+    {"decision_id", "enqueued", "other"},
+])
+def test_only_the_exact_old_key_sets_are_accepted(keys):
+    bindings, stores, records, did = two_field_world()
+    retire_destination(bindings)
+    records[did + "#intraday-enqueued"] = {key: {"decision_id": did, "enqueued": 1}.get(key) for key in keys}
+    records[did + "#intraday-enqueued"]["released_to_binding_id"] = (
+        bindings[0]["binding_id"] if "released_to_binding_id" in keys else None) or None
+    if "released_to_binding_id" not in keys:
+        del records[did + "#intraday-enqueued"]["released_to_binding_id"]
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def test_five_field_marker_without_released_at_still_fails():
+    bindings, stores, records, did = two_field_world()
+    records[did + "#intraday-enqueued"].update(released_to_binding_id=bindings[0]["binding_id"], decision_origin=None)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def test_two_field_marker_cannot_release_to_a_replacement_named_by_the_settlement():
+    bindings, stores, _, did = two_field_world(replacement=True)
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+@pytest.mark.parametrize("settled_at", ["2026-12-02T20:00:01Z", "2026-11-01T00:00:00Z"])
+def test_two_field_settled_clock_outside_the_source_lifetime_fails(settled_at):
+    bindings, stores, records, did = two_field_world()
+    retire_destination(bindings)
+    records[did + "#intraday-settlement"]["settled_at"] = settled_at
+    assert_failed(run(bindings, stores), "invalid_outcome_evidence", did)
+
+
+def test_two_field_whole_release_window_paused_fails():
+    bindings, stores, _, did = two_field_world()
+    source = retire_destination(bindings)
+    # The operator pause runs from the decision clock to RESUMED; a market pause takes over to the retirement.
+    source["metadata"]["operator_pause_window"]["paused_at"] = "2026-12-01T07:00:00Z"
+    market_pause(source, RESUMED, SOURCE_RETIRED_END)
+    assert_failed(run(bindings, stores), "paused_enqueued", did)
+
+
+def test_two_field_settled_clock_inside_a_pause_fails():
+    bindings, stores, records, did = two_field_world()
+    source = retire_destination(bindings)
+    market_pause(source, "2026-12-02T12:30:00Z", "2026-12-02T13:00:00Z")
+    records[did + "#intraday-settlement"]["settled_at"] = "2026-12-02T12:30:00Z"
+    assert_failed(run(bindings, stores), "settled_while_paused", did)
+
+
+def test_two_field_partly_paused_window_is_never_a_pass():
+    bindings, stores, _, did = two_field_world()
+    source = retire_destination(bindings)
+    market_pause(source, "2026-12-02T12:00:00Z", "2026-12-02T13:00:00Z")
+    report = run(bindings, stores)
+    assert report["waiting"] == ["release_pause_unproven:" + did]
+    assert report["exit_code"] == 77 and report["failures"] == report["legacy"] == []
+
+
+HOSTED_DAYS = ["2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24", "2026-11-27", "2026-11-30"]
+
+
+def retarget(records, did, day):
+    """Move one decision to another target day, keeping every record consistent."""
+    from datetime import date, timedelta
+    target = date.fromisoformat(day)
+    decided = (target - timedelta(days=1)).isoformat() + "T08:00:00Z"
+    following = (target + timedelta(days=1)).isoformat()
+    for name in ("#intraday-pending", "#intraday-settlement"):
+        record = records[did + name]
+        record["plan"].update(decision_day=decided[:10], target_day=day, decision_time=decided,
+                              execution_target_bar_start=day + "T01:00:00Z",
+                              expires_at=following + "T00:55:00Z")
+        record["decision_out"]["timestamp"] = decided
+        if "target_day" in record:
+            record["target_day"] = day
+    fill = records[did + "#intraday-settlement"]["fill"]
+    fill.update(bar_start=day + "T09:00:00+08:00", price_observed_at=following + "T07:34:57+08:00")
+    return decided
+
+
+def test_hosted_shape_replay_has_no_failure_and_exits_77():
+    bindings, stores, records, base = two_field_world()
+    source = bindings[0]
+    source["effective_at"] = "2026-11-18T07:00:02Z"
+    retire_destination(bindings, "2026-12-02T10:12:43Z")
+    # The base row is the three-field row of 2026-12-02; the others are the two-field rows.
+    records[base + "#intraday-enqueued"]["released_to_binding_id"] = source["binding_id"]
+    for number, day in enumerate(HOSTED_DAYS):
+        did = add_sample(stores, records, base, source["binding_id"], f"-{number}")
+        del records[did + "#intraday-enqueued"]["released_to_binding_id"]
+        retarget(records, did, day)
+        records[index_slot_id(source["binding_id"], "2026-11-18", number)] = {"decision_id": did}
+        assert set(records[did + "#intraday-enqueued"]) == TWO_KEYS
+    del records[index_slot_id(source["binding_id"], "2026-12-01", 1)]  # helper slot for the cloned row
+    report = run(bindings, stores)
+    assert report["failures"] == []
+    assert report["exit_code"] == 77
+    assert len(report["waiting"]) + len(report["legacy"]) == len(HOSTED_DAYS) + 1

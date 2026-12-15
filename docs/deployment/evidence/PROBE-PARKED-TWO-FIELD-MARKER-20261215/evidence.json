@@ -1,0 +1,19 @@
+{
+  "task_id": "PROBE-PARKED-TWO-FIELD-MARKER-20261215",
+  "scope": "functional evidence only; hosted verification belongs to the operator acceptance task",
+  "change": "acceptance/probes/paper-parked-operator-pause: a marker with exactly decision_id and enqueued is routed to _judge_pre_r2_release with the source binding as release destination (_marker_destination, _is_old_marker; _destination_at and check() use them). Only the exact two-field and three-field key sets are old shapes.",
+  "marker_shapes": {
+    "list_command": "git log --format='%h %s' -S'released_to_binding_id' -S'released_at' -S'decision_origin' -- services/execution/lean_runtime/paper_signal_producer.py",
+    "two_fields": "decision_id, enqueued: from 455f776534, ended by 1a245a5ab6; destination is the source binding",
+    "three_fields": "adds released_to_binding_id: from 1a245a5ab6 (#8124), ended by 900169d0ff",
+    "five_fields": "adds released_at and decision_origin: from 900169d0ff; a five-field marker without released_at still fails"
+  },
+  "test_runs": {
+    "old_probe_5b593f27ce": {"command": "pytest services/execution/lean_runtime/test_parked_pause_legacy_release.py", "result": "7 failed, 552 passed", "exit_code": 1, "note": "the 7 failures are the new two-field tests, including the hosted-shape replay"},
+    "new_probe": {"command": "pytest test_parked_pause_legacy_release.py test_paper_parked_operator_pause.py", "result": "620 passed", "exit_code": 0, "note": "legacy file 559 tests, of which 10 added"}
+  },
+  "hosted_replay": "test_hosted_shape_replay_has_no_failure_and_exits_77: source effective 2026-11-18T07:00:02Z retired 2026-12-02T10:12:43Z, six two-field rows (target days 11-19, 11-20, 11-23, 11-24, 11-27, 11-30) and one three-field row (12-02): zero failures, exit 77, all seven rows waiting as release_pause_unproven",
+  "pending_discovery": "PENDING_DISCOVERY_DAYS is 45. Undecided old rows keep the probe at exit 77 until their decision day leaves that window: about 2027-01-02 for the earliest (decision day 2026-11-18) and about 2027-01-15 for the latest (decision day 2026-12-01). A real violation (paused_enqueued, settled_while_paused, official_open, invalid_outcome_evidence) still exits 1 meanwhile; tests cover each.",
+  "assertions_changed": "none; no existing test weakened or deleted",
+  "scope_check": "only the probe, its test file and this evidence file changed; the probe stays read-only"
+}
