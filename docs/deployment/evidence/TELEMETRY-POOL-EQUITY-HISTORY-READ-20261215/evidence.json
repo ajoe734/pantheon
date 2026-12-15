@@ -1,0 +1,72 @@
+{
+ "task_id": "TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215",
+ "scope": "functional only; hosted verification is the operator acceptance task (deadline 2026-12-29); no VM or SSH access used",
+ "design": {
+  "telemetry": "GET /api/telemetry/runtime-summaries/<runtime_id>?include=pool_equity_history adds pool_equity_history [{as_of,equity,initial_cash}] built from the unclipped retained rows by pool_risk_snapshot.equity_history; served_rows() is the single pool+placeholder row rule shared with served_view; unknown include -> 400 UNKNOWN_INCLUDE; list route and default single response unchanged; OBSERVATION_ROWS stays 20",
+  "bff": "strategies paper-results makes one extra owner read (owner_reads.telemetry_pool_equity_history) and projects equity from it; no longer reads pool_risk_snapshots; typed reasons equity_history_incomplete / owner_retained_days_missing / pool_equity_history_missing / equity_missing"
+ },
+ "runtime_budget": {
+  "new_job": false,
+  "new_writer": false,
+  "new_table": false,
+  "new_route": false,
+  "measured_in_process_store_read": {
+   "20": {
+    "retained": 20,
+    "history_rows": 20,
+    "default_bytes": 72182,
+    "default_ms": 1.022,
+    "include_bytes": 73627,
+    "include_ms": 1.085,
+    "history_only_bytes": 1420
+   },
+   "400": {
+    "retained": 400,
+    "history_rows": 400,
+    "default_bytes": 34738,
+    "default_ms": 0.836,
+    "include_bytes": 63163,
+    "include_ms": 1.129,
+    "history_only_bytes": 28400
+   }
+  },
+  "note": "400-day case is the idle never-filled backfill shape (smaller rows); 20-day case is real valuation rows. ms is mean in-process store read, not network."
+ },
+ "tests": {
+  "telemetry/test_pool_risk_snapshot.py": "41 passed (incl. 60 days from 2026-12-03, default identical, 400 cap, pool+placeholder rule, cold restart + heartbeat unchanged, unclipped source)",
+  "telemetry/test_main_routes.py": "route include/unknown include 400/default identical/list unchanged",
+  "bff/tests/test_strategy_paper_results.py": "60 rows start 2026-12-03; shortened list named incomplete; rows+excluded==retained; one extra owner read and none on detail/list; read failure typed",
+  "acceptance/test_mgmt_strategy_meeting_research_readable.py": "probe fails when len(series) + excluded_row_count != owner_retained_days (invalid_row_count is NOT added, so an undated owner row fails it; counter-example with the recorded 0050 last as_of null); no new probe id"
+ },
+ "changed_assertions": [
+  {
+   "test": "test_summary_without_pool_risk_snapshots_marks_equity_unavailable",
+   "change": "expected reason pool_risk_snapshots_missing -> pool_equity_history_missing",
+   "why": "the route no longer reads or names pool_risk_snapshots (guard exception removed); same typed unavailable outcome"
+  },
+  {
+   "test": "test_unvalued_first_row_keeps_session_start_and_owner_reason / test_all_unvalued_rows_are_unavailable_not_an_empty_success",
+   "change": "null_reason no_known_owner_valuation -> equity_missing",
+   "why": "acceptance fixes the history row to as_of, equity, initial_cash only, so the owner nulls reason is not carried; row stays in series, still unavailable when none valued"
+  },
+  {
+   "test": "acceptance probe tests with hand-built equity dicts",
+   "change": "added owner_retained_days to the dicts",
+   "why": "probe now requires it (acceptance 6)"
+  },
+  {
+   "test": "test_snapshot_guard_excuses_only_pool_risk_snapshots_in_two_exact_paths",
+   "change": "replaced by test_snapshot_guard_has_no_excused_path_and_the_paper_results_files_are_clean; DISPLAY_ONLY_SNAPSHOT_READERS removed",
+   "why": "brief: remove the prior task's narrow exception; the guard is stricter (no path excused, both files asserted clean, risk_budget_factor still checked in them)"
+  }
+ ],
+ "known_limits": [
+  "when the first fill predates 2026-12-03 series_start is the fixed boundary by design (prior task), so a shortened list is caught by history_incomplete_reason, not by series_start"
+ ],
+ "review_round_2": {
+  "probe": "invalid_row_count no longer counted; counter-example test with recorded 0050 last as_of null (15 + 0 != 16 fails)",
+  "single_read_binding": "detail.py applies select_binding_summary and capital_pool_id equality to the equity body; mismatch -> equity null, reason pool_equity_history_binding_mismatch, other sections kept; two tests (binding rollover, other pool)",
+  "ac5": "test_pool_risk_snapshot.py: cold rebuild from empty store with original events, and replay after old heartbeats removed; full unclipped rows and history compared",
+  "ac3": "test_strategy_paper_results.py: account whose first fill is 2026-12-03+: new read series_start 2026-12-03 with 60 rows, old read (20 rows) start moves"
+ }
+}

@@ -233,10 +233,19 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                 # is known, the summary is whatever telemetry returned.
                 history_f = _start(lambda: owner_reads.telemetry_paper_account_history(
                     account_ref["runtime_id"], account_ref["binding_id"]))
+                equity_f = _start(lambda: owner_reads.telemetry_pool_equity_history(account_ref["runtime_id"]))
                 try:
                     history, history_error = _join(history_f), None
                 except Exception as exc:  # noqa: BLE001 - owner refusal, timeout or transport
                     history, history_error = None, exc
+                equity_history: Optional[Dict[str, Any]] = None
+                equity_error: Optional[str] = None
+                try:
+                    equity_history = _join(equity_f)
+                    if not isinstance(equity_history.get("pool_equity_history"), list):
+                        equity_history, equity_error = None, "pool_equity_history_missing"
+                except Exception as exc:  # noqa: BLE001
+                    equity_error = paper_results.owner_error_reason(exc)
                 summary: Optional[Dict[str, Any]] = None
                 summary_error: Optional[str] = None
                 try:
@@ -249,6 +258,16 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                             summary_error = "runtime_summary_not_current"
                 except Exception as exc:  # noqa: BLE001
                     summary_error = paper_results.owner_error_reason(exc)
+                if equity_history is not None and summary_error is None:
+                    # The equity body is a second read: the same binding join as the
+                    # list and the same account pool as the summary, or it is not used.
+                    try:
+                        same_binding = ctx.select_binding_summary(
+                            selection["binding"], [equity_history], snapshot_at) is not None
+                    except Exception:  # noqa: BLE001
+                        same_binding = False
+                    if not same_binding or equity_history.get("capital_pool_id") != summary.get("capital_pool_id"):
+                        equity_history, equity_error = None, "pool_equity_history_binding_mismatch"
                 facts = paper_results.ledger_facts(summary) if summary_error is None else None
                 refusal = paper_results.current_ledger_refusal(summary) if summary_error is None else None
                 currency = None
@@ -276,17 +295,22 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                     else:
                         surfaces["paper_ledger_facts"] = _surface(
                             "telemetry_runtime_summaries", reason=refusal or "ledger_account_facts_missing")
-                    if isinstance(summary.get("pool_risk_snapshots"), list):
-                        data["equity"] = paper_results.project_equity(summary, fills_all)
+                    if equity_history is not None:
+                        data["equity"] = paper_results.project_equity(summary, fills_all, equity_history)
                         no_valuation = paper_results.equity_unavailable_reason(data["equity"])
-                        if no_valuation is not None:
+                        if data["equity"]["history_incomplete_reason"] is not None:
+                            # A shortened series is never presented as the whole history.
+                            surfaces["paper_equity_series"] = _surface(
+                                "telemetry_runtime_summaries",
+                                reason=data["equity"]["history_incomplete_reason"])
+                        elif no_valuation is not None:
                             # Dated rows with no owner valuation are not a drawable
                             # series and not an empty one: name the owner reason.
                             surfaces["paper_equity_series"] = _surface(
                                 "telemetry_runtime_summaries", reason=no_valuation)
                     else:
                         surfaces["paper_equity_series"] = _surface(
-                            "telemetry_runtime_summaries", reason="pool_risk_snapshots_missing")
+                            "telemetry_runtime_summaries", reason=equity_error or "pool_equity_history_missing")
                 else:
                     surfaces["paper_runtime_summary"] = _surface(
                         "telemetry_runtime_summaries", reason=summary_error)

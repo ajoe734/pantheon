@@ -294,7 +294,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
 
     Asked after the demand match and before the Governance proposal. It applies the checks the evaluation itself
     will apply (the weekly template evaluation is not running a batch, memory allows a 60-symbol evaluation, and
-    the governed evaluation dataset loads, and any declared fundamental inputs cover the full governed boundary
+    the governed evaluation dataset loads, and any declared fundamental inputs cover every filer in the governed boundary
     before the gate's in-sample window starts), so no card is approved while its data is unavailable."""
     from services.research.alpha_replication.admission import card_fundamental_coverage_reason
     from services.research.alpha_replication.card_production_wiring import (

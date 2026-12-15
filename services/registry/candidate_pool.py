@@ -23,6 +23,13 @@ from . import factor_rule as fr
 CADENCES = ("daily", "weekly", "monthly", "quarterly")
 MARKET_FEATURE_KEY = "candidate_pool_market"
 
+# Shared with gate coverage and PIT history, so the same declared inputs select the filer pool.
+GATE_MARKET_FUNDAMENTAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "tw_monthly_revenue": ("revenue", "mom", "yoy"),
+    "tw_quarterly_statements": ("eps", "gross_margin", "operating_margin", "roe"),
+}
+GATE_MARKET_FUNDAMENTAL_DATASETS: frozenset[str] = frozenset(GATE_MARKET_FUNDAMENTAL_FIELDS)
+
 
 def missing_survivorship_attestations(market: Mapping[str, Any]) -> tuple[str, ...]:
     """Name coverage flags without the source owner's literal True attestation."""
@@ -636,14 +643,19 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
     window = _param(eligibility["liquidity_window"], parameters, "liquidity", integer=True)
     min_value = _param(eligibility["min_median_traded_value"], parameters, "liquidity value")
     memo = replay._stages if replay is not None else {}
+    non_filers = set()
+    if any(item["dataset"] in GATE_MARKET_FUNDAMENTAL_DATASETS for item in validated["inputs"]):
+        non_filers = set((raw.get("fundamental_universe") or {}).get("non_filers", ()))
+    pool_symbols = ({s: p for s, p in symbols.items() if s not in non_filers} if non_filers else symbols)
 
     def boundary(on: date) -> tuple[set[str], dict[str, str]]:
         if replay is not None and on in replay._boundary:
             members, reasons = replay._boundary[on]
             return set(members), dict(reasons)
         cutoff = _cutoff(on)
-        all_bars, reasons = {}, {}
-        for symbol, payload in symbols.items():
+        all_bars = {}
+        reasons = {s: "fundamentals_non_filer" for s in symbols if s in non_filers}
+        for symbol, payload in pool_symbols.items():
             try:
                 if replay is None:
                     bars = _visible_bars(payload, cutoff)
@@ -695,7 +707,7 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
         members, excluded, records = stage(index - 1, anchor)
         from .sector_features import market_with_sector_features
 
-        stage_symbols = market_with_sector_features(symbols, validated["inputs"], decision_time=_cutoff(anchor))
+        stage_symbols = market_with_sector_features(pool_symbols, validated["inputs"], decision_time=_cutoff(anchor))
         groups: dict[float | None, list[tuple[str, float]]] = {}
         neutralize = step["expression"].get("op") == "industry_neutralize"
         failed = False

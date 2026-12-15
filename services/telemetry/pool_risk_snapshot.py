@@ -860,20 +860,45 @@ def _emit_ladder_transitions(current: dict[str, Any], pool_rows: Sequence[Mappin
         last_as_of = transition["as_of"]
 
 
-def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
-    """The summary as served: the retained rows are replaced by the last OBSERVATION_ROWS only.
+def served_rows(summary: Mapping[str, Any]) -> Optional[list[Mapping[str, Any]]]:
+    """The one row rule of every served list: the retained rows of the summary's own pool, with the
+    heartbeat-derived no-valuation placeholders that a later owner-valued close supersedes removed.
 
-    Bounds the response (about 20 rows, never 400) and populates pool_observations.
+    None when the summary holds no retained rows at all. Used by the 20-row view and the full
+    equity history so both apply the same pool filter and placeholder rule.
     """
     rows = summary.get(ROWS_KEY)
     if rows is None:
-        return summary
+        return None
     pool = summary.get("capital_pool_id")
     rows = [r for r in rows if not pool or r.get("pool_id") == str(pool)]
     # A no-valuation placeholder is heartbeat-derived: once a later owner-valued close exists it is
     # superseded and not served, so the served view is identical after heartbeat retention and cold rebuild.
     last_valued = max((r["as_of"] for r in rows if r.get("equity") is not None), default=None)
-    rows = [r for r in rows if r.get("equity") is not None or last_valued is None or r["as_of"] > last_valued]
+    return [r for r in rows if r.get("equity") is not None or last_valued is None or r["as_of"] > last_valued]
+
+
+def equity_history(summary: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]:
+    """One compact row per retained trading day (as_of, equity, initial_cash), in date order.
+
+    Built from the unclipped summary, never from the served 20 rows. Bounded by RETENTION_TRADING_DAYS.
+    """
+    rows = served_rows(summary)
+    if rows is None:
+        return None
+    ordered = sorted(rows, key=lambda r: r["as_of"])[-RETENTION_TRADING_DAYS:]
+    return [{"as_of": r["as_of"], "equity": r.get("equity"), "initial_cash": r.get("initial_cash")}
+            for r in ordered]
+
+
+def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """The summary as served: the retained rows are replaced by the last OBSERVATION_ROWS only.
+
+    Bounds the response (about 20 rows, never 400) and populates pool_observations.
+    """
+    rows = served_rows(summary)
+    if rows is None:
+        return summary
     out = {k: v for k, v in summary.items() if k != ROWS_KEY}
     tail = list(rows)[-OBSERVATION_ROWS:]
     out["pool_risk_snapshots"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in tail]

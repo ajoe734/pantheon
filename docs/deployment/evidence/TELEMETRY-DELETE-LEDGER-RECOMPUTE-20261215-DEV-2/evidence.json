@@ -1,0 +1,60 @@
+{
+  "task_id": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215-DEV-2",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "development_for": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215",
+  "scope": "RC4 WP4.4. The parent can integrate the database replay change at services/telemetry/heartbeat_retention.py::rebuild_runtime_summaries_from_db after review and merge.",
+  "validation_base": "dd4cb78ca6ebe67c2e9dbe71ee212a4021578a94",
+  "includes": [
+    "#8955 cb1fb5c4e3413f7ad0b45b19c777c5d34fae91ba",
+    "#8958 dd4cb78ca6ebe67c2e9dbe71ee212a4021578a94"
+  ],
+  "source_commit": "3c8ed5feef9c9c7446b61e3d76d4f4db9bbb527c",
+  "removed": [
+    "Startup backfill_open_position_costs call and CanonicalFillHistoryReader import and construction",
+    "retained_events list and append",
+    "_in_memory_binding_events reverse lookup closure",
+    "Startup cost backfill claim in the rebuild docstring"
+  ],
+  "scope_check": "Compared Python ASTs at the validation base and source commit. After removing the listed code from the baseline and normalizing the docstring, the modules matched. Retention SQL, thresholds, anchors, event ordering, summary projection and episode selection are unchanged. The #8958 BFF changes are intact.",
+  "regression": "The migrated PostgreSQL fixture writes a heartbeat carrying published account_facts. Rebuild before and after 14-day pruning must never call the backfill method. Both passes must project the same ordered (ingested_seq, event_id) pairs for the expected keep set. The book supplies 10 shares of 2330.TW at 99 and cash 99008.5 despite the fill price of 100 and fill cash of 99000. The existing assertions still check 24 deletions, the retained fill evt-14d-fill-keep, episode ep-20d-1 and quarter metrics.",
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q -rs --tb=short services/telemetry/test_heartbeat_retention.py::test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance",
+      "stage": "Regression on original implementation",
+      "failed": 1,
+      "skipped": 0,
+      "exit": 1,
+      "reason": "The guard failed at heartbeat_retention.py:4354 when the old rebuild invoked backfill_open_position_costs."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q -rs --tb=short services/telemetry/test_heartbeat_retention.py::test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance",
+      "stage": "Regression after removal",
+      "passed": 1,
+      "skipped": 0,
+      "exit": 0
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python -m pytest -v -rs --tb=short services/telemetry/test_heartbeat_retention.py scripts/test_telemetry_heartbeat_reclaim.py",
+      "stage": "Both files in full, including the focused regression",
+      "collected": 35,
+      "passed": 35,
+      "skipped": 0,
+      "failed": 0,
+      "deselected": 0,
+      "exit": 0,
+      "seconds": 234.34,
+      "passed_by_file": {
+        "services/telemetry/test_heartbeat_retention.py": 31,
+        "scripts/test_telemetry_heartbeat_reclaim.py": 4
+      }
+    }
+  ],
+  "parent_remaining": [
+    "services/telemetry/ingest_svc.py:1928 and services/telemetry/main.py:651 still call backfill_open_position_costs.",
+    "services/telemetry/runtime_summary.py:4029 still defines the shared method. The parent owns shared ledger changes, consistency across entry points and all hosted acceptance."
+  ],
+  "runtime_budget": "No new jobs, emitters, persisted records or writers. Added storage is 0 bytes per day. Existing cadence, limits and cleanup are unchanged. Rebuild no longer keeps a second list of decoded events for the reverse lookup.",
+  "hosted_operations": "None. Database tests use disposable local PostgreSQL fixtures.",
+  "residual_findings": []
+}

@@ -6,6 +6,7 @@ Real WorkflowStateStore on a virtual clock that only advances when the executor 
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -44,6 +45,7 @@ def fast_poll(monkeypatch):
             return _Fast(super().submit(*args, **kwargs))
 
     monkeypatch.setattr(wf, "ThreadPoolExecutor", _Pool)
+    return _Fast
 
 
 def _contribution(request_id, persona):
@@ -177,29 +179,40 @@ def test_a_call_hanging_past_its_budget_stops_refreshing(tmp_path, monkeypatch, 
     clock = [1_000_000.0]
     config, state, stamps = _tick_setup(tmp_path, monkeypatch, clock, [])
     budget = 2 * config.timeout_seconds
-    release = {"go": False}
-    hung_started = []
+    interval = config.lease_seconds / 3
+    release = threading.Event()
+    poll = fast_poll.result
+    polls = 0
+    max_polls = 3 * budget / interval
+    started = clock[0]
 
-    def hang():
-        while not release["go"]:
-            time.sleep(0.0005)
+    def result(future, timeout=None):
+        nonlocal polls
+        if timeout is not None:
+            polls += 1
+        # Release on the untimed join. Cap polls even if missing renewals freeze the clock.
+        if timeout is None or polls > max_polls:
+            release.set()
+            return poll(future)
+        return poll(future, timeout)
+
+    monkeypatch.setattr(fast_poll, "result", result)
 
     def execute_claim(*, config, state, provider, claim):
-        hung_started.append(clock[0])
-        # the clock keeps moving past the budget; only the helper decides whether to refresh
-        import threading
-
-        def tick_clock():
-            for _ in range(2000):
-                time.sleep(0.001)
-                clock[0] += 5
-            release["go"] = True
-
-        threading.Thread(target=tick_clock, daemon=True).start()
-        wf._await_with_lease(config, lambda: wf._renew(state, claim, config), hang)
+        stamps.clear()  # Exclude run_tick's pre-claim progress.
+        # Only _tick_setup's real store renewals advance the virtual clock.
+        # The wait timeout protects pool shutdown if the executor exits early.
+        released = wf._await_with_lease(config, lambda: wf._renew(state, claim, config), release.wait, 5)
+        if not released:
+            pytest.fail("hung call timed out before the executor joined it")
         return {"request_id": claim.request_id, "outcome": "completed", "detail": ""}
 
     monkeypatch.setattr(wf, "execute_claim", execute_claim)
-    wf.run_tick(config=config, state=state, provider=object(), progress=lambda: release["go"] or stamps.append(clock[0]))
-    assert stamps, "healthy part of the wait refreshes"
-    assert max(stamps) - hung_started[0] <= budget + LEASE / 3 + 5 + 5, "refreshing stopped after the budget"
+    tick = wf.run_tick(config=config, state=state, provider=object(),
+                       progress=lambda: release.is_set() or stamps.append(clock[0]))
+    elapsed = [stamp - started for stamp in stamps]
+    assert tick["completed"] == 1, tick["errors"]
+    assert any(0 < t <= budget for t in elapsed), "healthy part of the wait refreshes"
+    assert max(elapsed) <= budget + interval, "refreshing stopped after the budget"
+    assert polls <= max_polls, "executor never joined the hung call"
+    assert clock[0] - started >= budget, "call joined before its budget was exhausted"
