@@ -32,7 +32,10 @@ def sign_context(key: bytes, query_text: str, entry: Mapping[str, Any]) -> str:
     """
     body = {k: v for k, v in entry.items() if k != "signature"}
     raw = json.dumps([query_text, body], sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()
+    try:
+        return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()
+    except UnicodeEncodeError:
+        raise ReplayContextError("access_context_invalid", "invalid UTF-8") from None
 
 
 class ReplayContextError(ValueError):
@@ -49,6 +52,10 @@ def timestamp(value: Any) -> datetime:
     return parsed
 
 
+def _string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
+
+
 def _validate_fields(entry: Mapping[str, Any]) -> None:
     """Validate both sides before domain defaults or coercions can change the scope."""
     if set(entry) != _CONTEXT_FIELDS:
@@ -57,9 +64,11 @@ def _validate_fields(entry: Mapping[str, Any]) -> None:
     for key in (*_IDENTITY_FIELDS, "environment", "purpose"):
         if not isinstance(entry[key], str) or not entry[key].strip():
             raise ReplayContextError("access_context_invalid", key)
+    if entry["tenant_id"] != entry["tenant_id"].strip():
+        raise ReplayContextError("access_context_invalid", "tenant_id")
     for key in (*_LIST_FIELDS, "keyword_terms"):
         value = entry[key]
-        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        if not _string_list(value):
             raise ReplayContextError("access_context_invalid", key)
         if key in _NON_EMPTY_FIELDS and not value:
             raise ReplayContextError("access_context_invalid", key)
@@ -71,18 +80,18 @@ def _validate_fields(entry: Mapping[str, Any]) -> None:
         if key not in defaults:
             raise ReplayContextError("access_context_invalid", f"filters.{key}")
         if isinstance(defaults[key], list):
-            valid = isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
+            valid = _string_list(value)
         elif isinstance(defaults[key], bool):
             valid = isinstance(value, bool)
         else:
-            valid = value is None or (isinstance(value, str) and value.strip())
+            valid = value is None or (isinstance(value, str) and bool(value.strip()))
         if not valid:
             raise ReplayContextError("access_context_invalid", f"filters.{key}")
-    for key in ("as_of", *_TIME_FILTERS):
-        bound = entry[key] if key == "as_of" else filters.get(key)
-        if bound is not None:
+    bounds = {"as_of": entry["as_of"], **{f"filters.{k}": filters.get(k) for k in _TIME_FILTERS}}
+    for key, value in bounds.items():
+        if value is not None:
             try:
-                timestamp(bound)
+                timestamp(value)
             except (TypeError, ValueError):
                 raise ReplayContextError("access_context_invalid", key) from None
 
@@ -95,7 +104,7 @@ def build_replay_context(
     Pass the exact query_text destined for record_query if it retains outer whitespace.
     SearchRequest already folded source_types and time_window into its filters.
     """
-    if not signing_key:
+    if not isinstance(signing_key, bytes) or not signing_key:
         raise ReplayContextError("access_context_untraceable", "no signing key configured")
     if request.retrieval_mode == "structured_alpha" or request.structured_alpha is not None:
         raise ReplayContextError("access_context_invalid", "structured_alpha")
@@ -104,7 +113,7 @@ def build_replay_context(
             raise ReplayContextError("access_context_mismatch", key)
     if query_text is None:
         query_text = request.query
-    if query_text.strip() != request.query:
+    if not isinstance(query_text, str) or query_text.strip() != request.query:
         raise ReplayContextError("access_context_mismatch", "query_text")
     entry = {
         "request_id": request.request_id, "tenant_id": context.tenant_id,
@@ -130,7 +139,7 @@ def recorded_context(
     for key in _IDENTITY_FIELDS:
         if entry[key] != row.get(key):
             raise ReplayContextError("access_context_mismatch", key)
-    if not signing_key:
+    if not isinstance(signing_key, bytes) or not signing_key:
         raise ReplayContextError("access_context_untraceable", "no signing key configured")
     query = row.get("query_text")
     signature = entry["signature"]

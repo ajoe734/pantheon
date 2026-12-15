@@ -47,6 +47,7 @@ _SERVED_MODES = {
     "hybrid": ("hybrid", "postgres-hybrid-rrf-v1"),
 }
 
+
 class ReplayReadOnlyBackend(PostgresRetrievalBackend):
     """PostgresRetrievalBackend whose sessions refuse writes."""
 
@@ -190,7 +191,7 @@ def _rank(
 def _refusal(exc: _Unreplayable, rows: Sequence[Mapping[str, Any]], mode: str | None = None) -> dict[str, Any]:
     return {
         "reason": exc.reason, **({"mode": mode} if mode else {}), "detail": exc.detail,
-        "query_log_ids": [str(r["query_log_id"]) for r in rows],
+        "query_log_ids": [str(r.get("query_log_id") or "") for r in rows],
     }
 
 
@@ -204,11 +205,17 @@ def prepare(
     prepared: dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]] = {}
     for identity, rows in batch.items():
         try:
-            recorded = [
-                (str(row["query_log_id"]), *_recorded_context(row, contexts.get(str(row["query_log_id"])),
-                                                           signing_key, top_k=METRIC_DEPTH))
-                for row in rows
-            ]
+            if not rows:
+                raise _Unreplayable("access_context_unavailable")
+            recorded = []
+            for row in rows:
+                log_id = str(row.get("query_log_id") or "")
+                if not log_id.strip():
+                    raise _Unreplayable("access_context_invalid", "query_log_id")
+                context, request = _recorded_context(row, contexts.get(log_id), signing_key, top_k=METRIC_DEPTH)
+                if identity != (context.tenant_id, context.persona_id, context.workspace_id, row["query_text"]):
+                    raise _Unreplayable("access_context_mismatch", "batch identity")
+                recorded.append((log_id, context, request))
             if any(_scope_of(*other[1:]) != _scope_of(*recorded[0][1:]) for other in recorded[1:]):
                 raise _Unreplayable("access_context_conflict")
         except _Unreplayable as exc:
