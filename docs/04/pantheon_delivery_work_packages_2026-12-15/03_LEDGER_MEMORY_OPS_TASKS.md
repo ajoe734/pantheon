@@ -365,18 +365,18 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 原卡已記錄：probe 在 Root 49350987850 通過 `ledger_invariants` 範圍；12/14 有兩次自然 forward 更換（10:02:40Z、10:03:25Z），更換當時都是空倉；尚未證明的是繼任 binding 在 `retired_at` 帶著非空倉的 cash 與 holdings。
 
-原卡與登記簿沒有記的：
+收證前要知道的事：
 
 - 合併後的 probe 連續性模式需要 `--verify-replacement --before-snapshot … --before-state-root … --after-snapshot … --after-state-root …`，沒有輸入時 exit 77。repo 內沒有 workflow 或 script 產生 before snapshot；要證帶持倉的更換，得先有人在更換前取到 before。
-- `services/execution/lean_runtime/paper_runtime.py:7632` 以（`created_at`，`event_id`）排序重放成交。`created_at` 截到秒（`:808`、`:1046`），`event_id` 是隨機 uuid4（`:1047`）。同一秒內兩筆成交的 id 順序與入帳順序相反時，`ledger_fill_count` 檢查（`:7469`、`:7778`）會以 `paper_account_committed_fill_sequence_gap` 拒絕接手。#8916 的 evidence 以離線 fixture 重現；沒有任務，登記簿沒有這一列。
+- `services/execution/lean_runtime/paper_runtime.py:7632` 以（`created_at`，`event_id`）排序重放成交。`created_at` 截到秒（`:808`、`:1046`），`event_id` 是隨機 uuid4（`:1047`）。同一秒內兩筆成交的 id 順序與入帳順序相反時，`ledger_fill_count` 檢查（`:7469`、`:7778`）會以 `paper_account_committed_fill_sequence_gap` 拒絕接手。#8916 的 evidence 以離線 fixture 重現，沒有 hosted 實例；已由 #8945 登記在 RC2 binding-replacement 列的下一列，還沒有任務。
 - 帶持倉的更換樣本要等自然樣本前提成立（三位 Persona 能完成一天並留有持倉，見 [05](05_EXECUTION_ORDER_AND_ACCEPTANCE.md)）。
 
 ### 收證方式
 
-等待自然發生不會自己留下證據：更換前的快照錯過就補不回來，目前也沒有程式會產生它。由原卡 owner 以唯讀方式收：
+等待自然發生不會自己留下證據：更換前的快照錯過就補不回來，目前也沒有程式會產生它。由 persona-loop owner `77b586b6` 以唯讀方式收：
 
-1. 交易日的日循環（10:00Z）開始前，先看三個交易帳戶是否有持倉。全部空倉就不用取樣。
-2. 有持倉時，在日循環開始前取 before：runtime-manager 完整 binding 目錄、telemetry 完整歷史（兩者組成 `--before-snapshot`）、`paper-performance` 目錄的唯讀副本，以及 BFF 的 trading-pulse、portfolio-book、portfolio-book/holdings 讀回。
+1. 每個交易日 10:23Z 的檢查看三個交易帳戶是否有持倉。全部空倉就不用取樣。
+2. 有持倉時，在下一個交易日的日循環（10:00Z）開始前取 before：runtime-manager 完整 binding 目錄、telemetry 完整歷史（兩者組成 `--before-snapshot`）、`paper-performance` 目錄的唯讀副本，以及 BFF 的 trading-pulse、portfolio-book、portfolio-book/holdings 讀回。
 3. 當天沒有更換 binding，就丟棄這份 before，下一個符合條件的交易日重取。
 4. 有更換時，取同一組 after，以 `--verify-replacement` 執行 probe。probe 只有在 before 與 after 之間三個交易帳戶都換過 binding 時才可能 exit 0；沒換的帳戶回 `replacement_not_observed`。只更換部分帳戶時，用 `--runtime-id` 指定有換的帳戶，該帳戶的列可以是 `passed`，但整體仍是 exit 77（`incomplete_designated_runtime_sample`）。
 
@@ -384,7 +384,8 @@ Step 1、2、3a、3b-0、3b-1 都已 hosted accepted。3b-1 不刪任何程式�
 
 - 至少一個帳戶在 `retired_at` 的持倉非空，而且繼任 binding 的 cash、holdings、累計成交數、已實現損益與成本和更換前相符。
 - probe 不要求持倉非空，空倉更換也可以通過；要另外確認該帳戶輸出的 `retired_holdings` 不是空的。空倉更換、離線 fixture 或 `ledger_invariants` 通過都不能代替這一條。
-- 自然更換可能一次只換一兩個帳戶，這時整體 exit 77 不是通過。該帳戶的 `passed` 列是否足以結案，由原卡 owner 依原卡 acceptance 判定並寫回原卡；不為此修改 probe。
+- 一個帳戶就夠：該帳戶的列是 `passed` 且 `retired_holdings` 非空，即證明這一條（`77b586b6` 於 2026-12-15 依原卡 acceptance 判定；原卡沒有要求三個帳戶同時更換）。整體仍是 exit 77 時要照實寫，不能寫成 probe 通過；不為此修改 probe。
+- 三個帳戶的帳本恆等檢查（`ledger_invariants`）要在同一次收證中通過。
 - 在取得這組證據前，原卡保持未 accepted；等待期間不擋其他項目。
 
 ### 固定版本來源
