@@ -3756,22 +3756,20 @@ def _is_template_search_run(run: Dict[str, Any]) -> bool:
             and (run.get("parameters") or {}).get("action_type") == "template_search")
 
 
-def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
-    demand = next((row for row in research_demand_store.list(params["tenant_id"], params["persona_id"])
-                   if row["demand_id"] == params["demand_id"]), None)
-    with _plan_progress_lock:
-        run = get_run(run_id)
-        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
-            return
-        if not demand:
-            raise _RetrainFailure("template_search", "research_demand_missing")
-        if _parse_run_as_of(run.get("created_at")) is None:
-            run["created_at"] = utc_now()
-        run_as_of = _template_search_as_of(run)
-        run.update(status="running", updated_at=utc_now())
-        saved = store.put_run(run)
-        if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
-            return
+_template_search_slot = threading.Lock()
+
+
+def _search_demand(params: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    return next((row for row in research_demand_store.list(params["tenant_id"], params["persona_id"])
+                 if row["demand_id"] == params["demand_id"]), None)
+
+
+def _run_template_search_body(request: dict, *, service_statm_path: Path | None) -> None:
+    """Child only. Use the demand owner and cross-process replication stores."""
+    demand = _search_demand(request)
+    if not demand or demand["status"] != "open":
+        return
+    run_as_of = datetime.fromisoformat(request["as_of"])
     from services.research.candidate_registration import TemplateCandidateRegistrar
     from services.research.template_demand_search import TemplateDemandSearch
     from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
@@ -3814,6 +3812,7 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
         def record_template_search(
             self, tenant_id: str, demand_id: str, record: Dict[str, Any], **kwargs: Any
         ) -> Dict[str, Any]:
+            record = {**record, "search_id": request["search_id"]}
             end_day = captured_end_day[0]
             if end_day is not None and isinstance(record.get("survivorship"), dict):
                 record = {**record, "survivorship": {"end_day": end_day, **record["survivorship"]}}
@@ -3821,13 +3820,71 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
 
     search = TemplateDemandSearch(store=_EndDayDemandStore(), gate=gate,
                                   context_loader=_context_loader, lock_path=data_dir / "template_search.lock",
-                                  registrar=registrar, run_budget=1)
+                                  registrar=registrar, run_budget=1, service_statm_path=service_statm_path)
     as_of_token = _ACTIVE_TEMPLATE_SEARCH_AS_OF.set(run_as_of)
     try:
-        row = search.run(demand)
+        search.run(demand)
     finally:
         _ACTIVE_TEMPLATE_SEARCH_AS_OF.reset(as_of_token)
-    result = (row.get("discovery") or {}).get("template_search") or {}
+
+
+def _launch_template_search(request: dict) -> str | None:
+    from services.research.template_search_process import launch
+
+    return launch(request)
+
+
+def _template_search_result(request: dict) -> dict:
+    failure = _launch_template_search(request)
+    demand = _search_demand(request)
+    result = ((demand or {}).get("discovery") or {}).get("template_search") or {}
+    # A resumed run can have the same run_id and created_at as an earlier
+    # invocation. Only this invocation's final committed record is conclusive.
+    current = result.get("search_id") == request["search_id"]
+    if not failure:
+        if current and result.get("reason"):
+            return result
+        if demand and demand["status"] != "open":
+            return {"reason": "demand_closed"}
+        failure = "child_result_missing"
+
+    record = dict(result) if current else {
+        "run_at": utc_now(), "search_id": request["search_id"],
+        "attempts": {}, "templates_attempted": 0, "paper_only": True,
+    }
+    record["reason"] = "template_search_unavailable:" + failure
+    if demand and demand["status"] == "open":
+        # The demand owner merges any receipts committed before the child died.
+        research_demand_store.record_template_search(request["tenant_id"], request["demand_id"], record)
+    return record
+
+
+def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
+    # Serialize before creating an interpreter. The file lock is acquired
+    # only by TemplateDemandSearch.run in the child.
+    with _template_search_slot:
+        _execute_template_search_in_slot(run_id, params)
+
+
+def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any]) -> None:
+    demand = _search_demand(params)
+    with _plan_progress_lock:
+        run = get_run(run_id)
+        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+            return
+        if not demand:
+            raise _RetrainFailure("template_search", "research_demand_missing")
+        if _parse_run_as_of(run.get("created_at")) is None:
+            run["created_at"] = utc_now()
+        run_as_of = _template_search_as_of(run)
+        run.update(status="running", updated_at=utc_now())
+        saved = store.put_run(run)
+        if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+            return
+    result = _template_search_result({
+        "run_id": run_id, "search_id": uuid.uuid4().hex, "as_of": run_as_of.isoformat(),
+        "tenant_id": demand["tenant_id"], "persona_id": demand["persona_id"], "demand_id": demand["demand_id"],
+    })
     with _plan_progress_lock:
         run = get_run(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
