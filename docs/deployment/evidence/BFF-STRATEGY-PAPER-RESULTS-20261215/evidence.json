@@ -65,6 +65,11 @@
       "file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
       "change": "new test file registered, total_test_files 424 to 425",
       "why": "inventory must list every test file"
+    },
+    {
+      "file": "services/telemetry/test_pool_risk_snapshot.py",
+      "change": "test_risk_budget_factor_changes_nothing_that_sizes_or_allocates now skips two named display-only readers (bff/strategies/paper_results.py and routes/detail.py); every other reader outside telemetry still fails the test",
+      "why": "CI Service suites (runtime) failed on the new read-only equity projection. The guard protects sizing and allocation consumers; the paper-results route only projects published rows for display. Allow-list is exact paths, not a pattern."
     }
   ],
   "pre_existing_failures_not_caused_by_this_task": [

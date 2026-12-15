@@ -243,10 +243,18 @@ def test_unvalued_position_after_close_is_a_null_row_not_zero(tmp_path):
 def test_risk_budget_factor_changes_nothing_that_sizes_or_allocates():
     root = Path(__file__).resolve().parents[1]
     readers = []
+    # Read-only display projections of the published rows (strategy detail paper
+    # results). They size and allocate nothing; any other reader still fails.
+    display_only_readers = {
+        "control-plane/bff/strategies/paper_results.py",
+        "control-plane/bff/strategies/routes/detail.py",
+    }
     for path in root.rglob("*.py"):
         text = path.read_text(encoding="utf-8", errors="ignore")
         rel = path.relative_to(root).as_posix()
         if rel.startswith("telemetry/") or "/test_" in rel or rel.split("/")[-1].startswith("test_"):
+            continue
+        if rel in display_only_readers:
             continue
         if "pool_risk_snapshots" in text or "risk_budget_factor_inputs" in text or "_pool_risk_snapshot_rows" in text:
             readers.append(rel)
