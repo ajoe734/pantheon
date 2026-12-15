@@ -1973,7 +1973,7 @@ class RetiredStateOnLoad(unittest.TestCase):
                     self.assertNotIn(key, got)
                 self.assertEqual(got["executed_trade_count"], 3)  # the fills' own counters are kept
 
-    
+
     def test_retired_summary_without_a_book_serves_no_cash_of_the_second_book(self):  # no-book summary
         summary = self._previous()
         with tempfile.TemporaryDirectory() as tmp_dir:

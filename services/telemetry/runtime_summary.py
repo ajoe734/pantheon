@@ -888,6 +888,32 @@ def _hold_quotes_for_unexplained_quantity(current: dict[str, Any], before: Optio
         current[_QUOTE_HOLD_KEY] = hold
 
 
+_QUOTE_HOLD_MAX_ROWS = 256
+
+
+def _prune_quote_hold(current: dict[str, Any]) -> None:
+    """Keep a hold only while the quote it names is still the stored one, and never more than a bounded count."""
+    hold = current.get(_QUOTE_HOLD_KEY)
+    if not isinstance(hold, dict):
+        current.pop(_QUOTE_HOLD_KEY, None)
+        return
+    marks = current.get("_marks_by_symbol") if isinstance(current.get("_marks_by_symbol"), dict) else {}
+    kept: dict[str, Any] = {}
+    for key, held in hold.items():
+        mark = marks.get(key)
+        if (
+            isinstance(held, dict) and isinstance(mark, dict) and held.get("as_of") == mark.get("as_of")
+            and set(held.get("ids") or []) == set(mark.get("_adjusted_action_ids") or [])
+        ):
+            kept[key] = held
+    while len(kept) > _QUOTE_HOLD_MAX_ROWS:
+        kept.pop(next(iter(kept)))
+    if kept:
+        current[_QUOTE_HOLD_KEY] = kept
+    else:
+        current.pop(_QUOTE_HOLD_KEY, None)
+
+
 def _positions_unavailable(current: dict[str, Any], reason: str) -> None:
     """Positions are unavailable, never flat: no rows, no count, and a fixed reason code."""
     current["positions_source"] = "ledger_book_unavailable"
@@ -2507,6 +2533,7 @@ class RuntimeSummaryProjectionStore:
                     rebuild_positions_needed = True
 
             # After the event's book and fills are applied, before rows are rebuilt from the labels.
+            _prune_quote_hold(current)
             _bound_label_maps(current, _open_label_keys(current))
             book_changed = (
                 _book_signature(current) != _book_signature(prior_summary)
@@ -2576,7 +2603,11 @@ class RuntimeSummaryProjectionStore:
         kept = stored.get("paper_account") if isinstance(stored, dict) else None
         if isinstance(kept, dict):
             return kept.get("tenant_id") == tenant_id and kept.get("capital_pool_id") == pool_id
-        return True
+        # No book stored yet: the summary's own account is the reference.
+        return (
+            str(current.get("tenant_id") or "").strip() == tenant_id
+            and str(current.get("capital_pool_id") or "").strip() == pool_id
+        )
 
     def _binding_rollover_is_newer(
         self,
@@ -3183,7 +3214,7 @@ class RuntimeSummaryProjectionStore:
             # without. A summary that has no book then reads unavailable, never an old row as current.
             if _drop_retired_state(item) or item.get("positions_source") == "recompute":
                 retired_state_dropped = True
-                _rebuild_positions(item)
+                _rebuild_positions(item, book_superseded=self._book_superseded(item))
                 _sync_ledger_cash_from_book(item)
         if retired_state_dropped:
             self._dirty_since_full_persist = True

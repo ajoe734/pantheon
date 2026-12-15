@@ -5793,6 +5793,14 @@ class CorporateActionRuntimeSummaryProjectionTest(unittest.TestCase):
                     summary = feed.publish()
                 if order == "book_then_action_event":
                     self.assertNotIn(self.ACTION_ID, summary.get("_corporate_actions_seen", {}))
+                    # The book alone (quantity moved without a fill, the action event not here yet): the old
+                    # quote is already unavailable and never multiplied by the new quantity.
+                    row = self._row(summary)
+                    self.assertEqual(row["quantity"], 4000.0)
+                    self.assertEqual(row["mark_unavailable_reason"], "corporate_action_quote_pending")
+                    self.assertNotIn("mark_price", row)
+                    self.assertNotIn("market_value", row)
+                    self._never_old_price_times_new_quantity(summary)
                     summary = feed.release()
                 self.assertIn(self.ACTION_ID, summary["_corporate_actions_seen"])
                 # The runtime's book now holds 4000 units at 47.1625 (its own arithmetic, never telemetry's).
@@ -5935,4 +5943,3 @@ class CorporateActionRuntimeSummaryProjectionTest(unittest.TestCase):
         self.assertNotIn("mark_unavailable_reason", row)
         self.assertEqual(row["mark_price"], 2300.0)
         self.assertEqual(row["market_value"], 23_000.0)
-
