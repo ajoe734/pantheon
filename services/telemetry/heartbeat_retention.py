@@ -44,7 +44,6 @@ import sqlite3
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .ingest_svc import CanonicalFillHistoryReader
 from .runtime_summary import RuntimeSummaryProjectionStore
 from .trade_episode_projection import TradeEpisodeProjectionStore
 
@@ -4244,9 +4243,8 @@ async def rebuild_runtime_summaries_from_db(
 ) -> tuple[RuntimeSummaryProjectionStore, TradeEpisodeProjectionStore]:
     """Cold-restart rebuild of RuntimeSummaryProjectionStore from public.telemetry_events.
 
-    Replays committed ``public.telemetry_events`` rows in canonical
-    ``ingested_seq ASC`` order into a fresh ``RuntimeSummaryProjectionStore``
-    and ``TradeEpisodeProjectionStore``, followed by startup cost backfill.
+    Projects retained events into runtime summaries in ``ingested_seq ASC``
+    order. Events with episode references also feed the trade episode store.
     """
     import asyncpg  # type: ignore[import]
 
@@ -4289,7 +4287,6 @@ async def rebuild_runtime_summaries_from_db(
         heartbeat_stale_after_seconds=heartbeat_stale_after_seconds,
     )
     episode_store = TradeEpisodeProjectionStore()
-    retained_events: list[dict[str, Any]] = []
     for row in rows:
         eid = str(row["event_id"])
         if eid in prunable_transient_ids:
@@ -4303,7 +4300,6 @@ async def rebuild_runtime_summaries_from_db(
         event.setdefault("event_id", eid)
         event.setdefault("event_type", str(row["event_type"]))
         event["ingested_seq"] = int(row["ingested_seq"])
-        retained_events.append(event)
         summary_store.project_event(event)
         ev_type = str(event.get("event_type") or "")
         meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
@@ -4320,40 +4316,6 @@ async def rebuild_runtime_summaries_from_db(
         if has_episode:
             episode_store.project_event(event)
 
-    def _in_memory_binding_events(
-        binding_id: str,
-        *,
-        tenant_id: str | None = None,
-        limit: int = 5000,
-    ) -> list[dict[str, Any]]:
-        target_bid = str(binding_id or "").strip()
-        target_tid = str(tenant_id or "").strip()
-        matched: list[dict[str, Any]] = []
-        for ev in reversed(retained_events):
-            ev_meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-            ev_bid = str(
-                ev.get("binding_id")
-                or ev.get("runtime_binding_id")
-                or ev_meta.get("binding_id")
-                or ev_meta.get("runtime_binding_id")
-                or ""
-            ).strip()
-            if ev_bid != target_bid:
-                continue
-            if target_tid:
-                ev_tid = str(
-                    ev.get("tenant_id") or ev_meta.get("tenant_id") or ""
-                ).strip()
-                if ev_tid != target_tid:
-                    continue
-            matched.append(ev)
-            if len(matched) >= limit:
-                break
-        return matched
-
-    summary_store.backfill_open_position_costs(
-        CanonicalFillHistoryReader(episode_store, _in_memory_binding_events)
-    )
     return summary_store, episode_store
 
 
