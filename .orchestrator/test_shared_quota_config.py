@@ -22,7 +22,7 @@ from scripts import ai_status
 from rewrite import dispatch_admission as admission
 from rewrite import provider_health as health
 
-# No two lanes share an account in the source config since 2026-12-10, so the
+# These two lanes have separate accounts in the source config, so the
 # shared-account tests put this pair on one account in memory. FALLBACK_* is the
 # next owner fallback for them that is on a different account.
 SHARED_PAIR = ("antigravity", "antigravity2")
@@ -157,7 +157,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
 
     def test_source_sibling_lanes_have_separate_accounts(self):
         self.config = self.source_config
-        for pair in (("claude", "claude2"), ("antigravity", "antigravity2")):
+        for pair in (("claude", "claude2"), ("antigravity", "antigravity2"), ("codex", "codex2")):
             left, right = (supervisor.delivery_lane_for_agent(self.config, name) for name in pair)
             self.assertNotEqual(left.endpoints[0].account_id, right.endpoints[0].account_id)
             for exhausted, peer in ((left, right), (right, left)):
@@ -167,6 +167,51 @@ class SharedQuotaConfigTests(unittest.TestCase):
                     self.assertEqual(self.decision(state, exhausted).reason,
                                      admission.DispatchBlockReason.ACCOUNT_RETRY_AFTER)
                     self.assertTrue(self.decision(state, peer).eligible)
+
+    def test_source_codex_home_is_consistent_per_cli_and_account(self):
+        homes_by_cli = {}
+        for key, provider in self.source_config["providers"].items():
+            if provider.get("delivery_mode") != "codex":
+                continue
+            settings = provider["codex"]
+            cli = settings["cli"].strip()
+            home = settings["codex_home"].strip()
+            account = supervisor.provider_account_id(self.source_config, key)
+            self.assertTrue(cli and home and account, "Incomplete Codex registration")
+            homes = homes_by_cli.setdefault(cli, {})
+            self.assertTrue(homes.setdefault(account, home) == home,
+                            "Same Codex CLI and account use different homes")
+
+        self.assertTrue(any(len(homes) > 1 for homes in homes_by_cli.values()),
+                        "Expected distinct accounts on a shared Codex CLI")
+        for homes in homes_by_cli.values():
+            self.assertEqual(len(set(homes.values())), len(homes),
+                             "Different accounts share a Codex home")
+
+    def test_source_codex_slots_use_the_registered_profile_and_account_cap(self):
+        self.config = self.source_config
+        providers = self.config["providers"]
+        covered = 0
+        for name, agent in self.config["agents"].items():
+            provider = providers.get(agent.get("provider"), {})
+            slots = supervisor.logical_worker_slot_ids(self.config, name)
+            if not slots or provider.get("delivery_mode") != "codex":
+                continue
+            lane = supervisor.delivery_lane_for_agent(self.config, name)
+            account = supervisor.agent_account_id(self.config, name)
+            cap = self.config["ready_dispatcher"]["max_concurrent_per_account"][account]
+            with self.subTest(lane=name):
+                self.assertEqual({e.endpoint_id for e in lane.endpoints}, set(slots))
+                for endpoint in lane.endpoints:
+                    self.assertEqual(endpoint.account_id, account)
+                    self.assertEqual(providers[endpoint.provider_id]["codex"]["cli"], provider["codex"]["cli"])
+                if 0 < cap < len(slots):
+                    state = self.healthy((name,))
+                    self.assertTrue(self.decision(state, lane, account_reserved={account: cap - 1}).eligible)
+                    at_cap = self.decision(state, lane, account_reserved={account: cap})
+                    self.assertEqual(at_cap.reason, admission.DispatchBlockReason.ACCOUNT_CAPACITY_REACHED)
+                    covered += 1
+        self.assertGreater(covered, 0, "Expected a lane with more slots than account capacity")
 
     def test_auth_failure_remains_endpoint_local(self):
         for failed_lane, peer in (self.lanes, self.lanes[::-1]):
@@ -834,8 +879,9 @@ class SharedQuotaConfigTests(unittest.TestCase):
         fallbacks = policy["reviewer_fallbacks"]
         for name in ("Codex", "Codex2"):
             self.assertEqual(fallbacks[name], ["Claude", "Claude2", "Antigravity", "Antigravity2"])
-        # Existing quotas, routing, permissions, and owner fallbacks remain intact.
-        self.assertEqual(
+        # Existing routing, permissions, and owner fallbacks remain intact.
+        # Operator 2026-12-15: Codex2 moved to its own account.
+        self.assertNotEqual(
             supervisor.agent_account_id(self.config, "codex"),
             supervisor.agent_account_id(self.config, "codex2"),
         )

@@ -125,7 +125,10 @@ def test_unavailable_reasons_unchanged_when_cash_missing() -> None:
 
 def test_realized_pnl_negative_residue_is_served_as_positive_zero() -> None:
     raw = _raw("rp", 100000.0, 100000.0)
-    raw["realized_pnl"] = -1e-9
+    raw["positions_source"] = "ledger_book"
+    raw["ledger_book"] = {
+        "account_facts": {"realized_pnl": -1e-9, "total_costs": 0.0},
+    }
     row = extract_binding_ledger_performance(
         _binding("persona-rp", "rp"), raw, snapshot_at=SNAP, persona={"persona_id": "persona-rp", "name": "rp"}
     )

@@ -127,6 +127,22 @@ _SIGNAL_SCOPE_SQL = (
     "OR payload->'metadata'->>'signal_id' = ANY($2::text[]) "
     "OR jsonb_typeof(payload) <> 'object')"
 )
+# One statement, so the signal scope is filtered once. The candidate set stops at
+# $3 (the row limit plus one), enough to detect overflow; within the limit it is
+# every match. Rows are returned only when the count ($4) and payload bytes ($5)
+# both fit, otherwise the single result row carries just those two numbers. The
+# candidate set is deliberately unordered: ordering it before the LIMIT invites
+# a walk of the whole ingested_seq index.
+_SIGNAL_SNAPSHOT_SQL = (
+    "WITH scoped AS MATERIALIZED ("
+    "SELECT ingested_seq, ingested_at, event_id, event_type, created_at, "
+    "payload::text AS payload " + _SIGNAL_SCOPE_SQL + " LIMIT $3), "
+    "stats AS (SELECT COUNT(*) AS row_count, "
+    "COALESCE(SUM(OCTET_LENGTH(payload)), 0) AS payload_bytes FROM scoped) "
+    "SELECT stats.row_count, stats.payload_bytes, scoped.* FROM stats "
+    "LEFT JOIN scoped ON stats.row_count <= $4 AND stats.payload_bytes <= $5 "
+    "ORDER BY scoped.ingested_seq ASC"
+)
 
 
 class ProbeError(RuntimeError):
@@ -239,7 +255,8 @@ class AsyncpgTelemetrySource:
         """Return every committed row for the given signals, or raise.
 
         A row matches on the payload's top-level or metadata ``signal_id``. The
-        count and the rows come from one read-only repeatable-read transaction.
+        limits and the rows come from one statement in a read-only
+        repeatable-read transaction.
         Rows have the shape and order of :meth:`snapshot`.
         """
         if isinstance(signal_ids, str) or not all(
@@ -255,30 +272,21 @@ class AsyncpgTelemetrySource:
 
         async def read() -> list[Any]:
             async with _readonly_conn(self._dsn) as conn:
-                size = await conn.fetchrow(
-                    "SELECT COUNT(*) AS row_count, "
-                    "COALESCE(SUM(OCTET_LENGTH(payload::text)), 0) AS payload_bytes "
-                    + _SIGNAL_SCOPE_SQL,
+                records = await conn.fetch(
+                    _SIGNAL_SNAPSHOT_SQL,
                     types,
                     scope,
+                    self._row_limit + 1,
+                    self._row_limit,
+                    MAX_SIGNAL_PAYLOAD_BYTES,
                 )
-                count = int(size["row_count"])
-                if count > self._row_limit or int(size["payload_bytes"]) > MAX_SIGNAL_PAYLOAD_BYTES:
+                count = int(records[0]["row_count"])
+                if count > self._row_limit or int(records[0]["payload_bytes"]) > MAX_SIGNAL_PAYLOAD_BYTES:
                     raise ProbeError(
                         "source_signal_result_overflow", "signal result exceeds the limit"
                     )
-                records = await conn.fetch(
-                    "SELECT ingested_seq, ingested_at, event_id, event_type, "
-                    "created_at, payload "
-                    + _SIGNAL_SCOPE_SQL
-                    + " ORDER BY ingested_seq ASC LIMIT $3",
-                    types,
-                    scope,
-                    self._row_limit,
-                )
-                if len(records) != count:
-                    raise ProbeError("source_signal_incomplete", "signal result is incomplete")
-                return records
+                # No match still yields the statistics row, with null columns.
+                return records if count else []
 
         try:
             records = await asyncio.wait_for(read(), timeout=SIGNAL_QUERY_TIMEOUT_SECONDS)
