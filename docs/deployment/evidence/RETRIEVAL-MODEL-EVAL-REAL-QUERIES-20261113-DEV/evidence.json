@@ -3,8 +3,8 @@
   "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
   "owner": "Claude",
   "reviewer": "Codex",
-  "base_commit": "7d28c554c7",
-  "implementation_commit": "798ead0aac",
+  "base_commit": "ee3d18244e",
+  "implementation_commit": "cf48306d94",
   "hosted_evidence": false,
   "counterexamples_reproduced_on_base": [
     "150 labelled hybrid rows: score() returned one group, and main() reports any successful score() as measured_pending_independent_review with exit 0",
@@ -15,17 +15,55 @@
     "comparison": "complete only when keyword_fallback, lexical, dense, hybrid and hybrid_rerank each rank every batch query exactly once with identical labels, measured latency, one embedding model, at least 150 queries and an untruncated log read",
     "ranking_identity": "decided by ranker_version; logged keyword and full_text are both postgres-fts-v1; no reranker is registered",
     "threshold": "one query ranked by several modes counts once towards 150; unchanged for a single-mode log",
-    "exit_status": "0 only for a complete comparison, otherwise 2"
+    "exit_status": "0 only for a complete comparison, otherwise 2",
+    "eligibility": "non-live, out-of-scope and synthetic requests are not mode coverage; eligible unlabelled rows still report label_mismatch",
+    "scoring_failure": "templated set or scoring error leaves comparison.status incomplete, metrics empty, and adds scoring_unavailable"
   },
   "verification": {
     "environment": "Python 3.12.3, services/search/requirements.lock (ranx 0.3.21) plus jsonschema per requirements.txt, jieba dict.txt.big at the Dockerfile SHA-256, disposable local pgvector 0.8.0-pg16 container",
     "runs": [
-      {"scope": "test_retrieval_query_log.py, test_retrieval_activation.py, test_local_retrieval_isolation.py before the change", "passed": 49, "skipped": 5, "failed": 0},
-      {"scope": "same three files at 798ead0aac", "passed": 69, "skipped": 5, "failed": 0},
-      {"scope": "pytest services/search at 798ead0aac", "passed": 426, "skipped": 27, "failed": 1},
-      {"scope": "pytest services/search on an export of base 7d28c554c7", "passed": 405, "skipped": 28, "failed": 1},
-      {"scope": "test_search_memory_bound.py alone, branch and base", "passed": 16, "skipped": 0, "failed": 0},
-      {"scope": "python -m services.search.evaluation.run_retrieval_eval --tenant none against the disposable database", "exit": 2, "status": "unavailable", "reason": "Only 0 real labelled queries recorded; need at least 150"}
+      {
+        "scope": "test_retrieval_query_log.py, test_retrieval_activation.py, test_local_retrieval_isolation.py before the task (base 7d28c554c7)",
+        "passed": 49,
+        "skipped": 5,
+        "failed": 0
+      },
+      {
+        "scope": "same three files at 570be3af71",
+        "passed": 80,
+        "skipped": 5,
+        "failed": 0
+      },
+      {
+        "scope": "new review-finding cases run against the 5ef7bdc30d evaluator",
+        "passed": 5,
+        "skipped": 0,
+        "failed": 6
+      },
+      {
+        "scope": "pytest services/search at 570be3af71",
+        "passed": 437,
+        "skipped": 27,
+        "failed": 1
+      },
+      {
+        "scope": "pytest services/search on an export of base 7d28c554c7",
+        "passed": 405,
+        "skipped": 28,
+        "failed": 1
+      },
+      {
+        "scope": "test_search_memory_bound.py alone at 570be3af71",
+        "passed": 16,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "scope": "python -m services.search.evaluation.run_retrieval_eval --tenant none against the disposable database at 570be3af71",
+        "exit": 2,
+        "status": "unavailable",
+        "reason": "Only 0 real labelled queries recorded; need at least 150"
+      }
     ],
     "preexisting_failure": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count fails in the whole-suite run on both base and branch and passes when its file runs alone",
     "skips": "The skipped tests need services this run did not provide, such as localhost:25432, Qdrant on 26333, the packaged ONNX model and separate DSN variables",
@@ -36,5 +74,9 @@
     "Owner-receipt labels are tied to one served request, and recovery excludes repeated requests for one decision event; the original task needs one label set per query before modes can be compared",
     "Unchanged behaviour: when returned_source_event_ids repeats a source, scoring keeps the rank of its last occurrence, which can understate nDCG"
   ],
-  "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements, label-bias statement and keep or switch decision"
+  "handback": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 keeps the natural-sample threshold, dev-host measurements, label-bias statement and keep or switch decision",
+  "review_findings_addressed": [
+    "PR #8933 at 5ef7bdc30d: excluded synthetic requests counted as mode coverage and duplicates",
+    "PR #8933 at 5ef7bdc30d: comparison.status stayed complete when the CLI refused to score"
+  ]
 }
