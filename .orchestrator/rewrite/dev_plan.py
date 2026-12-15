@@ -152,7 +152,7 @@ def _verify_bridge(api, task):
         _require(task.get(field) == expected, f"admitted bridge obligation changed: {field}")
 
 
-def _editable(api, live, state, task):
+def _editable(api, live, task):
     _require(task["status"] in {"todo", "blocked"}, "plan requires pre-dispatch task")
     _require(api.validate_task_repository_scope(live, task) == "pantheon"
              and task.get("project", "pantheon") == "pantheon"
@@ -161,18 +161,11 @@ def _editable(api, live, state, task):
     _require(task["owner"] != "Human/Ops" and task.get("task_class") not in {"release", "human_gate"}
              and not any(task.get(key) in _SENSITIVE_WORK for key in ("task_class", "work_class")),
              "reserved owner or work class")
-    for key in _RESERVED:
-        # Keep the outbox reserved for other callers. Only this transaction
-        # can admit an already dispatched return, before advancing generation.
-        if key == api.REVIEW_REQUEUE_INTENT_KEY and key in task:
-            api._dependency_contract_validate_review_requeue(task["id"], task)
-            _require(all(h["status"] == "done" for h in state.get("handoffs", [])
-                         if h["task_id"] == task["id"]), "outstanding handoff")
-            _require(not any(b.get("operator_hold") or b.get("manual_hold")
-                             for b in state.get("blockers", [])
-                             if b["task_id"] == task["id"] and b["status"] != "resolved"),
-                     "active blocker hold")
-            continue
+    # Keep the outbox reserved for other callers. Validate the original
+    # generation here without carrying a pending intent into the next one.
+    if api.REVIEW_REQUEUE_INTENT_KEY in task:
+        api._dependency_contract_validate_review_requeue(task["id"], task)
+    for key in _RESERVED - {api.REVIEW_REQUEUE_INTENT_KEY}:
         _require(not task.get(key), f"reserved authority or delivery binding: {key}")
     if "dev_bridge" in task:
         _verify_bridge(api, task)
@@ -422,8 +415,14 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
              and not api.has_terminal_fact(state, task_id), "unknown, duplicate or terminal task")
     task = tasks[task_id]
     _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
-    _editable(api, live, state, task)
+    _editable(api, live, task)
     if api.REVIEW_REQUEUE_INTENT_KEY in task:
+        _require(all(h["status"] == "done" for h in state.get("handoffs", [])
+                     if h["task_id"] == task_id), "outstanding handoff")
+        _require(not any(b.get("operator_hold") or b.get("manual_hold")
+                         for b in state.get("blockers", [])
+                         if b["task_id"] == task_id and b["status"] != "resolved"),
+                 "active blocker hold")
         _validate_handoff_runtime(api, runtime, task_id)
     else:
         api.validate_reassignment_runtime_admission(task_id)
