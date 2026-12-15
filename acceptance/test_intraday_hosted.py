@@ -43,14 +43,14 @@ def official(symbol, day):
                        datetime.fromisoformat(f"{day}T06:30:00+00:00"), ref)
 
 
-def add_day(store, symbol, day, *, quarantine=False, fetched=None, first_row_fetched=None, clock=None):
+def add_day(store, symbol, day, *, quarantine=False, fetched=None, first_row_fetched=None, clock=None, published=None):
     raw_rows = [{"stock_id": symbol, "date": day, "minute": b["bar_start"][11:19], "open": b["open"], "high": b["high"],
                  "low": b["low"], "close": b["close"], "volume": b["volume"]} for b in bars(symbol, day)]
     fetched = fetched or f"{day}T08:00:00Z"
     envelope = {"dataset": "TaiwanStockKBar", "symbol": symbol, "session_date": day, "fetched_at": fetched,
                 "response_content_hash": _stable_hash({"rows": raw_rows}), "raw_row_count": len(raw_rows),
                 "raw_rows": raw_rows}
-    rows = [{**b, "fetched_at": fetched} for b in bars(symbol, day)]
+    rows = [{**b, "fetched_at": fetched, **({"provider_published_at": published} if published else {})} for b in bars(symbol, day)]
     if first_row_fetched:
         rows[0]["fetched_at"] = first_row_fetched
     store.put_symbol_day(symbol, day, rows, raw_envelope=envelope)
@@ -73,14 +73,29 @@ def DMETA(plan, freq):
             **DBAR(plan)}
 
 
+SNAP = {}  # the D shard sha256 of the reconciled symbol-day, set by build()
+
+
+def lineage(symbol=SYMBOL, day=D, sha=None):
+    """K4 ``MarketSnapshot.lineage`` shape for one projected symbol-day."""
+    return {"source_ids": ["finmind:TaiwanStockKBar"], "connector_ids": ["tw-finmind-kbar-1m"],
+            "content_refs": [f"intraday-store://tw_price_1m/{day}/{symbol}?sha256={sha or SNAP['sha']}"],
+            "ingest_run_ids": [f"intraday-reconcile-{day}"]}
+
+
 def DBAR(plan, close=104.0):
-    """The producer's own decision-bar stamps: market_input_bar, event time and the decision close."""
+    """The producer's own decision-bar stamps: market_input_bar, event time, the decision close and K4 snapshot refs."""
+    ref = "source-ingest://snapshots/mss-" + "a" * 24
     return {"market_input_event_time": plan.bar_event_time, "market_input_bar": plan.bar_event_time,
-            "market_data": {"close": close, "open": 100.0, "event_time": plan.bar_event_time}}
+            "market_input_snapshot_id": "mss-" + "a" * 24, "market_input_ref": ref, "market_input_lineage": lineage(),
+            "market_data": {"close": close, "open": 100.0, "event_time": plan.bar_event_time, "source_ref": ref}}
 
 
 LIVE_OBS = {"source_ref": "paper-signal-producer log 2026-11-11T10:00:00+08:00", "observed_at": "2026-11-11T10:00:00+08:00",
             "decision_time": "2026-11-11T10:00:00+08:00", "tenant_id": "tenant-A", "binding_id": "bind-1", "symbol": SYMBOL}
+
+
+RECDIR_REL = "store/normalized/tw_price_1m_reconciled"
 
 
 def build(root):
@@ -107,6 +122,7 @@ def build(root):
                                 "path": STORE_PATH, "measured_path": "/mnt/intraday/store", "measured_at": "2026-11-30T00:00:00Z",
                                 "df_size_bytes": 100 * 10**9, "df_avail_bytes": 60 * 10**9})
     d_rows = read_reconciled_rows(store, SYMBOL, D)
+    SNAP["sha"] = json.loads((root / RECDIR_REL / D / (SYMBOL + ".json")).read_text())["source_refs"]["minute"]["shard_sha256"]
     last = d_rows[-1]
     plan = st.plan_next_session_decision(event_time=last["bar_end"], bar_availability_ts=last["bar_availability_ts"],
                                          decision_time="2026-11-10T18:00:00+08:00", bar_frequency="1m", horizon_bars=5)
@@ -1273,3 +1289,107 @@ def test_pending_without_fill_key_is_missing_but_explicit_null_passes(root, name
     chain_edit(root, name, lambda v: v.pop("fill"))
     report = run(root)
     assert reason(report)["status"] == "unproven" and any("pending.json:fill" in m for m in report["missing"])
+
+
+# ---- round 13: snapshot lineage, volume-basis detail times, supplier publication time
+def both_lineage(root, fn):
+    chain_edit(root, "decision.json", lambda v: fn(v["metadata"]))
+    both(root, lambda v: fn(v["decision_out"]["metadata"]))
+
+
+def test_snapshot_lineage_of_another_symbol_is_rejected(root):
+    both_lineage(root, lambda m: m.update(market_input_lineage=lineage("2317")))
+    assert reason(run(root))["reason"] == "snapshot_lineage_other_symbol_or_day"
+
+
+def test_snapshot_lineage_of_another_day_or_wrong_shard_is_rejected(root):
+    both_lineage(root, lambda m: m.update(market_input_lineage=lineage(sha="c" * 64)))
+    assert reason(run(root))["reason"] == "snapshot_lineage_shard_mismatch"
+
+
+def test_snapshot_ref_must_name_the_one_snapshot_id(root):
+    other = "source-ingest://snapshots/mss-" + "b" * 24
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(market_input_ref=other))
+    assert reason(run(root))["reason"] == "snapshot_ref_conflict"
+
+
+def test_market_data_source_ref_must_name_the_snapshot(root):
+    other = "source-ingest://snapshots/mss-" + "b" * 24
+    both_lineage(root, lambda m: (m.update(market_input_ref=other), m["market_data"].update(source_ref=other)))
+    assert reason(run(root))["reason"] == "snapshot_ref_conflict"
+
+
+@pytest.mark.parametrize("key", ["market_input_lineage", "market_input_snapshot_id", "market_input_ref"])
+def test_missing_snapshot_stamp_is_listed(root, key):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].pop(key))
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields" and any(key in m for m in report["missing"])
+
+
+def test_k4_lineage_with_the_real_shard_sha_passes(root):
+    assert run(root)["verdict"] == "passed"
+
+
+def basis_record(root, day, fn):
+    path = root / RECDIR / day / (SYMBOL + ".json")
+    value = json.loads(path.read_text())
+    fn(value["source_refs"].setdefault("volume_basis", {}))
+    write(path, value)
+
+
+COMPONENT = {"category": "block", "shares": "1", "unit": "shares", "market": "TWSE", "ref": {"line_sha256": "d" * 64}}
+
+
+def with_components(basis, avail="2026-11-11T08:00:00+00:00", top=None):
+    basis.update(status="ok", basis="official_total_minus_non_regular_categories",
+                 components=[{**COMPONENT, "available_at": avail}], component_available_at=top or avail)
+
+
+def test_volume_basis_components_consistent_with_max_pass(root):
+    basis_record(root, T, with_components)
+    assert run(root)["verdict"] == "passed"
+
+
+@pytest.mark.parametrize("fn", [
+    lambda b: with_components(b, avail="2026-11-11T11:00:00+00:00", top="2026-11-11T08:00:00+00:00"),  # 19:00 detail > 17:00 reconciled
+    lambda b: with_components(b, avail="2026-11-11T11:00:00+00:00"),
+    lambda b: (with_components(b), b["components"][0].update(available_at=None)),
+    lambda b: (with_components(b), b.update(status="pending")),
+    lambda b: (with_components(b), b.update(status="unavailable")),
+])
+def test_volume_basis_detail_times_and_status_are_verified(root, fn):
+    basis_record(root, T, fn)
+    report = run(root)
+    assert report["verdict"] != "passed" and report["checks"]["chain:c1"]["status"] != "passed"
+
+
+def test_volume_basis_null_detail_time_is_named(root):
+    basis_record(root, T, lambda b: (with_components(b), b["components"][0].update(available_at=None)))
+    assert any("components[0].available_at" in m for m in run(root)["missing"])
+
+
+def test_volume_basis_without_components_keeps_its_legal_shape(root):
+    basis_record(root, T, lambda b: b.update(status="ok", basis="official_total", components=[]))
+    assert run(root)["verdict"] == "passed"
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_provider_published_after_fetch_is_rejected(root, day):
+    # formal adapter row: fetched 16:00 Taipei, supplier says published 19:00
+    rebuild_day(root, day, published=f"{day}T11:00:00Z", fetched=f"{day}T08:00:00Z", clock=f"{day}T09:00:00+00:00")
+    report = run(root)
+    assert report["verdict"] != "passed" and report["checks"]["chain:c1"]["reason"] == "published_after_fetched"
+
+
+def test_provider_published_before_fetch_passes_and_absent_is_not_invented(root):
+    rebuild_day(root, T, published=f"{T}T07:55:00Z", fetched=f"{T}T08:00:00Z", clock=f"{T}T09:00:00+00:00")
+    assert run(root)["verdict"] == "passed"
+
+
+def test_published_after_fetch_in_a_counted_session_drops_the_day(root):
+    day = "2026-10-12"
+    rebuild_day(root, day, published=f"{day}T11:00:00Z", fetched=f"{day}T08:00:00Z", clock=f"{day}T09:00:00+00:00")
+    report = run(root)
+    sessions = report["checks"]["sessions"]
+    print(sessions["session_count"], sessions["rejected_symbol_days"])
+    assert day not in sessions["sessions"] and report["verdict"] != "passed"

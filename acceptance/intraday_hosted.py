@@ -54,6 +54,7 @@ from services.source_ingestion.connectors.finmind_taiwan import (
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
 from services.source_ingestion.intraday_backfill import kbar_publication_time
 from services.source_ingestion.intraday_reconcile import RECONCILED_DIR, read_reconciled_rows
+from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
     DATASET, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError)
 
@@ -224,6 +225,13 @@ def native(symbol):
     return normalize_underlying_code(text(symbol, "missing_symbol"))
 
 
+def check_published(row, fetched):
+    """A supplier-given ``provider_published_at`` can never be later than the fetch; absent is not invented."""
+    published = row.get("provider_published_at")
+    if published is not None:
+        need(ts(published) <= fetched, "published_after_fetched")
+
+
 def check_row_times(rows, record=None):
     need(rows, "no_reconciled_rows")
     for row in rows:
@@ -233,6 +241,7 @@ def check_row_times(rows, record=None):
         fetched, reconciled, available = (ts(row.get(k)) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
         end = ts(row.get("bar_end"))
         need(fetched <= reconciled <= available and end <= available, "row_time_order")
+        check_published(row, fetched)
         need(available > session_bounds(ts(row["bar_start"]).astimezone(TAIPEI_TZ).date())[1], "availability_before_close")
         if record is not None:
             need(available <= ts(record["bar_availability_ts"]), "row_availability_after_record")
@@ -319,6 +328,8 @@ def check_store_origin(store, symbol, day, fetched):
         quota = header.get("quota_meta")  # intraday_backfill copies the supplier's own fetched_at here
         if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
             need(ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
+        for holder in (header, quota if isinstance(quota, dict) else {}):
+            check_published(holder, got)
         need(got >= floor, "fetched_before_publication")  # SD 6.4 step 1: KBar is published 15:50
         stamps.append(got)
         seen.add(ref["hash"])
@@ -340,6 +351,7 @@ def check_store_origin(store, symbol, day, fetched):
     # Each stored row is stamped by the response that actually supplied that minute.
     for row in stored:
         need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
+        check_published(row, ts(row.get("fetched_at")))
     return entry
 
 
@@ -368,6 +380,34 @@ def check_source_refs(rec, entry, day, symbol):
          "minute_source_hash_mismatch")
 
 
+def check_volume_basis(rec, reconciled, label):
+    """Mirror intraday_reconcile.volume_basis: status ok, every detail time known and consistent with the max."""
+    refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
+    if "volume_basis" not in refs:
+        return  # record shape without any basis stamp
+    basis = refs["volume_basis"]
+    need(isinstance(basis, dict), "volume_basis_invalid")
+    if basis.get("component_available_at") not in (None, ""):
+        need(ts(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
+    need(basis.get("status") == "ok", "volume_basis_not_ok")
+    comps = basis.get("components")
+    need(isinstance(comps, list), "volume_basis_invalid")
+    if not comps:  # legal shape: no component evidence -> the official total itself
+        need(basis.get("basis") == "official_total" and basis.get("component_available_at") in (None, ""),
+             "volume_basis_invalid")
+        return
+    need(basis.get("basis") == "official_total_minus_non_regular_categories", "volume_basis_invalid")
+    gaps = [f"{label}:source_refs.volume_basis.components[{i}].available_at" for i, c in enumerate(comps)
+            if not isinstance(c, dict) or c.get("available_at") in (None, "")]
+    if basis.get("component_available_at") in (None, ""):
+        gaps.append(f"{label}:source_refs.volume_basis.component_available_at")
+    if gaps:
+        raise Unproven("invalid_or_missing_time", gaps)
+    times = [ts(c["available_at"]) for c in comps]
+    need(all(t <= reconciled for t in times), "component_after_reconciled")
+    need(ts(basis["component_available_at"]) == max(times), "component_available_at_mismatch")
+
+
 def day_rows(store, symbol, day, now=None):
     """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
     code = native(symbol)
@@ -379,9 +419,7 @@ def day_rows(store, symbol, day, now=None):
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
-    basis = (rec.get("source_refs") or {}).get("volume_basis") if isinstance(rec.get("source_refs"), dict) else None
-    if isinstance(basis, dict) and basis.get("component_available_at") not in (None, ""):
-        need(ts(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
+    check_volume_basis(rec, reconciled, f"reconciliation record {day}/{code}.json")
     need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
     try:
         rows = read_reconciled_rows(store, code, day)
@@ -579,6 +617,43 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
             need(ts(top["bar_availability_ts"]) == available, "decision_out_availability")
 
 
+CONTENT_REF = re.compile(r"intraday-store://" + DATASET + r"/(\d{4}-\d{2}-\d{2})/([^/?#]+)\?sha256=([0-9a-f]{64})")
+
+
+def check_snapshot_origin(chain, store, decision, out, code, d_day):
+    """The producer's K4 snapshot stamps, each layer cross-checked against the D shard actually reconciled."""
+    gaps, sources = [], {}
+    for label, rec in (("decision.json", decision), ("pending.json:decision_out", out)):
+        meta = meta_of(rec)
+        data = meta.get("market_data") if isinstance(meta.get("market_data"), dict) else {}
+        sources[label] = (meta.get("market_input_snapshot_id"), meta.get("market_input_ref"), data.get("source_ref"),
+                          meta.get("market_input_lineage"))
+        gaps += [f"{chain.name}/{label}:metadata.{k}" for k, v in zip(
+            ("market_input_snapshot_id", "market_input_ref", "market_data.source_ref", "market_input_lineage"),
+            sources[label]) if v in (None, "", {}, [])]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    shas = {}
+    for (snapshot, ref, data_ref, lineage) in sources.values():
+        need(isinstance(snapshot, str) and ref == data_ref == f"source-ingest://snapshots/{snapshot}",
+             "snapshot_ref_conflict")
+        need(isinstance(lineage, dict) and lineage.get("source_ids") == [MINUTE_SOURCE_ID]
+             and lineage.get("connector_ids") == [MINUTE_CONNECTOR_ID], "snapshot_lineage_not_minute")
+        need(isinstance(lineage.get("content_refs"), list) and lineage["content_refs"], "snapshot_lineage_invalid")
+        got = {}
+        for content in lineage["content_refs"]:
+            hit = CONTENT_REF.fullmatch(content) if isinstance(content, str) else None
+            need(hit is not None, "snapshot_content_ref_invalid")
+            need(native(hit.group(2)) == code and hit.group(1) <= d_day, "snapshot_lineage_other_symbol_or_day")
+            got[hit.group(1)] = hit.group(3)
+        need(len(got) == len(lineage["content_refs"]) and d_day in got, "snapshot_lineage_other_symbol_or_day")
+        shas[json.dumps(sorted(lineage["content_refs"]))] = got
+    need(len(shas) == 1 and len({sources[k][0] for k in sources}) == 1, "snapshot_ref_conflict")
+    for day, sha in next(iter(shas.values())).items():  # each ref is the shard the reconciliation record passed
+        minute = ((read_original_record(store.root, day, code).get("source_refs") or {}).get("minute") or {})
+        need(minute.get("shard_sha256") == sha, "snapshot_lineage_shard_mismatch")
+
+
 PLAN_FIELDS = ('bar_frequency', 'horizon_bars', 'decision_day', 'target_day', 'decision_time', 'bar_event_time', 'bar_availability_ts', 'window_closes_at', 'execution_target_bar_start', 'expires_at')
 OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts', 'metadata.market_input_event_time', 'metadata.market_input_bar', 'metadata.market_data.close', 'metadata.market_data.event_time')
 NATIVE_FIELDS = {
@@ -686,6 +761,7 @@ def check_chain(chain, store, now):
         need(ts(meta["market_input_bar"]) == end and ts(data["event_time"]) == end
              and ts(meta["market_input_event_time"]) == end, "decision_bar_identity_mismatch")
         need(number(data["close"]) == number(d_bar[0]["close"]), "decision_price_not_d_bucket_close")
+    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day)
     # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
     t_rows = day_rows(store, symbol, t_day, now)
     t_bars = session_bars(t_rows, freq, code, t_day)

@@ -44,8 +44,8 @@
     "duplicate JSON keys"
   ],
   "verification": {
-    "command": "pytest acceptance/test_intraday_hosted.py (8 bounded sequential batches by collected node id; each exit 0)",
-    "result": "189 passed = 189 collected (pytest --collect-only: 172 at the reviewed head c716edec09 + 17 round-12 regressions; the earlier 175 figure was mis-counted and is superseded; isolated fixtures only, not hosted evidence; offline, no live connection)"
+    "command": "pytest acceptance/test_intraday_hosted.py by bounded sequential batches of collected node ids (70/55/45/39)",
+    "result": "209 collected = 209 passed in four bounded sequential batches (70/55/45/39). Batches 1-3 ran before a code-ordering-only change in check_volume_basis (component_available_at checked before status, so the existing component_after_reconciled reason stays); batch 4, which holds the affected tests, was re-run after it and passed in full. Isolated fixtures only, not hosted evidence; offline. Residual RC2 market-data finding (suffixed symbols not served by LatestMarketSnapshotStore.get) is left to the coordinator."
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -122,5 +122,10 @@
     "round 12: a quarantine record counts only if not replay-marked (record and manifest entry), quarantined_at after the session opens, and not waived/resolved (record, manifest entry or waived reconciliation sidecar); otherwise sessions stay unproven",
     "round 12: market_input_snapshot_id must agree across decision and decision_out (top level and metadata); live observation metadata tenant_id/binding_id/symbol must not contradict its top level",
     "round 12: pending.json and the embedded decision.intraday_settlement must carry fill explicitly as null; an absent fill key is listed in missing (pending.json:fill)"
+  ],
+  "review_round_13_fixes": [
+    "decision/decision_out snapshot stamps (market_input_snapshot_id, market_input_ref, market_data.source_ref, market_input_lineage) are required and named in missing when absent; ref must equal source-ingest://snapshots/<id> in every layer, lineage must be the K4 minute source/connector, and each content_ref intraday-store://tw_price_1m/<date>/<symbol>?sha256=<64hex> must be the D symbol, a date not after D, include D, and its sha must equal the reconciliation record's source_refs.minute.shard_sha256 of that day (other symbol, wrong shard or contradicting snapshots rejected)",
+    "volume_basis (intraday_reconcile.volume_basis): status must be ok; with components every detail available_at is present (null named in missing), not later than reconciled_at, and component_available_at equals their max; without components the legal official_total shape is kept; pending/unavailable rejected",
+    "provider_published_at: when the supplier stamped it on a stored shard row, a reconciled row or the raw envelope/quota_meta it must not be later than fetched_at (published_after_fetched); an absent value is never invented"
   ]
 }
