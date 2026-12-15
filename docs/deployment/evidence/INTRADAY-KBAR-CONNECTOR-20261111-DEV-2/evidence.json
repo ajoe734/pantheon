@@ -25,7 +25,7 @@
   "verification": {
     "reproduction": "Same stub (`docker system df` stalls, query answers), cap_dev_docker_builder_cache_after_build run twice with timeout=1: base script made 4 system df calls, all rc124, both builds not_done cache_size_unverifiable; new script made 0 system df calls and 4 queries, both builds status=done with numeric before/after.",
     "bash_n": "bash -n scripts/deploy_nonprod_vm.sh passed",
-    "deploy_vm_tests": "scripts/test_deploy_nonprod_vm.py full run before installing requirements.txt: 293 passed, 6 skipped, 18 failed (missing modules such as fastapi). After installing: -k 'finmind or paper_signal or preflight_and_readback' 42 passed, which includes those 18.",
+    "deploy_vm_tests": "Review-round-1 candidate, full scripts/test_deploy_nonprod_vm.py with provisioned dependencies: 324 passed, 2 skipped, exit 0 in 516s. -k 'build_cache or diagnostics_bound or docker_storage': 37 passed. bash -n and git diff --check passed.",
     "adjacent_tests": "telemetry_prune, management_ai_postgres_bootstrap, deploy bootstrap, env parity, source_ingest diagnostics, runtime state, compensation, release gate and measure_hosted_storage tests: 247 passed, 16 skipped, 8 failed.",
     "pre_existing_failures": "The same 8 test ids (3 bootstrap_contract, 3 env_parity, 2 source_ingest_deploy_diagnostics) fail on an export of the base SHA in the same venv."
   },
@@ -33,5 +33,11 @@
     "Hosted duration of the build-cache query. The stubs cannot measure it; if it exceeds the timeout the result stays unknown / not_done.",
     "Hosted result itself: needs the receipt from a normal build after merge. No hosted operation or manual build was performed.",
     "Source capacity recovery: a working cache read does not show that disk_budget_exhausted is resolved."
-  ]
+  ],
+  "review_round_1": {
+    "reviewed_head": "11913916c49594448237dbd7ec58aa39f52af371",
+    "findings": "Two false passes: Reclaimable-only usage read as 0 bytes, and TotalSize 9223372036854775808 overflowed Bash arithmetic; both reported done/passed.",
+    "fix": "Absent TotalSize is zero only when every other usage field is zero or empty. Counts and sizes must be non-negative int64; mistyped or contradictory usage (Reclaimable > TotalSize, ActiveCount > TotalCount, size or Items without TotalCount) is unknown.",
+    "regressions": "Both reviewer responses plus type and contradiction cases run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage, asserting unknown, not_done cache_size_unverifiable and advisory failed. int64 max stays still_over_cap."
+  }
 }

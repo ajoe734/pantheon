@@ -4562,6 +4562,7 @@ def test_build_cache_cap_two_builds_verify_while_global_system_df_stalls(tmp_pat
         (0, "status=done"),
         (16 * 1024**3, "status=done"),
         (16 * 1024**3 + 1, "status=not_done reason=still_over_cap"),
+        (2**63 - 1, "status=not_done reason=still_over_cap"),
     ],
 )
 def test_build_cache_cap_compares_exact_bytes_with_binary_cap(
@@ -4586,17 +4587,29 @@ def test_build_cache_cap_compares_exact_bytes_with_binary_cap(
         {"response": '{"BuildCacheUsage": {"TotalSize": "12GB"}}'},
         {"response": '{"BuildCacheUsage": {"TotalSize": -1}}'},
         {"response": '{"BuildCacheUsage": {"TotalCount": 2, "Reclaimable": 5}}'},
+        {"response": '{"BuildCacheUsage": {"Reclaimable": 20000000000}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 9223372036854775808, "TotalCount": 1}}'},
+        {"response": '{"BuildCacheUsage": {"ActiveCount": 1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": "0"}}'},
+        {"response": '{"BuildCacheUsage": {"Items": {}}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "Reclaimable": 6}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "ActiveCount": 2}}'},
         {"curl_exit": 22},
         {"docker_host": "tcp://10.0.0.2:2375"},
         {"buildx_builder": "some-container-builder"},
     ],
 )
-def test_build_cache_cap_stays_unverifiable_without_trusted_total(tmp_path: Path, fault: dict) -> None:
-    res, calls = _run_cache_cap(tmp_path, **fault)
+def test_build_cache_cap_stays_unverifiable_without_trusted_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: dict,
+) -> None:
+    monkeypatch.setenv("PANTHEON_DEV_DOCKER_BUILDER_KEEP_STORAGE", "16GB")
+    res, calls = _run_cache_cap(tmp_path, help_flag="--keep-storage", **fault)
     assert res.returncode == 0, res.stderr
     assert "status=not_done reason=cache_size_unverifiable" in res.stdout
     assert "before_bytes=unknown after_bytes=unknown" in res.stdout
-    assert _parse_advisory_result(res.stdout)["status"] == "failed"
+    advisory = _parse_advisory_result(res.stdout)
+    assert advisory["status"] == "failed" and "cache_size_unverifiable" in advisory["reason"]
     assert not [c for c in calls if c[:2] == ["system", "df"]]
     if "docker_host" in fault or "buildx_builder" in fault:
         assert not _cache_reads(calls)
@@ -4605,7 +4618,7 @@ def test_build_cache_cap_stays_unverifiable_without_trusted_total(tmp_path: Path
 
 def test_build_cache_cap_reads_response_larger_than_argv_limit(tmp_path: Path) -> None:
     items = [{"ID": str(i), "Size": 1, "Description": "x" * 200} for i in range(1000)]
-    response = json.dumps({"BuildCache": items, "BuildCacheUsage": {"TotalSize": 1000, "Items": items}})
+    response = json.dumps({"BuildCache": items, "BuildCacheUsage": {"TotalSize": 1000, "TotalCount": 1000, "Items": items}})
     assert len(response) > 128 * 1024
     stub = tmp_path / "response.json"
     stub.write_text(response, encoding="utf-8")

@@ -8061,12 +8061,23 @@ dev_docker_builder_cache_bytes() {
   fi
   # On stdin: the response lists every record and can exceed the argv limit.
   # Docker omits zero fields, so an absent TotalSize is zero only for an empty cache.
+  # Mistyped, contradictory or beyond-int64 (Bash arithmetic) usage is unknown.
   printf '%s' "${usage}" | python3 -c '
 import json, sys
 try:
     u = json.load(sys.stdin)["BuildCacheUsage"]
-    size = u.get("TotalSize", 0 if not u.get("TotalCount") and not u.get("Items") else None)
-    print(size if type(size) is int and size >= 0 else "unknown")
+    n = [u.get(k, 0) for k in ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")]
+    size, count, active, reclaimable = n
+    items = u.get("Items", [])
+    ok = (
+        all(type(v) is int and 0 <= v < 2**63 for v in n)
+        and type(items) is list
+        and reclaimable <= size
+        and active <= count
+        and (count > 0 or (size == 0 and not items))
+        and ("TotalSize" in u or count == 0)
+    )
+    print(size if ok else "unknown")
 except Exception:
     print("unknown")
 '
