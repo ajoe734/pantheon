@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 
+import pytest
+
+from services.source_ingestion import hypothesis_compiler as hc
 from services.source_ingestion.hypothesis_compiler import (
     COMPILED,
     NEEDS_DATA,
@@ -451,9 +454,10 @@ def test_controller_tick_uses_predictions_through_environment_wiring(tmp_path, m
     text = json.dumps(seeds)
     assert "needs_data:unlisted_orders" in text and "rule_fingerprint" in text
     with sqlite3.connect(config.seed_store_path.with_name("hypothesis_compiler.sqlite")) as conn:
-        assert conn.execute("SELECT dataset,count FROM needs_data_counts ORDER BY dataset").fetchall() == [
+        assert conn.execute("SELECT dataset,COUNT(*) FROM needs_data_demand GROUP BY dataset").fetchall() == [
             ("tw_monthly_revenue", 1), ("unlisted_orders", 1),
         ]
+        assert conn.execute("SELECT COUNT(*) FROM needs_data_counts").fetchone() == (0,)
         assert conn.execute("SELECT support_count FROM rule_drafts").fetchall() == [(1,)]
 
 
@@ -1642,3 +1646,58 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     exhausted = compiler.compile(other_card, source_id="src-1", digest="d2")
     assert exhausted.status == "attempts_exhausted"
     assert ledger.record_attempts("src-1")["total"] == 6
+
+
+# --- DISCOVERY-W3: tenant and market attributed data needs ------------------
+
+
+@pytest.mark.parametrize("universe,metadata,expected", [
+    ("TWSE listed", {}, ("TW", "")),
+    ("Taiwan-listed stocks, AI supply chain", {}, ("TW", "")),
+    ("台股電子類", {}, ("TW", "")),
+    ("US_EQUITY", {}, ("US", "")),
+    ("", {"market": "tw"}, ("TW", "")),
+    ("Taiwan and NASDAQ semiconductors", {}, ("", "market_ambiguous")),
+    ("Asia excluding Taiwan", {}, ("", "market_ambiguous")),
+    ("large cap stocks, tell us more", {}, ("", "universe_unrecognized")),
+    ("", {}, ("", "market_not_declared")),
+    ("TWSE", {"market": "US"}, ("", "market_conflict")),
+    ("TWSE", {"market": "JP"}, ("", "source_market_unrecognized")),
+])
+def test_attribute_market(universe, metadata, expected):
+    assert hc.attribute_market({"universe": universe}, metadata) == expected
+
+
+def _need_rows(store):
+    return store._conn.execute(
+        "SELECT tenant_id,market,dataset,COUNT(*),MAX(market_reason) FROM needs_data_demand"
+        " GROUP BY tenant_id,market,dataset ORDER BY tenant_id,market,dataset").fetchall()
+
+
+def test_needs_are_distinct_cards_per_tenant_and_market_including_cached_outcomes():
+    store = hc.CompilerStore()
+    compiler = hc.HypothesisCompiler(
+        lambda card, catalogue: {"outcome": "needs_data", "dataset": "tw_tdcc_holders", "reason": "x"}, store)
+    card = {**_card(), "universe": "TWSE listed"}
+    for tenant, universe in (("t1", "TWSE listed"), ("t1", "TWSE listed"), ("t2", "TWSE listed"),
+                             ("t1", "US_EQUITY"), ("t1", "somewhere")):
+        compiler.compile({**card, "universe": universe}, tenant_id=tenant)
+    assert _need_rows(store) == [
+        ("t1", "", "tw_tdcc_holders", 1, "universe_unrecognized"),
+        ("t1", "TW", "tw_tdcc_holders", 1, ""),
+        ("t1", "US", "tw_tdcc_holders", 1, ""),
+        ("t2", "TW", "tw_tdcc_holders", 1, ""),
+    ]
+
+
+def test_need_rows_expire_and_stay_under_the_cap(monkeypatch):
+    store = hc.CompilerStore()
+    clock = [1_000_000.0]
+    monkeypatch.setattr(hc.time, "time", lambda: clock[0])
+    store.count_needs_data("old", "c0", tenant_id="t1", market="TW")
+    clock[0] += hc.DATA_NEEDS_RETENTION_SECONDS + 1
+    monkeypatch.setattr(hc, "DATA_NEEDS_ROW_CAP", 2)
+    for i in range(3):
+        clock[0] += 1
+        store.count_needs_data(f"d{i}", f"c{i}", tenant_id="t1", market="TW")
+    assert [r[2] for r in _need_rows(store)] == ["d1", "d2"]

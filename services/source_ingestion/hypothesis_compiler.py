@@ -17,6 +17,7 @@ import math
 import re
 import sqlite3
 import threading
+import time
 
 import jsonschema
 from contextlib import contextmanager
@@ -44,6 +45,41 @@ ATTEMPTS_DEFERRED = "attempts_deferred"
 ATTEMPTS_EXHAUSTED = "attempts_exhausted"
 
 _DATASET_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
+
+COMPILER_STORE_FILENAME = "hypothesis_compiler.sqlite"
+# Attributed missing-data needs: one row per (tenant, market, dataset, card).
+DATA_NEEDS_TABLE = "needs_data_demand"
+DATA_NEEDS_RETENTION_SECONDS = 30 * 86400
+DATA_NEEDS_ROW_CAP = 50_000
+MARKETS = ("CRYPTO", "TW", "US")
+# Whole-word market names a card may declare in its own ``universe``.
+_UNIVERSE_MARKETS = {
+    "TW": re.compile(r"\b(?:taiwan|twse|tpex|taiex|tw_equity)\b|台股|臺股|台灣|臺灣|^tw$", re.I),
+    "US": re.compile(r"\b(?:us_equity|nasdaq|nyse)\b|美股|^us$", re.I),
+    "CRYPTO": re.compile(r"\b(?:crypto|cryptocurrency|cryptocurrencies|bitcoin|btc)\b|加密貨幣", re.I),
+}
+_UNIVERSE_EXCLUSION_RE = re.compile(r"\b(?:excluding|except|non|ex)\b|以外|除外", re.I)
+
+
+def attribute_market(card: Mapping[str, Any], source_metadata: Optional[Mapping[str, Any]] = None) -> tuple[str, str]:
+    """``(market, "")`` or ``("", reason)`` from the source record and its verified card only.
+
+    Never inferred from dataset names, the compiler's TW-only catalogue or a default.
+    """
+    declared = str((source_metadata or {}).get("market") or "").strip().upper()
+    if declared and declared not in MARKETS:
+        return "", "source_market_unrecognized"
+    universe = str(card.get("universe") or "").strip()
+    named = {market for market, pattern in _UNIVERSE_MARKETS.items() if pattern.search(universe)}
+    if named and _UNIVERSE_EXCLUSION_RE.search(universe):
+        return "", "market_ambiguous"
+    if declared:
+        return (declared, "") if not named or declared in named else ("", "market_conflict")
+    if len(named) == 1:
+        return named.pop(), ""
+    if named:
+        return "", "market_ambiguous"
+    return "", "universe_unrecognized" if universe else "market_not_declared"
 _PROPOSAL_KEYS = {"outcome", "reason", "dataset", "strategy_logic", "parameters", "mutation_surface"}
 _OUTCOMES = ("factor_rule", NOT_EXPRESSIBLE, NEEDS_DATA)
 
@@ -142,7 +178,11 @@ def _now() -> str:
 
 
 class CompilerStore:
-    """SQLite store: drafts (fingerprint -> support_count), outcomes, needs_data counts."""
+    """SQLite store: drafts (fingerprint -> support_count), outcomes, attributed data needs.
+
+    ``needs_data_counts`` / ``needs_data_cards`` hold history recorded without a
+    tenant or market. They are kept as they are and no longer written or read.
+    """
 
     def __init__(self, path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
@@ -161,6 +201,13 @@ class CompilerStore:
               dataset TEXT PRIMARY KEY, count INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS needs_data_cards(
               dataset TEXT NOT NULL, card_key TEXT NOT NULL, PRIMARY KEY(dataset, card_key));
+            """
+            f"""
+            CREATE TABLE IF NOT EXISTS {DATA_NEEDS_TABLE}(
+              tenant_id TEXT NOT NULL, market TEXT NOT NULL, dataset TEXT NOT NULL, card_key TEXT NOT NULL,
+              market_reason TEXT NOT NULL, seen_at REAL NOT NULL,
+              PRIMARY KEY(tenant_id, market, dataset, card_key));
+            CREATE INDEX IF NOT EXISTS {DATA_NEEDS_TABLE}_seen_idx ON {DATA_NEEDS_TABLE}(seen_at);
             """
         )
 
@@ -221,20 +268,31 @@ class CompilerStore:
             n = c.execute("SELECT support_count FROM rule_drafts WHERE fingerprint=?", (fingerprint,)).fetchone()[0]
             return False, int(n)
 
-    def count_needs_data(self, dataset: str, card_key: str) -> None:
+    def count_needs_data(
+        self, dataset: str, card_key: str, *, tenant_id: str = "", market: str = "", market_reason: str = "",
+    ) -> None:
+        """Upsert one card's need, then drop expired rows and the oldest rows over the cap."""
+        now = time.time()
         with self._tx() as c:
-            cur = c.execute("INSERT OR IGNORE INTO needs_data_cards VALUES(?,?)", (dataset, card_key))
-            if cur.rowcount:
-                c.execute(
-                    "INSERT INTO needs_data_counts VALUES(?,1) ON CONFLICT(dataset) DO UPDATE SET count=count+1",
-                    (dataset,),
-                )
+            c.execute(
+                f"INSERT INTO {DATA_NEEDS_TABLE} VALUES(?,?,?,?,?,?)"
+                " ON CONFLICT(tenant_id, market, dataset, card_key)"
+                " DO UPDATE SET seen_at=excluded.seen_at, market_reason=excluded.market_reason",
+                (tenant_id, market, dataset, card_key, market_reason, now),
+            )
+            c.execute(f"DELETE FROM {DATA_NEEDS_TABLE} WHERE seen_at < ?", (now - DATA_NEEDS_RETENTION_SECONDS,))
+            c.execute(
+                f"DELETE FROM {DATA_NEEDS_TABLE} WHERE rowid IN (SELECT rowid FROM {DATA_NEEDS_TABLE}"
+                " ORDER BY seen_at DESC LIMIT -1 OFFSET ?)",
+                (DATA_NEEDS_ROW_CAP,),
+            )
 
     def needs_data_report(self) -> list[dict[str, Any]]:
-        """Operator view: datasets ordered by how many hypotheses they would unlock."""
+        """Service-wide operator view (distinct cards); never serve this to a tenant."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT dataset,count FROM needs_data_counts ORDER BY count DESC, dataset ASC"
+                f"SELECT dataset, COUNT(DISTINCT card_key) AS n FROM {DATA_NEEDS_TABLE}"
+                " GROUP BY dataset ORDER BY n DESC, dataset ASC"
             ).fetchall()
         return [{"dataset": d, "count": n} for d, n in rows]
 
@@ -645,6 +703,8 @@ class HypothesisCompiler:
         *,
         source_id: str = "",
         digest: str = "",
+        tenant_id: str = "",
+        source_metadata: Optional[Mapping[str, Any]] = None,
     ) -> CompileOutcome:
         from services.source_ingestion.hypothesis_card import (
             DAILY_CAP_REACHED,
@@ -662,18 +722,24 @@ class HypothesisCompiler:
         spans = card.get("cited_spans") or []
         span_sid = str(spans[0].get("source_record_id") or "") if spans and isinstance(spans[0], Mapping) else ""
         sid = str(source_id or span_sid or "hypothesis-compiler")
+        tenant = str(tenant_id or "").strip()
+        market, market_reason = attribute_market(card, source_metadata)
+
+        def count_need(dataset: str) -> None:
+            self._store.count_needs_data(dataset, key, tenant_id=tenant, market=market, market_reason=market_reason)
+
         for prediction in card.get("predictions", ()):
             dataset = prediction_missing_dataset(prediction)
             if dataset:
                 # Same per-dataset/per-card demand accounting as rule inputs,
                 # including cached compilations. Predictions do not block the rule.
-                self._store.count_needs_data(dataset, key)
+                count_need(dataset)
         if testability == "not_testable":
             return CompileOutcome(SKIPPED, "not_testable")
         missing = idea_missing_datasets(card)
         if missing:
             for dataset in missing:
-                self._store.count_needs_data(dataset, key)
+                count_need(dataset)
             self._store.record_outcome(key, NEEDS_DATA, "idea_input_unavailable", missing[0])
             return CompileOutcome(NEEDS_DATA, "idea_input_unavailable", dataset=missing[0])
         if testability.startswith("needs_data:"):
@@ -681,13 +747,15 @@ class HypothesisCompiler:
             if not _DATASET_RE.match(ds):
                 self._store.record_outcome(key, NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name")
                 return CompileOutcome(NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name")
-            self._store.count_needs_data(ds, key)
+            count_need(ds)
             self._store.record_outcome(key, NEEDS_DATA, "card_declared", ds)
             return CompileOutcome(NEEDS_DATA, "card_declared", dataset=ds)
         if testability != "testable":
             return CompileOutcome(SKIPPED, "unknown_testability")
         prior = self._store.get_outcome(key)
         if prior is not None:
+            if prior["status"] == NEEDS_DATA and prior["dataset"]:
+                count_need(prior["dataset"])
             draft = self._store.get_draft(prior["fingerprint"]) if prior["fingerprint"] else None
             return CompileOutcome(
                 prior["status"], prior["reason"], prior["dataset"], prior["fingerprint"],
@@ -737,7 +805,7 @@ class HypothesisCompiler:
         kind, reason, dataset, artifact = validate_proposal(proposal, card=card)
         if kind == NEEDS_DATA:
             if dataset:
-                self._store.count_needs_data(dataset, key)
+                count_need(dataset)
             self._store.record_outcome(key, NEEDS_DATA, reason, dataset)
             if self._ledger is not None:
                 self._ledger.record(sid, NEEDS_DATA, reason, usage=usage)
@@ -1015,6 +1083,11 @@ __all__ = [
     "ATTEMPTS_DEFERRED",
     "ATTEMPTS_EXHAUSTED",
     "BUDGET_EXHAUSTED",
+    "COMPILER_STORE_FILENAME",
+    "DATA_NEEDS_RETENTION_SECONDS",
+    "DATA_NEEDS_TABLE",
+    "MARKETS",
+    "attribute_market",
     "CompileOutcome",
     "CompilerStore",
     "HypothesisCompiler",

@@ -1636,3 +1636,64 @@ def test_policy_receipt_never_attributes_an_older_confirmation_to_the_new_escala
     assert result["envelope_artifact_id"] == "env-5" and result["decision_mode"] == "paper_auto_policy"
     assert world.published == [{"pool_version": 2, "stage": "paper", "defer_confirmation": True},
                                {"pool_version": 5, "stage": "paper", "defer_confirmation": False}]
+
+
+# --- DISCOVERY-W3: tenant and market attributed data needs -------------------
+
+
+def _need_ports(summary=None, **kw):
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+
+    def loader(persona):
+        if isinstance(summary, Exception):
+            raise summary
+        return summary
+
+    ports = HttpPoolCyclePorts(data_needs_loader=loader, **kw)
+    ports._entries = {("t1", "a"): {"metadata": {"data_sources": ["held"]}}}
+    return ports
+
+
+def _needs(tenant="t1", **by_market):
+    return {"tenant_id": tenant, "data_needs": {"status": "ok", "by_market": {
+        market: {"datasets": [{"dataset": d, "cards": 1} for d in names]} for market, names in by_market.items()},
+        "market_unattributed": {}}}
+
+
+def test_data_needs_join_the_required_gap_for_declared_markets_only():
+    ports = _need_ports(_needs(TW=["tdcc", "held"], US=["us_only"]))
+    persona = {**PERSONA, "metadata": {"market_scope": ["TW"]}, "required_data_sources": ["req", "held"]}
+    assert ports.missing_datasets(persona, pool(member("a"))) == ["req", "tdcc"]
+    assert ports.last_missing_reasons == []
+    assert ports.missing_datasets({**persona, "required_data_sources": []}, pool(member("a"))) == ["tdcc"]
+
+
+@pytest.mark.parametrize("summary,persona_extra,reason", [
+    (_needs(TW=["x"]), {}, "data_needs_skipped:persona_market_unattributed"),
+    (RuntimeError("down"), {"market": "TW"}, "data_needs_unavailable:RuntimeError"),
+    (_needs("t2", TW=["x"]), {"market": "TW"}, "data_needs_unavailable:ValueError"),
+    ({"tenant_id": "t1", "data_needs": {"status": "unavailable", "reason": "compiler_store_missing"}},
+     {"market": "TW"}, "data_needs_unavailable:compiler_store_missing"),
+])
+def test_data_needs_that_cannot_be_attributed_add_nothing_and_say_why(summary, persona_extra, reason):
+    ports = _need_ports(summary)
+    persona = {**PERSONA, **persona_extra, "required_data_sources": ["req"]}
+    assert ports.missing_datasets(persona, pool(member("a"))) == ["req"]
+    assert ports.last_missing_reasons == [reason]
+
+
+def test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill(monkeypatch):
+    import importlib
+
+    module = importlib.import_module("services.control_plane.persona.persona_strategy_discovery")
+    seen = []
+
+    def fake(persona, demand, **kwargs):
+        seen.append(demand["missing_datasets"])
+        return {"matches": [], "excluded": [], "reason": None, "candidates_considered": 0, "backfill_datasets": []}
+
+    monkeypatch.setattr(module, "discover_for_demand", fake)
+    ports = _need_ports(_needs(TW=["tdcc"]), discovery_loader=lambda persona: {"specs": []})
+    ports.discover_for_demand({**PERSONA, "required_data_sources": ["req"]},
+                              {"demand_id": "d1", "missing_datasets": ["req", "tdcc"]})
+    assert seen == [["req"]]
