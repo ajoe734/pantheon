@@ -240,24 +240,62 @@ def test_unvalued_position_after_close_is_a_null_row_not_zero(tmp_path):
     assert row["nulls"]["equity"] == "no_known_owner_valuation"
 
 
+# Read-only display projections of the published rows (strategy detail paper results).
+# Exactly these two paths are excused, and only for the name pool_risk_snapshots.
+DISPLAY_ONLY_SNAPSHOT_READERS = frozenset({
+    "control-plane/bff/strategies/paper_results.py",
+    "control-plane/bff/strategies/routes/detail.py",
+})
+_SNAPSHOT_GUARD_NAMES = ("pool_risk_snapshots", "risk_budget_factor_inputs",
+                         "_pool_risk_snapshot_rows", "risk_budget_factor")
+
+
+def _snapshot_guard_hits(rel, text):
+    """Names this file may not read. risk_budget_factor is checked on text with the
+    longer guarded names removed, so risk_budget_factor_inputs is not double counted."""
+    hits = []
+    for name in _SNAPSHOT_GUARD_NAMES:
+        if name == "pool_risk_snapshots" and rel in DISPLAY_ONLY_SNAPSHOT_READERS:
+            continue
+        if name == "risk_budget_factor":
+            # other files legitimately derive their own factor; only the two excused
+            # display paths must not read the snapshot's value
+            if rel in DISPLAY_ONLY_SNAPSHOT_READERS and "risk_budget_factor" in text.replace("risk_budget_factor_inputs", ""):
+                hits.append(name)
+        elif name in text:
+            hits.append(name)
+    return hits
+
+
+def test_snapshot_guard_excuses_only_pool_risk_snapshots_in_two_exact_paths():
+    p1, p2 = sorted(DISPLAY_ONLY_SNAPSHOT_READERS)
+    assert _snapshot_guard_hits(p1, "rows = summary['pool_risk_snapshots']") == []
+    assert _snapshot_guard_hits(p2, "rows = summary['pool_risk_snapshots']") == []
+    for path in (p1, p2):
+        assert _snapshot_guard_hits(path, "x = risk_budget_factor_inputs(a)") == ["risk_budget_factor_inputs"]
+        assert _snapshot_guard_hits(path, "x = _pool_risk_snapshot_rows(a)") == ["_pool_risk_snapshot_rows"]
+        assert _snapshot_guard_hits(path, "x = d['risk_budget_factor']") == ["risk_budget_factor"]
+    # any third file, including a sibling or same-name path elsewhere, still fails
+    assert _snapshot_guard_hits("capital/main.py", "factor = risk_budget_factor(h)") == []
+    for other in ("control-plane/bff/strategies/routes/common.py",
+                  "control-plane/bff/strategies/other/paper_results.py",
+                  "control-plane/bff/strategies/paper_results.py.bak"):
+        assert _snapshot_guard_hits(other, "rows = summary['pool_risk_snapshots']") == ["pool_risk_snapshots"]
+
+
 def test_risk_budget_factor_changes_nothing_that_sizes_or_allocates():
     root = Path(__file__).resolve().parents[1]
     readers = []
-    # Read-only display projections of the published rows (strategy detail paper
-    # results). They size and allocate nothing; any other reader still fails.
-    display_only_readers = {
-        "control-plane/bff/strategies/paper_results.py",
-        "control-plane/bff/strategies/routes/detail.py",
-    }
     for path in root.rglob("*.py"):
         text = path.read_text(encoding="utf-8", errors="ignore")
         rel = path.relative_to(root).as_posix()
         if rel.startswith("telemetry/") or "/test_" in rel or rel.split("/")[-1].startswith("test_"):
             continue
-        if rel in display_only_readers:
+        if rel in DISPLAY_ONLY_SNAPSHOT_READERS and not _snapshot_guard_hits(rel, text):
             continue
-        if "pool_risk_snapshots" in text or "risk_budget_factor_inputs" in text or "_pool_risk_snapshot_rows" in text:
-            readers.append(rel)
+        hits = _snapshot_guard_hits(rel, text)
+        if hits:
+            readers.append((rel, hits))
     assert readers == [], f"snapshot is measurement-only; unexpected readers: {readers}"
     # the allocation consumer derives its own factor from pool health and ignores the snapshot's value
     spec = importlib.util.spec_from_file_location(
