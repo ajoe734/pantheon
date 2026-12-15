@@ -593,6 +593,55 @@ def test_unavailable_alpha_read_keeps_a_research_difference_failed(served, tmp_p
     assert report["items"]["AC2"]["status"] == "missing", report
 
 
+@pytest.mark.parametrize("meta", [
+    {"status": "unavailable"}, {"surfaces": {"research_tasks": {"status": "unavailable"}}},
+], ids=["meta", "surface"])
+@pytest.mark.parametrize("extra", [{}, {"items": None}], ids=["no_items", "null_items"])
+@pytest.mark.parametrize("research", [True, False], ids=["export", "viewer_only"])
+def test_unavailable_research_list_without_rows_is_missing(served, tmp_path, meta, extra, research):
+    world, url = served
+    _answer_with(world, "/bff/research-tasks", lambda body: {"meta": meta, **extra})
+    _, row, report = _run(url, _env(url, world, tmp_path, research=research))
+    assert row["exit_code"] == 1
+    needs = ["viewer"] if research else ["research_export", "viewer"]
+    for name in ("AC1", "AC2"):
+        result = report["items"][name]
+        assert (result["status"], result["needs"], result["codes"]) == \
+            ("missing", needs, ["source_unavailable"]), report
+
+
+@pytest.mark.parametrize("drift", [False, True], ids=["normal", "drift"])
+@pytest.mark.parametrize("how,code", [("503", "http_503"), ("unavailable", "source_unavailable")])
+def test_one_lost_detail_still_reads_the_other_details_and_alpha(served, tmp_path, how, code, drift):
+    world, url = served
+    if drift:
+        world.alpha_page["data"]["counts"]["passes"]["value"] += 1
+    path = "/bff/research-tasks/" + world.research_page["items"][0]["task_id"]
+    if how == "503":
+        world.status[path] = 503
+    else:
+        _answer_with(world, path, lambda body: {"meta": {"status": "unavailable"}})
+    outcome, row, report = _run(url, _env(url, world, tmp_path))
+    first, second = report["items"]["AC1"], report["items"]["AC2"]
+    assert (first["status"], first["needs"], first["codes"], first.get("diffs")) == \
+        ("missing", ["viewer"], [code], 1), report
+    assert (second["status"], second.get("needs")) == ("failed" if drift else "passed", None), report
+    assert second["counts"]["admission_cards"] == 3, report
+    assert sum(p.startswith("/bff/research-tasks/") for _, p in world.calls) == 2
+    assert (outcome["status"], row["exit_code"]) == ("failed", 1)
+
+
+def test_lost_detail_keeps_the_differences_read_in_another_detail(served, tmp_path):
+    world, url = served
+    first, second = (row["task_id"] for row in world.research_page["items"])
+    world.status[f"/bff/research-tasks/{first}"] = 503
+    _answer_with(world, f"/bff/research-tasks/{second}",
+                 lambda body: {**body, "data": {**body["data"], "status": "drifted"}})
+    _, _, report = _run(url, _env(url, world, tmp_path))
+    result = report["items"]["AC1"]
+    assert result["status"] == "missing" and result["diffs"] > 1, report
+
+
 def test_truly_empty_research_sample_is_failed_without_needs(served, tmp_path):
     world, url = served
     for key in ("tasks", "runs"):
