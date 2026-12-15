@@ -22,7 +22,7 @@ from scripts import ai_status
 from rewrite import dispatch_admission as admission
 from rewrite import provider_health as health
 
-# No two lanes share an account in the source config since 2026-12-10, so the
+# These two lanes have separate accounts in the source config, so the
 # shared-account tests put this pair on one account in memory. FALLBACK_* is the
 # next owner fallback for them that is on a different account.
 SHARED_PAIR = ("antigravity", "antigravity2")
@@ -167,6 +167,28 @@ class SharedQuotaConfigTests(unittest.TestCase):
                     self.assertEqual(self.decision(state, exhausted).reason,
                                      admission.DispatchBlockReason.ACCOUNT_RETRY_AFTER)
                     self.assertTrue(self.decision(state, peer).eligible)
+
+    def test_source_codex_home_is_consistent_per_cli_and_account(self):
+        # Include both logical providers and dispatch slots, even when a
+        # slot uses a different account from its logical provider.
+        homes_by_cli = {}
+        for key, provider in self.source_config["providers"].items():
+            if provider.get("delivery_mode") != "codex":
+                continue
+            settings = provider["codex"]
+            cli = settings["cli"].strip()
+            home = settings["codex_home"].strip()
+            account = supervisor.provider_account_id(self.source_config, key)
+            self.assertTrue(cli and home and account, "Incomplete Codex registration")
+            homes = homes_by_cli.setdefault(cli, {})
+            self.assertTrue(homes.setdefault(account, home) == home,
+                            "Same Codex CLI and account use different homes")
+
+        self.assertTrue(any(len(homes) > 1 for homes in homes_by_cli.values()),
+                        "Expected distinct accounts on a shared Codex CLI")
+        for homes in homes_by_cli.values():
+            self.assertEqual(len(set(homes.values())), len(homes),
+                             "Different accounts share a Codex home")
 
     def test_auth_failure_remains_endpoint_local(self):
         for failed_lane, peer in (self.lanes, self.lanes[::-1]):

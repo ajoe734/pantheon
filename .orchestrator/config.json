@@ -588,7 +588,7 @@
       "account": "codex1",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -706,7 +706,7 @@
       "account": "codex1",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -725,7 +725,7 @@
       "account": "codex1",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
@@ -744,7 +744,7 @@
       "account": "codex1",
       "codex": {
         "cli": ".orchestrator/bin/codex",
-        "codex_home": "~/.codex2",
+        "codex_home": "~/.codex",
         "model": "gpt-6.3-astra",
         "model_reasoning_effort": "high",
         "ask_for_approval": "never",
