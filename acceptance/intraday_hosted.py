@@ -52,6 +52,7 @@ from services.execution.lean_runtime.intraday_settlement import (
 from services.source_ingestion.connectors.finmind_taiwan import (
     FINMIND_KBAR_DATASET, FinMindTaiwanKBarAdapter, _stable_hash)
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
+from services.source_ingestion.intraday_backfill import kbar_publication_time
 from services.source_ingestion.intraday_reconcile import RECONCILED_DIR, read_reconciled_rows
 from services.source_ingestion.intraday_store import (
     DATASET, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError)
@@ -239,7 +240,8 @@ def check_store_origin(store, symbol, day, fetched):
     if not want or not isinstance(refs, list) or not refs:
         raise Unproven("missing_native_raw_source", named)
     raw_dir = store.raw_path(symbol, day).parent.resolve()
-    seen, stamps, expected = set(), [], {}
+    seen, stamps, expected, supplied = set(), [], {}, {}
+    floor = kbar_publication_time(date.fromisoformat(day))
     for ref in refs:
         rel = ref.get("path") if isinstance(ref, dict) else None
         raw = (Path(store.root) / rel) if isinstance(rel, str) and rel else None
@@ -251,7 +253,9 @@ def check_store_origin(store, symbol, day, fetched):
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
         need(header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
-        stamps.append(ts(header.get("fetched_at")))
+        got = ts(header.get("fetched_at"))
+        need(got >= floor, "fetched_before_publication")  # SD 6.4 step 1: KBar is published 15:50
+        stamps.append(got)
         seen.add(ref["hash"])
         # The formal adapter re-parses the original rows; additive refetches only add minutes.
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
@@ -262,10 +266,14 @@ def check_store_origin(store, symbol, day, fetched):
             parsed = record.metadata["normalized_row"]
             core = tuple(parsed.get(k) for k in BAR_CORE)
             need(expected.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
+            supplied.setdefault(parsed["bar_start"], set()).add(got)
     need(want in seen, "raw_source_hash_mismatch")
     need(max(stamps) == fetched, "raw_source_fetched_at_mismatch")
     shard = {r.get("bar_start"): tuple(r.get(k) for k in BAR_CORE) for r in store.read_rows(symbol, day)}
     need(shard and shard == expected and entry.get("row_count") == len(expected), "raw_source_shard_mismatch")
+    # Each stored row is stamped by the response that actually supplied that minute.
+    for row in store.read_rows(symbol, day):
+        need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
 
 
 def day_rows(store, symbol, day):
@@ -361,9 +369,21 @@ def session_bars(rows, freq, symbol, day):
         raise Unproven("bars_not_aggregable") from exc
 
 
+def same_identity(record, tenant, persona, binding, dmeta):
+    """Identity a native record happens to carry must not contradict the decision's; absent is not forced."""
+    meta = meta_of(record)
+    for src in (record, meta):
+        need(src.get("tenant_id") in (None, tenant), "identity_conflict")
+        need(src.get("persona_id") in (None, persona, dmeta.get("persona_id")), "identity_conflict")
+        need(src.get("binding_id") in (None, binding), "identity_conflict")
+        need(src.get("persona_capital_binding_id") in (None, dmeta.get("persona_capital_binding_id"), persona),
+             "identity_conflict")
+
+
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     """Native producer record: decision.json, both decision_out copies and the plan agree; nothing is filled in."""
     need(pending["binding_id"] == settled["binding_id"] and isinstance(pending["binding_id"], str), "binding_id_mismatch")
+    need(pending["settlement_mode"] == SETTLEMENT_MODE == settled["settlement_mode"], "not_delayed_simulated")
     need(pending["decision_out"] == settled["decision_out"], "decision_out_mismatch")
     need(pending["direction"] == settled["direction"], "direction_mismatch")
     out = pending["decision_out"]
@@ -402,12 +422,13 @@ NATIVE_FIELDS = {
     "decision": ("decision_id", "symbol", "tenant_id", "timestamp", "direction", "binding_id",
                  "metadata.decision_time", "metadata.market_input_observed_at",
                  "metadata.market_input_bar_frequency", "metadata.bar_availability_ts"),
-    "pending": ("decision_id", "symbol", "binding_id", "direction", "plan", "decision_out")
+    "pending": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan", "decision_out")
                + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
-    "settlement": ("decision_id", "symbol", "binding_id", "direction", "plan", "decision_out", "fill.price",
-                   "fill.bar_start", "fill.price_observed_at")
+    "settlement": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan",
+                   "decision_out", "fill.price", "fill.bar_start", "fill.price_observed_at",
+                   "fill.settlement_mode")
                   + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
-    "grade": ("decision_id", "graded_at", "entry_open", "exit_close", "gross_return", "signed_return",
+    "grade": ("decision_id", "status", "graded_at", "entry_open", "exit_close", "gross_return", "signed_return",
               "horizon_bar_start", "truncated", "price_observed_at", "settlement_mode", "bar_frequency", "horizon_bars"),
 }
 
@@ -455,6 +476,8 @@ def check_chain(chain, store, now):
     need(freq in INTRADAY_FREQUENCIES, "not_intraday_frequency")
     frequency_minutes(freq)
     check_origin(chain, decision, pending, settled, plan, tenant, persona, did)
+    for record in (pending, settled, graded):
+        same_identity(record, tenant, persona, pending["binding_id"], meta_of(decision))
     need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
     need(type(plan.get("horizon_bars")) is int and plan["horizon_bars"] >= 1, "horizon_invalid")
     d_day, t_day = plan["decision_day"], plan["target_day"]
@@ -512,7 +535,7 @@ def check_chain(chain, store, now):
             "price_observed_at": fill["price_observed_at"], "graded_at": graded["graded_at"]}
 
 
-def check_live(root, identities=()):
+def check_live(root, identities=(), now=None):
     """Native ``SignalDecisionUnavailable`` (code/detail only) plus a traceable in-session observation.
 
     The exception itself carries no time or identity, so the receipt must name the original
@@ -532,6 +555,7 @@ def check_live(root, identities=()):
     not_replay(live, obs)
     seen, decided = ts(obs["observed_at"]), ts(obs["decision_time"])
     need(in_regular_session(seen) and in_regular_session(decided), "live_probe_outside_session")
+    need(now is None or decided <= now, "future_time")
     need(seen <= decided and seen.astimezone(TAIPEI_TZ).date() == decided.astimezone(TAIPEI_TZ).date(), "live_observation_conflict")
     key = (obs["tenant_id"], obs["binding_id"], native(obs["symbol"]))
     if key not in identities:
@@ -586,7 +610,7 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
         report["checks"]["chain"] = {"status": "unproven", "reason": "store_missing"}
     idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"])) for k, c in report["checks"].items()
               if k.startswith("chain:") and c["status"] == "passed"}
-    section(report, "live_intraday", check_live, root, idents)
+    section(report, "live_intraday", check_live, root, idents, now)
     statuses = {c["status"] for k, c in report["checks"].items() if not k.startswith("chain:")}
     report["verdict"] = "failed" if "failed" in statuses else ("passed" if statuses == {"passed"} else "unproven")
     report["exit_code"] = 0 if report["verdict"] == "passed" else 1

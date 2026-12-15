@@ -41,14 +41,18 @@ def official(symbol, day):
                        datetime.fromisoformat(f"{day}T06:30:00+00:00"), ref)
 
 
-def add_day(store, symbol, day, *, quarantine=False):
+def add_day(store, symbol, day, *, quarantine=False, fetched=None, first_row_fetched=None, clock=None):
     raw_rows = [{"stock_id": symbol, "date": day, "minute": b["bar_start"][11:19], "open": b["open"], "high": b["high"],
                  "low": b["low"], "close": b["close"], "volume": b["volume"]} for b in bars(symbol, day)]
-    envelope = {"dataset": "TaiwanStockKBar", "symbol": symbol, "session_date": day, "fetched_at": f"{day}T08:00:00Z",
+    fetched = fetched or f"{day}T08:00:00Z"
+    envelope = {"dataset": "TaiwanStockKBar", "symbol": symbol, "session_date": day, "fetched_at": fetched,
                 "response_content_hash": _stable_hash({"rows": raw_rows}), "raw_row_count": len(raw_rows),
                 "raw_rows": raw_rows}
-    store.put_symbol_day(symbol, day, bars(symbol, day), raw_envelope=envelope)
-    now = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rows = [{**b, "fetched_at": fetched} for b in bars(symbol, day)]
+    if first_row_fetched:
+        rows[0]["fetched_at"] = first_row_fetched
+    store.put_symbol_day(symbol, day, rows, raw_envelope=envelope)
+    now = datetime.fromisoformat(clock or f"{day}T09:00:00+00:00")
     row = official(symbol, day)
     if quarantine:
         row = OfficialRow(symbol, day, row.open, row.high, row.low, Decimal(120), row.volume, row.available_at, row.ref)
@@ -565,7 +569,7 @@ def rewrite_raw(root, day, **header_changes):
 
 
 @pytest.mark.parametrize("changes,why", [
-    ({"fetched_at": "2026-11-10T08:00:00Z"}, "raw_source_fetched_at_mismatch"),
+    ({"fetched_at": "2026-11-11T08:30:00Z"}, "raw_source_fetched_at_mismatch"),
     ({"symbol": "2317"}, "raw_source_identity"), ({"session_date": D}, "raw_source_identity"),
     ({"dataset": "TaiwanStockPrice"}, "raw_source_identity"), ({"response_content_hash": "x" * 16}, "raw_source_hash_mismatch"),
 ])
@@ -771,3 +775,55 @@ def test_live_observation_must_match_a_passed_chain(root):
     assert run(root)["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
     edit(root / "live_intraday.json", observation={**LIVE_OBS, "observed_at": "2026-11-11T19:00:00+08:00"})
     assert run(root)["checks"]["live_intraday"]["reason"] == "live_probe_outside_session"
+
+
+def rebuild_day(root, day, **kw):
+    for sub in ("normalized/tw_price_1m", "normalized/tw_price_1m_reconciled", "raw/tw_price_1m"):
+        shutil.rmtree(root / "store" / sub / day, ignore_errors=True)
+    add_day(IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13)), SYMBOL, day, **kw)
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_fetch_before_kbar_publication_is_rejected(root, day):
+    rebuild_day(root, day, fetched=f"{day}T06:35:00Z", clock=f"{day}T06:40:00+00:00")  # 14:35 / 14:40 Taipei
+    report = run(root)
+    assert report["checks"]["chain:c1"]["reason"] == "fetched_before_publication" and report["verdict"] != "passed"
+
+
+def test_row_fetched_at_must_come_from_the_supplying_response(root):
+    rebuild_day(root, "2026-10-12", first_row_fetched="2000-01-01T00:00:00Z")
+    report = run(root)
+    assert report["checks"]["sessions"]["session_count"] == 20 and report["verdict"] == "unproven"
+    assert any(r["reason"] == "row_fetched_at_not_from_source" for r in report["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_pending_replay_mode_is_rejected(root):
+    edit(root / "chains" / "c1" / "pending.json", settlement_mode="replay")
+    assert run(root)["checks"]["chain:c1"]["reason"] == "not_delayed_simulated"
+
+
+@pytest.mark.parametrize("name,field", [("pending.json", "status"), ("pending.json", "settlement_mode"),
+                                        ("grade.json", "status")])
+def test_missing_native_state_fields_are_listed(root, name, field):
+    path = root / "chains" / "c1" / name
+    value = json.loads(path.read_text())
+    del value[field]
+    write(path, value)
+    report = run(root)
+    assert report["checks"]["chain:c1"]["reason"] == "missing_native_fields"
+    assert f"c1/{name}:{field}" in report["missing"]
+
+
+@pytest.mark.parametrize("field,value", [("tenant_id", "tenant-B"), ("persona_id", "persona-B"), ("binding_id", "bind-2")])
+def test_grade_identity_conflicting_with_decision_is_rejected(root, field, value):
+    edit(root / "chains" / "c1" / "grade.json", **{field: value})
+    assert run(root)["checks"]["chain:c1"]["reason"] == "identity_conflict"
+
+
+def test_live_observation_in_the_future_is_rejected(root):
+    stamp = "2026-12-02T10:00:00+08:00"
+    live = json.loads((root / "live_intraday.json").read_text())
+    live["observation"].update(observed_at=stamp, decision_time=stamp)
+    write(root / "live_intraday.json", live)
+    report = run(root)
+    assert report["checks"]["live_intraday"]["reason"] == "future_time" and report["verdict"] != "passed"
