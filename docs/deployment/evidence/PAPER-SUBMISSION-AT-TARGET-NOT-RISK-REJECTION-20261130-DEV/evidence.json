@@ -1,0 +1,60 @@
+{
+  "task_id": "PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130-DEV",
+  "development_for": "PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "evidence_kind": "isolated_source_verification_only",
+  "base": "3c3b4ba5b01a785c5e6aa2f1ac41f7bbf3cd70ad",
+  "implementation": "7bcc76a44f",
+  "register": "WP6.1/WP6.3 submission quantities and reasons, TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+  "parent_handoff": {
+    "location": "docs/deployment/evidence/PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130/evidence.json",
+    "contract": "PR #8138 hosted_acceptance.required_read_only_checks, items 2 and 3 after the parent verifies item 1. Use the existing item 4 read-only transport. Keep the original evidence and candidate unchanged.",
+    "command": "python3 -m acceptance.paper_submission_at_target < collector.json",
+    "ownership": "Run from the repository root in the provisioned Python environment. The parent retains authentication, release ancestry, manifest and service health checks, original raw event retention, collection and hosted acceptance. This command reads one trusted JSON object and prints one JSON report. It performs no remote reads or writes.",
+    "hosted_result": null
+  },
+  "input": {
+    "manifest": "Original switch manifest with deployedAt (timezone required) and bffCommit (full lowercase SHA). Provide the corresponding deploy_run as a separate top-level string. Do not reset the start to a more recent deployment.",
+    "scope": "since must equal manifest.deployedAt. through is the fixed observation instant. Include every selected event created in (since, through] and committed by through. complete=true and truncated=false require independent coverage of the whole interval including retired bindings and retained history. If the baseline, retention, count, pagination or attribution cannot be proven, set complete=false. A sample of recent journeys cannot certify coverage.",
+    "scope.event_types": [
+      "order_rejection",
+      "paper_order_simulated",
+      "order_submitted",
+      "order_accepted",
+      "paper_fill_simulated"
+    ],
+    "scope.personas": "Object keyed by all three paper-risk-policy-binding DEFAULT_PERSONAS. Each entry has tenant_id=tenant-dev, binding_ids (list of all applicable binding IDs), and row_count (independent count of distinct scoped rows, including zero). Do not derive counts from a partial download.",
+    "pages": "Array of {after_seq,has_more,rows} in forward cursor order. Start at scope.baseline_seq, advance by the largest selected ingested_seq on each page and finish at scope.high_watermark (last selected offset, baseline for empty). Supply an empty terminal page for an empty interval. has_more must be false on the final page only. Each row uses the hosted_lifecycle_probe.AsyncpgTelemetrySource normalized shape {ingested_seq,ingested_at,created_at,event_id,event_type,payload}. Keep original canonical telemetry payloads. Exact repeats collapse. Order is created_at instant then ingested_seq. Maximum 20000 received rows and 32 MiB for the entire input.",
+    "positions": "Object keyed by source event_id. For each single_name_limit rejection supply the existing submission-time book evidence below. Also needed for BUY submission no-ops without no_trade_sizing_evidence to exclude an earlier reached target. If supplied for a diagnosed no-op it must agree. Missing facts stay pending. Do not use decision holdings, the current book, requested units or rounded concentration as a substitute.",
+    "positions[event_id]": "event_id, journey_id, signal_id, binding_id, tenant_id, persona_id, instrument_id, lowercase side, dated_price, signed position_quantity_before in submission units, other_same_direction_exposure (other instruments on this underlying at runtime marks), reserved_underlying (competing reservations only). Explicit zeroes are required when absent. The audit applies the event multiplier and submission price to same-side units, adds both notionals, and compares against positive target_notional using runtime precedence metadata, pre_trade_sizing, expression_decision.",
+    "journeys": "Object keyed by journey_id. Supply the unmodified viewer GET /bff/management/trade-journeys/{journey_id}?tenant_id=tenant-dev&environment=paper response for the earliest reached BUY. The raw submission in pages and the formal order_submission stage must agree, including source ID, offset, instant, persona, binding, signal, symbol, side and all five reason_detail fields. Other journey bodies are optional. Exclude credentials and headers.",
+    "example": "acceptance/test_paper_submission_at_target.py functions witness, batch and reject construct isolated examples using the runtime no-order publisher, projector and local viewer readback."
+  },
+  "output": {
+    "fields": "verdict, exit_code, pending, failed, rejections and first. A readable window adds deployment and range identifiers, rows and persona_rows. rejections lists checked single_name_limit submissions with signed-side exposure and target. first is null without a reached BUY candidate. A candidate is provisional unless verdict is passed. Join its event_id back to the raw collector row.",
+    "passed_0": "Complete source scope, no proven misrejection and an attributed natural no-order witness with matching live journey, zero orders, rejections and fills in scope. This verdict covers the submitted batch only.",
+    "pending_77": "Missing, inconsistent, oversized or incomplete inputs, or no qualifying natural sample. Below-target integer rounding, SELL and strategy HOLD do not qualify.",
+    "failed_1": "A proven at-target BUY rejected by single_name_limit, or an order, acknowledgement, rejection or fill paired by journey or signal with the candidate. Proven failures take priority over missing witness evidence."
+  },
+  "validation": [
+    {
+      "command": "timeout 90 python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_submission_at_target.py acceptance/test_paper_risk_journey.py acceptance/test_paper_risk_journey_day.py services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_hosted_lifecycle_probe.py::test_asyncpg_telemetry_source_filters_watermark_and_snapshot services/trade_journey/test_hosted_lifecycle_probe.py::test_signal_snapshot_scope_and_timeout_limits services/trade_journey/test_hosted_lifecycle_probe.py::test_probe_reads_only_rows_after_baseline_for_incremental_source services/trade_journey/test_lifecycle_projector.py::test_at_target_no_trade_projects_bounded_reason_detail_and_validation_rules services/trade_journey/test_lifecycle_projector.py::test_other_no_trade_rejected_filled_and_reconciliation_project_unchanged services/control-plane/bff/test_tj_e2e_005_trade_journeys_read_api.py::test_at_target_no_trade_outcome_exposes_sizing_reason_detail_end_to_end --tb=short",
+      "exit_code": 0,
+      "result": "157 passed in 18.60s, including 91 new cases and 66 existing checks. One FastAPI TestClient deprecation warning.",
+      "coverage": "Includes a fifth misrejection after four below-target rows, partial pages, conflicting redelivery, absent position proof, 45 x 217.5 below 10000, SELL, HOLD, first-by-time ordering, exact target, zero caps, source, stage and identity conflicts, and stdin exits 0, 77 and 1."
+    }
+  ],
+  "runtime_budget": {
+    "recurring_jobs": 0,
+    "emitters": 0,
+    "persistent_writers": 0,
+    "hosted_growth_bytes_per_day": 0,
+    "execution": "On-demand stdin/stdout only. No shared acceptance stage or runtime changes. In-memory data released on exit."
+  },
+  "residual_findings": []
+}
