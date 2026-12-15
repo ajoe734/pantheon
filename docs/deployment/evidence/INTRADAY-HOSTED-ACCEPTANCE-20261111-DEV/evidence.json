@@ -71,5 +71,13 @@
     "raw source: every manifest raw ref is opened as a gzip envelope; dataset TaiwanStockKBar, symbol, session_date, response_content_hash (finmind _stable_hash of raw_rows), raw_row_count must match; max envelope fetched_at must equal sidecar fetched_at and max row fetched_at; applied to D and D+1 via the shared day_rows. Non-object/empty manifest reported as unproven with the manifest path; sidecar kind must be reconciled",
     "producer identity/time: persona_id and persona_capital_binding_id may not conflict between decision.metadata and decision_out.metadata; decision_out.metadata.decision_time must equal plan.decision_time; market_input_observed_at must lie in [D bar bar_availability_ts, decision_time]; market_input_event_time/execution_target_bar_start must match the plan when present; absent stamps are unproven and named",
     "grade: native truncated=true (horizon beyond session or half bucket, e.g. 1m horizon_bars=272) is accepted when it equals the native rule; truncated=false in that case is rejected; gross_return/signed_return must match exit_close/entry_open and direction; every required decision/pending/settlement/grade field is checked up front and all absent paths (e.g. grade.json:gross_return, settlement.json:fill.price_observed_at) are listed in missing"
-  ]
+  ],
+  "round5_rejected": [
+    "raw open altered with envelope/manifest hashes resynced while shard and fill stay 100 (raw_source_shard_mismatch); empty or other-symbol raw (raw_source_without_bars); raw rows re-parsed by FinMindTaiwanKBarAdapter, additive refetches unioned",
+    "plan expires_at extended past governed D+2 08:55 (plan_expiry_not_governed); official_available_at after reconciled_at (official_after_reconciled) or absent (named in missing)",
+    "decision.json direction/observed_at vs decision_out and pending/settlement; native required fields incl. symbol and plan.* listed per path, never defaulted",
+    "bare weekend quarantine JSON without schema/manifest (quarantine_not_formal_record/quarantine_not_trading_day/quarantine_not_in_manifest)",
+    "live readback: native code/detail only; traceable observation (source_ref, in-session observed_at/decision_time, tenant/binding/symbol of a passed chain) else unproven"
+  ],
+  "test_data_note": "isolated fixtures only; not hosted evidence"
 }
