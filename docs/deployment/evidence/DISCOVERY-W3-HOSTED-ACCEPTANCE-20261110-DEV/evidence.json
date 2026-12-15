@@ -3,7 +3,7 @@
  "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
  "development_for": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
  "owner": "Codex2",
- "reviewer": "Antigravity",
+ "reviewer": "Codex",
  "start_base": "3c3b4ba5b0",
  "handoff_base": "e24b455407889432c0adfcadd264d53db8439863",
  "scope": "source evidence only; no hosted operation, no natural event; the original W3 acceptance is untouched",
@@ -26,7 +26,7 @@
  ],
  "attribution": {
   "tenant": "admitted source record metadata.tenant_id",
-  "market": "source metadata.market, else the card's own universe by market names; conflict, two markets, exposure/revenue or unsupported-market wording, unrecognized or missing is kept as a reason",
+  "market": "Use a declared source market after checking the whole universe for contradictions. Without a source market, require a complete recognized market phrase. Unsupported free text may yield universe_unrecognized even when a market word appears.",
   "never": [
    "service-level needs_data_counts",
    "dataset names",
@@ -56,8 +56,8 @@
    "timeout 360 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_discovery_summary.py services/source_ingestion/tests/test_distillation_worker.py --tb=short --disable-warnings",
    "timeout 360 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py services/research/alpha_replication/test_card_production_wiring.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/tests/test_persona_cycle_demand_integration.py services/research/test_research_demand_case_file_search.py scripts/test_check_storage_manifest.py --tb=short --disable-warnings"
   ],
-  "result": "533 passed in three bounded batches (154, 163, 216). Each exited 0.",
-  "environment": "The first summary and worker batch reached 150 s and exited 124. Only the full rerun counts. Batches 2 and 3 used a private TMPDIR under /dev/shm with automatic cleanup.",
+  "result": "554 passed in three bounded batches (175, 163, 216). Each exited 0.",
+  "environment": "Each batch used a separate automatically cleaned TMPDIR under /dev/shm.",
   "also_run": "python3 scripts/check_storage_manifest.py, git diff --check origin/dev...HEAD, python3 scripts/git/diff_budget.py --base origin/dev --head HEAD"
  },
  "residual_search": "needs_data_report is the only reader of the attributed table outside the summary, is service-wide, has no production caller and is documented as never tenant-facing",
@@ -108,5 +108,24 @@
    "TWSE and S&P500 constituents": "market_ambiguous"
   },
   "assertions": "Each negative case leaves only its reason in the summary and receipt, with example_missing absent from the entire POST. TW-listed produces one TW card and includes example_missing in missing_datasets and evidence_ref."
+ },
+ "review_round_5_fixes": {
+  "reopened_head": "f9da9729ea2347957d76fc0cb0636278763f2fa9",
+  "reproduction": "Before the fix, the worker-to-POST regression at 36446688d4 produced seven failures and 21 passes. Each failure counted example_missing as one TW card.",
+  "change": "ca960968fe normalizes width and whitespace, checks the full text for exclusions, index and venue conflicts, and requires a complete market phrase for card-only attribution. A labeled identifier cannot use the listing suffix to qualify as a market.",
+  "test": "services/source_ingestion/tests/test_hypothesis_compiler_wiring.py::test_market_attribution_through_worker_to_post",
+  "TW_source": {
+   "No TW stocks": "market_ambiguous",
+   "NASDAQ100 constituents": "market_conflict"
+  },
+  "no_source_market": {
+   "不包括台股": "market_ambiguous",
+   "dataset: tw-stocks": "universe_unrecognized",
+   "dataset: TW-market": "universe_unrecognized",
+   "TWSE and NASDAQ100 constituents": "market_ambiguous",
+   "TWSE and HKEX listed stocks": "market_ambiguous"
+  },
+  "assertions": "All seven now have an empty by_market, one exclusion reason shared with the receipt, and no example_missing anywhere in the Research POST. TW-listed still yields one TW card, missing_datasets and the matching evidence_ref.",
+  "review_assignment": "Generation 11 assigned Codex after the prior Antigravity handoff. Live supervisor checks found eligible cross-family reviewers at different times (Claude and Antigravity2). No same-family exception or approval is claimed."
  }
 }
