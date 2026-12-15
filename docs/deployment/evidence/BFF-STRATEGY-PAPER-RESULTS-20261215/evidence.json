@@ -85,5 +85,11 @@
     "ac4_no_metric_read": "select_strategy_paper_account shares _admitted_strategy_bindings with read_strategy_runtime_truth and projects no metric; test_paper_results_never_reads_the_slippage_metric records 0 reads of avg_slippage_bps",
     "ac10_probe": "only reason not_paper_binding is skipped; a running strategy with no_admitted_binding fails. tests added in acceptance/test_mgmt_strategy_meeting_research_readable.py",
     "tests": "test_strategy_paper_results.py + acceptance probe test: 59 passed; test_strategy_metrics_truth, telemetry routes unchanged; 4 persona-contract and hide_retired failures reproduce on unmodified HEAD"
+  },
+  "review_round_3": {
+    "ac7_ledger_refusal": "ledger_facts() returns None while ledger_book.refusal is later than the stored book event_time (same rule as telemetry _later_than); account and matches_ledger are null, surfaces.paper_ledger_facts is unavailable with the owner code, status partial; fills, costs and equity stay. tests: test_current_ledger_refusal_hides_the_old_account_facts, test_ledger_refusal_recovers_when_a_newer_book_is_stored, test_refusal_together_with_history_failure_is_not_a_success",
+    "ac7_reasons": "paper_results.owner_error_reason keeps a typed string reason and names a wrapped transport error after the inner exception (owner_read_failed:TimeoutError); never an exception object. read_strategy_telemetry(raise_errors=True) used by this route keeps the summary failure reason. tests: test_wrapped_transport_timeout_is_a_nonempty_string_reason, test_summary_read_exception_keeps_its_reason",
+    "changed_assertions": "none",
+    "verification": "test_strategy_paper_results.py and strategies/ pass; the same 5 pre-existing failures listed above also fail on the unmodified head"
   }
 }
