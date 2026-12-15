@@ -11040,6 +11040,12 @@ def _persist_task_reassignment_locked(
     if task is None or task.get("review_decision_intent") not in (None, {}, []):
         return False
 
+    # Recheck the live delivery under the task lock. Role and generation
+    # comparisons alone do not establish that integration is still idle.
+    # Approved lease retries have their own binding-preserving transaction.
+    if is_non_default_repository_finalization_pending(config, task):
+        return False
+
     if _ai_status_module().reviewer_authored_head_hold(task):
         # Only an explicit local operator assignment releases this review.
         return False
@@ -11779,6 +11785,8 @@ def unavailable_assignment_fallback_refresh_targets(
     for task in status.get("tasks", []) or []:
         if not isinstance(task, dict):
             continue
+        if is_non_default_repository_finalization_pending(config, task):
+            continue
         task_status = str(task.get("status") or "").strip().lower()
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
@@ -11892,6 +11900,8 @@ def zero_fleet_assignment_refresh_targets(
 
     for task in status.get("tasks", []) or []:
         if not isinstance(task, dict):
+            continue
+        if is_non_default_repository_finalization_pending(config, task):
             continue
         task_status = str(task.get("status") or "").strip().lower()
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
@@ -12231,9 +12241,7 @@ def reconcile_unavailable_assignments(
             canonical_pending_agent or str(pending_agent).strip()
         )
     eligible_owner_statuses = {"todo", "in_progress", "review_approved", "blocked"}
-    # A load-balance move never touches a task that has already started under
-    # its incumbent (in_progress) or that is on an explicit recovery hold
-    # (blocked) -- only work that has not begun moves for capacity reasons.
+    # Only unstarted work or dispatchable closeout can move for capacity.
     load_balance_eligible_statuses = {"todo", "review_approved"}
     review_statuses = normalized_status_set(
         ready_dispatch_settings(config).get("review_statuses"), ["review"]
@@ -12252,6 +12260,13 @@ def reconcile_unavailable_assignments(
             break
         task_id = str(task.get("id") or "").strip()
         task_status = str(task.get("status") or "").strip().lower()
+        # The integrator owns the approved PR until its exact receipt lands.
+        # Discard any saturation timer inherited from an earlier phase.
+        if is_non_default_repository_finalization_pending(config, task):
+            if task_id in load_balance_watch:
+                load_balance_watch.pop(task_id)
+                changed = True
+            continue
         # A live worker still owns the task lease even if its latest health
         # observation has become terminal.  Poll/reap that worker before
         # changing the canonical assignment.
