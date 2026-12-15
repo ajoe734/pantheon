@@ -1,0 +1,187 @@
+{
+  "task_id": "PANTHEON-DEAD-CODE-CLEANUP-20261215",
+  "repository": "ajoe734/pantheon",
+  "base_branch": "dev",
+  "base_commit": "ec258f0cd7a2507d81dc4c2cb333f4e5ab4e23ef",
+  "source_patch": {
+    "pull_request": "https://github.com/ajoe734/pantheon/pull/8928",
+    "head_sha": "f76facbdab744cf2b30ded9d97d9cd02189c73c5",
+    "note": "The code and test part of that pull request, written by ChatGPT, plus the removal of one import it left unused."
+  },
+  "removed": [
+    {
+      "path": "services/control-plane/bff/agora/widget_registry.py",
+      "symbols": [
+        "_apply_layout_ops",
+        "_VALID_LAYOUT_OPS",
+        "SUPPORTED_WIDGET_SPEC_VERSIONS",
+        "import copy"
+      ],
+      "path_still_in_use": "TradingRoomService.update_workspace_layout -> routes/common._apply_workspace_layout_ops"
+    },
+    {
+      "path": "services/control-plane/bff/agora/interaction/persona_client.py",
+      "symbols": [
+        "_bool_from_env",
+        "import os"
+      ],
+      "path_still_in_use": "client construction does not read the environment flag"
+    },
+    {
+      "path": "services/persona/agent_usability_validation.py",
+      "symbols": [
+        "_build_valid_no_leakage_windows",
+        "_window_from_rows"
+      ],
+      "path_still_in_use": "_build_future_blind_window_admission -> _window_from_rows_without_future_admission"
+    },
+    {
+      "path": "services/persona/ooda_cycle_runtime.py",
+      "symbols": [
+        "_research_stage"
+      ],
+      "path_still_in_use": "OODA owner evidence path"
+    },
+    {
+      "path": "services/research/quantlib/production_option_chain.py",
+      "symbols": [
+        "_norm_cdf",
+        "_norm_pdf"
+      ],
+      "path_still_in_use": "QuantLib adapter"
+    },
+    {
+      "path": "services/execution/lean_runtime/member_virtual_book.py",
+      "symbols": [
+        "_net_interval_costs"
+      ],
+      "path_still_in_use": "next_open_net_returns"
+    },
+    {
+      "path": "services/execution/lean_runtime/paper_runtime.py",
+      "symbols": [
+        "_is_installed_bridge_path"
+      ],
+      "path_still_in_use": "_extract_verified_bridge"
+    },
+    {
+      "path": "services/telemetry/main.py",
+      "symbols": [
+        "_get_retention_job"
+      ],
+      "path_still_in_use": "run_heartbeat_retention_once"
+    },
+    {
+      "path": "services/telemetry/lineage_read/service.py",
+      "symbols": [
+        "_matches_any_ref",
+        "_data_refs",
+        "_as_str_set"
+      ],
+      "path_still_in_use": "scoped lineage reader"
+    },
+    {
+      "path": "scripts/bootstrap_dev_paper_baseline.py",
+      "symbols": [
+        "_get_json"
+      ],
+      "path_still_in_use": "owner POST through urllib.request.urlopen"
+    },
+    {
+      "path": "scripts/dev_acceptance_stage.py",
+      "symbols": [
+        "read_compose_service"
+      ],
+      "path_still_in_use": "discover_probes -> _parse_compose_service"
+    },
+    {
+      "path": "scripts/ci_stage0.py",
+      "symbols": [
+        "_normalize_open_nightly_issues"
+      ],
+      "path_still_in_use": "_split_nightly_issues"
+    },
+    {
+      "path": "scripts/replay_telemetry_incidents.py",
+      "symbols": [
+        "_build_drift_report_from_event",
+        "import sys"
+      ],
+      "path_still_in_use": "HTTP replay"
+    }
+  ],
+  "removed_counts": {
+    "functions": 17,
+    "constants": 2,
+    "imports": 3,
+    "code_files": 13,
+    "test_files_edited": 3
+  },
+  "caller_search": {
+    "method": "git grep -w for each removed name over tracked code, config and workflow files of the base commit, excluding docs",
+    "callers_of_removed_symbols": 0,
+    "same_name_elsewhere": {
+      "_get_json": "other modules define their own private function of this name; none imports it from scripts/bootstrap_dev_paper_baseline.py"
+    }
+  },
+  "test_changes": [
+    {
+      "path": "scripts/test_bootstrap_dev_paper_baseline.py",
+      "change": "the no-unexpected-HTTP guard patches urllib.request.urlopen instead of the removed helper"
+    },
+    {
+      "path": "scripts/test_dev_acceptance_stage.py",
+      "change": "one assertion on the removed reader is dropped; the discover_probes assertion for the same header stays"
+    },
+    {
+      "path": "services/execution/lean_runtime/test_taiwan_cash_costs.py",
+      "change": "commission and ETF tax are asserted on next_open_net_returns, the function that books them"
+    }
+  ],
+  "behavior_change": "none intended; no endpoint, schema, writer, schedule or setting changes",
+  "validation": [
+    {
+      "suite": "scripts: bootstrap, docs-only classifier, stage0, acceptance stage, served imports, source-management verifier, package boundary, product ownership",
+      "passed": 637,
+      "failed": 6,
+      "note": "the same 6 tests fail on the unmodified base commit in this environment (5 in test_bff_package_boundary_prerequisite.py, 1 in test_check_product_ownership.py)"
+    },
+    {
+      "suite": "services/control-plane/bff/agora, widget contracts v2.1, interaction worker wiring, registry v3 bundle",
+      "passed": 779,
+      "failed": 0,
+      "skipped": 68
+    },
+    {
+      "suite": "lean_runtime/test_taiwan_cash_costs.py, telemetry/lineage_read, quantlib proof artifacts",
+      "passed": 47,
+      "failed": 0
+    },
+    {
+      "suite": "services/research/quantlib",
+      "passed": 14,
+      "failed": 25,
+      "errors": 3,
+      "skipped": 1,
+      "note": "QuantLib is not installed locally; the base commit gives the same result, and the Research suite in CI installs it"
+    },
+    {
+      "check": "scripts/check_product_ownership.py",
+      "result": "output identical before and after the change"
+    },
+    {
+      "check": "unused imports introduced by the deletions",
+      "result": "none left after removing sys from scripts/replay_telemetry_incidents.py"
+    }
+  ],
+  "not_done": [
+    "no hosted run",
+    "no deployment"
+  ],
+  "left_to_ci": [
+    "services/execution/lean_runtime",
+    "services/telemetry",
+    "services/persona",
+    "services/research/quantlib with QuantLib installed"
+  ]
+}

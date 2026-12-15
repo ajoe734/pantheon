@@ -888,12 +888,6 @@ def _policy_refs(persona: Mapping[str, Any], scenario: OodaScenario) -> list[str
     return refs
 
 
-def _research_stage(persona: Mapping[str, Any]) -> str:
-    metadata = _metadata(persona)
-    research = metadata.get("research_status") if isinstance(metadata.get("research_status"), Mapping) else {}
-    return _safe_id(str(research.get("stage") or metadata.get("ooda_stage") or "daily"))
-
-
 def _market_scope_token(persona: Mapping[str, Any]) -> str:
     metadata = _metadata(persona)
     scope = metadata.get("market_scope") or metadata.get("asset_classes") or [persona.get("strategy_family") or "general"]

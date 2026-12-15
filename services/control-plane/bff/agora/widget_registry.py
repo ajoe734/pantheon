@@ -5,7 +5,6 @@ independently of deleted dashboard routes.
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -33,15 +32,6 @@ _FORBIDDEN_INTERACTIONS = frozenset({
     "invoke_broker",
     "write_runtime_binding",
     "open_management_route",
-})
-
-_VALID_LAYOUT_OPS = frozenset({
-    "move_widget",
-    "resize_widget",
-    "remove_widget",
-    "add_registered_widget",
-    "replace_chart_spec",
-    "update_widget_query",
 })
 
 
@@ -192,73 +182,6 @@ def _validate_widget_spec(widget: dict, registry_version: str = LEGACY_VALIDATIO
     }
 
 
-def _apply_layout_ops(recipe: dict, operations: List[dict]) -> dict:
-    """Apply layout-patch operations to a recipe, returning a new copy."""
-    recipe = copy.deepcopy(recipe)
-    views: List[dict] = recipe.get("views") or []
-
-    for op in operations:
-        op_name = op.get("op")
-        widget_id = op.get("widget_id")
-        payload: dict = op.get("payload") or {}
-
-        if op_name == "move_widget":
-            for view in views:
-                for placement in (view.get("placements") or []):
-                    if placement.get("widget_id") == widget_id:
-                        if "x" in payload:
-                            placement["x"] = payload["x"]
-                        if "y" in payload:
-                            placement["y"] = payload["y"]
-
-        elif op_name == "resize_widget":
-            for view in views:
-                for placement in (view.get("placements") or []):
-                    if placement.get("widget_id") == widget_id:
-                        if "w" in payload:
-                            placement["w"] = payload["w"]
-                        if "h" in payload:
-                            placement["h"] = payload["h"]
-
-        elif op_name == "remove_widget":
-            for view in views:
-                view["placements"] = [
-                    p for p in (view.get("placements") or [])
-                    if p.get("widget_id") != widget_id
-                ]
-                view["widgets"] = [
-                    w for w in (view.get("widgets") or [])
-                    if w.get("widget_id") != widget_id
-                ]
-
-        elif op_name == "add_registered_widget":
-            view_id = payload.get("view_id")
-            widget_spec = payload.get("widget_spec") or {}
-            placement = payload.get("placement") or {}
-            for view in views:
-                if view_id is None or view.get("view_id") == view_id:
-                    view.setdefault("widgets", []).append(widget_spec)
-                    view.setdefault("placements", []).append(placement)
-                    break
-
-        elif op_name == "replace_chart_spec":
-            new_chart_spec = payload.get("chart_spec") or {}
-            for view in views:
-                for widget in (view.get("widgets") or []):
-                    if widget.get("widget_id") == widget_id:
-                        widget["chart_spec"] = new_chart_spec
-
-        elif op_name == "update_widget_query":
-            new_query = payload.get("query") or {}
-            for view in views:
-                for widget in (view.get("widgets") or []):
-                    if widget.get("widget_id") == widget_id:
-                        widget["query"] = new_query
-
-    recipe["views"] = views
-    return recipe
-
-
 # ── Registry releases (v1 / v2) ─────────────────────────────────────────────
 # WP-2: version-aware loader. A record pins its registry release; nothing reads
 # "latest". v1 loaders above stay untouched for WidgetSpec 2.0 readers.
@@ -284,7 +207,6 @@ DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS = "widget_registry.v2"
 RUNTIME_ADAPTER_REGISTRY_VERSION = "widget_registry.v4"
 _RELEASE_MANIFEST_PATH = os.path.join(_SPECS_DIR, "widget_registry.release.json")
 
-SUPPORTED_WIDGET_SPEC_VERSIONS = frozenset({"2.0", "2.1"})
 SUPPORTED_CHART_SPEC_VERSIONS = frozenset({"1.0", "2.0"})
 # Schema-published successors (validated via schema_errors; full semantic validators are consumer-owned).
 PUBLISHED_WIDGET_SPEC_VERSIONS = frozenset({"2.0", "2.1", "2.2"})

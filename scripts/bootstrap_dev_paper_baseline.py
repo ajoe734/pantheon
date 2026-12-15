@@ -133,33 +133,6 @@ def _post_json(
         return int(response.status), body if isinstance(body, dict) else {}
 
 
-def _get_json(
-    url: str,
-    *,
-    headers: Mapping[str, str] | None = None,
-    timeout_seconds: float = 30,
-) -> tuple[int, dict[str, Any]]:
-    request_headers = {
-        "Accept": "application/json",
-        **dict(headers or {}),
-    }
-    request = urllib.request.Request(
-        url,
-        headers=request_headers,
-        method="GET",
-    )
-    try:
-        response = urllib.request.urlopen(request, timeout=timeout_seconds)
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        body = json.loads(raw.decode("utf-8")) if raw else {}
-        return int(exc.code), body if isinstance(body, dict) else {}
-    with response:
-        raw = response.read()
-        body = json.loads(raw.decode("utf-8")) if raw else {}
-        return int(response.status), body if isinstance(body, dict) else {}
-
-
 def _login(base_url: str, *, request_timeout_seconds: float) -> str:
     client_id, client_secret, expected_identity = _login_credential_pair()
     status, body = _post_json(
