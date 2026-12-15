@@ -1193,3 +1193,83 @@ def test_live_observation_with_matching_or_absent_persona_columns_passes(root):
     assert run(root)["checks"]["live_intraday"]["status"] == "passed"
     edit(root / "live_intraday.json", observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"})
     assert run(root)["checks"]["live_intraday"]["status"] == "passed"
+
+
+# ---- round 12: supplier fetch time, quarantine eligibility, snapshot/observation identity, explicit null fill
+LATE = "2026-11-11T11:00:00Z"  # 19:00 Taipei, after the 17:00 fill and the 18:00 grade
+
+
+@pytest.mark.parametrize("day", [D, T, "2026-10-12"])
+def test_supplier_fetched_at_in_envelope_quota_meta_must_match(root, day):
+    before = run(root)["checks"]["sessions"]["session_count"]
+    rewrite_raw(root, day, quota_meta={"fetched_at": LATE})
+    report = run(root)
+    sessions = report["checks"]["sessions"]
+    assert {"date": day, "symbol": SYMBOL, "reason": "raw_source_fetched_at_mismatch"} in sessions["rejected_symbol_days"]
+    assert day not in sessions["sessions"] and sessions["session_count"] == before - 1
+    if day != "2026-10-12":
+        assert reason(report)["reason"] == "raw_source_fetched_at_mismatch" and report["verdict"] == "unproven"
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_component_available_after_reconciled_is_rejected(root, day):
+    path = root / RECDIR / day / (SYMBOL + ".json")
+    value = json.loads(path.read_text())
+    value["source_refs"]["volume_basis"] = {**(value["source_refs"].get("volume_basis") or {}), "component_available_at": LATE}
+    write(path, value)
+    assert reason(run(root))["reason"] == "component_after_reconciled"
+
+
+def quarantine_file(root):
+    return next((root / "store" / "normalized" / "tw_price_1m_quarantine").glob("*/*.json"))
+
+
+@pytest.mark.parametrize("changes", [{"evidence_mode": "replay"}, {"live_or_paper_evidence": False},
+                                     {"quarantined_at": "2025-01-01T00:00:00Z"}, {"waived": True},
+                                     {"resolved_at": "2026-11-30T00:00:00Z", "resolution": "operator_waiver: x"}])
+def test_ineligible_quarantine_record_is_not_counted(root, changes):
+    edit(quarantine_file(root), **changes)
+    report = run(root)
+    assert not report["checks"]["sessions"]["quarantined"] and report["verdict"] == "unproven"
+    assert report["checks"]["sessions"]["reason"] in ("quarantine_record_rejected", "no_quarantine_with_reason")
+
+
+def test_replay_marked_quarantine_manifest_entry_is_not_counted(root):
+    path = root / "store" / "normalized" / "tw_price_1m" / "2026-10-12" / "manifest.json"
+    value = json.loads(path.read_text())
+    value["symbols"]["2317"]["evidence_mode"] = "replay"
+    write(path, value)
+    assert not run(root)["checks"]["sessions"]["quarantined"]
+
+
+def test_formally_waived_quarantine_is_not_counted(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    record_waiver(store, "2317", "2026-10-12", operator="op", reason="r", clock=lambda: datetime(2026, 11, 30, tzinfo=timezone.utc))
+    report = run(root)
+    assert not report["checks"]["sessions"]["quarantined"] and report["verdict"] == "unproven"
+
+
+def test_snapshot_id_must_agree_between_decision_and_decision_out(root):
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(market_input_snapshot_id="A"))
+    both(root, lambda v: v["decision_out"]["metadata"].update(market_input_snapshot_id="B"))
+    assert reason(run(root))["reason"] == "identity_conflict"
+
+
+@pytest.mark.parametrize("change", [{"metadata": {"tenant_id": "tenant-B"}}, {"metadata": {"binding_id": "bind-2"}}])
+def test_live_observation_inner_identity_must_not_contradict_top_level(root, change):
+    edit(root / "live_intraday.json", observation={**LIVE_OBS, **change})
+    assert run(root)["checks"]["live_intraday"]["status"] != "passed"
+
+
+@pytest.mark.parametrize("name", ["pending.json", "settlement.json"])
+def test_pending_without_fill_key_is_missing_but_explicit_null_passes(root, name):
+    if name == "settlement.json":
+        chain_edit(root, "decision.json", lambda v: v.update(intraday_settlement={"decision_id": "dec-1", "symbol": SYMBOL,
+                   "direction": "LONG", "status": st.STATUS_PENDING, "settlement_mode": st.SETTLEMENT_MODE}))
+        chain_edit(root, "pending.json", lambda v: None)
+        report = run(root)
+        assert any("intraday_settlement.fill" in m for m in report["missing"])
+        return
+    chain_edit(root, name, lambda v: v.pop("fill"))
+    report = run(root)
+    assert reason(report)["status"] == "unproven" and any("pending.json:fill" in m for m in report["missing"])

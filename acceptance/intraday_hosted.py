@@ -316,6 +316,9 @@ def check_store_origin(store, symbol, day, fetched):
         if header.get("fetched_at") in (None, ""):
             raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
         got = ts(header.get("fetched_at"))
+        quota = header.get("quota_meta")  # intraday_backfill copies the supplier's own fetched_at here
+        if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
+            need(ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
         need(got >= floor, "fetched_before_publication")  # SD 6.4 step 1: KBar is published 15:50
         stamps.append(got)
         seen.add(ref["hash"])
@@ -376,6 +379,9 @@ def day_rows(store, symbol, day, now=None):
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
+    basis = (rec.get("source_refs") or {}).get("volume_basis") if isinstance(rec.get("source_refs"), dict) else None
+    if isinstance(basis, dict) and basis.get("component_available_at") not in (None, ""):
+        need(ts(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
     need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
     try:
         rows = read_reconciled_rows(store, code, day)
@@ -421,6 +427,12 @@ def check_sessions(store_root, now=None):
             rec = read_json(path, "quarantine_record")
             text(rec.get("reason"), "quarantine_without_reason")
             need(rec.get("schema_version") == QUARANTINE_SCHEMA, "quarantine_not_formal_record")
+            no_replay_marks(rec)
+            sidecar = Path(store_root) / RECONCILED_DIR / path.parent.name / (native(path.stem) + ".json")
+            if (rec.get("waived") or rec.get("resolved_at") or rec.get("resolution")
+                    or (sidecar.is_file() and read_json(sidecar, "reconciliation_record").get("waived"))):
+                continue  # a waived/resolved quarantine is not evidence (counted under waived_symbol_days elsewhere)
+            need(ts(rec.get("quarantined_at")) > session_bounds(date.fromisoformat(path.parent.name))[0], "quarantine_before_session")
             need(rec.get("session_date") == path.parent.name and native(rec.get("symbol")) == native(path.stem),
                  "quarantine_identity_mismatch")
             need(date.fromisoformat(path.parent.name).isoformat() == path.parent.name
@@ -439,6 +451,9 @@ def check_sessions(store_root, now=None):
                 raise Unproven("missing_original", f"normalized/tw_price_1m/{path.parent.name}/manifest.json:symbols.{path.stem}")
             need(entry.get("status") == STATUS_QUARANTINED and entry.get("reason") == rec["reason"],
                  "quarantine_not_in_manifest")
+            no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
+            if entry.get("waived"):
+                continue
             need(native(path.stem) not in good.get(path.parent.name, ()), "quarantined_day_counted")
             quarantined.append({"date": path.parent.name, "symbol": path.stem, "reason": rec["reason"]})
         except (Unproven, OSError, ValueError, IntradayStoreError) as exc:
@@ -532,6 +547,7 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     for meta in (dmeta, out_meta):  # producer's raw_symbol is the original market-input symbol
         need(meta.get("raw_symbol") is None or native(meta["raw_symbol"]) == native(decision["symbol"]), "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
+    ids("market_input_snapshot_id", decision, out)  # the producer's one snapshot id: any two layers differing conflict
     keys = ("persona_id", "persona_capital_binding_id")
     for key in keys:
         need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
@@ -622,7 +638,10 @@ def check_chain(chain, store, now):
     not_replay(settled["fill"])
     plan = pending.get("plan")
     need(isinstance(plan, dict), "missing_plan")
-    need(pending.get("status") == STATUS_PENDING and pending.get("fill") is None, "pending_original_not_pending")
+    if "fill" not in pending:  # pending_record writes fill=null explicitly: an absent key is a missing field
+        raise Unproven("missing_native_fields", [f"{chain.name}/pending.json:fill"])
+    need(pending.get("status") == STATUS_PENDING and "fill" in pending and pending["fill"] is None,
+         "pending_original_not_pending")
     freq = plan.get("bar_frequency")
     need(freq in INTRADAY_FREQUENCIES, "not_intraday_frequency")
     frequency_minutes(freq)
@@ -631,10 +650,12 @@ def check_chain(chain, store, now):
     if embedded is not None:
         need(isinstance(embedded, dict), "embedded_pending_invalid")
         no_replay_marks(embedded)
+        if "fill" not in embedded:
+            raise Unproven("missing_native_fields", [f"{chain.name}/decision.json:intraday_settlement.fill"])
         need(embedded.get("decision_id") == did and native(embedded.get("symbol")) == code, "embedded_pending_identity")
         need(str(embedded.get("direction")).upper() == str(pending["direction"]).upper(), "embedded_pending_direction")
         need(embedded.get("status") == STATUS_PENDING and embedded.get("settlement_mode") == SETTLEMENT_MODE
-             and embedded.get("fill") is None, "embedded_pending_state")
+             and "fill" in embedded and embedded["fill"] is None, "embedded_pending_state")
         need(embedded.get("plan") == plan, "embedded_pending_plan")
     for record in (pending, settled, graded):
         same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
@@ -727,6 +748,9 @@ def check_live(root, identities=(), now=None):
     need(in_regular_session(seen) and in_regular_session(decided), "live_probe_outside_session")
     need(now is None or decided <= now, "future_time")
     need(seen <= decided and seen.astimezone(TAIPEI_TZ).date() == decided.astimezone(TAIPEI_TZ).date(), "live_observation_conflict")
+    for k in ("tenant_id", "binding_id"):
+        need(ids(k, obs) == obs[k], "identity_conflict")  # observation top level and its own metadata
+    need(native(ids("symbol", obs)) == native(obs["symbol"]), "identity_conflict")
     key = (obs["tenant_id"], obs["binding_id"], native(obs["symbol"]))
     carried = {k: ids(k, obs) for k in ("persona_id", "persona_capital_binding_id")}
     if not any(ident[:3] == key and all(v is None or v == dict(ident[3])[k] for k, v in carried.items())

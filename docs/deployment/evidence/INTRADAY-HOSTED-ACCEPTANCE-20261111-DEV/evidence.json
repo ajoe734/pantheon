@@ -44,8 +44,8 @@
     "duplicate JSON keys"
   ],
   "verification": {
-    "command": "pytest acceptance/test_intraday_hosted.py (6 bounded parallel batches)",
-    "result": "175 passed (151 prior + 24 round-11 regressions; isolated fixtures only, not hosted evidence; offline, no live connection)"
+    "command": "pytest acceptance/test_intraday_hosted.py (8 bounded sequential batches by collected node id; each exit 0)",
+    "result": "189 passed = 189 collected (pytest --collect-only: 172 at the reviewed head c716edec09 + 17 round-12 regressions; the earlier 175 figure was mis-counted and is superseded; isolated fixtures only, not hosted evidence; offline, no live connection)"
   },
   "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
   "unverified": [
@@ -117,6 +117,10 @@
     "decision.json.intraday_settlement (producer-native embedded pending) when present must equal the independent pending.json on decision_id, symbol, direction, status pending, delayed_simulated, full plan and empty fill; it never replaces pending.json",
     "market_input_observed_at must equal bar_availability_ts (producer takes both from observed_at); 17:59 vs 17:00 rejected",
     "replay marks (evidence_mode, live_or_paper_evidence=false, environment=replay) are rejected in the D/D+1 raw _envelope, the minute manifest top level and the rebind release_binding, shared by the session count and the chain",
-    "live_intraday observation persona_id/persona_capital_binding_id, when carried, must equal the passed chain's; absent optional fields keep the native shape"
+    "live_intraday observation persona_id/persona_capital_binding_id, when carried, must equal the passed chain's; absent optional fields keep the native shape",
+    "round 12: raw _envelope.quota_meta.fetched_at, when present, must equal _envelope.fetched_at (D, D+1 and counted days share check_store_origin); sidecar source_refs.volume_basis.component_available_at must not be later than reconciled_at",
+    "round 12: a quarantine record counts only if not replay-marked (record and manifest entry), quarantined_at after the session opens, and not waived/resolved (record, manifest entry or waived reconciliation sidecar); otherwise sessions stay unproven",
+    "round 12: market_input_snapshot_id must agree across decision and decision_out (top level and metadata); live observation metadata tenant_id/binding_id/symbol must not contradict its top level",
+    "round 12: pending.json and the embedded decision.intraday_settlement must carry fill explicitly as null; an absent fill key is listed in missing (pending.json:fill)"
   ]
 }
