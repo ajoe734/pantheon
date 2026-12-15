@@ -140,6 +140,48 @@ def test_revision_readback_and_audit(sandbox):
     assert event["result_sha256"] == api.task_mutation_cas_digest(saved["tasks"][0])
 
 
+MISSING_TEST = "services/telemetry/test_pool_risk_snapshot.py"
+
+
+def returned_task():
+    return row("returned", generation=2, owner="Codex2", reviewer="Claude",
+               status="in_progress", artifacts=["services/telemetry/main.py"],
+               review_requeue_intent=dict(
+                   schema_version=api.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+                   intent_id="review-requeue-" + "a" * 64, status="materialized",
+                   task_id="returned", task_generation=2, owner="Codex2", reviewer="Claude",
+                   reopened_at="2026-12-15T11:50:46Z", reopened_by="Human/Ops", reason="CI failed",
+                   queue_event_id="evt-return", event_key="return-key", materialized_at="2026-12-15T11:51:16Z"))
+
+
+@pytest.fixture
+def blocked_return(sandbox, monkeypatch):
+    journal = sandbox(returned_task())
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", "Codex2")
+        api.command_blocker(state, ["returned", "Test missing from scope", "Claude"])
+        api.sync_all(state, refresh_views=False)
+    return journal
+
+
+def test_settled_return_scope_revision(blocked_return):
+    before = store.load_snapshot(blocked_return)["state"]
+    source = before["tasks"][0]
+    digest = api.task_mutation_cas_digest(source)
+    paths = source["artifacts"] + [MISSING_TEST]
+    with transaction() as (state, events):
+        revise(state, {"artifacts": paths}, expected_sha256=digest)
+        event, = events
+        assert event["type"] == "dev_plan_revised" and event["expected_sha256"] == digest
+        api.sync_all(state, refresh_views=False)
+    after = store.load_snapshot(blocked_return)["state"]
+    saved = after["tasks"][0]
+    assert saved == source | dict(artifacts=paths, generation=3, last_update=saved["last_update"])
+    assert event["result_sha256"] == api.task_mutation_cas_digest(saved)
+    assert after["blockers"] == before["blockers"] and saved["status"] == "blocked"
+    refused(blocked_return, {"next": "stale update"}, expected_sha256=digest)
+
+
 @pytest.mark.parametrize("skip", ["runtime", "task", "exclusive", "store", "buffer"])
 def test_requires_transaction(sandbox, skip):
     refused(sandbox(row("a")), {"next": "edit"}, skip=skip)
