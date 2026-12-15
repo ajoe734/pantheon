@@ -1,0 +1,50 @@
+{
+  "task_id": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110-DEV",
+  "development_for": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+  "evidence_kind": "local_synthetic_regression",
+  "hosted_evidence": false,
+  "base_commit": "1a8674948712c1263ad7f3157cde3fd7383a6e8e",
+  "tested_source_commit": "73d16a15d733f17ebdcf79a60472172e2004e11c",
+  "reproduction": {
+    "method": "On the base commit, call stage_templates_evaluated(good_board(), NOW) with evaluation_context.history_depth absent, then set to 151 and 300 on otherwise identical boards.",
+    "identical_before": true,
+    "before_values": {"evaluated": 171, "registered": 182, "newest_evaluation_day": "2026-11-27"},
+    "after": [
+      {"history_depth": null, "history_depth_status": "missing", "history_depth_samples": 0, "history_depth_missing": 1},
+      {"history_depth": 151, "history_depth_status": "observed", "history_depth_samples": 1, "history_depth_missing": 0},
+      {"history_depth": 300, "history_depth_status": "observed", "history_depth_samples": 1, "history_depth_missing": 0}
+    ]
+  },
+  "source_path": [
+    "services/research/alpha_templates/schedule.py copies boundary.trade_days into evaluation_context.history_depth",
+    "services/research/main.py uses services/research/alpha_templates/__init__.py summarize_alpha_template_evaluation to preserve scalar context fields",
+    "services/control-plane/bff/console_gap/alpha_factory.py calls services/control-plane/bff/research/discovery_projection.py project_template_evaluation and returns data.templates[].evaluation.evaluation_context",
+    "acceptance/discovery_pipeline_day.py _governed_snapshots retains depth for stage_templates_evaluated in judge"
+  ],
+  "synthetic_judge": {
+    "fixture": "hosted_shape_template_rows() through Research summary and BFF projection on good_board() with good_health() at NOW",
+    "governed_snapshot_id": "gmd-hosted-shape",
+    "window_start": "2026-05-01",
+    "newest_evaluation_day": "2026-11-27",
+    "registered": 182,
+    "evaluated": 171,
+    "daily_cap": 400,
+    "cases": [
+      {"input": 151, "history_depth": 151, "history_depth_status": "observed", "history_depth_samples": 171, "history_depth_missing": 0, "verdict": "passed"},
+      {"input": 300, "history_depth": 300, "history_depth_status": "observed", "history_depth_samples": 171, "history_depth_missing": 0, "verdict": "passed"}
+    ]
+  },
+  "validation": [
+    {"command": "python3 scripts/dev/provision_python_distribution.py", "exit": 0},
+    {"command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q -ra acceptance/test_discovery_pipeline_day.py", "passed": 108, "skipped": 0, "failed": 0, "warnings": 2, "exit": 0},
+    {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -ra services/control-plane/bff/tests/test_bff_alpha_factory_contract.py::test_alpha_factory_summary_and_previous_release_full_rows", "passed": 2, "skipped": 0, "failed": 0, "warnings": 3, "exit": 0}
+  ],
+  "handoff": {
+    "entry": "acceptance/probes/discovery-pipeline",
+    "location": "templates_evaluated.values in the existing report",
+    "selection": "Use newest_evaluation_day, governed_snapshot_id and window_start when present. Withhold depth for ambiguous_snapshot, ambiguous_window, invalid_window or unavailable context. Never backfill from an older day.",
+    "interpretation": "history_depth_samples counts positive integer observations in that window. history_depth_missing includes absent and invalid depths. Only observed yields a single history_depth. Partial or inconsistent observations retain history_depth_min and history_depth_max. Missing has no usable depth.",
+    "scope": "No new requests, writers, jobs, deployment gates or W2 threshold. The original task must verify the actual hosted version, snapshot and observations independently. Local results cannot establish hosted acceptance."
+  },
+  "residual_findings": []
+}
