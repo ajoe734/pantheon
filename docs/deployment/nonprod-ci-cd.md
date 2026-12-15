@@ -112,7 +112,7 @@ when a known quota limit already explains the failure.
 `dev-acceptance-stage` runs after `coordinate-dev-release` succeeded, on every
 dev release (automatic or manual). It runs
 `scripts/dev_acceptance_stage.py`: the read-only `deployed-pair-identity` check,
-the management crawl and every probe in
+the management crawl and the release probes in
 `acceptance/probes/` (contract: `acceptance/README.md`). It is `continue-on-error`,
 the script exits 0 on every outcome, nothing depends on the job, and it never rolls
 back: the run conclusion measures deploys, the verdict measures acceptance.
@@ -131,15 +131,28 @@ back: the run conclusion measures deploys, the verdict measures acceptance.
   print it; captured output is redacted (`[redacted]`) for that secret and every
   `*_SECRET`/`*_TOKEN`/`*_PASSWORD` env value before clipping and writing the verdict.
   The job stays advisory.
-- Release probes only: the stage runs what the release itself can answer. Daily state
-  probes (the persona-day probe, `acceptance/persona_day.py`) run from their own daily
-  workflow and never decide a release verdict (`acceptance/README.md`, "Release probes only").
+- The release stage skips probes listed in `acceptance/state_probes.json`.
+  The daily persona checks stay in `persona-day-acceptance.yml` and never decide a release verdict.
 - Accepted baseline: the accepted baseline of record is the latest release whose verdict in
   its `dev-acceptance-verdict-<run>-<attempt>` artifact is `passed`; a `failed` or `pending` verdict leaves it where it was,
   and the next release whose stage passes advances it. No gate is added to the deploy path and
   nothing rolls back because of the acceptance stage.
 - Reporting: a release is `deployed` after the deploy; it is `accepted` only when
   `acceptance=passed`. The run summary and the automatic checker report both separately.
+
+### Dev state probes
+
+`.github/workflows/dev-state-probes-acceptance.yml` runs after each successful
+`Pantheon Nonprod Deploy` dispatch on `dev`, on weekdays at 11:30 UTC and on manual
+dispatch. A failed release acceptance verdict still allows the probes to run when
+deployment succeeded. A failed or cancelled deploy produces no state verdict.
+The probes read the served pair without a lease or hosted writes and never block
+or roll back a deploy.
+
+The workflow conclusion carries no probe result. Read the
+`acceptance-state-verdict-<run>-<attempt>` artifact (30 days) for each result and
+compare `servedPair` with the deploy title in the run name. If the pair changes
+during the checks, the verdict is `pending`.
 
 ## Deployment Script
 
