@@ -13,7 +13,7 @@ import re
 import sys
 
 from acceptance.paper_risk_journey_day import probe
-from services.trade_journey.hosted_lifecycle_probe import EXPECTED_PRODUCERS, MAX_SIGNAL_PAYLOAD_BYTES
+from services.trade_journey.hosted_lifecycle_probe import EXPECTED_PRODUCERS, MAX_SIGNAL_PAYLOAD_BYTES, NATURAL_PRODUCER
 from services.trade_journey.lifecycle_noop_order import is_noop_order
 
 PERSONAS = probe.binding.DEFAULT_PERSONAS
@@ -51,6 +51,37 @@ def number(value, *, positive=False):
 def count(value):
     require(type(value) is int and value >= 0, "invalid_count")
     return value
+
+
+def validate_source(row, bindings, start, end):
+    eid = row["event_id"]
+    event = row["payload"]
+    require(event["event_id"] == eid and event["event_type"] == row["event_type"] in TYPES,
+            "source_mismatch")
+    when = probe.timestamp(event["created_at"])
+    require(probe.timestamp(row["created_at"]) == when and start < when <= end
+            and start < probe.timestamp(row["ingested_at"]) <= end, "outside_window")
+    meta = event["metadata"]
+    pid = event["authority_refs"]["persona_id"]
+    require(bindings.get(identifier(event["binding_id"])) == pid and pid in PERSONAS,
+            "owner_mismatch")
+    require(event["tenant_id"] == "tenant-dev" and event["deployment_stage"] == "paper"
+            and event["execution_mode"] == "paper" and event.get("persona_id", pid) == pid
+            and event["environment"] == "paper" and event["source_mode"] == "live"
+            and not meta.get("fixture_source") and not event.get("fixture_source")
+            and not any(part.get(flag) for part in (event, meta)
+                        for flag in ("is_probe", "persona_is_probe", "is_replay"))
+            and meta["is_real_order"] is meta["is_real_capital"] is False, "non_natural_source")
+    envelope = event["correlation_envelope"]
+    require(envelope["producer"] == EXPECTED_PRODUCERS[event["event_type"]]
+            and event["aggregate_id"] == event["journey_id"]
+            and envelope["tenant_id"] == event["tenant_id"] and envelope["environment"] == "paper"
+            and probe.timestamp(envelope["event_time"]) == when
+            and envelope["event_id"] == eid and envelope["journey_id"] == event["journey_id"],
+            "producer_mismatch")
+    for key in ("journey_id", "signal_id", "tenant_id", "binding_id", "environment", "source_mode"):
+        require(meta.get(key, event[key]) == identifier(event[key]), "metadata_mismatch")
+    require(meta.get("persona_id", pid) == pid, "persona_mismatch")
 
 
 def snapshot(batch, pending, now):
@@ -100,33 +131,7 @@ def snapshot(batch, pending, now):
                     require(rows[eid] == row, "conflicting_replay")
                     continue
                 require(seq > previous and seq not in offsets, "invalid_sequence")
-                event = row["payload"]
-                require(event["event_id"] == eid and event["event_type"] == row["event_type"] in TYPES,
-                        "source_mismatch")
-                when = probe.timestamp(event["created_at"])
-                require(probe.timestamp(row["created_at"]) == when and start < when <= end
-                        and start < probe.timestamp(row["ingested_at"]) <= end, "outside_window")
-                meta = event["metadata"]
-                pid = event["authority_refs"]["persona_id"]
-                require(bindings.get(identifier(event["binding_id"])) == pid and pid in PERSONAS,
-                        "owner_mismatch")
-                require(event["tenant_id"] == "tenant-dev" and event["deployment_stage"] == "paper"
-                        and event["execution_mode"] == "paper" and event.get("persona_id", pid) == pid
-                        and event["environment"] == "paper" and event["source_mode"] == "live"
-                        and not meta.get("fixture_source") and not event.get("fixture_source")
-                        and not any(part.get(flag) for part in (event, meta)
-                                    for flag in ("is_probe", "persona_is_probe", "is_replay"))
-                        and meta["is_real_order"] is meta["is_real_capital"] is False, "non_natural_source")
-                envelope = event["correlation_envelope"]
-                require(envelope["producer"] == EXPECTED_PRODUCERS[event["event_type"]]
-                        and event["aggregate_id"] == event["journey_id"]
-                        and envelope["tenant_id"] == event["tenant_id"] and envelope["environment"] == "paper"
-                        and probe.timestamp(envelope["event_time"]) == when
-                        and envelope["event_id"] == eid and envelope["journey_id"] == event["journey_id"],
-                        "producer_mismatch")
-                for key in ("journey_id", "signal_id", "tenant_id", "binding_id", "environment", "source_mode"):
-                    require(meta.get(key, event[key]) == identifier(event[key]), "metadata_mismatch")
-                require(meta.get("persona_id", pid) == pid, "persona_mismatch")
+                validate_source(row, bindings, start, end)
                 rows[eid] = row
                 offsets[seq] = eid
                 cursor = max(cursor, seq)
@@ -181,7 +186,7 @@ def submission(event, positions):
         meta, meta.get("pre_trade_sizing") or {}, meta.get("expression_decision") or {}
     ) if part.get("target_notional") is not None), None)
     target = number(target, positive=True)
-    if event["event_type"] == "order_rejection":
+    if event["event_type"] == "order_rejection" or "no_trade_sizing_evidence" not in meta:
         exposure = position_exposure(event, positions[event["event_id"]], price, side)
     else:
         diag = meta["no_trade_sizing_evidence"]
@@ -208,6 +213,7 @@ def no_order_fields(part):
 def verify_no_trade(event, sample):
     meta, metrics = event["metadata"], event["metrics"]
     sizing, diag = meta["submission_sizing_evidence"], meta["no_trade_sizing_evidence"]
+    require(meta["source_worker"] == NATURAL_PRODUCER, "not_natural_signal")
     require(is_noop_order(event, meta) and number(event["quantity"]) == 0
             and event.get("broker_submission_status", "no_trade_at_submission") == "no_trade_at_submission"
             and all(no_order_fields(part) for part in (event, metrics, meta))
@@ -251,6 +257,7 @@ def verify_journey(row, detail, expected):
     require(ids["persona_id"] == [event["authority_refs"]["persona_id"]]
             and detail["persona_is_probe"] is False and detail["read_state"] == "formal"
             and detail["flags"]["rejected"] is False
+            and detail["stages"]["risk_evaluation"]["status"] == "skipped"
             and detail["status"] == "no_order" and detail.get("filled_quantity") in (None, 0)
             and not any(ids.get(key) or detail.get(key) for key in ORDER_IDS)
             and detail["stages"]["order_submission"]["status"] == "skipped", "journey_status")
@@ -279,7 +286,10 @@ def audit(batch, *, now=None):
     try:
         rows = snapshot(batch, pending, now or datetime.now(timezone.utc))
         result.update(deploy_run=batch["deploy_run"], switch_at=batch["manifest"]["deployedAt"],
-                      through=batch["scope"]["through"], rows=len(rows))
+                      through=batch["scope"]["through"], rows=len(rows),
+                      backend_sha=batch["manifest"]["bffCommit"],
+                      persona_rows={pid: sum(row["payload"]["authority_refs"]["persona_id"] == pid
+                                             for row in rows) for pid in PERSONAS})
     except EvidenceGap as exc:
         pending.append(str(exc))
         rows = []
@@ -305,10 +315,7 @@ def audit(batch, *, now=None):
             if (meta.get("broker_submission_status") != "no_trade_at_submission"
                     and not meta.get("no_trade_at_submission") and "no_trade_sizing_evidence" not in meta):
                 continue
-            if meta.get("side") == "sell":
-                continue
-            if (TARGET not in (meta.get("reason_code"), meta.get("binding_limit"))
-                    and "no_trade_sizing_evidence" not in meta):
+            if meta.get("side") == "sell" and isinstance(event.get("metrics"), dict) and event["metrics"].get("action") == "SELL":
                 continue
         else:
             continue
@@ -346,7 +353,10 @@ def audit(batch, *, now=None):
             detail = probe.binding.data(batch["journeys"][event["journey_id"]])
             verify_journey(first, detail, expected)
             result["first"].update(reason_detail=expected, source_event_id=event["event_id"],
-                                   order_status="not_submitted", journey_status="no_order")
+                                   order_status="not_submitted", journey_status="no_order",
+                                   ingested_seq=first["ingested_seq"], reason_code=TARGET)
+            if not failed and not pending:
+                result["first"].update(orders=0, rejections=0, fills=0)
         except EvidenceGap as exc:
             pending.append(str(exc))
         except INVALID:

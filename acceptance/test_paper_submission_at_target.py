@@ -31,6 +31,7 @@ def witness(tmp_path_factory):
 
     with pytest.MonkeyPatch.context() as mp:
         _, [event], _, _ = produce_case("already_at_target", tmp_path_factory.mktemp("noop"), mp)
+    event["metadata"]["source_worker"] = "paper-signal-producer"
     event["metadata"]["persona_id"] = event["authority_refs"]["persona_id"] = audit.PERSONAS[0]
     row = dict(ingested_seq=100, ingested_at=event["created_at"], created_at=event["created_at"],
                event_id=event["event_id"], event_type=event["event_type"], payload=event)
@@ -261,7 +262,7 @@ def test_incomplete_scope_never_passes(batch, case):
 
 
 @pytest.mark.parametrize(("path", "value"), [
-    ("source_mode", "replay"), ("tenant_id", "other"), ("deployment_stage", "live"),
+    ("metadata.source_worker", "controlled-stimulus"), ("source_mode", "replay"), ("tenant_id", "other"), ("deployment_stage", "live"),
     ("authority_refs.persona_id", audit.PERSONAS[1]), ("binding_id", "other"),
     ("correlation_envelope.producer", "probe"), ("event_id", "other"), ("metadata.fixture_source", "test"),
     ("metadata.signal_id", "other"), ("metadata.journey_id", "other"), ("metrics.action", "HOLD"),
@@ -275,7 +276,7 @@ def test_incomplete_scope_never_passes(batch, case):
     ("metrics.fill_quantity", 1), ("metadata.broker_order_id", "order"), ("quantity", 1),
     ("metadata.decision_status", "submitted"), ("metadata.permitted_units", 1),
     ("metadata.broker_submission_status", "not_submitted_signal_noop"), ("metadata.reason_code", "flat_view"),
-    ("detail.persona_is_probe", True), ("detail.journey_id", "other"), ("detail.status", "completed"),
+    ("detail.stages.risk_evaluation.status", "rejected"), ("detail.persona_is_probe", True), ("detail.journey_id", "other"), ("detail.status", "completed"),
     ("detail.tenant_id", "other"), ("detail.identifiers.binding_id", ["other"]),
     ("detail.stage_events.order_submission.source_event_id", "other"),
     ("detail.stage_events.order_submission.accepted_live", False),
@@ -292,3 +293,48 @@ def test_inconsistent_evidence_is_unproven(batch, path, value):
         obj = obj[key]
     obj[field] = value
     check(batch)
+
+
+@pytest.mark.parametrize("caps", [[], list(audit.CAPS)])
+def test_exact_target_and_all_zero_cap_ties(batch, caps):
+    meta = source(batch)["metadata"]
+    del meta["target_notional"]
+    meta["pre_trade_sizing"]["target_notional"] = 10125
+    for detail in (meta["no_trade_sizing_evidence"], journey(batch)["outcome"]["reason_detail"],
+                   journey(batch)["stage_events"]["order_submission"]["reason_detail"]):
+        detail.update(target_notional=10125, also_zero_caps=caps)
+    first = check(batch, "passed")["first"]
+    assert first["orders"] == first["rejections"] == first["fills"] == 0
+
+
+def test_missing_or_inconsistent_first_does_not_fall_through_to_later_good_one(batch):
+    earlier = add_row(batch, 99, "paper_order_simulated")
+    earlier["payload"]["metadata"]["no_trade_sizing_evidence"]["existing_same_direction_weight"] = 0
+    result = check(batch)
+    assert result["first"]["event_id"] == "event-99"
+    assert "orders" not in result["first"]
+
+
+def test_reading_all_pages_cannot_hide_a_rejection_without_the_no_trade_sample(batch):
+    reject(batch, 110, 225)
+    batch["pages"][0]["rows"].pop(0)
+    batch["scope"]["personas"][audit.PERSONAS[0]]["row_count"] = 1
+    assert check(batch, "failed")["first"] is None
+    proc = subprocess.run([sys.executable, "-m", "acceptance.paper_submission_at_target"],
+                          input=json.dumps(batch), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 1 and json.loads(proc.stdout)["failed"] == [
+        "at_target_single_name_rejection:event-110"]
+
+
+def test_mid_page_removal_and_noncontiguous_pages(batch):
+    reject(batch, 101)
+    reject(batch, 104)
+    batch["pages"][0]["has_more"] = True
+    batch["pages"].append({"after_seq": 104, "has_more": False, "rows": []})
+    reject(batch, 110)
+    check(batch, "passed")
+    batch["pages"][1]["after_seq"] = 105
+    assert "incomplete_page" in check(batch)["pending"]
+    batch["pages"][1]["after_seq"] = 104
+    batch["pages"][0]["rows"].pop(1)
+    assert "incomplete_snapshot" in check(batch)["pending"]
