@@ -170,7 +170,10 @@ def _capital_card(monkeypatch, rows):
     store.list_personas.return_value = list(hs.TRADERS)
     store.list_telemetry_summaries.return_value = []
     result = pm12._control_room_capital_snapshot(store, snapshot_at="2026-12-15T08:21:00Z")
-    assert store.method_calls == [call.list_runtime_bindings(), call.list_personas(), call.list_telemetry_summaries()]
+    expected_reads = [call.list_runtime_bindings(), call.list_personas()]
+    if rows:
+        expected_reads.append(call.list_telemetry_summaries())
+    assert store.method_calls == expected_reads
     valuation.assert_called_once()
     assert totals == original
     assert result["data"] == {
@@ -245,6 +248,34 @@ def test_capital_expected_gap_and_other_missing_fields(monkeypatch, capital_rows
     assert surface["degraded_reasons"] == [
         {"field": field, "reason": reason, "members": expected[field]}
         for field, reason in data["unavailable_reasons"].items() if field != "pnlToday"
+    ]
+
+
+@pytest.mark.parametrize("currency", [None, "USD"])
+def test_capital_currency_blocks_sums(monkeypatch, capital_rows, currency):
+    for row in capital_rows:
+        row.update(pnl_today=0.0, unavailable_reasons={})
+    capital_rows[1]["currency"] = currency
+    if currency is None:
+        capital_rows[1]["unavailable_reasons"]["currency"] = "no_currency_fact"
+        members = [_member(capital_rows[1], "no_currency_fact")]
+    else:
+        members = [_member(row, "mixed_currency_without_fx") for row in capital_rows]
+    data, surface = _capital_card(monkeypatch, capital_rows)
+    assert data["currency"] is None
+    assert surface["status"] == "degraded"
+    assert surface["degraded_reasons"] == [
+        {"field": field, "reason": reason, "members": members}
+        for field, reason in data["unavailable_reasons"].items()
+    ]
+
+
+def test_capital_no_admitted_runtimes_keeps_field_reasons(monkeypatch):
+    data, surface = _capital_card(monkeypatch, [])
+    assert surface["status"] == "degraded"
+    assert surface["degraded_reasons"] == [
+        {"field": field, "reason": "no_admitted_trading_runtimes", "members": []}
+        for field in data["unavailable_reasons"]
     ]
 
 
