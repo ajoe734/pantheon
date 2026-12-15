@@ -4,7 +4,7 @@
   "owner": "Claude",
   "reviewer": "Codex",
   "base": "3c3b4ba5b0",
-  "implementation_commit": "a2968b4b46",
+  "implementation_commit": "3683610b74",
   "changed": [
     "acceptance/meeting_action_followthrough.py",
     "acceptance/test_meeting_action_followthrough.py"
@@ -17,18 +17,41 @@
   "behavior": {
     "round": "only integer 1 or 2 counts; any other stamp is not in-round and stays pending",
     "identity_missing": "in-round item without a non-blank string item_id: violation in_round_item_identity_missing",
-    "identity_conflict": "in-round item_id with differing owner body fields across new_evidence and case_file_items: violation in_round_item_identity_conflict; arrival stamps are ignored so exact replays stay legal",
+    "identity_conflict": "in-round item_id with differing owner body (same defaults as _evidence_body) across new_evidence and case_file_items, matched by item_id or id: violation in_round_item_identity_conflict; arrival stamps are ignored so exact replays stay legal",
     "identity_fields_source": "services/consultation/meetings.py::_evidence_body"
   },
   "verification": [
-    {"command": "python -m pytest acceptance/test_meeting_action_followthrough.py -q", "base_result": "168 passed", "result": "219 passed"},
-    {"command": "new acceptance tests run against the base probe module", "result": "41 failed, 178 passed (expected)"},
-    {"command": "python -m pytest services/consultation/tests/test_persona_meetings.py -q", "result": "215 passed", "covers": "round-two HTTP fixture with received_after_round == 1 and named waited-ticket readback"}
+    {
+      "command": "python -m pytest acceptance/test_meeting_action_followthrough.py -q",
+      "base_result": "168 passed",
+      "result": "231 passed"
+    },
+    {
+      "command": "new acceptance tests run against the base probe module",
+      "result": "46 failed, 185 passed (expected)"
+    },
+    {
+      "command": "new acceptance tests run against the rejected head 0cd5da6884 probe module",
+      "result": "9 failed, 222 passed (expected)"
+    },
+    {
+      "command": "python -m pytest services/consultation/tests/test_persona_meetings.py -q",
+      "result": "215 passed",
+      "covers": "round-two HTTP fixture with received_after_round == 1 and named waited-ticket readback"
+    }
   ],
   "limits": [
     "Operator BFF projection strips private fields; identity is compared only on the fields the projection returns.",
     "Offline verification only. No hosted meeting, served version or natural return was observed."
   ],
   "resume_at": "After merge, the original card's evidence collector confirms the served version and reruns acceptance/probes/meeting-action-followthrough with ACCEPTANCE_MEETING_ACTION_INROUND on a natural same-meeting return.",
-  "not_changed": "Consultation runtime, BFF, meeting triggers, operational state; no schedule, persistent write, permission or real-data operation."
+  "not_changed": "Consultation runtime, BFF, meeting triggers, operational state; no schedule, persistent write, permission or real-data operation.",
+  "review_round_1": {
+    "reviewed_head": "0cd5da6884",
+    "verdict": "rejected",
+    "fixed": [
+      "identity compare did not apply the owner's excerpt/claim/item_id and other field defaults",
+      "preloaded case_file_items that carry only id were not compared"
+    ]
+  }
 }
