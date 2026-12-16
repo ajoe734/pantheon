@@ -948,7 +948,7 @@ def test_pg_streaming_cli_150_queries_2001_raw_objects_read_only(pg_streaming_en
             )
             conn.commit()
         bad_code = runner.main([
-            "--dsn", dsn, "--tenant", tenant, "--persona", "owner", "--max-queries", "5",
+            "--dsn", dsn, "--tenant", tenant, "--persona", "owner",
             "--replay-contexts", str(contexts_path), "--report", str(bad_report_path),
         ])
         assert bad_code == 2

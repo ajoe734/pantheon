@@ -1841,14 +1841,11 @@ def assess_comparison(
     return assessment, by_mode
 
 
-def score(
-    rows: list[dict[str, Any]],
-    labels: dict[str, set[str]],
-    ranked: Sequence[Mapping[str, Any]] = (),
-    *,
-    refusals: Sequence[Mapping[str, Any]] = (),
-    cohort_truncated: bool = False,
-) -> dict[str, Any]:
+def validate_qualified_cohort(
+    rows: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, set[str]],
+) -> tuple[list[Mapping[str, Any]], int]:
+    """Verify minimum qualified query count and non-templated diversity before replay or scoring."""
     labelled = [r for r in rows if labels.get(str(r["query_log_id"]))]
     # The same query logged under several modes is one query: count each identity once
     # per repetition within its busiest mode.
@@ -1857,11 +1854,24 @@ def score(
     for (_, identity), count in per_mode.items():
         repeats[identity] = max(repeats[identity], count)
     texts = [identity[3] for identity in repeats.elements()]
-    if len(texts) < MIN_QUERIES:
-        raise ValueError(f"Only {len(texts)} real labelled queries recorded; need at least {MIN_QUERIES}")
+    qualified_queries = len(repeats)
+    if qualified_queries < MIN_QUERIES:
+        raise ValueError(f"Only {qualified_queries} real labelled queries recorded; need at least {MIN_QUERIES}")
     refuse_templated(texts)
+    return labelled, qualified_queries
 
-    by_group: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+def score(
+    rows: list[dict[str, Any]],
+    labels: dict[str, set[str]],
+    ranked: Sequence[Mapping[str, Any]] = (),
+    *,
+    refusals: Sequence[Mapping[str, Any]] = (),
+    cohort_truncated: bool = False,
+) -> dict[str, Any]:
+    labelled, qualified_queries = validate_qualified_cohort(rows, labels)
+
+    by_group: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
     for r in labelled:
         by_group[(r["model_name"], r["retrieval_mode"])].append(r)
     diagnostics = [
@@ -1879,7 +1889,7 @@ def score(
                 for i, (_, group) in enumerate(sorted(by_mode[mode].items()))
             }
             comparison["metrics"].append({"mode": mode, **_evaluate(samples)})
-    return {"labelled_queries": len(texts), "group_diagnostics": diagnostics, "comparison": comparison}
+    return {"labelled_queries": qualified_queries, "group_diagnostics": diagnostics, "comparison": comparison}
 
 
 def replay_batch(
@@ -1976,6 +1986,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
         # Listed even when the replay or the scoring is refused.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
+        report["replay"] = []
+        validate_qualified_cohort(rows, labels)
         ranked, refusals = replay_batch(
             rows, labels, dsn=args.dsn, contexts_path=args.replay_contexts,
             evidence_store=args.evidence_store)

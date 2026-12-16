@@ -40,8 +40,13 @@ Persona-private rows are read only under an explicit `--persona` scope with RLS.
 | `comparison_incomplete` | 2 | diagnostics only |
 | `unavailable` | 2 | fewer than 150 labelled queries, templated set, or the run failed (see `reason`) |
 
-Below 150 the report still lists `comparison.missing`. One query ranked by
-several modes counts once towards 150.
+Below 150 distinct eligible labelled queries (or when the qualified set looks
+templated or synthetic), `run_retrieval_eval.py` stops **before** calling
+`replay_batch`, so no ranking backend, evidence store read, or `ranx` evaluation
+runs; the report preserves `label_recovery`, `comparison.batch_queries`, and
+`comparison.missing` (`batch_below_threshold` and `scoring_unavailable`) with
+exit code `2` and `status=unavailable`. One query ranked by several modes counts
+once towards 150.
 
 ## Complete comparison
 
@@ -184,6 +189,16 @@ point and batch refusal using an isolated test key.
 duplicate JSON key refusal (`replay_batch` and CLI), duplicate batch row refusal,
 per-row `query_log_id` consistency across outer key / entry / row / HMAC, legacy
 format rejection, and multi-row same-text/same-request distinction.
+
+`services/search/tests/test_retrieval_eval_minimum_cohort.py` checks that the
+formal CLI (`main`) enforces the 150-query minimum cohort and non-templated
+authenticity gate (`validate_qualified_cohort`, shared with `score`) **before**
+calling `replay_batch`, opening `ReplayReadOnlyBackend` or the evidence
+repository, or invoking `ranx` evaluation, while preserving `label_recovery` and
+`comparison.missing` diagnostics at 0, 1, and 149 queries (including cross-mode
+and same-mode duplicate rows, unlabelled/unauthorized/synthetic/non-live
+padding, templated 150-query cohorts, label conflicts, and cohort truncation)
+and allowing qualified 150-query cohorts to enter the five-mode flow.
 
 `services/search/tests/test_retrieval_eval_replay.py` has two kinds of test.
 The offline ones use a stand-in for the PostgreSQL backend and check wiring and
