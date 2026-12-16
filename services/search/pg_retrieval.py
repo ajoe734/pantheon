@@ -983,7 +983,12 @@ class PostgresRetrievalBackend:
         query_log_id = str(uuid.uuid4())
         signing_key = configured_signing_key()
         replay_context_json: str | None = None
-        if request is not None and signing_key is not None:
+        if (
+            request is not None
+            and signing_key is not None
+            and request.retrieval_mode != "structured_alpha"
+            and request.structured_alpha is None
+        ):
             if request.request_id != request_id:
                 raise ReplayContextError("access_context_mismatch", "request_id")
             receipt = build_replay_context(

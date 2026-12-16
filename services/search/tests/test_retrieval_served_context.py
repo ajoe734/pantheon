@@ -324,6 +324,74 @@ def test_signing_or_oversize_failure_returns_501_without_leaking_secrets_or_perm
     assert "secret-committee-scope" not in resp.text
 
 
+def test_structured_alpha_query_with_signing_key_serves_200_with_null_receipt(monkeypatch):
+    monkeypatch.setenv(SIGNING_KEY_ENV, TEST_KEY)
+    executed: list[tuple[str, tuple]] = []
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def execute(self, sql, params=()):
+            executed.append((sql, params))
+
+        def fetchone(self):
+            return {"query_log_id": executed[-1][1][0]}
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def cursor(self):
+            return _FakeCursor()
+
+        def commit(self):
+            return None
+
+    backend = PostgresRetrievalBackend(
+        dsn="postgresql://unused/unused",
+        embedding_engine=Mock(dimension=1024, model_name="test-model"),
+    )
+    backend._get_connection = lambda **kwargs: _FakeConn()  # type: ignore[method-assign]
+
+    ctx = SearchAccessContext(tenant_id="default", persona_id="p1", workspace_id="w1")
+    req = SearchRequest(
+        request_id="req-alpha-1",
+        query="",
+        retrieval_mode="structured_alpha",
+        structured_alpha={"dataset_ref": "ds-1", "rule": {"field": "pe", "op": "lt", "value": 20}},
+        persona_id="p1",
+        workspace_id="w1",
+    )
+    with pytest.raises(ReplayContextError, match="access_context_invalid"):
+        build_replay_context(
+            req,
+            ctx,
+            query_log_id="00000000-0000-0000-0000-000000000001",
+            signing_key=TEST_KEY.encode("utf-8"),
+        )
+
+    qid = backend.record_query(
+        context=ctx,
+        request_id=req.request_id,
+        query="",
+        retrieval_mode="structured_alpha",
+        hits=[],
+        latency_ms=1.0,
+        request=req,
+    )
+    assert qid
+    insert_calls = [p for sql, p in executed if "INSERT INTO retrieval_query_log" in sql]
+    assert len(insert_calls) == 1
+    assert insert_calls[0][-1] is None
+
+
 def test_replay_context_byte_bound_and_storage_manifest_registration():
     key = TEST_KEY.encode("utf-8")
     ctx = SearchAccessContext(
