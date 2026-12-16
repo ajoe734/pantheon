@@ -395,6 +395,14 @@ def check_manifest_summary(manifest, label):
     need(manifest["content_hash"] == want, "manifest_summary_mismatch")
 
 
+def check_raw_norm_stats(header, norm):
+    """Verify optional adapter normalization counts on a raw envelope against ``norm``."""
+    for field in ("kept_bars", "dropped_malformed", "dropped_outside_session"):
+        if field in header:
+            val = header[field]
+            need(type(val) is int and val == getattr(norm, field), "raw_source_stats_mismatch")
+
+
 def check_store_origin(store, symbol, day, fetched):
     """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
     label = f"normalized/tw_price_1m/{day}"
@@ -425,7 +433,8 @@ def check_store_origin(store, symbol, day, fetched):
         need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == symbol
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
-        need(header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+        need(type(header.get("raw_row_count")) is int and header.get("raw_row_count") == len(raw_rows),
+             "raw_source_hash_mismatch")
         if header.get("fetched_at") in (None, ""):
             raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
         got = ts(header.get("fetched_at"))
@@ -440,6 +449,7 @@ def check_store_origin(store, symbol, day, fetched):
         # The formal adapter re-parses the original rows; additive refetches only add minutes.
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
             raw_rows, symbol=symbol, session_date=day, fetched_at=header["fetched_at"])
+        check_raw_norm_stats(header, norm)
         need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes, "raw_source_not_normalizable")
         need(norm.kept_bars > 0, "raw_source_without_bars")
         for record in norm.records:
@@ -609,7 +619,8 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
              and header.get("session_date") == day, "raw_source_identity")
         want_hash = header.get("response_content_hash")
         need(isinstance(want_hash, str) and want_hash and want_hash == _stable_hash({"rows": raw_rows})
-             and header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+             and type(header.get("raw_row_count")) is int and header.get("raw_row_count") == len(raw_rows),
+             "raw_source_hash_mismatch")
         need(raw.name == f"{code}.raw.refetch-{want_hash[:16]}.jsonl.gz", "raw_source_identity")
         if header.get("fetched_at") in (None, ""):
             raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
@@ -624,6 +635,7 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
             raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"],
             provider_published_at=header.get("provider_published_at"))
+        check_raw_norm_stats(header, norm)
         need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes, "raw_source_not_normalizable")
         need(norm.kept_bars > 0, "raw_source_without_bars")
         expected = {}
@@ -691,7 +703,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == want_hash == _stable_hash({"rows": raw_rows}),
              "raw_source_hash_mismatch")
-        need(header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+        need(type(header.get("raw_row_count")) is int and header.get("raw_row_count") == len(raw_rows),
+             "raw_source_hash_mismatch")
         if header.get("fetched_at") in (None, ""):
             raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
         got = ts(header.get("fetched_at"))
@@ -726,6 +739,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"],
             provider_published_at=header.get("provider_published_at"),
         )
+        check_raw_norm_stats(header, norm)
         need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes,
              "raw_source_not_normalizable")
         if raw_kind == "add":
@@ -839,6 +853,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         r_norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
             r_raw_rows, symbol=code, session_date=day, fetched_at=r_hdr["fetched_at"],
             provider_published_at=r_hdr.get("provider_published_at"))
+        check_raw_norm_stats(r_hdr, r_norm)
         need(_triggers_incoming_quarantine(r_norm, orig_by_start), "readmit_quarantine_binding_mismatch")
         incoming_norms[rel] = r_norm
     if reason in (
@@ -908,7 +923,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  and header.get("session_date") == day, "raw_source_identity")
             want_h = header.get("response_content_hash")
             need(isinstance(want_h, str) and want_h and want_h == _stable_hash({"rows": raw_rows})
-                 and header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+                 and type(header.get("raw_row_count")) is int and header.get("raw_row_count") == len(raw_rows),
+                 "raw_source_hash_mismatch")
             need(prior_raw.name == f"{code}.raw.refetch-{want_h[:16]}.jsonl.gz", "raw_source_identity")
             if header.get("fetched_at") in (None, ""):
                 raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
@@ -925,6 +941,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
                 raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"],
                 provider_published_at=header.get("provider_published_at"))
+            check_raw_norm_stats(header, norm)
             need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes,
                  "raw_source_not_normalizable")
             need(norm.kept_bars > 0, "raw_source_without_bars")
@@ -2292,19 +2309,42 @@ def check_live(root, identities=(), now=None):
         if v is not None:
             text(v, "identity_conflict")
 
+    known_by_binding = {}
+    known_by_pcb = {}
+    for ident in identities:
+        c_tenant, c_binding, _c_sym, c_pairs = ident
+        c_ids = dict(c_pairs)
+        c_pid = c_ids["persona_id"]
+        c_pcb = c_ids["persona_capital_binding_id"]
+        if c_pid is not None:
+            known_by_binding.setdefault((c_tenant, c_binding), set()).add(c_pid)
+            if c_pcb is not None:
+                known_by_pcb.setdefault((c_tenant, c_pcb), set()).add(c_pid)
+
     def _matches(ident):
         if ident[:3] != key:
             return False
-        chain_ids = dict(ident[3])
+        c_tenant, c_binding, _c_sym, c_pairs = ident
+        chain_ids = dict(c_pairs)
         pcb = carried["persona_capital_binding_id"]
         pid = carried["persona_id"]
-        if pcb is not None and pcb != chain_ids["persona_capital_binding_id"]:
+        c_pcb = chain_ids["persona_capital_binding_id"]
+        c_pid = chain_ids["persona_id"]
+        if pcb is not None and pcb != c_pcb:
+            return False
+        known_pids = set()
+        if c_pid is not None:
+            known_pids.add(c_pid)
+        known_pids |= known_by_binding.get((c_tenant, c_binding), set())
+        if c_pcb is not None:
+            known_pids |= known_by_pcb.get((c_tenant, c_pcb), set())
+        if len(known_pids) > 1:
             return False
         if pid is not None:
-            if chain_ids["persona_id"] is not None:
-                if pid != chain_ids["persona_id"]:
+            if known_pids:
+                if known_pids != {pid}:
                     return False
-            elif pcb is None or pcb != chain_ids["persona_capital_binding_id"]:
+            elif pcb is None or pcb != c_pcb:
                 return False
         return True
 

@@ -4353,3 +4353,343 @@ def test_round16_same_official_avail_and_initial_stored_at_cli(tmp_path):
     m_late["symbols"][SYMBOL]["stored_at"] = f"{D}T10:10:00Z"
     write(neg_stored_late / manifest_rel, m_late)
     _assert_cli_reject(neg_stored_late, "initial_stored_1010_after_reconciled_1000", "readmit_time_order")
+
+
+# ------------------------------------------------------------------ Review Round 17 CLI Regressions
+def _add_native_pcb_only_chain(
+    root,
+    chain_name,
+    *,
+    decision_id="dec-9",
+    d_day="2026-11-05",
+    t_day="2026-11-06",
+    binding_id="bind-1",
+    pcb_id="pcb-A",
+    symbol=SYMBOL,
+    tenant_id="tenant-A",
+):
+    """Add a native PCB-only chain (no persona_id, no replacement) using real plan/settle/grade."""
+    from acceptance.test_intraday_hosted import ART, DBAR, lineage
+    from services.execution.lean_runtime import intraday_settlement as st
+
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    d_rows = read_reconciled_rows(store, symbol, d_day)
+    t_rows = read_reconciled_rows(store, symbol, t_day)
+    d_sha = read_record(store, symbol, d_day)["source_refs"]["minute"]["shard_sha256"]
+    last = d_rows[-1]
+    plan = st.plan_next_session_decision(
+        event_time=last["bar_end"],
+        bar_availability_ts=last["bar_availability_ts"],
+        decision_time=f"{d_day}T18:00:00+08:00",
+        bar_frequency="1m",
+        horizon_bars=5,
+    )
+    snap_id = "mss-" + "b" * 24
+    dbar = {
+        **DBAR(plan),
+        "market_input_snapshot_id": snap_id,
+        "market_input_ref": f"source-ingest://snapshots/{snap_id}",
+        "market_input_lineage": lineage(symbol=symbol, day=d_day, sha=d_sha),
+    }
+    dbar["market_data"] = {**dbar["market_data"], "source_ref": dbar["market_input_ref"]}
+    out = {
+        "decision_id": decision_id,
+        "symbol": symbol,
+        "tenant_id": tenant_id,
+        "timestamp": plan.decision_time,
+        "direction": "LONG",
+        "binding_id": binding_id,
+        "source_worker": "paper-signal-producer",
+        "environment": "paper",
+        "action": "BUY",
+        "strategy_id": "strategy-A",
+        "metadata": {
+            **ART,
+            "is_real_order": False,
+            "is_real_capital": False,
+            "tenant_id": tenant_id,
+            "persona_capital_binding_id": pcb_id,
+            "bar_availability_ts": plan.bar_availability_ts,
+            "market_input_bar_frequency": "1m",
+            "decision_time": plan.decision_time,
+            "market_input_observed_at": plan.bar_availability_ts,
+            "execution_target_bar_start": plan.execution_target_bar_start,
+            **dbar,
+        },
+    }
+    pending = st.pending_record(plan, decision_id=decision_id, symbol=symbol, direction="LONG")
+    pending = {**pending, "binding_id": binding_id, "decision_out": out}
+    settled = st.settle(pending, t_rows, now=f"{t_day}T18:00:00+08:00")
+    graded = st.grade(settled, t_rows, now=f"{t_day}T18:00:00+08:00")
+    decision_doc = {
+        "decision_id": decision_id,
+        "symbol": symbol,
+        "tenant_id": tenant_id,
+        "timestamp": plan.decision_time,
+        "direction": "LONG",
+        "binding_id": binding_id,
+        "action": "BUY",
+        "strategy_id": "strategy-A",
+        "source_worker": "paper-signal-producer",
+        "environment": "paper",
+        "metadata": {
+            "tenant_id": tenant_id,
+            "persona_capital_binding_id": pcb_id,
+            "is_real_order": False,
+            "is_real_capital": False,
+            **ART,
+            "market_input_bar_frequency": "1m",
+            "decision_time": plan.decision_time,
+            "market_input_observed_at": plan.bar_availability_ts,
+            "bar_availability_ts": plan.bar_availability_ts,
+            **dbar,
+        },
+    }
+    cdir = root / "chains" / chain_name
+    write(cdir / "decision.json", decision_doc)
+    write(cdir / "pending.json", pending)
+    write(cdir / "settlement.json", settled)
+    write(cdir / "grade.json", graded)
+
+
+def test_round17_check_live_multi_chain_persona_evidence_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    base_dir = tmp_path / "r17_live_base"
+    build(base_dir)
+    make_pcb_only(base_dir)
+    rebind_native_lifecycle(base_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(base_dir, "c2")
+
+    def _run_with_obs(src_dir, tag, obs, *, want_code, want_live_reason=None):
+        case_dir = tmp_path / f"r17_live_{tag}"
+        shutil.copytree(src_dir, case_dir)
+        edit(case_dir / "live_intraday.json", observation=obs)
+        code, rep = _run_cli(case_dir)
+        assert code == want_code, (tag, rep)
+        assert rep["checks"]["chain:c1"]["status"] == "passed", (tag, rep["checks"].get("chain:c1"))
+        assert rep["checks"]["chain:c2"]["status"] == "passed", (tag, rep["checks"].get("chain:c2"))
+        if want_code == 0:
+            assert rep["verdict"] == "passed", (tag, rep)
+            assert rep["checks"]["live_intraday"]["status"] == "passed", (tag, rep["checks"]["live_intraday"])
+        else:
+            assert rep["verdict"] == "unproven", (tag, rep)
+            assert rep["checks"]["live_intraday"]["reason"] == want_live_reason, (tag, rep["checks"]["live_intraday"])
+        return rep
+
+    # 1. Same binding_id/pcb across c1 (release persona-A) and c2 (PCB-only): must reject contradictory persona-B.
+    _run_with_obs(
+        base_dir, "same_pcb_persona_b_rejected",
+        {**LIVE_OBS, "persona_capital_binding_id": "pcb-A", "persona_id": "persona-B"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+    _run_with_obs(
+        base_dir, "same_pcb_persona_b_only_rejected",
+        {**LIVE_OBS, "persona_id": "persona-B"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+    # Matching persona-A, PCB-only, and no optional persona fields must still pass.
+    _run_with_obs(
+        base_dir, "same_pcb_persona_a_passes",
+        {**LIVE_OBS, "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=0,
+    )
+    _run_with_obs(
+        base_dir, "same_pcb_persona_a_only_passes",
+        {**LIVE_OBS, "persona_id": "persona-A"},
+        want_code=0,
+    )
+    _run_with_obs(
+        base_dir, "same_pcb_only_passes",
+        {**LIVE_OBS, "persona_capital_binding_id": "pcb-A"},
+        want_code=0,
+    )
+    _run_with_obs(base_dir, "same_pcb_no_optional_passes", LIVE_OBS, want_code=0)
+
+    # 2. Pure PCB-only control (neither c1 nor c2 proves any persona_id): pcb-A + persona-B still passes,
+    # while uncorroborated persona-B without pcb is still rejected.
+    pure_pcb_dir = tmp_path / "r17_live_pure_pcb"
+    build(pure_pcb_dir)
+    make_pcb_only(pure_pcb_dir)
+    _add_native_pcb_only_chain(pure_pcb_dir, "c2")
+    _run_with_obs(
+        pure_pcb_dir, "pure_pcb_with_persona_b_passes",
+        {**LIVE_OBS, "persona_capital_binding_id": "pcb-A", "persona_id": "persona-B"},
+        want_code=0,
+    )
+    _run_with_obs(
+        pure_pcb_dir, "pure_pcb_persona_b_uncorroborated_rejected",
+        {**LIVE_OBS, "persona_id": "persona-B"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+
+    # 3. Unrelated second chain (c2 on bind-9 / pcb-Z): bind-1/pcb-A keeps persona-A restriction, bind-9/pcb-Z stays independent.
+    unrel_dir = tmp_path / "r17_live_unrelated"
+    build(unrel_dir)
+    make_pcb_only(unrel_dir)
+    rebind_native_lifecycle(unrel_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(unrel_dir, "c2", binding_id="bind-9", pcb_id="pcb-Z")
+    _run_with_obs(
+        unrel_dir, "unrelated_bind1_persona_b_rejected",
+        {**LIVE_OBS, "binding_id": "bind-1", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-B"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+    _run_with_obs(
+        unrel_dir, "unrelated_bind9_persona_b_passes",
+        {**LIVE_OBS, "binding_id": "bind-9", "persona_capital_binding_id": "pcb-Z", "persona_id": "persona-B"},
+        want_code=0,
+    )
+
+    # 4. Cross-binding same-PCB (c1 on bind-1/pcb-A with release persona-A; c2 on bind-2/pcb-A PCB-only):
+    # pcb-A already proves persona-A, so bind-2/pcb-A cannot accept persona-B while bind-2/pcb-A/persona-A passes.
+    cross_bind_dir = tmp_path / "r17_live_cross_binding_same_pcb"
+    build(cross_bind_dir)
+    make_pcb_only(cross_bind_dir)
+    rebind_native_lifecycle(cross_bind_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(cross_bind_dir, "c2", binding_id="bind-2", pcb_id="pcb-A")
+    _run_with_obs(
+        cross_bind_dir, "cross_bind_same_pcb_persona_b_rejected",
+        {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-B"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+    _run_with_obs(
+        cross_bind_dir, "cross_bind_same_pcb_persona_a_passes",
+        {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=0,
+    )
+
+
+def test_round17_raw_envelope_normalization_stats_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    def _mutate_raw(case_dir, raw_rel, mutator):
+        raw_path = case_dir / "store" / raw_rel
+        with gzip.open(raw_path, "rt", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        env = dict(lines[0]["_envelope"])
+        mutator(env)
+        _write_raw_gz(raw_path, {**env, "raw_rows": lines[1:]})
+
+    # Part A: Backfill conflict quarantine (2603/2026-11-12) via real _store_result + readmit_after_refetch.
+    bf_dir = tmp_path / "r17_bf_base"
+    build(bf_dir)
+    _drop_base_sessions(bf_dir, days=("2026-10-13", "2026-10-14"))
+    bf_day = "2026-11-12"
+    bf_sym = "2603"
+    bf_store = IntradayStore(bf_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    q_ts = datetime.fromisoformat(f"{bf_day}T09:00:00+00:00")
+    rf_ts = f"{bf_day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{bf_day}T10:00:00+00:00")
+    _quarantine_via_backfill_conflict(bf_store, bf_sym, bf_day, fetched=f"{bf_day}T08:00:00Z", q_ts=q_ts)
+    bf_store.clock = lambda: res_ts
+    bf_off = official(bf_sym, bf_day)
+    bf_good_rows = [{**b, "fetched_at": rf_ts} for b in bars(bf_sym, bf_day)]
+    bf_refetch_env = raw_kbar_envelope(bf_sym, bf_day, fetched=rf_ts)
+    bf_res = readmit_after_refetch(
+        bf_store, OfficialDaily([bf_off], [bf_day]), bf_sym, bf_day,
+        bf_good_rows, CFG, raw_envelope=bf_refetch_env, clock=lambda: res_ts,
+    )
+    assert bf_res.outcome == "pass", bf_res
+
+    bf_qrec = json.loads((bf_dir / "store" / "normalized" / "tw_price_1m_quarantine" / bf_day / f"{bf_sym}.json").read_text())
+    bf_in_rel = bf_qrec["incoming_raw_path"]
+    bf_rf_rel = f"raw/tw_price_1m/{bf_day}/{bf_sym}.raw.refetch-{bf_refetch_env['response_content_hash'][:16]}.jsonl.gz"
+
+    code, rep = _run_cli(bf_dir)
+    assert code == 0 and rep["verdict"] == "passed", rep
+    assert rep["checks"]["sessions"]["session_count"] == 20
+    assert rep["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Optional stats omitted on incoming_raw_path still passes, and matching stats on refetch raw passes.
+    bf_omit = tmp_path / "r17_bf_omit_stats"
+    shutil.copytree(bf_dir, bf_omit)
+    _mutate_raw(bf_omit, bf_in_rel, lambda e: [e.pop(k, None) for k in ("kept_bars", "dropped_malformed", "dropped_outside_session")])
+    _mutate_raw(bf_omit, bf_rf_rel, lambda e: e.update(kept_bars=271, dropped_malformed=0, dropped_outside_session=0))
+    code, rep = _run_cli(bf_omit)
+    assert code == 0 and rep["verdict"] == "passed", rep
+    assert rep["checks"]["sessions"]["session_count"] == 20
+    assert rep["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Tampered kept_bars / dropped_malformed / dropped_outside_session / non-int types on incoming_raw_path must fail closed.
+    for tag, patch in (
+        ("kept_bars_0", {"kept_bars": 0}),
+        ("dropped_malformed_272", {"dropped_malformed": 272}),
+        ("dropped_outside_272", {"dropped_outside_session": 272}),
+        ("kept_bars_none", {"kept_bars": None}),
+        ("dropped_malformed_bool", {"dropped_malformed": False}),
+    ):
+        neg = tmp_path / f"r17_bf_neg_{tag}"
+        shutil.copytree(bf_dir, neg)
+        _mutate_raw(neg, bf_in_rel, lambda e, p=patch: e.update(p))
+        code, rep = _run_cli(neg)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        assert rep["checks"]["sessions"]["session_count"] == 19, (tag, rep["checks"]["sessions"])
+        assert any(
+            b["date"] == bf_day and b["symbol"] == bf_sym and b["reason"] == "raw_source_stats_mismatch"
+            for b in rep["checks"]["sessions"]["rejected_symbol_days"]
+        ), (tag, rep["checks"]["sessions"])
+
+    # Sanity check: raw_row_count=0 continues to reject as raw_source_hash_mismatch.
+    neg_rc = tmp_path / "r17_bf_neg_raw_row_count_0"
+    shutil.copytree(bf_dir, neg_rc)
+    _mutate_raw(neg_rc, bf_in_rel, lambda e: e.update(raw_row_count=0))
+    code, rep = _run_cli(neg_rc)
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["sessions"]["session_count"] == 19
+    assert any(
+        b["date"] == bf_day and b["symbol"] == bf_sym and b["reason"] == "raw_source_hash_mismatch"
+        for b in rep["checks"]["sessions"]["rejected_symbol_days"]
+    ), rep["checks"]["sessions"]
+
+    # Part B: D-day (2330/2026-11-10) refetch raw + normal reconciled day (2330/2026-11-11) raw.
+    d_dir = tmp_path / "r17_d_base"
+    build(d_dir)
+    _drop_base_sessions(d_dir, days=("2026-10-13",))
+    _setup_readmitted_d_day(d_dir)
+    d_rf_files = list((d_dir / "store" / "raw" / "tw_price_1m" / D).glob(f"{SYMBOL}.raw.refetch-*.jsonl.gz"))
+    assert len(d_rf_files) == 1
+    d_rf_rel = f"raw/tw_price_1m/{D}/{d_rf_files[0].name}"
+    t_raw_rel = f"raw/tw_price_1m/{T}/{SYMBOL}.raw.jsonl.gz"
+
+    code, rep = _run_cli(d_dir)
+    assert code == 0 and rep["verdict"] == "passed" and rep["checks"]["sessions"]["session_count"] == 20, rep
+
+    d_match = tmp_path / "r17_d_match_stats"
+    shutil.copytree(d_dir, d_match)
+    _mutate_raw(d_match, d_rf_rel, lambda e: e.update(kept_bars=271, dropped_malformed=0, dropped_outside_session=0))
+    _mutate_raw(d_match, t_raw_rel, lambda e: e.update(kept_bars=271, dropped_malformed=0, dropped_outside_session=0))
+    code, rep = _run_cli(d_match)
+    assert code == 0 and rep["verdict"] == "passed" and rep["checks"]["sessions"]["session_count"] == 20, rep
+    assert rep["checks"]["chain:c1"]["status"] == "passed"
+
+    for tag, patch in (
+        ("d_rf_kept_0", {"kept_bars": 0}),
+        ("d_rf_malformed_271", {"dropped_malformed": 271}),
+        ("d_rf_outside_1", {"dropped_outside_session": 1}),
+        ("d_rf_malformed_bool", {"dropped_malformed": False}),
+    ):
+        neg = tmp_path / f"r17_d_neg_{tag}"
+        shutil.copytree(d_dir, neg)
+        _mutate_raw(neg, d_rf_rel, lambda e, p=patch: e.update(p))
+        code, rep = _run_cli(neg)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        assert rep["checks"]["sessions"]["session_count"] == 19, (tag, rep["checks"]["sessions"])
+        assert rep["checks"]["chain:c1"]["reason"] == "raw_source_stats_mismatch", (tag, rep["checks"]["chain:c1"])
+        assert any(
+            b["date"] == D and b["symbol"] == SYMBOL and b["reason"] == "raw_source_stats_mismatch"
+            for b in rep["checks"]["sessions"]["rejected_symbol_days"]
+        ), (tag, rep["checks"]["sessions"])
+
+    neg_t = tmp_path / "r17_t_neg_kept_0"
+    shutil.copytree(d_dir, neg_t)
+    _mutate_raw(neg_t, t_raw_rel, lambda e: e.update(kept_bars=0))
+    code, rep = _run_cli(neg_t)
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["sessions"]["session_count"] == 19
+    assert rep["checks"]["chain:c1"]["reason"] == "raw_source_stats_mismatch"
+    assert any(
+        b["date"] == T and b["symbol"] == SYMBOL and b["reason"] == "raw_source_stats_mismatch"
+        for b in rep["checks"]["sessions"]["rejected_symbol_days"]
+    ), rep["checks"]["sessions"]
