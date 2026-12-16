@@ -1989,14 +1989,6 @@ def replay_batch(
     return [r for group in ranked.values() for r in group], refusals
 
 
-def _emit_report(report: Mapping[str, Any], path: Path | None, code: int) -> int:
-    raw = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-    if path:
-        path.write_text(raw, encoding="utf-8")
-    print(raw, end="")
-    return code
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsn", default=os.getenv("PANTHEON_SEARCH_POSTGRES_DSN"))
@@ -2019,6 +2011,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inventory-only", action="store_true",
                         help="count labelled queries and persisted context coverage without replay or scoring")
     args = parser.parse_args(argv)
+    report, code = _run(args)
+    raw = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if args.report:
+        try:
+            args.report.write_text(raw, encoding="utf-8")
+        except OSError:
+            if not args.inventory_only:
+                raise
+            print(json.dumps({"status": "unavailable", "reasons": ["report_write_failed"]}))
+            return 2
+    print(raw, end="")
+    return code
+
+
+def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     report: dict[str, Any] = {"task_id": "RETRIEVAL-BACKEND-ACTIVATION-R2-20261113", "accepted": False}
     try:
         if not args.dsn:
@@ -2046,14 +2053,13 @@ def main(argv: list[str] | None = None) -> int:
             budget=budget,
             duplicate_source_event_ids=cohort_meta["duplicate_source_event_ids"],
         )
+        report["label_recovery"] = recovery
         truncated = cohort_meta["queries_truncated"]
         # An excluded request is not coverage; an eligible unlabelled one still shows as a mismatch.
         personas = set(recovery["authorized_personas"])
         rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
         if args.inventory_only:
-            inventory, code = _cohort_inventory(rows, labels, budget, recovery)
-            return _emit_report(inventory, args.report, code)
-        report["label_recovery"] = recovery
+            return _cohort_inventory(rows, labels, budget, recovery)
         # Listed even when the replay or the scoring is refused.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
         report["replay"] = []
@@ -2080,17 +2086,13 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # unavailable is a recorded reason, never a silent pass
         if args.inventory_only:
             # Database/owner exceptions may contain DSNs, paths or request data.
-            failure = {"status": "unavailable", "reasons": ["inventory_unavailable"]}
-            try:
-                return _emit_report(failure, args.report, 2)
-            except OSError:
-                return _emit_report({"status": "unavailable", "reasons": ["report_write_failed"]}, None, 2)
+            return {"status": "unavailable", "reasons": ["inventory_unavailable"]}, 2
         report.update(status="unavailable", reason=str(exc))
         if "comparison" in report:  # coverage alone is not a comparison without scores
             report["comparison"]["status"] = "incomplete"
             report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": str(exc)})
         code = 2
-    return _emit_report(report, args.report, code)
+    return report, code
 
 
 if __name__ == "__main__":
