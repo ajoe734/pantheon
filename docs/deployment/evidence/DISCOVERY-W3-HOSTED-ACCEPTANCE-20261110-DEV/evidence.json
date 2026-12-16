@@ -2,10 +2,10 @@
  "schema_version": "task_evidence.v1",
  "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
  "development_for": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
- "owner": "Codex2",
- "reviewer": "Codex",
+ "owner": "Claude",
+ "reviewer": "Antigravity2",
  "start_base": "3c3b4ba5b0",
- "handoff_base": "e24b455407889432c0adfcadd264d53db8439863",
+ "handoff_base": "75b16905293368ad1c10797905735cf72029da46",
  "scope": "source evidence only; no hosted operation, no natural event; the original W3 acceptance is untouched",
  "reconnect_points": {
   "compiler_write": "services/source_ingestion/hypothesis_compiler.py (needs_data_demand, attribute_market)",
@@ -56,7 +56,7 @@
    "timeout 360 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_discovery_summary.py services/source_ingestion/tests/test_distillation_worker.py --tb=short --disable-warnings",
    "timeout 360 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py services/research/alpha_replication/test_card_production_wiring.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/tests/test_persona_cycle_demand_integration.py services/research/test_research_demand_case_file_search.py scripts/test_check_storage_manifest.py --tb=short --disable-warnings"
   ],
-  "result": "554 passed in three bounded batches (175, 163, 216). Each exited 0.",
+  "result": "555 passed in three bounded batches (175, 163, 217) after merging dev. Each exited 0.",
   "environment": "Each batch used a separate automatically cleaned TMPDIR under /dev/shm.",
   "also_run": "python3 scripts/check_storage_manifest.py, git diff --check origin/dev...HEAD, python3 scripts/git/diff_budget.py --base origin/dev --head HEAD"
  },
@@ -127,5 +127,15 @@
   },
   "assertions": "All seven now have an empty by_market, one exclusion reason shared with the receipt, and no example_missing anywhere in the Research POST. TW-listed still yields one TW card, missing_datasets and the matching evidence_ref.",
   "review_assignment": "Generation 11 assigned Codex after the prior Antigravity handoff. Live supervisor checks found eligible cross-family reviewers at different times (Claude and Antigravity2). No same-family exception or approval is claimed."
+ },
+ "review_round_6_sync": {
+  "continued_from": "bb7274e85205145e9cbc0a4f501a7d35dfbcbc8a",
+  "sync": "c6a5902d2e merges dev. The only conflict was the discovery row in docs/operations/problem-register.md; both additions are kept. No production or test code of this task changed in this round.",
+  "case_check": "test_market_attribution_through_worker_to_post: 28 passed, including the first six negative cases, the seven cases from 36446688d4 and TW-listed.",
+  "prior_ci": {
+   "f9da9729ea": "Branch CI Gate run 49550039492 attempt 1: cancelled. The only job concluded failure was the aggregate Service suites (job 152579000685), step Require every leg to succeed, with its legs cancelled. No test leg reported a failure.",
+   "bb7274e852": "Branch CI Gate run 49554980546 attempt 1 and Persona Owner Contract run 49554980490 attempt 1: success. The Pantheon canonical review gate status was failure because no review-proof tag existed for that head."
+  },
+  "new_candidate_ci": "required on the pushed head; not claimed here"
  }
 }
