@@ -772,13 +772,16 @@ def test_approved_child_survives_restart_and_retry(world, registered_retrain, mo
     client = TestClient(research.app)
     for run_id in (run["run_id"], "retry-approved"):
         if run_id != run["run_id"]:
-            research.store.put_run(dict(run_id=run_id, parameters=params, status="queued", created_at=research.utc_now()))
+            research.store.put_run(dict(run_id=run_id, task_id=run["task_id"], parameters=params,
+                                        status="queued", created_at=research.utc_now()))
         research.resume_retrain_runs()
-        result = _wait(client, run_id)
+        result = _wait(client, run_id, wait=10)
         _settle(world, run_id)
         assert result["outcome"] == "candidate_created", result
         assert result["candidate_artifact_id"] == child_id
         assert [w["registry_id"] for w in result["registry_writebacks"]] == [child_id]
+        state = "candidate" if run_id == run["run_id"] else "approved"
+        assert result["registry_writebacks"][0]["artifact_state"] == state
     assert calls == [("registry", "GET")] * 4
     assert admissions == [child_id, child_id]
     assert len(world.oos_judged) == before

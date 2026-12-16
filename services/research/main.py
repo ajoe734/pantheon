@@ -2728,14 +2728,15 @@ def _register_retrain_candidate(
                 raise _RetrainFinished("evaluation_rejected", "candidate_read_rejected") from None
             return None
 
-    def build_child(version: str) -> Dict[str, Any]:
+    def build_child(version: str, *, readback: bool = False) -> Dict[str, Any]:
         try:
             child, _descriptor = search.build_child_artifact(
                 parent_artifact, decision_id=decision_id, kind="retrain", parameter_updates=proposed,
                 source_run_ids=source_runs, child_version=version, parent_registry_ref=target_artifact_id,
             )
         except (search.EvolutionSearchError, StrategyArtifactValidationError) as exc:
-            raise _RetrainFinished("evaluation_rejected", f"retrain_child_invalid: {exc}") from None
+            outcome = "evaluation_rejected" if readback else "no_candidate"
+            raise _RetrainFinished(outcome, f"retrain_child_invalid: {exc}") from None
         if child_context:
             child["artifact_id"] = new_artifact_id
         return child
@@ -2768,7 +2769,7 @@ def _register_retrain_candidate(
         verdict = progress.get("out_of_sample_gate")
         if not isinstance(entry, dict) or not entry.get("version") or not verdict:
             raise _RetrainFinished("evaluation_rejected", "candidate_evidence_missing")
-        child = build_child(entry["version"])
+        child = build_child(entry["version"], readback=True)
         evaluation_digest = require_oos(child, verdict)
     else:
         if (progress.get("out_of_sample_gate") or {}).get("passed") is False:
@@ -2858,7 +2859,8 @@ def _register_retrain_candidate(
         raise _RetrainFinished("evaluation_rejected", str(exc)) from None
     writebacks = list((get_store().get_run(run_id) or {}).get("registry_writebacks") or [])
     if not any(row.get("registry_id") == new_artifact_id for row in writebacks):
-        writebacks.append({"registry_id": new_artifact_id, "artifact_state": "candidate", "created_at": utc_now()})
+        writebacks.append({"registry_id": new_artifact_id, "artifact_state": child_entry["artifact_state"],
+                           "created_at": utc_now()})
     _retrain_record(run_id, candidate_artifact_id=new_artifact_id, registry_writebacks=writebacks)
     _admit_evolution_child(params, new_artifact_id)
     raise _RetrainFinished("candidate_created", "candidate_passed_gate_and_beat_baseline")

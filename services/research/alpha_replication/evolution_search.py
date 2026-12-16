@@ -397,7 +397,9 @@ def verify_retrain_candidate(
     expected = {**judged, "artifact_id": registry_id}
     checksum = strategy_artifact_checksum(expected)
     if (
-        entry.get("registry_id") != registry_id or entry.get("artifact_state") != "candidate"
+        entry.get("registry_id") != registry_id
+        # Pool admission or human approval can precede a retry of this exact revision.
+        or entry.get("artifact_state") not in ("candidate", "approved")
         or entry.get("owner_tenant") != tenant_id or entry.get("strategy_id") != judged["strategy_id"]
         or entry.get("version") != judged["version"] or entry.get("checksum") != checksum
         or not isinstance(artifact, dict) or strategy_artifact_checksum(artifact) != checksum
