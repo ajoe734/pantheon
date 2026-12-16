@@ -2740,7 +2740,7 @@ def _register_retrain_candidate(
             child["artifact_id"] = new_artifact_id
         return child
 
-    def require_oos(child: Dict[str, Any], verdict: Dict[str, Any]) -> None:
+    def require_oos(child: Dict[str, Any], verdict: Dict[str, Any]) -> str:
         # The persisted Research verdict and owner-bound backtest together pin
         # the exact version, lineage, controls and parameters, even on restart.
         backtest_id = f"bt-{decision_id}-{child['artifact_id']}"[:120]
@@ -2755,9 +2755,10 @@ def _register_retrain_candidate(
         binding = _owned_backtest_binding(backtest_id, tenant_id)
         if (
             not binding or binding["decision_id"] != decision_id or binding["status"] != "completed"
-            or binding["artifact_checksum"] != strategy_artifact_checksum(child)
+            or binding["artifact_checksum"] != strategy_artifact_checksum(child) or not binding["evaluation_digest"]
         ):
             raise _RetrainFinished("evaluation_rejected", "candidate_oos_backtest_mismatch")
+        return binding["evaluation_digest"]
 
     child_view = read_child()
     if recorded_id and (recorded_id != new_artifact_id or child_view is None):
@@ -2768,7 +2769,7 @@ def _register_retrain_candidate(
         if not isinstance(entry, dict) or not entry.get("version") or not verdict:
             raise _RetrainFinished("evaluation_rejected", "candidate_evidence_missing")
         child = build_child(entry["version"])
-        require_oos(child, verdict)
+        evaluation_digest = require_oos(child, verdict)
     else:
         if (progress.get("out_of_sample_gate") or {}).get("passed") is False:
             raise _RetrainFinished("no_candidate", "children_failed_out_of_sample_gate")
@@ -2805,7 +2806,7 @@ def _register_retrain_candidate(
             _retrain_record(run_id, out_of_sample_gate=verdict, family_trial_count=verdict.get("trial_count_after"))
             if not verdict["passed"]:
                 raise _RetrainFinished("no_candidate", "children_failed_out_of_sample_gate")
-            require_oos(child, verdict)
+            evaluation_digest = require_oos(child, verdict)
             try:
                 registration_url = f"{registry_url}/api/registry/strategy-artifacts/{urllib.parse.quote(target_artifact_id, safe='')}/mutate"
                 registration_body = {
@@ -2827,6 +2828,8 @@ def _register_retrain_candidate(
                         ),
                         "metadata": {"persona_id": persona_id, **child_context},
                     }
+                    if not registration_body.get("replication_proof"):
+                        raise _RetrainFinished("evaluation_rejected", "candidate_pool_proof_missing")
                 child_view = _retrain_call(
                     step="register_candidate", service="registry", method="POST", token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN",
                     url=registration_url, tenant_id=tenant_id, body=registration_body,
@@ -2837,7 +2840,8 @@ def _register_retrain_candidate(
                     raise _RetrainFinished("evaluation_rejected", f"candidate rejected by Registry: {exc.detail}") from None
                 child_view = read_child()
                 if child_view is not None:
-                    require_oos(child, verdict)
+                    if require_oos(child, verdict) != evaluation_digest:
+                        raise _RetrainFinished("evaluation_rejected", "candidate_oos_backtest_changed")
                     break  # check the racing entry against this exact judged revision below
                 # the revision was taken by another registration: allocate a fresh one and re-judge
         if child_view is None:
@@ -2848,7 +2852,7 @@ def _register_retrain_candidate(
     try:
         search.verify_retrain_candidate(
             child_entry, judged=child, registry_id=new_artifact_id, tenant_id=tenant_id,
-            verdict=verdict, child_context=child_context, persona_id=persona_id,
+            verdict=verdict, child_context=child_context, persona_id=persona_id, evaluation_digest=evaluation_digest,
         )
     except (search.EvolutionSearchError, StrategyArtifactValidationError) as exc:
         raise _RetrainFinished("evaluation_rejected", str(exc)) from None
@@ -3632,7 +3636,17 @@ def _trigger_retrain_execution(run_id: str, params: dict) -> None:
         except _RetrainFinished as done:
             if template_run and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
                 return
-            _retrain_record(run_id, outcome=done.outcome, outcome_reason=done.reason)
+            fields = {}
+            if done.outcome == "evaluation_rejected" and _evolution_action(params) == "retrain":
+                # A crash may have left an unverified success on this active run.
+                # Retain unrelated writebacks and leave previous runs untouched.
+                active = rstore.get_run(run_id) or {}
+                stale = active.get("candidate_artifact_id")
+                if stale:
+                    fields.update(candidate_artifact_id=None, registry_writebacks=[
+                        row for row in active.get("registry_writebacks") or [] if row.get("registry_id") != stale
+                    ])
+            _retrain_record(run_id, outcome=done.outcome, outcome_reason=done.reason, **fields)
             _finish_run(
                 run_id, "completed",
                 f"{label} completed: outcome={done.outcome}, outcome_reason={done.reason}.",

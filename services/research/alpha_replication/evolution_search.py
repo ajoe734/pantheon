@@ -382,7 +382,7 @@ def build_child_artifact(
 
 def verify_retrain_candidate(
     entry: Mapping[str, Any], *, judged: Mapping[str, Any], registry_id: str, tenant_id: str,
-    verdict: Mapping[str, Any], child_context: Mapping[str, Any], persona_id: str,
+    verdict: Mapping[str, Any], child_context: Mapping[str, Any], persona_id: str, evaluation_digest: str,
 ) -> None:
     """Check the Registry envelope against the independently built, OOS-verified revision.
 
@@ -419,15 +419,17 @@ def verify_retrain_candidate(
     # Pool registration carries the actual Registry-verified producer proof.
     binding = proof.get("owner_verified_binding") if isinstance(proof, dict) else None
     if (
-        metadata.get("persona_id") != persona_id
+        judged["artifact_id"] != registry_id or metadata.get("persona_id") != persona_id
         or any(metadata.get(k) != v for k, v in child_context.items())
         or not isinstance(summary, dict) or summary.get("out_of_sample_gate") != verdict
         or summary.get("decision_id") != judged["lineage"]["source_run_ids"][0]
+        or summary.get("backtest_run_id") != verdict["backtest_run_id"]
         or entry.get("producer_run_id") != verdict["backtest_run_id"]
         or entry.get("replication_success") is not True
         or not isinstance(binding, dict) or binding.get("producer_verified") is not True
         or binding.get("artifact_checksum") != checksum
         or binding.get("backtest_run_id") != verdict["backtest_run_id"]
+        or binding.get("evaluation_digest") != evaluation_digest
     ):
         raise EvolutionSearchError("candidate_pool_proof_mismatch")
 

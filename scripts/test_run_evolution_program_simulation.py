@@ -142,12 +142,14 @@ def _assert_retrain_content(evaluated, registered):
     assert json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
-def _verify_readback(run, judged, entry):
+def _verify_readback(run, judged, entry, request):
     from services.research.alpha_replication.evolution_search import verify_retrain_candidate
+    from services.research.replication.gate import BacktestRunStore
 
     verify_retrain_candidate(
         entry, judged=judged, registry_id=run["candidate_artifact_id"], tenant_id=run["parameters"]["tenant_id"],
         verdict=run["out_of_sample_gate"], child_context={}, persona_id=run["persona_id"],
+        evaluation_digest=BacktestRunStore.evaluation_digest(request.backtest_evaluation),
     )
 
 
@@ -192,7 +194,7 @@ def test_non_pool_retrain_binds_the_gate_input_to_registry_readback(better_retra
     assert entry["checksum"] == strategy_artifact_checksum(registered)
     assert entry["checksum"] != identity["checksum"]
     _assert_retrain_content(judged, registered)
-    _verify_readback(run, judged, entry)
+    _verify_readback(run, judged, entry, request)
 
     assert entry["version"] == judged["version"] == result["candidate_artifact_version"] == "1.1.0"
     assert entry["strategy_id"] == judged["strategy_id"] == gate["family_id"] == parent["strategy_id"]
@@ -231,7 +233,7 @@ def test_retrain_content_rejects_mismatch_with_unchanged_ids(better_retrain, pat
     from services.registry.strategy_artifact import strategy_artifact_checksum
     from services.research.alpha_replication.evolution_search import EvolutionSearchError
 
-    report, judged, _, run, entries = better_retrain
+    report, judged, request, run, entries = better_retrain
     entry = copy.deepcopy(entries[report["research_execution"]["candidate_artifact_id"]])
     changed = entry["metadata"]["strategy_artifact"]
     _assert_retrain_content(judged, changed)
@@ -244,7 +246,7 @@ def test_retrain_content_rejects_mismatch_with_unchanged_ids(better_retrain, pat
     # Even a self-consistent envelope for another revision must fail the runtime check.
     entry.update(checksum=strategy_artifact_checksum(changed), version=changed["version"], lineage=changed["lineage"])
     with pytest.raises(EvolutionSearchError, match="candidate_registry_mismatch"):
-        _verify_readback(run, judged, entry)
+        _verify_readback(run, judged, entry, request)
 
 
 def test_run_evolution_program_simulation_candidate_created_end_to_end(better_retrain) -> None:

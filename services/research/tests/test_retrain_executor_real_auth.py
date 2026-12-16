@@ -694,6 +694,37 @@ def test_retrain_readback_checks_each_binding(world, registered_retrain, monkeyp
         assert [w["registry_id"] for w in recorded["registry_writebacks"]] == admissions == [child_id]
 
 
+def test_pool_readback_binds_single_id_case_and_owner_proof(world, registered_retrain):
+    """Controlled pool envelope. Real producer proof verification has separate owner readback tests."""
+    from services.research.alpha_replication.evolution_search import EvolutionSearchError, verify_retrain_candidate
+
+    run, _ = registered_retrain
+    child_id = run["candidate_artifact_id"]
+    entry = _registry_entry(world, child_id)[1]["entry"]
+    child = entry["metadata"]["strategy_artifact"]
+    decision = run["parameters"]["decision_id"]
+    backtest_id = f"bt-{decision}-{child_id}"[:120]
+    verdict = dict(run["out_of_sample_gate"], child_artifact_id=child_id, backtest_run_id=backtest_id)
+    context = {"case_file_id": "case-1", "case_file_digest": "digest-1", "addresses_lessons": {"lesson_ids": ["l1"]}}
+    entry["metadata"].update(persona_id=PERSONA_BETTER, **context)
+    binding = {"producer_verified": True, "backtest_run_id": backtest_id,
+               "artifact_checksum": entry["checksum"], "evaluation_digest": "test-evaluation"}
+    entry.update(producer_run_id=backtest_id, replication_success=True,
+                 evaluation_summary={"decision_id": decision, "out_of_sample_gate": verdict, "backtest_run_id": backtest_id},
+                 replication_proof={"owner_verified_binding": binding})
+    expected = dict(judged=child, registry_id=child_id, tenant_id=TENANT, verdict=verdict,
+                    child_context=context, persona_id=PERSONA_BETTER, evaluation_digest="test-evaluation")
+    verify_retrain_candidate(entry, **expected)
+    for field in ("evaluation_digest", "producer_verified", "artifact_checksum", "backtest_run_id"):
+        changed = copy.deepcopy(entry)
+        del changed["replication_proof"]["owner_verified_binding"][field]
+        with pytest.raises(EvolutionSearchError, match="candidate_pool_proof_mismatch"):
+            verify_retrain_candidate(changed, **expected)
+    entry["metadata"]["case_file_digest"] = "other-case"
+    with pytest.raises(EvolutionSearchError, match="candidate_pool_proof_mismatch"):
+        verify_retrain_candidate(entry, **expected)
+
+
 def test_evaluation_started_after_the_fixture_date_has_passed_reaches_the_same_outcome(world):
     assert world.training._trusted_now() == world.trusted_now
     assert datetime.now(timezone.utc).date() > world.trusted_now.date()
@@ -921,6 +952,24 @@ def test_startup_resumes_a_run_whose_child_was_registered_but_not_marked_termina
     assert len(resumed["registry_writebacks"]) == 1
     assert resumed["out_of_sample_gate"] == done["out_of_sample_gate"]
     _no_second_session_run_or_child(world, decision, PERSONA_BETTER, done, resumed)
+
+
+def test_startup_rechecks_recorded_success_against_oos_before_admission(world, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    done = _run(world, "artifact-retrain-better-v1", "dec-stale-success")
+    assert done["outcome"] == "candidate_created"
+    admissions = []
+    monkeypatch.setattr(world.research, "_admit_evolution_child", lambda _, cid: admissions.append(cid))
+    before = len(world.oos_judged)
+    done["out_of_sample_gate"]["child_artifact_id"] = done["candidate_artifact_id"]
+    _as_left_by_a_restart(world, done)
+    world.research.resume_retrain_runs()
+    resumed = _wait(TestClient(world.research.app), done["run_id"])
+    assert resumed["outcome"] == "evaluation_rejected"
+    assert resumed["outcome_reason"] == "candidate_oos_verdict_mismatch"
+    assert not resumed.get("candidate_artifact_id") and not resumed.get("registry_writebacks")
+    assert not admissions and len(world.oos_judged) == before
 
 
 def test_startup_fails_a_run_that_cannot_resume_naming_the_step(world, monkeypatch):
