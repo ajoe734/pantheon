@@ -4555,6 +4555,19 @@ def preview(val: object, limit: int = 80) -> str:
     return clip(repr(clip(val, limit)), limit + 20) if isinstance(val, str) else clip(repr(val), limit + 20)
 
 
+def no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {preview(k)}")
+        out[k] = v
+    return out
+
+
+def loads_strict(text: str) -> object:
+    return json.loads(text, parse_constant=reject_non_finite, object_pairs_hook=no_dups)
+
+
 def is_int(val: object, min_val: int = 0) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= min_val
 
@@ -4700,15 +4713,27 @@ if proc.returncode != 0:
               "reason": "kbar_preflight_execution_failed", "exit_code": proc.returncode,
               "detail": clip(f"KBar preflight execution failed (rc={proc.returncode}): {diag}", 512)})
     reason = f"kbar_1m_run_failed_rc_{proc.returncode}"
+    extra = {}
     if not out_dec_err and "\x00" not in raw and raw.strip():
-        try:
-            maybe = json.loads(raw.strip().splitlines()[-1], parse_constant=reject_non_finite)
-            if isinstance(maybe, dict) and str(maybe.get("status") or "").lower() == "failed" and isinstance(maybe.get("reason"), str) and maybe["reason"].strip():
-                reason = clip(maybe["reason"].strip(), 240)
-        except ValueError:
-            pass
-    emit({**base, "status": "failed", "reason": reason, "exit_code": proc.returncode,
-          "requests_made": 0, "detail": clip(f"KBar run execution failed (rc={proc.returncode}): {diag}", 512)})
+        lines = raw.strip().splitlines()
+        for cand in ((raw.strip(), lines[-1]) if len(lines) > 1 else (raw.strip(),)):
+            try:
+                maybe = loads_strict(cand)
+            except ValueError:
+                continue
+            if isinstance(maybe, dict):
+                if (
+                    maybe.get("connector_id") == cid
+                    and maybe.get("dataset") == dataset
+                    and str(maybe.get("status") or "").lower() == "failed"
+                ):
+                    if isinstance(maybe.get("reason"), str) and maybe["reason"].strip():
+                        reason = clip(maybe["reason"].strip(), 240)
+                    if is_int(maybe.get("requests_made"), 0):
+                        extra["requests_made"] = maybe["requests_made"]
+                break
+    emit({**base, **extra, "status": "failed", "reason": reason, "exit_code": proc.returncode,
+          "detail": clip(f"KBar run execution failed (rc={proc.returncode}): {diag}", 512)})
 
 why = ""
 parsed = None
@@ -4720,7 +4745,7 @@ elif not raw.strip():
     why = "empty stdout"
 else:
     try:
-        parsed = json.loads(raw.strip(), parse_constant=reject_non_finite)
+        parsed = loads_strict(raw.strip())
     except ValueError as exc:
         why = f"invalid JSON ({exc})"
 if not why and not isinstance(parsed, dict):
@@ -4811,7 +4836,7 @@ if why:
     detail = clip(f"{prefix} ({why})" if diag == why else f"{prefix} ({why}): {diag}", 512)
     if is_preflight:
         emit({**base, "status": "error", "error_code": "kbar_preflight_invalid_output", "reason": "kbar_preflight_invalid_output", "detail": detail})
-    emit({**base, "status": "failed", "reason": "kbar_1m_run_invalid_receipt", "requests_made": 0, "detail": detail})
+    emit({**base, "status": "failed", "reason": "kbar_1m_run_invalid_receipt", "detail": detail})
 
 if parsed.get("status") == ("error" if is_preflight else "failed"):
     fallback = "kbar_preflight_error" if is_preflight else "kbar_1m_run_failed"
@@ -4846,7 +4871,7 @@ run_finmind_kbar_1m_session() {
     _finmind_kbar_1m_guarded_exec run "${managed_dir}"
   )" || true
   if [[ -z "${out}" ]] || ! printf '%s' "${out}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict)' >/dev/null 2>&1; then
-    KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt","requests_made":0}'
+    KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
     return 0
   fi
   KBAR_1M_JSON="${out}"
