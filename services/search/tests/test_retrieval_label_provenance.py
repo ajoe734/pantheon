@@ -114,6 +114,21 @@ def test_wrong_scope_event_request_or_source_cannot_qualify(monkeypatch):
     }
 
 
+@pytest.mark.parametrize(("ids", "sources", "expected"), [
+    (["ko-long", ""], ["", "unrelated"], {}),
+    (["ko-long"], [None, "unrelated"], {}),
+    (["ko-long", "other"], ["evi-long", "ko-long"], {}),
+    (["", "ko-long"], ["unrelated", "evi-long"], {"q0": {"evi-long"}}),
+    (["ko-long"], ["ko-long"], {"q0": {"ko-long"}}),
+])
+def test_citation_requires_unambiguous_returned_source(monkeypatch, ids, sources, expected):
+    row = _row(0, **_meeting_request(0), returned_ids=ids, returned_source_event_ids=sources)
+    _install_meetings(monkeypatch, {0: {"ko-long"}})
+    labels, report = runner.recover_owner_labels([row], tenant_id="default", personas=["owner"])
+    assert labels == expected
+    assert report["totals"]["labelled"] == len(expected)
+
+
 @pytest.mark.parametrize("projected", [False, True])
 def test_conflicting_case_file_request_rejects_even_a_cited_returned_item(monkeypatch, projected):
     packet_id = "ooda-persona-" + "a" * 64

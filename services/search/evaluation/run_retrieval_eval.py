@@ -752,21 +752,27 @@ def load_recorded(
     return rows, labels
 
 
-def _build_returned_resolver(row: Mapping[str, Any]) -> tuple[set[str], dict[str, set[str]]]:
-    """Map actual returned_source_event_ids and returned_ids for one served request."""
-    returned_source_events = [str(s).strip() for s in (row.get("returned_source_event_ids") or []) if str(s or "").strip()]
-    returned_ids = [str(s).strip() for s in (row.get("returned_ids") or []) if str(s or "").strip()]
-    direct = set(returned_source_events)
-    id_to_source_events: dict[str, set[str]] = defaultdict(set)
-    if returned_ids and len(returned_ids) == len(returned_source_events):
-        for rid, rseid in zip(returned_ids, returned_source_events):
-            id_to_source_events[rid].add(rseid)
-    return direct, id_to_source_events
+def _build_returned_resolver(row: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Resolve source IDs and hit IDs together so conflicting aliases stay ambiguous."""
+    sources = row.get("returned_source_event_ids") or []
+    hits = row.get("returned_ids") or []
+    aligned = len(hits) == len(sources)
+    by_ref: dict[str, set[str]] = defaultdict(set)
+    for index, raw_source in enumerate(sources):
+        source = str(raw_source or "").strip()
+        if not source:
+            continue
+        by_ref[source].add(source)
+        # The logger writes both arrays in hit order. Never compact them separately.
+        if aligned:
+            hit = str(hits[index] or "").strip()
+            if hit:
+                by_ref[hit].add(source)
+    return by_ref
 
 
 def _resolve_candidate_refs_to_returned(
     candidate_refs: Sequence[str],
-    direct_source_events: set[str],
     id_to_source_events: Mapping[str, set[str]],
 ) -> tuple[set[str], bool]:
     """Match owner-cited/helped refs strictly against actual returned items of this request.
@@ -779,9 +785,6 @@ def _resolve_candidate_refs_to_returned(
     for raw in candidate_refs:
         ref = str(raw or "").strip()
         if not ref:
-            continue
-        if ref in direct_source_events:
-            matched.add(ref)
             continue
         mapped = id_to_source_events.get(ref)
         if mapped:
@@ -1613,8 +1616,8 @@ def recover_owner_labels(
             continue
 
         # 7. Actual returned results must exist on this served request.
-        direct_returned, id_to_returned = _build_returned_resolver(row)
-        if not direct_returned:
+        returned = _build_returned_resolver(row)
+        if not returned:
             _exclude("no_returned_results")
             continue
 
@@ -1643,12 +1646,8 @@ def recover_owner_labels(
             continue
 
         # 9. Intersect verified owner citation/helped refs strictly against THIS request's returned sources.
-        matched_citation, ambig_cit = _resolve_candidate_refs_to_returned(
-            citation_refs, direct_returned, id_to_returned
-        )
-        matched_helped, ambig_help = _resolve_candidate_refs_to_returned(
-            helped_refs, direct_returned, id_to_returned
-        )
+        matched_citation, ambig_cit = _resolve_candidate_refs_to_returned(citation_refs, returned)
+        matched_helped, ambig_help = _resolve_candidate_refs_to_returned(helped_refs, returned)
         if ambig_cit or ambig_help:
             _exclude("ambiguous_returned_source_mapping")
             continue
