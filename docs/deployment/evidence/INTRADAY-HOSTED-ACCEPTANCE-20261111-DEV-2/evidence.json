@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "c72622bf97366c0cb655781422e9118b52bbfac3",
+  "base_commit": "0ffd14f5601498a3a66a0c9d1856bd7998cc457a",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -109,6 +109,10 @@
     "1_same_official_line_available_at_le_checked_at": "check_readmitted_origin passes rec_official_available_at = ts(rec['official_available_at']) to check_quarantine_originals, which enforces rec_official_available_at <= checked_at on reconciliation_fail whenever detail.source_refs.official.line_sha256 == rec_official_sha (covering both Shape A and Shape B), while preserving equal-time official_available_at == checked_at, different-hash late official revisions, and reconciliation_official_row_conflict.",
     "2_initial_readmit_stored_at_le_reconciled_le_resolved": "check_readmitted_origin enforces q_at <= q_stored_at <= reconciled <= res_at on readmit_shape == 'initial' (matching readmit_after_refetch reading manifest status before clock/reconcile/resolve) while preserving q_at <= q_stored_at <= res_at <= reconciled on Shape B."
   },
+  "review_round_17_hardening": {
+    "1_check_live_multi_chain_persona_aggregation": "check_live pre-aggregates all chain-proven persona_id values by (tenant_id, binding_id) and (tenant_id, persona_capital_binding_id) across passed chains before evaluating _matches, preventing a PCB-only chain from masking a known conflicting persona_id on the same binding or PCB while preserving matching persona_id, PCB-only observations, pure PCB-only chains, and unrelated bindings/PCBs.",
+    "2_raw_envelope_normalization_stats_verification": "Added check_raw_norm_stats(header, norm) verifying optional raw envelope fields (kept_bars, dropped_malformed, dropped_outside_session) as exact ints matching FinMindTaiwanKBarAdapter().normalize_kbar_payload across all 5 raw-envelope normalization sites (check_store_origin, check_readmitted_raw, source_raws, verified_incoming_raws, and _prior_refetches), and tightened raw_row_count checks to require exact int type while preserving raw envelopes that omit optional stats."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -117,31 +121,35 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 89,
+      "total_collected": 91,
       "batches": [
-        "Slice 0:15: 15 passed in 5.38s (exit 0)",
-        "Slice 15:28: 13 passed in 12.88s (exit 0)",
-        "Slice 28:35: 7 passed in 12.45s (exit 0)",
-        "Slice 35:43: 8 passed in 16.66s (exit 0)",
-        "Slice 43:52: 9 passed in 37.91s (exit 0)",
-        "Slice 52:61: 9 passed in 96.41s (exit 0)",
-        "Slice 61:70: 9 passed in 62.37s (exit 0)",
-        "Slice 70:80: 10 passed in 62.87s (exit 0)",
-        "Slice 80:89: 9 passed in 298.34s (exit 0)"
+        "Slice 0:15: 15 passed in 5.26s (exit 0)",
+        "Slice 15:28: 13 passed in 12.68s (exit 0)",
+        "Slice 28:35: 7 passed in 11.21s (exit 0)",
+        "Slice 35:43: 8 passed in 15.98s (exit 0)",
+        "Slice 43:52: 9 passed in 35.09s (exit 0)",
+        "Slice 52:61: 9 passed in 87.29s (exit 0)",
+        "Slice 61:70: 9 passed in 58.19s (exit 0)",
+        "Slice 70:80: 10 passed in 55.99s (exit 0)",
+        "Slice 80:85: 5 passed in 197.29s (exit 0)",
+        "Slice 85:89: 4 passed in 87.59s (exit 0)",
+        "Slice 89:91: 2 passed in 62.64s (exit 0)"
       ],
-      "summary": "89 passed / 89 collected (0 failed, 0 skipped)"
+      "summary": "91 passed / 91 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 58.33s (exit 0)",
-        "Slice 116:232: 116 passed in 70.82s (exit 0)",
-        "Slice 232:348: 116 passed in 54.89s (exit 0)"
+        "Slice 0:116: 116 passed in 51.70s (exit 0)",
+        "Slice 116:232: 116 passed in 65.66s (exit 0)",
+        "Slice 232:348: 116 passed in 50.86s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round17_live_multi_chain_and_raw_stats": "exit 0, verdict=passed, both chain:c1 (PCB + release persona-A) and chain:c2 (PCB-only) passed for matching persona-A, PCB-only, and no-optional-persona live observations, pure PCB-only control, unrelated bind-9/pcb-Z chain, and cross-binding same-PCB persona-A; sessions=20, rejected=[] when incoming_raw_path omits optional stats or matches FinMindTaiwanKBarAdapter normalization stats (kept_bars=271, dropped_malformed=0, dropped_outside_session=0) on 2603/2026-11-12, 2330/2026-11-10 refetch, and 2330/2026-11-11 raw",
+      "negative_round17_live_conflicting_persona_and_raw_stats_mismatch": "exit 1, verdict=unproven, live_intraday.reason=live_observation_not_traceable when live observation asserts persona-B on pcb-A/bind-1 (or cross-binding bind-2/pcb-A) alongside PCB-only c2; exit 1, verdict=unproven, sessions=19, reason=raw_source_stats_mismatch when kept_bars=0, dropped_malformed=272/271, dropped_outside_session=272/1, kept_bars=None, or dropped_malformed=False on 2603 incoming_raw_path, 2330 D-day refetch, or 2330 T-day raw (while raw_row_count=0 retains raw_source_hash_mismatch)",
       "positive_round16_same_official_avail_boundaries_and_initial_stored_at": "exit 0, verdict=passed, sessions=20, rejected=[], chain:c1 passed on 2330/2026-11-10 for Shape A & Shape B baselines, equal-time official_available_at=09:00Z, different-hash late official revisions (09:45Z), reconciliation_official_row_conflict with same-hash row available_at=09:45Z, initial resolved_at=10:15Z with stored_at=09:00Z, and initial stored_at=10:00Z == reconciled_at",
       "negative_round16_late_same_official_avail_and_late_initial_stored_at": "exit 1, verdict=unproven, sessions=19 (2026-11-10 excluded), chain:c1 unproven: readmit_quarantine_binding_mismatch when same-hash reconciliation_fail has official_available_at=09:45Z (> checked_at=09:00Z, < reconciled_at=10:00Z) on both Shape A & Shape B (where reconcile_symbol_day write=False at 09:00Z yields pending_official/official_row_not_yet_available); readmit_time_order when initial manifest stored_at=10:10Z (> reconciled_at=10:00Z, < resolved_at=10:15Z)",
       "positive_round15_latest_prior_multigen_and_direct": "exit 0, verdict=passed, sessions=20, rejected=[] for 2317/2026-11-12 3-cycle chains (08:00Z shard -> 08:30Z/08:40Z gen1 -> 09:30Z/09:40Z gen2 -> 10:15Z re-quarantine across {reconciliation_fail, reconciliation_no_official_row, reconciliation_official_row_conflict} -> 10:30Z/11:00Z readmit) and direct first-time quarantine controls across all three outcomes",
