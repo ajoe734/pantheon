@@ -2,9 +2,9 @@
   "task": "ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216",
   "owner": "Claude2",
   "reviewer": "Antigravity2",
-  "base": "d6f09a3bcf64d7f384f67268f69e7c788af4f86b (origin/dev)",
+  "base": "1d99a3b647 (origin/dev at the merge; first delivery was based on d6f09a3bcf)",
   "tested_code_head": "17bdf449d5236a274a4abcf2341b6e18cc541899",
-  "note_on_head": "the evidence file is the only change after the tested head; no code changed after it",
+  "note_on_head": "after the tested head only this evidence file changed and origin/dev 1d99a3b647 was merged (no conflict; the merge touches none of the task files: git diff 17bdf449d5..HEAD for the task paths is this file only); no code of the task changed after it",
   "change": {
     "limit": "docker-compose.yml: DEV_MEM_LIMIT_ALPHA_REPLICATION_WORKER default 768m -> 1024m; no other service, flag or compose file; ALPHA_REPLICATION_CARD_ADMISSION_ENABLED stays 0",
     "reserve": "revalidation_worker._memory_refusal_now default increment: tds.EVALUATION_MEMORY_INCREMENT_BYTES (448 MiB) -> tds.SEARCH_COLD_BYTES (640 MiB); no second constant. All four checks of the worker (readiness, evaluation, template step after a card read, refused-read bookkeeping) go through memory_refusal and take this default. 90% rule, reason format market_evaluation_over_memory:<rss>+<increment>:<limit> and process replacement unchanged. EVALUATION_MEMORY_INCREMENT_BYTES and template search code unchanged.",
