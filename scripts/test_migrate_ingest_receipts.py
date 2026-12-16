@@ -29,6 +29,7 @@ from services.source_ingestion.scheduler import (  # noqa: E402
     JsonlIngestScheduleStore,
     SourceWatermark,
     compact_receipt_payload,
+    scan_journal,
 )
 
 DEPLOYED_SHA = "e7ec353d6"
@@ -145,7 +146,32 @@ def test_growth_over_5mb_per_hour_alarm(tmp_path, monkeypatch):
 
 # ---- retention in the store -----------------------------------------------------------------
 
-def test_retention_exact_set(tmp_path):
+@pytest.fixture
+def retention_clock(monkeypatch):
+    """Use the same UTC instant as _ts() for implicit store retention checks."""
+    from services.source_ingestion import scheduler
+
+    class ReceiptDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(scheduler, "datetime", ReceiptDateTime)
+
+
+def test_retention_keeps_unpinned_receipt_through_exactly_thirty_days(tmp_path):
+    path = tmp_path / "j.jsonl"
+    receipt = legacy_receipt(3, records=3, days_ago=0.1)
+    pinned = legacy_receipt(2, records=3, days_ago=0.1)
+    write_legacy_journal(path, [receipt, pinned], with_runs=False)
+    boundary = datetime.fromisoformat(receipt.created_at.replace("Z", "+00:00")) + timedelta(days=30)
+    pins = [pinned.ingest_run_id]
+    assert not scan_journal(path, retention_days=30, now=boundary, extra_pinned_run_ids=pins).drop_ids
+    later = scan_journal(path, retention_days=30, now=boundary + timedelta(seconds=1), extra_pinned_run_ids=pins)
+    assert later.drop_ids == {receipt.ingest_run_id}
+
+
+def test_retention_exact_set(tmp_path, retention_clock):
     path = tmp_path / "j.jsonl"
     receipts = []
     # distinct connectors so "newest run of its connector" pinning does not mask retention
@@ -164,7 +190,7 @@ def test_retention_exact_set(tmp_path):
             frontier_id="f1", connector_id="c-frontier", status="done", ingest_run_id="ingest-000004",
             created_at=_ts(40), updated_at=_ts(40)).to_dict()))
     # every connector's newest run is pinned, so make the old ones non-newest with a later run each
-    for conn in ("a", "b", "g"):
+    for conn in ("a", "b", "f", "g"):
         later = legacy_receipt(100 + ord(conn), records=3, days_ago=0.5, connector=conn)
         with path.open("ab") as handle:
             handle.write(_row("ingest_run", later.ingest_run_id, _run(later).to_dict()))
@@ -181,19 +207,27 @@ def test_retention_exact_set(tmp_path):
     assert len(JsonlIngestScheduleStore(path2, retention_days=0)._receipts) == 2
 
 
-def test_retention_runs_on_the_write_path_once_a_day(tmp_path, monkeypatch):
+def test_retention_runs_on_the_write_path_once_a_day(tmp_path, monkeypatch, retention_clock):
     from services.source_ingestion import scheduler as sch
 
+    elapsed = 0
+    monkeypatch.setattr(sch, "time", types.SimpleNamespace(monotonic=lambda: elapsed))
     path = tmp_path / "j.jsonl"
     write_legacy_journal(path, [legacy_receipt(1, records=3, days_ago=90, connector="a"),
-                                legacy_receipt(2, records=3, days_ago=1, connector="a")])
+                                legacy_receipt(2, records=3, days_ago=40, connector="a")])
     store = JsonlIngestScheduleStore(path, retention_days=30)
     assert "ingest-000001" not in store._receipts  # enforced at start
+    assert store.get_receipt("ingest-000002") is not None  # newest run is pinned despite its age
     store.upsert_receipt(legacy_receipt(3, records=3, days_ago=0.1, connector="a"))
-    store._last_retention_check -= 86500
+    elapsed = 86400
+    store.upsert_receipt(legacy_receipt(5, records=3, days_ago=80, connector="z"))
+    assert store.get_receipt("ingest-000005") is not None  # check runs only after a full day
+    elapsed += 1
     store.upsert_receipt(legacy_receipt(4, records=3, days_ago=80, connector="z"))  # no run row: not pinned
+    assert store.get_receipt("ingest-000005") is None
     assert store.get_receipt("ingest-000004") is None
     assert store.get_receipt("ingest-000003") is not None
+    assert store.get_receipt("ingest-000002") is not None
 
 
 # ---- migration script ----------------------------------------------------------------------
