@@ -96,9 +96,13 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
                    transaction_costs=dict(commission_rate=0.001425, equity_transaction_tax_rate=0.003,
                                           etf_transaction_tax_rate=0.001, applied_on_every_fill=True,
                                           citations=dict(broker_commission="statute")),
-                   checks=dict.fromkeys(GATE_CHECKS, True),
+                   checks=dict.fromkeys(GATE_CHECKS, True), family_total_trial_count=1,
+                   artifact_ref=f"vectorbt://backtest-runs/{backtest}",
                    history_check=dict(sufficient=True, calendar_days=900, trading_days=600))
     policy = dict(family_id="family", trial_count=1, mandate_max_drawdown=0.25)
+    deflation = GateConfig().compute_deflated_sharpe_threshold(policy["trial_count"])
+    details.update({key: deflation[key] for key in (
+        "base_sharpe_threshold", "sharpe_haircut", "deflated_sharpe_threshold")})
     details.update(policy, fill_convention=entry["evaluation_summary"]["fill_convention"])
     verdict = proof["owner_verified_binding"]["gate_verdict"]
     verdict.update(policy, verdict_digest=real_backtest_verdict_digest(details))
@@ -149,6 +153,11 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
         capital_pool_id=ids.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
         plan_id=plan_id, persona_capital_binding_id=ids.persona_capital_binding_id,
         metadata={"tenant_id": tenant, "persona_id": persona, "strategy_id": ids.strategy_id}).to_dict()
+    # The load proof runtime-manager stamps on a paper binding it admitted.
+    binding["metadata"]["authoritative_loader_attestation"] = publish_route._authority_report(
+        dict(plan_id=plan_id, target_stage="paper", current_stage="none", artifact_id=envelope_id,
+             artifact_version="1.1.0", strategy_id=ids.strategy_id, approval_decision_id=approval_id,
+             capital_pool_id=ids.capital_pool_id), persona, ids.persona_capital_binding_id)
     return deepcopy({
         "member.json": {"entry": entry},
         "origin.json": origin,
@@ -731,6 +740,15 @@ CONTRADICTIONS = [
       for v in ("sha256:", "sha256:other", "sha256:" + "0" * 63)],
     ("pool_publication", "mismatch_lineage", outer(lineage={"parent_registry_ids": ["wrong"]})),
     ("pool_publication", "mismatch_storage_ref", outer(storage_ref={"backend": "inline", "path": "$.other"})),
+    *[("oos_admission", "mismatch_" + key, lambda f, k=key, v=value: proof_of(f)["metadata"].update({k: v}))
+      for key, value in (("passed_all_required", False), ("optional_pass_rate", 0.0))],
+    *[("oos_admission", "mismatch_" + key, recorded(lambda d, k=key, v=value: d.update({k: v})))
+      for key, value in (("deflated_sharpe_threshold", 10.0), ("family_total_trial_count", 1000))],
+    ("oos_admission", "mismatch_status",
+     recorded(lambda d: d.update(screen_contribution={"status": "screen_dropped"}))),
+    *[("oos_admission", "backtest_run_ref_mismatch", recorded(lambda d, v=v: d.update(artifact_ref=v)))
+      for v in ("vectorbt://backtest-runs/bt-other",
+                dict(artifact_type="backtest_run", uri="backtest://bt-other", run_id="bt-other"))],
 ]
 
 
@@ -754,6 +772,14 @@ def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
         environments.append(env)
 
     monkeypatch.setattr(registration.OwnerEnvironment, "__init__", capture)
+    evaluation = registration._governed_passing_evaluation_for_artifact
+
+    def aligned(*args, **kwargs):
+        # The shared helper renames the recorded run but keeps the recorded native ref.
+        renamed = evaluation(*args, **kwargs)
+        return renamed | {"artifact_ref": "vectorbt://backtest-runs/" + renamed["backtest_run_id"]}
+
+    monkeypatch.setattr(registration, "_governed_passing_evaluation_for_artifact", aligned)
     registration.test_passing_template_attempt_registers_bundle_approves_baseline_and_records_replication_entry(
         tmp_path, monkeypatch)
     env, = environments
@@ -788,3 +814,34 @@ def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
     report = probe.evaluate(export(tmp_path / "other", {"member.json": changed}),
                             registration.TENANT, "persona-alpha")
     assert report["member"]["reason"] == "mismatch_lineage"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("target_stage", "live"), ("artifact_version", "9.0.0"), ("status", "failed"),
+    ("approval_decision_id", "other"), ("sponsor_persona_id", "other"), (None, None),
+])
+def test_published_binding_needs_its_own_load_attestation(world, tmp_path, field, value):
+    files, _ = publisher_files(world)
+    metadata = next(b for b in files["bindings.json"]["data"] if b["status"] == "active")["metadata"]
+    if field:
+        metadata["authoritative_loader_attestation"][field] = value
+    else:
+        del metadata["authoritative_loader_attestation"]
+    report = evaluate_world(tmp_path / "snapshot", files)
+    assert not report["passed"]
+    assert report["segments"]["paper_runtime"]["reason"] == "load_attestation_mismatch"
+    assert statuses(report)["pool_publication"] == "passed"
+
+
+def test_stage_outside_the_pool_member_contract_is_rejected(tmp_path):
+    report = run(tmp_path, template_chain(stage="suspended"))
+    assert not report["passed"]
+    assert report["segments"]["pool_publication"]["reason"] == "unreadable:ValidationError"
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+def test_contributing_screen_and_matching_gate_summary_pass(tmp_path, build):
+    files = build()
+    recorded(lambda d: d.update(screen_contribution={"status": "contributes"}))(files)
+    proof_of(files)["metadata"].update(passed_all_required=True, optional_pass_rate=1.0)
+    assert run(tmp_path, files)["passed"]

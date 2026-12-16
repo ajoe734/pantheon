@@ -31,7 +31,9 @@ from acceptance.persona_pool_refill_day import RUNNING_STATUS, _rows, _surface_p
 from services.control_plane.bff.persona_provisioning_coordinator import (
     TERMINAL_RUNTIME_BINDING_STATUSES, deterministic_provisioning_ids)
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
+from services.control_plane.persona.persona_strategy_pool import PoolMember
 from services.control_plane.persona.pool_policy import trial_publication
+from services.deployment.runtime_manager_dispatch_adapter import validate_authoritative_readback
 from services.governance.approval_authority import ApprovalEvidence, ApprovalInvalid
 from services.governance.paper_approval_scope import DEV_PAPER_ENVIRONMENT, ApprovalUsageContext
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
@@ -190,6 +192,12 @@ class Member:
         passed = [r["passed"] is True for r in results if r["criterion_id"] in optional]
         require(not passed or sum(passed) / len(passed) >= config.ADMISSION_THRESHOLD_OPTIONAL,
                 "optional_criteria_below_threshold")
+        # What the gate summarised about these results must be what the results say.
+        stated = proof.get("metadata") or {}
+        for key, value in (("passed_all_required", True),
+                           ("optional_pass_rate", sum(passed) / len(passed) if passed else 1.0)):
+            if key in stated:
+                match(stated, **{key: value})
         return next(r["details"] for r in results if r["criterion_id"] == "real_backtest_validation")
 
     def mechanism_check(self, proof):
@@ -225,6 +233,19 @@ class Member:
                 and number(history["trading_days"]) >= config.min_history_trading_days, "insufficient_history")
         trials = details["trial_count"]
         require(type(trials) is int and trials > 0, "invalid_trial_count")
+        deflation = config.compute_deflated_sharpe_threshold(trials)
+        # The gate judges against the family lifetime total, and records the threshold it derived from it.
+        match(details, family_total_trial_count=trials,
+              **{key: float(deflation[key]) for key in (
+                  "base_sharpe_threshold", "sharpe_haircut", "deflated_sharpe_threshold")})
+        # A screen that adds nothing is vetoed whatever the other checks say.
+        if "screen_contribution" in details:
+            match(details["screen_contribution"], status="contributes")
+        run = identifier(details["backtest_run_id"])
+        require(details["artifact_ref"] in (
+                    f"vectorbt://backtest-runs/{run}",
+                    dict(artifact_type="backtest_run", uri=f"backtest://{run}", run_id=run)),
+                "backtest_run_ref_mismatch")
         mandate = number(details["mandate_max_drawdown"])
         require(mandate <= config.max_oos_drawdown, "looser_than_gate_policy")
         sharpe, in_sample, hold = (number(details[key]) for key in (
@@ -237,8 +258,7 @@ class Member:
         expected = dict(
             sharpe_values_finite=True,
             oos_sharpe_positive_after_costs=sharpe > 0,
-            oos_sharpe_exceeds_deflated_threshold=(
-                sharpe > config.compute_deflated_sharpe_threshold(trials)["deflated_sharpe_threshold"]),
+            oos_sharpe_exceeds_deflated_threshold=sharpe > deflation["deflated_sharpe_threshold"],
             oos_sharpe_beats_buy_and_hold=sharpe > hold,
             oos_max_drawdown_within_mandate=abs(number(details["out_of_sample_max_drawdown"])) <= mandate,
             oos_minimum_round_trips_met=number(details["out_of_sample_round_trips"]) >= config.min_oos_round_trips,
@@ -272,6 +292,8 @@ class Member:
         live = [m for m in pool["members"] if m["artifact_ref"] == self.ref and m["stage"] != "removed"]
         require(len(live) == 1, "not_a_live_pool_member")
         member = live[0]
+        # The owner contract admits only trial, active and (excluded above) removed members.
+        PoolMember.model_validate(member)
         match(member, checksum=self.checksum, baseline_ref=identifier(self.entry["approval_decision_id"]))
         if member.get("demand_ref") is not None:
             match(member, demand_ref=self.meta.get("demand_ref"))
@@ -345,6 +367,17 @@ class Member:
                     "foreign_binding")
             require(stated.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
         require(not validate_binding(RuntimeBinding.from_dict(binding)), "invalid_runtime_binding")
+        # The load proof of the formal paper publication: same plan, artifact, approval, persona and binding.
+        require(validate_authoritative_readback(
+                    saga=dict(plan_id=published["deployment_plan_id"], capital_pool_id=ids.capital_pool_id,
+                              artifact_id=published["envelope_artifact_id"],
+                              artifact_version=published["envelope_version"], target_stage="paper",
+                              strategy_id=ids.strategy_id,
+                              approval_decision_id=published["approval_decision_id"]),
+                    binding=binding, expected_binding_id=identifier(binding["binding_id"]),
+                    expected_persona_capital_binding_id=ids.persona_capital_binding_id,
+                    expected_sponsor_persona_id=self.persona) is None,
+                "load_attestation_mismatch")
         return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
 
 

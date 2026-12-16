@@ -64,8 +64,8 @@
   "The checker does not rerun the backtest. The full evaluation is not an owner readback, so its protocol and benchmark prerequisites, and the figures themselves, rest on the registry owner's verification at registration (owner_verified_binding). Recorded transaction costs, fold counts and profit share are rechecked from the recorded details."
  ],
  "verification": {
-  "acceptance/test_discovery_paper_lineage.py": "220 passed",
-  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "388 passed",
+  "acceptance/test_discovery_paper_lineage.py": "243 passed",
+  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "411 passed",
   "scripts/ci_test_inventory.py check": "ok",
   "git diff --check": "clean"
  },
@@ -109,5 +109,15 @@
   "findings": "three false passes: approval scope (persona, proposal, capital pool) and decided_at unchecked; contradicted mechanism admitted and truncated evaluation_digest accepted; envelope outer lineage and storage_ref unchecked",
   "positive_fixtures": "each new contradiction is replayed on the template and card chains and on the chain built from the unedited Registry GET response",
   "regression": "the current test file run against the reopened checker: 37 failed, 183 passed; against the fixed checker: 220 passed"
+ },
+ "review_rework_8": {
+  "reopened_head": "a59f1b1ba308eac9486979fe36b6fb3e1696220e",
+  "findings": "three false passes: running binding load attestation (target_stage, artifact_version, status, approval decision, sponsor persona, or absent) unchecked; admission record (native backtest ref of another run, contradicted passed_all_required/optional_pass_rate, deflated threshold or family total trial count not those the gate derives, screen_dropped) unchecked; pool member stage outside the owner PoolMember contract (suspended)",
+  "reused_logic": "services.deployment.runtime_manager_dispatch_adapter.validate_authoritative_readback (saga rebuilt from the judged publication; paper deploy shape); PoolMember.model_validate; GateConfig.compute_deflated_sharpe_threshold",
+  "positive_fixtures": "synthetic bindings carry the publisher's loader attestation (publish route _authority_report); synthetic details carry the native backtest ref and deflation fields; test_unedited_registry_http_response_is_admitted aligns the shared helper's native run ref with its renamed run before the gate (unmodified GET kept)",
+  "regression": "the current test file run against the reopened checker: 22 failed, 221 passed; against the fixed checker: 243 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 411 passed; ci_test_inventory ok; git diff --check clean",
+  "residual_for_coordinator": "services/research/tests/test_candidate_registration.py:116 shared helper changes run_id without updating artifact_ref; outside this card's files, not changed",
+  "limit": "the admission checks require deflation fields and native ref the current gate always records; an older admission without them is reported missing (fail closed)"
  }
 }
