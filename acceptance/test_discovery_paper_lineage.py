@@ -8,22 +8,26 @@ from acceptance import discovery_paper_lineage as probe
 from acceptance.test_discovery_evolution import PERSONA, TENANT, export, pool_and_publication, registry
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
 from services.control_plane.bff.persona_provisioning_coordinator import deterministic_provisioning_ids
-from services.registry.alpha_template import build_alpha_template_registry_payload, load_library_templates
+from services.registry.alpha_template import (
+    alpha_template_definition_checksum, build_alpha_template_registry_payload, load_library_templates)
 from services.registry.portfolio_envelope import build_portfolio_envelope
 from services.registry.strategy_artifact import strategy_artifact_checksum
 from services.research.strategy_spec.conversion import build_card_strategy_artifact
 from services.research.template_demand_search import compile_template
+from services.runtime_manager.runtime_binding import RuntimeBinding
+from services.source_ingestion.connectors.base import SourceRecord
 
 DATASET = dict(dataset_id="governed-tw-bars", source_dataset_refs=["governed-tw-bars:v1"], symbols=["2330.TW"])
-PERSONA_POOL = deterministic_provisioning_ids(ProvisioningRecord(
+IDS = deterministic_provisioning_ids(ProvisioningRecord(
     tenant_id=TENANT, idempotency_key="pool-publish", request_hash="", normalized_name="",
-    persona_id=PERSONA, request_payload={})).capital_pool_id
+    persona_id=PERSONA, request_payload={}))
 
 
 def template_entry(template_id):
     template = next(t for t in load_library_templates() if t["template_id"] == template_id)
     registry_id, payload = build_alpha_template_registry_payload(template)
-    return dict(registry_id=registry_id, owner_tenant="__builtin__", metadata=deepcopy(payload.metadata))
+    return dict(registry_id=registry_id, owner_tenant="__builtin__", artifact_type=payload.artifact_type.value,
+                checksum=payload.checksum, metadata=deepcopy(payload.metadata))
 
 
 def compiled(template, demand="demand"):
@@ -32,27 +36,38 @@ def compiled(template, demand="demand"):
                             source_ref="registry:" + template["registry_id"], dataset=DATASET)
 
 
-def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1"):
+def source_record(source_id="src-1", tenant=TENANT):
+    return SourceRecord(source_id=source_id, connector_id="connector", source_type="paper", title="title",
+                        content_ref="ref", metadata={"tenant_id": tenant}).to_dict()
+
+
+def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
+          stage="active", member_weight=1.0, weight=1.0):
     """The six readbacks of one strategy, admitted, published and bound to the persona paper pool."""
-    entry = registry(artifact, backtest, demand_ref=demand, template_id=template_id)
-    entry["metadata"].update(execution_context="paper", demand_ref=demand, template_id=template_id)
+    admitted = dict(demand_ref=demand, template_id=template_id, family_id="family")
+    entry = registry(artifact, backtest, persona_id=PERSONA, **admitted)
+    entry["metadata"].update(admitted, execution_context="paper")
     ref = entry["registry_id"]
     member = dict(artifact_ref=ref, checksum=entry["checksum"], joined_at="2026-01-01T00:00:00Z",
-                  stage="active", baseline_ref="baseline", demand_ref=demand, risk_weight=1.0)
+                  stage=stage, baseline_ref="baseline", demand_ref=demand, risk_weight=member_weight)
     pool, published = pool_and_publication(member, 1)
-    published["members"][0]["version"] = entry["version"]
+    published["members"][0].update(version=entry["version"], risk_weight=weight)
     envelope = build_portfolio_envelope(
         artifact_id="env-1", strategy_id="persona-strategy", version="1.1.0", parent_envelope_id="env-0",
         pool_snapshot=dict(pool_version=1, pool_digest=published["pool_digest"]),
-        members=[dict(member_id=ref, artifact=deepcopy(artifact), risk_weight=1.0, virtual_only=False)])
-    binding = dict(runtime_id="rt-1", status="active", artifact_id="env-1", artifact_version="1.1.0",
-                   capital_pool_id=PERSONA_POOL, deployment_mode="paper", metadata={"tenant_id": TENANT})
+        members=[dict(member_id=ref, artifact=deepcopy(artifact), risk_weight=weight, virtual_only=False)])
+    binding = RuntimeBinding(
+        binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id="env-1", artifact_version="1.1.0",
+        capital_pool_id=IDS.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
+        plan_id=IDS.deployment_plan_id, persona_capital_binding_id=IDS.persona_capital_binding_id,
+        metadata={"tenant_id": TENANT, "persona_id": PERSONA}).to_dict()
     return deepcopy({
         "member.json": {"entry": entry},
         "origin.json": origin,
         "pool.json": pool,
         "history.json": {"data": dict(tenant_id=TENANT, persona_id=PERSONA, published={"1": published})},
         "envelope.json": {"entry": dict(registry_id="env-1", owner_tenant=TENANT, artifact_state="approved",
+                                        version="1.1.0",
                                         checksum=strategy_artifact_checksum(envelope),
                                         metadata=dict(strategy_artifact=envelope))},
         "bindings.json": {"data": [binding],
@@ -60,10 +75,10 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1"):
     })
 
 
-def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="bt-1"):
+def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="bt-1", **publication):
     template = template_entry(template_id)
     return chain(compiled(template, demand), {"entry": template}, template_id=template_id,
-                 demand=demand, backtest=backtest)
+                 demand=demand, backtest=backtest, **publication)
 
 
 def card_chain():
@@ -71,7 +86,7 @@ def card_chain():
     artifact = build_card_strategy_artifact(
         dict(rule, rule_fingerprint="rule-1"), strategy_id="card-strategy", dataset_binding=DATASET,
         source_ids=["src-1"])
-    return chain(artifact, {"source_record": {"source_id": "src-1"}}, template_id=artifact["artifact_id"])
+    return chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"])
 
 
 def run(tmp_path, files):
@@ -117,6 +132,14 @@ def test_oos_without_running_plus_running_without_origin_is_rejected(tmp_path):
     ("member.json/entry/evaluation_summary/round_trips", 0, "oos_admission"),
     ("member.json/entry/replication_proof/owner_verified_binding/artifact_checksum", "other", "oos_admission"),
     ("member.json/entry/version", "2.0.0", "pool_publication"),
+    ("member.json/entry/evaluation_summary/persona_id", "other", "oos_admission"),
+    ("member.json/entry/evaluation_summary/demand_ref", "other", "oos_admission"),
+    ("member.json/entry/evaluation_summary/template_id", "other", "oos_admission"),
+    ("member.json/entry/evaluation_summary/family_id", "other", "oos_admission"),
+    ("origin.json/entry/owner_tenant", None, "origin"),
+    ("origin.json/entry/checksum", "other", "origin"),
+    ("envelope.json/entry/version", "9.9.9", "pool_publication"),
+    ("pool.json/members/0/risk_weight", 0.5, "pool_publication"),
     ("pool.json/members/0/baseline_ref", "other", "pool_publication"),
     ("history.json/data/published/1/status", "dispatched", "pool_publication"),
     ("history.json/data/published/1/members/0/virtual_only", True, "pool_publication"),
@@ -128,6 +151,12 @@ def test_oos_without_running_plus_running_without_origin_is_rejected(tmp_path):
     ("bindings.json/data/0/deployment_mode", "live", "paper_runtime"),
     ("bindings.json/data/0/artifact_version", "1.0.0", "paper_runtime"),
     ("bindings.json/data/0/capital_pool_id", "another-persona-pool", "paper_runtime"),
+    ("bindings.json/data/0/persona_capital_binding_id", "another-persona-binding", "paper_runtime"),
+    ("bindings.json/data/0/execution_mode", "live", "paper_runtime"),
+    ("bindings.json/data/0/persona_id", "other", "paper_runtime"),
+    ("bindings.json/data/0/tenant_id", "foreign", "paper_runtime"),
+    ("bindings.json/data/0/metadata/persona_id", "other", "paper_runtime"),
+    ("bindings.json/data/0/metadata/sponsor_persona_id", "other", "paper_runtime"),
     ("bindings.json/data/0/metadata/tenant_id", "foreign", "paper_runtime"),
     ("bindings.json/meta/surfaces/runtime_binding_list/status", "degraded", "paper_runtime"),
 ])
@@ -152,7 +181,7 @@ def test_member_outside_scope_or_paper_fails_every_segment(tmp_path, key, value)
 
 def test_uncited_source_record_and_non_factor_rule(tmp_path):
     files = card_chain()
-    files["origin.json"] = {"source_record": {"source_id": "src-other"}}
+    files["origin.json"] = {"source_record": source_record("src-other")}
     assert run(tmp_path, files)["segments"]["origin"]["reason"] == "source_record_not_cited"
     files = template_chain()
     files["member.json"]["entry"]["metadata"]["strategy_artifact"]["strategy_logic"]["kind"] = "momentum"
@@ -166,3 +195,45 @@ def test_missing_readback_is_reported_per_segment(tmp_path):
     assert statuses(report) == dict(factor_rule="passed", origin="passed", oos_admission="passed",
                                     pool_publication="passed", paper_runtime="missing")
     assert report["segments"]["paper_runtime"]["reason"] == "missing_bindings.json"
+
+
+def test_foreign_tenant_source_record_is_rejected(tmp_path):
+    files = card_chain()
+    files["origin.json"] = {"source_record": source_record(tenant="foreign")}
+    assert run(tmp_path, files)["segments"]["origin"]["reason"] == "mismatch_tenant_id"
+
+
+def test_template_constants_resolve_from_the_template_not_the_member(tmp_path):
+    files = template_chain("qlib_alpha158:ROC5")
+    assert run(tmp_path, files)["passed"]
+    entry = files["origin.json"]["entry"]
+    template = entry["metadata"]["alpha_template"]
+    assert template["parameters"]["d"] == 5
+    template["parameters"]["d"] = 6
+    entry["checksum"] = alpha_template_definition_checksum(template)
+    assert run(tmp_path, files)["segments"]["origin"]["reason"] == "rule_differs_from_template"
+
+
+@pytest.mark.parametrize("key,value", [("risk_weight", 0), ("risk_weight", 0.5), ("version", "9.9.9")])
+def test_rechecksummed_envelope_member_must_match_the_publication(tmp_path, key, value):
+    files = template_chain()
+    entry = files["envelope.json"]["entry"]
+    envelope = entry["metadata"]["strategy_artifact"]
+    envelope["strategy_logic"]["members"][0][key] = value
+    entry["checksum"] = strategy_artifact_checksum(envelope)
+    assert statuses(run(tmp_path, files))["pool_publication"] == "missing"
+
+
+def test_trial_capped_weight_passes_and_cannot_exceed_the_member_weight(tmp_path):
+    assert run(tmp_path, template_chain(stage="trial", member_weight=0.5, weight=0.1))["passed"]
+    raised = run(tmp_path, template_chain(stage="trial", member_weight=0.1, weight=0.5))
+    assert raised["segments"]["pool_publication"]["reason"] == "publication_weight"
+
+
+def test_retired_binding_is_ignored_but_two_live_bindings_are_not(tmp_path):
+    files = template_chain()
+    rows = files["bindings.json"]["data"]
+    rows.append(dict(rows[0], binding_id="binding-0", status="retired"))
+    assert run(tmp_path, files)["passed"]
+    rows[1]["status"] = "paused"
+    assert run(tmp_path, files)["segments"]["paper_runtime"]["reason"] == "ambiguous_running_binding"

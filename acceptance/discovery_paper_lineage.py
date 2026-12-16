@@ -26,9 +26,13 @@ from pathlib import Path
 
 from acceptance.discovery_evolution import Pending, baseline, identifier, match, publication, read, require
 from acceptance.persona_pool_refill_day import RUNNING_STATUS, _rows, _surface_problem
-from services.control_plane.bff.persona_provisioning_coordinator import deterministic_provisioning_ids
+from services.control_plane.bff.persona_provisioning_coordinator import (
+    TERMINAL_RUNTIME_BINDING_STATUSES, deterministic_provisioning_ids)
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
+from services.control_plane.persona.pool_policy import trial_publication
+from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.models import BUILTIN_TENANT
+from services.registry.portfolio_envelope import is_portfolio
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
 
 SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
@@ -73,20 +77,23 @@ class Member:
             record = body["source_record"]
             ref = "source:" + identifier(record["source_id"])
             require(ref in cited, "source_record_not_cited")
-            if record.get("tenant_id") is not None:
-                match(record, tenant_id=self.tenant)
+            # SourceRecord carries its tenant in metadata, not at the top level.
+            match(record["metadata"], tenant_id=self.tenant)
             # Card registration names the compiled artifact itself as its template.
             require(template_id == self.artifact["artifact_id"], "card_registration_mismatch")
             return dict(kind="source_record", ref=ref)
         template_entry = body["entry"]
         ref = "registry:" + identifier(template_entry["registry_id"])
         require(ref in cited, "template_not_cited")
-        require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT, None), "foreign_template")
-        template = template_entry["metadata"]["alpha_template"]
+        require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT), "foreign_template")
+        template = validate_alpha_template(template_entry["metadata"]["alpha_template"])
         match(template, template_id=template_id)
+        match(template_entry, artifact_type="alpha_template", checksum=alpha_template_definition_checksum(template))
+        require(template["scope"] == "time_series" and template["status"] not in ("retired", "rejected"),
+                "template_ineligible")
         params = self.artifact["parameters"]
         logic = self.artifact["strategy_logic"]
-        require(resolved(logic["signal"], params) == resolved(template["expression"], params),
+        require(resolved(logic["signal"], params) == resolved(template["expression"], template["parameters"]),
                 "rule_differs_from_template")
         require(all(item in logic["inputs"] for item in template["inputs"]), "rule_inputs_differ_from_template")
         require(demand in self.artifact["lineage"]["source_run_ids"], "unbound_discovery_demand")
@@ -94,6 +101,8 @@ class Member:
 
     def oos_admission(self):
         proof = baseline(self.entry, self.tenant, self.persona, self.ref, self.checksum)
+        match(self.entry["evaluation_summary"], persona_id=self.persona,
+              **{key: identifier(self.meta[key]) for key in ("demand_ref", "template_id", "family_id")})
         return dict(backtest_run_id=proof["backtest_run_id"], oos_sharpe=proof["oos_sharpe"],
                     approval_decision_id=identifier(self.entry["approval_decision_id"]))
 
@@ -114,18 +123,23 @@ class Member:
         pin = next(p for p in published["members"] if p["artifact_ref"] == self.ref)
         match(pin, version=self.entry["version"], virtual_only=False)
         require(pin["risk_weight"] > 0, "no_paper_risk_weight")
+        # Active members publish their own weight; a trial may be capped below it, never raised.
+        require(trial_publication(member, pin["risk_weight"])[0] == pin["risk_weight"], "publication_weight")
 
         envelope_entry = read(self.root, "envelope.json")["entry"]
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
-              artifact_state="approved")
+              version=published["envelope_version"], artifact_state="approved")
         envelope = envelope_entry["metadata"]["strategy_artifact"]
+        validate_strategy_artifact(envelope)
+        require(is_portfolio(envelope), "not_a_portfolio_envelope")
         match(envelope, artifact_id=published["envelope_artifact_id"], version=published["envelope_version"])
         match(envelope_entry, checksum=strategy_artifact_checksum(envelope))
         match(envelope["parameters"], pool_version=pool["pool_version"], pool_digest=published["pool_digest"])
         pinned = [m for m in envelope["strategy_logic"]["members"] if m["member_id"] == self.ref]
         require(len(pinned) == 1, "member_not_in_envelope")
-        match(pinned[0], checksum=self.checksum, virtual_only=False)
-        require(strategy_artifact_checksum(pinned[0]["artifact"]) == self.checksum, "envelope_artifact_differs")
+        # Envelope validation already ties checksum and version to the embedded artifact.
+        match(pinned[0], checksum=self.checksum, version=self.entry["version"], virtual_only=False,
+              risk_weight=pin["risk_weight"])
         return dict(pool_version=pool["pool_version"], stage=member["stage"],
                     envelope_artifact_id=published["envelope_artifact_id"],
                     envelope_version=published["envelope_version"])
@@ -140,14 +154,19 @@ class Member:
             tenant_id=self.tenant, idempotency_key="pool-publish", request_hash="",
             normalized_name="", persona_id=self.persona, request_payload={}))
         live = [r for r in rows if r.get("capital_pool_id") == ids.capital_pool_id
-                and r.get("status") == RUNNING_STATUS]
+                and r.get("status") not in TERMINAL_RUNTIME_BINDING_STATUSES]
         require(live, "published_but_not_running")
         require(len(live) == 1, "ambiguous_running_binding")
-        match(live[0], artifact_id=published["envelope_artifact_id"],
-              artifact_version=published["envelope_version"], deployment_mode="paper")
-        tenant = (live[0].get("metadata") or {}).get("tenant_id")
-        require(tenant in (None, self.tenant), "foreign_binding")
-        return dict(runtime_id=identifier(live[0]["runtime_id"]), capital_pool_id=ids.capital_pool_id)
+        binding = live[0]
+        match(binding, status=RUNNING_STATUS, artifact_id=published["envelope_artifact_id"],
+              artifact_version=published["envelope_version"], deployment_mode="paper",
+              persona_capital_binding_id=ids.persona_capital_binding_id)
+        require(binding.get("execution_mode") in (None, "paper"), "not_paper_execution")
+        for stated in (binding, binding.get("metadata") or {}):
+            require(stated.get("tenant_id") in (None, self.tenant), "foreign_binding")
+            require(all(stated.get(key) in (None, self.persona) for key in ("persona_id", "sponsor_persona_id")),
+                    "foreign_binding")
+        return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
 
 
 def _segment(judge):

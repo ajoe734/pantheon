@@ -14,7 +14,10 @@
    "services.evolution.approved_baselines.resolve_member_baseline (approved entry, passed real_backtest_validation, owner-verified OOS binding, round trips > 0, next-open fill)",
    "acceptance.persona_pool_refill_day: RUNNING_STATUS, binding list surface check",
    "services.control_plane.bff.persona_provisioning_coordinator.deterministic_provisioning_ids (the persona paper capital pool the binding must carry)",
-   "services.registry.strategy_artifact (validate and checksum), services.registry.models.BUILTIN_TENANT"
+   "services.registry.strategy_artifact (validate and checksum), services.registry.models.BUILTIN_TENANT",
+   "services.registry.alpha_template (validate_alpha_template, alpha_template_definition_checksum)",
+   "services.control_plane.persona.pool_policy.trial_publication; services.registry.portfolio_envelope.is_portfolio",
+   "TERMINAL_RUNTIME_BINDING_STATUSES; test positives are built with SourceRecord.to_dict and RuntimeBinding.to_dict"
   ]
  },
  "run_how": {
@@ -34,16 +37,16 @@
  },
  "segments_checked_on_one_member": {
   "factor_rule": "member artifact kind factor_rule_v1 and a valid StrategyArtifact; registry entry checksum equals the recomputed artifact checksum",
-  "origin": "the cited alpha template (same template_id, signal equal by value after constants resolve, inputs present, discovery demand in lineage, built-in or same tenant) or the cited source record (source_id cited, same tenant when stated, card registration names the artifact as its template)",
-  "oos_admission": "same tenant, persona, approved entry, passed real backtest gate with out-of-sample metrics and round trips > 0",
-  "pool_publication": "live pool member with the entry checksum and baseline_ref equal to the entry approval decision; published pool digest and version; pin version equals the entry version, paper risk weight > 0 and not virtual_only; the approved envelope pins that exact member artifact",
-  "paper_runtime": "exactly one active runtime binding on the persona paper capital pool, deployment_mode paper, running the published envelope artifact and version; binding list surface ok"
+  "origin": "the cited alpha template (same tenant or __builtin__, validated definition, registry checksum equals the definition checksum, time_series and not retired or rejected; template signal resolved with template parameters equals the member signal resolved with member parameters; inputs present; discovery demand in lineage) or the cited source record (source_id cited, metadata.tenant_id equals the tenant, card registration names the artifact as its template)",
+  "oos_admission": "same tenant, persona, approved entry, passed real backtest gate with out-of-sample metrics and round trips > 0; evaluation_summary persona_id, demand_ref, template_id and family_id equal the member scope and metadata",
+  "pool_publication": "live pool member with the entry checksum and baseline_ref equal to the entry approval decision; published pool digest and version; pin version equals the entry version, weight > 0, not virtual_only, equal to the member weight (a trial may be capped below it); approved envelope entry at the published version, a valid portfolio envelope whose member carries the same checksum, version and weight",
+  "paper_runtime": "exactly one non-terminal runtime binding on the persona paper capital pool, status active, expected persona_capital_binding_id, deployment_mode and any stated execution_mode paper, any stated tenant, persona or sponsor persona matching, published envelope artifact and version; binding list surface ok"
  },
  "reproduction": {
   "test": "test_oos_without_running_plus_running_without_origin_is_rejected",
   "case": "strategy A has origin and out-of-sample proof but is not in the running envelope; strategy B is the running one but cites another origin. Neither the A-proof with B-runtime nor the B-runtime with A-origin passes; each rejects the whole chain with the segment that does not belong to the member."
  },
- "rejected_cases": "22 single-field mismatches (foreign or altered template, uncited source, not approved, gate not passed, missing or zero out-of-sample sample, foreign checksum, different version, wrong baseline, dispatched not published, virtual-only, envelope without the member, no binding, paused, non-paper, other version, other persona pool, foreign tenant, degraded read surface), a member outside tenant or persona or paper context, a non-factor rule, and a missing readback.",
+ "rejected_cases": "single-field mismatches in every segment, envelope member weight or version changed with the envelope re-checksummed, template constant changed with the template re-checksummed, foreign tenant SourceRecord, trial weight raised above the member weight, two live bindings, a member outside tenant or persona or paper context, a non-factor rule, and a missing readback.",
  "browser_comparison_identifiers": "non-sensitive, printed by the segments that passed: artifact_ref and version, origin ref (registry:<id> or source:<id>) and template_id, backtest_run_id, approval_decision_id, pool_version, envelope_artifact_id and envelope_version, runtime_id, capital_pool_id. Compare them with the pages the original card inspects.",
  "decisions_for_reviewer": [
   "A trial member with no risk weight is published virtual_only. It is observed on paper but sends no paper orders, so it is reported as not running; the original card needs a running strategy.",
@@ -54,11 +57,15 @@
   "A hosted real browser check and a real discovery strategy running in paper stay with the original card."
  ],
  "verification": {
-  "acceptance/test_discovery_paper_lineage.py": "30 passed",
-  "with test_discovery_evolution.py and test_persona_pool_refill_day.py": "159 passed",
-  "mutation_check": "removing each of: citation check, live member check, pin version/virtual-only check, running binding check, paper mode check turns at least one test red",
+  "acceptance/test_discovery_paper_lineage.py": "51 passed",
+  "with test_discovery_evolution.py and test_persona_pool_refill_day.py": "180 passed",
   "scripts/ci_test_inventory.py check": "ok",
   "git diff --check": "clean"
  },
- "reconnect": "Run the command against files collected for the original card's persona; paste the one-line report and the identifiers into DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110 next to the browser observation."
+ "reconnect": "Run the command against files collected for the original card's persona; paste the one-line report and the identifiers into DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110 next to the browser observation.",
+ "review_rework": {
+  "reopened_head": "c64741304e8ba5df0005ab74dc9b27e3bef589fe",
+  "findings": "four false passes: source tenant and template definition/parameters; admission summary identity; envelope version and member weight/version; binding identity and execution mode",
+  "regression": "the current test file run against the reopened checker: 20 failed, 31 passed; against the fixed checker: 51 passed"
+ }
 }
