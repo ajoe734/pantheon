@@ -35,6 +35,7 @@ from services.registry.models import BUILTIN_TENANT
 from services.registry.portfolio_envelope import is_portfolio
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
+from services.runtime_manager.runtime_binding import RuntimeBinding, validate_binding
 
 SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
 
@@ -109,6 +110,11 @@ class Member:
         proof = baseline(self.entry, self.tenant, self.persona, self.ref, self.checksum)
         # The registry gate derives these from one evaluation; the shared resolver does not recheck them.
         recorded = self.entry["replication_proof"]
+        # A template run's gate names the artifact and the demand. Card registration (the artifact
+        # is its own template) runs the gate on the card's StrategySpec, which names neither.
+        if self.meta["template_id"] != self.ref:
+            match(recorded, candidate_id=self.ref)
+            match(recorded["metadata"], source_task_id=self.meta["demand_ref"])
         verdict = recorded["owner_verified_binding"]["gate_verdict"]
         details = next(r["details"] for r in recorded["replication_results"]
                        if r["criterion_id"] == "real_backtest_validation")
@@ -145,7 +151,8 @@ class Member:
         envelope_entry = read(self.root, "envelope.json")["entry"]
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
               version=published["envelope_version"], artifact_state="approved",
-              strategy_id=self.ids.strategy_id, artifact_type="execution_bundle")
+              strategy_id=self.ids.strategy_id, artifact_type="execution_bundle",
+              approval_decision_id=identifier(published["approval_decision_id"]))
         previous = published["previous"]
         previous_id = identifier(previous["artifact_id"])
         # The publication scope the coordinator stamps on the registry entry.
@@ -186,12 +193,16 @@ class Member:
         binding = live[0]
         match(binding, status=RUNNING_STATUS, artifact_id=published["envelope_artifact_id"],
               artifact_version=published["envelope_version"], deployment_mode="paper",
-              persona_capital_binding_id=ids.persona_capital_binding_id)
+              persona_capital_binding_id=ids.persona_capital_binding_id,
+              plan_id=identifier(published["deployment_plan_id"]))
+        match(binding["metadata"], strategy_id=ids.strategy_id)
         require(binding.get("execution_mode") in (None, "paper"), "not_paper_execution")
         for stated in (binding, binding.get("metadata") or {}):
             require(stated.get("tenant_id") in (None, self.tenant), "foreign_binding")
             require(all(stated.get(key) in (None, self.persona) for key in ("persona_id", "sponsor_persona_id")),
                     "foreign_binding")
+            require(stated.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
+        require(not validate_binding(RuntimeBinding.from_dict(binding)), "invalid_runtime_binding")
         return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
 
 

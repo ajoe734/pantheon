@@ -62,7 +62,10 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
                   stage=stage, baseline_ref="baseline", demand_ref=demand, risk_weight=member_weight)
     pool, published = pool_and_publication(member, 1)
     published["members"][0].update(version=entry["version"], risk_weight=weight)
-    published.update(envelope_artifact_id=ENVELOPE_ID, previous=dict(artifact_id="env-0", version="1.0.0"))
+    # The publisher's own plan and approval for this pool version, not the bootstrap ones.
+    plan_id, approval_id = (f"{kind}-persona-pool-{IDS.token}-v1" for kind in ("plan", "apv"))
+    published.update(deployment_plan_id=plan_id, approval_decision_id=approval_id,
+                     envelope_artifact_id=ENVELOPE_ID, previous=dict(artifact_id="env-0", version="1.0.0"))
     envelope = build_portfolio_envelope(
         artifact_id=ENVELOPE_ID, strategy_id=IDS.strategy_id, version="1.1.0", parent_envelope_id="env-0",
         pool_snapshot=dict(pool_version=1, pool_digest=published["pool_digest"]),
@@ -70,8 +73,8 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     binding = RuntimeBinding(
         binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id=ENVELOPE_ID, artifact_version="1.1.0",
         capital_pool_id=IDS.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
-        plan_id=IDS.deployment_plan_id, persona_capital_binding_id=IDS.persona_capital_binding_id,
-        metadata={"tenant_id": TENANT, "persona_id": PERSONA}).to_dict()
+        plan_id=plan_id, persona_capital_binding_id=IDS.persona_capital_binding_id,
+        metadata={"tenant_id": TENANT, "persona_id": PERSONA, "strategy_id": IDS.strategy_id}).to_dict()
     return deepcopy({
         "member.json": {"entry": entry},
         "origin.json": origin,
@@ -79,7 +82,7 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
         "history.json": {"data": dict(tenant_id=TENANT, persona_id=PERSONA, published={"1": published})},
         "envelope.json": {"entry": dict(
             registry_id=ENVELOPE_ID, owner_tenant=TENANT, artifact_state="approved", version="1.1.0",
-            strategy_id=IDS.strategy_id, artifact_type="execution_bundle",
+            strategy_id=IDS.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
             checksum=strategy_artifact_checksum(envelope),
             metadata=dict(
                 strategy_artifact=envelope, tenant_id=TENANT, persona_id=PERSONA, execution_context="paper",
@@ -94,8 +97,12 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
 
 def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="bt-1", **publication):
     template = template_entry(template_id)
-    return chain(compiled(template, demand), {"entry": template}, template_id=template_id,
-                 demand=demand, backtest=backtest, **publication)
+    files = chain(compiled(template, demand), {"entry": template}, template_id=template_id,
+                  demand=demand, backtest=backtest, **publication)
+    entry = files["member.json"]["entry"]
+    # What the template gate records about the run it judged.
+    entry["replication_proof"].update(candidate_id=entry["registry_id"], metadata={"source_task_id": demand})
+    return files
 
 
 def card_chain():
@@ -149,6 +156,15 @@ def test_oos_without_running_plus_running_without_origin_is_rejected(tmp_path):
     ("member.json/entry/evaluation_summary/round_trips", 0, "oos_admission"),
     ("member.json/entry/replication_proof/owner_verified_binding/artifact_checksum", "other", "oos_admission"),
     ("member.json/entry/version", "2.0.0", "pool_publication"),
+    ("member.json/entry/replication_proof/candidate_id", "other", "oos_admission"),
+    ("member.json/entry/replication_proof/metadata/source_task_id", "other", "oos_admission"),
+    ("envelope.json/entry/approval_decision_id", "other", "pool_publication"),
+    ("bindings.json/data/0/plan_id", "another-plan", "paper_runtime"),
+    ("bindings.json/data/0/plan_id", "", "paper_runtime"),
+    ("bindings.json/data/0/binding_id", "", "paper_runtime"),
+    ("bindings.json/data/0/effective_at", "", "paper_runtime"),
+    ("bindings.json/data/0/strategy_id", "other", "paper_runtime"),
+    ("bindings.json/data/0/metadata/strategy_id", "other", "paper_runtime"),
     ("member.json/entry/evaluation_summary/persona_id", "other", "oos_admission"),
     ("member.json/entry/evaluation_summary/demand_ref", "other", "oos_admission"),
     ("member.json/entry/evaluation_summary/template_id", "other", "oos_admission"),
@@ -311,9 +327,10 @@ def test_contradictory_admission_record_is_rejected(tmp_path, target, key, value
     assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
 
 
-def test_real_publisher_output_passes_publication_and_runtime(world, tmp_path):
+def test_real_publisher_output_passes_every_segment(world, tmp_path):
     """The envelope, history and binding written by the production publisher and coordinator."""
-    member = template_chain()["member.json"]["entry"]
+    source = template_chain()
+    member = source["member.json"]["entry"]
     meta = member["metadata"]
     member["owner_tenant"] = meta["tenant_id"] = publish_route.TENANT
     meta["persona_id"] = member["evaluation_summary"]["persona_id"] = publish_route.PERSONA
@@ -326,15 +343,20 @@ def test_real_publisher_output_passes_publication_and_runtime(world, tmp_path):
     world.append([pooled], 0)
     world.publisher.publish(tenant_id=publish_route.TENANT, persona_id=publish_route.PERSONA, requested_by="test")
     history = world.publisher.history(publish_route.TENANT, publish_route.PERSONA)
-    envelope_id = history["published"]["1"]["envelope_artifact_id"]
+    published = history["published"]["1"]
+    envelope_id = published["envelope_artifact_id"]
+    bindings = list(world.runtime.bindings.values())
+    for binding in bindings:
+        # The fake runtime owner omits the activation time a real RuntimeBinding always carries.
+        binding["effective_at"] = published["published_at"]
     files = {
         "member.json": {"entry": member},
+        "origin.json": source["origin.json"],
         "pool.json": world.pool.current(publish_route.PERSONA, publish_route.TENANT),
         "history.json": {"data": history},
         "envelope.json": world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{envelope_id}")],
-        "bindings.json": {"data": list(world.runtime.bindings.values()),
+        "bindings.json": {"data": bindings,
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     }
     report = probe.evaluate(export(tmp_path / "snapshot", files), publish_route.TENANT, publish_route.PERSONA)
-    for name in ("pool_publication", "paper_runtime"):
-        assert report["segments"][name]["status"] == "passed", report["segments"][name]
+    assert report["passed"], report["segments"]
