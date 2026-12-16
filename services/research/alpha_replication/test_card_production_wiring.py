@@ -195,11 +195,42 @@ def test_matcher_runs_the_existing_scorer_on_the_one_spec(tmp_path, monkeypatch)
     assert build_matcher(_env(tmp_path), catalog_factory=_catalog())(ENTRY, DEMAND) is True
     persona, demand, kw = calls[0]
     # no policy referenced: scored with the daily cycle's empty constraint ({}), the inline snapshot wins
-    assert demand is DEMAND and kw["capability_snapshot"] == {"k": 1} and kw["route_policy"] == {}
+    assert demand == {**DEMAND, "missing_datasets": []} and kw["capability_snapshot"] == {"k": 1} and kw["route_policy"] == {}
     spec = kw["strategy_specs"][0]
     assert spec["strategy_spec_registry_id"] == "reg-1" and spec["lifecycle_state"] == "candidate"
     _matcher_world(monkeypatch, {"persona_id": "p1"}, lambda *a, **k: {"matches": []})
     assert build_matcher(_env(tmp_path), catalog_factory=_catalog())(ENTRY, DEMAND) is False
+
+
+@pytest.mark.parametrize("required,fits", [([], True), (["tw_monthly_revenue"], False)])
+def test_matcher_keeps_data_needs_out_of_the_candidate_filter(tmp_path, monkeypatch, required, fits):
+    """Real scorer: a research-only data need excludes nothing; a required dataset gap still filters."""
+    from services.persona.test_persona_demand_discovery import _registry_view
+
+    entry = _registry_view("s1", "reg-1", "momentum", deps=("ohlcv",))["entry"]
+    persona = {**TRADING_PERSONA, "route_policy_id": None, "lifecycle_state": "active",
+               "required_data_sources": required}
+    _matcher_world(monkeypatch, persona, None)
+    match = build_matcher(_env(tmp_path), catalog_factory=_catalog())
+    missing = required + ["tw_tdcc_holders"]
+    demand = {**DEMAND, "missing_datasets": missing, "evidence_ref": "ooda://p#data_need=tw_tdcc_holders"}
+    assert match(entry, {**DEMAND, "missing_datasets": required}) is fits
+    assert match(entry, demand) is fits
+    assert demand["missing_datasets"] == missing  # the research demand itself is untouched
+
+
+def test_matcher_keeps_the_required_gap_an_older_demand_was_opened_with(tmp_path, monkeypatch):
+    """The persona's requirement was later cleared; the open demand still lacks that dataset and still filters."""
+    from services.persona.test_persona_demand_discovery import _registry_view
+
+    entry = _registry_view("s1", "reg-1", "momentum", deps=("ohlcv",))["entry"]
+    persona = {**TRADING_PERSONA, "route_policy_id": None, "lifecycle_state": "active", "required_data_sources": []}
+    _matcher_world(monkeypatch, persona, None)
+    match = build_matcher(_env(tmp_path), catalog_factory=_catalog())
+    assert match(entry, {**DEMAND, "missing_datasets": ["tw_monthly_revenue"]}) is False
+    # only what the compiler recorded as its own addition is dropped
+    assert match(entry, {**DEMAND, "missing_datasets": ["tw_monthly_revenue", "x"],
+                         "evidence_ref": "ooda://p#data_need=x"}) is False
 
 
 def test_matcher_resolves_a_referenced_route_policy_and_snapshot_from_their_owners(tmp_path, monkeypatch):

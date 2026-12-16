@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from itertools import permutations
 import json
 import subprocess
 import sys
@@ -254,16 +255,22 @@ def test_duplicate_top_level_json_key_refuses_entire_batch_without_opening_backe
 
 def test_cli_duplicate_json_key_exits_2_without_opening_backend_or_metrics(monkeypatch, tmp_path, capsys):
     backend_inits, repo_builds = _install_backend_spy(monkeypatch)
-    rows = [_row("q0")]
-    req, ctx = _served("req-1")
-    e0 = build_replay_context(req, ctx, query_log_id="q0", signing_key=KEY, query_text=QUERY)
+    vocab = ("營收", "法說", "毛利", "訂單", "庫存", "匯率", "殖利", "擴產")
+    queries = [QUERY] + [" ".join(words) for words in permutations(vocab, 3)][:149]
+    rows = [_row(f"q{i}", request_id=f"req-{i + 1}", query_text=q) for i, q in enumerate(queries)]
+    req0, ctx0 = _served("req-1")
+    e0 = build_replay_context(req0, ctx0, query_log_id="q0", signing_key=KEY, query_text=QUERY)
     ctx_path = tmp_path / "contexts.json"
     ctx_path.write_text(f'{{"q0": {json.dumps(e0)}, "q0": {json.dumps(e0)}}}', encoding="utf-8")
 
     monkeypatch.setattr(
         runner,
         "load_recorded_cohort",
-        lambda *a, **k: (rows, {"q0": {"evi-long"}}, {"queries_scanned": 1, "queries_truncated": False, "duplicate_source_event_ids": []}),
+        lambda *a, **k: (
+            rows,
+            {r["query_log_id"]: {"evi-long"} for r in rows},
+            {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []},
+        ),
     )
     code = runner.main([
         "--dsn", "postgresql://unused/unused",

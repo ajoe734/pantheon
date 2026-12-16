@@ -368,6 +368,11 @@ class SourceManagementClient:
                 raise SourceManagementClientError(exc.message, status_code=503, error_code=exc.error_code, payload=exc.payload) from exc
             raise
 
+    def read_discovery_summary(self, *, timeout_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """The owner's bounded discovery summary for the bound tenant."""
+        return self._seed_request("GET", "/api/source-ingest/management/discovery-summary",
+                                  timeout_seconds=timeout_seconds)
+
     def list_all(self) -> List[StrategySpecSeed]:
         if self._background_seed_read is not None:
             return self.read_match_pages(**self._background_seed_read)  # type: ignore[return-value]

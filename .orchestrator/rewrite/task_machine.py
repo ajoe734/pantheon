@@ -416,77 +416,17 @@ def validate_assignment_activity_event(
     )
 
 
-# Post-approval audit events that cannot indicate a competing writer.  Anything
-# else (progress, start, handoff, reopen, a second approval, ...) means the row
-# was touched after the approval and the original binding is not uniquely
-# provable, so restoration refuses.
-_RESTORATION_NEUTRAL_EVENT_TYPES = frozenset(
-    {"task_reassigned", "integration_resumed", "blocker", "note"}
-)
-_RESTORATION_APPROVAL_EVENT_TYPES = frozenset({"review_approved"})
-
-# Supervisor bookkeeping about a lease.  Neutral only with the proof checked in
-# ``_restoration_runtime_observations``; the names alone prove nothing.
-_RESTORATION_LEASE_OBSERVATION_TYPES = frozenset(
-    {"worker_governance_lease_termination_deferred", "worker_governance_lease_preserved"}
-)
-_RESTORATION_LEASE_RELEASE_TYPES = frozenset({"worker_completed", "worker_superseded"})
-
-
-def _restoration_narrative_revision(event: Mapping[str, Any]) -> bool:
-    """A digest-intact supervisor revision that rewrote only the ``next`` note."""
-
-    changes = event.get("changes")
-    if not isinstance(changes, Mapping) or set(changes) != {"next"}:
-        return False
-    payload = {key: value for key, value in event.items() if key != "event_id"}
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    return event.get("event_id") == f"ai-status-event-{digest}"
-
-
-def _restoration_runtime_observations(
-    before: list[Mapping[str, Any]], after: list[Mapping[str, Any]]
-) -> tuple[set[int], list[str]]:
-    """Return the ``after`` positions that are settled bookkeeping, and gaps.
-
-    Only runs started before the approval qualify, so a later dispatch stays a
-    second writer.  A lease observation must name that run's exact process
-    generation and be followed by the same run's release.
-    """
-
-    def run_id(event: Mapping[str, Any]) -> str:
-        return str(event.get("worker_run_id") or "").strip()
-
-    started = {
-        run_id(event): str(event.get("process_generation") or "").strip()
-        for event in before
-        if event.get("type") == "worker_started"
-        and event.get("agent") == "Orchestrator"
-        and run_id(event)
-    }
-    released: set[str] = set()
-    neutral: set[int] = set()
-    problems: list[str] = []
-    for index in range(len(after) - 1, -1, -1):
-        event = after[index]
-        kind = str(event.get("type") or "")
-        run = run_id(event)
-        if event.get("agent") != "Orchestrator" or run not in started:
-            continue
-        generation = str(event.get("process_generation") or "").strip()
-        if kind in _RESTORATION_LEASE_RELEASE_TYPES:
-            if generation and generation != started[run]:
-                continue
-            released.add(run)
-            neutral.add(index)
-        elif kind in _RESTORATION_LEASE_OBSERVATION_TYPES:
-            if not generation or generation != started[run]:
-                continue
-            neutral.add(index)
-            if run not in released:
-                problems.append(f"release of the worker lease observed for run {run}")
-    return neutral, problems
+# A write, a new ruling or a consumed delivery supersedes an approval.
+# Telemetry and instructions do not change the reviewed identity.
+_SUPERSEDING_EVENTS = {
+    "assign", "start", "progress", "handoff", "reopen", "review_rejected",
+    "review_reopened", "changes_requested", "operator_accept", "done", "supersede",
+}
+_APPROVAL_FACTS = {
+    "status", "owner", "reviewer", "generation", "target_repo", "branch",
+    "delivery_binding", "review_binding", "github_review_bridge", "integration_receipt",
+    "operator_acceptance", "review_file", "candidate_sha", "approved_head", "merge_sha",
+}
 
 
 @dataclass(frozen=True)
@@ -552,7 +492,7 @@ def plan_approved_assignment_restoration(
         raise TransitionError("approved assignment restoration: current generation is invalid")
     rows = [e for e in (events or []) if isinstance(e, Mapping) and str(e.get("task_id") or "").strip() == tid]
     approval_index = max(
-        (i for i, e in enumerate(rows) if str(e.get("type") or "") in _RESTORATION_APPROVAL_EVENT_TYPES),
+        (i for i, e in enumerate(rows) if e.get("type") == "review_approved"),
         default=None,
     )
     if approval_index is None:
@@ -568,23 +508,15 @@ def plan_approved_assignment_restoration(
     before = rows[:approval_index]
     after = rows[approval_index + 1 :]
 
-    # Anything written after the approval besides assignment hops is a second
-    # writer or an undecided ruling; the pair is then not uniquely provable.
     hops: list[ValidatedAssignmentActivityEvent] = []
-    settled, unsettled = _restoration_runtime_observations(before, after)
-    problems.extend(unsettled)
-    for index, event in enumerate(after):
+    for event in after:
         kind = str(event.get("type") or "")
-        if index in settled or (
-            kind == "supervisor_plan_revised"
-            and event.get("agent") == "Orchestrator"
-            and _restoration_narrative_revision(event)
-        ):
-            continue
-        if kind not in _RESTORATION_NEUTRAL_EVENT_TYPES:
-            problems.append(f"post-approval {kind or 'untyped'} event by {event.get('agent')!r}")
-            continue
         if kind != "task_reassigned":
+            changes = event.get("changes")
+            if kind in _SUPERSEDING_EVENTS or (
+                isinstance(changes, Mapping) and not _APPROVAL_FACTS.isdisjoint(changes)
+            ):
+                problems.append(f"post-approval {kind} event by {event.get('agent')!r}")
             continue
         validated = validate_assignment_activity_event(event)
         if validated is None:

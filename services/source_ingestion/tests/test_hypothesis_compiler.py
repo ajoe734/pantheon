@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 
+import pytest
+
+from services.source_ingestion import hypothesis_compiler as hc
 from services.source_ingestion.hypothesis_compiler import (
     COMPILED,
     NEEDS_DATA,
@@ -451,9 +454,10 @@ def test_controller_tick_uses_predictions_through_environment_wiring(tmp_path, m
     text = json.dumps(seeds)
     assert "needs_data:unlisted_orders" in text and "rule_fingerprint" in text
     with sqlite3.connect(config.seed_store_path.with_name("hypothesis_compiler.sqlite")) as conn:
-        assert conn.execute("SELECT dataset,count FROM needs_data_counts ORDER BY dataset").fetchall() == [
+        assert conn.execute("SELECT dataset,COUNT(*) FROM needs_data_demand GROUP BY dataset").fetchall() == [
             ("tw_monthly_revenue", 1), ("unlisted_orders", 1),
         ]
+        assert conn.execute("SELECT COUNT(*) FROM needs_data_counts").fetchone() == (0,)
         assert conn.execute("SELECT support_count FROM rule_drafts").fetchall() == [(1,)]
 
 
@@ -1642,3 +1646,149 @@ def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard
     exhausted = compiler.compile(other_card, source_id="src-1", digest="d2")
     assert exhausted.status == "attempts_exhausted"
     assert ledger.record_attempts("src-1")["total"] == 6
+
+
+# --- DISCOVERY-W3: tenant and market attributed data needs ------------------
+
+
+@pytest.mark.parametrize("universe,metadata,expected", [
+    ("TWSE listed", {}, ("TW", "")),
+    ("Taiwan-listed stocks, AI supply chain", {}, ("TW", "")),
+    ("台股電子類", {}, ("TW", "")),
+    ("US_EQUITY", {}, ("US", "")),
+    ("", {"market": "tw"}, ("TW", "")),
+    ("Taiwan and NASDAQ semiconductors", {}, ("", "market_ambiguous")),
+    ("Asia excluding Taiwan", {}, ("", "market_ambiguous")),
+    ("large cap stocks, tell us more", {}, ("", "universe_unrecognized")),
+    ("", {}, ("", "market_not_declared")),
+    ("TWSE", {"market": "US"}, ("", "market_conflict")),
+    ("TWSE", {"market": "JP"}, ("", "source_market_unrecognized")),
+    ("US small caps", {}, ("US", "")),
+    ("US stocks with Taiwan exposure", {}, ("", "market_ambiguous")),
+    ("US stocks with Taiwan exposure", {"market": "TW"}, ("", "market_ambiguous")),
+    ("Taiwan-listed suppliers with US exposure", {}, ("", "market_ambiguous")),
+    ("Chinese firms with revenue from Taiwan", {}, ("", "market_ambiguous")),
+    ("China A-shares", {"market": "TW"}, ("", "market_ambiguous")),
+    ("Taiwan-listed NVIDIA supply-chain stocks", {}, ("TW", "")),
+    ("TW and US equities", {}, ("", "market_ambiguous")),
+    ("TW and US equities", {"market": "TW"}, ("", "market_ambiguous")),
+    ("TW stocks", {"market": "US"}, ("", "market_conflict")),
+    ("TW stocks", {}, ("TW", "")),
+    ("TW-listed mid caps", {}, ("TW", "")),
+    ("twice weekly rebalanced", {}, ("", "universe_unrecognized")),
+    # CJK neighbours, underscore joins and lower-case equity nouns are the same names as the spaced forms
+    ("台股與US股票", {}, ("", "market_ambiguous")),
+    ("台股與美股", {}, ("", "market_ambiguous")),
+    ("TW and CRYPTO_SPOT", {}, ("", "market_ambiguous")),
+    ("台股與BTC", {}, ("", "market_ambiguous")),
+    ("TW", {"market": "TW"}, ("TW", "")),
+    ("us stocks", {"market": "TW"}, ("", "market_conflict")),
+    ("us stocks", {}, ("US", "")),
+    ("US_EQUITY", {}, ("US", "")),
+    ("非US股票", {}, ("", "market_ambiguous")),
+    ("台股與china曝險", {}, ("", "market_ambiguous")),
+    ("let us trade", {}, ("", "universe_unrecognized")),
+    # dataset names are not market claims; bare us / USA mixed with another market is never attributed
+    ("tw_tdcc_holders", {}, ("", "universe_unrecognized")),
+    ("tw_tdcc_holders", {"market": "TW"}, ("TW", "")),
+    ("tw-margin-balance", {}, ("", "universe_unrecognized")),
+    ("tw.tdcc_holders", {}, ("", "universe_unrecognized")),
+    ("tw-margin-balance", {"market": "TW"}, ("TW", "")),
+    ("dataset: tw.tdcc_holders", {}, ("", "universe_unrecognized")),
+    ("Universe: tw-margin-balance", {}, ("", "universe_unrecognized")),
+    ("scan foo.tw.prices and tw-listed-daily", {}, ("", "universe_unrecognized")),
+    ("tw-margin-balance for TWSE listed", {}, ("TW", "")),
+    ("U.S. stocks", {}, ("US", "")),
+    ("US-only", {"market": "TW"}, ("", "market_conflict")),
+    ("non-TW", {"market": "TW"}, ("", "market_ambiguous")),
+    ("not TW-listed", {"market": "TW"}, ("", "market_ambiguous")),
+    ("TW-US", {"market": "TW"}, ("", "market_ambiguous")),
+    ("TWSE and S&P500 constituents", {}, ("", "market_ambiguous")),
+    ("TW-listed", {}, ("TW", "")),
+    ("market: TW-listed stocks", {}, ("TW", "")),
+    ("Taiwan AI supply chain stocks", {}, ("TW", "")),
+    ("台股US股票", {"market": "US"}, ("", "market_ambiguous")),
+    ("ＮＯ　ＴＷ stocks", {"market": "TW"}, ("", "market_ambiguous")),
+    ("台股不包括在內", {"market": "TW"}, ("", "market_ambiguous")),
+    ("NASDAQ-100 constituents", {"market": "TW"}, ("", "market_conflict")),
+    ("Russell2000", {"market": "TW"}, ("", "market_conflict")),
+    ("HKEX stocks", {"market": "TW"}, ("", "market_ambiguous")),
+    ("TWSE and XYZ listed stocks", {"market": "TW"}, ("", "market_ambiguous")),
+    ("TWSE and XYZ listed stocks", {}, ("", "universe_unrecognized")),
+    ("Dataset = 'TW-listed'", {}, ("", "universe_unrecognized")),
+    ("dataset: US_EQUITY", {}, ("", "universe_unrecognized")),
+    ("資料集：台股", {}, ("", "universe_unrecognized")),
+    ("use TW-market dataset", {}, ("", "universe_unrecognized")),
+    ("TWSE and S&P 500 constituents", {}, ("", "market_ambiguous")),
+    ("TW / us", {}, ("", "market_ambiguous")),
+    ("TW and USA equities", {}, ("", "market_ambiguous")),
+    ("tw_tdcc_holders and us_equity", {}, ("", "market_ambiguous")),
+    ("TW stocks", {"market": "TW"}, ("TW", "")),
+    ("CRYPTO_SPOT", {}, ("CRYPTO", "")),
+])
+def test_attribute_market(universe, metadata, expected):
+    assert hc.attribute_market({"universe": universe}, metadata) == expected
+
+
+def _need_rows(store):
+    return store._conn.execute(
+        "SELECT tenant_id,market,dataset,COUNT(*),MAX(market_reason) FROM needs_data_demand"
+        " GROUP BY tenant_id,market,dataset ORDER BY tenant_id,market,dataset").fetchall()
+
+
+def test_needs_are_distinct_cards_per_tenant_and_market_including_cached_outcomes():
+    store = hc.CompilerStore()
+    compiler = hc.HypothesisCompiler(
+        lambda card, catalogue: {"outcome": "needs_data", "dataset": "tw_tdcc_holders", "reason": "x"}, store)
+    card = {**_card(), "universe": "TWSE listed"}
+    for tenant, universe in (("t1", "TWSE listed"), ("t1", "TWSE listed"), ("t2", "TWSE listed"),
+                             ("t1", "US_EQUITY"), ("t1", "somewhere")):
+        compiler.compile({**card, "universe": universe}, tenant_id=tenant)
+    assert _need_rows(store) == [
+        ("t1", "", "tw_tdcc_holders", 1, "universe_unrecognized"),
+        ("t1", "TW", "tw_tdcc_holders", 1, ""),
+        ("t1", "US", "tw_tdcc_holders", 1, ""),
+        # t2's identical card hits t1's cache entry: the reason is kept, t1's need is not re-attributed.
+        ("t2", "", "", 1, "cached_need_scope_unproven"),
+    ]
+
+
+@pytest.mark.parametrize("tenant,source_market", [("t2", None), ("t1", "US"), ("", None)])
+def test_cached_need_is_never_reattributed_to_another_scope(tenant, source_market):
+    store = hc.CompilerStore()
+    compiler = hc.HypothesisCompiler(lambda card, catalogue: pytest.fail("no model call expected"), store)
+    card = {**_card(), "universe": "" if source_market else "TWSE"}
+    first = {"market": "TW"} if source_market else {}
+    compiler.compile({**card, "testability": "needs_data:t1_private"}, tenant_id="t1", source_metadata=first)
+    compiler.compile({**card, "testability": "testable"}, tenant_id=tenant,
+                     source_metadata={"market": source_market} if source_market else {})
+    assert [r[:3] for r in _need_rows(store) if r[2]] == [("t1", "TW", "t1_private")]
+    assert [r[4] for r in _need_rows(store) if not r[2]] == ["cached_need_scope_unproven"]
+    assert store.needs_data_report() == [{"dataset": "t1_private", "count": 1}]
+
+
+def test_cached_need_of_the_same_scope_is_refreshed(monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(hc.time, "time", lambda: clock[0])
+    store = hc.CompilerStore()
+    compiler = hc.HypothesisCompiler(
+        lambda card, catalogue: {"outcome": "needs_data", "dataset": "tw_tdcc_holders", "reason": "x"}, store)
+    card = {**_card(), "universe": "TWSE"}
+    compiler.compile(card, tenant_id="t1")
+    clock[0] += 100
+    assert compiler.compile(card, tenant_id="t1").extra == {"cached": True}
+    assert store._conn.execute("SELECT dataset,seen_at FROM needs_data_demand").fetchall() == [
+        ("tw_tdcc_holders", clock[0])]
+
+
+def test_need_rows_expire_and_stay_under_the_cap(monkeypatch):
+    store = hc.CompilerStore()
+    clock = [1_000_000.0]
+    monkeypatch.setattr(hc.time, "time", lambda: clock[0])
+    store.count_needs_data("old", "c0", tenant_id="t1", market="TW")
+    clock[0] += hc.DATA_NEEDS_RETENTION_SECONDS + 1
+    monkeypatch.setattr(hc, "DATA_NEEDS_ROW_CAP", 2)
+    for i in range(3):
+        clock[0] += 1
+        store.count_needs_data(f"d{i}", f"c{i}", tenant_id="t1", market="TW")
+    assert [r[2] for r in _need_rows(store)] == ["d1", "d2"]
