@@ -23,6 +23,17 @@
   },
   "verification": [
     {
+      "source_commit": "d3588b90a85e17bceb9e1d420a9b368dce831442",
+      "command": "timeout 520 \"$PY\" -m pytest -q -rs -p no:cacheprovider --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "The worker provisioner created a temporary Python 3.12 environment with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 with its bundled dictionary. scripts/disposable_container.py started loopback pgvector/pgvector:0.8.0-pg16 with PostgreSQL 16.10 and tmpfs. The container stopped on exit.",
+      "regression": "The original seven files passed 167 tests with zero skips on 93d8378860. On that head the new decision_id_binds cases failed 3 and passed 1. An ID generated for another tenant, persona or packet counted if the Persona map key and receipt agreed. Both citations and Memory marks now verify the ID against the deciding event using the same bounded check. The positive case uses index 19, the last of the Persona cycle's 20 proposals. All 25 provenance cases passed.",
+      "passed": 171,
+      "skipped": 0,
+      "warnings": 17,
+      "exit": 0,
+      "seconds": 144.97
+    },
+    {
       "source_commit": "7aa03748a154cec9b3e47f7fd56da1df6451a982",
       "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
       "environment": "Temporary Python 3.12 with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 using its bundled dictionary. Isolated loopback PostgreSQL 16.10 with pgvector/pgvector:0.8.0-pg16 via scripts/disposable_container.py, tmpfs and automatic removal on stop. Container stopped after the run.",
@@ -80,6 +91,13 @@
   "collection_correction": "The intermediate replay anchor message overstated collection by one. The first integrated run collected and passed 151 tests with zero skips. The final run includes two additional conflicting-request cases.",
   "parent_handoff": "After independent review and merge, RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted Search version verification, natural sample inventory and evaluation under services/search/evaluation/README.md, Read-only cohort inventory. No parent candidate or hosted acceptance changed.",
   "residual_findings": [
+    {
+      "class": "RC1 WP1.4 retention window on the required path",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49917832541/job/153850003736",
+      "head": "93d83788600b93461fce2f1b65c7c8c8711b23a0",
+      "finding": "Shard 0 passed 499 files and failed only scripts/test_migrate_ingest_receipts.py:196. Service suites aggregated that failure. Search passed 547 tests and 4 subtests with 83 skips. The unchanged migration file reproduced locally with 15 passed and 1 failed.",
+      "follow_up": "DEV-FIX-449ECB9ED73EB315 owns the fixture in PR #9027. With its test file from 9972f6dc39 and this branch's migration and scheduler code, 17 passed and 0 skipped. The first isolated run lacked Git history for the previous-reader test. Setting GIT_DIR and GIT_WORK_TREE to the task checkout provided that history. No ingestion or CI changes belong to the Search diff."
+    },
     {
       "class": "RC1 WP1.4 required checks, retention window on the required path",
       "run": "https://github.com/ajoe734/pantheon/actions/runs/49911710937/job/153826811920",
