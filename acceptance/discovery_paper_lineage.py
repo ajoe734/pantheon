@@ -24,7 +24,7 @@ import argparse
 import json
 from pathlib import Path
 
-from acceptance.discovery_evolution import Pending, baseline, identifier, match, publication, read, require
+from acceptance.discovery_evolution import Pending, baseline, identifier, match, number, publication, read, require
 from acceptance.persona_pool_refill_day import RUNNING_STATUS, _rows, _surface_problem
 from services.control_plane.bff.persona_provisioning_coordinator import (
     TERMINAL_RUNTIME_BINDING_STATUSES, deterministic_provisioning_ids)
@@ -69,8 +69,10 @@ class Member:
         match(self.artifact, artifact_id=self.ref, version=self.entry["version"])
         # The envelope the registry requires of a StrategyArtifact view (_is_strategy_artifact_view).
         match(self.entry, artifact_type=ArtifactType.EXECUTION_BUNDLE.value, strategy_id=self.artifact["strategy_id"],
-              lineage=Lineage.from_dict(self.artifact["lineage"]).to_dict(),
               storage_ref=dict(backend=StorageBackend.INLINE.value, path="$.entry.metadata.strategy_artifact"))
+        # The registry read spells unset lineage fields as null; the artifact omits them.
+        match(dict(lineage=Lineage.from_dict(self.entry["lineage"]).to_dict()),
+              lineage=Lineage.from_dict(self.artifact["lineage"]).to_dict())
         self.ids = deterministic_provisioning_ids(ProvisioningRecord(
             tenant_id=tenant, idempotency_key="pool-publish", request_hash="",
             normalized_name="", persona_id=persona, request_payload={}))
@@ -126,10 +128,14 @@ class Member:
         details = self.gate_details(recorded)
         match(verdict, admission_status="admitted", verdict_digest=real_backtest_verdict_digest(details),
               **{key: details[key] for key in ("family_id", "trial_count", "mandate_max_drawdown")})
-        require(details["mandate_max_drawdown"] <= GateConfig().max_oos_drawdown, "looser_than_gate_policy")
         summary = self.entry["evaluation_summary"]
         match(details, out_of_sample_round_trips=summary["round_trips"], fill_convention=summary["fill_convention"],
               **({"trial_count": summary["trial_count"]} if "trial_count" in summary else {}))
+        self.gate_checks(details)
+        # The run the gate summarised is the run it judged.
+        if "backtest_summary" in (recorded.get("metadata") or {}):
+            match(recorded["metadata"], backtest_summary=details)
+        match(details, family_id=identifier(self.meta["family_id"]))
         match(self.entry["evaluation_summary"], persona_id=self.persona,
               **{key: identifier(self.meta[key]) for key in ("demand_ref", "template_id", "family_id")})
         return dict(backtest_run_id=proof["backtest_run_id"], oos_sharpe=proof["oos_sharpe"],
@@ -151,16 +157,55 @@ class Member:
                 "optional_criteria_below_threshold")
         return next(r["details"] for r in results if r["criterion_id"] == "real_backtest_validation")
 
+    def gate_checks(self, details):
+        """The gate's checks, recomputed from the figures it recorded (PromotionGate, ReplicationGate).
+
+        The full backtest evaluation is not an owner readback, so its protocol, cost and
+        benchmark prerequisites rest on the registry's verification at registration.
+        """
+        config = GateConfig()
+        history = details["history_check"]
+        require(history["sufficient"] is True
+                and number(history["calendar_days"]) >= config.min_history_calendar_days
+                and number(history["trading_days"]) >= config.min_history_trading_days, "insufficient_history")
+        trials = details["trial_count"]
+        require(type(trials) is int and trials > 0, "invalid_trial_count")
+        mandate = number(details["mandate_max_drawdown"])
+        require(mandate <= config.max_oos_drawdown, "looser_than_gate_policy")
+        sharpe, in_sample, hold = (number(details[key]) for key in (
+            "out_of_sample_sharpe_ratio", "in_sample_sharpe_ratio", "buy_and_hold_sharpe_ratio"))
+        number(details["tw_0050_sharpe_ratio"])
+        folds = [number(v) for v in details["walk_forward_fold_sharpes"]]
+        returns = [number(v) for v in details["walk_forward_fold_returns"]]
+        positive = [v for v in returns if v > 0]
+        expected = dict(
+            sharpe_values_finite=True,
+            oos_sharpe_positive_after_costs=sharpe > 0,
+            oos_sharpe_exceeds_deflated_threshold=(
+                sharpe > config.compute_deflated_sharpe_threshold(trials)["deflated_sharpe_threshold"]),
+            oos_sharpe_beats_buy_and_hold=sharpe > hold,
+            oos_max_drawdown_within_mandate=abs(number(details["out_of_sample_max_drawdown"])) <= mandate,
+            oos_minimum_round_trips_met=number(details["out_of_sample_round_trips"]) >= config.min_oos_round_trips,
+            walk_forward_consistent_across_folds=(
+                len(folds) >= config.walk_forward_folds and all(v > 0 for v in folds)
+                # At least two profitable folds, so no single fold holds all the profit.
+                and len(positive) >= 2))
+        failed = [name for name, ok in expected.items() if not ok]
+        require(not failed, "gate_threshold_not_met:" + ",".join(failed))
+        require(details["checks"] == expected, "gate_checks_incomplete")
+
     def published(self):
         pool = read(self.root, "pool.json")
         history = read(self.root, "history.json")["data"]
         entry = publication(pool, history, self.tenant, self.persona, pool.get("pool_version"))
-        number = pool["pool_version"]
-        match(entry, envelope_artifact_id=f"artifact-persona-pool-{self.ids.token}-v{number}",
-              envelope_version=f"1.{number}.0")
+        version = pool["pool_version"]
+        label = f"pool-{self.ids.token}-v{version}"
+        # The coordinator derives every publication identity from the persona and the pool version.
+        match(entry, envelope_artifact_id=f"artifact-persona-{label}", envelope_version=f"1.{version}.0",
+              deployment_plan_id=f"plan-persona-{label}", approval_decision_id=f"apv-persona-{label}")
         # The history keeps every version; only the current envelope may be reported as published or running.
-        match(history["current_envelope"], pool_version=number, artifact_id=entry["envelope_artifact_id"],
-              version=entry["envelope_version"], plan_id=identifier(entry["deployment_plan_id"]))
+        match(history["current_envelope"], pool_version=version, artifact_id=entry["envelope_artifact_id"],
+              version=entry["envelope_version"], plan_id=entry["deployment_plan_id"])
         return pool, entry
 
     def pool_publication(self):
@@ -181,7 +226,10 @@ class Member:
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
               version=published["envelope_version"], artifact_state="approved",
               strategy_id=self.ids.strategy_id, artifact_type="execution_bundle",
-              approval_decision_id=identifier(published["approval_decision_id"]))
+              approval_decision_id=published["approval_decision_id"])
+        # What the coordinator registers for a pool envelope: paper only, this pool version.
+        match(envelope_entry["evaluation_summary"], admission="persona_pool_envelope", execution_context="paper",
+              capital_scale_pct=0.0, pool_version=pool["pool_version"])
         previous = published["previous"]
         previous_id = identifier(previous["artifact_id"])
         # The publication scope the coordinator stamps on the registry entry.
@@ -223,7 +271,7 @@ class Member:
         match(binding, status=RUNNING_STATUS, artifact_id=published["envelope_artifact_id"],
               artifact_version=published["envelope_version"], deployment_mode="paper",
               persona_capital_binding_id=ids.persona_capital_binding_id,
-              plan_id=identifier(published["deployment_plan_id"]))
+              plan_id=published["deployment_plan_id"])
         match(binding["metadata"], strategy_id=ids.strategy_id)
         require(binding.get("execution_mode") in (None, "paper"), "not_paper_execution")
         for stated in (binding, binding.get("metadata") or {}):

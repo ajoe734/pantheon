@@ -11,8 +11,11 @@ from services.control_plane.bff.persona_provisioning_coordinator import determin
 from services.control_plane.bff.tests import test_persona_pool_publish_route as publish_route
 from services.control_plane.bff.tests.test_persona_pool_publish_route import world  # noqa: F401  (fixture)
 from services.control_plane.persona.persona_strategy_pool import PoolMember, canonical_digest
+from services.research.tests import test_candidate_registration as registration
+from services.research.tests.test_candidate_registration import recorded_screen_contribution  # noqa: F401  (fixture)
 from services.registry.alpha_template import (
     alpha_template_definition_checksum, build_alpha_template_registry_payload, load_library_templates)
+from services.registry.models import Lineage
 from services.registry.portfolio_envelope import build_portfolio_envelope
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum
@@ -23,6 +26,10 @@ from services.runtime_manager.runtime_binding import RuntimeBinding
 from services.source_ingestion.connectors.base import SourceRecord
 
 DATASET = dict(dataset_id="governed-tw-bars", source_dataset_refs=["governed-tw-bars:v1"], symbols=["2330.TW"])
+GATE_CHECKS = (
+    "sharpe_values_finite", "oos_sharpe_positive_after_costs", "oos_sharpe_exceeds_deflated_threshold",
+    "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "oos_minimum_round_trips_met",
+    "walk_forward_consistent_across_folds")
 IDS = deterministic_provisioning_ids(ProvisioningRecord(
     tenant_id=TENANT, idempotency_key="pool-publish", request_hash="", normalized_name="",
     persona_id=PERSONA, request_payload={}))
@@ -56,12 +63,21 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     ref = entry["registry_id"]
     # The envelope fields the registry owner derives for a StrategyArtifact registration.
     entry.update(artifact_type="execution_bundle", strategy_id=artifact["strategy_id"],
-                 lineage=deepcopy(artifact["lineage"]),
+                 # As GET /api/registry/entries spells it: every lineage field, unset ones null.
+                 lineage=Lineage.from_dict(None).__dict__ | deepcopy(artifact["lineage"]),
                  storage_ref=dict(backend="inline", path="$.entry.metadata.strategy_artifact"))
     # The verdict the gate binds to its own validation details.
     proof = entry["replication_proof"]
     details = proof["replication_results"][0]["details"]
-    details["out_of_sample_round_trips"] = entry["evaluation_summary"]["round_trips"]
+    summary = entry["evaluation_summary"]
+    # The gate needs at least 20 out-of-sample round trips on daily bars.
+    for holder in (summary, proof["evaluation_summary"], proof["owner_verified_binding"]):
+        holder["round_trips" if "round_trips" in holder else "out_of_sample_round_trips"] = 30
+    sharpe = summary["out_of_sample_sharpe_ratio"]
+    details.update(out_of_sample_round_trips=30, in_sample_sharpe_ratio=sharpe, buy_and_hold_sharpe_ratio=0.1,
+                   tw_0050_sharpe_ratio=0.1, walk_forward_fold_sharpes=[0.5, 0.6, 0.7],
+                   walk_forward_fold_returns=[0.01, 0.02, 0.03], checks=dict.fromkeys(GATE_CHECKS, True),
+                   history_check=dict(sufficient=True, calendar_days=900, trading_days=600))
     policy = dict(family_id="family", trial_count=1, mandate_max_drawdown=0.25)
     details.update(policy, fill_convention=entry["evaluation_summary"]["fill_convention"])
     verdict = proof["owner_verified_binding"]["gate_verdict"]
@@ -72,6 +88,7 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
                                      if c.criterion_id != "real_backtest_validation"]
     member = dict(artifact_ref=ref, checksum=entry["checksum"], joined_at="2026-01-01T00:00:00Z",
                   stage=stage, baseline_ref="baseline", demand_ref=demand, risk_weight=member_weight)
+    proof["metadata"] = dict(backtest_summary=deepcopy(details))
     pool, published = pool_and_publication(member, 1)
     published["members"][0].update(version=entry["version"], risk_weight=weight)
     # The publisher's own plan and approval for this pool version, not the bootstrap ones.
@@ -98,6 +115,8 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
             registry_id=ENVELOPE_ID, owner_tenant=TENANT, artifact_state="approved", version="1.1.0",
             strategy_id=IDS.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
             checksum=strategy_artifact_checksum(envelope),
+            evaluation_summary=dict(admission="persona_pool_envelope", risk_level="low", execution_context="paper",
+                                    capital_scale_pct=0.0, pool_version=1),
             metadata=dict(
                 strategy_artifact=envelope, tenant_id=TENANT, persona_id=PERSONA, execution_context="paper",
                 capital_scale_pct=0.0, capital_pool_id=IDS.capital_pool_id,
@@ -115,7 +134,8 @@ def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="
                   demand=demand, backtest=backtest, **publication)
     entry = files["member.json"]["entry"]
     # What the template gate records about the run it judged.
-    entry["replication_proof"].update(candidate_id=entry["registry_id"], metadata={"source_task_id": demand})
+    entry["replication_proof"].update(candidate_id=entry["registry_id"])
+    entry["replication_proof"]["metadata"]["source_task_id"] = demand
     return files
 
 
@@ -455,6 +475,8 @@ def test_admission_must_meet_the_gate_and_agree_with_itself(tmp_path, build, fau
         details["fill_convention"] = "other"
     else:
         details["mandate_max_drawdown"] = verdict["mandate_max_drawdown"] = 0.9
+    # The summarised run stays consistent, so each fault is the only contradiction.
+    proof["metadata"]["backtest_summary"] = deepcopy(details)
     verdict["verdict_digest"] = real_backtest_verdict_digest(details)
     assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
 
@@ -472,3 +494,118 @@ def test_source_record_must_be_complete_and_not_rejected(tmp_path, change):
         else:
             record[key] = value
     assert statuses(run(tmp_path, files))["origin"] == "missing"
+
+
+def rewrite_admission(files, change):
+    """Change the recorded evidence consistently: summary, proof, binding, details and verdict digest."""
+    entry = files["member.json"]["entry"]
+    proof = entry["replication_proof"]
+    binding = proof["owner_verified_binding"]
+    details = proof["replication_results"][0]["details"]
+    change(entry["evaluation_summary"], binding, details)
+    proof["evaluation_summary"] = {k: v for k, v in entry["evaluation_summary"].items()
+                                   if k in proof["evaluation_summary"]}
+    proof["metadata"]["backtest_summary"] = deepcopy(details)
+    binding["gate_verdict"]["verdict_digest"] = real_backtest_verdict_digest(details)
+
+
+def one_round_trip(summary, binding, details):
+    summary["round_trips"] = binding["out_of_sample_round_trips"] = details["out_of_sample_round_trips"] = 1
+
+
+def losing_sharpe(summary, binding, details):
+    for holder in (summary, binding, details):
+        holder["out_of_sample_sharpe_ratio"] = -5.0
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+@pytest.mark.parametrize("change,reason", [
+    (one_round_trip, "gate_threshold_not_met:oos_minimum_round_trips_met"),
+    (losing_sharpe, "gate_threshold_not_met:oos_sharpe_positive_after_costs,"
+                    "oos_sharpe_exceeds_deflated_threshold,oos_sharpe_beats_buy_and_hold"),
+    (lambda s, b, d: d.update(checks={"placeholder": True}), "gate_checks_incomplete"),
+    (lambda s, b, d: d["checks"].pop("sharpe_values_finite"), "gate_checks_incomplete"),
+    (lambda s, b, d: d.update(walk_forward_fold_sharpes=[0.5, 0.6]),
+     "gate_threshold_not_met:walk_forward_consistent_across_folds"),
+    (lambda s, b, d: d.update(walk_forward_fold_returns=[0.5, -0.1, -0.1]),
+     "gate_threshold_not_met:walk_forward_consistent_across_folds"),
+    (lambda s, b, d: d["history_check"].update(trading_days=479), "insufficient_history"),
+])
+def test_self_consistent_admission_below_the_gate_is_rejected(tmp_path, build, change, reason):
+    files = build()
+    rewrite_admission(files, change)
+    assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
+
+
+def test_verdict_family_must_be_the_registered_family(tmp_path):
+    files = template_chain()
+
+    def other_family(summary, binding, details):
+        details["family_id"] = binding["gate_verdict"]["family_id"] = "other"
+
+    rewrite_admission(files, other_family)
+    assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == "mismatch_family_id"
+
+
+def test_summarised_backtest_must_be_the_judged_one(tmp_path):
+    files = template_chain()
+    files["member.json"]["entry"]["replication_proof"]["metadata"]["backtest_summary"]["backtest_run_id"] = "bt-9"
+    assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == "mismatch_backtest_summary"
+
+
+@pytest.mark.parametrize("field,value,holders", [
+    ("deployment_plan_id", "plan-persona-{}-v2", ("published", "current", "binding")),
+    ("approval_decision_id", "apv-persona-{}-v2", ("published", "envelope")),
+])
+def test_publication_identities_belong_to_the_pool_version(tmp_path, field, value, holders):
+    """v1 readbacks whose plan or approval is consistently replaced by another version's."""
+    files = template_chain()
+    other = value.format(f"pool-{IDS.token}")
+    history = files["history.json"]["data"]
+    history["published"]["1"][field] = other
+    if "current" in holders:
+        history["current_envelope"]["plan_id"] = files["bindings.json"]["data"][0]["plan_id"] = other
+    if "envelope" in holders:
+        files["envelope.json"]["entry"][field] = other
+    report = run(tmp_path, files)
+    assert report["segments"]["pool_publication"]["reason"] == "mismatch_" + field
+    assert report["segments"]["paper_runtime"]["reason"] == "mismatch_" + field
+
+
+@pytest.mark.parametrize("key,value", [("admission", "other"), ("execution_context", "live"),
+                                       ("capital_scale_pct", 1.0), ("pool_version", 2)])
+def test_envelope_must_be_registered_for_this_paper_publication(tmp_path, key, value):
+    files = template_chain()
+    files["envelope.json"]["entry"]["evaluation_summary"][key] = value
+    assert run(tmp_path, files)["segments"]["pool_publication"]["reason"] == "mismatch_" + key
+
+
+def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
+    """The real gate, registrar and Registry service; the member file is the GET response as returned."""
+    environments = []
+    build = registration.OwnerEnvironment.__init__
+
+    def capture(env, *args):
+        build(env, *args)
+        environments.append(env)
+
+    monkeypatch.setattr(registration.OwnerEnvironment, "__init__", capture)
+    registration.test_passing_template_attempt_registers_bundle_approves_baseline_and_records_replication_entry(
+        tmp_path, monkeypatch)
+    env, = environments
+    template = registration._template_entries("qlib_alpha158:KMID")[0]
+    demand, = env.research.research_demand_store.list(registration.TENANT)
+    attempt, = demand["discovery"]["template_search"]["attempts"].values()
+    response = env.registry_client.get("/api/registry/entries/" + attempt["registry_id"],
+                                       headers=env.registry_headers(registration.TENANT))
+    assert response.status_code == 200, response.text
+    assert response.json()["entry"]["lineage"]["parent_registry_ids"] is None
+    root = export(tmp_path / "snapshot", {"member.json": response.json(), "origin.json": template})
+    report = probe.evaluate(root, registration.TENANT, "persona-alpha")
+    assert statuses(report) == dict(factor_rule="passed", origin="passed", oos_admission="passed",
+                                    pool_publication="missing", paper_runtime="missing"), report
+    changed = response.json()
+    changed["entry"]["lineage"]["parent_registry_ids"] = ["other"]
+    report = probe.evaluate(export(tmp_path / "other", {"member.json": changed}),
+                            registration.TENANT, "persona-alpha")
+    assert report["member"]["reason"] == "mismatch_lineage"
