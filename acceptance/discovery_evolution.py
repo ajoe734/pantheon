@@ -319,15 +319,26 @@ class Snapshot:
         children = result["children"]
         # A short batch cannot stand in for a complete 50-variant search.
         require(isinstance(children, list) and len(children) == VARIANTS, "incomplete_mutation_search")
-        built = []
+        built, versions = [], set()
         for i, child in enumerate(children):
+            require(isinstance(child, dict), "malformed_child_entry")
             match(child, index=i)
+            require("built" in child and type(child["built"]) is bool, "mismatch_built")
             if child["built"] is False:
                 identifier(child["error"])
+                require(set(child) == {"index", "built", "error"}, "contradictory_unbuilt_child")
                 continue
+            require("error" not in child, "contradictory_built_child")
+            if "mutation" in child:
+                require(isinstance(child["mutation"], dict) and child["mutation"].get("kind") == "mutate",
+                        "invalid_mutation_descriptor")
             verdict = child["verdict"]
-            match(child, built=True, registered=verdict["passed"])
-            built.append((verdict, identifier(child["version"])))
+            require(isinstance(verdict, dict) and type(verdict["passed"]) is bool, "missing_verdict")
+            match(child, registered=verdict["passed"])
+            version = identifier(child["version"])
+            require(version != self.entry["version"] and version not in versions, "duplicate_child_version")
+            versions.add(version)
+            built.append((verdict, version))
         require(built, "no_child_built")
         match(result, passed=[v["child_artifact_id"] for v, _ in built if v["passed"]])
         return built
