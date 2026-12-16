@@ -30,6 +30,11 @@ the subject persona cannot establish ownership. The request ID must match
 the one derived from the caller and event, and any search request ID recorded
 in the case file must agree.
 
+The log pairs hit IDs with source event IDs by position. A missing value
+cannot shift a citation to a neighboring hit. If the two arrays differ in
+length, only direct source event matches count. A reference that resolves
+to multiple sources disqualifies the request.
+
 The evaluator leaves manual annotations in `retrieval_query_labels` untouched
 and never reads them. A signed replay context establishes access for replay.
 It cannot establish relevance. Persona-private rows require an explicit
