@@ -45,7 +45,7 @@ def _built():
             inputs = BUILDERS[axis](obs, decision_time=session, horizon=horizon, config=CONFIG)
             assert inputs.available, inputs.reason
             if axis == "volatility":
-                model = fit_volatility(inputs.frame, horizon=horizon)
+                model = fit_volatility(inputs.frame, horizon=horizon, cadence_sessions=inputs.cadence_sessions)
             else:
                 model = fit_jump_axis(inputs.frame, inputs.returns, axis=axis, horizon=horizon,
                                       n_states=3 if axis == "trend" else 2, jump_penalty=30.0, config=CONFIG)
@@ -160,6 +160,22 @@ def test_daily_axes_keep_model_durations(axis, horizon):
     detail = E._axis_detail(axis, horizon, entry, obs, days[-1], CONFIG)
     assert detail["sessions_in_state"] == last.sessions_in_state
     assert detail["expected_durations"] == last.expected_durations
+
+
+def test_volatility_train_sessions_respects_cadence_without_double_converting_inference():
+    obs, days, models = _built()
+    med_inputs = BUILDERS["volatility"](obs, decision_time=days[-1], horizon="medium", config=CONFIG)
+    short_inputs = BUILDERS["volatility"](obs, decision_time=days[-1], horizon="short", config=CONFIG)
+    assert med_inputs.cadence_sessions == 5 and short_inputs.cadence_sessions == 1
+    assert models["volatility", "medium"].train_sessions == len(med_inputs.frame) * 5
+    assert models["volatility", "short"].train_sessions == len(short_inputs.frame)
+    med_entry = E.select_model_sets(model_entries())["approved"]["volatility", "medium"]
+    assert med_entry["metadata"]["model"]["train_sessions"] == len(med_inputs.frame) * 5
+    last = models["volatility", "medium"].infer(med_inputs.frame)[-1]
+    detail = E._axis_detail("volatility", "medium", med_entry, obs, days[-1], CONFIG)
+    assert detail["sessions_in_state"] == last.sessions_in_state * 5
+    assert detail["expected_durations"] == pytest.approx(
+        {state: duration * 5 for state, duration in last.expected_durations.items()})
 
 
 def test_strategy_record_is_schema_valid_and_derived_from_profile():
