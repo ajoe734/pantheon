@@ -416,14 +416,17 @@ def validate_assignment_activity_event(
     )
 
 
-# Post-approval audit events that cannot indicate a competing writer.  Anything
-# else (progress, start, handoff, reopen, a second approval, ...) means the row
-# was touched after the approval and the original binding is not uniquely
-# provable, so restoration refuses.
-_RESTORATION_NEUTRAL_EVENT_TYPES = frozenset(
-    {"task_reassigned", "integration_resumed", "blocker", "note"}
-)
-_RESTORATION_APPROVAL_EVENT_TYPES = frozenset({"review_approved"})
+# A write, a new ruling or a consumed delivery supersedes an approval.
+# Telemetry and instructions do not change the reviewed identity.
+_SUPERSEDING_EVENTS = {
+    "assign", "start", "progress", "handoff", "reopen", "review_rejected",
+    "review_reopened", "changes_requested", "operator_accept", "done", "supersede",
+}
+_APPROVAL_FACTS = {
+    "status", "owner", "reviewer", "generation", "target_repo", "branch",
+    "delivery_binding", "review_binding", "github_review_bridge", "integration_receipt",
+    "operator_acceptance", "review_file", "candidate_sha", "approved_head", "merge_sha",
+}
 
 
 @dataclass(frozen=True)
@@ -489,7 +492,7 @@ def plan_approved_assignment_restoration(
         raise TransitionError("approved assignment restoration: current generation is invalid")
     rows = [e for e in (events or []) if isinstance(e, Mapping) and str(e.get("task_id") or "").strip() == tid]
     approval_index = max(
-        (i for i, e in enumerate(rows) if str(e.get("type") or "") in _RESTORATION_APPROVAL_EVENT_TYPES),
+        (i for i, e in enumerate(rows) if e.get("type") == "review_approved"),
         default=None,
     )
     if approval_index is None:
@@ -505,15 +508,15 @@ def plan_approved_assignment_restoration(
     before = rows[:approval_index]
     after = rows[approval_index + 1 :]
 
-    # Anything written after the approval besides assignment hops is a second
-    # writer or an undecided ruling; the pair is then not uniquely provable.
     hops: list[ValidatedAssignmentActivityEvent] = []
     for event in after:
         kind = str(event.get("type") or "")
-        if kind not in _RESTORATION_NEUTRAL_EVENT_TYPES:
-            problems.append(f"post-approval {kind or 'untyped'} event by {event.get('agent')!r}")
-            continue
         if kind != "task_reassigned":
+            changes = event.get("changes")
+            if kind in _SUPERSEDING_EVENTS or (
+                isinstance(changes, Mapping) and not _APPROVAL_FACTS.isdisjoint(changes)
+            ):
+                problems.append(f"post-approval {kind} event by {event.get('agent')!r}")
             continue
         validated = validate_assignment_activity_event(event)
         if validated is None:
