@@ -9,30 +9,32 @@
     "candidate": "https://github.com/ajoe734/pantheon/pull/8938",
     "reconnect_point": "After this delivery merges, Human/Ops reruns the existing resume_integration on INTRADAY-KBAR-CONNECTOR-20261111-DEV-2 under a runtime that contains dev #9003 (merge ad45c64ba0 or later; the command runtime already does). CI red stays with the original integrator."
   },
-  "root_cause": "Before #9003, plan_approved_assignment_restoration treated every post-approval event outside {task_reassigned, integration_resumed, blocker, note} as a second writer, so worker_governance_lease_termination_deferred / worker_governance_lease_preserved / worker_completed / next-only supervisor_plan_revised from the already-exited approving run refused restoration. #9003 fixes the planner; this card adds the formal-entry regression coverage.",
+  "root_cause": "Before #9003 every post-approval event outside {task_reassigned, integration_resumed, blocker, note} refused restoration, so worker_governance_lease_termination_deferred / _preserved / worker_completed / next-only supervisor_plan_revised from the already-exited approving run blocked it. #9003 made the rule effect-based but accepts a lease observation by name alone.",
   "fix": {
-    "file": "none (tests and evidence only)",
-    "rule": "Planner semantics come from dev #9003. Real leases stay refused by the existing runtime admission validate_reassignment_runtime_admission (active worker lease, queued/launching dispatch, unsettled phase reservation), so pending termination with a live run refuses before any change. Later progress, reopen (revoked approval), and plan revisions touching approved facts still refuse.",
-    "unchanged": "task_machine.py, ai_status.py, config, permissions, merge gate"
+    "file": ".orchestrator/rewrite/task_machine.py (+53, _restoration_observation_gaps layered on #9003)",
+    "rule": "#9003's _SUPERSEDING_EVENTS/_APPROVAL_FACTS and its test_assignment_proof_depends_on_effects_not_log_vocabulary are unchanged. Layered on top: a lease observation (termination_deferred/preserved) needs an Orchestrator actor, a worker_started before the approval for the same run, the exact non-empty process_generation, and a later Orchestrator worker_completed/worker_superseded of that run (same generation when stated); any post-approval worker_started is a second writer; any supervisor_plan_revised must be Orchestrator, change only 'next' and, when it carries event_id, match the digest. Live leases/queued dispatches still refuse in validate_reassignment_runtime_admission.",
+    "unchanged": "ai_status.py, config, permissions, merge gate"
   },
   "replay_of_original_case": "Before: plan refused with 'post-approval worker_governance_lease_termination_deferred; worker_completed; supervisor_plan_revised'. After: plan proves original pair Claude2/Codex2 generation 1 from the single canonical hop (current Claude/Codex generation 2).",
   "acceptance_map": {
-    "1": "ApprovedAssignmentRestorationTests.test_restore_ignores_settled_lease_observations_but_only_restores_once (isolated TaskStore, formal resume_integration, 3 gate refusals first); with the pre-#9003 task_machine.py (3ae755dba0) this test and test_assignment_proof_depends_on_effects_not_log_vocabulary fail with 'post-approval worker_governance_lease_termination_deferred ...'",
-    "2": "same test for both lease observation kinds; runtime admission decides real leases",
-    "3": "test_restore_refuses_pending_termination_or_later_write_without_any_change: running worker and queued dispatch refuse 3 rounds with journal and audit bytes identical",
-    "4": "restore appends exactly one task_reassigned; approval/bindings/handoff unchanged; replay refused with no change",
-    "5": "progress, reopen (revoked approval), status-touching revision refuse; existing chain-gap/forgery tests unchanged",
-    "6": "pytest task_machine + task_contract + task_review_merge_gate + test_ai_status: 780 passed, 752 subtests passed, exit 0"
+    "1": "ApprovedAssignmentRestorationTests.test_restore_ignores_settled_lease_observations_but_only_restores_once (isolated TaskStore, formal resume_integration, 3 gate refusals first, one task_reassigned, replay refused with no change)",
+    "2": "ApprovedAssignmentRestorationLeaseObservationTests (task_machine) and test_restore_refuses_unsettled_or_unproven_lease_events_without_any_change: unreleased, no_start, other_generation, forged_actor, started_late, revision_digest, revision_status, worker_still_leased, 3 rounds each with journal/audit bytes identical",
+    "3": "same plus test_restore_refuses_pending_termination_or_later_write_without_any_change (running worker, queued dispatch)",
+    "4": "restore appends exactly one task_reassigned; approval/bindings/handoff unchanged",
+    "5": "forged actor, tampered digest, artifacts/status revisions, progress, reopen, post-approval worker_started, chain gaps all refuse",
+    "6": "pytest task_machine + task_contract + task_review_merge_gate + test_ai_status: 786 passed, 777 subtests passed, exit 0"
   },
   "verification": {
     "env": "provision_python_distribution.py venv; PYTHONPATH=scripts:.orchestrator:scripts/git; AI_NAME=Claude2",
-    "command": "pytest -q .orchestrator/rewrite/test_task_machine.py .orchestrator/rewrite/test_task_contract.py scripts/git/test_task_review_merge_gate.py scripts/test_ai_status.py -> 780 passed, exit 0",
-    "not_run": "live board, runtime promotion, services, permissions and #8938 were not operated; original-task replay from the first review was not repeated against the new head"
+    "command": "pytest -q .orchestrator/rewrite/test_task_machine.py .orchestrator/rewrite/test_task_contract.py scripts/git/test_task_review_merge_gate.py scripts/test_ai_status.py -> 786 passed, 777 subtests passed, exit 0",
+    "read_only_replay": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2 audit history (all log sources) truncated before its second hop, current pair Claude/Codex generation 2: plan proves original_owner Claude2, original_reviewer Codex2, generation 1, one hop supervisor-task-reassigned-a1bc3c84... . Its history later moved on (manual restore, Human/Ops reopen), so live resume_integration is no longer applicable to it; nothing was written.",
+    "known_limit": "A worker_started after the approval (e.g. an owner-finalize dispatch) is treated as a second writer and refuses, as before.",
+    "not_run": "live board, runtime promotion, services, permissions and #8938 were not operated"
   },
   "runtime_budget": {
     "scheduled_runs": 0,
     "new_resident_work": "none",
     "frequency": "on-demand Human/Ops resume_integration only"
   },
-  "merge_resolution": "Exact-head merge conflict with dev (#9003 DEV-SUPERVISOR-AUDIT-20261216 rewrote the same planner rule). Resolved by taking dev's task_machine.py unchanged: post-approval events refuse only when they are lifecycle writes/rulings (_SUPERSEDING_EVENTS) or change approved-identity facts (_APPROVAL_FACTS); lease observations, worker_completed and next-only plan revisions are neutral. This card's own planner helpers were dropped as redundant; task_machine.py and ai_status.py are not changed by this card."
+  "merge_resolution": "Conflict with dev #9003 resolved by composing both: dev's planner rules kept verbatim, this card's proof checks added as a separate pass before the neutral-event loop."
 }

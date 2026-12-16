@@ -21163,13 +21163,43 @@ class ApprovedAssignmentRestorationTests(unittest.TestCase):
             (revision_changes_status, "post-approval supervisor_plan_revised"),
         ):
             with self.subTest(case=case.__name__):
-                # Termination deferred and never followed by a release event.
-                events = self._runtime_events(self._build(hops=2), release=False)
+                # Settled audit history; the live runtime or later write decides.
+                events = self._runtime_events(self._build(hops=2))
                 case(events)
                 self._write_events(events)
                 before = self._snapshot()
                 for _round in range(3):  # consecutive rounds fail identically and change nothing
                     with self.assertRaisesRegex((SystemExit, RuntimeError), reason):
+                        self._run()
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_restore_refuses_unsettled_or_unproven_lease_events_without_any_change(self) -> None:
+        def find(events, kind): return next(e for e in events if e["type"] == kind)
+        def unreleased(events): events[:] = [e for e in events if e["type"] != "worker_completed"]
+        def no_start(events): events[:] = [e for e in events if e["type"] != "worker_started"]
+        def other_generation(events):
+            find(events, "worker_governance_lease_termination_deferred")["process_generation"] = "x"
+        def forged_actor(events):
+            find(events, "worker_governance_lease_termination_deferred")["agent"] = "Claude2"
+        def started_late(events):
+            started = find(events, "worker_started")
+            events.remove(started)
+            events.append(dict(started, ts="2026-04-06T14:30:00Z"))
+        def revision_status(events):
+            find(events, "supervisor_plan_revised")["changes"]["status"] = ["blocked", "in_progress"]
+        def revision_digest(events): find(events, "supervisor_plan_revised")["message"] = "edited"
+        def worker_still_leased(events):
+            self._write_runtime(workers={self.RUN: {"status": "running", "task_id": "REG-002"}})
+
+        for case in (unreleased, no_start, other_generation, forged_actor, started_late,
+                     revision_status, revision_digest, worker_still_leased):
+            with self.subTest(case=case.__name__):
+                events = self._runtime_events(self._build(hops=2))
+                case(events)
+                self._write_events(events)
+                before = self._snapshot()
+                for _round in range(3):  # consecutive rounds fail identically and change nothing
+                    with self.assertRaises((SystemExit, RuntimeError)):
                         self._run()
                     self.assertEqual(self._snapshot(), before)
 
