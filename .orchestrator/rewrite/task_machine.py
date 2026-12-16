@@ -32,6 +32,9 @@ class TaskAction(enum.Enum):
     APPROVE = "approve"
     REOPEN = "reopen"
     RESUME_INTEGRATION = "resume_integration"
+    # Restores the original reviewer/owner pair of an exact-head approval from
+    # an audited assignment chain; the lifecycle state does not change.
+    RESTORE_APPROVED_ASSIGNMENT = "restore_approved_assignment"
     DONE = "done"
     BLOCK = "block"
     SUPERSEDE = "supersede"
@@ -412,6 +415,191 @@ def validate_assignment_activity_event(
     )
 
 
+# Post-approval audit events that cannot indicate a competing writer.  Anything
+# else (progress, start, handoff, reopen, a second approval, ...) means the row
+# was touched after the approval and the original binding is not uniquely
+# provable, so restoration refuses.
+_RESTORATION_NEUTRAL_EVENT_TYPES = frozenset(
+    {"task_reassigned", "integration_resumed", "blocker", "note"}
+)
+_RESTORATION_APPROVAL_EVENT_TYPES = frozenset({"review_approved"})
+
+
+@dataclass(frozen=True)
+class ApprovedAssignmentRestoration:
+    """Provable original binding of an approval plus the hops that left it."""
+
+    original_owner: str
+    original_reviewer: str
+    original_generation: int
+    current_owner: str
+    current_reviewer: str
+    current_generation: int
+    hop_event_ids: tuple[str, ...]
+    approval_ts: str
+    approval_actor: str
+
+    def evidence(self) -> dict[str, object]:
+        return {
+            "approval_ts": self.approval_ts,
+            "approval_actor": self.approval_actor,
+            "original_owner": self.original_owner,
+            "original_reviewer": self.original_reviewer,
+            "original_generation": self.original_generation,
+            "hop_event_ids": list(self.hop_event_ids),
+        }
+
+
+def plan_approved_assignment_restoration(
+    task_id: object,
+    events: object,
+    *,
+    current_owner: object,
+    current_reviewer: object,
+    current_generation: object,
+    handoffs: object = (),
+) -> ApprovedAssignmentRestoration:
+    """Prove the owner/reviewer pair an approval was granted under.
+
+    ``events`` is the ordered audit history of one task.  Nothing here consults
+    the current names as evidence: the original pair is read from the first
+    canonical reassignment that left the approval, then corroborated by the
+    assignment that preceded the approval and by the original finalize
+    handoff.  Every gap is collected so a refusal lists all missing evidence.
+    The function is pure: it never mutates its inputs.
+    """
+
+    tid = str(task_id or "").strip()
+    owner_now = str(current_owner or "").strip()
+    reviewer_now = str(current_reviewer or "").strip()
+    problems: list[str] = []
+    if isinstance(current_generation, bool) or not isinstance(current_generation, int) or current_generation < 1:
+        raise TransitionError("approved assignment restoration: current generation is invalid")
+    rows = [e for e in (events or []) if isinstance(e, Mapping) and str(e.get("task_id") or "").strip() == tid]
+    approval_index = max(
+        (i for i, e in enumerate(rows) if str(e.get("type") or "") in _RESTORATION_APPROVAL_EVENT_TYPES),
+        default=None,
+    )
+    if approval_index is None:
+        raise TransitionError(
+            "approved assignment restoration refused; missing: independent review_approved audit event"
+        )
+    approval = rows[approval_index]
+    approval_actor = str(approval.get("agent") or "").strip()
+    approval_ts = str(approval.get("ts") or "").strip()
+    if not approval_actor or not approval_ts:
+        problems.append("approval event actor/timestamp")
+
+    before = rows[:approval_index]
+    after = rows[approval_index + 1 :]
+
+    # Anything written after the approval besides assignment hops is a second
+    # writer or an undecided ruling; the pair is then not uniquely provable.
+    hops: list[ValidatedAssignmentActivityEvent] = []
+    for event in after:
+        kind = str(event.get("type") or "")
+        if kind not in _RESTORATION_NEUTRAL_EVENT_TYPES:
+            problems.append(f"post-approval {kind or 'untyped'} event by {event.get('agent')!r}")
+            continue
+        if kind != "task_reassigned":
+            continue
+        validated = validate_assignment_activity_event(event)
+        if validated is None:
+            # Narrative lines use from_owner/to_owner; a digest-bearing shape
+            # that fails validation is a tampered or foreign hop.
+            if "new_owner" in event or "new_reviewer" in event or "old_owner" in event:
+                problems.append("non-canonical task_reassigned event in the chain")
+            continue
+        if validated.legacy_ungenerated:
+            problems.append("legacy ungenerated reassignment in the chain")
+            continue
+        hops.append(validated)
+    if not hops:
+        problems.append("no canonical reassignment after the approval")
+
+    original_owner = original_reviewer = ""
+    original_generation = 0
+    if hops:
+        first = hops[0]
+        original_owner, original_reviewer = first.old_owner, first.old_reviewer
+        original_generation = int(first.old_generation or 0)
+        if original_reviewer.casefold() != approval_actor.casefold():
+            problems.append("first reassignment does not leave the approving reviewer")
+        if not original_owner or original_owner.casefold() == original_reviewer.casefold():
+            problems.append("original owner/reviewer are not independent")
+        cursor = (first.old_owner, first.old_reviewer, first.old_generation)
+        last_ts = None
+        for hop in hops:
+            if (hop.old_owner, hop.old_reviewer, hop.old_generation) != cursor:
+                problems.append("reassignment chain has a gap or fork")
+                break
+            if hop.task_id != tid:
+                problems.append("reassignment chain names another task")
+                break
+            if last_ts is not None and hop.timestamp <= last_ts:
+                problems.append("reassignment chain ordering is ambiguous")
+                break
+            last_ts = hop.timestamp
+            cursor = (hop.new_owner, hop.new_reviewer, hop.generation)
+        else:
+            if (
+                cursor[0].casefold() != owner_now.casefold()
+                or cursor[1].casefold() != reviewer_now.casefold()
+                or cursor[2] != current_generation
+            ):
+                problems.append("chain end does not explain the canonical owner/reviewer/generation")
+        if (
+            owner_now.casefold() == original_owner.casefold()
+            and reviewer_now.casefold() == original_reviewer.casefold()
+        ):
+            problems.append("assignment already equals the approved pair")
+
+        # The assignment that preceded the approval must name the same pair.
+        prior = None
+        for event in before:
+            kind = str(event.get("type") or "")
+            if kind == "task_reassigned":
+                v = validate_assignment_activity_event(event)
+                if v is not None:
+                    prior = (v.new_owner, v.new_reviewer)
+            elif kind == "assign" and event.get("new_owner") and event.get("new_reviewer"):
+                prior = (str(event["new_owner"]), str(event["new_reviewer"]))
+        if prior is None:
+            problems.append("assignment event preceding the approval")
+        elif (prior[0].casefold(), prior[1].casefold()) != (
+            original_owner.casefold(), original_reviewer.casefold()
+        ):
+            problems.append("pre-approval assignment differs from the pair left by the first hop")
+
+        original_handoff = any(
+            isinstance(h, Mapping)
+            and str(h.get("task_id") or "") == tid
+            and str(h.get("to") or "").casefold() == original_owner.casefold()
+            and str(h.get("from") or "").casefold() == approval_actor.casefold()
+            and str(h.get("status") or "") == "done"
+            for h in (handoffs or ())
+        )
+        if not original_handoff:
+            problems.append("completed original finalize handoff")
+
+    if problems:
+        raise TransitionError(
+            "approved assignment restoration refused; missing or inconsistent: "
+            + "; ".join(dict.fromkeys(problems))
+        )
+    return ApprovedAssignmentRestoration(
+        original_owner=original_owner,
+        original_reviewer=original_reviewer,
+        original_generation=original_generation,
+        current_owner=owner_now,
+        current_reviewer=reviewer_now,
+        current_generation=current_generation,
+        hop_event_ids=tuple(h.event_id for h in hops),
+        approval_ts=approval_ts,
+        approval_actor=approval_actor,
+    )
+
+
 # The one lifecycle table used by canonical commands.  Self-transitions are
 # present only for commands that update progress without changing lifecycle.
 _COMMAND_TRANSITIONS: dict[tuple[TaskState, TaskAction], TaskState] = {
@@ -431,6 +619,7 @@ _COMMAND_TRANSITIONS: dict[tuple[TaskState, TaskAction], TaskState] = {
     # which proves the exact delivery and review bindings still agree.
     (TaskState.BLOCKED, TaskAction.RESUME_INTEGRATION): TaskState.REVIEW_APPROVED,
     (TaskState.REVIEW_APPROVED, TaskAction.DONE): TaskState.DONE,
+    (TaskState.REVIEW_APPROVED, TaskAction.RESTORE_APPROVED_ASSIGNMENT): TaskState.REVIEW_APPROVED,
 }
 
 for _state in (
