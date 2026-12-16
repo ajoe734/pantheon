@@ -4,7 +4,7 @@
   "reviewer": "Codex",
   "development_for": "INTRADAY-KBAR-CONNECTOR-20261111",
   "previous_delivery": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2",
-  "base_sha": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "base_sha": "b9b0cab5d1af529bf141aebaf5cc448a052f26a3",
   "preserved_deliveries": [
     "PR #8938 (ad5069059c): dev_docker_builder_cache_bytes build-cache query fix in scripts/deploy_nonprod_vm.sh is completely untouched."
   ],
@@ -154,6 +154,18 @@
       }
     ]
   },
+  "ci_red_fix": {
+    "returned_pr": 9010,
+    "returned_head_sha": "3de4670dae11fef028ef78d5062b5b9845256395",
+    "failed_check": "Test sweep (shard 0) (run 49844526678, job 153587470614)",
+    "root_cause": "CI Batch 19 (10 files, 600s batch timeout) timed out and exceeded the 25-minute job cap because scripts/test_finmind_kbar_release_preflight.py ran 286 full deploy_nonprod_vm.sh --refresh-only subprocesses with python3 docker stubs (877.77s solo).",
+    "fix": "Kept scripts/deploy_nonprod_vm.sh byte-identical to Codex-approved 3de4670dae (524,205 bytes). Replaced python3 docker/ssh/gcloud stubs with pure-bash stubs in scripts/test_finmind_kbar_release_preflight.py, routed exhaustive payload permutation matrices directly to extracted _finmind_kbar_1m_guarded_exec() from scripts/deploy_nonprod_vm.sh while preserving formal --refresh-only entrypoint tests across every defect/contract class, and trimmed duplicate blocking/non-blocking calls on identical bash exit paths (170 tests total, zero dropped cases).",
+    "timings": {
+      "before_solo": "147 passed in 877.77s (0:14:37)",
+      "after_solo": "170 passed in 147.98s (0:02:27)",
+      "after_ci_batch_19": "323 passed, 15 skipped, 15 subtests passed in 187.90s (0:03:07) across all 10 Batch 19 files (vs 600s CI batch timeout)"
+    }
+  },
   "reproduction": {
     "base_sha": "6946c32ac812be0b7deb8f59574669404eab0c0a",
     "entrypoint": "bash scripts/deploy_nonprod_vm.sh --refresh-only --non-blocking --connector-id tw-finmind-kbar-1m --allowed-hosts api.finmindtrade.com --dataset tw_price_1m --output <outcome.json>",
@@ -174,7 +186,7 @@
       "run_finmind_kbar_1m_session": "Resolves controller token and invokes _finmind_kbar_1m_guarded_exec run without stderr suppression; outer guard reads stdin, rejects non-finite or non-UTF-8 JSON, and omits requests_made on kbar_1m_run_no_receipt.",
       "execute_bounded_source_refresh_entrypoint": "Reads preflight/run JSON via stdin (avoiding E2BIG), extracts KBar status/reason fail-closed (validating dict, finite JSON, UTF-8 representability, allowed status, and non-empty string reason without || true fallback to completed), streams base_json to write_bounded_refresh_outcome() over fd 3 (zero temp files) with capped argv reason and strict JSON output, and preserves non-blocking exit 0 / blocking exit 1 and steady restore."
     },
-    "scripts/test_finmind_kbar_release_preflight.py": "Isolated offline regression suite (147 tests) invoking the formal deploy_nonprod_vm.sh --refresh-only entrypoint (blocking and --non-blocking, plus --bounded-runtime-run) against isolated managed directories with allowlisted environment, explicit DEV_DEPLOY_SSH_HOST='', failing ssh/gcloud stubs, isolated STEADY_CHECK_PROC_ROOT/STEADY_CHECK_TMP_DIR/TMPDIR/BOUNDED_RUNTIME_STATE_ROOT under tmp_path, deterministic run ID (90100001) and timestamps (2026-12-09T08:00:00Z), and strict RFC 8259 + UTF-8 representability outcome parsing: covers missing/unusable scripts, non-UTF-8/secret redaction, lone/reversed UTF-16 surrogates vs valid paired emoji escapes, identity mismatch, illegal control/whitespace (0x1E/0x0C/0x0B/BOM) vs valid RFC 8259 whitespace, priority canonical fields and requests_made preservation after 28/35 meta keys, duplicate JSON keys, verified requests_made preservation and unknown-count omission on failed runs, contradictory error/error_code and conflicting nonzero/invalid exit_code plus absent/zero exit_code controls, completed semantic checks, non-finite JSON rejection, 135KB oversized outputs, multibyte CJK/emoji/control UTF-8 and JSON byte-bound regressions, outer SSH/proc/run-id/clock isolation regressions, complete managed version runs, missing credential skip, fd-3 outcome streaming without mktemp, and unrelated official connector."
+    "scripts/test_finmind_kbar_release_preflight.py": "Isolated offline regression suite (170 tests) combining fast pure-bash docker/ssh/gcloud stubs, dedicated formal deploy_nonprod_vm.sh --refresh-only (and --bounded-runtime-run) entrypoint tests across every defect/contract class, and direct extracted _finmind_kbar_1m_guarded_exec() permutation matrices under an allowlisted offline environment (DEV_DEPLOY_SSH_HOST='', failing ssh/gcloud stubs, isolated STEADY_CHECK_PROC_ROOT/STEADY_CHECK_TMP_DIR/TMPDIR/BOUNDED_RUNTIME_STATE_ROOT under tmp_path, deterministic run ID 90100001 and timestamps 2026-12-09T08:00:00Z, strict RFC 8259 + UTF-8 JSON validation): covers missing/unusable scripts, non-UTF-8/secret redaction, lone/reversed UTF-16 surrogates vs valid paired emoji escapes, identity mismatch, illegal control/whitespace (0x1E/0x0C/0x0B/BOM) vs RFC 8259 whitespace, priority canonical fields and requests_made preservation after 28/35 meta keys, duplicate keys, verified requests_made preservation and unknown-count omission on failed runs, contradictory error/error_code and conflicting nonzero/invalid exit_code plus absent/zero controls, completed semantic checks, non-finite JSON rejection, 135KB oversized outputs, multibyte UTF-8/JSON byte-bound regressions, outer SSH/proc/run-id/clock isolation, complete managed version runs, missing credential skip, fd-3 outcome streaming without mktemp, and unrelated official connector."
   },
   "runtime_budget": {
     "new_recurring_jobs": 0,
@@ -245,34 +257,34 @@
       },
       {
         "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
-        "result": "11 tests in 5.794s OK; storage_manifest_check.v1 passed=true, failures=[]",
+        "result": "11 tests in 3.757s OK; storage_manifest_check.v1 passed=true, failures=[]",
         "exit_status": 0
       }
     ],
     "test_batches": [
       {
-        "command": "DEV_DEPLOY_SSH_HOST=offline.invalid .venv-pantheon/bin/python3 -m pytest -q scripts/test_finmind_kbar_release_preflight.py -k \"surrogate or paired_emoji\"",
-        "result": "9 passed, 138 deselected in 77.20s (0:01:17)",
+        "command": "DEV_DEPLOY_SSH_HOST=offline.invalid .venv-pantheon/bin/python3 -m pytest -q scripts/test_finmind_kbar_release_preflight.py",
+        "result": "170 passed in 147.98s (0:02:27)",
         "exit_status": 0
       },
       {
-        "command": "DEV_DEPLOY_SSH_HOST=offline.invalid .venv-pantheon/bin/python3 -m pytest -q scripts/test_finmind_kbar_release_preflight.py",
-        "result": "147 passed in 877.77s (0:14:37)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_finmind_kbar_release_preflight.py scripts/test_import.py scripts/test_journal_compose_contract.py scripts/test_l2_extraction_deploy_switch_contract.py scripts/test_lifecycle_projector_legacy_retire.py scripts/test_loop_product_recovery_matrix.py scripts/test_m7_canary_closeout.py scripts/test_measure_hosted_storage.py scripts/test_memory_llm_bridge_deploy_switch_contract.py scripts/test_migrate_ingest_receipts.py",
+        "result": "323 passed, 15 skipped, 15 subtests passed in 187.90s (0:03:07)",
         "exit_status": 0
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"kbar or taifex or outcome\"",
-        "result": "42 passed, 202 deselected, 1 warning in 106.05s (0:01:46)",
+        "result": "42 passed, 202 deselected, 1 warning in 69.63s (0:01:09)",
         "exit_status": 0
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_kbar_availability.py",
-        "result": "62 passed in 3.73s",
+        "result": "62 passed in 2.88s",
         "exit_status": 0
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"build_cache or diagnostics_bound or docker_storage or bounded_refresh\"",
-        "result": "87 passed, 268 deselected in 74.12s (0:01:14)",
+        "result": "87 passed, 268 deselected in 43.37s",
         "exit_status": 0
       },
       {
@@ -292,7 +304,7 @@
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py scripts/test_dev_storage_budget_workflow.py",
-        "result": "42 passed in 20.28s",
+        "result": "42 passed in 12.75s",
         "exit_status": 0
       },
       {
@@ -302,7 +314,7 @@
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q tests/test_release_gate_contract.py scripts/git/test_check_commit_trailers_independent_review.py scripts/git/test_diff_budget.py",
-        "result": "54 passed, 2 subtests passed in 7.65s",
+        "result": "54 passed, 2 subtests passed in 4.60s",
         "exit_status": 0
       },
       {
@@ -312,7 +324,7 @@
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_worker_commit.py scripts/git/test_index_safety.py",
-        "result": "37 passed, 2 subtests passed in 8.10s",
+        "result": "37 passed, 2 subtests passed in 5.79s",
         "exit_status": 0
       },
       {
