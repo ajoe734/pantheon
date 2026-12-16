@@ -128,6 +128,9 @@
   "review_round_22_hardening": {
     "1_quarantine_original_shard_and_incoming_row_stamps_and_dataset": "Hardened check_quarantine_originals in acceptance/intraday_hosted.py: (a) on q_shard_rows, enforce dataset == 'tw_price_1m' when present (failing closed with not_minute_data), boolean guard on CONTENT_FIELDS, and both reconciled_at is None and bar_availability_ts is None (failing closed with readmit_quarantine_binding_mismatch on any fabricated or pre-reconciliation timestamp, without relying on hash mutation), while preserving omitted keys and native FinMindTaiwanKBarAdapter.normalize_kbar_payload JSON null timestamps; (b) on the shared incoming_rows loop, uniformly enforce dataset == 'tw_price_1m' when present (not_minute_data) and reconciled_at is None and bar_availability_ts is None (readmit_quarantine_binding_mismatch) across all incoming-raw quarantine paths."
   },
+  "review_round_23_hardening": {
+    "1_shared_official_source_ref_and_daily_bars_date_verification": "Added shared verify_official_ref helper in acceptance/intraday_hosted.py and wired all three official source-ref sites: check_official_source_ref (sidecars), check_quarantine_originals reconciliation_fail detail.source_refs.official, and check_quarantine_originals reconciliation_official_row_conflict detail.source_refs.official list (with rec_official_reader propagated from check_readmitted_origin). For reader=='daily_bars' (matching intraday_reconcile.py:563-574, 628-634), requires exact keys {reader, path, line, line_sha256, content_digest, source_id}, exact session date path daily_bars/_manifest/date=<day>.json, line is None, source_id is None, non-zero 64-hex content_digest, official_available_at == <day>T14:30:00+08:00 on sidecars, checked_at >= <day>T14:30:00+08:00 on reconciliation_fail, single reader and single content_digest across reconciliation_official_row_conflict items, and same-line_sha256 reader agreement between sidecar and quarantine detail; preserves run_files legal write-date partition paths (.jsonl, positive int line, optional trimmed source_id, non-daily_bars paths), same-day official revisions, and existing volume basis without touching services/* or SD tolerances."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -136,36 +139,45 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 96,
+      "total_collected": 97,
       "batches": [
-        "Slice 0:28: 28 passed in 16.20s (exit 0)",
-        "Slice 28:43: 15 passed in 31.07s (exit 0)",
-        "Slice 43:52: 9 passed in 48.38s (exit 0)",
-        "Slice 52:64: 12 passed in 192.57s (exit 0)",
-        "Slice 64:80: 16 passed in 119.25s (exit 0)",
-        "Slice 80:86: 6 passed in 292.39s (exit 0)",
-        "Slice 86:90: 4 passed in 175.71s (exit 0)",
-        "Slice 90:93: 3 passed in 173.98s (exit 0)",
-        "Slice 93:96: 3 passed in 172.44s (exit 0)"
+        "Slice 0:28: 28 passed in 13.72s (exit 0)",
+        "Slice 28:43: 15 passed in 26.80s (exit 0)",
+        "Slice 43:52: 9 passed in 40.95s (exit 0)",
+        "Slice 52:64: 12 passed in 190.97s (exit 0)",
+        "Slice 64:80: 16 passed in 99.68s (exit 0)",
+        "Slice 80:86: 6 passed in 342.94s (exit 0)",
+        "Slice 86:90: 4 passed in 156.85s (exit 0)",
+        "Slice 90:93: 3 passed in 168.85s (exit 0)",
+        "Slice 93:96: 3 passed in 163.64s (exit 0)",
+        "Slice 96:97 (test_round23): 1 passed in 76.94s (exit 0)"
       ],
-      "summary": "96 passed / 96 collected (0 failed, 0 skipped)"
+      "summary": "97 passed / 97 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 90.79s (exit 0)",
-        "Slice 116:232: 116 passed in 102.60s (exit 0)",
-        "Slice 232:348: 116 passed in 76.36s (exit 0)"
+        "Slice 0:116: 116 passed in 66.46s (exit 0)",
+        "Slice 116:232: 116 passed in 90.41s (exit 0)",
+        "Slice 232:348: 116 passed in 71.45s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 3.58s (exit 0)"
+      "summary": "22 passed in 2.41s (exit 0)"
+    },
+    "post_fix_intraday_reconcile_and_bounds_suites": {
+      "files": [
+        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified): 88 passed in 49.62s (exit 0)",
+        "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 6 passed in 24.60s (exit 0)"
+      ]
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round23_official_source_ref_daily_bars_and_run_files": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains 2026-11-13: built 2026-11-10 and 2026-11-13 identical OHLCV via DailyBarsStore.write_day + OfficialDaily.from_snapshot(reader='daily_bars') across Shape A (readmit_after_refetch), Shape B (same-day revision reconcile_symbol_day), normal reconciled 2026-11-12 day, reconciliation_official_row_conflict -> readmit_after_refetch, daily_bars + 4-component volume basis, and run_files legal write-date partitions (2026-11-16/run-01.jsonl -> 2026-11-17/run-02.jsonl -> 2026-11-18/run-03.jsonl)",
+      "negative_round23_official_source_ref_tampering": "exit 1, verdict=unproven, sessions=19 (target day excluded from sessions and readmitted): rejects sidecar source_refs.official.path -> date=2026-11-10.json or date=2099-12-31.json or full 2026-11-10 ref swap with synced official_row_hash across Shape A/B (-> official_source_ref_invalid), quarantine detail.source_refs.official.path -> date=2026-11-10.json or full 2026-11-10 swap across Shape A/B (-> readmit_quarantine_binding_mismatch), deleted/empty/all-zero content_digest (-> missing_native_source_refs / official_source_ref_invalid / readmit_quarantine_binding_mismatch), missing/invalid reader, non-null line/source_id, wrong official_available_at/early checked_at, reconciliation_official_row_conflict single-item wrong date/swap/deleted/mismatched content_digest (-> readmit_quarantine_binding_mismatch), normal reconciled 2026-11-12 wrong-date path (-> official_source_ref_invalid), and run_files sidecar pointing to daily_bars/_manifest/date=2026-11-10.json or 2026-11-13.json (-> official_source_ref_invalid)",
       "positive_round22_quarantine_shard_and_incoming_dataset_and_null_stamps": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains target day across _setup_2603_readmitted (omitted stamps/dataset and explicit dataset='tw_price_1m'), native FinMindTaiwanKBarAdapter.normalize_kbar_payload no_official_row -> readmit_after_refetch (explicit JSON null reconciled_at/bar_availability_ts and omitted dataset), and _quarantine_via_backfill_conflict -> readmit_after_refetch (omitted dataset and explicit dataset='tw_price_1m')",
       "negative_round22_quarantine_shard_and_incoming_stamps_and_dataset": "exit 1, verdict=unproven, sessions=19 (target readmitted day excluded from sessions and readmitted): rejects mutating ONLY normalized/tw_price_1m/<day>/2603.jsonl.gz row[0] without re-hashing to reconciled_at/bar_availability_ts='2099-01-01T00:00:00Z' or '<day>T09:00:00Z' (-> readmit_quarantine_binding_mismatch) or dataset='tw_price_daily'/None/'' (-> not_minute_data) on both _setup_2603_readmitted and native FinMindTaiwanKBarAdapter no_official_row -> readmit_after_refetch; rejects _quarantine_via_backfill_conflict incoming_rows[0] dataset='tw_price_daily'/None/'' (-> not_minute_data) and reconciled_at/bar_availability_ts='2099-01-01T00:00:00Z' (-> readmit_quarantine_binding_mismatch)",
       "positive_round21_published_at_tz_and_optional": "exit 0, verdict=passed, sessions=20, rejected=[], chain:c1 passed on D+1 2330/2026-11-11 readmitted fixture (via FinMindTaiwanKBarAdapter.normalize_kbar_payload + _drop_base_sessions(days=(T,'2026-10-13'))) for matching raw/row timestamps, split main+raw.add per-response timestamps, equivalent +08:00 timezone offsets (08:20Z == 16:20+08:00, 07:55Z == 15:55+08:00) on raw envelopes and .readmitted.jsonl.gz rows, and omitted optional provider_published_at on both sides or either side",
