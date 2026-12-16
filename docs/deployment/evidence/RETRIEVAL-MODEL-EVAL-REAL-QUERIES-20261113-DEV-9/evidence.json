@@ -4,7 +4,7 @@
   "problem_class": "RC2 case-file query attribution",
   "owner": "Codex",
   "reviewer": "Claude2",
-  "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
   "comparison_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
   "baseline_check": "The comparison commit is an ancestor of the base. No changes between them in services/search/evaluation or services/search/tests/test_retrieval*.",
   "hosted_evidence": false,
@@ -22,6 +22,17 @@
     "runtime": "On demand. Existing limits of 5000 log rows and 2000 owner reads per invocation remain. No scheduled job or new persistent storage. No hosted writes or model changes."
   },
   "verification": [
+    {
+      "source_commit": "7aa03748a154cec9b3e47f7fd56da1df6451a982",
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Temporary Python 3.12 with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 using its bundled dictionary. Isolated loopback PostgreSQL 16.10 with pgvector/pgvector:0.8.0-pg16 via scripts/disposable_container.py, tmpfs and automatic removal on stop. Container stopped after the run.",
+      "regression": "On 6c610dd7f6 with the new tests, pytest -k helped in test_retrieval_label_provenance.py failed 2 and passed 6. The map key supplied a missing or empty Memory decision_id and incorrectly labelled evi-long. The evaluator now requires the mark itself to name the exact decision. All 21 provenance tests passed including the matching control.",
+      "passed": 167,
+      "skipped": 0,
+      "warnings": 18,
+      "exit": 0,
+      "seconds": 266.03
+    },
     {
       "source_commit": "eb3660bc2a901dcc47f673cebab03349da5bb543",
       "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
@@ -69,6 +80,14 @@
   "collection_correction": "The intermediate replay anchor message overstated collection by one. The first integrated run collected and passed 151 tests with zero skips. The final run includes two additional conflicting-request cases.",
   "parent_handoff": "After independent review and merge, RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted Search version verification, natural sample inventory and evaluation under services/search/evaluation/README.md, Read-only cohort inventory. No parent candidate or hosted acceptance changed.",
   "residual_findings": [
+    {
+      "class": "RC1 WP1.4 required checks, retention window on the required path",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49911710937/job/153826811920",
+      "head": "7ace5415bb999b3f0bc3a91a8ba706dc696f0290",
+      "finding": "Shard 0 passed 498 files and failed only scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day at line 196. The unpinned ingest-000003 fixture dates to 2026-11-16T21:36:00Z. The scheduler applies the 30-day retention window against real UTC.",
+      "reproduction": "timeout 60 python3 -m pytest -q -rs -p no:cacheprovider --tb=short scripts/test_migrate_ingest_receipts.py returned 1 with 15 passed and 1 failed. The same test alone failed at line 196 on files extracted from dev 54aed7b7da. With only scheduler.datetime.now controlled in memory, the dev test passed at 2026-12-16T21:36:00Z and failed at 21:36:01Z and the CI time of 21:50:44Z.",
+      "follow_up": "Coordinator to route the fixture to the source ingestion owner under the existing retention-window class. Pin the test clock to its fixture date, preserve both assertions and rerun shard 0. No ingestion, runtime clock, retention policy or CI changes in this Search PR."
+    },
     {
       "class": "WP1.4 required checks",
       "run": "https://github.com/ajoe734/pantheon/actions/runs/49906540853",
