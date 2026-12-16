@@ -12,6 +12,7 @@
   "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
   "artifacts": [
     "acceptance/intraday_hosted.py",
+    "acceptance/test_intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
     "docs/deployment/evidence/INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2/evidence.json"
   ],
@@ -19,7 +20,8 @@
     "original_task_preserved": "INTRADAY-HOSTED-ACCEPTANCE-20261111 retains its original delivery and external hosted acceptance responsibility; this task neither modifies INTRADAY-HOSTED-ACCEPTANCE-20261111 nor claims hosted pass.",
     "formal_entrypoint": "python -m acceptance.intraday_hosted <receipt-dir> --host <HOSTNAME> --store-path <INTRADAY_STORE_ROOT> [--backend-sha SHA --frontend-sha SHA]",
     "untouched_surfaces": [
-      "acceptance/test_intraday_hosted.py (348 existing tests kept unmodified as baseline regression denominator)",
+      "acceptance/intraday_hosted.py (byte-identical to Codex-approved b1700df485a79bdb52a6f10e0a3036bba0b57a0e)",
+      "acceptance/test_intraday_hosted.py test functions/assertions (all 348 existing tests kept unmodified as baseline regression denominator; only build()/day_rows/is_trading_day test-speed harness optimized)",
       "services/source_ingestion/intraday_reconcile.py",
       "services/source_ingestion/intraday_store.py",
       "services/source_ingestion/intraday_snapshot_projection.py",
@@ -28,6 +30,25 @@
       "official volume basis / daily_bars vs run_files reader selection (tracked separately)"
     ],
     "offline_only_note": "All verifications in this manifest used isolated offline fixtures built with real IntradayStore, intraday_reconcile, intraday_snapshot_projection, and LatestMarketSnapshotStore; nothing here is hosted evidence or hosted acceptance."
+  },
+  "ci_sweep_timeout_fix": {
+    "trigger": "PR #9009 Branch CI Gate run 49914712980 (job 153838139337, Test sweep shard 0) timed out in Batch 14 (10 acceptance/ files under --timeout 600 and 25m step cap) after ~1,267s in test_intraday_hosted_native_records.py + 311s in test_intraday_hosted.py.",
+    "root_cause": "test_intraday_hosted_native_records._run_cli spawned 151+ subprocess invocations of python -m acceptance.intraday_hosted (re-importing and re-verifying all 20 days per call) and called build() 51 times (~1.5-2.6s each), while _memo_check_sessions only cached whole-store digests (re-verifying all 20 unchanged days on every 1-day mutation) and uncached probe.is_trading_day / copy.deepcopy(rows) added per-call overhead.",
+    "changes": [
+      "acceptance/test_intraday_hosted.py (harness lines 1-297 only): process-cached _build_fresh() template in build(root) with atexit cleanup; added byte-content-keyed _memo_day_rows (caching only unchanged, non-quarantined, non-symlink, passing kind=='reconciled' days with flat-row shallow dict cloning and now <= bar_availability_ts / official_conflicts guards), lru_cache-backed _memo_is_trading_day, and memoized_unchanged_days() context manager.",
+      "acceptance/test_intraday_hosted_native_records.py (_run_cli + imports only): execute probe.main([str(root.resolve()), '--host', HOST, '--store-path', STORE_PATH]) in-process under memoized_unchanged_days() and contextlib.redirect_stdout while preserving unmemoized probe.main (abs/rel) and real subprocess.run CLI coverage in test_combined_native_patterns_pass_through_formal_cli_entrypoint.",
+      "acceptance/intraday_hosted.py: zero diff relative to Codex-approved b1700df485a79bdb52a6f10e0a3036bba0b57a0e."
+    ],
+    "before_after_timings": {
+      "test_intraday_hosted.py": "311.0s on CI (427.5s Batch 14 on dev) -> 58.57s standalone (real 59.387s), 348 passed, exit 0",
+      "test_intraday_hosted_native_records.py": "~1,267s sum of slices -> 108.49s standalone (real 1m49.349s), 98 passed, exit 0",
+      "batch_14_10_file_sweep": "1103 passed, 5 warnings in 421.56s (real 7m4.686s), exit 0 — below CI's 600s per-batch timeout (vs origin/dev Batch 14 at 427.5s and prior >600s timeout + 25m step timeout)",
+      "ci_guards": "python3 scripts/ci_test_inventory.py check (test inventory ok) + python3 scripts/check_test_wall_clock.py check (test wall-clock check: ok), exit 0",
+      "real_cli_subprocess_smoke": "python3 -m acceptance.intraday_hosted positive exit 0 (verdict=passed, sessions=21, 95 files unchanged) and negative replay exit 1 (verdict=unproven, reason=replay_not_evidence, 95 files unchanged)"
+    },
+    "residual_findings": [
+      "Pre-existing unrelated failure on origin/dev (54aed7b7da, CI run 49913733242): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day fails on wall-clock boundary; already tracked by Codex task DEV-FIX-449ECB9ED73EB315 (PR #9027, open at handoff time) and intentionally untouched outside task scope."
+    ]
   },
   "fixes_implemented": {
     "1_check_release_binding_pcb_only_decision": {
@@ -143,39 +164,27 @@
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
       "total_collected": 98,
-      "batches": [
-        "Slice 0:28: 28 passed in 19.61s (exit 0)",
-        "Slice 28:43: 15 passed in 33.96s (exit 0)",
-        "Slice 43:52: 9 passed in 47.29s (exit 0)",
-        "Slice 52:64: 12 passed in 173.62s (exit 0)",
-        "Slice 64:80: 16 passed in 102.40s (exit 0)",
-        "Slice 80:86: 6 passed in 273.08s (exit 0)",
-        "Slice 86:90: 4 passed in 157.34s (exit 0)",
-        "Slice 90:93: 3 passed in 153.61s (exit 0)",
-        "Slice 93:96: 3 passed in 154.71s (exit 0)",
-        "Slice 96:98 (test_round23 + test_round24): 2 passed in 151.71s (exit 0)"
-      ],
-      "summary": "98 passed / 98 collected (0 failed, 0 skipped)"
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
+      "exit_code": 0,
+      "duration": "108.49s (real 1m49.349s)",
+      "summary": "98 passed / 98 collected in single foreground run (0 failed, 0 skipped; down from ~1,267s pre-optimization)"
     },
     "post_fix_existing_probe_regression_suite": {
-      "file": "acceptance/test_intraday_hosted.py (unmodified)",
+      "file": "acceptance/test_intraday_hosted.py (test functions/assertions unmodified; test-speed harness optimized)",
       "total_collected": 348,
-      "batches": [
-        "Slice 0:116: 116 passed in 65.24s (exit 0)",
-        "Slice 116:232: 116 passed in 83.85s (exit 0)",
-        "Slice 232:348: 116 passed in 62.31s (exit 0)"
-      ],
-      "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted.py",
+      "exit_code": 0,
+      "duration": "58.57s (real 59.387s)",
+      "summary": "348 passed / 348 collected in single foreground run (exit 0; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 2.39s (exit 0)"
+      "summary": "22 passed in 5.16s (real 6.206s, exit 0)"
     },
     "post_fix_intraday_reconcile_and_bounds_suites": {
       "files": [
-        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified): 88 passed in 37.01s (exit 0)",
-        "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 6 passed in 16.67s (exit 0)"
+        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified) + services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 94 passed (88 + 6) in 90.63s (real 1m32.288s, exit 0)"
       ]
     },
     "post_fix_formal_cli_entrypoint": {

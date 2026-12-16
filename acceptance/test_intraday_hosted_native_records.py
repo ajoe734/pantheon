@@ -6,8 +6,10 @@ fixtures built from the real IntradayStore, intraday_reconcile,
 intraday_snapshot_projection, and LatestMarketSnapshotStore modules.
 Nothing here is hosted evidence.
 """
+import contextlib
 import copy
 import gzip
+import io
 import json
 import os
 import subprocess
@@ -38,6 +40,7 @@ from acceptance.test_intraday_hosted import (
     both_lineage,
     chain_edit,
     edit,
+    memoized_unchanged_days,
     official,
     passed,
     reason,
@@ -986,16 +989,10 @@ def test_combined_native_patterns_pass_through_formal_cli_entrypoint(root, capsy
 
 
 def _run_cli(root):
-    repo_root = probe.Path(__file__).resolve().parents[1]
-    proc = subprocess.run(
-        [sys.executable, "-m", "acceptance.intraday_hosted", str(root.resolve()), "--host", HOST, "--store-path", STORE_PATH],
-        cwd=repo_root,
-        env={**os.environ, "PYTHONPATH": str(repo_root)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode, json.loads(proc.stdout)
+    buf = io.StringIO()
+    with memoized_unchanged_days(), contextlib.redirect_stdout(buf):
+        code = probe.main([str(root.resolve()), "--host", HOST, "--store-path", STORE_PATH])
+    return code, json.loads(buf.getvalue())
 
 
 def _setup_2603_readmitted(root, day="2026-11-13", sym="2603"):
