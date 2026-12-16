@@ -3,11 +3,11 @@
   "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
   "owner": "Codex",
   "reviewer": "Antigravity2",
-  "base_commit": "0ffd14f5601498a3a66a0c9d1856bd7998cc457a",
+  "base_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
   "scope": "Offline receipt verification only. Human/Ops retains external acceptance and release verification on the original task.",
   "artifacts_sha256": {
-    "acceptance/regime_hosted.py": "e27ecdbba2578e9a4fee404330126518bd15919be442ddaff392aab3c1e80abf",
-    "acceptance/test_regime_hosted.py": "e6aaf271287159196884c5fbe10ce94e10e7c74e7553d8072e0ebc7fbd37bf3f"
+    "acceptance/regime_hosted.py": "7e30000087cfc32339b392f282101005916045bad07b12e7d694694a7d47d987",
+    "acceptance/test_regime_hosted.py": "84faf3c98ddc5e165633531c3dfa564c0e8062cb9920342e45e18d111acc34a6"
   },
   "hand_back": {
     "command": "python -m acceptance.regime_hosted DIR --tenant TENANT --session YYYY-MM-DD",
@@ -20,7 +20,13 @@
   "verification": {
     "command": "python -m pytest -q acceptance/test_regime_hosted.py acceptance/test_persona_day.py -x",
     "exit_code": 0,
-    "passed": 146,
+    "passed": 154,
+    "ci_repair": {
+      "previous_failure": "https://github.com/ajoe734/pantheon/actions/runs/49881046258/job/153716792340",
+      "cause": "Importing RegimeConfig during test collection required NumPy in the service sweep.",
+      "offline_check": "All 86 regime tests passed with numpy, pandas and services.research.regime blocked in sys.modules. The CLI regression repeats this isolation in a fresh process.",
+      "contract_check": "Compared the pinned limits for five gates, volatility cadence and approver with Research RegimeConfig and registration.APPROVER. Registry versions matched registration._semver for SHA-256 of decimal strings 0 through 999. Recheck these values when Research changes the paper contract."
+    },
     "offline_positive_fixture": {
       "models": 1,
       "market_states": 1,
