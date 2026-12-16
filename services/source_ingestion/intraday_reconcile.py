@@ -321,6 +321,22 @@ def _skipped_identity(rec: Any, body: Any = None) -> tuple[str, str] | None:
     return None
 
 
+def _jsonl_lines(path: Path) -> Iterable[tuple[int, str]]:
+    """Stream lines, excluding the newline from the provenance hash."""
+    with path.open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            yield number, line.removesuffix("\n")
+
+
+@dataclass(frozen=True)
+class _OfficialSession:
+    day: str
+    symbols: frozenset[str]
+
+    def includes(self, symbol: str, day: str) -> bool:
+        return day == self.day and _bare(symbol) in self.symbols
+
+
 class OfficialDaily:
     """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl)."""
 
@@ -354,22 +370,30 @@ class OfficialDaily:
         root: str | Path,
         *,
         reader: str | None = None,
+        session_date: str | None = None,
+        symbols: Iterable[str] | None = None,
         diagnose_symbols: Iterable[str] = (),
         diagnose_since: str | None = None,
     ) -> "OfficialDaily":
         """Official daily rows. ``reader`` is ``run_files`` (default) or ``daily_bars``; ``None`` takes the
         named setting ``PANTHEON_DAILY_PRICE_READER`` like every other daily price reader.
 
+        Post-close supplies both ``session_date`` and ``symbols``. Omit both for the full report.
         ``run_files`` counts every non-blank line as an official row or as one of ``SKIP_CATEGORIES``
         (``line_counts``); ``skip_cause`` answers only for ``diagnose_symbols`` (optionally bounded by
         ``diagnose_since``), keeping retained diagnostics bounded.
         """
+        if (session_date is None) != (symbols is None):
+            raise ReconcileError("session_date and symbols must be supplied together")
+        session = None
+        if session_date is not None and symbols is not None:
+            session = _OfficialSession(_safe_date(session_date), frozenset(_bare(s) for s in symbols))
         if reader is None:
             from .market_data_storage import daily_price_reader_mode
 
             reader = daily_price_reader_mode()
         if reader == "daily_bars":
-            return cls._from_daily_bars(root)
+            return cls._from_daily_bars(root, session)
         if reader != "run_files":
             raise ReconcileError(f"reader {reader!r} is not one of run_files, daily_bars")
         base = Path(root)
@@ -396,7 +420,7 @@ class OfficialDaily:
                 target_skips.setdefault(identity, set()).add(category)
 
         for path in sorted(p for p in base.rglob("*.jsonl") if p.is_file()):
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for number, line in _jsonl_lines(path):
                 if not line.strip():
                     continue
                 counts["lines_read"] += 1
@@ -436,7 +460,10 @@ class OfficialDaily:
                 if not day_ok:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
-                dates.add(day)
+                # Partitions can be write dates. A non-provisional row for a different
+                # symbol still establishes the trading day, even if OHLCV is incomplete.
+                if session is None or day == session.day:
+                    dates.add(day)
                 if not sym_ok:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
@@ -446,6 +473,8 @@ class OfficialDaily:
                     skip(_skip_category(body), (_bare(sym), day))  # not an official bar
                     continue
                 counts["official_rows"] += 1
+                if session is not None and not session.includes(sym, day):
+                    continue
                 avail = _parse_ts(body.get("available_time") or meta.get("available_time"))
                 mkt = body.get("market")
                 rows.append(OfficialRow(
@@ -454,12 +483,12 @@ class OfficialDaily:
                      "line_sha256": _sha256(line), "source_id": rec.get("source_id")},
                     None if mkt is None else str(mkt).upper(),
                 ))
-        out = cls(rows, dates, cls._load_components(snapshot_root))
+        out = cls(rows, dates, cls._load_components(snapshot_root, session))
         out.line_counts, out.unattributed_skips, out._target_skips = counts, unattributed, target_skips
         return out
 
     @classmethod
-    def _from_daily_bars(cls, root: str | Path) -> "OfficialDaily":
+    def _from_daily_bars(cls, root: str | Path, session: _OfficialSession | None = None) -> "OfficialDaily":
         """The same rows from ``DailyBarsReader``. Differences from the run file read, all named:
 
         * ``available_time`` is not stored: it is the regular 14:30 Taipei publish time of the trade date
@@ -473,7 +502,7 @@ class OfficialDaily:
         * a row that holds only ``volume_lots`` (TPEx monthly history) has no volume in daily bars and is not an
           official bar here (counted in ``skipped_without_volume``).
         """
-        from .daily_bars_reader import MAX_RANGE_DAYS, MAX_SYMBOLS, DailyBarsReader
+        from .daily_bars_reader import MAX_RANGE_DAYS, MAX_SYMBOLS, DailyBarsReader, symbol_forms
         from .daily_bars_store import DailyBarsError
         from .security_listing import bare_symbol
 
@@ -490,8 +519,18 @@ class OfficialDaily:
             dates = store.trade_dates()
             if not dates:
                 raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {base}")
-            names = sorted(store.list_symbols())
             digests: dict[str, Any] = {}
+            session_manifest = None
+            if session is None:
+                names = sorted(store.list_symbols())
+            else:
+                dates = [session.day] if session.day in dates else []
+                # Request exact forms in the same order as the full read. any_form
+                # would reject duplicate forms before reconciliation can compare them.
+                names = sorted({form for sym in session.symbols for form in symbol_forms(sym)})
+                if dates:
+                    session_manifest = store._manifest(session.day)
+                    digests[session.day] = session_manifest.get("content_digest")
             rows: list[OfficialRow] = []
             skipped = 0
             for i in range(0, len(names), MAX_SYMBOLS):
@@ -515,14 +554,18 @@ class OfficialDaily:
                                 {"reader": "daily_bars", "path": f"daily_bars/_manifest/date={day}.json", "line": None,
                                  "line_sha256": _sha256(ident), "content_digest": digests[day], "source_id": None},
                                 _venue_market(bar["symbol"])))
+            # A concurrent publish can replace the partition between symbol batches.
+            # Never attach another generation's day digest to these rows.
+            if session and session_manifest is not None and store._manifest(session.day) != session_manifest:
+                raise ReconcileError(f"daily bars changed during reconciliation for {session.day}")
         except DailyBarsError as exc:
             raise ReconcileError(f"daily bars read refused: {exc}") from exc
-        out = cls(rows, dates, cls._load_components(snapshot_root))
+        out = cls(rows, dates, cls._load_components(snapshot_root, session))
         out.skipped_without_volume = skipped
         return out
 
     @staticmethod
-    def _load_components(root: Path) -> list[VolumeComponent]:
+    def _load_components(root: Path, session: _OfficialSession | None = None) -> list[VolumeComponent]:
         """Optional ``normalized/tw_price_daily_volume_components`` jsonl: one line per official
         category {symbol,date,market,category,volume,unit(shares|lots),available_time}."""
         base = root / "normalized" / "tw_price_daily_volume_components"
@@ -530,7 +573,7 @@ class OfficialDaily:
         if not base.is_dir():
             return out
         for path in sorted(p for p in base.rglob("*.jsonl") if p.is_file()):
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for number, line in _jsonl_lines(path):
                 if not line.strip():
                     continue
                 ref = {"path": path.relative_to(base).as_posix(), "line": number, "line_sha256": _sha256(line)}
@@ -540,7 +583,9 @@ class OfficialDaily:
                     body = meta.get("body") or rec
                     body = json.loads(body) if isinstance(body, str) else dict(body)
                     ref["source_id"] = rec.get("source_id")
-                    out.append(_component_from_body(body, ref, meta.get("available_time")))
+                    component = _component_from_body(body, ref, meta.get("available_time"))
+                    if session is None or session.includes(component.symbol, component.date):
+                        out.append(component)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     # Unparseable line: keep an unusable marker so the basis is unavailable, never zero.
                     out.append(VolumeComponent("", "", None, "", None, "", None, ref))
