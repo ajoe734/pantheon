@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from services.research.regime import features as F
+from services.research.regime import models as M
 from services.research.regime import registration as R
 from services.research.regime import validation as V
 from services.research.tests.test_regime_research_route import DECISION_TIME, FakeRegistry, small_config, synthetic_observations
@@ -91,3 +92,123 @@ def test_run_regime_research_with_no_governed_data_registers_nothing():
     out = R.run_regime_research([], decision_time=DECISION_TIME, client=client, config=small_config())
     assert out["status"] == "unavailable" and client.calls == [] and out["approved"] == []
     assert all(r["status"] == "unavailable" for r in out["axes"])
+
+
+HOSTED_DECISION_TIME = "2035-01-01T00:00:00Z"
+
+
+def _medium_vol_fit(n_closes: int, *, seed: int = 0, config: F.RegimeConfig | None = None):
+    config = config or F.RegimeConfig()
+    obs, _, _ = synthetic_observations(n_closes, seed=seed, with_breadth=False, with_chip=False, with_macro=False)
+    inputs = F.build_volatility_inputs(obs, decision_time=HOSTED_DECISION_TIME, horizon="medium", config=config)
+    model, report = V.fit_and_validate(inputs, config)
+    return inputs, model, report
+
+
+def test_medium_volatility_728_rows_records_3640_sessions_and_consistent_metadata():
+    config = F.RegimeConfig()
+    inputs, model, report = _medium_vol_fit(3641, seed=0, config=config)
+    assert inputs.cadence_sessions == 5 and len(inputs.frame) == 728
+    assert model is not None and model.train_sessions == 3640
+    assert model.to_dict()["train_sessions"] == 3640
+    assert report.passed and report.gates["history"] == {"value": 3640.0, "threshold": 2450.0, "passed": True}
+
+    client = FakeRegistry()
+    registered = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config)
+    assert registered.artifact_state == "approved" and registered.reason == "approved_for_paper"
+    assert [c[:2] for c in client.calls] == [("create", "draft"), ("advance", "candidate"), ("advance", "approved")]
+    entry = client.entries[registered.registry_id]
+    assert entry["metadata"]["training_sessions"] == 3640
+    assert entry["metadata"]["model"]["train_sessions"] == 3640
+    reloaded = M.model_from_dict(entry["metadata"]["model"])
+    assert reloaded.train_sessions == 3640 and reloaded.fingerprint() == model.fingerprint()
+
+
+def test_medium_volatility_history_threshold_is_checked_separately_from_validation_and_scope():
+    strict = F.RegimeConfig(max_switches_per_year=0.1)
+    inputs, model, report = _medium_vol_fit(3641, seed=0, config=strict)
+    assert model is not None and model.train_sessions == 3640
+    assert report.gates["history"]["passed"] is True and not report.passed
+
+    client = FakeRegistry()
+    failed_reg = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=strict)
+    assert failed_reg.artifact_state == "candidate" and failed_reg.reason.startswith("gates_failed:")
+    assert ("advance", "approved") not in [c[:2] for c in client.calls]
+
+    # Even with a passing validation report and >= 2450 training sessions, non-paper scope cannot be approved.
+    config = F.RegimeConfig()
+    inputs_ok, model_ok, report_ok = _medium_vol_fit(3641, seed=0, config=config)
+    assert report_ok.passed
+    live_client = FakeRegistry()
+    live_reg = R.register_regime_model(live_client, model_ok, report_ok, input_refs=inputs_ok.input_refs,
+                                       config=config, market_scope="live")
+    assert live_reg.artifact_state == "candidate"
+    assert ("advance", "approved") not in [c[:2] for c in live_client.calls]
+
+
+def test_medium_volatility_489_vs_490_rows_history_boundary():
+    config = F.RegimeConfig()
+
+    # 489 five-session rows = 2,445 sessions < 2,450 minimum training sessions.
+    inputs_489, model_489, report_489 = _medium_vol_fit(2446, seed=0, config=config)
+    assert len(inputs_489.frame) == 489 and model_489 is not None and model_489.train_sessions == 2445
+    assert report_489.status == "insufficient_history" and not report_489.passed
+    c489 = FakeRegistry()
+    reg_489 = R.register_regime_model(c489, model_489, report_489, input_refs=inputs_489.input_refs, config=config)
+    assert reg_489.artifact_state == "candidate" and reg_489.reason == "insufficient_training_history:2445<2450"
+    report_489.passed = True
+    c489_forced = FakeRegistry()
+    reg_489_forced = R.register_regime_model(c489_forced, model_489, report_489,
+                                             input_refs=inputs_489.input_refs, config=config)
+    assert reg_489_forced.artifact_state == "candidate"
+    assert reg_489_forced.reason == "insufficient_training_history:2445<2450"
+
+    # 490 five-session rows = 2,450 sessions == min_training_sessions, yet walk-forward still needs OOS refit rows.
+    inputs_490, model_490, report_490 = _medium_vol_fit(2451, seed=0, config=config)
+    assert len(inputs_490.frame) == 490 and model_490 is not None and model_490.train_sessions == 2450
+    assert report_490.status == "insufficient_history" and not report_490.passed
+    c490 = FakeRegistry()
+    reg_490 = R.register_regime_model(c490, model_490, report_490, input_refs=inputs_490.input_refs, config=config)
+    assert reg_490.artifact_state == "candidate" and reg_490.reason == "history_short:490<515"
+
+    # When validation passes separately, 490 five-session rows satisfies the 2,450-session training history gate.
+    passing_report = V.ValidationReport("volatility", "medium", "validated", True, "validation_passed",
+                                        method=model_490.method, sessions=490)
+    c490_pass = FakeRegistry()
+    reg_490_pass = R.register_regime_model(c490_pass, model_490, passing_report,
+                                           input_refs=inputs_490.input_refs, config=config)
+    assert reg_490_pass.artifact_state == "approved" and reg_490_pass.reason == "approved_for_paper"
+    assert c490_pass.entries[reg_490_pass.registry_id]["metadata"]["training_sessions"] == 2450
+
+    # Governance scope still blocks approval at the 490-row boundary.
+    c490_live = FakeRegistry()
+    assert R.register_regime_model(c490_live, model_490, passing_report, input_refs=inputs_490.input_refs,
+                                   config=config, market_scope="live").artifact_state == "candidate"
+
+
+def test_daily_volatility_preserves_session_count_and_blocks_short_or_failed_approval():
+    default_config = F.RegimeConfig()
+    inputs_short = F.build_volatility_inputs(OBS, decision_time=DECISION_TIME, horizon="short", config=default_config)
+    model_short, report_short = V.fit_and_validate(inputs_short, default_config)
+    assert inputs_short.cadence_sessions == 1 and len(inputs_short.frame) == 1699
+    assert model_short is not None and model_short.train_sessions == 1699
+    assert report_short.status == "insufficient_history" and not report_short.passed
+
+    c1 = FakeRegistry()
+    reg_short = R.register_regime_model(c1, model_short, report_short, input_refs=inputs_short.input_refs,
+                                        config=default_config)
+    assert reg_short.artifact_state == "candidate" and reg_short.reason == "insufficient_training_history:1699<2450"
+    report_short.passed = True
+    assert R.register_regime_model(FakeRegistry(), model_short, report_short, input_refs=inputs_short.input_refs,
+                                   config=default_config).artifact_state == "candidate"
+
+    # Daily series meeting >= 2,450 sessions still stays candidate if walk-forward validation fails.
+    obs_long, _, _ = synthetic_observations(2600, seed=0, with_breadth=False, with_chip=False, with_macro=False)
+    strict = F.RegimeConfig(max_switches_per_year=0.1)
+    inputs_long = F.build_volatility_inputs(obs_long, decision_time=HOSTED_DECISION_TIME, horizon="short", config=strict)
+    model_long, report_long = V.fit_and_validate(inputs_long, strict)
+    assert model_long is not None and model_long.train_sessions == 2599
+    assert report_long.gates["history"]["passed"] is True and not report_long.passed
+    reg_failed = R.register_regime_model(FakeRegistry(), model_long, report_long,
+                                         input_refs=inputs_long.input_refs, config=strict)
+    assert reg_failed.artifact_state == "candidate" and reg_failed.reason.startswith("gates_failed:")

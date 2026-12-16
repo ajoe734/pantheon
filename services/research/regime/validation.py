@@ -110,7 +110,7 @@ def changepoint_agreement(signal: np.ndarray, switches: list[int], *, penalty: f
 def make_fit_fn(axis: str, horizon: str, config: RegimeConfig, *, cadence_sessions: int = 1) -> FitFn:
     """The fitting recipe for one axis; the jump penalty is chosen on a trailing validation window."""
     if axis == "volatility":
-        return lambda frame, returns: fit_volatility(frame, horizon=horizon)
+        return lambda frame, returns: fit_volatility(frame, horizon=horizon, cadence_sessions=cadence_sessions)
     n_states = config.trend_states if axis == "trend" else config.risk_appetite_states
 
     def fit(frame: pd.DataFrame, returns: pd.Series) -> JumpAxisModel:
