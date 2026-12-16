@@ -2,7 +2,6 @@
 """Score retrieval from the recorded query log; never generate or load query sets.
 
 Reads only retrieval_query_log (rows written by the live search request path),
-retrieval_query_labels (human source_event_id labels) from retrieval-postgres,
 and canonical owner read-only receipts (case-file decisions and Memory
 usefulness outcomes) to recover evaluation labels for genuine live queries.
 Persona-private rows are read only through an explicit, repeatable --persona
@@ -671,14 +670,13 @@ def load_recorded_cohort(
     personas: list[str] | None = None,
     *,
     max_queries: int = DEFAULT_MAX_QUERIES,
-) -> tuple[list[dict[str, Any]], dict[str, set[str]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load a bounded read-only RLS-scoped cohort from retrieval-postgres."""
     import psycopg
     from psycopg.rows import dict_row
 
     bound = _clamp_bound(max_queries, default=DEFAULT_MAX_QUERIES, ceiling=MAX_QUERIES_CEILING)
     rows: dict[str, dict[str, Any]] = {}
-    labels: dict[str, set[str]] = defaultdict(set)
     duplicate_events: set[str] = set()
     truncated = False
 
@@ -702,23 +700,13 @@ def load_recorded_cohort(
                 if len(fetched) > bound:
                     truncated = True
                     fetched = fetched[:bound]
-                scope_qids: list[str] = []
                 scope_events: set[str] = set()
                 for r in fetched:
                     qid = str(r["query_log_id"])
                     rows[qid] = dict(r)
-                    scope_qids.append(qid)
                     ev = str(r.get("source_event_id") or "").strip()
                     if ev:
                         scope_events.add(ev)
-                if scope_qids:
-                    cur.execute(
-                        "SELECT query_log_id, source_event_id FROM retrieval_query_labels "
-                        "WHERE query_log_id = ANY(%s::uuid[])",
-                        (scope_qids,),
-                    )
-                    for lab in cur.fetchall():
-                        labels[str(lab["query_log_id"])].add(str(lab["source_event_id"]))
                 if scope_events:
                     # Detect retries / duplicate live requests for the same event even beyond LIMIT.
                     cur.execute(
@@ -738,8 +726,6 @@ def load_recorded_cohort(
     if len(ordered) > bound:
         truncated = True
         ordered = ordered[:bound]
-    kept_qids = {str(r["query_log_id"]) for r in ordered}
-    trimmed_labels = defaultdict(set, {k: v for k, v in labels.items() if k in kept_qids})
     meta = {
         "max_queries": bound,
         "queries_scanned": len(ordered),
@@ -749,7 +735,7 @@ def load_recorded_cohort(
         "read_only": True,
         "role": "pantheon_retrieval",
     }
-    return ordered, trimmed_labels, meta
+    return ordered, meta
 
 
 def load_recorded(
@@ -757,8 +743,12 @@ def load_recorded(
     tenant_id: str,
     personas: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, set[str]]]:
-    """Preserved public loader returning (rows, labels) under per-persona RLS."""
-    rows, labels, _meta = load_recorded_cohort(dsn, tenant_id, personas)
+    """Return RLS-scoped log rows and only labels verified against owner receipts."""
+    rows, meta = load_recorded_cohort(dsn, tenant_id, personas)
+    labels, _ = recover_owner_labels(
+        rows, tenant_id=tenant_id, personas=personas,
+        duplicate_source_event_ids=meta["duplicate_source_event_ids"],
+    )
     return rows, labels
 
 
@@ -1518,7 +1508,6 @@ def recover_owner_labels(
     *,
     tenant_id: str,
     personas: Sequence[str] | None = None,
-    db_labels: Mapping[str, set[str]] | None = None,
     owner_config: OwnerEvidenceConfig | None = None,
     budget: ReadBudget | None = None,
     http_get: Callable[..., Any] | None = None,
@@ -1556,7 +1545,6 @@ def recover_owner_labels(
     }
 
     combined_labels: dict[str, set[str]] = defaultdict(set)
-    labelled_from_db = 0
     labelled_from_citation = 0
     labelled_from_helped = 0
 
@@ -1579,22 +1567,7 @@ def recover_owner_labels(
         req_id = str(row.get("request_id") or "").strip()
         source_event_id = str(row.get("source_event_id") or "").strip()
 
-        # 4. Existing explicit DB label (already RLS-filtered by load_recorded_cohort), intersected with returned items.
-        direct_returned, id_to_returned = _build_returned_resolver(row)
-        existing_db = set((db_labels or {}).get(qid) or ())
-        if existing_db and direct_returned:
-            verified_db, db_ambig = _resolve_candidate_refs_to_returned(
-                sorted(existing_db), direct_returned, id_to_returned
-            )
-            if verified_db and not db_ambig:
-                combined_labels[qid].update(verified_db)
-                bucket["eligible"] += 1
-                bucket["labelled"] += 1
-                bucket["support_kinds"]["retrieval_query_labels"] += 1
-                labelled_from_db += 1
-                continue
-
-        # 5. Attribution & caller-path admission.
+        # 4. Attribution & caller-path admission.
         if path == "unattributed":
             _exclude("missing_attribution")
             continue
@@ -1602,23 +1575,24 @@ def recover_owner_labels(
             _exclude("unknown_caller_path")
             continue
 
-        # 6. Duplicate requests for the same durable event fail closed (ambiguous retry refusal).
+        # 5. Duplicate requests for the same durable event fail closed (ambiguous retry refusal).
         if event_counts[(row_tenant, source_event_id)] > 1 or source_event_id in external_dups:
             _exclude("duplicate_requests_for_event")
             continue
 
-        # 7. Exact served request binding.
+        # 6. Exact served request binding.
         exp_req_id = expected_request_id(path, source_event_id)
         if not exp_req_id or req_id != exp_req_id:
             _exclude("unverified_request_binding")
             continue
 
-        # 8. Actual returned results must exist on this served request.
+        # 7. Actual returned results must exist on this served request.
+        direct_returned, id_to_returned = _build_returned_resolver(row)
         if not direct_returned:
             _exclude("no_returned_results")
             continue
 
-        # 9. Join to canonical owner receipt for this caller path.
+        # 8. Join to canonical owner receipt for this caller path.
         citation_refs: list[str] = []
         helped_refs: list[str] = []
         fail_reason: str | None = None
@@ -1642,7 +1616,7 @@ def recover_owner_labels(
             _exclude(fail_reason)
             continue
 
-        # 10. Intersect verified owner citation/helped refs strictly against THIS request's returned sources.
+        # 9. Intersect verified owner citation/helped refs strictly against THIS request's returned sources.
         matched_citation, ambig_cit = _resolve_candidate_refs_to_returned(
             citation_refs, direct_returned, id_to_returned
         )
@@ -1694,7 +1668,6 @@ def recover_owner_labels(
             "scanned": sum(b["scanned"] for b in by_path.values()),
             "eligible": sum(b["eligible"] for b in by_path.values()),
             "labelled": len(combined_labels),
-            "labelled_from_db": labelled_from_db,
             "labelled_from_owner_citation": labelled_from_citation,
             "labelled_from_memory_helped": labelled_from_helped,
             "excluded": sum(b["excluded"] for b in by_path.values()),
@@ -2035,7 +2008,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             args.max_owner_reads, default=DEFAULT_MAX_OWNER_READS, ceiling=MAX_OWNER_READS_CEILING
         )
         budget = ReadBudget(max_queries=max_queries, max_owner_reads=max_owner_reads)
-        rows, db_labels, cohort_meta = load_recorded_cohort(
+        rows, cohort_meta = load_recorded_cohort(
             args.dsn, args.tenant, args.persona, max_queries=max_queries
         )
         budget.queries_scanned = cohort_meta["queries_scanned"]
@@ -2048,7 +2021,6 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             rows,
             tenant_id=args.tenant,
             personas=args.persona,
-            db_labels=db_labels,
             owner_config=owner_config,
             budget=budget,
             duplicate_source_event_ids=cohort_meta["duplicate_source_event_ids"],
