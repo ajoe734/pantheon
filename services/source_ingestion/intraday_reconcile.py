@@ -253,6 +253,74 @@ class OfficialRow:
         return (self.open, self.high, self.low, self.close, self.volume)
 
 
+# Why a run file line did not become an official row, most severe first. Fixed set: the diagnostics hold
+# counts only, never line content.
+SKIP_PARSE_FAILED = "parse_failed"
+SKIP_MISSING_FIELD = "missing_required_field"
+SKIP_NO_TRADE = "no_trade_quote"
+SKIP_PROVISIONAL = "provisional_non_official"
+SKIP_CATEGORIES = (
+    SKIP_PARSE_FAILED,
+    SKIP_MISSING_FIELD,
+    SKIP_NO_TRADE,
+    SKIP_PROVISIONAL,
+)
+
+
+def _is_provisional(meta: Mapping[str, Any]) -> bool:
+    """True when metadata marks the record as provisional collector close rather than official truth."""
+    cc = meta.get("collector_close")
+    return isinstance(cc, Mapping) and (cc.get("provisional") is True or cc.get("official") is False)
+
+
+def _skip_category(body: Mapping[str, Any]) -> str:
+    """Category of a readable body whose OHLCV is incomplete."""
+    values = [body.get(k) for k in (*PRICE_FIELDS, "volume", "volume_lots")]
+    if any(v is not None and _dec(v) is None for v in values):
+        return SKIP_PARSE_FAILED
+    vol = _official_volume_shares(body)
+    if all(k in body and body[k] is None for k in PRICE_FIELDS) and (vol is None or vol == 0):
+        return SKIP_NO_TRADE
+    return SKIP_MISSING_FIELD
+
+
+def _skipped_identity(rec: Any, body: Any = None) -> tuple[str, str] | None:
+    """(bare symbol, date) of a skipped line, only to attribute the skip count.
+
+    Never reads prices or volumes, never admits rows, and never adds to ``dates_present``.
+    """
+    if not isinstance(rec, Mapping):
+        return None
+    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else None
+    norm = meta.get("normalized_row") if meta and isinstance(meta.get("normalized_row"), Mapping) else None
+    cc = meta.get("collector_close") if meta and isinstance(meta.get("collector_close"), Mapping) else None
+    candidates = [m for m in (body, norm, meta, rec) if isinstance(m, Mapping)]
+    sym: str | None = None
+    for src in candidates:
+        for key in ("symbol", "symbol_canonical"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                sym = val.strip()
+                break
+        if sym is not None:
+            break
+    if sym is None:
+        return None
+    date_candidates = candidates + ([cc] if cc is not None else [])
+    for src in date_candidates:
+        for key in ("date", "trade_date", "event_time"):
+            val = src.get(key)
+            if isinstance(val, str):
+                text = val.strip()[:10]
+                if len(text) == 10:
+                    try:
+                        date.fromisoformat(text)
+                    except ValueError:
+                        continue
+                    return _bare(sym), text
+    return None
+
+
 class OfficialDaily:
     """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl)."""
 
@@ -270,11 +338,32 @@ class OfficialDaily:
             self._rows.setdefault((_bare(row.symbol), row.date), []).append(row)
         self.dates_present = frozenset(dates_present)
         self.skipped_without_volume = 0
+        # None = not measured (rows did not come from the run files).
+        self.line_counts: dict[str, int] | None = None
+        self.unattributed_skips = 0
+        self._target_skips: dict[tuple[str, str], set[str]] = {}
+
+    def skip_cause(self, symbol: str, day: str) -> str | None:
+        """Most severe skip category of a diagnosed symbol-day, None when no skipped line names it."""
+        found = self._target_skips.get((_bare(symbol), day), set())
+        return next((c for c in SKIP_CATEGORIES if c in found), None)
 
     @classmethod
-    def from_snapshot(cls, root: str | Path, *, reader: str | None = None) -> "OfficialDaily":
+    def from_snapshot(
+        cls,
+        root: str | Path,
+        *,
+        reader: str | None = None,
+        diagnose_symbols: Iterable[str] = (),
+        diagnose_since: str | None = None,
+    ) -> "OfficialDaily":
         """Official daily rows. ``reader`` is ``run_files`` (default) or ``daily_bars``; ``None`` takes the
-        named setting ``PANTHEON_DAILY_PRICE_READER`` like every other daily price reader."""
+        named setting ``PANTHEON_DAILY_PRICE_READER`` like every other daily price reader.
+
+        ``run_files`` counts every non-blank line as an official row or as one of ``SKIP_CATEGORIES``
+        (``line_counts``); ``skip_cause`` answers only for ``diagnose_symbols`` (optionally bounded by
+        ``diagnose_since``), keeping retained diagnostics bounded.
+        """
         if reader is None:
             from .market_data_storage import daily_price_reader_mode
 
@@ -293,23 +382,61 @@ class OfficialDaily:
             raise OfficialDailyUnavailableError(f"official tw_price_daily snapshot missing: {base}")
         rows: list[OfficialRow] = []
         dates: set[str] = set()
+        counts = dict.fromkeys(("lines_read", "official_rows", *SKIP_CATEGORIES), 0)
+        targets = {_bare(s) for s in diagnose_symbols}
+        target_skips: dict[tuple[str, str], set[str]] = {}
+        unattributed = 0
+
+        def skip(category: str, identity: tuple[str, str] | None) -> None:
+            nonlocal unattributed
+            counts[category] += 1
+            if identity is None:
+                unattributed += 1
+            elif identity[0] in targets and (diagnose_since is None or identity[1] >= diagnose_since):
+                target_skips.setdefault(identity, set()).add(category)
+
         for path in sorted(p for p in base.rglob("*.jsonl") if p.is_file()):
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if not line.strip():
                     continue
+                counts["lines_read"] += 1
+                rec = None
+                body = None
                 try:
                     rec = json.loads(line)
-                    meta = rec.get("metadata") or {}
-                    body = meta.get("body") or meta.get("normalized_row") or rec
-                    body = json.loads(body) if isinstance(body, str) else dict(body)
-                    sym, day = str(body["symbol"]).upper(), str(body["date"])[:10]
-                except (ValueError, KeyError, TypeError, AttributeError):
+                    if not isinstance(rec, Mapping):
+                        raise TypeError("record must be a mapping")
+                    raw_meta = rec.get("metadata")
+                    if raw_meta is None:
+                        meta: Mapping[str, Any] = {}
+                    elif isinstance(raw_meta, Mapping):
+                        meta = raw_meta
+                    else:
+                        raise TypeError("metadata must be a mapping")
+                    raw_body = meta.get("body") or meta.get("normalized_row") or rec
+                    body = json.loads(raw_body) if isinstance(raw_body, str) else raw_body
+                    if not isinstance(body, Mapping):
+                        raise TypeError("body must be a mapping")
+                    raw_sym, raw_day = body["symbol"], body["date"]
+                    if raw_sym is None or not str(raw_sym).strip() or raw_day is None or not str(raw_day).strip():
+                        raise KeyError("symbol or date blank")
+                    sym, day = str(raw_sym).upper(), str(raw_day)[:10]
+                except KeyError:
+                    skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
+                    continue
+                except (ValueError, TypeError, AttributeError):
+                    skip(SKIP_PARSE_FAILED, _skipped_identity(rec, body))
+                    continue
+                if _is_provisional(meta):
+                    skip(SKIP_PROVISIONAL, (_bare(sym), day))
                     continue
                 dates.add(day)
                 vals = [_dec(body.get(k)) for k in PRICE_FIELDS]
                 vals.append(_official_volume_shares(body))
                 if any(v is None for v in vals):
-                    continue  # all-null no-trade quote: not an official bar
+                    skip(_skip_category(body), (_bare(sym), day))  # not an official bar
+                    continue
+                counts["official_rows"] += 1
                 avail = _parse_ts(body.get("available_time") or meta.get("available_time"))
                 mkt = body.get("market")
                 rows.append(OfficialRow(
@@ -318,7 +445,9 @@ class OfficialDaily:
                      "line_sha256": _sha256(line), "source_id": rec.get("source_id")},
                     None if mkt is None else str(mkt).upper(),
                 ))
-        return cls(rows, dates, cls._load_components(snapshot_root))
+        out = cls(rows, dates, cls._load_components(snapshot_root))
+        out.line_counts, out.unattributed_skips, out._target_skips = counts, unattributed, target_skips
+        return out
 
     @classmethod
     def _from_daily_bars(cls, root: str | Path) -> "OfficialDaily":
