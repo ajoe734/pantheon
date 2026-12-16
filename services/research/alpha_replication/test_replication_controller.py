@@ -129,7 +129,7 @@ def _config(
     admission_store: ReplicationAdmissionStore | None = None,
 ) -> ReplicationControllerConfig:
     store = admission_store or ReplicationAdmissionStore(tmp_path)
-    return ReplicationControllerConfig(
+    config = ReplicationControllerConfig(
         database_url="postgresql://test",
         registry_url="http://registry.test",
         interval_seconds=10,
@@ -140,6 +140,10 @@ def _config(
         authority=authority,
         admission_store=store,
     )
+    # An idle worker at the 1024 MiB cap. The real probe reads the pytest process itself: a long-lived xdist worker
+    # that has loaded the backtest stack sits above the 281 MiB start line and would defer the evaluation under test.
+    config.memory_probe = lambda: (100 * 1024**2, 1024 * 1024**2)
+    return config
 
 
 def test_registry_entry_normalization_requires_review_and_matching_tenant(
