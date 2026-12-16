@@ -1,0 +1,102 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-5",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+  "tested_source_commit": "ea78a9fa3dbff8c5905fe0926e6ae6acda4a4014",
+  "hosted_evidence": false,
+  "integration": {
+    "entry": [
+      "services/source_ingestion/intraday_reconcile.py OfficialDaily._read_snapshot (run_files)",
+      "services/source_ingestion/intraday_reconcile.py OfficialDaily._from_daily_bars (daily_bars)",
+      "services/source_ingestion/intraday_reconcile.py _resolve_official_row",
+      "services/source_ingestion/intraday_reconcile.py reconcile_symbol_day -> reconcile_day",
+      "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
+      "scripts/report_intraday_reconciliation.py build_report (write=False)"
+    ],
+    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Fast-forwarded to current origin/dev 54aed7b7dae116c5fd209d2063553b1349ddfb8d before anchoring.",
+    "caller_check": "Searched services/ and scripts/ for OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
+    "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
+  },
+  "before_after": {
+    "fixture": "Synthetic IntradayStore with 271 bars from test_intraday_reconcile._bars('2330', '2026-11-10') and synthetic run_files official snapshot using _line(_quote(sym)) for identical-OHLCV pairs ['2330.TWSE', '2330.TPEX'] and ['2330.TPEX', '2330.TWSE'].",
+    "base_fdbf31585b": {
+      "twse_first": {
+        "outcome": "pass",
+        "readable_bars": 271,
+        "official_ref": {
+          "path": "2026-11-10/a.jsonl",
+          "line": 1,
+          "line_sha256": "d5c1fdf079f5edae164572a673e6e84636ef82e18a878bc05e72f827df9b461a",
+          "source_id": "s"
+        }
+      },
+      "tpex_first": {
+        "outcome": "pass",
+        "readable_bars": 271,
+        "official_ref": {
+          "path": "2026-11-10/a.jsonl",
+          "line": 1,
+          "line_sha256": "c59c076d04c73c92f6409999e569f4f2b262808cb00689eec1e51400c7266b10",
+          "source_id": "s"
+        }
+      }
+    },
+    "candidate_ea78a9fa3d": {
+      "twse_first": {
+        "outcome": "official_row_conflict",
+        "reason": "conflicting_official_markets",
+        "markets": ["TPEX", "TWSE"],
+        "readable_bars": 0,
+        "store_status": "quarantined",
+        "official_ref_count": 2
+      },
+      "tpex_first": {
+        "outcome": "official_row_conflict",
+        "reason": "conflicting_official_markets",
+        "markets": ["TPEX", "TWSE"],
+        "readable_bars": 0,
+        "store_status": "quarantined",
+        "official_ref_count": 2
+      },
+      "covered_paths": [
+        "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
+        "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with both official refs and zero writes.",
+        "Refetch readmission (readmit_after_refetch) rejects fresh bars with official_row_conflict / conflicting_official_markets and keeps readable_bars == 0.",
+        "daily_bars reader (full snapshot and post-close session_date+symbols scope) rejects 2330.TWSE + 2330.TPEX and 2330.TWSE + 2330.TWO with reader='daily_bars' provenance refs.",
+        "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
+        "Missing or coarse market (2330, 2330.TW, market='TW') stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
+      ]
+    }
+  },
+  "verification": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
+    "focused": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
+      "passed": 40,
+      "skipped": 0,
+      "failed": 0,
+      "exit": 0
+    },
+    "regression": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short",
+      "passed": 217,
+      "skipped": 0,
+      "failed": 0,
+      "exit": 0,
+      "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
+    },
+    "diff_check": {
+      "command": "git diff origin/dev...HEAD --check",
+      "exit": 0
+    }
+  },
+  "runtime_budget": {
+    "cadence": "Zero new recurring jobs, emitters, or scheduled tasks; runs inline during existing per-symbol-day reconciliation, report, and readmission calls.",
+    "storage": "Zero new persistent writers, files, or per-day storage growth; rejected conflicts reuse existing quarantine and reconciliation result schemas.",
+    "cleanup": "Synthetic stores and provisioned Python environments used temporary directories removed at command exit."
+  },
+  "residual_findings": []
+}
