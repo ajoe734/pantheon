@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "9299b3d91187b12b58874e8113ace380c97091d8",
+  "base_commit": "220d8abe0b23c3b5e259f0606ae92960168e1fad",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -59,6 +59,11 @@
     "2_quarantine_original_shard_identity_and_raw_norm": "check_quarantine_originals now enforces kbar_publication_time floor on original raw envelopes and shard rows, checks shard row non-emptiness/symbol/session_date/fetched_at/provider_published_at, and normalizes original raw envelope(s) via FinMindTaiwanKBarAdapter to compare BAR_CORE and row fetched_at against the stored quarantined shard while preserving legitimate shard-less backfill quarantines.",
     "3_per_record_type_source_refs_and_re_quarantine": "check_source_refs, readmitted_shape_and_sha, and check_quarantine_originals now validate allowed source_refs keys per record type (rejecting mixed/extra keys such as source_refs.minute.raw_response_hash on Shape A or Shape B readmitted sidecars, or readmitted_rows_sha256 on normal reconciled records) and verify detail.source_refs.minute.readmitted_rows_sha256 on re-quarantined prior readmissions against on-disk prior raw.refetch-*.jsonl.gz normalized output and detail.observed."
   },
+  "review_round_4_hardening": {
+    "1_d_plus_1_graded_at_readability": "check_chain now enforces t_rec.bar_availability_ts <= graded_at on D+1 and, for readmitted D+1 target days, enforces quarantine_quarantined_at <= graded_at and quarantine_resolved_at <= graded_at (rejecting D+1 resolved after grading with quarantine_not_yet_recorded while preserving test_grade_before_horizon_bar_available_is_rejected).",
+    "2_quarantine_detail_and_incoming_rows_verification": "check_quarantine_originals now validates quarantine detail and incoming_rows per native quarantine reason: for reconciliation_fail / reconciliation_no_official_row / reconciliation_official_row_conflict, verifies incoming_row_count==0, detail.outcome, detail.checked_at (session bounds, <= now, <= q_at, >= evaluated_fetched_max), detail.tolerances, detail.source_refs.official/volume_basis, recomputed aggregate_minutes against detail.observed, recomputed evaluate_aggregate against detail.violations and detail.reason; for backfill conflicting_duplicate_minute_bars / unsupported_session_shape, re-normalizes incoming_raw_path via FinMindTaiwanKBarAdapter and checks detail keys/lists plus incoming_rows BAR_CORE/fetched_at/null stamps; for intraday_store batch/existing conflicts, checks incoming_rows identity/BAR_CORE/conflict counts and detail keys.",
+    "3_shardless_backfill_readmit_requarantine": "check_quarantine_originals now distinguishes shard-less backfill origins (orig_raw_hash=None with verified incoming_raw_refs on disk) from shard-backed origins during re-quarantined prior readmissions (detail.source_refs.minute.readmitted_rows_sha256), accepting legitimate backfill -> readmit -> reconcile_symbol_day re-quarantine -> readmit chains while still failing closed on missing incoming_raw_refs or missing prior raw.refetch-*.jsonl.gz."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -67,26 +72,27 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 53,
+      "total_collected": 57,
       "batches": [
-        "Slice 0:12: 12 passed in 5.05s (exit 0)",
-        "Slice 12:24: 12 passed in 6.24s (exit 0)",
-        "Slice 24:36: 12 passed in 22.64s (exit 0)",
-        "Slice 36:47: 11 passed in 25.15s (exit 0)",
-        "Slice 47:53 (CLI review round 3 counterexamples): 6 passed in 32.75s (exit 0)"
+        "Slice 0:12: 12 passed in 4.82s (exit 0)",
+        "Slice 12:24: 12 passed in 7.55s (exit 0)",
+        "Slice 24:36: 12 passed in 22.03s (exit 0)",
+        "Slice 36:48: 12 passed in 28.93s (exit 0)",
+        "Slice 48:53: 5 passed in 26.83s (exit 0)",
+        "Slice 53:57 (CLI review round 4 regressions): 4 passed in 35.80s (exit 0)"
       ],
-      "summary": "53 passed / 53 collected (0 failed, 0 skipped)"
+      "summary": "57 passed / 57 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:58: 58 passed in 31.55s (exit 0)",
-        "Slice 58:116: 58 passed in 31.10s (exit 0)",
-        "Slice 116:174: 58 passed in 24.60s (exit 0)",
-        "Slice 174:232: 58 passed in 48.61s (exit 0)",
-        "Slice 232:290: 58 passed in 35.48s (exit 0)",
-        "Slice 290:348: 58 passed in 22.68s (exit 0)"
+        "Slice 0:58: 58 passed in 29.33s (exit 0)",
+        "Slice 58:116: 58 passed in 30.57s (exit 0)",
+        "Slice 116:174: 58 passed in 26.11s (exit 0)",
+        "Slice 174:232: 58 passed in 48.75s (exit 0)",
+        "Slice 232:290: 58 passed in 33.70s (exit 0)",
+        "Slice 290:348: 58 passed in 23.82s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 6 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
@@ -94,6 +100,12 @@
       "positive_abs": "exit 0, verdict=passed, sessions=22, readmitted=2",
       "positive_rel": "exit 0, equal_to_abs=True (identical report on os.path.relpath receipt)",
       "positive_re_quarantined_prior_readmit": "exit 0, verdict=passed with prior raw.refetch-*.jsonl.gz evidence",
+      "positive_shardless_backfill_readmit_requarantine_readmit": "exit 0, verdict=passed with incoming_raw_refs + both raw.refetch-*.jsonl.gz (read_reconciled_rows=271)",
+      "positive_d_plus_1_readmitted_resolved_before_grade": "exit 0, verdict=passed (2330 2026-11-11 quarantined 08:15Z, refetched 08:30Z, resolved 09:00Z, graded 10:00Z)",
+      "negative_d_plus_1_readmitted_resolved_after_grade": "exit 1, verdict=unproven, chain:c1.reason=quarantine_not_yet_recorded (resolved_at moved to 11:00Z > graded_at 10:00Z)",
+      "negative_quarantine_detail_tampering": "exit 1, verdict=unproven (detail.observed.close=9999 / outcome=pass / violations=[] / checked_at=08:20Z -> readmit_quarantine_binding_mismatch; checked_at=2099 -> quarantine_not_yet_recorded)",
+      "negative_backfill_incoming_rows_or_detail_tampering": "exit 1, verdict=unproven (incoming_rows[0].symbol=9999 -> quarantine_incoming_row_identity_mismatch; close=9999 / detail.conflicting_duplicates=[] -> readmit_quarantine_binding_mismatch)",
+      "negative_shardless_requarantine_missing_incoming_or_prior_refetch": "exit 1, verdict=unproven (missing incoming_raw_refs -> missing_native_raw_source; missing first refetch raw -> readmit_quarantine_binding_mismatch)",
       "negative_restored_unresolved_quarantine_with_readmit_sidecar": "exit 1, verdict=unproven, sessions.reason=quarantine_record_rejected (readmit_quarantine_binding_mismatch)",
       "negative_quarantined_shard_symbol_or_fetched_at_tamper": "exit 1, verdict=unproven, quarantine_shard_identity_mismatch / raw_source_fetched_at_mismatch",
       "negative_quarantined_raw_open_103_vs_shard_100_synced_hash": "exit 1, verdict=unproven, raw_source_shard_mismatch",
