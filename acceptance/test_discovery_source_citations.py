@@ -178,7 +178,10 @@ def test_no_dropping_bad_spans_or_echoing_exceptions(snapshots, theme, location,
     assert (counts["citations"], counts["rejected"], counts["original_offsets"]) == (5, 1, 4)
 
 
-@pytest.mark.parametrize("issue", ["raw_post", "label_only", "wrong_week", "early", "foreign_id", "no_posts"])
+@pytest.mark.parametrize("issue", [
+    "raw_post", "label_only", "wrong_week", "early", "foreign_id", "no_posts",
+    "blank_source", "invalid_post", "future_post", "wrong_bounds", "changed_body", "wrong_ref",
+])
 def test_only_attributable_weekly_themes_count(snapshots, theme, issue):
     ledger, queue, add = snapshots
     add(PAPER, "paper")
@@ -194,8 +197,22 @@ def test_only_attributable_weekly_themes_count(snapshots, theme, issue):
         metadata["available_time"] = "2026-11-18T09:05:00Z"
     elif issue == "foreign_id":
         theme = replace(theme, source_id=theme.source_id.replace(TENANT, "tenant-b"))
-    else:
+    elif issue == "no_posts":
         metadata["source_records"] = []
+    elif issue == "wrong_bounds":
+        metadata["community_theme"] = dict(metadata["community_theme"], week_end="2026-11-15")
+    elif issue == "changed_body":
+        metadata["body"] += " revised"
+    elif issue == "wrong_ref":
+        theme = replace(theme, content_ref=theme.content_ref.replace("2026-W47", "2026-W46"))
+    else:
+        update = {
+            "blank_source": {"source_id": " "},
+            "invalid_post": {"post_id": True},
+            "future_post": {"available_time": "2026-11-24T09:05:00Z"},
+        }[issue]
+        metadata["source_records"] = [{**metadata["source_records"][0], **update}]
+    # Enqueue computes a valid source version digest even for inconsistent collector data.
     add(replace(theme, metadata=metadata), "community_theme")
     result = probe.check(ledger, queue, TENANT)
     assert result["verdict"] == "failed"

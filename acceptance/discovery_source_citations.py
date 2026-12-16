@@ -8,6 +8,7 @@ establishes paper or weekly community coverage.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
 from collections import Counter
@@ -18,7 +19,7 @@ from pathlib import Path
 from jsonschema import Draft7Validator
 
 from services.source_ingestion.connectors.base import SourceRecord
-from services.source_ingestion.connectors.collector_bundle import _theme_week_bounds
+from services.source_ingestion.connectors.collector_bundle import _feature_time, _theme_week_bounds
 from services.source_ingestion.distillation_worker import (
     PRUNED_PAYLOAD_JSON,
     source_version_digest_matches,
@@ -48,7 +49,8 @@ def _weekly_theme(source: SourceRecord) -> bool:
     meta = source.metadata
     theme = meta.get("community_theme")
     posts = meta.get("source_records")
-    if not isinstance(theme, dict):
+    body = meta.get("body")
+    if not isinstance(theme, dict) or not isinstance(body, str) or not body.strip():
         return False
     week = theme.get("iso_week")
     platform = theme.get("platform")
@@ -58,19 +60,32 @@ def _weekly_theme(source: SourceRecord) -> bool:
     # The collector may receive its tenant stamp during normalization.
     suffix = f"{collector}:{platform}:{week}"
     identities = (f"collector-theme:{suffix}", f"collector-theme:{source.tenant_id}:{suffix}")
-    _, _, close = _theme_week_bounds(week)
+    # The queue digest binds the entire record, including any inconsistent
+    # fields. Check the collector's own body hash and references independently.
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    start, end, close = _theme_week_bounds(week)
+    available = datetime.fromisoformat(meta["available_time"])
+    if not isinstance(posts, list) or not posts or theme.get("selected_post_count") != len(posts):
+        return False
+    for post in posts:
+        if not isinstance(post, dict):
+            return False
+        if not all(isinstance(post.get(key), str) and post[key].strip() for key in ("source_id", "post_id")):
+            return False
+        if _feature_time(post["available_time"]) > available:
+            return False
     return (
         source.source_id in identities
+        and meta.get("content_hash") == f"sha256:{digest}"
+        and source.content_ref == f"collector-theme://{collector}/{platform}/{week}/{digest[:16]}"
         and meta.get("record_kind") == meta.get("origin") == "community_theme"
         and meta.get("kind") == "theme_digest"
         and theme.get("schema_version") == "community_theme_digest.v1"
         and platform == meta.get("platform")
+        and theme.get("week_start") == start.isoformat()
+        and theme.get("week_end") == end.isoformat()
         and datetime.fromisoformat(theme["week_close_utc"]) == close
-        and datetime.fromisoformat(meta["available_time"]) >= close
-        and isinstance(posts, list) and bool(posts)
-        and theme.get("selected_post_count") == len(posts)
-        and all(isinstance(p, dict) and p.get("source_id") and p.get("post_id") for p in posts)
-        and isinstance(meta.get("body"), str) and bool(meta["body"].strip())
+        and available >= close
     )
 
 
