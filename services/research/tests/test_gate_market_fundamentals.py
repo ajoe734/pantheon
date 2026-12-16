@@ -639,7 +639,7 @@ def test_two_of_60_coverage_hold_before_proposal_and_trial_and_daily_card_unaffe
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolver_calls.append(dict(b)) or resolved_payload,
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
 
     rev_draft = _draft_card_entry("reg-rev-2of60", _revenue_card_artifact("strat-rev-2of60", symbols=symbols))
     stmt_draft = _draft_card_entry("reg-stmt-2of60", _statements_card_artifact("strat-stmt-2of60", symbols=symbols))
@@ -698,7 +698,7 @@ def test_already_admitted_2_of_60_fundamentals_card_deferred_before_gate_and_tri
     worker = AlphaRevalidationWorker(
         queue, tmp_path / "q", authority=authority, registry_url="http://registry.test",
         lease_seconds=300, dataset_resolver=lambda b: resolved_payload,
-        memory_probe=lambda: (100 * 1024 * 1024, 768 * 1024 * 1024),
+        memory_probe=lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024),
     )
     worker._backtest_run_store = mock.Mock()
     art = _revenue_card_artifact("strat-rev-adm", symbols=symbols)
@@ -1056,7 +1056,7 @@ def test_missing_or_unusable_stored_available_time_rejected_and_card_held_withou
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolved_payload,
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     rev_draft = _draft_card_entry("reg-rev-bad-avail", _revenue_card_artifact("strat-rev-bad-avail", symbols=symbols))
 
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[rev_draft]), \
@@ -1122,7 +1122,7 @@ def test_late_stored_available_time_held_and_subsecond_precision_with_catalogue_
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolved_payload,
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     late_draft = _draft_card_entry("reg-rev-late", _revenue_card_artifact("strat-rev-late", symbols=symbols))
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[late_draft]), \
          mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
@@ -1279,7 +1279,7 @@ def test_corrupt_fundamental_partition_isolated_from_price_only_and_sibling_data
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolved_payload,
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[rev_draft, px_draft]), \
          mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
         result = run_controller_tick(config=config, state=state, store=state_store, writer=None)
@@ -1456,7 +1456,7 @@ def test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver
             registry_url="http://registry.test",
             lease_seconds=300,
             dataset_resolver=resolver,
-            memory_probe=lambda: (100 * mib, 768 * mib),
+            memory_probe=lambda: (100 * mib, 1024 * mib),
         )
         worker._backtest_run_store = mock.Mock()
         art = _revenue_card_artifact(f"strat-{label}-{idx}", symbols=symbols)
@@ -1587,7 +1587,7 @@ def test_needs_data_deferred_card_demotes_allows_price_only_admission_and_recove
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: market_holder["resolved"],
     )
-    config.memory_probe = lambda: (100 * mib, 768 * mib)
+    config.memory_probe = lambda: (100 * mib, 1024 * mib)
 
     bt_calls: list[str] = []
     gate_calls: list[str] = []
@@ -1745,7 +1745,7 @@ def test_governed_records_boundary_overrides_subset_market_on_admission_and_work
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: mismatched_dataset,
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
 
     demand = {"tenant_id": "tenant-a", "demand_id": "dem-1", "persona_id": "persona-1"}
     readiness = rc.card_evaluation_readiness(config, reuse_loaded_market=True)
@@ -1783,7 +1783,7 @@ def test_governed_records_boundary_overrides_subset_market_on_admission_and_work
             registry_url="http://registry.test",
             lease_seconds=300,
             dataset_resolver=resolver,
-            memory_probe=lambda: (100 * mib, 768 * mib),
+            memory_probe=lambda: (100 * mib, 1024 * mib),
         )
         worker._backtest_run_store = mock.Mock()
         payload, reg_entry = _approved_card_pair_local(
@@ -1881,7 +1881,7 @@ def test_governed_records_earlier_is_start_overrides_later_market_window(
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: mismatched_dataset,
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     demand = {"tenant_id": "tenant-a", "demand_id": "dem-1", "persona_id": "persona-1"}
     readiness = rc.card_evaluation_readiness(config, reuse_loaded_market=True)
     assert readiness(rev_draft_1, demand) == expected_reason
@@ -1904,7 +1904,7 @@ def test_governed_records_earlier_is_start_overrides_later_market_window(
         worker = AlphaRevalidationWorker(
             queue, case_dir, authority=authority, registry_url="http://registry.test",
             lease_seconds=300, dataset_resolver=resolver,
-            memory_probe=lambda: (100 * mib, 768 * mib),
+            memory_probe=lambda: (100 * mib, 1024 * mib),
         )
         worker._backtest_run_store = mock.Mock()
         payload, reg_entry = _approved_card_pair_local(
@@ -2406,7 +2406,7 @@ def test_multi_dataset_coverage_hold_tallies_each_dataset_once_in_both_paths(
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolved_payload,
     )
-    config_1.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config_1.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[multi_draft_1]):
         outcomes_1 = rc._admit_card_specs(config_1, "tenant-a")
     assert outcomes_1 == []
@@ -2433,7 +2433,7 @@ def test_multi_dataset_coverage_hold_tallies_each_dataset_once_in_both_paths(
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolved_payload,
     )
-    config_2.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config_2.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     with mock.patch.object(
         rc, "_list_card_admission_drafts", return_value=[multi_draft_1, px_draft, multi_draft_2]
     ):
@@ -2507,7 +2507,7 @@ def test_non_card_factor_rule_inline_features_by_instrument_and_resolver_preserv
         registry_url="http://registry.test",
         lease_seconds=300,
         dataset_resolver=None,
-        memory_probe=lambda: (100 * mib, 768 * mib),
+        memory_probe=lambda: (100 * mib, 1024 * mib),
     )
     worker._backtest_run_store = mock.Mock()
 
@@ -2551,7 +2551,7 @@ def test_non_card_factor_rule_inline_features_by_instrument_and_resolver_preserv
         registry_url="http://registry.test",
         lease_seconds=300,
         dataset_resolver=_recording_resolver,
-        memory_probe=lambda: (100 * mib, 768 * mib),
+        memory_probe=lambda: (100 * mib, 1024 * mib),
     )
     non_card_ref_spec = _strategy_spec(strategy_id=art["strategy_id"])
     non_card_ref_spec["data_dependencies"] = [{"ref": dataset["dataset_id"], "kind": "dataset"}]
@@ -2737,7 +2737,7 @@ def test_card_availability_lag_days_enforced_across_probe_admission_resolver_and
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: copy.deepcopy(resolved_payload),
     )
-    config.memory_probe = lambda: (100 * 1024 * 1024, 768 * 1024 * 1024)
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
     draft_60 = _draft_card_entry("reg-adm-lag60", art_lag60)
     draft_10 = _draft_card_entry("reg-adm-lag10", art_lag10)
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[draft_60]), \
@@ -2787,7 +2787,7 @@ def test_card_availability_lag_days_enforced_across_probe_admission_resolver_and
             registry_url="http://registry.test",
             lease_seconds=300,
             dataset_resolver=lambda b: copy.deepcopy(resolved_payload),
-            memory_probe=lambda: (100 * mib, 768 * mib),
+            memory_probe=lambda: (100 * mib, 1024 * mib),
         )
         worker._backtest_run_store = mock.Mock()
         payload, reg_entry = _approved_card_pair_local(
@@ -2898,7 +2898,7 @@ def test_malformed_inline_fundamental_series_held_before_evaluation(
         registry_url="http://registry.test",
         lease_seconds=300,
         dataset_resolver=None,
-        memory_probe=lambda: (100 * mib, 768 * mib),
+        memory_probe=lambda: (100 * mib, 1024 * mib),
     )
     _, ctrl_entry = _approved_card_pair_local("reg-ctrl-inline", art, backtest_dataset=clean_inline)
     lifted_ctrl = ctrl_worker._lift_card_inputs(ctrl_entry["metadata"]["strategy_spec"])
@@ -2946,7 +2946,7 @@ def test_malformed_inline_fundamental_series_held_before_evaluation(
             registry_url="http://registry.test",
             lease_seconds=300,
             dataset_resolver=None,
-            memory_probe=lambda: (100 * mib, 768 * mib),
+            memory_probe=lambda: (100 * mib, 1024 * mib),
         )
         worker._backtest_run_store = mock.Mock()
         payload, reg_entry = _approved_card_pair_local(
@@ -2984,7 +2984,7 @@ def _run_card_gate(directory, artifact, resolver):
     queue = AlphaReplicationQueue(directory)
     worker = AlphaRevalidationWorker(
         queue, directory, authority=FakeAuthority(), registry_url="http://registry.test",
-        lease_seconds=300, dataset_resolver=resolver, memory_probe=lambda: (100 << 20, 768 << 20),
+        lease_seconds=300, dataset_resolver=resolver, memory_probe=lambda: (100 << 20, 1024 << 20),
     )
     payload, entry = _approved_card_pair_local("reg-gate-filers-1.0.0", artifact)
     queue.enqueue(payload)
