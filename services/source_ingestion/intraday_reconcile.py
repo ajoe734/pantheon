@@ -346,25 +346,24 @@ class _ReportWindow:
         self.first = min(stored_days, default=None)
         self.limit = limit
         self.available = set(stored_days)
-        self.rows: dict[str, list[OfficialRow]] = {}
+        # For run files the upper bound can only move earlier. A negative limit
+        # retains the existing Python slice semantics (all but the last K days).
+        initial = sorted(self.available)[:limit] if limit >= 0 else self.available
+        self.rows: dict[str, list[OfficialRow]] = {day: [] for day in initial}
         self.skips: dict[str, dict[str, str]] = {}
-        for day in sorted(self.available)[:limit if limit >= 0 else None]:
-            self.rows[day] = []
 
     def eligible(self, day: str) -> bool:
         # With no minute data, only an explicit universe starts an official calendar.
         return day >= self.first if self.first is not None else bool(self.symbols)
 
-    def consider(self, day: str) -> bool:
-        if not self.eligible(day) or self.limit == 0:
-            return False
-        return len(self.rows) != self.limit or day <= max(self.rows)
+    def _within_limit(self, day: str) -> bool:
+        return self.limit < 0 or len(self.rows) < self.limit or (self.limit > 0 and day <= max(self.rows))
 
     def observe(self, day: str) -> None:
         if day in self.available or not self.eligible(day):
             return
         self.available.add(day)
-        if self.consider(day):
+        if self._within_limit(day):
             self.rows[day] = []
             if self.limit > 0 and len(self.rows) > self.limit:
                 last = max(self.rows)
@@ -374,7 +373,7 @@ class _ReportWindow:
     def skip(self, symbol: str, day: str, category: str) -> None:
         # A provisional or malformed line may precede the line establishing its date.
         # Track only the strongest cause, without admitting the date to the calendar.
-        if symbol in self.symbols and self.consider(day):
+        if symbol in self.symbols and self.eligible(day) and self._within_limit(day):
             causes = self.skips.setdefault(day, {})
             if symbol not in causes or SKIP_CATEGORIES.index(category) < SKIP_CATEGORIES.index(causes[symbol]):
                 causes[symbol] = category
@@ -524,10 +523,10 @@ class OfficialDaily:
                     continue
                 # Partitions can be write dates. A non-provisional row for a different
                 # symbol still establishes the trading day, even if OHLCV is incomplete.
+                if report is not None:
+                    report.observe(day)
                 if selection is None or day in selection.days:
                     dates.add(day)
-                    if report is not None:
-                        report.observe(day)
                 if not sym_ok:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
@@ -605,7 +604,7 @@ class OfficialDaily:
                 # Request exact forms in the same order as the full read. any_form
                 # would reject duplicate forms before reconciliation can compare them.
                 names = sorted({form for sym in selection.symbols for form in symbol_forms(sym)})
-                if names:
+                if names or report is None:
                     manifests = {day: store._manifest(day) for day in dates}
                     digests = {day: manifest.get("content_digest") for day, manifest in manifests.items()}
             rows: list[OfficialRow] = []
@@ -623,6 +622,8 @@ class OfficialDaily:
                             # a stored float has no int/float spelling: integral values print as integers, as a JSON
                             # integer does in the run file (numeric equality is exact either way)
                             vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
+                            if selection is not None and day not in manifests:
+                                raise ReconcileError(f"unexpected daily bars date during reconciliation: {day}")
                             if day not in digests:
                                 digests[day] = store._manifest(day).get("content_digest")
                             ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"

@@ -25,7 +25,7 @@ def _snapshot(root):
 def _daily(store, day, quotes):
     store.write_day(day, [
         dict(q, market="TW", trade_date=day, available_time=None, source_id="s", lineage_ref="run",
-             content_hash=f"{day}-{q['symbol']}", adjusted=False) for q in quotes
+             content_hash=hashlib.sha256(json.dumps(q, sort_keys=True).encode()).hexdigest(), adjusted=False) for q in quotes
     ], ingest_run_id="run")
 
 
@@ -207,3 +207,45 @@ def test_cli_fixed_window_reads(monkeypatch, tmp_path, capsys, reader):
     print(reader, "10/510 dates, CLI peak Python bytes", peaks)
     # Allow date indexes and interpreter variability, but not 2,500 retained history rows.
     assert peaks[1] < peaks[0] + 1_000_000
+
+
+def test_skips_before_date_discovery_and_pending_price(monkeypatch, tmp_path):
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    root = tmp_path / "official"
+    root.mkdir()
+    later = "2026-11-11"
+    (root / "a.jsonl").write_text("\n".join([
+        _line(_quote("2330", day=later), collector_close={"provisional": True}),
+        _line(_quote("2330", available_time="2099-01-01T00:00:00Z")),
+        _line(_quote("9999", day=later)),
+    ]))
+    minutes = tmp_path / "minutes"
+    _store(minutes).put_symbol_day("2330", DAY, _bars())
+    result = _compare(monkeypatch, minutes, root)
+    assert result["summary"]["outcome_counts"] == {"pending_official": 1, "not_applicable": 1}
+    assert result["official_read_diagnostics"]["target_missing_rows"]["by_cause"] == {
+        "provisional_non_official": 1,
+    }
+
+
+def test_report_pins_each_manifest_across_symbol_batches(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    later = "2026-11-11"
+    daily = DailyBarsStore(tmp_path)
+    for day in [DAY, later]:
+        _daily(daily, day, [_quote("1000", day=day), _quote("1199", day=day)])
+    original = DailyBarsReader.read_range
+    batches = []
+
+    def swap_after_first_batch(self, symbols, start, end):
+        result = original(self, symbols, start, end)
+        batches.append(len(symbols))
+        if len(batches) == 1:
+            _daily(daily, later, [_quote("1199", day=later, close=120)])
+        return result
+
+    monkeypatch.setattr(DailyBarsReader, "read_range", swap_after_first_batch)
+    with pytest.raises(reconciliation.ReconcileError, match=f"changed during reconciliation for {later}"):
+        report.build_report(tmp_path / "empty", tmp_path, None, 2, [str(c) for c in range(1000, 1200)])
+    assert batches == [500, 500]
