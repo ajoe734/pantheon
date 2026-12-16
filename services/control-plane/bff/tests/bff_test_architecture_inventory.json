@@ -2,7 +2,7 @@
   "task_id": "BFF-TEST-ARCH-001",
   "version": "2.0",
   "description": "BFF test architecture inventory. imports_main / disposition are derived from a live AST scan of the tests on disk (see test_bff_test_architecture.py), not self-reported. live_scan_non_whitelisted_main_importer_ceiling is the process-controlled cap on non-whitelisted BFF main importers; it may only be lowered in a PR.",
-  "total_test_files": 424,
+  "total_test_files": 426,
   "migrated_in_task_count": 33,
   "composition_allowlist": [
     "auth/test_composition_root_smoke.py",
@@ -2902,6 +2902,13 @@
       "rationale": "POSTMORTEM-BFF-OWNER-READ-20261104 regression coverage for postmortems owner reads, paging, surface availability, and all BFF postmortem entry points; never imports BFF main"
     },
     {
+      "file": "tests/test_strategy_paper_results.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-STRATEGY-PAPER-RESULTS-20261215 coverage for GET /bff/strategies/{id}/paper-results with the three recorded hosted paper accounts: fills with Taipei trade session, recorded costs and ledger match, not-recorded costs, slippage not_modeled, daily equity from 2026-12-03, separate owner failures, owner call counts and the 500 fill cap; never imports main"
+    },
+    {
       "file": "tests/test_strategy_metrics_truth.py",
       "layer": "router",
       "imports_main": false,
@@ -3033,6 +3040,20 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Risk runtime classification and shared code capability catalog with real domain routers."
+    },
+    {
+      "file": "tests/test_cockpit_cause_codes.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Forced-cause tests for named degraded contributors, members and the governed holiday calendar on the management read model with zero main.py imports."
+    },
+    {
+      "file": "tests/test_cockpit_pnl_today_reasons.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Hosted-shape flat-book pnlToday, expected session gap codes and degraded_contributors tests on the management read model and shared ledger helper with zero main.py imports."
     },
     {
       "file": "tests/test_portfolio_book_flat_exposure.py",

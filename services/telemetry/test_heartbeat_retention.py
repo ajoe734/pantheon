@@ -1697,6 +1697,7 @@ def test_telemetry_events_14d_retention_days_parsing_and_readers_inventory(
 def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance(
     pg_cluster: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """TELEMETRY-EVENTS-RETENTION-14D-20261125 AC 1, AC 2, AC 3: Prunes >14d unreferenced non-permanent rows in bounded batches while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot anchors, and projection invariance across RuntimeSummaryProjectionStore, CanonicalFillHistoryReader, and TradeEpisodeProjectionStore."""
     import asyncpg  # type: ignore[import]
@@ -2074,6 +2075,27 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
             runtime_id=rid,
             created_at=recent_1d,
             event_id="evt-14d-hb-1d-keep",
+            # Published cost and cash deliberately differ from the retained fill.
+            metadata_extra={"account_facts": {
+                "initial_cash": 100000.0,
+                "cash": 99008.5,
+                "ledger_revision": 2,
+                "fill_count": 1,
+                "binding_lineage": [f"rb-{rid}"],
+                "realized_pnl": 0.0,
+                "total_costs": 1.5,
+                "positions": [{
+                    "instrument_id": "eq:2330",
+                    "symbol": "2330.TW",
+                    "kind": "cash_share",
+                    "multiplier": 1.0,
+                    "quantity": 10.0,
+                    "average_entry_price": 99.0,
+                    "costs": 1.5,
+                    "realized_pnl": 0.0,
+                    "status": "open",
+                }],
+            }},
         ),
     ]
 
@@ -2142,11 +2164,28 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
 
     partial_seq = asyncio.run(_seed_incident_refs_and_get_partial_seq())
 
+    def reject_backfill(*args, **kwargs):
+        pytest.fail("Cold rebuild must not backfill costs from fill history")
+
+    monkeypatch.setattr(
+        RuntimeSummaryProjectionStore, "backfill_open_position_costs", reject_backfill, raising=False
+    )
+    replayed = []
+    project_event = RuntimeSummaryProjectionStore.project_event
+
+    def record_projection(store, event):
+        replayed.append((event["ingested_seq"], event["event_id"]))
+        return project_event(store, event)
+
+    monkeypatch.setattr(RuntimeSummaryProjectionStore, "project_event", record_projection)
+
     # Capture projections BEFORE 14-day pruning
     before_store_path = tmp_path / "before_14d_summaries.json"
     before_store, before_episodes = asyncio.run(
         rebuild_runtime_summaries_from_db(db_dsn, summary_store_path=str(before_store_path))
     )
+    replay_before = replayed.copy()
+    replayed.clear()
     summaries_before = [
         _strip_volatile_summary_fields(s)
         for s in before_store.list(tenant_id="tenant-dev", now=now)
@@ -2252,6 +2291,10 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
     after_store, after_episodes = asyncio.run(
         rebuild_runtime_summaries_from_db(db_dsn, summary_store_path=str(after_store_path))
     )
+    assert replayed == replay_before == sorted(replay_before)
+    assert [eid for _, eid in replayed] == [
+        event["event_id"] for event in all_events if event["event_id"] in expected_kept_ids
+    ]
     summaries_after = [
         _strip_volatile_summary_fields(s)
         for s in after_store.list(tenant_id="tenant-dev", now=now)
@@ -2268,6 +2311,11 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
     quarter_after = _pm12_quarter_metrics([rid], summaries_after, quarter_window)
 
     assert summaries_after == summaries_before
+    summary, = summaries_after
+    assert summary["positions_source"] == "ledger_book"
+    assert (summary["ledger_cash"], summary["ledger_cash_fill_count"]) == (99008.5, 1)
+    position, = summary["positions"]
+    assert (position["symbol"], position["quantity"], position["average_price"]) == ("2330.TW", 10.0, 99.0)
     assert fills_after == fills_before
     assert fills_after is not None and len(fills_after) == 1
     assert fills_after[0]["event_id"] == "evt-14d-fill-keep"

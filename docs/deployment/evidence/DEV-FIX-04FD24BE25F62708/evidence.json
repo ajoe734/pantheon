@@ -1,0 +1,103 @@
+{
+  "task_id": "DEV-FIX-04FD24BE25F62708",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "work_package": "RC4 WP4.3 / approved-reviewer-recovery-drift",
+  "scope": "Supervisor assignment recovery for review_approved PRs waiting for canonical integration. The planner, both fallback health scans and the locked write use dispatch_policy.is_non_default_repository_finalization_pending. Existing receipt-based closeout, typed recovery, review gates and CI policy stay in force.",
+  "runtime_budget": "No new recurring job, probe, writer or storage. The existing cycle removes inherited load_balance_watch entries and suppresses unnecessary fallback probes and assignment writes.",
+  "baseline": {
+    "dev": "39c3818ced869001a0fb7c761d566c52c2f70e62",
+    "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py -k pending_integration",
+    "result": "4 failures before the fix (exit 1). Terminal quota and saturation both rewrote the board. A stale write succeeded and a fallback scan requested codex2, claude and claude2.",
+    "method": "Temporary authoritative TaskStore and real locked reassignment. Only post-write sync was replaced with the fixture's local outbox drain. The probe read supervisor.load_status after each pass.",
+    "fields": [
+      "owner",
+      "reviewer",
+      "generation",
+      "approve_actor",
+      "handoff"
+    ],
+    "seed": [
+      "Codex",
+      "Claude",
+      1,
+      "Claude",
+      "pending"
+    ],
+    "after_first": [
+      "Codex2",
+      "Claude2",
+      2,
+      "Claude",
+      "done"
+    ],
+    "after_second": [
+      "Codex2",
+      "Claude2",
+      2,
+      "Claude",
+      "done"
+    ]
+  },
+  "verification": {
+    "supervisor_blob": "76f0bff0c2a80032fd40bfda96845c2325b6dce2",
+    "test_blob": "3f1b131b9699a8a78dacabbcb05ede5769705989",
+    "after_first_and_second": [
+      "Codex",
+      "Claude",
+      1,
+      "Claude",
+      "pending"
+    ],
+    "coverage": [
+      "Both passes compare the full TaskStore projection including approval, delivery, next and handoff. Neither the queue nor the dispatch plan gains events under quota or saturation.",
+      "The race removes receipt eligibility after planning with the same owner, reviewer, status and generation. The locked writer rejects that stale plan.",
+      "The same unavailable pair on todo and review tasks moves to independent healthy lanes once. Existing active lease, human hold, promotion and approved closeout tests cover their separate paths.",
+      "The same synthetic PR and approval audit are passed to ReviewGate and integrate_candidate with a failing check and FakeRunner. A changed reviewer gets approval_reviewer_mismatch and no request. Matching approval produces ci-red for the exact head and generation. AutoIntegratorUnblockAuthorityTests exercises the source reopen with no child."
+    ],
+    "runs": [
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py -k 'reassignment_after_settlement or reassignment_rejects_unsettled_runtime or assignment_rejects_active_worker_recovery or resume_integration or reopen_without_valid_landed_receipt or reviewer_reopen_creates_handoff'",
+        "passed": 10,
+        "subtests": 49,
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py scripts/git/test_task_review_merge_gate.py scripts/git/test_auto_integrator.py",
+        "base": "558510ebb27c98d85a4211963bc315310f1199c8",
+        "passed": 823,
+        "subtests": 1166,
+        "failed": 1,
+        "exit_code": 1,
+        "failure": "test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart did not receive fake_worker_evidence.json in the inherited parent worker temp directory. The nested runner mounts the parent managed temp root read-only."
+      },
+      {
+        "command": "TMPDIR=/tmp timeout 100 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py::RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart",
+        "passed": 1,
+        "exit_code": 0,
+        "change": "Same test using a fixture directory outside the parent managed temp root. No sandbox policy changes."
+      },
+      {
+        "command": "TMPDIR=/tmp timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py scripts/git/test_task_review_merge_gate.py scripts/git/test_auto_integrator.py -k 'pending_integration or ordinary_quota_recovery or approved_closeout_recovery or AccountHealthAndRecoveryContractTests or LoadBalanceReassignmentTests or zero_fleet_assignment_refresh_targets or test_pantheon_source_owned_ci_red_returns_to_same_source_without_child or test_approval_by_another_agent_blocks or test_post_approval_assign_remains_non_resumable or test_red_checks_open_unblock_in_execute_mode'",
+        "passed": 62,
+        "subtests": 2,
+        "exit_code": 0
+      }
+    ]
+  },
+  "handoff": {
+    "original_task": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2",
+    "return_to": "https://github.com/ajoe734/pantheon/pull/8938",
+    "source_owner": "Recheck the actual gate reason on the original task. No original task, PR or live service was changed or inspected for this reproduction. Original delivery and external acceptance remain there.",
+    "existing_drift": {
+      "approval_reviewer_mismatch": "Verify the exact PR, head, current binding, original independent pair, audit chronology, bridge and absence of revocation. If the sole defect is assignment drift, local Human/Ops can use the existing assign command after leases, queued work and recovery settle, pinning TASK_ASSIGN_EXPECTED_OWNER and TASK_ASSIGN_EXPECTED_REVIEWER to the observed pair. Restore only the verified original pair and re-evaluate the gate. No approval is issued or transferred.",
+      "isolated_probe": "DurableWorkerRecoveryTests fixture with a synthetic review_approved event followed by a structured Orchestrator task_reassigned event. The isolated command_assign unit harness used a temporary runtime, simulated local operator and buffered audit. Generation 2 Codex2/Claude2 failed approval_reviewer_mismatch. Restoring Codex/Claude emitted one task_reassigned at generation 3, leaving review_binding, delivery_binding, review_file and github_review_bridge identical. The gate returned exact_head_approved and the simulated red check produced INTEGRATION-UNBLOCK-TASK-1-CI-RED-ADCBB892A695. A subsequent legacy assign event produced approval_revoked and no repair request.",
+      "other_reasons": "An invalid or revoked approval, changed delivery or unverified identity requires governed reopen, corrected source and fresh handoff with independent review. resume_integration is only for a blocked integration with intact approval and a resumable hold. For ci-red use the existing source-owned return, fix the checks and re-submit for review."
+    },
+    "activation": "After independent review, required checks and canonical integration, verify the promoted supervisor source includes the merge and the running process loaded it. No activation claimed.",
+    "residual_findings": [
+      "RC4 WP4.3 post-merge closeout. A separate synthetic landed PR with a matching current receipt still permits quota reassignment to Codex2/Claude2 at generation 2 while the original approval actor remains Claude. The receipt still matches. Track this separately with the registered post-merge drift instances. This change preserves closeout eligibility.",
+      "The existing real queue-consumer test places its nested worker evidence under the outer managed TMPDIR by default. Use TMPDIR=/tmp for the fixture until the test owner addresses the isolation issue."
+    ]
+  }
+}

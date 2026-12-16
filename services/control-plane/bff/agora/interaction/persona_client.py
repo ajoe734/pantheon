@@ -10,7 +10,6 @@ than fall back to an empty implementation.
 """
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from services.control_plane.bff.ports import (
@@ -29,13 +28,6 @@ class PersonaReadPort(Protocol):
 
     def get_capability_snapshot(self, snapshot_id: Optional[str]) -> Optional[Dict[str, Any]]:
         ...
-
-
-def _bool_from_env(name: str, *, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def build_canonical_persona_client() -> PersonaReadPort:

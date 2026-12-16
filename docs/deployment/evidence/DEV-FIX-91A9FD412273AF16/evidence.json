@@ -1,0 +1,68 @@
+{
+  "task_id": "DEV-FIX-91A9FD412273AF16",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "problem": "parallel-suite-timeout-diagnostics",
+  "reference": "Problem register RC1, #8231 runtime suite timeouts and thread dumps",
+  "baseline": "a49d877662c37482cea4cb58b380ae5f3fe8bb1e",
+  "source_blobs": {
+    ".github/workflows/branch-ci.yml": "fec8307ae312d2393bf477ac0f9a5d00e46a0737",
+    "scripts/test_ci_runtime_suite_bounds.py": "a25efb47e2d9bd1e291ba6dc69fa254941b42ac8"
+  },
+  "scope": "Only Service suites (misc) and its isolated regression coverage. Neither the cause of the original stall nor a connection to Persona 403 has been established.",
+  "comparison": {
+    "method": "Extract the run block of Run misc service tests (parallel per service) from each branch-ci.yml with yaml.safe_load. In a fresh directory create one services/<suite>/test_case.py per suite. Four contain def test_ok(): pass. Registry contains test_waits_forever sleeping for 60 seconds. Use real pytest with plugin autoload disabled, RUNNER_TEMP set to the temporary directory, MISC_JOB_STARTED set to current epoch seconds, SUITE_LIMIT_SECONDS=4 and TEST_STACK_DUMP_SECONDS=1. Run timeout -k 2 8 bash -e -c <run block>, capturing both streams.",
+    "original": {
+      "elapsed_seconds": 8.0,
+      "outer_timeout_exit": 124,
+      "stdout_bytes": 0,
+      "stderr_bytes": 0,
+      "logs": "Four private logs each contained 1 passed (98 bytes each). Registry log was empty. No results were printed."
+    },
+    "candidate": {
+      "elapsed_seconds": 4.43,
+      "step_exit": 1,
+      "stdout_bytes": 12855,
+      "stderr_bytes": 0,
+      "logs": "Five groups, four passing. Registry exited 124 with test_waits_forever in the stack and ::error title=Misc suite hung::registry ran past 4s."
+    }
+  },
+  "local_validation": [
+    {
+      "command": "python -m pytest -q -p no:cacheprovider scripts/test_ci_runtime_suite_bounds.py --tb=short --durations=10",
+      "result": "11 passed in 27.28s using Python 3.12.3. Existing runtime cases passed. The extracted misc script ran real isolated fixture tests with a four-slot barrier, per-suite directory checks and serial order checks.",
+      "misc_outcomes": [
+        "Five successful suites returned 0. An evolution assertion returned 1 with assertion text and policy-learning still ran.",
+        "Registry hang returned 1, named registry, printed its stack and four passing results.",
+        "Evolution hang returned 1 with three passing results and an explicit not-started policy-learning receipt.",
+        "After evolution used at least one second, policy-learning hung and was limited to the remaining budget. Both receipts were checked.",
+        "No recorded pytest process or ABRT-ignoring child remained running after the step.",
+        "An empty result redirected to /dev/null failed despite five passing pytest runs. With only the termination and reporting reserve left in the job, no process started and the step failed."
+      ]
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider scripts/test_ci_test_inventory.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_docs_only_change.py --tb=short",
+      "result": "106 passed, 10 subtests passed"
+    },
+    {
+      "command": "python scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
+      "whole_files_without_sweep": {"persona": 36, "execution": 51, "registry": 38, "evolution": 25, "policy-learning": 16}
+    },
+    {
+      "method": "Run the extracted script with a throwaway python3 shim emitting 5 MiB of zeros and an end marker per suite.",
+      "result": "Exit 0. All five logs were 4194304 bytes each and all five end markers reached stdout."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Once per existing eligible branch-ci misc job. No new trigger or scheduled job. No hosted service writes.",
+    "time": "All four slots share the earlier of step start + 810s and first job step + 1110s. This leaves 90s within the 15 minute step and 20 minute job for 30s kill escalation, 5s pipe drain and 55s reporting. Each test gets a stack dump at 180s. ABRT requests a stack at the suite deadline.",
+    "files": "In RUNNER_TEMP/misc-logs, five existing logs each retain the last 4194304 bytes and five new result files each contain one status and two integer times (under 64 bytes). No core files. One timestamp line under 64 bytes in the runner-managed GITHUB_ENV. Existing suite data directories are unchanged.",
+    "growth": "At N misc runs per day, at most N * (20971520 + 320 + 64) bytes of diagnostic file content written. Zero persistent bytes per day. The runner discards temporary files and environment command files with the job. No artifact upload, cache, database or new retention policy."
+  },
+  "integration": {
+    "original_task": "GATE-FUNDAMENTALS-FILER-COVERAGE-20261215",
+    "return_point": "After independent review and required checks on this same candidate and merge to dev, the original integration flow must verify the Service suites (misc) result on a run actually using the updated branch-ci.yml. That flow retains its candidate and external acceptance. Local fixtures do not establish hosted results."
+  },
+  "residual_findings": []
+}

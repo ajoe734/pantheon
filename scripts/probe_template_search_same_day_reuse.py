@@ -30,6 +30,7 @@ def audit(day, runs, demands):
     seen = set()
     errors = []
     snapshots = []
+    completed = set()
     for run_id, run in runs.items():
         params = run.get("parameters") or {}
         if params.get("action_type") != "template_search":
@@ -39,12 +40,19 @@ def audit(day, runs, demands):
             continue
         did = params["demand_id"]
         by_demand[did]["runs"].append(run_id)
-        snapshots.append((did, result))
+        if run.get("status") == "completed" and result.get("reason") not in (None, "demand_closed"):
+            completed.add(did)
+        # A failed executor can have a rejection even without a final snapshot.
+        reason = result.get("reason") or (run.get("rejection") or {}).get("detail") or ""
+        snapshots.append((did, {**result, "reason": reason,
+                                "run_at": result.get("run_at") or run.get("created_at")}))
     for row in demands:
         did = row["demand_id"]
         result = (row.get("discovery") or {}).get("template_search") or {}
         if row["status"] == "open":
             by_demand[did]["open"] = True
+            if did not in completed:
+                errors.append({"no_completed_search": did})
         snapshots.append((did, result))
 
     # Both stores carry cumulative snapshots. Date and count the original
@@ -78,11 +86,17 @@ def audit(day, runs, demands):
         if refusal in by_demand[did]["refused"]:
             continue
         by_demand[did]["refused"].append(refusal)
+        if reason.startswith("template_search_unavailable:child_"):
+            errors.append({"child_failure": did, **refusal})
+        if "market_evaluation_over_memory:" not in reason:
+            continue
         match = re.search(r"market_evaluation_over_memory:(\d+)\+(\d+):(\d+)", reason)
         if match:
             rss, increment, limit = map(int, match.groups())
             if (rss + increment) * 10 <= limit * 9:
                 errors.append({"memory_refusal_within_limit": did, **refusal})
+                continue
+        errors.append({"memory_refusal": did, **refusal})
     for (dataset, tid), count in counts.items():
         if count > 1:
             errors.append({"duplicate": tid, "dataset_id": dataset, "count": count})
