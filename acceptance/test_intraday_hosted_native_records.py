@@ -4007,3 +4007,188 @@ def test_round14_post_quarantine_refetch_uniqueness_and_multi_prior_preservation
         assert rm_bad["checks"]["sessions"]["session_count"] == 19
         assert any(b["date"] == day_2317 and b["reason"] == "readmit_quarantine_binding_mismatch"
                    for b in rm_bad["checks"]["sessions"]["rejected_symbol_days"]), rm_bad["checks"]["sessions"]
+
+
+# ------------------------------------------------------------------ Review Round 15 CLI Regressions
+def test_round15_requarantine_must_match_latest_prior_readmission_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    day, sym = "2026-11-12", "2317"
+    base_off = official(sym, day)
+    qrec_rel = f"store/normalized/tw_price_1m_quarantine/{day}/{sym}.json"
+
+    def _off_close(close_val, tag):
+        return OfficialRow(
+            base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low,
+            probe.Decimal(str(close_val)), base_off.volume, base_off.available_at,
+            {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-{tag}")},
+        )
+
+    def _put_init_shard(case_dir, close_val):
+        build(case_dir)
+        _drop_base_sessions(case_dir)
+        st = IntradayStore(case_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        t_put = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+        init_rows = bars(sym, day)
+        init_rows[-1]["close"] = close_val
+        st.clock = lambda: t_put
+        st.put_symbol_day(
+            sym, day, [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in init_rows],
+            raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=init_rows),
+        )
+        return st
+
+    def _do_readmit(st, rf_iso, res_iso, close_val, off_obj):
+        r_rows = bars(sym, day)
+        r_rows[-1]["close"] = close_val
+        env = raw_kbar_envelope(sym, day, fetched=rf_iso, rows=r_rows)
+        norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+            env["raw_rows"], symbol=sym, session_date=day, fetched_at=rf_iso,
+        )
+        norm_rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+        res_dt = datetime.fromisoformat(res_iso)
+        st.clock = lambda: res_dt
+        res = readmit_after_refetch(
+            st, off_obj, sym, day, norm_rows, CFG, raw_envelope=env, clock=lambda: res_dt,
+        )
+        assert res.outcome == "pass", (rf_iso, res)
+        return f"raw/tw_price_1m/{day}/{sym}.raw.refetch-{env['response_content_hash'][:16]}.jsonl.gz"
+
+    # Build initial 08:00Z shard (close=103), save orig_fork before any readmission.
+    main_pre = tmp_path / "r15_main_pre"
+    st_main = _put_init_shard(main_pre, 103.0)
+    orig_fork = tmp_path / "r15_orig_fork"
+    shutil.copytree(main_pre, orig_fork)
+
+    # Gen 1: 08:10Z fail vs 100 -> 08:30Z refetch close=100 / 08:40Z readmit. Save gen1_fork.
+    t_q1 = datetime.fromisoformat(f"{day}T08:10:00+00:00")
+    st_main.clock = lambda: t_q1
+    off_100 = OfficialDaily([_off_close(100.0, "c1")], [day])
+    assert reconcile_symbol_day(st_main, off_100, sym, day, CFG, clock=lambda: t_q1).outcome == "fail"
+    gen1_rel = _do_readmit(st_main, f"{day}T08:30:00Z", f"{day}T08:40:00+00:00", 100.0, off_100)
+
+    gen1_fork = tmp_path / "r15_gen1_fork"
+    shutil.copytree(main_pre, gen1_fork)
+
+    # Gen 2: 09:00Z fail vs 105 -> 09:30Z refetch close=105 / 09:40Z readmit.
+    t_q2 = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    st_main.clock = lambda: t_q2
+    off_105 = OfficialDaily([_off_close(105.0, "c2")], [day])
+    assert reconcile_symbol_day(st_main, off_105, sym, day, CFG, clock=lambda: t_q2).outcome == "fail"
+    _do_readmit(st_main, f"{day}T09:30:00Z", f"{day}T09:40:00+00:00", 105.0, off_105)
+
+    # Branch at 09:40Z for the 3 third-cycle re-quarantine modes at 10:15Z, then 10:30Z refetch 102 / 11:00Z readmit.
+    off_102 = OfficialDaily([_off_close(102.0, "c3")], [day])
+    off_none = OfficialDaily([], [day])
+    off_conflict = OfficialDaily([_off_close(102.0, "conf-a"), _off_close(105.0, "conf-b")], [day])
+    t_q3 = datetime.fromisoformat(f"{day}T10:15:00+00:00")
+
+    branch_dirs = {}
+    for mode, q_off, exp_outcome in (
+        ("fail", off_102, "fail"),
+        ("no_official_row", off_none, "no_official_row"),
+        ("official_row_conflict", off_conflict, "official_row_conflict"),
+    ):
+        bdir = tmp_path / f"r15_main_{mode}"
+        shutil.copytree(main_pre, bdir)
+        bst = IntradayStore(bdir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: t_q3)
+        assert reconcile_symbol_day(bst, q_off, sym, day, CFG, clock=lambda: t_q3).outcome == exp_outcome
+        _do_readmit(bst, f"{day}T10:30:00Z", f"{day}T11:00:00+00:00", 102.0, off_102)
+        branch_dirs[mode] = bdir
+
+        # Positive 1-3: mainline 3-cycle chain passes for all three 10:15Z re-quarantine modes.
+        c_ok, r_ok = _run_cli(bdir)
+        assert c_ok == 0 and r_ok["verdict"] == "passed", (mode, r_ok)
+        assert r_ok["checks"]["sessions"]["session_count"] == 20
+        assert r_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Positive 4: direct first-time quarantine controls (no prior refetches) pass for all three modes.
+    for mode, init_close, q_off, exp_outcome in (
+        ("fail", 103.0, off_102, "fail"),
+        ("no_official_row", 102.0, off_none, "no_official_row"),
+        ("official_row_conflict", 102.0, off_conflict, "official_row_conflict"),
+    ):
+        ddir = tmp_path / f"r15_direct_{mode}"
+        dst = _put_init_shard(ddir, init_close)
+        dst.clock = lambda: t_q3
+        assert reconcile_symbol_day(dst, q_off, sym, day, CFG, clock=lambda: t_q3).outcome == exp_outcome
+        _do_readmit(dst, f"{day}T10:30:00Z", f"{day}T11:00:00+00:00", 102.0, off_102)
+        c_dir, r_dir = _run_cli(ddir)
+        assert c_dir == 0 and r_dir["verdict"] == "passed", (mode, r_dir)
+        assert r_dir["checks"]["sessions"]["session_count"] == 20
+        assert r_dir["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Generate authentic 10:15Z fail details on gen1_fork (gen 1 SHA) and orig_fork (original shard SHA).
+    st_gen1 = IntradayStore(gen1_fork / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: t_q3)
+    assert reconcile_symbol_day(st_gen1, off_102, sym, day, CFG, clock=lambda: t_q3).outcome == "fail"
+    gen1_detail = json.loads((gen1_fork / qrec_rel).read_text(encoding="utf-8"))["detail"]
+
+    st_orig = IntradayStore(orig_fork / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: t_q3)
+    assert reconcile_symbol_day(st_orig, off_102, sym, day, CFG, clock=lambda: t_q3).outcome == "fail"
+    orig_detail = json.loads((orig_fork / qrec_rel).read_text(encoding="utf-8"))["detail"]
+
+    main_fail_qrec = json.loads((branch_dirs["fail"] / qrec_rel).read_text(encoding="utf-8"))
+    assert (
+        gen1_detail["source_refs"]["minute"]["readmitted_rows_sha256"]
+        != main_fail_qrec["detail"]["source_refs"]["minute"]["readmitted_rows_sha256"]
+    )
+    assert "shard_sha256" in orig_detail["source_refs"]["minute"]
+
+    def _assert_rejected(neg_dir, tag):
+        c_bad, r_bad = _run_cli(neg_dir)
+        assert c_bad == 1 and r_bad["verdict"] == "unproven", (tag, r_bad)
+        assert r_bad["checks"]["sessions"]["session_count"] == 19, (tag, r_bad["checks"]["sessions"])
+        assert any(
+            b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+            for b in r_bad["checks"]["sessions"]["rejected_symbol_days"]
+        ), (tag, r_bad["checks"]["sessions"])
+
+    # Negative 1: prior-generation detail replay (gen 1 detail swapped onto mainline 3-cycle fail).
+    neg_gen1 = tmp_path / "r15_neg_gen1_replay"
+    shutil.copytree(branch_dirs["fail"], neg_gen1)
+    q_gen1 = copy.deepcopy(main_fail_qrec)
+    q_gen1["detail"] = copy.deepcopy(gen1_detail)
+    write(neg_gen1 / qrec_rel, q_gen1)
+    _assert_rejected(neg_gen1, "gen1_replay")
+
+    # Negative 2: prior-generation detail replay with backdated detail.checked_at=09:20Z.
+    neg_gen1_early = tmp_path / "r15_neg_gen1_early_checked_at"
+    shutil.copytree(branch_dirs["fail"], neg_gen1_early)
+    q_gen1_early = copy.deepcopy(main_fail_qrec)
+    q_gen1_early["detail"] = copy.deepcopy(gen1_detail)
+    q_gen1_early["detail"]["checked_at"] = f"{day}T09:20:00Z"
+    write(neg_gen1_early / qrec_rel, q_gen1_early)
+    _assert_rejected(neg_gen1_early, "gen1_replay_early_checked_at")
+
+    # Negative 3: original-shard detail replay onto mainline 3-cycle fail.
+    neg_orig = tmp_path / "r15_neg_orig_shard_replay"
+    shutil.copytree(branch_dirs["fail"], neg_orig)
+    q_orig = copy.deepcopy(main_fail_qrec)
+    q_orig["detail"] = copy.deepcopy(orig_detail)
+    write(neg_orig / qrec_rel, q_orig)
+    _assert_rejected(neg_orig, "orig_shard_replay")
+
+    # Negative 4 & 5: detail.checked_at=09:20Z (< 09:30Z latest prior refetch) on no_official_row and official_row_conflict.
+    for mode in ("no_official_row", "official_row_conflict"):
+        neg_early = tmp_path / f"r15_neg_{mode}_early_checked_at"
+        shutil.copytree(branch_dirs[mode], neg_early)
+        q_mode = json.loads((neg_early / qrec_rel).read_text(encoding="utf-8"))
+        q_mode["detail"]["checked_at"] = f"{day}T09:20:00Z"
+        write(neg_early / qrec_rel, q_mode)
+        _assert_rejected(neg_early, f"{mode}_early_checked_at")
+
+    # Negative 6: tied latest_got timestamp (08:30Z prior refetch rewritten to 09:30Z).
+    neg_tied = tmp_path / "r15_neg_tied_latest_got"
+    shutil.copytree(branch_dirs["fail"], neg_tied)
+    gen1_path = neg_tied / "store" / gen1_rel
+    with gzip.open(gen1_path, "rt", encoding="utf-8") as fh:
+        lines = [json.loads(line) for line in fh if line.strip()]
+    lines[0]["_envelope"]["fetched_at"] = f"{day}T09:30:00Z"
+    if isinstance(lines[0]["_envelope"].get("quota_meta"), dict):
+        lines[0]["_envelope"]["quota_meta"]["fetched_at"] = f"{day}T09:30:00Z"
+    _write_raw_gz(
+        gen1_path,
+        {**lines[0]["_envelope"], "raw_rows": lines[1:]},
+    )
+    _assert_rejected(neg_tied, "tied_latest_got")

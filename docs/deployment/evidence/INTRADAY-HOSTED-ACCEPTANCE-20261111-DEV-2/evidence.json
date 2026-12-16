@@ -102,6 +102,9 @@
     "1_prior_refetch_after_original_shard_fetched_at": "check_quarantine_originals derives orig_fetched_floor (shard_fetched_max when an original accepted shard exists, else max of original/first-incoming raw fetched_at), enforces got > orig_fetched_floor in _prior_refetches(cfg) and check_readmitted_raw(..., prior_floor=orig_fetched_floor), enforces got > shard_fetched_max alongside got <= checked_at and got > conflict_fetched_max in reconciliation_fail matched_prior, and checks max(shard_fetched_max, conflict_fetched_max) < got <= checked_at in reconciliation_no_official_row / reconciliation_official_row_conflict.",
     "2_unique_post_quarantine_refetch_raw_and_multi_prior_preservation": "check_readmitted_raw partitions raw.refetch-*.jsonl.gz candidates into prior (got <= q_at, each validated against prior_floor and _prior_refetch_valid) and post_quarantine (got > q_at), requiring len(post_quarantine) == 1 matching fetched, stored_shard, and row fetched_at while rejecting contradictory post-quarantine extras and preserving multiple legitimate prior refetches."
   },
+  "review_round_15_hardening": {
+    "1_latest_prior_refetch_binding_and_checked_at_order": "Added _latest_prior_refetch(cfg, checked_at) in check_quarantine_originals over all prior raw.refetch-*.jsonl.gz (got <= q_at), requiring a unique latest_got <= checked_at and > shard_fetched_max / conflict_fetched_max; bound reconciliation_fail (readmitted_rows_sha256) strictly to that latest prior generation while rejecting original-shard detail replay whenever _prior_refetches(cfg) is non-empty, and unified reconciliation_no_official_row / reconciliation_official_row_conflict so latest_got <= checked_at is enforced even without conflict_fetched_max."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -110,26 +113,29 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 87,
+      "total_collected": 88,
       "batches": [
-        "Slice 0:28: 28 passed in 15.22s (exit 0)",
-        "Slice 28:52: 24 passed in 60.52s (exit 0)",
-        "Slice 52:70: 18 passed in 145.97s (exit 0)",
-        "Slice 70:87: 17 passed in 290.50s (exit 0)"
+        "Slice 0:28: 28 passed in 14.19s (exit 0)",
+        "Slice 28:52: 24 passed in 58.86s (exit 0)",
+        "Slice 52:70: 18 passed in 151.78s (exit 0)",
+        "Slice 70:80: 10 passed in 60.90s (exit 0)",
+        "Slice 80:88: 8 passed in 263.10s (exit 0)"
       ],
-      "summary": "87 passed / 87 collected (0 failed, 0 skipped)"
+      "summary": "88 passed / 88 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 56.19s (exit 0)",
-        "Slice 116:232: 116 passed in 68.55s (exit 0)",
-        "Slice 232:348: 116 passed in 52.09s (exit 0)"
+        "Slice 0:116: 116 passed in 54.84s (exit 0)",
+        "Slice 116:232: 116 passed in 68.30s (exit 0)",
+        "Slice 232:348: 116 passed in 55.28s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round15_latest_prior_multigen_and_direct": "exit 0, verdict=passed, sessions=20, rejected=[] for 2317/2026-11-12 3-cycle chains (08:00Z shard -> 08:30Z/08:40Z gen1 -> 09:30Z/09:40Z gen2 -> 10:15Z re-quarantine across {reconciliation_fail, reconciliation_no_official_row, reconciliation_official_row_conflict} -> 10:30Z/11:00Z readmit) and direct first-time quarantine controls across all three outcomes",
+      "negative_round15_prior_gen_replay_and_early_checked_at": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when replaying gen1 10:15Z detail (older readmitted_rows_sha256, with or without checked_at=09:20Z) or original-shard 10:15Z detail onto mainline 3-cycle fail, when setting detail.checked_at=09:20Z (< 09:30Z latest prior refetch) on 3-cycle no_official_row or official_row_conflict, or when tying gen1 fetched_at to 09:30Z",
       "positive_round14_prior_refetch_after_shard_and_multi_prior": "exit 0, verdict=passed, sessions=20, rejected=[] for 2317/2026-11-12 re-quarantined readmit at 09:30Z and 08:00:01Z (> 08:00:00Z orig shard, <= 10:15Z checked_at), and 3-cycle native chain (2 legitimate prior refetches + 1 post-quarantine refetch)",
       "negative_round14_early_prior_refetch_and_extra_post_quarantine": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when rewriting first refetch to 07:55Z or 08:00Z with recomputed detail.source_refs.minute.readmitted_rows_sha256, when detail.checked_at=09:20Z < 09:30Z, when adding extra 1-bar or 271-bar raw.refetch on 2603/2026-11-13 at 09:10Z/09:30Z/10:15Z, or adding extra 1-bar post-quarantine raw.refetch on 3-cycle 2317 chain at 10:20Z/11:15Z",
       "positive_round13_prior_refetch_boundary_controls": "exit 0, verdict=passed, sessions=20, rejected=[] across {with_shard, shardless} x {no_official_row, official_row_conflict, reconciliation_fail} when first raw.refetch has 10 consecutive missing bars (125..134) or 13 scattered missing bars (15,30,...,195), matching native readmit_after_refetch pass boundary",
