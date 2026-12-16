@@ -16,6 +16,7 @@ from services.registry.alpha_template import (
 from services.registry.portfolio_envelope import build_portfolio_envelope
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum
+from services.research.replication.gate_config import GateConfig
 from services.research.strategy_spec.conversion import build_card_strategy_artifact
 from services.research.template_demand_search import compile_template
 from services.runtime_manager.runtime_binding import RuntimeBinding
@@ -53,11 +54,22 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     entry = registry(artifact, backtest, persona_id=PERSONA, **admitted)
     entry["metadata"].update(admitted, execution_context="paper")
     ref = entry["registry_id"]
+    # The envelope fields the registry owner derives for a StrategyArtifact registration.
+    entry.update(artifact_type="execution_bundle", strategy_id=artifact["strategy_id"],
+                 lineage=deepcopy(artifact["lineage"]),
+                 storage_ref=dict(backend="inline", path="$.entry.metadata.strategy_artifact"))
     # The verdict the gate binds to its own validation details.
     proof = entry["replication_proof"]
     details = proof["replication_results"][0]["details"]
     details["out_of_sample_round_trips"] = entry["evaluation_summary"]["round_trips"]
-    proof["owner_verified_binding"]["gate_verdict"]["verdict_digest"] = real_backtest_verdict_digest(details)
+    policy = dict(family_id="family", trial_count=1, mandate_max_drawdown=0.25)
+    details.update(policy, fill_convention=entry["evaluation_summary"]["fill_convention"])
+    verdict = proof["owner_verified_binding"]["gate_verdict"]
+    verdict.update(policy, verdict_digest=real_backtest_verdict_digest(details))
+    proof["replication_status"] = "passed"
+    gate = GateConfig()
+    proof["replication_results"] += [dict(criterion_id=c.criterion_id, passed=True) for c in gate.get_all_criteria()
+                                     if c.criterion_id != "real_backtest_validation"]
     member = dict(artifact_ref=ref, checksum=entry["checksum"], joined_at="2026-01-01T00:00:00Z",
                   stage=stage, baseline_ref="baseline", demand_ref=demand, risk_weight=member_weight)
     pool, published = pool_and_publication(member, 1)
@@ -79,7 +91,9 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
         "member.json": {"entry": entry},
         "origin.json": origin,
         "pool.json": pool,
-        "history.json": {"data": dict(tenant_id=TENANT, persona_id=PERSONA, published={"1": published})},
+        "history.json": {"data": dict(
+            tenant_id=TENANT, persona_id=PERSONA, published={"1": published},
+            current_envelope=dict(pool_version=1, artifact_id=ENVELOPE_ID, version="1.1.0", plan_id=plan_id))},
         "envelope.json": {"entry": dict(
             registry_id=ENVELOPE_ID, owner_tenant=TENANT, artifact_state="approved", version="1.1.0",
             strategy_id=IDS.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
@@ -327,7 +341,7 @@ def test_contradictory_admission_record_is_rejected(tmp_path, target, key, value
     assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
 
 
-def test_real_publisher_output_passes_every_segment(world, tmp_path):
+def publisher_files(world):
     """The envelope, history and binding written by the production publisher and coordinator."""
     source = template_chain()
     member = source["member.json"]["entry"]
@@ -358,5 +372,103 @@ def test_real_publisher_output_passes_every_segment(world, tmp_path):
         "bindings.json": {"data": bindings,
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     }
-    report = probe.evaluate(export(tmp_path / "snapshot", files), publish_route.TENANT, publish_route.PERSONA)
+    return deepcopy(files), pooled
+
+
+def evaluate_world(tmp_path, files):
+    return probe.evaluate(export(tmp_path, files), publish_route.TENANT, publish_route.PERSONA)
+
+
+def test_real_publisher_output_passes_every_segment(world, tmp_path):
+    files, _ = publisher_files(world)
+    report = evaluate_world(tmp_path / "snapshot", files)
     assert report["passed"], report["segments"]
+
+
+def test_superseded_publication_cannot_be_reported_as_running(world, tmp_path):
+    """v1 readbacks kept, the sole member removed and v2 published; only the history is re-read."""
+    files, pooled = publisher_files(world)
+    removed = PoolMember(artifact_ref=pooled.artifact_ref, checksum=pooled.checksum, stage="removed", risk_weight=0.0,
+                         baseline_ref=pooled.baseline_ref, joined_at=pooled.joined_at,
+                         removed_at="2026-07-16T00:00:00Z", removal_reason="retired")
+    world.append([removed], 1)
+    world.publisher.publish(tenant_id=publish_route.TENANT, persona_id=publish_route.PERSONA, requested_by="test")
+    history = world.publisher.history(publish_route.TENANT, publish_route.PERSONA)
+    assert history["current_envelope"]["pool_version"] == 2
+    report = evaluate_world(tmp_path / "snapshot", {**files, "history.json": {"data": deepcopy(history)}})
+    assert not report["passed"]
+    for name in ("pool_publication", "paper_runtime"):
+        assert report["segments"][name]["reason"] == "mismatch_pool_version"
+
+
+@pytest.mark.parametrize("key,value", [("pool_version", 2), ("artifact_id", "other"), ("version", "9.9.9"),
+                                       ("plan_id", "other")])
+def test_current_envelope_must_be_the_judged_publication(tmp_path, key, value):
+    files = template_chain()
+    files["history.json"]["data"]["current_envelope"][key] = value
+    report = run(tmp_path, files)
+    assert report["segments"]["pool_publication"]["reason"] == "mismatch_" + key
+    assert report["segments"]["paper_runtime"]["reason"] == "mismatch_" + key
+
+
+@pytest.mark.parametrize("key,value", [
+    ("strategy_id", "other"), ("artifact_type", "strategy_spec"), ("lineage", {"source_run_ids": ["other"]}),
+    ("storage_ref", {"backend": "inline", "path": "$.entry.metadata.draft"}),
+])
+def test_member_registry_entry_must_be_its_own_strategy_artifact(tmp_path, key, value):
+    files = template_chain()
+    files["member.json"]["entry"][key] = value
+    report = run(tmp_path, files)
+    assert not report["passed"] and report["member"]["reason"] == "mismatch_" + key
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+@pytest.mark.parametrize("fault,reason", [
+    ("replication_failed", "mismatch_replication_status"),
+    ("required_failed", "required_criterion_not_passed"),
+    ("required_missing", "required_criterion_not_passed"),
+    ("optional_failed", "optional_criteria_below_threshold"),
+    ("verdict_family", "mismatch_family_id"),
+    ("verdict_trials", "mismatch_trial_count"),
+    ("details_fill", "mismatch_fill_convention"),
+    ("loose_mandate", "looser_than_gate_policy"),
+])
+def test_admission_must_meet_the_gate_and_agree_with_itself(tmp_path, build, fault, reason):
+    files = build()
+    proof = files["member.json"]["entry"]["replication_proof"]
+    verdict = proof["owner_verified_binding"]["gate_verdict"]
+    results = {r["criterion_id"]: r for r in proof["replication_results"]}
+    details = results["real_backtest_validation"]["details"]
+    if fault == "replication_failed":
+        proof["replication_status"] = "failed"
+    elif fault == "required_failed":
+        results["schema_validity"]["passed"] = False
+    elif fault == "required_missing":
+        proof["replication_results"].remove(results["schema_validity"])
+    elif fault == "optional_failed":
+        results["confidence_score"]["passed"] = False
+    elif fault == "verdict_family":
+        verdict["family_id"] = "other"
+    elif fault == "verdict_trials":
+        verdict["trial_count"] = 2
+    elif fault == "details_fill":
+        details["fill_convention"] = "other"
+    else:
+        details["mandate_max_drawdown"] = verdict["mandate_max_drawdown"] = 0.9
+    verdict["verdict_digest"] = real_backtest_verdict_digest(details)
+    assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
+
+
+@pytest.mark.parametrize("change", [
+    {"connector_id": None}, {"title": None}, {"content_ref": None}, {"source_type": "other"},
+    {"status": "rejected"}, {"status": "other"},
+])
+def test_source_record_must_be_complete_and_not_rejected(tmp_path, change):
+    files = card_chain()
+    record = files["origin.json"]["source_record"]
+    for key, value in change.items():
+        if value is None:
+            del record[key]
+        else:
+            record[key] = value
+    assert statuses(run(tmp_path, files))["origin"] == "missing"

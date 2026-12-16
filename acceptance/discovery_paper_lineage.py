@@ -31,11 +31,13 @@ from services.control_plane.bff.persona_provisioning_coordinator import (
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
 from services.control_plane.persona.pool_policy import trial_publication
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
-from services.registry.models import BUILTIN_TENANT
+from services.registry.models import BUILTIN_TENANT, ArtifactType, Lineage, StorageBackend
 from services.registry.portfolio_envelope import is_portfolio
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
+from services.research.replication.gate_config import GateConfig
 from services.runtime_manager.runtime_binding import RuntimeBinding, validate_binding
+from services.source_ingestion.connectors.base import SourceRecord
 
 SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
 
@@ -65,6 +67,10 @@ class Member:
         match(self.entry, checksum=self.checksum)
         # One identity everywhere, as the publisher requires before it pins a member.
         match(self.artifact, artifact_id=self.ref, version=self.entry["version"])
+        # The envelope the registry requires of a StrategyArtifact view (_is_strategy_artifact_view).
+        match(self.entry, artifact_type=ArtifactType.EXECUTION_BUNDLE.value, strategy_id=self.artifact["strategy_id"],
+              lineage=Lineage.from_dict(self.artifact["lineage"]).to_dict(),
+              storage_ref=dict(backend=StorageBackend.INLINE.value, path="$.entry.metadata.strategy_artifact"))
         self.ids = deterministic_provisioning_ids(ProvisioningRecord(
             tenant_id=tenant, idempotency_key="pool-publish", request_hash="",
             normalized_name="", persona_id=persona, request_payload={}))
@@ -81,11 +87,12 @@ class Member:
         template_id = identifier(self.meta["template_id"])
         demand = identifier(self.meta["demand_ref"])
         if "source_record" in body:
-            record = body["source_record"]
-            ref = "source:" + identifier(record["source_id"])
+            record = SourceRecord.from_dict(body["source_record"])
+            ref = "source:" + record.source_id
             require(ref in cited, "source_record_not_cited")
+            require(not record.is_rejected, "source_record_rejected")
             # SourceRecord carries its tenant in metadata, not at the top level.
-            match(record["metadata"], tenant_id=self.tenant)
+            match(record.metadata, tenant_id=self.tenant)
             # Card registration names the compiled artifact itself as its template.
             require(template_id == self.artifact["artifact_id"], "card_registration_mismatch")
             return dict(kind="source_record", ref=ref)
@@ -116,14 +123,33 @@ class Member:
             match(recorded, candidate_id=self.ref)
             match(recorded["metadata"], source_task_id=self.meta["demand_ref"])
         verdict = recorded["owner_verified_binding"]["gate_verdict"]
-        details = next(r["details"] for r in recorded["replication_results"]
-                       if r["criterion_id"] == "real_backtest_validation")
-        match(verdict, admission_status="admitted", verdict_digest=real_backtest_verdict_digest(details))
-        match(details, out_of_sample_round_trips=self.entry["evaluation_summary"]["round_trips"])
+        details = self.gate_details(recorded)
+        match(verdict, admission_status="admitted", verdict_digest=real_backtest_verdict_digest(details),
+              **{key: details[key] for key in ("family_id", "trial_count", "mandate_max_drawdown")})
+        require(details["mandate_max_drawdown"] <= GateConfig().max_oos_drawdown, "looser_than_gate_policy")
+        summary = self.entry["evaluation_summary"]
+        match(details, out_of_sample_round_trips=summary["round_trips"], fill_convention=summary["fill_convention"],
+              **({"trial_count": summary["trial_count"]} if "trial_count" in summary else {}))
         match(self.entry["evaluation_summary"], persona_id=self.persona,
               **{key: identifier(self.meta[key]) for key in ("demand_ref", "template_id", "family_id")})
         return dict(backtest_run_id=proof["backtest_run_id"], oos_sharpe=proof["oos_sharpe"],
                     approval_decision_id=identifier(self.entry["approval_decision_id"]))
+
+    def gate_details(self, proof):
+        """The criteria verdict of the registry gate (verify_admitted_replication_proof), on the recorded results."""
+        # Older proofs carry only admission_status; a stated replication status must agree with it.
+        if "replication_status" in proof:
+            match(proof, replication_status="passed")
+        config = GateConfig()
+        results = proof["replication_results"]
+        for criterion in config.get_required_criteria():
+            found = [r for r in results if r["criterion_id"] == criterion.criterion_id]
+            require(len(found) == 1 and found[0]["passed"] is True, "required_criterion_not_passed")
+        optional = {c.criterion_id for c in config.get_optional_criteria()}
+        passed = [r["passed"] is True for r in results if r["criterion_id"] in optional]
+        require(not passed or sum(passed) / len(passed) >= config.ADMISSION_THRESHOLD_OPTIONAL,
+                "optional_criteria_below_threshold")
+        return next(r["details"] for r in results if r["criterion_id"] == "real_backtest_validation")
 
     def published(self):
         pool = read(self.root, "pool.json")
@@ -132,6 +158,9 @@ class Member:
         number = pool["pool_version"]
         match(entry, envelope_artifact_id=f"artifact-persona-pool-{self.ids.token}-v{number}",
               envelope_version=f"1.{number}.0")
+        # The history keeps every version; only the current envelope may be reported as published or running.
+        match(history["current_envelope"], pool_version=number, artifact_id=entry["envelope_artifact_id"],
+              version=entry["envelope_version"], plan_id=identifier(entry["deployment_plan_id"]))
         return pool, entry
 
     def pool_publication(self):
