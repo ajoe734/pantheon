@@ -1,0 +1,125 @@
+{
+  "task_id": "DEV-FIX-9A3336D32F423D60",
+  "shared_issue": "postgres-disposable-fixture-image",
+  "origin_card": {
+    "task_id": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+    "pr": 9024,
+    "head_sha": "913824b0232404610397a91bd6ae7d4949e2961c"
+  },
+  "origin_card_reentry": "This task does not modify DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2, PR #9024, or any W4 file. After this PR (#9026) merges to dev, DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2 syncs/updates its branch from dev and re-verifies in CI.",
+  "base_verification": {
+    "requested_dev_ref": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+    "actual_origin_dev_sha": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+    "dev_relationship": "fdbf31585b30bd4de9925adf23948daaab0606fd is an ancestor of origin/dev (54aed7b7dae116c5fd209d2063553b1349ddfb8d).",
+    "pr_9023_reference": "PR #9023 (DEV-FIX-D855C1DF71D28867, state=OPEN at head dec38de0820e047bd6342d1dc9df2fdb0ed3389b) verified public.ecr.aws/docker/library/postgres:16-alpine and mirror.gcr.io/library/postgres:16-alpine as digest-identical copies of Docker Official Image postgres:16-alpine; this card does not modify PR #9023 or .github/workflows/branch-ci.yml."
+  },
+  "failure_analysis": {
+    "run_49902233613": {
+      "pr": 9024,
+      "head_sha": "913824b0232404610397a91bd6ae7d4949e2961c",
+      "misc_job_153794568094": {
+        "fixture": "services/trade_journey/test_hosted_lifecycle_probe.py::signal_pg_dsn (imported by services/execution/lean_runtime/test_retirement_release_history.py)",
+        "first_error": "ERROR at setup of test_cli_reads_release_signals_across_the_first_telemetry_batch[None-0-failures0] — subprocess.CalledProcessError on docker run --rm -d ... postgres:16-alpine returned exit status 125",
+        "counts": "2021 passed, 31 skipped, 5 errors, 180 subtests passed",
+        "unconfirmable_cause_note": "Exact Docker daemon stderr for job 153794568094 is unconfirmable from that job's log alone because subprocess.run(..., check=True, capture_output=True) hid stderr inside CalledProcessError; in the same run, Service suites (postgres) (153794568090) and Smoke acceptance (153794568490) failed Initialize containers on Docker Hub pulls with 'toomanyrequests: too many failed login attempts for username or IP address'."
+      },
+      "unrelated_test_sweep_shard_1_153794568271": {
+        "test": "scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only",
+        "error": "exit 125 on docker run ... redis:7-alpine: Head \"https://registry-1.docker.io/v2/library/redis/manifests/7-alpine\": unauthorized: incorrect username or password",
+        "classification": "unrelated_out_of_scope"
+      }
+    },
+    "run_49904323313": {
+      "pr": 9023,
+      "head_sha": "629b628aa52244563d941cb2a0f43de91d7ae554",
+      "misc_job_153803134184": {
+        "fixture": "services/trade_journey/test_hosted_lifecycle_probe.py::signal_pg_dsn (imported by services/execution/lean_runtime/test_retirement_release_history.py)",
+        "first_error": "ERROR at setup of test_cli_reads_release_signals_across_the_first_telemetry_batch[None-0-failures0] — subprocess.CalledProcessError on docker run --rm -d ... postgres:16-alpine returned exit status 125",
+        "counts": "2021 passed, 31 skipped, 5 errors, 180 subtests passed",
+        "unconfirmable_cause_note": "Exact Docker daemon stderr for job 153803134184 is likewise unconfirmable from CalledProcessError alone."
+      },
+      "unrelated_test_sweep_shard_1_153803134388": {
+        "test": "scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only",
+        "error": "exit 125 on docker run ... redis:7-alpine: Head \"https://registry-1.docker.io/v2/library/redis/manifests/7-alpine\": unauthorized: incorrect username or password",
+        "classification": "unrelated_out_of_scope"
+      }
+    }
+  },
+  "image_equivalence": {
+    "checked_at": "2026-12-16",
+    "primary_image": "public.ecr.aws/docker/library/postgres:16-alpine",
+    "rate_limit_fallback_image": "mirror.gcr.io/library/postgres:16-alpine",
+    "index_digest": "sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585",
+    "linux_amd64_digest": "sha256:a21b89cba8b1d2fde2c32d6bf5b50d540ab370ac05e93dfc63ad36a8893341ae",
+    "sources_with_identical_index_and_amd64_digests": [
+      "registry-1.docker.io/library/postgres:16-alpine",
+      "public.ecr.aws/docker/library/postgres:16-alpine",
+      "mirror.gcr.io/library/postgres:16-alpine"
+    ],
+    "docker_hub_direct_pull_removed": true
+  },
+  "changes": {
+    "services/trade_journey/test_hosted_lifecycle_probe.py": "Defined SIGNAL_PG_FIXTURE_IMAGE = 'public.ecr.aws/docker/library/postgres:16-alpine' and SIGNAL_PG_FIXTURE_IMAGES = ('public.ecr.aws/docker/library/postgres:16-alpine', 'mirror.gcr.io/library/postgres:16-alpine'), extracted _signal_pg_dsn() keeping the signal_pg_dsn pytest fixture intact, added bounded backoff retry (3.0s) for transient registry rate-limit errors with fallback to mirror.gcr.io, and surfaced captured stderr/stdout in RuntimeError on non-zero docker run failure while preserving _validate_owned_loopback_pg_dsn, disposable labels, readiness polling, and docker rm -f -v cleanup.",
+    "services/trade_journey/test_signal_pg_fixture_image.py": "Added 12 unit/contract tests covering verified registry sources (no Docker Hub), explicit DSN validation and unsafe DSN rejection without Docker, disposable container lifecycle/labels/readiness/cleanup, timeout cleanup, rate-limit retry with mirror.gcr.io fallback, fast-fail on non-rate-limit errors, exhausted-retry error reporting, and shared fixture identity across test_retirement_release_history.py and test_signal_snapshot_query_plan.py."
+  },
+  "verification": {
+    "local": {
+      "anonymous_docker_pulls_empty_config": [
+        "public.ecr.aws/docker/library/postgres:16-alpine -> sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585 (exit 0)",
+        "mirror.gcr.io/library/postgres:16-alpine -> sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585 (exit 0)"
+      ],
+      "unit_contract_tests": "pytest -v services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history": "49 passed, 0 failed, 0 skipped (all 5 test_cli_reads_release_signals_across_the_first_telemetry_batch cases passed)",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn')",
+        "test_hosted_lifecycle_probe_full": "142 passed, 1 skipped (test_asyncpg_case_source_live_postgres_queries intentionally skips when PROBE_TEST_POSTGRES_DSN is unset), 0 failed",
+        "leaked_signal_qa_containers": 0
+      },
+      "explicit_dsn_loopback_path": {
+        "env": "PROBE_TEST_POSTGRES_DSN=postgresql://postgres:postgres@127.0.0.1:<ephemeral-port>/postgres",
+        "test_retirement_release_history_batch": "5 passed, 44 deselected, 0 failed, 0 skipped",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_signal_snapshot": "8 passed, 135 deselected, 0 failed, 0 skipped"
+      },
+      "guardrails": {
+        "test_every_detached_container_in_a_test_file_is_labelled": "1 passed, 36 deselected",
+        "ci_test_inventory": "ok",
+        "check_test_wall_clock": "ok"
+      }
+    },
+    "ci_run_initial_code_head": {
+      "run_id": 49916613295,
+      "head_sha": "19debd4eff201318debf6fbd55e888a8f4ea2075",
+      "service_suites_postgres_153845942678": "success (services/trade_journey: 703 passed, 33 skipped)",
+      "service_suites_misc_153845941422": "failure — services/execution hit 5 setup errors in signal_pg_dsn because single unretried pull of public.ecr.aws/docker/library/postgres:16-alpine returned 'docker: toomanyrequests: Rate exceeded' (2021 passed, 31 skipped, 5 errors), confirming the need for bounded rate-limit retry and mirror.gcr.io fallback"
+    },
+    "ci_run_final_code_head": {
+      "run_id": 49919858712,
+      "head_sha": "05d5603526d796399e06e3fbd53af5ada160c141",
+      "note": "Final evidence commit only adds this evidence file and preserves identical code and test bytes; full Branch CI Gate runs on the final PR head.",
+      "jobs_completed_at_evidence_capture": {
+        "Classify docs-only change (153855576867)": "success",
+        "Commit trailers (153855577422)": "success",
+        "Runtime mirror guard (153855577627)": "success",
+        "Python packaging provision (153859008705)": "success",
+        "Test inventory guard (153859008885)": "success",
+        "Service suites (misc) (153859655908)": "success — services/execution: 2026 passed, 31 skipped, 180 subtests passed, 0 errors (all 5 test_retirement_release_history.py cases passed); services/persona: 934 passed, 23 skipped; services/registry: 723 passed, 65 skipped; services/evolution: 730 passed, 3 skipped; services/policy-learning: 145 passed, 5 skipped",
+        "Service suites (postgres) (153859656016)": "success — services/trade_journey: 705 passed, 33 skipped, 0 errors; services/deployment: 313 passed; services/consultation: 635 passed; services/governance: 733 passed, 3 skipped",
+        "Service suites (runtime) (153859655919)": "success"
+      },
+      "jobs_in_progress_at_evidence_capture": [
+        "Smoke acceptance (153859655910)",
+        "Test sweep (shard 0) (153859655945)",
+        "Test sweep (shard 1) (153859656017)",
+        "Research suite (153859656035)",
+        "Service suites (heavy installs) (153859656215)"
+      ]
+    }
+  },
+  "residual_findings": [
+    "Unrelated container test failure (observed in runs 49902233613 and 49904323313, Test sweep shard 1): scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only pulls redis:7-alpine from Docker Hub and fails with 'unauthorized: incorrect username or password'. Not touched (out of scope).",
+    "Other out-of-scope postgres:16-alpine references remain in .github/workflows/persona-owner-contract.yml, scripts/disposable_container.py, scripts/run_loop_product_recovery_matrix.py, scripts/test_journal_compose_contract.py, services/telemetry/test_main_routes.py, and services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py."
+  ]
+}
