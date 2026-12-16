@@ -13,6 +13,7 @@ inferred, and a query without it is not replayed.
 """
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 from dataclasses import asdict, replace
 import time
@@ -23,6 +24,7 @@ from services.search.evaluation.replay_context import (
     SIGNING_KEY_ENV as SIGNING_KEY_ENV,
     ReplayContextError as _Unreplayable,
     recorded_context as _recorded_context,
+    row_query_log_id as _row_query_log_id,
     sign_context as sign_context,
     timestamp as _timestamp,
 )
@@ -456,18 +458,40 @@ def prepare(
     signing_key: bytes | None = None,
 ) -> tuple[dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]], list[dict[str, Any]]]:
     """Validate every recorded context without opening any document; refusals when any is unusable."""
+    if not isinstance(contexts, Mapping):
+        all_ids = sorted({str(r.get("query_log_id") or "") for rows in batch.values() for r in rows})
+        return {}, [{"reason": "access_context_invalid", "detail": "contexts must be a mapping", "query_log_ids": all_ids}]
+
     refusals: list[dict[str, Any]] = []
+    log_id_counts: Counter[str] = Counter()
+    for rows in batch.values():
+        for row in rows:
+            try:
+                log_id_counts[_row_query_log_id(row)] += 1
+            except _Unreplayable:
+                pass
+    dup_batch_ids = sorted(lid for lid, count in log_id_counts.items() if count > 1)
+    if dup_batch_ids:
+        refusals.append({
+            "reason": "access_context_duplicate",
+            "detail": f"duplicate query_log_id in batch: {', '.join(dup_batch_ids)}",
+            "query_log_ids": dup_batch_ids,
+        })
+        return {}, refusals
+
     prepared: dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]] = {}
+    checked_outer_keys: set[str] = set()
     for identity, rows in batch.items():
         try:
             if not rows:
                 raise _Unreplayable("access_context_unavailable")
             recorded = []
             for row in rows:
-                log_id = str(row.get("query_log_id") or "")
-                if not log_id.strip():
-                    raise _Unreplayable("access_context_invalid", "query_log_id")
-                context, request = _recorded_context(row, contexts.get(log_id), signing_key, top_k=METRIC_DEPTH)
+                log_id = _row_query_log_id(row)
+                checked_outer_keys.add(log_id)
+                context, request = _recorded_context(
+                    row, contexts.get(log_id), signing_key, top_k=METRIC_DEPTH, expected_query_log_id=log_id,
+                )
                 if identity != (context.tenant_id, context.persona_id, context.workspace_id, row["query_text"]):
                     raise _Unreplayable("access_context_mismatch", "batch identity")
                 recorded.append((log_id, context, request))
@@ -478,6 +502,38 @@ def prepare(
             continue
         # The row whose context is used is the one reported.
         prepared[identity] = min(recorded, key=lambda item: _timestamp(item[1].as_of))
+
+    for outer_key, entry in contexts.items():
+        if outer_key in checked_outer_keys:
+            continue
+        if not isinstance(outer_key, str) or not outer_key.strip() or outer_key != outer_key.strip():
+            refusals.append({
+                "reason": "access_context_invalid",
+                "detail": "outer query_log_id key",
+                "query_log_ids": [str(outer_key)],
+            })
+            continue
+        if not isinstance(entry, Mapping):
+            refusals.append({
+                "reason": "access_context_invalid",
+                "detail": "entry must be a mapping",
+                "query_log_ids": [outer_key],
+            })
+            continue
+        inner_id = entry.get("query_log_id")
+        if not isinstance(inner_id, str) or not inner_id.strip() or inner_id != inner_id.strip():
+            refusals.append({
+                "reason": "access_context_invalid",
+                "detail": "query_log_id",
+                "query_log_ids": [outer_key],
+            })
+            continue
+        if inner_id != outer_key:
+            refusals.append({
+                "reason": "access_context_mismatch",
+                "detail": f"outer key {outer_key} != query_log_id {inner_id}",
+                "query_log_ids": sorted({outer_key, inner_id}),
+            })
     return ({}, refusals) if refusals else (prepared, refusals)
 
 

@@ -132,7 +132,9 @@ def _context(row, *, access_scopes=("research",), as_of=None, keyword_terms=()):
         workspace_id=context.workspace_id,
         keyword_terms=keyword_terms,
     )
-    return build_replay_context(request, context, signing_key=KEY, query_text=row["query_text"])
+    return build_replay_context(
+        request, context, query_log_id=row["query_log_id"], signing_key=KEY, query_text=row["query_text"]
+    )
 
 
 class _FakeStreamingRepo(InMemoryEvidenceRepository):
@@ -898,10 +900,12 @@ def test_pg_streaming_cli_150_queries_2001_raw_objects_read_only(pg_streaming_en
             request_id=f"r-{i}", query=query, retrieval_mode="hybrid",
             persona_id=context.persona_id, workspace_id=context.workspace_id,
         )
-        entry = build_replay_context(req, context, signing_key=KEY, query_text=query)
         qid = backend.record_query(
             context=context, request_id=req.request_id, query=query,
             retrieval_mode=req.retrieval_mode, hits=[hit], latency_ms=3.0,
+        )
+        entry = build_replay_context(
+            req, context, query_log_id=qid, signing_key=KEY, query_text=query
         )
         entries[qid] = entry
         backend.record_label(
