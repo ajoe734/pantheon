@@ -1183,8 +1183,8 @@ def _recover_for_persona_cycle(
             if not isinstance(ev_refs, list) or not ev_refs or ev_refs[0] != packet_id:
                 continue
             saw_owner_record = True
-            mark_dec_id = str(mark.get("decision_id") or dec_id or "").strip()
-            if mark_dec_id != str(dec_id).strip():
+            mark_dec_id = mark.get("decision_id")
+            if not isinstance(mark_dec_id, str) or not mark_dec_id.strip() or mark_dec_id != dec_id:
                 saw_binding_error = True
                 continue
             # Prove exact tenant + persona + packet binding for the decision_id.

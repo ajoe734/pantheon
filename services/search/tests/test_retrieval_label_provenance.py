@@ -11,6 +11,7 @@ from services.search.tests.test_retrieval_eval_minimum_cohort import (
 )
 
 ARGS = ["--dsn", "unused", "--persona", "owner"]
+HELPED_PACKET = "ooda-persona-" + "b" * 64
 
 
 def _database(monkeypatch, rows, manual_labels):
@@ -160,9 +161,8 @@ def test_conflicting_case_file_request_rejects_even_a_cited_returned_item(monkey
     assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}
 
 
-@pytest.mark.parametrize("first_ref", ["", " ", None, "other-packet"])
-def test_helped_snapshot_cannot_replace_deciding_packet(monkeypatch, first_ref):
-    packet = "ooda-persona-" + "b" * 64
+def _recover_helped_mark(monkeypatch, **overrides):
+    packet = HELPED_PACKET
     decision = runner._case_decision_id("default", "owner", packet, 0)
     row = _row(0, caller_decision_type="weight_change", source_event_id=packet,
                request_id=f"case-file-{packet}")
@@ -171,15 +171,38 @@ def test_helped_snapshot_cannot_replace_deciding_packet(monkeypatch, first_ref):
         "case_file_id": "casefile-memory",
         "cited_item_ids": ["lessons:memory_institutional:ko-long"],
         "outcome": "helped",
-        "evidence_refs": [first_ref, packet],
+        "evidence_refs": [packet],
+        "reason": "frozen_pool_net_of_costs_daily_return_sum",
+        "window_end": "2026-12-03",
+        **overrides,
     }
+    if mark["decision_id"] is None:
+        del mark["decision_id"]
     entry = {"tenant_id": "default", "entry_id": "ko-long", "usefulness_marks": {decision: mark}}
     monkeypatch.setattr(runner.OwnerReceiptReader, "list_memory_entries", lambda self: ([entry], None))
-    labels, report = runner.recover_owner_labels(
+    return runner.recover_owner_labels(
         [row], tenant_id="default", personas=["owner"], owner_config=runner.OwnerEvidenceConfig()
     )
+
+
+@pytest.mark.parametrize("first_ref", ["", " ", None, "other-packet"])
+def test_helped_snapshot_cannot_replace_deciding_packet(monkeypatch, first_ref):
+    labels, report = _recover_helped_mark(monkeypatch, evidence_refs=[first_ref, HELPED_PACKET])
     assert labels == {}
     assert report["totals"]["labelled_from_memory_helped"] == 0
+
+
+@pytest.mark.parametrize("decision_id", [None, "", "other-decision"])
+def test_helped_mark_must_identify_its_own_decision(monkeypatch, decision_id):
+    labels, report = _recover_helped_mark(monkeypatch, decision_id=decision_id)
+    assert labels == {}
+    assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}
+
+
+def test_helped_mark_matches_decision_and_returned_hit(monkeypatch):
+    labels, report = _recover_helped_mark(monkeypatch)
+    assert labels == {"q0": {"evi-long"}}
+    assert report["totals"]["labelled_from_memory_helped"] == 1
 
 
 def test_persona_decision_key_must_match_citation_receipt(monkeypatch):

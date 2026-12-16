@@ -30,7 +30,8 @@ the subject persona cannot establish ownership. The request ID must match
 the one derived from the caller and event, and any search request ID recorded
 in the case file must agree.
 
-Persona outcome receipts must name the same decision as their map key.
+Persona outcome receipts and Memory usefulness marks must each carry a
+nonempty `decision_id` that exactly matches their map key.
 For a Memory usefulness mark, only the first entry in `evidence_refs`
 identifies the deciding packet. Later snapshots cannot fill a missing
 or blank first entry.
