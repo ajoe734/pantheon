@@ -1,14 +1,14 @@
 {
   "task_id": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-3",
   "owner": "Antigravity2",
-  "reviewer": "Claude2",
+  "reviewer": "Codex",
   "development_for": "INTRADAY-KBAR-CONNECTOR-20261111",
   "previous_delivery": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2",
-  "base_sha": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+  "base_sha": "9299b3d91187b12b58874e8113ace380c97091d8",
   "preserved_deliveries": [
     "PR #8938 (ad5069059c): dev_docker_builder_cache_bytes build-cache query fix in scripts/deploy_nonprod_vm.sh is completely untouched."
   ],
-  "resume_point": "Original card INTRADAY-KBAR-CONNECTOR-20261111 retains its own delivery and external hosted acceptance obligations unchanged. After this task passes independent review (Claude2), required CI, and canonical supervisor integration onto dev, the existing dev-tw-market-refresh.yml KBar lane records an explicit skipped receipt (reason=managed_release_missing_kbar_scripts) on any managed release lacking KBar scripts instead of a blank failure, and runs normally on managed releases containing both KBar scripts. This fix does not substitute for hosted minute-data acceptance.",
+  "resume_point": "Original card INTRADAY-KBAR-CONNECTOR-20261111 retains its own delivery and external hosted acceptance obligations unchanged. After this task passes independent review (Codex), required GitHub CI checks, and canonical supervisor integration onto dev, the existing dev-tw-market-refresh.yml KBar lane records an explicit skipped receipt (reason=managed_release_missing_kbar_scripts) only when KBar scripts are genuinely absent, fails closed with diagnostic redacted logs on access/permission errors, identity mismatches, or non-UTF-8 output, and runs normally on managed releases containing both KBar scripts. This fix does not substitute for hosted minute-data acceptance.",
   "problem": {
     "run": "48529129855 (job 149091647862)",
     "artifact": "tw-refresh-outcome / tw-finmind-kbar-1m-refresh-outcome.json",
@@ -21,6 +21,25 @@
       "status": "failed"
     },
     "root_cause": "check_finmind_kbar_1m_preflight() invoked python3 ${PANTHEON_REMOTE_DIR}/scripts/finmind_kbar_1m_preflight.py directly without checking whether the managed release contained finmind_kbar_1m_preflight.py and finmind_kbar_1m_run.py. When absent, python3 wrote ENOENT to stderr, stdout remained empty, and execute_bounded_source_refresh_entrypoint() emitted reason='KBar preflight execution failed: ' with an empty log. run_finmind_kbar_1m_session() also redirected stderr to /dev/null and could drop diagnostic causes."
+  },
+  "review_round_1_fixes": {
+    "reopened_pr": 9010,
+    "reopened_head_sha": "35e9e81e00d1309ad6f45dba513daaf8b3a0e6db",
+    "reopened_by": "Codex",
+    "findings_addressed": [
+      {
+        "id": 1,
+        "summary": "Replaced os.path.lexists/islink/exists/isfile/os.access with inspect_script() using os.lstat, os.stat, stat.S_ISREG, and open('rb') in both check_finmind_kbar_1m_preflight() and run_finmind_kbar_1m_session() so permission/access errors (such as EACCES from managed/scripts mode 0600 before or after preflight, ENOTDIR, and broken parent symlinks) fail closed with kbar_script_unusable, non-empty diagnostic log, non-zero exit in blocking mode, exit 0 in --non-blocking mode, and steady posture restoration rather than being misclassified as skipped/managed_release_missing_kbar_scripts."
+      },
+      {
+        "id": 2,
+        "summary": "Enforced strict KBar identity validation (connector_id == 'tw-finmind-kbar-1m' and dataset == 'tw_price_1m') in both run_finmind_kbar_1m_session() and check_finmind_kbar_1m_preflight() so mismatched or missing identities fail closed as kbar_1m_run_invalid_receipt / kbar_preflight_invalid_output while preserving canonical KBar identity in outcome.json."
+      },
+      {
+        "id": 3,
+        "summary": "Switched subprocess capture in both check_finmind_kbar_1m_preflight() and run_finmind_kbar_1m_session() to raw bytes with decode_stream() UTF-8 validation, NUL redaction, and log_failure() so non-UTF-8 output (such as lone 0xff or secrets followed by 0xff) fails with diagnostic, secret-redacted 'not valid UTF-8' details and non-empty log instead of crashing to no_output with blank log."
+      }
+    ]
   },
   "reproduction": {
     "base_sha": "6946c32ac812be0b7deb8f59574669404eab0c0a",
@@ -37,11 +56,11 @@
   },
   "changes": {
     "scripts/deploy_nonprod_vm.sh": {
-      "check_finmind_kbar_1m_preflight": "Checks both scripts/finmind_kbar_1m_preflight.py and scripts/finmind_kbar_1m_run.py under PANTHEON_REMOTE_DIR. When genuinely absent (not os.path.lexists), emits status=skipped, reason=managed_release_missing_kbar_scripts, missing_scripts, managed_dir, detail, requests_made=0 before any container mutation or provider call. When present-but-unusable (broken symlink, non-regular file, unreadable), fails closed with status=error, error_code=kbar_script_unusable, reason=kbar_script_unusable, and diagnostic detail. When both scripts exist, executes preflight with PYTHONPATH prepended by managed_dir, captures stdout/stderr, redacts FINMIND_API_TOKEN/SOURCE_INGEST_CONTROLLER_TOKEN/Bearer/JWTs, preserves non-zero execution errors as status=error (error_code=kbar_preflight_execution_failed, never converted to skipped), and validates stdout JSON schema/status/session_date/reason (invalid output -> status=error, error_code=kbar_preflight_invalid_output).",
-      "run_finmind_kbar_1m_session": "Defense-in-depth check on scripts/finmind_kbar_1m_run.py (absent -> skipped/managed_release_missing_kbar_scripts; unusable -> failed/kbar_script_unusable), captures stdout and stderr without 2>/dev/null, redacts secrets before writing captured log or detail, keeps non-zero exits as status=failed (never completed/skipped), and validates JSON receipt schema/status/reason (invalid -> failed/kbar_1m_run_invalid_receipt).",
+      "check_finmind_kbar_1m_preflight": "Inspects both scripts/finmind_kbar_1m_preflight.py and scripts/finmind_kbar_1m_run.py under PANTHEON_REMOTE_DIR via lstat/stat/S_ISREG/open('rb'). Emits status=skipped, reason=managed_release_missing_kbar_scripts only when genuinely absent. Fails closed with status=error, error_code=kbar_script_unusable on EACCES/ENOTDIR/broken symlinks/non-regular/unreadable files. Captures raw stdout/stderr bytes, handles OSError and non-UTF-8 decoding diagnostics, redacts secrets and NUL bytes, preserves non-zero exits as status=error, validates JSON schema/status/session_date/reason and strict KBar connector_id/dataset identity, and always writes non-empty diagnostic logs on failure.",
+      "run_finmind_kbar_1m_session": "Defense-in-depth inspection of scripts/finmind_kbar_1m_run.py via lstat/stat/S_ISREG/open('rb') (genuinely absent -> skipped/managed_release_missing_kbar_scripts; access/permission/type error -> failed/kbar_script_unusable), captures raw stdout/stderr bytes without 2>/dev/null, handles OSError and non-UTF-8 decode errors, redacts secrets and NUL bytes, keeps non-zero exits as status=failed, and validates JSON receipt schema/status/reason and strict KBar connector_id/dataset identity (invalid -> failed/kbar_1m_run_invalid_receipt).",
       "execute_bounded_source_refresh_entrypoint": "Guards empty preflight_output fallback (${preflight_output:-no_output}), parses KBar JSON safely, and returns 1 when kbar_status==failed and NON_BLOCKING_REFRESH!=true while preserving exit 0 in --non-blocking mode and always restoring steady posture."
     },
-    "scripts/test_finmind_kbar_release_preflight.py": "Isolated offline regression suite invoking the formal deploy_nonprod_vm.sh --refresh-only entrypoint against isolated managed directories with local stub HTTP/docker: covers missing preflight only, missing run only, missing both (with and without --bounded-runtime-run and call_id), direct run-session missing-run defense-in-depth, unusable scripts (broken symlink, directory, chmod 000), preflight execution failure + secret redaction + non-zero exit masking as skipped + invalid stdout shapes, run script failure + secret redaction + non-zero exit masking as completed + invalid receipts + steady restore, complete managed version (before 15:50 skip, broker window imminent skip, post-15:50 completed with schedule disabled on exit), missing credential skip before /readyz, and unrelated official connector working with KBar scripts absent."
+    "scripts/test_finmind_kbar_release_preflight.py": "Isolated offline regression suite (50 tests) invoking the formal deploy_nonprod_vm.sh --refresh-only entrypoint against isolated managed directories with local stub HTTP/docker: covers missing preflight/run/both, direct run-session missing-run defense-in-depth, unusable scripts (broken symlink, directory, chmod 000, managed/scripts 0600 EACCES before and after preflight, managed/scripts regular file ENOTDIR), preflight/run execution failure + secret redaction + non-UTF-8 0xff byte handling + invalid/mismatched connector_id/dataset rejection + steady restore, complete managed version skip windows and end-to-end run, missing credential skip, and unrelated official connector."
   },
   "runtime_budget": {
     "new_recurring_jobs": 0,
@@ -50,10 +69,10 @@
     "new_backup_scripts_or_entrypoints": 0,
     "new_services_or_schedules": 0,
     "remote_payload_bytes": {
-      "deploy_nonprod_vm_sh_bytes": 516807,
-      "remote_payload_bytes": 434420,
+      "deploy_nonprod_vm_sh_bytes": 523313,
+      "remote_payload_bytes": 440926,
       "limit_bytes": 524288,
-      "headroom_bytes": 89868
+      "headroom_bytes": 83362
     }
   },
   "verification": {
@@ -64,11 +83,7 @@
         "exit_status": 0
       },
       {
-        "command": "git diff --check 6946c32ac8..HEAD",
-        "exit_status": 0
-      },
-      {
-        "command": "python3 scripts/git/check_commit_trailers.py --range 6946c32ac8..HEAD --task-id INTRADAY-KBAR-CONNECTOR-20261111-DEV-3",
+        "command": "git diff --check",
         "exit_status": 0
       },
       {
@@ -85,72 +100,57 @@
     "test_batches": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_finmind_kbar_release_preflight.py",
-        "result": "33 passed in 117.88s",
+        "result": "50 passed in 203.97s (0:03:23)",
         "exit_status": 0
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k kbar",
-        "result": "17 passed, 227 deselected, 1 warning in 6.60s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py (nodes 0..122)",
-        "result": "122 passed in 298.72s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py (nodes 122..244)",
-        "result": "122 passed, 1 warning in 113.16s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh_workflow.py",
-        "result": "96 passed in 186.57s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"build_cache or diagnostics_bound or docker_storage or bounded_refresh\"",
-        "result": "87 passed, 268 deselected in 44.87s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_artifact_restore.py",
-        "result": "75 passed in 50.44s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py",
-        "result": "33 passed in 12.04s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py",
-        "result": "4 passed in 0.34s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_telemetry_prune.py",
-        "result": "13 passed, 14 skipped in 1.30s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py",
-        "result": "52 passed, 15 subtests passed in 30.99s",
-        "exit_status": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_storage_budget_workflow.py",
-        "result": "5 passed in 0.25s",
+        "result": "17 passed, 227 deselected, 1 warning in 10.38s",
         "exit_status": 0
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_kbar_availability.py",
-        "result": "62 passed in 2.89s",
+        "result": "62 passed in 3.53s",
         "exit_status": 0
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q tests/test_release_gate_contract.py tests/test_openclaw_credential_probe.py scripts/git/test_check_commit_trailers_independent_review.py",
-        "result": "9 passed (0.26s) + 6 passed (0.22s) + 32 passed (1.56s)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"build_cache or diagnostics_bound or docker_storage or bounded_refresh\"",
+        "result": "87 passed, 268 deselected in 45.33s",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh_workflow.py",
+        "result": "96 passed in 193.66s (0:03:13)",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_artifact_restore.py",
+        "result": "75 passed in 46.78s",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py",
+        "result": "33 passed in 12.34s",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py scripts/test_dev_storage_budget_workflow.py",
+        "result": "9 passed in 0.55s",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_telemetry_prune.py",
+        "result": "13 passed, 14 skipped in 1.31s",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py",
+        "result": "52 passed, 15 subtests passed in 31.74s",
+        "exit_status": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q tests/test_release_gate_contract.py scripts/git/test_check_commit_trailers_independent_review.py",
+        "result": "41 passed in 1.84s",
         "exit_status": 0
       }
     ]
@@ -158,6 +158,6 @@
   "not_verified": [
     "No hosted dev VM command, deployment, or live workflow_dispatch was executed.",
     "No live FinMind provider call or hosted minute-data write/acceptance was performed; hosted verification remains on INTRADAY-KBAR-CONNECTOR-20261111.",
-    "Independent review by Claude2, required GitHub CI checks on the PR head, and canonical supervisor integrator merge are pending."
+    "Independent review by Codex on the updated PR #9010 head, required GitHub CI checks, and canonical supervisor integrator merge are pending."
   ]
 }

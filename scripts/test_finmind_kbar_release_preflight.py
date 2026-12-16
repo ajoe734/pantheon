@@ -520,7 +520,11 @@ def test_run_script_failures_and_invalid_receipts_stay_failed_and_restore_steady
     expected_reason: str,
     expected_snippet: str,
 ) -> None:
-    preflight_ok = 'import json\nprint(json.dumps({"status": "proceed", "session_date": "2026-12-09"}))\n'
+    preflight_ok = (
+        'import json\n'
+        f'print(json.dumps({{"status": "proceed", "session_date": "2026-12-09", '
+        f'"connector_id": {CONNECTOR_ID!r}, "dataset": {DATASET!r}}}))\n'
+    )
     managed = _prepare_managed_dir(
         tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
     )
@@ -644,3 +648,267 @@ def test_unrelated_connector_works_when_kbar_scripts_are_absent(tmp_path: Path) 
     assert outcome is not None
     assert outcome["status"] == "completed"
     assert outcome["connector_id"] == "tw-twse-tpex-official-market"
+
+
+def test_scripts_dir_permission_denied_fails_closed_not_skipped(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory 0600 permission checks")
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True)
+    scripts_dir = managed / "scripts"
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    scripts_dir.chmod(0o600)
+    try:
+        with _StubSourceIngestServer() as srv:
+            proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+            proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+    finally:
+        scripts_dir.chmod(0o755)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_script_unusable"
+        assert outcome["reason"] != "managed_release_missing_kbar_scripts"
+        assert "EACCES" in outcome["detail"]
+        assert "EACCES" in outcome["log"]
+    assert [r["path"] for r in srv.requests] == ["/readyz", "/readyz"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+def test_scripts_dir_permission_lost_after_preflight_fails_in_run_and_restores_steady(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory 0600 permission checks")
+    preflight_lock_dir = (
+        "import json, os\n"
+        "os.chmod(os.path.join(os.getcwd(), 'scripts'), 0o600)\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_lock_dir
+    )
+    scripts_dir = managed / "scripts"
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    try:
+        with _StubSourceIngestServer() as srv:
+            proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+            scripts_dir.chmod(0o755)
+            proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+    finally:
+        scripts_dir.chmod(0o755)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_script_unusable"
+        assert outcome["error_code"] == "kbar_script_unusable"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert "EACCES" in outcome["detail"]
+        assert "EACCES" in outcome["log"]
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+def test_scripts_dir_not_a_directory_fails_closed_with_enotdir(tmp_path: Path) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True)
+    scripts_dir = managed / "scripts"
+    shutil.rmtree(scripts_dir)
+    scripts_dir.write_text("not-a-dir\n", encoding="utf-8")
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_script_unusable"
+        assert outcome["reason"] != "managed_release_missing_kbar_scripts"
+        assert "ENOTDIR" in outcome["detail"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    "receipt_payload",
+    [
+        {"status": "completed", "reason": "refreshed", "connector_id": "other", "dataset": "other"},
+        {"status": "completed", "reason": "refreshed", "connector_id": "other", "dataset": DATASET},
+        {"status": "completed", "reason": "refreshed", "connector_id": CONNECTOR_ID, "dataset": "other"},
+        {"status": "completed", "reason": "refreshed"},
+        {"status": "skipped", "reason": "weekend", "connector_id": "other", "dataset": "other"},
+    ],
+)
+def test_run_script_identity_mismatch_is_rejected_without_run_scheduled(
+    tmp_path: Path,
+    receipt_payload: dict[str, str],
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = f"import json\nprint(json.dumps({receipt_payload!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_invalid_receipt"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert "invalid identity" in outcome["detail"]
+        assert outcome["log"].strip() != ""
+    assert "/api/source-ingest/run-scheduled" not in [r["path"] for r in srv.requests]
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "preflight_payload",
+    [
+        {"status": "proceed", "session_date": "2026-12-09", "connector_id": "other", "dataset": "other"},
+        {"status": "proceed", "session_date": "2026-12-09", "connector_id": CONNECTOR_ID, "dataset": "other"},
+        {"status": "skipped", "reason": "weekend", "connector_id": "other", "dataset": DATASET},
+        {"status": "proceed", "session_date": "2026-12-09"},
+    ],
+)
+def test_preflight_identity_mismatch_is_rejected_without_mutation(
+    tmp_path: Path,
+    preflight_payload: dict[str, str],
+) -> None:
+    preflight_body = f"import json\nprint(json.dumps({preflight_payload!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_preflight_invalid_output"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert "invalid identity" in outcome["detail"]
+        assert outcome["log"].strip() != ""
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    ("preflight_body", "expected_error_code"),
+    [
+        ("import sys\nsys.stdout.buffer.write(b'\\xff')\n", "kbar_preflight_invalid_output"),
+        (
+            "import os, sys\n"
+            "sys.stdout.buffer.write(b'Bearer secret-jwt-abc FINMIND_API_TOKEN=' + os.environ['FINMIND_API_TOKEN'].encode() + b'\\xff')\n",
+            "kbar_preflight_invalid_output",
+        ),
+        (
+            "import os, sys\n"
+            "sys.stderr.buffer.write(b'Bearer secret-jwt-abc FINMIND_API_TOKEN=' + os.environ['FINMIND_API_TOKEN'].encode() + b'\\xff')\n"
+            "sys.stdout.buffer.write(b'\\xff')\n"
+            "raise SystemExit(2)\n",
+            "kbar_preflight_execution_failed",
+        ),
+    ],
+)
+def test_preflight_non_utf8_bytes_fail_with_diagnostic_reason_and_redact_secrets(
+    tmp_path: Path,
+    preflight_body: str,
+    expected_error_code: str,
+) -> None:
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == expected_error_code
+        assert "no_output" not in outcome["reason"]
+        assert "not valid UTF-8" in outcome["detail"]
+        assert "not valid UTF-8" in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "secret-jwt-abc" not in dumped
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    ("run_body", "expected_reason"),
+    [
+        ("import sys\nsys.stdout.buffer.write(b'\\xff')\n", "kbar_1m_run_invalid_receipt"),
+        (
+            "import os, sys\n"
+            "msg = ('Bearer tok ' + os.environ['SOURCE_INGEST_CONTROLLER_TOKEN'] + ' ' + os.environ['FINMIND_API_TOKEN']).encode() + b'\\xff'\n"
+            "sys.stderr.buffer.write(msg)\n"
+            "sys.stdout.buffer.write(b'\\xff')\n"
+            "raise SystemExit(3)\n",
+            "kbar_1m_run_failed_rc_3",
+        ),
+    ],
+)
+def test_run_non_utf8_bytes_fail_with_diagnostic_reason_and_restore_steady(
+    tmp_path: Path,
+    run_body: str,
+    expected_reason: str,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == expected_reason
+        assert "not valid UTF-8" in outcome["detail"]
+        assert "not valid UTF-8" in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "stub-controller-token-xyz" not in dumped
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"

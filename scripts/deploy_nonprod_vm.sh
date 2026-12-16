@@ -4514,9 +4514,8 @@ PREPARE_DATASET_PY
 check_finmind_kbar_1m_preflight() {
   local managed_dir="${PANTHEON_REMOTE_DIR:-$(pwd)}"
   PYTHONPATH="${managed_dir}:${PYTHONPATH:-}" python3 - "${managed_dir}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" <<'KBAR_PREFLIGHT_PY'
-import json, os, re, subprocess, sys
+import errno, json, os, re, stat, subprocess, sys
 from datetime import date
-from pathlib import Path
 
 managed_dir = os.path.abspath(sys.argv[1] or ".")
 log_path = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -4528,6 +4527,7 @@ base = {"connector_id": cid, "dataset": dataset, "managed_dir": managed_dir, "re
 def redact(text: str) -> str:
     if not text:
         return ""
+    text = text.replace("\x00", "\\x00")
     for key in ("FINMIND_API_TOKEN", "SOURCE_INGEST_CONTROLLER_TOKEN"):
         secret = os.environ.get(key) or ""
         if secret:
@@ -4547,12 +4547,66 @@ def append_log(text: str) -> None:
         pass
 
 
+def log_failure(chunks: list[str], fallback: str) -> None:
+    useful = [c for c in chunks if c and c.strip("\ufffd\r\n\t ")]
+    append_log("\n".join(useful) if useful else fallback)
+
+
+def decode_stream(data: bytes, name: str) -> tuple[str, str]:
+    if not data:
+        return ("", "")
+    try:
+        return (data.decode("utf-8"), "")
+    except UnicodeDecodeError as exc:
+        return (data.decode("utf-8", errors="replace"), f"{name} is not valid UTF-8 ({exc.reason} at byte {exc.start})")
+
+
 def diag_line(primary: str, secondary: str, fallback: str) -> str:
     for chunk in (primary, secondary):
-        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip("\ufffd\r\n\t ")]
         if lines:
             return " ".join(lines[-1].split())[:240]
-    return fallback
+    return redact(fallback)[:240]
+
+
+def inspect_script(rel: str) -> tuple[str, str]:
+    target = os.path.join(managed_dir, rel)
+    try:
+        lst = os.lstat(target)
+    except FileNotFoundError:
+        parent = os.path.dirname(target)
+        try:
+            plst = os.lstat(parent)
+            if stat.S_ISLNK(plst.st_mode):
+                os.stat(parent)
+        except FileNotFoundError:
+            if os.path.islink(parent):
+                return ("unusable", f"{rel} (broken parent symlink)")
+        except OSError as pexc:
+            en = errno.errorcode.get(pexc.errno, type(pexc).__name__)
+            return ("unusable", f"{rel} (parent {en}: {pexc.strerror or pexc})")
+        return ("missing", rel)
+    except OSError as exc:
+        en = errno.errorcode.get(exc.errno, type(exc).__name__)
+        return ("unusable", f"{rel} ({en}: {exc.strerror or exc})")
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        if stat.S_ISLNK(lst.st_mode):
+            return ("unusable", f"{rel} (broken symlink)")
+        return ("missing", rel)
+    except OSError as exc:
+        en = errno.errorcode.get(exc.errno, type(exc).__name__)
+        return ("unusable", f"{rel} ({en}: {exc.strerror or exc})")
+    if not stat.S_ISREG(st.st_mode):
+        return ("unusable", f"{rel} (not a regular file)")
+    try:
+        with open(target, "rb"):
+            pass
+    except OSError as exc:
+        en = errno.errorcode.get(exc.errno, type(exc).__name__)
+        return ("unusable", f"{rel} (not readable: {en}: {exc.strerror or exc})")
+    return ("ok", "")
 
 
 def emit(payload: dict) -> None:
@@ -4562,15 +4616,11 @@ def emit(payload: dict) -> None:
 
 missing, unusable = [], []
 for rel in required:
-    target = os.path.join(managed_dir, rel)
-    if not os.path.lexists(target):
-        missing.append(rel)
-    elif os.path.islink(target) and not os.path.exists(target):
-        unusable.append(f"{rel} (broken symlink)")
-    elif not os.path.isfile(target):
-        unusable.append(f"{rel} (not a regular file)")
-    elif not os.access(target, os.R_OK):
-        unusable.append(f"{rel} (not readable)")
+    kind, info = inspect_script(rel)
+    if kind == "missing":
+        missing.append(info)
+    elif kind == "unusable":
+        unusable.append(info)
 
 if unusable:
     detail = "KBar script unusable in managed release: " + ", ".join(unusable)
@@ -4584,21 +4634,35 @@ if missing:
 env = dict(os.environ)
 prev_pp = env.get("PYTHONPATH", "")
 env["PYTHONPATH"] = f"{managed_dir}:{prev_pp}" if prev_pp else managed_dir
-proc = subprocess.run(
-    [sys.executable, os.path.join(managed_dir, required[0])],
-    cwd=managed_dir, env=env, capture_output=True, text=True, check=False,
-)
+try:
+    proc = subprocess.run(
+        [sys.executable, os.path.join(managed_dir, required[0])],
+        cwd=managed_dir, env=env, capture_output=True, check=False,
+    )
+except OSError as exc:
+    msg = redact(f"{type(exc).__name__}: {exc}")
+    append_log(msg)
+    emit({**base, "status": "error", "error_code": "kbar_preflight_execution_failed",
+          "reason": "kbar_preflight_execution_failed",
+          "detail": f"KBar preflight execution failed: {msg}"})
+
+raw, out_dec_err = decode_stream(proc.stdout or b"", "stdout")
+err_text, err_dec_err = decode_stream(proc.stderr or b"", "stderr")
+dec_notes = "; ".join(x for x in (err_dec_err, out_dec_err) if x)
 if proc.returncode != 0:
-    append_log(proc.stderr or proc.stdout)
-    diag = diag_line(proc.stderr, proc.stdout, f"exit_code={proc.returncode}")
+    log_failure([dec_notes, err_text, raw], f"exit_code={proc.returncode}")
+    diag = diag_line(err_text, raw, dec_notes or f"exit_code={proc.returncode}")
+    if dec_notes and dec_notes not in diag:
+        diag = f"{diag} ({dec_notes})"[:240]
     emit({**base, "status": "error", "error_code": "kbar_preflight_execution_failed",
           "reason": "kbar_preflight_execution_failed",
           "exit_code": proc.returncode, "detail": f"KBar preflight execution failed (rc={proc.returncode}): {diag}"})
 
-raw = proc.stdout or ""
 why = ""
 parsed = None
-if "\x00" in raw:
+if out_dec_err:
+    why = out_dec_err
+elif "\x00" in raw:
     why = "stdout contains NUL byte"
 elif not raw.strip():
     why = "empty stdout"
@@ -4628,13 +4692,27 @@ if not why:
         rs = parsed.get("detail") or parsed.get("reason")
         if not isinstance(rs, str) or not rs.strip():
             why = "missing detail/reason for error"
+if not why:
+    bad_id = []
+    if parsed.get("connector_id") != cid:
+        bad_id.append(f"connector_id={parsed.get('connector_id')!r} (expected {cid!r})")
+    if parsed.get("dataset") != dataset:
+        bad_id.append(f"dataset={parsed.get('dataset')!r} (expected {dataset!r})")
+    if bad_id:
+        why = redact("invalid identity: " + ", ".join(bad_id))
 if why:
-    append_log(proc.stderr or raw)
-    diag = diag_line(proc.stderr, raw, why)
+    log_failure([out_dec_err, err_dec_err, err_text, raw], why)
+    diag = diag_line(err_text, raw, why)
+    detail = f"KBar preflight returned invalid output ({why})" if diag == why else f"KBar preflight returned invalid output ({why}): {diag}"
     emit({**base, "status": "error", "error_code": "kbar_preflight_invalid_output",
           "reason": "kbar_preflight_invalid_output",
-          "detail": f"KBar preflight returned invalid output ({why}): {diag}"})
+          "detail": detail})
 
+for field in ("detail", "reason"):
+    if isinstance(parsed.get(field), str):
+        parsed[field] = redact(parsed[field])
+if parsed.get("status") == "error":
+    log_failure([err_dec_err, err_text, str(parsed.get("detail") or "")], str(parsed.get("reason") or "kbar_preflight_error"))
 emit(parsed)
 KBAR_PREFLIGHT_PY
 }
@@ -4660,7 +4738,7 @@ run_finmind_kbar_1m_session() {
     KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}" \
     PYTHONPATH="${managed_dir}:${PYTHONPATH:-}" \
     python3 - "${managed_dir}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" <<'KBAR_RUN_PY'
-import json, os, re, subprocess, sys
+import errno, json, os, re, stat, subprocess, sys
 
 managed_dir = os.path.abspath(sys.argv[1] or ".")
 log_path = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -4673,6 +4751,7 @@ base = {"connector_id": cid, "dataset": dataset, "managed_dir": managed_dir}
 def redact(text: str) -> str:
     if not text:
         return ""
+    text = text.replace("\x00", "\\x00")
     for key in ("FINMIND_API_TOKEN", "SOURCE_INGEST_CONTROLLER_TOKEN"):
         secret = os.environ.get(key) or ""
         if secret:
@@ -4692,12 +4771,66 @@ def append_log(text: str) -> None:
         pass
 
 
+def log_failure(chunks: list[str], fallback: str) -> None:
+    useful = [c for c in chunks if c and c.strip("\ufffd\r\n\t ")]
+    append_log("\n".join(useful) if useful else fallback)
+
+
+def decode_stream(data: bytes, name: str) -> tuple[str, str]:
+    if not data:
+        return ("", "")
+    try:
+        return (data.decode("utf-8"), "")
+    except UnicodeDecodeError as exc:
+        return (data.decode("utf-8", errors="replace"), f"{name} is not valid UTF-8 ({exc.reason} at byte {exc.start})")
+
+
 def diag_line(primary: str, secondary: str, fallback: str) -> str:
     for chunk in (primary, secondary):
-        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip("\ufffd\r\n\t ")]
         if lines:
             return " ".join(lines[-1].split())[:240]
-    return fallback
+    return redact(fallback)[:240]
+
+
+def inspect_script(script_rel: str) -> tuple[str, str]:
+    target = os.path.join(managed_dir, script_rel)
+    try:
+        lst = os.lstat(target)
+    except FileNotFoundError:
+        parent = os.path.dirname(target)
+        try:
+            plst = os.lstat(parent)
+            if stat.S_ISLNK(plst.st_mode):
+                os.stat(parent)
+        except FileNotFoundError:
+            if os.path.islink(parent):
+                return ("unusable", f"{script_rel} (broken parent symlink)")
+        except OSError as pexc:
+            en = errno.errorcode.get(pexc.errno, type(pexc).__name__)
+            return ("unusable", f"{script_rel} (parent {en}: {pexc.strerror or pexc})")
+        return ("missing", script_rel)
+    except OSError as exc:
+        en = errno.errorcode.get(exc.errno, type(exc).__name__)
+        return ("unusable", f"{script_rel} ({en}: {exc.strerror or exc})")
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        if stat.S_ISLNK(lst.st_mode):
+            return ("unusable", f"{script_rel} (broken symlink)")
+        return ("missing", script_rel)
+    except OSError as exc:
+        en = errno.errorcode.get(exc.errno, type(exc).__name__)
+        return ("unusable", f"{script_rel} ({en}: {exc.strerror or exc})")
+    if not stat.S_ISREG(st.st_mode):
+        return ("unusable", f"{script_rel} (not a regular file)")
+    try:
+        with open(target, "rb"):
+            pass
+    except OSError as exc:
+        en = errno.errorcode.get(exc.errno, type(exc).__name__)
+        return ("unusable", f"{script_rel} (not readable: {en}: {exc.strerror or exc})")
+    return ("ok", "")
 
 
 def emit(payload: dict) -> None:
@@ -4705,36 +4838,42 @@ def emit(payload: dict) -> None:
     raise SystemExit(0)
 
 
-unusable = ""
-if not os.path.lexists(run_path):
+kind, info = inspect_script(rel)
+if kind == "missing":
     emit({**base, "status": "skipped", "reason": "managed_release_missing_kbar_scripts",
           "missing_scripts": [rel], "requests_made": 0,
           "detail": f"managed release missing required KBar script(s): {rel}"})
-if os.path.islink(run_path) and not os.path.exists(run_path):
-    unusable = f"{rel} (broken symlink)"
-elif not os.path.isfile(run_path):
-    unusable = f"{rel} (not a regular file)"
-elif not os.access(run_path, os.R_OK):
-    unusable = f"{rel} (not readable)"
-if unusable:
-    detail = f"KBar script unusable in managed release: {unusable}"
+if kind == "unusable":
+    detail = f"KBar script unusable in managed release: {info}"
     append_log(detail)
-    emit({**base, "status": "failed", "reason": "kbar_script_unusable", "requests_made": 0, "detail": detail})
+    emit({**base, "status": "failed", "error_code": "kbar_script_unusable",
+          "reason": "kbar_script_unusable", "requests_made": 0, "detail": detail})
 
 env = dict(os.environ)
 prev_pp = env.get("PYTHONPATH", "")
 env["PYTHONPATH"] = f"{managed_dir}:{prev_pp}" if prev_pp else managed_dir
-proc = subprocess.run([sys.executable, run_path], cwd=managed_dir, env=env, capture_output=True, text=True, check=False)
-raw = proc.stdout or ""
+try:
+    proc = subprocess.run([sys.executable, run_path], cwd=managed_dir, env=env, capture_output=True, check=False)
+except OSError as exc:
+    msg = redact(f"{type(exc).__name__}: {exc}")
+    append_log(msg)
+    emit({**base, "status": "failed", "reason": "kbar_1m_run_spawn_failed",
+          "requests_made": 0, "detail": f"KBar run spawn failed: {msg}"})
+
+raw, out_dec_err = decode_stream(proc.stdout or b"", "stdout")
+err_text, err_dec_err = decode_stream(proc.stderr or b"", "stderr")
+dec_notes = "; ".join(x for x in (err_dec_err, out_dec_err) if x)
 if proc.returncode != 0:
-    append_log(proc.stderr or raw)
-    diag = diag_line(proc.stderr, raw, f"exit_code={proc.returncode}")
+    log_failure([dec_notes, err_text, raw], f"exit_code={proc.returncode}")
+    diag = diag_line(err_text, raw, dec_notes or f"exit_code={proc.returncode}")
+    if dec_notes and dec_notes not in diag:
+        diag = f"{diag} ({dec_notes})"[:240]
     reason = f"kbar_1m_run_failed_rc_{proc.returncode}"
-    if "\x00" not in raw and raw.strip():
+    if not out_dec_err and "\x00" not in raw and raw.strip():
         try:
             maybe = json.loads(raw.strip().splitlines()[-1])
             if isinstance(maybe, dict) and str(maybe.get("status") or "").lower() == "failed" and isinstance(maybe.get("reason"), str) and maybe["reason"].strip():
-                reason = maybe["reason"].strip()
+                reason = redact(maybe["reason"].strip())
         except ValueError:
             pass
     emit({**base, "status": "failed", "reason": reason, "exit_code": proc.returncode,
@@ -4742,7 +4881,9 @@ if proc.returncode != 0:
 
 why = ""
 parsed = None
-if "\x00" in raw:
+if out_dec_err:
+    why = out_dec_err
+elif "\x00" in raw:
     why = "stdout contains NUL byte"
 elif not raw.strip():
     why = "empty stdout"
@@ -4763,16 +4904,26 @@ if not why:
             why = f"missing reason for {st}"
     elif not isinstance(parsed.get("reason"), str) or not parsed.get("reason", "").strip():
         parsed = {**parsed, "reason": "kbar_1m_run_failed"}
+if not why:
+    bad_id = []
+    if parsed.get("connector_id") != cid:
+        bad_id.append(f"connector_id={parsed.get('connector_id')!r} (expected {cid!r})")
+    if parsed.get("dataset") != dataset:
+        bad_id.append(f"dataset={parsed.get('dataset')!r} (expected {dataset!r})")
+    if bad_id:
+        why = redact("invalid identity: " + ", ".join(bad_id))
 if why:
-    append_log(proc.stderr or raw)
-    diag = diag_line(proc.stderr, raw, why)
+    log_failure([out_dec_err, err_dec_err, err_text, raw], why)
+    diag = diag_line(err_text, raw, why)
+    detail = f"KBar run returned invalid receipt ({why})" if diag == why else f"KBar run returned invalid receipt ({why}): {diag}"
     emit({**base, "status": "failed", "reason": "kbar_1m_run_invalid_receipt",
-          "requests_made": 0, "detail": f"KBar run returned invalid receipt ({why}): {diag}"})
+          "requests_made": 0, "detail": detail})
 
-if isinstance(parsed.get("detail"), str):
-    parsed["detail"] = redact(parsed["detail"])
+for field in ("detail", "reason"):
+    if isinstance(parsed.get(field), str):
+        parsed[field] = redact(parsed[field])
 if parsed.get("status") == "failed":
-    append_log(proc.stderr)
+    log_failure([err_dec_err, err_text, str(parsed.get("detail") or "")], str(parsed.get("reason") or "kbar_1m_run_failed"))
 emit(parsed)
 KBAR_RUN_PY
   )" || true
