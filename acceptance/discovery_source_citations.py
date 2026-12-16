@@ -1,0 +1,171 @@
+"""Check W2 citations in a matched pair of standalone SQLite snapshots.
+
+Run with python -m acceptance.discovery_source_citations --help. Use frozen,
+checkpointed backups only. The ledger retains extracted cards even when the
+compiler skipped draft creation. Neither queue completion nor a news claim
+establishes paper or weekly community coverage.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from jsonschema import Draft7Validator
+
+from services.source_ingestion.connectors.base import SourceRecord
+from services.source_ingestion.distillation_worker import (
+    PRUNED_PAYLOAD_JSON,
+    source_version_digest_matches,
+)
+from services.source_ingestion.hypothesis_card import (
+    CardRejected,
+    extraction_origin,
+    hypothesis_card_contract_schema,
+    stored_text,
+    verify_cited_spans,
+)
+
+ORIGINS = ("paper", "community_theme")
+SCHEMA = Draft7Validator(hypothesis_card_contract_schema())
+
+
+def _snapshot(path: Path) -> sqlite3.Connection:
+    path = path.resolve(strict=True)
+    # immutable avoids creating WAL sidecars but would ignore uncheckpointed data.
+    if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-journal")):
+        raise ValueError("standalone snapshot required")
+    return sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
+def _weekly_theme(source: SourceRecord) -> bool:
+    """Require the collector's weekly digest and post lineage, not a raw post."""
+    meta = source.metadata
+    theme = meta.get("community_theme")
+    posts = meta.get("source_records")
+    return (
+        meta.get("record_kind") == meta.get("origin") == "community_theme"
+        and meta.get("kind") == "theme_digest"
+        and isinstance(theme, dict)
+        and theme.get("schema_version") == "community_theme_digest.v1"
+        and bool(theme.get("iso_week"))
+        and bool(theme.get("platform"))
+        and theme["platform"] == meta.get("platform")
+        and isinstance(posts, list) and bool(posts)
+        and theme.get("selected_post_count") == len(posts)
+        and all(isinstance(p, dict) and p.get("source_id") and p.get("post_id") for p in posts)
+        and isinstance(meta.get("body"), str) and bool(meta["body"].strip())
+    )
+
+
+def _check_card(card: dict, source: SourceRecord, counts: Counter) -> None:
+    text = stored_text(source.metadata)
+    if not text:
+        counts["missing_text"] += 1
+        return
+    counts["cards"] += 1
+    groups = [card, *(card[k] for k in ("screen_idea", "entry_idea") if k in card),
+              *card.get("predictions", [])]
+    valid = True
+    for group in groups:
+        for span in group["cited_spans"]:
+            counts["citations"] += 1
+            try:
+                # The verifier edits offsets in place and may quote input in exceptions.
+                repaired = verify_cited_spans(
+                    {"cited_spans": [span.copy()]}, text=text, source_record_id=source.source_id,
+                )
+            except CardRejected:
+                counts["rejected"] += 1
+                valid = False
+            else:
+                counts["reanchored" if repaired else "original_offsets"] += 1
+    if valid:
+        counts["verified_cards"] += 1
+
+
+def _inspect(queue, sid, digest, raw_card, tenant, since, totals):
+    # The service-wide ledger has no tenant column. Bind its exact key to
+    # one outbox row before reading or attributing the corresponding snapshot.
+    rows = queue.execute(
+        """SELECT tenant_id, source_type, enqueued_at FROM distillation_outbox
+           WHERE source_id = ? AND source_digest = ?""", (sid, digest),
+    ).fetchmany(2)
+    if len(rows) != 1 or not rows[0][0]:
+        return "unbound_card"
+    owner, family, enqueued_at = rows[0]
+    if owner != tenant or enqueued_at < since:
+        return
+    card = json.loads(raw_card)
+    if not isinstance(card, dict):
+        return "invalid_card"
+    origin = card.get("origin")
+    if family not in ("paper", "social") and origin not in ORIGINS:
+        return
+    row = queue.execute(
+        """SELECT payload_json FROM distillation_source_versions
+           WHERE source_id = ? AND source_digest = ?""", (sid, digest),
+    ).fetchone()
+    if not row or row[0] == PRUNED_PAYLOAD_JSON:
+        return "missing_version"
+    payload = json.loads(row[0])
+    if not isinstance(payload, dict) or payload.get("source_id") != sid or payload.get("source_type") != family:
+        return "source_mismatch"
+    if payload.get("status") != "normalized" or not isinstance(payload.get("metadata"), dict):
+        return "invalid_source"
+    source = SourceRecord.from_dict(payload)
+    if source.metadata.get("tenant_id") != tenant:
+        return "tenant_mismatch"
+    if not source_version_digest_matches(source, digest):
+        return "digest_mismatch"
+    if origin != extraction_origin(family, source.metadata):
+        return "origin_mismatch"
+    if origin == "book":
+        return
+    if origin not in ORIGINS or not SCHEMA.is_valid(card):
+        return "invalid_card"
+    if origin == "community_theme" and not _weekly_theme(source):
+        return "invalid_weekly_theme"
+    _check_card(card, source, totals[origin])
+
+
+def check(ledger: Path, queue: Path, tenant: str, since: int = 0) -> dict:
+    fields = ("cards", "verified_cards", "citations", "original_offsets", "reanchored", "rejected", "missing_text")
+    totals = {origin: Counter(dict.fromkeys(fields, 0)) for origin in ORIGINS}
+    errors = Counter()
+    try:
+        if not tenant.strip() or since < 0:
+            raise ValueError("invalid scope")
+        with closing(_snapshot(ledger)) as cards, closing(_snapshot(queue)) as jobs:
+            for sid, digest, raw in cards.execute("SELECT source_id, digest, card FROM cards"):
+                try:
+                    reason = _inspect(jobs, sid, digest, raw, tenant, since, totals)
+                except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    reason = "malformed_record"
+                if reason:
+                    errors[reason] += 1
+    except (OSError, sqlite3.Error, ValueError):
+        errors["snapshot_unavailable"] += 1
+    missing = [origin for origin, counts in totals.items() if not counts["verified_cards"]]
+    failed = errors or missing or any(c["rejected"] or c["missing_text"] for c in totals.values())
+    return {"verdict": "failed" if failed else "passed", "origins": totals,
+            "missing_origins": missing, "errors": errors, "enqueued_since": since}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ledger", type=Path, required=True)
+    parser.add_argument("--queue", type=Path, required=True)
+    parser.add_argument("--tenant-id", required=True)
+    parser.add_argument("--since", type=int, default=0, help="inclusive outbox enqueue time (Unix seconds)")
+    args = parser.parse_args(argv)
+    report = check(args.ledger, args.queue, args.tenant_id, args.since)
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["verdict"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
