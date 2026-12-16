@@ -946,3 +946,320 @@ def test_combined_native_patterns_pass_through_formal_cli_entrypoint(root, capsy
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == out_abs
+
+
+def _run_cli(root):
+    repo_root = probe.Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-m", "acceptance.intraday_hosted", str(root.resolve()), "--host", HOST, "--store-path", STORE_PATH],
+        cwd=repo_root,
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def _setup_2603_readmitted(root, day="2026-11-13", sym="2603"):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+    init_rows = [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)]
+    init_env = raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z")
+    store.clock = lambda: q_ts
+    store.put_symbol_day(sym, day, init_rows, raw_envelope=init_env)
+    q_res = reconcile_symbol_day(store, OfficialDaily([], [day]), sym, day, CFG, clock=lambda: q_ts)
+    assert q_res.outcome == "no_official_row"
+
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([official(sym, day)], [day]),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass", res
+    return store
+
+
+def test_restoring_unresolved_quarantine_with_readmitted_sidecar_is_rejected_cli(root):
+    day, sym = "2026-10-12", "2317"
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    qpath = store.quarantine_path(sym, day)
+    orig_q_text = qpath.read_text(encoding="utf-8")
+
+    rf_ts = "2026-11-30T01:00:00Z"
+    res_ts = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([official(sym, day)], [day]),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass"
+
+    # Restore ONLY the unresolved quarantine JSON while keeping the readmitted sidecar.
+    qpath.write_text(orig_q_text, encoding="utf-8")
+    code, rep = _run_cli(root)
+    assert code == 1 and rep["verdict"] == "unproven"
+    sessions = rep["checks"]["sessions"]
+    assert sessions["quarantined"] == []
+    assert sessions["reason"] == "quarantine_record_rejected"
+    assert any(
+        b["date"] == day and b["symbol"] == sym and b.get("quarantine") and b["reason"] == "readmit_quarantine_binding_mismatch"
+        for b in sessions["rejected_symbol_days"]
+    )
+
+    # Even with another valid unresolved quarantine present, the contradictory pair fails closed.
+    add_day(store, "2603", "2026-11-13", quarantine=True)
+    code2, rep2 = _run_cli(root)
+    assert code2 == 1 and rep2["verdict"] == "unproven"
+    assert rep2["checks"]["sessions"]["reason"] == "quarantine_record_rejected"
+    assert all(q["date"] != day for q in rep2["checks"]["sessions"]["quarantined"])
+
+
+def test_readmitted_quarantine_original_shard_tampering_without_hash_change_is_rejected_cli(root, tmp_path):
+    import shutil
+
+    day, sym = "2026-11-13", "2603"
+    store = _setup_2603_readmitted(root, day, sym)
+    backup = tmp_path / "backup_2603"
+    shutil.copytree(root, backup)
+
+    # 1. Tamper all symbols in original quarantined shard to 2330 without updating any hash.
+    shard = store.shard_path(sym, day)
+    with gzip.open(shard, "rt", encoding="utf-8") as fh:
+        rows = [json.loads(line) for line in fh if line.strip()]
+    for r in rows:
+        r["symbol"] = "2330"
+    with gzip.open(shard, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    code_sym, rep_sym = _run_cli(root)
+    assert code_sym == 1 and rep_sym["verdict"] == "unproven"
+    assert day not in rep_sym["checks"]["sessions"]["sessions"]
+    assert all(r["date"] != day for r in rep_sym["checks"]["sessions"]["readmitted"])
+    assert any(b["date"] == day and b["reason"] == "quarantine_shard_identity_mismatch"
+               for b in rep_sym["checks"]["sessions"]["rejected_symbol_days"])
+
+    # 2. Tamper row 0 fetched_at in original quarantined shard to 2099 without updating any hash.
+    shard2 = backup / "store" / "normalized" / "tw_price_1m" / day / f"{sym}.jsonl.gz"
+    with gzip.open(shard2, "rt", encoding="utf-8") as fh:
+        rows2 = [json.loads(line) for line in fh if line.strip()]
+    rows2[0]["fetched_at"] = "2099-01-01T00:00:00Z"
+    with gzip.open(shard2, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(r) for r in rows2) + "\n")
+    code_ft, rep_ft = _run_cli(backup)
+    assert code_ft == 1 and rep_ft["verdict"] == "unproven"
+    assert day not in rep_ft["checks"]["sessions"]["sessions"]
+    assert all(r["date"] != day for r in rep_ft["checks"]["sessions"]["readmitted"])
+    assert any(b["date"] == day and b["reason"] == "raw_source_fetched_at_mismatch"
+               for b in rep_ft["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_readmitted_quarantine_raw_open_mismatch_with_synced_hashes_is_rejected_cli(root):
+    day, sym = "2026-11-13", "2603"
+    store = _setup_2603_readmitted(root, day, sym)
+    raw_path = store.raw_path(sym, day)
+    with gzip.open(raw_path, "rt", encoding="utf-8") as fh:
+        lines = [json.loads(line) for line in fh if line.strip()]
+    raw_rows = lines[1:]
+    raw_rows[0]["open"] = 103.0
+    new_hash = _stable_hash({"rows": raw_rows})
+    lines[0]["_envelope"]["response_content_hash"] = new_hash
+    with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(x) for x in [lines[0], *raw_rows]) + "\n")
+
+    edit(store.quarantine_path(sym, day), original_raw_response_hash=new_hash)
+    mpath = store.manifest_path(day)
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["symbols"][sym]["raw_response_hash"] = new_hash
+    write(mpath, manifest)
+
+    code, rep = _run_cli(root)
+    assert code == 1 and rep["verdict"] == "unproven"
+    assert day not in rep["checks"]["sessions"]["sessions"]
+    assert any(b["date"] == day and b["reason"] == "raw_source_shard_mismatch"
+               for b in rep["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_readmitted_d_day_original_raw_before_publication_and_backfill_incoming_before_publication_rejected_cli(root, tmp_path):
+    import shutil
+
+    # 1. _setup_readmitted_d_day: change only original raw _envelope.fetched_at to 2026-11-09.
+    _setup_readmitted_d_day(root)
+    raw_path = root / "store" / "raw" / "tw_price_1m" / D / f"{SYMBOL}.raw.jsonl.gz"
+    with gzip.open(raw_path, "rt", encoding="utf-8") as fh:
+        lines = [json.loads(line) for line in fh if line.strip()]
+    lines[0]["_envelope"]["fetched_at"] = "2026-11-09T08:00:00Z"
+    with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+    code, rep = _run_cli(root)
+    assert code == 1 and rep["verdict"] == "unproven"
+    assert any(b["date"] == D and b["reason"] == "fetched_before_publication"
+               for b in rep["checks"]["sessions"]["rejected_symbol_days"])
+
+    # 2. Legitimate shard-less backfill quarantine still passes, but pre-publication incoming raw is rejected.
+    from acceptance.test_intraday_hosted import build
+    fresh = build(tmp_path / "fresh_bf")
+    store = IntradayStore(fresh / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    day, sym = "2026-11-12", "2603"
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+    bad_rows = bars(sym, day)
+    init_env = raw_kbar_envelope(sym, day, fetched="2026-11-11T08:00:00Z", rows=bad_rows)
+    store.clock = lambda: q_ts
+    store.quarantine_symbol_day(
+        sym,
+        day,
+        reason="conflicting_duplicate_minute_bars",
+        detail={"conflicting_duplicates": [f"{day}T09:05:00+08:00"], "unsupported_session_minutes": []},
+        incoming_rows=bad_rows,
+        raw_envelope=init_env,
+    )
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([official(sym, day)], [day]),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass"
+    code_bf, rep_bf = _run_cli(fresh)
+    assert code_bf == 1 and rep_bf["verdict"] == "unproven"
+    assert any(b["date"] == day and b["reason"] == "fetched_before_publication"
+               for b in rep_bf["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_readmitted_d_day_fake_detail_minute_and_mixed_sidecar_source_refs_rejected_cli(root, tmp_path):
+    import shutil
+
+    _setup_readmitted_d_day(root)
+    backup_a = tmp_path / "b_a"
+    backup_b = tmp_path / "b_b"
+    shutil.copytree(root, backup_a)
+    shutil.copytree(root, backup_b)
+
+    # 1. Replace detail.source_refs.minute with {"readmitted_rows_sha256": "garbage"} -> rejected in sessions and chain:c1.
+    qpath = root / "store" / "normalized" / "tw_price_1m_quarantine" / D / f"{SYMBOL}.json"
+    qrec = json.loads(qpath.read_text(encoding="utf-8"))
+    qrec["detail"]["source_refs"]["minute"] = {"readmitted_rows_sha256": "garbage"}
+    write(qpath, qrec)
+    code1, rep1 = _run_cli(root)
+    assert code1 == 1 and rep1["verdict"] == "unproven"
+    assert rep1["checks"]["chain:c1"]["status"] == "unproven"
+    assert rep1["checks"]["chain:c1"]["reason"] == "readmit_quarantine_binding_mismatch"
+    assert any(b["date"] == D and b["reason"] == "readmit_quarantine_binding_mismatch"
+               for b in rep1["checks"]["sessions"]["rejected_symbol_days"])
+
+    # 2. Replace detail.source_refs.minute with valid 64-hex readmitted_rows_sha256 without prior refetch evidence.
+    qpath_a = backup_a / "store" / "normalized" / "tw_price_1m_quarantine" / D / f"{SYMBOL}.json"
+    qrec_a = json.loads(qpath_a.read_text(encoding="utf-8"))
+    qrec_a["detail"]["source_refs"]["minute"] = {"readmitted_rows_sha256": "a" * 64, "row_count": 271}
+    write(qpath_a, qrec_a)
+    code2, rep2 = _run_cli(backup_a)
+    assert code2 == 1 and rep2["verdict"] == "unproven"
+    assert rep2["checks"]["chain:c1"]["reason"] == "readmit_quarantine_binding_mismatch"
+
+    # 3. Shape A sidecar with extra source_refs.minute.raw_response_hash = "a"*64 -> rejected.
+    rec_path = backup_b / RECDIR / D / f"{SYMBOL}.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["source_refs"]["minute"] = {"raw_response_hash": "a" * 64}
+    write(rec_path, rec)
+    code3, rep3 = _run_cli(backup_b)
+    assert code3 == 1 and rep3["verdict"] == "unproven"
+    assert rep3["checks"]["chain:c1"]["reason"] == "minute_source_hash_mismatch"
+
+    # 4. Shape B sidecar with extra source_refs.minute.raw_response_hash = "a"*64 -> rejected.
+    store_b = IntradayStore(backup_b / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    rec["source_refs"].pop("minute", None)
+    rec["config_hash"] = "stale-config-hash"
+    write(rec_path, rec)
+    res2 = reconcile_symbol_day(store_b, OfficialDaily([official(SYMBOL, D)], [D]), SYMBOL, D, CFG,
+                                clock=lambda: datetime(2026, 11, 10, 10, 5, tzinfo=timezone.utc))
+    assert res2.outcome == "pass"
+    rec_b = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_b["source_refs"]["minute"]["raw_response_hash"] = "a" * 64
+    write(rec_path, rec_b)
+    code4, rep4 = _run_cli(backup_b)
+    assert code4 == 1 and rep4["verdict"] == "unproven"
+    assert rep4["checks"]["chain:c1"]["reason"] == "minute_source_hash_mismatch"
+
+
+def test_re_quarantined_prior_readmitted_day_passes_with_evidence_and_fails_without_prior_refetch_cli(root):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    day, sym = "2026-11-12", "2317"
+    # Step 1: initial quarantine -> first readmission using native adapter-normalized rows (creates first refetch raw).
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf1_ts = f"{day}T09:30:00Z"
+    res1_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+    bad_rows = bars(sym, day)
+    bad_rows[-1]["close"] = 120.0
+    init_env = raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=bad_rows)
+    store.clock = lambda: q_ts
+    store.put_symbol_day(sym, day, [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bad_rows], raw_envelope=init_env)
+    off1 = OfficialDaily([official(sym, day)], [day])
+    assert reconcile_symbol_day(store, off1, sym, day, CFG, clock=lambda: q_ts).outcome == "fail"
+    env1 = raw_kbar_envelope(sym, day, fetched=rf1_ts)
+    norm1 = FinMindTaiwanKBarAdapter().normalize_kbar_payload(env1["raw_rows"], symbol=sym, session_date=day, fetched_at=rf1_ts)
+    good_rows1 = [dict(r.metadata["normalized_row"]) for r in norm1.records]
+    store.clock = lambda: res1_ts
+    assert readmit_after_refetch(store, off1, sym, day, good_rows1, CFG, raw_envelope=env1, clock=lambda: res1_ts).outcome == "pass"
+    first_refetch = next((root / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+
+    # Step 2: official row revised -> reconcile_symbol_day re-quarantines prior readmitted rows
+    # (records detail.source_refs.minute = {"readmitted_rows_sha256": S1, "row_count": 271}).
+    bad_off = OfficialRow(sym, day, *(probe.Decimal(str(x)) for x in (100.0, 110.0, 95.0, 130.0, 271 * 100 * 1000)),
+                          datetime.fromisoformat(f"{day}T06:30:00+00:00"),
+                          {"path": "p.jsonl", "line": 1, "line_sha256": "b" * 64})
+    re_q_ts = datetime.fromisoformat(f"{day}T10:15:00+00:00")
+    store.clock = lambda: re_q_ts
+    re_q = reconcile_symbol_day(store, OfficialDaily([bad_off], [day]), sym, day, CFG, clock=lambda: re_q_ts)
+    assert re_q.outcome == "fail"
+    qrec2 = json.loads(store.quarantine_path(sym, day).read_text(encoding="utf-8"))
+    assert "readmitted_rows_sha256" in qrec2["detail"]["source_refs"]["minute"]
+
+    # Step 3: second refetch passes against revised official row -> passes full CLI check.
+    rf2_ts = f"{day}T10:30:00+00:00"
+    res2_ts = datetime.fromisoformat(f"{day}T11:00:00+00:00")
+    good_rows2 = bars(sym, day)
+    good_rows2[-1]["close"] = 130.0
+    env2 = raw_kbar_envelope(sym, day, fetched=rf2_ts, rows=good_rows2)
+    store.clock = lambda: res2_ts
+    res2 = readmit_after_refetch(
+        store,
+        OfficialDaily([bad_off], [day]),
+        sym,
+        day,
+        [{**b, "fetched_at": rf2_ts} for b in good_rows2],
+        CFG,
+        raw_envelope=env2,
+        clock=lambda: res2_ts,
+    )
+    assert res2.outcome == "pass", res2
+    code_ok, rep_ok = _run_cli(root)
+    assert code_ok == 0 and rep_ok["verdict"] == "passed" and day in rep_ok["checks"]["sessions"]["sessions"]
+
+    # Step 4: removing the first refetch raw destroys evidence for detail.source_refs.minute.readmitted_rows_sha256.
+    first_refetch.unlink()
+    code_bad, rep_bad = _run_cli(root)
+    assert code_bad == 1 and rep_bad["verdict"] == "unproven"
+    assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+               for b in rep_bad["checks"]["sessions"]["rejected_symbol_days"])

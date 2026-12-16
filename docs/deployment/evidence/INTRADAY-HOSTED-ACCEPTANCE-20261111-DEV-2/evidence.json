@@ -54,6 +54,11 @@
     "4_strict_per_layer_pcb": "Validated non-empty trimmed persona_capital_binding_id across person, same_identity, check_origin, and check_release_binding on decision.json, both decision_out copies, and release_binding without cross-layer backfill.",
     "5_live_persona_corroboration": "Required live_intraday observations naming a persona_id to be corroborated by a matching chain-proven persona_id or matching persona_capital_binding_id."
   },
+  "review_round_3_hardening": {
+    "1_bidirectional_quarantine_readmitted_check": "check_sessions and check_readmitted_origin now cross-check quarantine records and readmitted sidecars bidirectionally (unresolved quarantine + readmitted sidecar or waived quarantine/manifest + readmitted sidecar fails closed with quarantine=True and readmit_quarantine_binding_mismatch / waived_not_evidence, and cannot satisfy quarantined).",
+    "2_quarantine_original_shard_identity_and_raw_norm": "check_quarantine_originals now enforces kbar_publication_time floor on original raw envelopes and shard rows, checks shard row non-emptiness/symbol/session_date/fetched_at/provider_published_at, and normalizes original raw envelope(s) via FinMindTaiwanKBarAdapter to compare BAR_CORE and row fetched_at against the stored quarantined shard while preserving legitimate shard-less backfill quarantines.",
+    "3_per_record_type_source_refs_and_re_quarantine": "check_source_refs, readmitted_shape_and_sha, and check_quarantine_originals now validate allowed source_refs keys per record type (rejecting mixed/extra keys such as source_refs.minute.raw_response_hash on Shape A or Shape B readmitted sidecars, or readmitted_rows_sha256 on normal reconciled records) and verify detail.source_refs.minute.readmitted_rows_sha256 on re-quarantined prior readmissions against on-disk prior raw.refetch-*.jsonl.gz normalized output and detail.observed."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -62,37 +67,40 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 47,
+      "total_collected": 53,
       "batches": [
-        "Slice 0:12: 12 passed in 4.57s (exit 0)",
-        "Slice 12:12: 12 passed in 6.55s (exit 0)",
-        "Slice 24:12: 12 passed in 21.58s (exit 0)",
-        "Slice 36:11: 11 passed in 23.93s (exit 0)"
+        "Slice 0:12: 12 passed in 5.05s (exit 0)",
+        "Slice 12:24: 12 passed in 6.24s (exit 0)",
+        "Slice 24:36: 12 passed in 22.64s (exit 0)",
+        "Slice 36:47: 11 passed in 25.15s (exit 0)",
+        "Slice 47:53 (CLI review round 3 counterexamples): 6 passed in 32.75s (exit 0)"
       ],
-      "summary": "47 passed / 47 collected (0 failed, 0 skipped)"
+      "summary": "53 passed / 53 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:25: 25 passed in 13.55s (exit 0)",
-        "Slice 25:33: 33 passed in 19.82s (exit 0)",
-        "Slice 58:58: 58 passed in 30.87s (exit 0)",
-        "Slice 116:58: 58 passed in 24.25s (exit 0)",
-        "Slice 174:58: 58 passed in 47.11s (exit 0)",
-        "Slice 232:58: 58 passed in 32.94s (exit 0)",
-        "Slice 290:58: 58 passed in 22.76s (exit 0)"
+        "Slice 0:58: 58 passed in 31.55s (exit 0)",
+        "Slice 58:116: 58 passed in 31.10s (exit 0)",
+        "Slice 116:174: 58 passed in 24.60s (exit 0)",
+        "Slice 174:232: 58 passed in 48.61s (exit 0)",
+        "Slice 232:290: 58 passed in 35.48s (exit 0)",
+        "Slice 290:348: 58 passed in 22.68s (exit 0)"
       ],
-      "summary": "348 passed / 348 collected (exit 0 across all 7 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
+      "summary": "348 passed / 348 collected (exit 0 across all 6 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
       "positive_abs": "exit 0, verdict=passed, sessions=22, readmitted=2",
       "positive_rel": "exit 0, equal_to_abs=True (identical report on os.path.relpath receipt)",
-      "negative_early_resolve_0915Z": "exit 1, verdict=unproven, rejected 2026-11-10/2330 reason=readmit_time_order",
-      "negative_missing_original_raw": "exit 1, verdict=unproven, missing includes raw/tw_price_1m/2026-11-10/2330.raw.jsonl.gz",
-      "negative_detail_minute_hash_d64": "exit 1, verdict=unproven, rejected 2026-11-10/2330 reason=readmit_quarantine_binding_mismatch",
-      "negative_whitespace_pcb": "exit 1, verdict=unproven, chain:c1 reason=missing_persona_identity",
-      "negative_uncorroborated_live_persona": "exit 1, verdict=unproven, live_intraday reason=live_observation_not_traceable"
+      "positive_re_quarantined_prior_readmit": "exit 0, verdict=passed with prior raw.refetch-*.jsonl.gz evidence",
+      "negative_restored_unresolved_quarantine_with_readmit_sidecar": "exit 1, verdict=unproven, sessions.reason=quarantine_record_rejected (readmit_quarantine_binding_mismatch)",
+      "negative_quarantined_shard_symbol_or_fetched_at_tamper": "exit 1, verdict=unproven, quarantine_shard_identity_mismatch / raw_source_fetched_at_mismatch",
+      "negative_quarantined_raw_open_103_vs_shard_100_synced_hash": "exit 1, verdict=unproven, raw_source_shard_mismatch",
+      "negative_pre_publication_original_or_backfill_raw": "exit 1, verdict=unproven, fetched_before_publication",
+      "negative_fake_detail_minute_readmitted_sha_or_unproven_prior": "exit 1, verdict=unproven, sessions + chain:c1 readmit_quarantine_binding_mismatch",
+      "negative_mixed_shape_a_or_b_sidecar_raw_response_hash": "exit 1, verdict=unproven, chain:c1 minute_source_hash_mismatch",
+      "negative_re_quarantined_missing_prior_refetch_raw": "exit 1, verdict=unproven, readmit_quarantine_binding_mismatch"
     }
   }
 }
