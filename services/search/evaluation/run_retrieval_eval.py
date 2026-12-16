@@ -1105,7 +1105,11 @@ def _recover_for_persona_cycle(
                         saw_scope_error = True
                         continue
                     checks = list(dec_row.get("checks") or [])
-                    if "case_file_binding_invalid" in checks:
+                    if (
+                        not dec_id
+                        or dec_row.get("decision_id") != dec_id
+                        or "case_file_binding_invalid" in checks
+                    ):
                         saw_binding_error = True
                         continue
                     verified_outcome_decisions[str(dec_id)] = dec_row
@@ -1174,9 +1178,9 @@ def _recover_for_persona_cycle(
         for dec_id, mark in marks.items():
             if not isinstance(mark, Mapping):
                 continue
-            ev_refs = [str(x).strip() for x in (mark.get("evidence_refs") or []) if str(x or "").strip()]
-            # evidence_refs[0] is the deciding packet_id (never match snapshot packet at index >= 1).
-            if not ev_refs or ev_refs[0] != packet_id:
+            # Only slot zero identifies the decision. Never shift a snapshot into a blank slot.
+            ev_refs = mark.get("evidence_refs")
+            if not isinstance(ev_refs, list) or not ev_refs or ev_refs[0] != packet_id:
                 continue
             saw_owner_record = True
             mark_dec_id = str(mark.get("decision_id") or dec_id or "").strip()

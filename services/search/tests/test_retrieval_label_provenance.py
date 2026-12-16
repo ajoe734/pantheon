@@ -158,3 +158,48 @@ def test_conflicting_case_file_request_rejects_even_a_cited_returned_item(monkey
     )
     assert labels == {}
     assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}
+
+
+@pytest.mark.parametrize("first_ref", ["", " ", None, "other-packet"])
+def test_helped_snapshot_cannot_replace_deciding_packet(monkeypatch, first_ref):
+    packet = "ooda-persona-" + "b" * 64
+    decision = runner._case_decision_id("default", "owner", packet, 0)
+    row = _row(0, caller_decision_type="weight_change", source_event_id=packet,
+               request_id=f"case-file-{packet}")
+    mark = {
+        "decision_id": decision,
+        "case_file_id": "casefile-memory",
+        "cited_item_ids": ["lessons:memory_institutional:ko-long"],
+        "outcome": "helped",
+        "evidence_refs": [first_ref, packet],
+    }
+    entry = {"tenant_id": "default", "entry_id": "ko-long", "usefulness_marks": {decision: mark}}
+    monkeypatch.setattr(runner.OwnerReceiptReader, "list_memory_entries", lambda self: ([entry], None))
+    labels, report = runner.recover_owner_labels(
+        [row], tenant_id="default", personas=["owner"], owner_config=runner.OwnerEvidenceConfig()
+    )
+    assert labels == {}
+    assert report["totals"]["labelled_from_memory_helped"] == 0
+
+
+def test_persona_decision_key_must_match_citation_receipt(monkeypatch):
+    packet = "ooda-persona-" + "c" * 64
+    decision = runner._case_decision_id("default", "owner", packet, 0)
+    row = _row(0, caller_decision_type="weight_change", source_event_id=packet,
+               request_id=f"case-file-{packet}")
+    receipt = {
+        "decision_id": runner._case_decision_id("default", "owner", packet, 1),
+        "tenant_id": "default", "persona_id": "owner", "packet_id": packet,
+        "case_file_id": "casefile-outcome",
+        "cited_item_ids": ["evidence:search_excerpt:ko-long"],
+    }
+    persona = {
+        "tenant_id": "default", "persona_id": "owner",
+        "metadata": {"case_file_outcomes": {"decisions": {decision: receipt}}},
+    }
+    monkeypatch.setattr(runner.OwnerReceiptReader, "get_persona", lambda self, key: (persona, None))
+    labels, report = runner.recover_owner_labels(
+        [row], tenant_id="default", personas=["owner"], owner_config=runner.OwnerEvidenceConfig()
+    )
+    assert labels == {}
+    assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}

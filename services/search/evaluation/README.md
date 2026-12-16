@@ -30,6 +30,11 @@ the subject persona cannot establish ownership. The request ID must match
 the one derived from the caller and event, and any search request ID recorded
 in the case file must agree.
 
+Persona outcome receipts must name the same decision as their map key.
+For a Memory usefulness mark, only the first entry in `evidence_refs`
+identifies the deciding packet. Later snapshots cannot fill a missing
+or blank first entry.
+
 The log pairs hit IDs with source event IDs by position. A missing value
 cannot shift a citation to a neighboring hit. If the two arrays differ in
 length, only direct source event matches count. A reference that resolves
