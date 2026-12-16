@@ -1891,16 +1891,20 @@ def replay_batch(
     evidence_store: Path | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Replay the labelled batch read-only; return (rankings, refusals)."""
-    from services.search.evaluation import replay_rankings
+    from services.search.evaluation import replay_context, replay_rankings
 
     batch, mismatched = query_batch(rows, labels)
     for group in mismatched:  # no single label set to score against
         del batch[_query_identity(group[0])]
     contexts: Mapping[str, Any] = {}
     if contexts_path is not None:
-        contexts = json.loads(contexts_path.read_text(encoding="utf-8"))
-        if not isinstance(contexts, Mapping):
-            raise ValueError("--replay-contexts must be a JSON object keyed by query_log_id")
+        try:
+            contexts = replay_context.parse_replay_contexts(contexts_path.read_text(encoding="utf-8"))
+        except replay_context.ReplayContextError as exc:
+            refused_ids = list(exc.query_log_ids) or sorted(
+                {str(r.get("query_log_id") or "") for group in batch.values() for r in group}
+            )
+            return [], [{"reason": exc.reason, "detail": exc.detail, "query_log_ids": refused_ids}]
     key = os.getenv(replay_rankings.SIGNING_KEY_ENV, "").encode("utf-8") or None
     # Every recorded context is traced to its request before any document is opened.
     prepared, refusals = replay_rankings.prepare(batch, contexts, key)

@@ -5,11 +5,12 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+import uuid
 
 from services.search.filters import SearchAccessContext, SearchFilters, SearchRequest
 
-_IDENTITY_FIELDS = ("request_id", "tenant_id", "persona_id", "workspace_id")
+_IDENTITY_FIELDS = ("query_log_id", "request_id", "tenant_id", "persona_id", "workspace_id")
 _LIST_FIELDS = (
     "role_refs", "access_scopes", "license_scopes", "sensitivity_scopes",
     "capital_pool_scopes", "entitlements",
@@ -39,10 +40,11 @@ def sign_context(key: bytes, query_text: str, entry: Mapping[str, Any]) -> str:
 
 
 class ReplayContextError(ValueError):
-    def __init__(self, reason: str, detail: str = "") -> None:
+    def __init__(self, reason: str, detail: str = "", *, query_log_ids: Sequence[str] = ()) -> None:
         super().__init__(reason)
         self.reason = reason
         self.detail = detail
+        self.query_log_ids = tuple(query_log_ids)
 
 
 def timestamp(value: Any) -> datetime:
@@ -64,8 +66,9 @@ def _validate_fields(entry: Mapping[str, Any]) -> None:
     for key in (*_IDENTITY_FIELDS, "environment", "purpose"):
         if not isinstance(entry[key], str) or not entry[key].strip():
             raise ReplayContextError("access_context_invalid", key)
-    if entry["tenant_id"] != entry["tenant_id"].strip():
-        raise ReplayContextError("access_context_invalid", "tenant_id")
+    for key in ("query_log_id", "tenant_id"):
+        if entry[key] != entry[key].strip():
+            raise ReplayContextError("access_context_invalid", key)
     for key in (*_LIST_FIELDS, "keyword_terms"):
         value = entry[key]
         if not _string_list(value):
@@ -96,12 +99,67 @@ def _validate_fields(entry: Mapping[str, Any]) -> None:
                 raise ReplayContextError("access_context_invalid", key) from None
 
 
+def row_query_log_id(row: Mapping[str, Any]) -> str:
+    """Return the canonical stripped string query_log_id of a query-log row."""
+    raw = row.get("query_log_id")
+    if isinstance(raw, uuid.UUID):
+        return str(raw)
+    if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+        raise ReplayContextError("access_context_invalid", "query_log_id")
+    return raw
+
+
+def parse_replay_contexts(raw_text: str) -> dict[str, Any]:
+    """Parse a --replay-contexts JSON object, refusing duplicate keys at any level."""
+    nested_duplicates: list[str] = []
+    last_obj: dict[str, Any] | None = None
+    last_duplicates: list[str] = []
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal last_obj, last_duplicates
+        obj: dict[str, Any] = {}
+        dups: list[str] = []
+        for key, value in pairs:
+            if key in obj:
+                dups.append(key)
+            obj[key] = value
+        if dups:
+            nested_duplicates.extend(dups)
+        last_obj = obj
+        last_duplicates = dups
+        return obj
+
+    parsed = json.loads(raw_text, object_pairs_hook=_pairs_hook)
+    if not isinstance(parsed, dict):
+        raise ValueError("--replay-contexts must be a JSON object keyed by query_log_id")
+    if parsed is last_obj and last_duplicates:
+        dup_ids = list(dict.fromkeys(last_duplicates))
+        raise ReplayContextError(
+            "access_context_duplicate",
+            f"duplicate query_log_id key in replay contexts: {', '.join(dup_ids)}",
+            query_log_ids=dup_ids,
+        )
+    if nested_duplicates:
+        dup_keys = list(dict.fromkeys(nested_duplicates))
+        raise ReplayContextError(
+            "access_context_invalid",
+            f"duplicate JSON key in replay context entry: {', '.join(dup_keys)}",
+        )
+    return parsed
+
+
 def build_replay_context(
-    request: SearchRequest, context: SearchAccessContext, *, signing_key: bytes, query_text: str | None = None,
+    request: SearchRequest,
+    context: SearchAccessContext,
+    *,
+    query_log_id: str,
+    signing_key: bytes,
+    query_text: str | None = None,
 ) -> dict[str, Any]:
     """Sign the effective request while its resolved access context is available.
 
-    Pass the exact query_text destined for record_query if it retains outer whitespace.
+    Pass the exact query_text destined for record_query if it retains outer whitespace,
+    and the query_log_id returned by record_query for this row.
     SearchRequest already folded source_types and time_window into its filters.
     """
     if not isinstance(signing_key, bytes) or not signing_key:
@@ -116,6 +174,7 @@ def build_replay_context(
     if not isinstance(query_text, str) or query_text.strip() != request.query:
         raise ReplayContextError("access_context_mismatch", "query_text")
     entry = {
+        "query_log_id": query_log_id,
         "request_id": request.request_id, "tenant_id": context.tenant_id,
         "persona_id": context.persona_id, "workspace_id": context.workspace_id,
         "environment": context.environment, "as_of": context.as_of,
@@ -130,13 +189,25 @@ def build_replay_context(
 
 
 def recorded_context(
-    row: Mapping[str, Any], entry: Any, signing_key: bytes | None, *, top_k: int,
+    row: Mapping[str, Any],
+    entry: Any,
+    signing_key: bytes | None,
+    *,
+    top_k: int,
+    expected_query_log_id: str | None = None,
 ) -> tuple[SearchAccessContext, SearchRequest]:
     """Verify a signed context against the logged row before reconstructing the query."""
     if not isinstance(entry, Mapping):
         raise ReplayContextError("access_context_unavailable")
     _validate_fields(entry)
-    for key in _IDENTITY_FIELDS:
+    row_log_id = row_query_log_id(row)
+    if entry["query_log_id"] != row_log_id:
+        raise ReplayContextError("access_context_mismatch", "query_log_id")
+    if expected_query_log_id is not None and (
+        not isinstance(expected_query_log_id, str) or entry["query_log_id"] != expected_query_log_id
+    ):
+        raise ReplayContextError("access_context_mismatch", "query_log_id")
+    for key in ("request_id", "tenant_id", "persona_id", "workspace_id"):
         if entry[key] != row.get(key):
             raise ReplayContextError("access_context_mismatch", key)
     if not isinstance(signing_key, bytes) or not signing_key:
