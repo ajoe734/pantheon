@@ -288,7 +288,7 @@ jobs:
       - generated-files
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: pantheon
           POSTGRES_PASSWORD: pantheon
@@ -684,7 +684,7 @@ jobs:
     if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     services:
       postgres:
-        image: postgres:16-alpine
+        image: public.ecr.aws/docker/library/postgres:16-alpine
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: gov_approval_test
