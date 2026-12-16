@@ -3455,13 +3455,15 @@ class IntegratorGateTests(unittest.TestCase):
         restored = task_row(owner="Codex", reviewer="Claude", generation=3)
         events = [approval_event()]
         # Before restoration: reviewer drift keeps the formal gate closed.
-        runner = self._runner(open_pr())
-        result = auto_integrator.integrate_candidate(
-            self.candidate, self.settings, runner, execute=True,
-            gate=self._gate(tasks=[mismatched], events=events),
-        )
-        self.assertEqual(result.action, "blocked")
-        self.assertIn("approval_reviewer_mismatch", result.detail)
+        for _round in range(3):  # consecutive integration rounds stay blocked
+            runner = self._runner(open_pr())
+            result = auto_integrator.integrate_candidate(
+                self.candidate, self.settings, runner, execute=True,
+                gate=self._gate(tasks=[mismatched], events=events),
+            )
+            self.assertEqual(result.action, "blocked")
+            self.assertIn("approval_reviewer_mismatch", result.detail)
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner.commands))
         # After restoration the exact original approval merges...
         runner = self._runner(open_pr())
         result = auto_integrator.integrate_candidate(

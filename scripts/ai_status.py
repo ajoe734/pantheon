@@ -6637,6 +6637,65 @@ def _plan_approved_assignment_restoration(
         raise SystemExit(f"{task_id} cannot restore approved assignment: {exc}") from exc
 
 
+def _verify_approved_assignment_restoration_evidence(
+    task: Mapping[str, Any],
+    task_id: str,
+    events: list[dict[str, Any]],
+    restoration: "task_machine.ApprovedAssignmentRestoration",
+    config: dict[str, Any],
+) -> None:
+    """Bind the restoration to the same repository, PR contract and approval.
+
+    Reuses the handoff-time contract validators and the bridge's own result
+    validator against the *proved* original reviewer. A missing or empty bridge
+    actor never passes: when GitHub proof is required (or any proof is
+    recorded) it must match the approval audit event byte for byte.
+    """
+
+    def refuse(reason: str) -> None:
+        raise SystemExit(f"{task_id} cannot restore approved assignment: {reason}")
+
+    try:
+        repository_id = validate_task_repository_scope(config, dict(task))
+    except (ValueError, RuntimeError) as exc:
+        refuse(f"repository scope is invalid: {exc}")
+    slug = repository_slug(config, repository_id)
+    if not slug:
+        refuse("the task repository has no configured GitHub slug")
+    delivery = require_current_pr_delivery_binding(task, action="restore approved assignment")
+    head_branch = str(delivery.get("head_branch") or "").strip()
+    if not re.fullmatch(rf"task/{re.escape(task_id)}(-v[0-9]+)?", head_branch):
+        refuse(f"delivery head branch {head_branch!r} is not this task's branch")
+    manifest = delivery["evidence_manifest"]
+    try:
+        validate_review_manifest_contract_path(
+            task, config, repository_id=repository_id, review_file=str(manifest.get("path") or "")
+        )
+    except SystemExit as exc:
+        refuse(f"frozen evidence manifest is outside the task artifact contract ({exc})")
+
+    approval_events = [e for e in events if str(e.get("type") or "") == "review_approved"]
+    audit_bridge = approval_events[-1].get(GITHUB_REVIEW_BRIDGE_KEY) if approval_events else None
+    task_bridge = task.get(GITHUB_REVIEW_BRIDGE_KEY)
+    required = github_review_bridge_required(config)
+    if required or task_bridge not in (None, {}) or audit_bridge not in (None, {}):
+        if not isinstance(task_bridge, Mapping) or not isinstance(audit_bridge, Mapping):
+            refuse("GitHub review evidence is missing from the task row or the approval audit")
+        if dict(task_bridge) != dict(audit_bridge):
+            refuse("GitHub review evidence differs from the approval audit event")
+        bridge_module = _github_review_bridge_module()
+        try:
+            bridge_module.validate_result_evidence(
+                task_bridge,
+                repository=slug,
+                actor=restoration.original_reviewer,
+                decision="approve",
+                binding=task[APPROVAL_BINDING_KEY],
+            )
+        except bridge_module.GitHubReviewBridgeError as exc:
+            refuse(f"GitHub review evidence does not prove the approving reviewer: {exc}")
+
+
 def _validate_approved_assignment_restoration_scope(
     state: Mapping[str, Any], task: Mapping[str, Any], task_id: str
 ) -> None:
@@ -6645,6 +6704,10 @@ def _validate_approved_assignment_restoration_scope(
     def refuse(reason: str) -> None:
         raise SystemExit(f"{task_id} cannot restore approved assignment: {reason}")
 
+    if task.get(REVIEW_DECISION_INTENT_KEY) not in (None, {}, []):
+        refuse("a review decision intent is pending")
+    if has_terminal_fact(state, task_id) or load_archived_snapshot(task_id) is not None:
+        refuse("the task is terminal or archived")
     if task.get(REVIEW_REQUEUE_INTENT_KEY) not in (None, {}, []):
         refuse("a review requeue intent is pending")
     if task_has_active_worker_recovery(task):
@@ -6837,13 +6900,9 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
     if resume_error:
         raise SystemExit(f"{task_id} cannot resume integration: {resume_error}")
     if restoration is not None:
-        bridge = task.get(GITHUB_REVIEW_BRIDGE_KEY)
-        if isinstance(bridge, Mapping) and str(bridge.get("actor") or "").strip():
-            if str(bridge["actor"]).strip().casefold() != restoration.original_reviewer.casefold():
-                raise SystemExit(
-                    f"{task_id} cannot restore approved assignment: GitHub review actor "
-                    "differs from the approving reviewer"
-                )
+        _verify_approved_assignment_restoration_evidence(
+            task, task_id, audit_events or [], restoration, load_config()
+        )
         _validate_approved_assignment_restoration_scope(state, task, task_id)
 
     timestamp = iso_now()

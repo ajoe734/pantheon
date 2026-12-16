@@ -12,6 +12,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -450,6 +451,17 @@ class ApprovedAssignmentRestoration:
         }
 
 
+def _restoration_ts(value: object) -> "datetime | None":
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
 def plan_approved_assignment_restoration(
     task_id: object,
     events: object,
@@ -528,6 +540,10 @@ def plan_approved_assignment_restoration(
         if not original_owner or original_owner.casefold() == original_reviewer.casefold():
             problems.append("original owner/reviewer are not independent")
         cursor = (first.old_owner, first.old_reviewer, first.old_generation)
+        approval_dt = _restoration_ts(approval_ts)
+        first_dt = _restoration_ts(first.timestamp)
+        if approval_dt is None or first_dt is None or first_dt < approval_dt:
+            problems.append("first reassignment is not after the approval")
         last_ts = None
         for hop in hops:
             if (hop.old_owner, hop.old_reviewer, hop.old_generation) != cursor:
@@ -536,7 +552,7 @@ def plan_approved_assignment_restoration(
             if hop.task_id != tid:
                 problems.append("reassignment chain names another task")
                 break
-            if last_ts is not None and hop.timestamp <= last_ts:
+            if last_ts is not None and (_restoration_ts(hop.timestamp) is None or _restoration_ts(hop.timestamp) <= _restoration_ts(last_ts)):
                 problems.append("reassignment chain ordering is ambiguous")
                 break
             last_ts = hop.timestamp
@@ -571,12 +587,20 @@ def plan_approved_assignment_restoration(
         ):
             problems.append("pre-approval assignment differs from the pair left by the first hop")
 
+        # The finalize handoff is written by the approval itself, so it can be
+        # neither older than the approval nor newer than the first hop that
+        # superseded it; an earlier completed reopen handoff cannot stand in.
         original_handoff = any(
             isinstance(h, Mapping)
             and str(h.get("task_id") or "") == tid
             and str(h.get("to") or "").casefold() == original_owner.casefold()
             and str(h.get("from") or "").casefold() == approval_actor.casefold()
             and str(h.get("status") or "") == "done"
+            and _restoration_ts(h.get("created_at")) is not None
+            and _restoration_ts(approval_ts) is not None
+            and _restoration_ts(approval_ts)
+            <= _restoration_ts(h.get("created_at"))
+            <= _restoration_ts(first.timestamp)
             for h in (handoffs or ())
         )
         if not original_handoff:

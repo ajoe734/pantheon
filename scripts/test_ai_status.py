@@ -11333,268 +11333,6 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(task["status"], "blocked")
         self.assertEqual(task["waiting_for"], "Human/Ops")
 
-    # ------------------------------------------------------------------
-    # RC4 WP4.3: verified restoration of an approval whose owner/reviewer
-    # pair was replaced after approval (approval_reviewer_mismatch).
-    # ------------------------------------------------------------------
-
-    def _mismatched_approved_fixture(self, *, hops=1, status="review_approved"):
-        """Replay the historical state: approved by Claude, pair moved later."""
-        task = self.state["tasks"][0]
-        self._set_pr_delivery_binding(pr=8938, head_sha="a" * 40)
-        binding = {f: task[ai_status.DELIVERY_BINDING_KEY][f]
-                   for f in ("pr", "head_sha", "head_branch", "base")}
-        bridge = {**binding, "decision": "approve", "mode": "pull_request_review",
-                  "actor": "Claude", "github_review_id": 101,
-                  "review_proof_ref": f"refs/tags/pantheon-review/approve/{'a' * 40}"}
-        task.update({"status": status, "owner": "Codex", "reviewer": "Claude", "generation": 1,
-                     ai_status.APPROVAL_BINDING_KEY: dict(binding),
-                     ai_status.GITHUB_REVIEW_BRIDGE_KEY: bridge})
-        pairs = [("Codex", "Claude"), ("Claude2", "Copilot"), ("Codex", "Claude2")][: hops + 1]
-        events = [{"type": "assign", "task_id": "REG-002", "agent": "Human/Ops",
-                   "ts": "2026-04-06T13:00:00Z", "old_owner": "", "new_owner": "Codex",
-                   "old_reviewer": "", "new_reviewer": "Claude"},
-                  {"type": "review_approved", "task_id": "REG-002", "agent": "Claude",
-                   "ts": "2026-04-06T14:00:00Z", ai_status.APPROVAL_BINDING_KEY: dict(binding),
-                   ai_status.GITHUB_REVIEW_BRIDGE_KEY: dict(bridge)}]
-        for index in range(hops):
-            old, new = pairs[index], pairs[index + 1]
-            events.append(task_machine.build_assignment_activity_event(
-                task_id="REG-002", timestamp=f"2026-04-06T15:0{index}:00Z",
-                assignment=task_machine.AssignmentTransition(
-                    old[0], old[1], new[0], new[1], "Human/Ops", f"quota hop {index}"),
-                old_generation=index + 1, new_generation=index + 2))
-        task.update(owner=pairs[hops][0], reviewer=pairs[hops][1], generation=hops + 1)
-        task["waiting_for"] = "Human/Ops" if status == "blocked" else None
-        if status != "blocked":
-            task.pop("waiting_for")
-        self.state["handoffs"] = [
-            {"task_id": "REG-002", "from": "Claude", "to": "Codex", "status": "done",
-             "message": "approved", "created_at": "2026-04-06T14:00:00Z",
-             "resolved_at": "2026-04-06T15:00:01Z"},
-            {"task_id": "REG-002", "from": pairs[hops][1], "to": pairs[hops][0],
-             "status": "pending", "message": "finalize", "created_at": "2026-04-06T15:00:02Z"}]
-        self.state["blockers"] = ([{"task_id": "REG-002", "owner": pairs[hops][0],
-                                    "waiting_for": "Human/Ops", "message": "integrator mount",
-                                    "status": "open", "created_at": "2026-04-06T15:30:00Z"}]
-                                  if status == "blocked" else [])
-        if status == "blocked":
-            events.append({"type": "blocker", "task_id": "REG-002", "agent": pairs[hops][0],
-                           "ts": "2026-04-06T15:30:00Z", "message": "integrator mount"})
-        self._write_events(events)
-        self._write_runtime()
-        return task, events
-
-    def _write_runtime(self, **extra):
-        path = ai_status._resolve_runtime_source_leaf(ai_status.load_config(), "state_file")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"version": 2, "workers": {}, "queue": {"events": {}},
-                                    "supervisor": {}, **extra}), encoding="utf-8")
-
-    def _write_events(self, events):
-        ai_status.LOG_FILE.write_text(
-            "".join(json.dumps(e, sort_keys=True) + "\n" for e in events), encoding="utf-8")
-
-    def _restore(self, message="Restore approved pair from audited chain"):
-        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops",
-                                          ai_status.LOCAL_HUMAN_OPS_ENV: "1"}, clear=False):
-            ai_status.command_resume_integration(self.state, ["REG-002", message])
-
-    def _gate_reason(self, task):
-        import task_review_merge_gate as review_gate
-        contract = review_gate.contract_from_task_row(task)
-        events = [json.loads(line) for line in ai_status.LOG_FILE.read_text().splitlines()]
-        approval = review_gate.load_approval_record("REG-002", events=events)
-        pr = {"number": 8938, "headRefName": "task/REG-002", "headRefOid": "a" * 40,
-              "baseRefName": "dev", "isDraft": False, "state": "OPEN",
-              "commits": [{"oid": "a" * 40, "committedDate": "2026-04-06T13:30:00Z"}]}
-        return review_gate.evaluate_gate(
-            contract, approval, pr, now=datetime(2026, 4, 7, tzinfo=timezone.utc))
-
-    def test_restore_reproduces_mismatch_then_restores_original_pair_once(self) -> None:
-        task, events = self._mismatched_approved_fixture()
-        decision = self._gate_reason(task)
-        self.assertFalse(decision.allow_merge)
-        self.assertEqual(decision.reason, "approval_reviewer_mismatch")
-        original_log = ai_status.LOG_FILE.read_bytes()
-        frozen = {key: deepcopy(task[key]) for key in (
-            ai_status.DELIVERY_BINDING_KEY, ai_status.APPROVAL_BINDING_KEY,
-            ai_status.GITHUB_REVIEW_BRIDGE_KEY)}
-        old_handoff = deepcopy(self.state["handoffs"][0])
-        self._restore()
-        self.assertEqual((task["owner"], task["reviewer"], task["generation"]), ("Codex", "Claude", 3))
-        self.assertEqual(task["status"], "review_approved")
-        for key, value in frozen.items():
-            self.assertEqual(task[key], value)
-        # Original audit bytes are a strict prefix; exactly one canonical hop was appended.
-        log = ai_status.LOG_FILE.read_bytes()
-        self.assertTrue(log.startswith(original_log))
-        added = [json.loads(line) for line in log[len(original_log):].decode().splitlines()]
-        self.assertEqual([e["type"] for e in added], ["task_reassigned"])
-        validated = task_machine.validate_assignment_activity_event(added[0])
-        self.assertIsNotNone(validated)
-        self.assertEqual((validated.old_owner, validated.old_reviewer), ("Claude2", "Copilot"))
-        self.assertEqual(added[0]["approved_assignment_restoration"]["hop_event_ids"],
-                         [events[2]["event_id"]])
-        # Old completed handoff untouched; stale pending closed; one successor.
-        self.assertEqual(self.state["handoffs"][0], old_handoff)
-        pending = [h for h in self.state["handoffs"] if h["status"] != "done"]
-        self.assertEqual([(h["from"], h["to"]) for h in pending], [("Claude", "Codex")])
-        self.assertEqual(self.state["handoffs"][1]["status"], "done")
-        # The unchanged formal merge gate now accepts the exact original approval.
-        decision = self._gate_reason(task)
-        self.assertTrue(decision.allow_merge, decision.detail)
-        # Duplicate execution is refused without any further write.
-        before, before_log = deepcopy(self.state), ai_status.LOG_FILE.read_bytes()
-        with self.assertRaises(SystemExit):
-            self._restore()
-        self.assertEqual(self.state, before)
-        self.assertEqual(ai_status.LOG_FILE.read_bytes(), before_log)
-
-    def test_restore_walks_multi_hop_chain_and_blocked_rows(self) -> None:
-        for status in ("review_approved", "blocked"):
-            with self.subTest(status=status):
-                task, events = self._mismatched_approved_fixture(hops=2, status=status)
-                self._restore()
-                self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Claude"))
-                self.assertEqual(task["status"], "review_approved")
-                self.assertEqual(task["generation"], 4)
-                self.assertNotIn("waiting_for", task)
-                logged = [json.loads(l) for l in ai_status.LOG_FILE.read_text().splitlines()]
-                self.assertEqual(logged[-1]["type"],
-                                 "integration_resumed" if status == "blocked" else "task_reassigned")
-                self.assertEqual(sum(e["type"] == "task_reassigned" for e in logged), 3)
-                self.assertTrue(self._gate_reason(task).allow_merge)
-                self.state["tasks"][0].update(status="review")  # reset for next subtest
-                self.state["tasks"][0].pop(ai_status.APPROVAL_BINDING_KEY, None)
-
-    def test_restore_refuses_unprovable_cases_without_any_change(self) -> None:
-        def drop_assign(task, events):
-            self._write_events([e for e in events if e["type"] != "assign"])
-
-        def drop_handoff(task, events):
-            self.state["handoffs"][0]["status"] = "pending"
-
-        def gap(task, events):
-            forged = deepcopy(events[2])
-            forged["old_owner"] = "Intruder"
-            self._write_events([*events[:2], forged])
-
-        def writer_after_approval(task, events):
-            self._write_events([*events, {"type": "progress", "task_id": "REG-002",
-                                          "agent": "Claude2", "ts": "2026-04-06T16:00:00Z",
-                                          "message": "new owner edited"}])
-
-        def revoked(task, events):
-            self._write_events([*events, {"type": "note", "task_id": "REG-002",
-                                          "agent": "Claude", "ts": "2026-04-06T16:00:00Z",
-                                          "message": "do not merge this head"}])
-
-        def not_independent_approver(task, events):
-            events[1]["agent"] = "Someone"
-            self._write_events(events)
-
-        def legacy_hop(task, events):
-            legacy = {k: v for k, v in events[2].items() if k not in ("old_generation", "generation")}
-            legacy["agent"] = "Orchestrator"
-            self._write_events([*events[:2], legacy])
-
-        def other_pending(task, events):
-            self.state["handoffs"].append({"task_id": "REG-002", "from": "X", "to": "Y",
-                                           "status": "pending", "message": "m",
-                                           "created_at": "2026-04-06T16:00:00Z"})
-
-        def receipt(task, events):
-            task[ai_status.integration_receipt.RECEIPT_KEY] = {"x": 1}
-
-        def requeue(task, events):
-            task[ai_status.REVIEW_REQUEUE_INTENT_KEY] = {"x": 1}
-
-        def bridge_actor(task, events):
-            task[ai_status.GITHUB_REVIEW_BRIDGE_KEY]["actor"] = "Claude2"
-
-        def binding_head(task, events):
-            task[ai_status.APPROVAL_BINDING_KEY]["head_sha"] = "b" * 40
-
-        def active_new_writer(task, events):
-            self._write_runtime(workers={"run-1": {"status": "running", "task_id": "REG-002"}})
-
-        def generation_drift(task, events):
-            task["generation"] += 1
-
-        cases = [drop_assign, drop_handoff, gap, writer_after_approval, revoked,
-                 not_independent_approver, legacy_hop, other_pending, receipt, requeue,
-                 bridge_actor, binding_head, generation_drift, active_new_writer]
-        for case in cases:
-            with self.subTest(case=case.__name__):
-                task, events = self._mismatched_approved_fixture()
-                case(task, events)
-                before, before_log = deepcopy(self.state), ai_status.LOG_FILE.read_bytes()
-                with self.assertRaises(SystemExit) as raised:
-                    self._restore()
-                self.assertRegex(str(raised.exception), "cannot (restore|resume)")
-                self.assertEqual(self.state, before)
-                self.assertEqual(ai_status.LOG_FILE.read_bytes(), before_log)
-
-    def test_restore_lists_every_missing_item_and_checks_actor_and_cas(self) -> None:
-        task, events = self._mismatched_approved_fixture()
-        self._write_events([e for e in events if e["type"] != "assign"])
-        self.state["handoffs"][0]["status"] = "pending"
-        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
-            with self.assertRaises(SystemExit) as raised:
-                ai_status.command_resume_integration(self.state, ["REG-002", "m"])
-        message = str(raised.exception)
-        self.assertIn("assignment event preceding the approval", message)
-        self.assertIn("completed original finalize handoff", message)
-        task, events = self._mismatched_approved_fixture()
-        before = deepcopy(self.state)
-        for actor in ("Codex", "Claude2", "Orchestrator"):
-            with mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False):
-                with self.assertRaisesRegex(SystemExit, "Only local Human/Ops"):
-                    ai_status.command_resume_integration(self.state, ["REG-002", "m"])
-        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops",
-                                          "TASK_ASSIGN_EXPECTED_GENERATION": "9"}, clear=False):
-            with self.assertRaisesRegex(SystemExit, "compare-and-swap"):
-                ai_status.command_resume_integration(self.state, ["REG-002", "m"])
-        self.assertEqual(self.state, before)
-
-    def test_restore_does_not_widen_general_reassignment_or_matching_resume(self) -> None:
-        task, _events = self._mismatched_approved_fixture()
-        before = deepcopy(self.state)
-        with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
-            with self.assertRaisesRegex(SystemExit, "PR approval"):
-                ai_status.command_assign(self.state, ["REG-002", "Codex", "Claude"])
-        self.assertEqual(self.state, before)
-        # A review_approved row whose reviewer already matches is not eligible.
-        self._restore()
-        with self.assertRaisesRegex(SystemExit, "cannot resume_integration"):
-            self._restore()
-
-    def test_concurrent_restore_commits_once_under_the_task_state_lock(self) -> None:
-        import threading
-        task, _events = self._mismatched_approved_fixture()
-        results: list[str] = []
-
-        def attempt() -> None:
-            try:
-                with ai_status.canonical_task_state_lock(shared=False):
-                    with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
-                        ai_status.command_resume_integration(self.state, ["REG-002", "race"])
-                results.append("ok")
-            except SystemExit:
-                results.append("refused")
-
-        threads = [threading.Thread(target=attempt) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=20)
-        self.assertEqual(sorted(results), ["ok", "refused", "refused", "refused"])
-        logged = [json.loads(l) for l in ai_status.LOG_FILE.read_text().splitlines()]
-        self.assertEqual(sum(e["type"] == "task_reassigned" for e in logged), 2)
-        self.assertEqual(task["generation"], 3)
-        self.assertEqual(len([h for h in self.state["handoffs"] if h["status"] != "done"]), 1)
-
     def test_resume_integration_requires_local_human_ops(self) -> None:
         task = self.state["tasks"][0]
         task["status"] = "blocked"
@@ -20767,6 +20505,332 @@ class TestSentinelTimestampOverflow(unittest.TestCase):
         finally:
             self._test_temp_dir.cleanup()
 
+
+
+class ApprovedAssignmentRestorationTests(unittest.TestCase):
+    """RC4 WP4.3 through the authoritative TaskStore and the formal entrypoint.
+
+    State lives in an isolated journal, every transition runs through
+    ``ai_status.main`` (runtime admission, lease and task-state locks), and the
+    resulting row is read back from the journal, never from an in-memory dict.
+    """
+
+    PAIRS = [("Codex", "Claude"), ("Claude2", "Copilot"), ("Codex", "Claude2")]
+    _review_admission_binding = ReviewApprovedWorkflowTests.__dict__["_review_admission_binding"]
+    _set_pr_delivery_binding = ReviewApprovedWorkflowTests._set_pr_delivery_binding
+
+    def setUp(self) -> None:
+        ReviewApprovedWorkflowTests.setUp(self)
+        self.addCleanup(ReviewApprovedWorkflowTests.tearDown, self)
+        self._pristine_state = deepcopy(self.state)
+        self.journal = self._test_root.parent / (self._test_root.name + "-restore") / "events.jsonl"
+        self.addCleanup(shutil.rmtree, self.journal.parent, True)
+        env = mock.patch.dict(os.environ, {
+            "AI_NAME": "Human/Ops", "ORCH_RUN_ID": "", ai_status.LOCAL_HUMAN_OPS_ENV: "1",
+            "PANTHEON_WORKTREE_ROOT": "", "ORCH_WORKSPACE_PATH": "",
+            ai_status.TASK_STATE_STORE_MODE_ENV: "authoritative",
+            ai_status.TASK_STATE_EVENT_LOG_ENV: str(self.journal),
+            common.CANONICAL_TASK_STATE_IDENTITY_ENV: _canonical_state_identity_json(
+                self._test_root, self.journal),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        for patcher in (
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "refresh_derived_status_views_if_current"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # -- fixture ------------------------------------------------------
+    def _write_runtime(self, **extra):
+        path = ai_status._resolve_runtime_source_leaf(ai_status.load_config(), "state_file")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": 2, "workers": {}, "queue": {"events": {}},
+                                    "supervisor": {}, **extra}), encoding="utf-8")
+
+    def _write_events(self, events):
+        ai_status.LOG_FILE.write_text(
+            "".join(json.dumps(e, sort_keys=True) + "\n" for e in events), encoding="utf-8")
+
+    def _seed(self):
+        self.journal.unlink(missing_ok=True)
+        self.journal.with_name(self.journal.name + task_state_store.HEAD_SUFFIX).unlink(missing_ok=True)
+        task_state_store.append_state_commit(self.journal, self.state, source="restore-fixture")
+
+    def _store(self):
+        return task_state_store.load_snapshot(self.journal)["state"]
+
+    def _build(self, *, hops=1, status="review_approved"):
+        self.state = deepcopy(self._pristine_state)  # no leakage between subtests
+        task = self.state["tasks"][0]
+        self._set_pr_delivery_binding(pr=8938, head_sha="a" * 40)
+        binding = {f: task[ai_status.DELIVERY_BINDING_KEY][f]
+                   for f in ("pr", "head_sha", "head_branch", "base")}
+        bridge = {**binding, "repository": "ajoe734/pantheon", "decision": "approve",
+                  "mode": "pull_request_review", "actor": "Claude", "github_review_id": 101,
+                  "review_proof_ref": f"refs/tags/pantheon-review/approve/{'a' * 40}"}
+        task.update({"status": status, ai_status.APPROVAL_BINDING_KEY: dict(binding),
+                     ai_status.GITHUB_REVIEW_BRIDGE_KEY: bridge})
+        events = [{"type": "assign", "task_id": "REG-002", "agent": "Human/Ops",
+                   "ts": "2026-04-06T13:00:00Z", "old_owner": "", "new_owner": "Codex",
+                   "old_reviewer": "", "new_reviewer": "Claude"},
+                  {"type": "review_approved", "task_id": "REG-002", "agent": "Claude",
+                   "ts": "2026-04-06T14:00:00Z", ai_status.APPROVAL_BINDING_KEY: dict(binding),
+                   ai_status.GITHUB_REVIEW_BRIDGE_KEY: dict(bridge)}]
+        for index in range(hops):
+            old, new = self.PAIRS[index], self.PAIRS[index + 1]
+            events.append(task_machine.build_assignment_activity_event(
+                task_id="REG-002", timestamp=f"2026-04-06T15:0{index}:00Z",
+                assignment=task_machine.AssignmentTransition(
+                    old[0], old[1], new[0], new[1], "Human/Ops", f"quota hop {index}"),
+                old_generation=index + 1, new_generation=index + 2))
+        owner, reviewer = self.PAIRS[hops]
+        task.update(owner=owner, reviewer=reviewer, generation=hops + 1)
+        task.pop("waiting_for", None)
+        self.state["handoffs"] = [
+            {"task_id": "REG-002", "from": "Claude", "to": "Codex", "status": "done",
+             "message": "approved", "created_at": "2026-04-06T14:00:00Z",
+             "resolved_at": "2026-04-06T15:00:01Z"},
+            {"task_id": "REG-002", "from": reviewer, "to": owner,
+             "status": "pending", "message": "finalize", "created_at": "2026-04-06T15:00:02Z"}]
+        self.state["blockers"] = []
+        if status == "blocked":
+            task["waiting_for"] = "Human/Ops"
+            self.state["blockers"] = [{"task_id": "REG-002", "owner": owner,
+                                       "waiting_for": "Human/Ops", "message": "integrator mount",
+                                       "status": "open", "created_at": "2026-04-06T15:30:00Z"}]
+            events.append({"type": "blocker", "task_id": "REG-002", "agent": owner,
+                           "ts": "2026-04-06T15:30:00Z", "message": "integrator mount"})
+        self._write_events(events)
+        self._write_runtime()
+        self._seed()
+        return events
+
+    def _run(self, message="Restore approved pair from audited chain"):
+        return ai_status.main(["ai_status.py", "resume_integration", "REG-002", message])
+
+    def _task(self):
+        return self._store()["tasks"][0]
+
+    def _gate(self, task):
+        import task_review_merge_gate as review_gate
+        contract = review_gate.contract_from_task_row(task)
+        events = [json.loads(line) for line in ai_status.LOG_FILE.read_text().splitlines()]
+        approval = review_gate.load_approval_record("REG-002", events=events)
+        pr = {"number": 8938, "headRefName": "task/REG-002", "headRefOid": "a" * 40,
+              "baseRefName": "dev", "isDraft": False, "state": "OPEN",
+              "commits": [{"oid": "a" * 40, "committedDate": "2026-04-06T13:30:00Z"}]}
+        return review_gate.evaluate_gate(
+            contract, approval, pr, now=datetime(2026, 4, 7, tzinfo=timezone.utc))
+
+    def _snapshot(self):
+        return (self.journal.read_bytes(), ai_status.LOG_FILE.read_bytes())
+
+    # -- tests --------------------------------------------------------
+    def test_restore_reproduces_mismatch_then_restores_original_pair_once(self) -> None:
+        events = self._build()
+        for _round in range(3):  # consecutive rounds keep failing before the restore
+            decision = self._gate(self._task())
+            self.assertFalse(decision.allow_merge)
+            self.assertEqual(decision.reason, "approval_reviewer_mismatch")
+        original_log = ai_status.LOG_FILE.read_bytes()
+        before = self._store()
+        frozen = {key: deepcopy(before["tasks"][0][key]) for key in (
+            ai_status.DELIVERY_BINDING_KEY, ai_status.APPROVAL_BINDING_KEY,
+            ai_status.GITHUB_REVIEW_BRIDGE_KEY)}
+        old_handoff = deepcopy(before["handoffs"][0])
+        self.assertEqual(self._run(), 0)
+        after = self._store()
+        task = after["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"], task["generation"]), ("Codex", "Claude", 3))
+        self.assertEqual(task["status"], "review_approved")
+        for key, value in frozen.items():
+            self.assertEqual(task[key], value)
+        log = ai_status.LOG_FILE.read_bytes()
+        self.assertTrue(log.startswith(original_log))
+        added = [json.loads(line) for line in log[len(original_log):].decode().splitlines()]
+        self.assertEqual([e["type"] for e in added], ["task_reassigned"])
+        validated = task_machine.validate_assignment_activity_event(added[0])
+        self.assertIsNotNone(validated)
+        self.assertEqual((validated.old_owner, validated.old_reviewer), ("Claude2", "Copilot"))
+        self.assertEqual(added[0]["approved_assignment_restoration"]["hop_event_ids"],
+                         [events[2]["event_id"]])
+        self.assertEqual(after["handoffs"][0], old_handoff)
+        pending = [h for h in after["handoffs"] if h["status"] != "done"]
+        self.assertEqual([(h["from"], h["to"]) for h in pending], [("Claude", "Codex")])
+        self.assertEqual(after["handoffs"][1]["status"], "done")
+        for _round in range(3):  # and the unchanged gate now accepts it consistently
+            decision = self._gate(task)
+            self.assertTrue(decision.allow_merge, decision.detail)
+        frozen_state = self._snapshot()
+        with self.assertRaises(SystemExit):
+            self._run()
+        self.assertEqual(self._snapshot(), frozen_state)
+
+    def test_restore_walks_multi_hop_chain_and_blocked_rows(self) -> None:
+        for status in ("review_approved", "blocked"):
+            with self.subTest(status=status):
+                self._build(hops=2, status=status)
+                self.assertEqual(self._run(), 0)
+                task = self._task()
+                self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Claude"))
+                self.assertEqual((task["status"], task["generation"]), ("review_approved", 4))
+                self.assertNotIn("waiting_for", task)
+                logged = [json.loads(l) for l in ai_status.LOG_FILE.read_text().splitlines()]
+                self.assertEqual(logged[-1]["type"],
+                                 "integration_resumed" if status == "blocked" else "task_reassigned")
+                self.assertEqual(sum(e["type"] == "task_reassigned" for e in logged), 3)
+                self.assertTrue(self._gate(task).allow_merge)
+
+    def test_restore_refuses_unprovable_cases_without_any_change(self) -> None:
+        def mutate(fn):
+            def apply(events):
+                fn(self.state["tasks"][0], events)
+                self._seed()
+            return apply
+
+        def drop_assign(t, e): self._write_events([x for x in e if x["type"] != "assign"])
+        def drop_handoff(t, e): self.state["handoffs"][0]["status"] = "pending"
+        def predated_handoff(t, e): self.state["handoffs"][0]["created_at"] = "2026-04-06T13:30:00Z"
+        def gap(t, e):
+            forged = deepcopy(e[2]); forged["old_owner"] = "Intruder"
+            self._write_events([*e[:2], forged])
+        def writer(t, e): self._write_events([*e, {"type": "progress", "task_id": "REG-002",
+            "agent": "Claude2", "ts": "2026-04-06T16:00:00Z", "message": "new owner edited"}])
+        def revoked(t, e): self._write_events([*e, {"type": "note", "task_id": "REG-002",
+            "agent": "Claude", "ts": "2026-04-06T16:00:00Z", "message": "do not merge this head"}])
+        def other_approver(t, e):
+            e[1]["agent"] = "Someone"; self._write_events(e)
+        def legacy(t, e):
+            hop = {k: v for k, v in e[2].items() if k not in ("old_generation", "generation")}
+            hop["agent"] = "Orchestrator"; self._write_events([*e[:2], hop])
+        def other_pending(t, e): self.state["handoffs"].append({"task_id": "REG-002", "from": "X",
+            "to": "Y", "status": "pending", "message": "m", "created_at": "2026-04-06T16:00:00Z"})
+        def receipt(t, e): t[ai_status.integration_receipt.RECEIPT_KEY] = {"x": 1}
+        def requeue(t, e): t[ai_status.REVIEW_REQUEUE_INTENT_KEY] = {"x": 1}
+        def bridge_actor(t, e): t[ai_status.GITHUB_REVIEW_BRIDGE_KEY]["actor"] = "Claude2"
+        def bridge_actor_empty(t, e):
+            t[ai_status.GITHUB_REVIEW_BRIDGE_KEY].pop("actor")
+            e[1][ai_status.GITHUB_REVIEW_BRIDGE_KEY].pop("actor"); self._write_events(e)
+        def bridge_missing(t, e): t.pop(ai_status.GITHUB_REVIEW_BRIDGE_KEY)
+        def bridge_repository(t, e):
+            t[ai_status.GITHUB_REVIEW_BRIDGE_KEY]["repository"] = "other/repo"
+            e[1][ai_status.GITHUB_REVIEW_BRIDGE_KEY]["repository"] = "other/repo"; self._write_events(e)
+        def bridge_vs_audit(t, e): t[ai_status.GITHUB_REVIEW_BRIDGE_KEY]["github_review_id"] = 7
+        def binding_head(t, e): t[ai_status.APPROVAL_BINDING_KEY]["head_sha"] = "b" * 40
+        def foreign_branch(t, e):
+            for key in (ai_status.DELIVERY_BINDING_KEY, ai_status.APPROVAL_BINDING_KEY,
+                        ai_status.GITHUB_REVIEW_BRIDGE_KEY):
+                t[key]["head_branch"] = "task/OTHER-1"
+        def no_base_sha(t, e): t[ai_status.DELIVERY_BINDING_KEY].pop("base_sha")
+        def other_method(t, e): t[ai_status.DELIVERY_BINDING_KEY]["required_merge_method"] = "SQUASH"
+        def manifest_outside(t, e):
+            t[ai_status.DELIVERY_BINDING_KEY]["evidence_manifest"]["path"] = "elsewhere/evidence.json"
+            t["review_file"] = "elsewhere/evidence.json"
+        def intent(t, e): t[ai_status.REVIEW_DECISION_INTENT_KEY] = {"nonce": "x"}
+        def terminal(t, e): self.state[ai_status.TERMINAL_FACTS_KEY] = {"REG-002": {
+            "status": "done", "generation": 1, "terminal_outcome": "completed",
+            "recorded_at": "2026-04-07T00:00:00Z"}}
+        def generation_drift(t, e): t["generation"] += 1
+        def active_writer(t, e):
+            self._write_runtime(workers={"run-1": {"status": "running", "task_id": "REG-002"}})
+
+        cases = [drop_assign, drop_handoff, predated_handoff, gap, writer, revoked, other_approver,
+                 legacy, other_pending, receipt, requeue, bridge_actor, bridge_actor_empty,
+                 bridge_missing, bridge_repository, bridge_vs_audit, binding_head, foreign_branch,
+                 no_base_sha, other_method, manifest_outside, intent, terminal, generation_drift,
+                 active_writer]
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                events = self._build()
+                mutate(case)(events)
+                before = self._snapshot()
+                with self.assertRaises((SystemExit, RuntimeError)):
+                    self._run()
+                self.assertEqual(self._snapshot(), before)
+
+    def test_restore_scope_itself_refuses_a_pending_review_decision_intent(self) -> None:
+        self._build()
+        task = self._task()
+        task[ai_status.REVIEW_DECISION_INTENT_KEY] = {"nonce": "pending"}
+        with self.assertRaisesRegex(SystemExit, "review decision intent is pending"):
+            ai_status._validate_approved_assignment_restoration_scope(
+                self._store(), task, "REG-002")
+
+    def test_restore_refuses_archived_task_without_any_change(self) -> None:
+        self._build()
+        before = self._snapshot()
+        with mock.patch.object(ai_status, "load_archived_snapshot", return_value={"task": {}}):
+            with self.assertRaisesRegex(SystemExit, "terminal or archived"):
+                self._run()
+        self.assertEqual(self._snapshot(), before)
+
+    def test_restore_lists_every_missing_item_and_checks_actor_and_cas(self) -> None:
+        events = self._build()
+        self._write_events([e for e in events if e["type"] != "assign"])
+        self.state["handoffs"][0]["status"] = "pending"
+        self._seed()
+        with self.assertRaises(SystemExit) as raised:
+            self._run()
+        message = str(raised.exception)
+        self.assertIn("assignment event preceding the approval", message)
+        self.assertIn("completed original finalize handoff", message)
+        self._build()
+        before = self._snapshot()
+        for actor in ("Codex", "Claude2", "Orchestrator"):
+            with mock.patch.dict(os.environ, {"AI_NAME": actor, ai_status.LOCAL_HUMAN_OPS_ENV: ""},
+                                 clear=False):
+                with self.assertRaises((SystemExit, RuntimeError)):
+                    self._run()
+        with mock.patch.dict(os.environ, {"TASK_ASSIGN_EXPECTED_GENERATION": "9"}, clear=False):
+            with self.assertRaisesRegex(SystemExit, "compare-and-swap"):
+                self._run()
+        self.assertEqual(self._snapshot(), before)
+
+    def test_restore_does_not_widen_general_reassignment_or_matching_resume(self) -> None:
+        self._build()
+        before = self._snapshot()
+        with self.assertRaisesRegex(SystemExit, "PR approval"):
+            ai_status.main(["ai_status.py", "assign", "REG-002", "Codex", "Claude"])
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(self._run(), 0)
+        with self.assertRaisesRegex(SystemExit, "cannot resume_integration"):
+            self._run()
+
+    def test_concurrent_restore_commits_once_against_a_locked_task_store(self) -> None:
+        import threading
+        self._build()
+        before = self._snapshot()
+        results: list[str] = []
+        guard = threading.Lock()
+
+        def attempt() -> None:
+            try:
+                self._run("race")
+                outcome = "ok"
+            except (SystemExit, RuntimeError):
+                outcome = "refused"
+            with guard:
+                results.append(outcome)
+
+        threads = [threading.Thread(target=attempt) for _ in range(4)]
+        with ai_status.canonical_task_state_lock(shared=False):
+            for thread in threads:
+                thread.start()
+            time.sleep(0.5)
+            # Every racer is parked behind the held TaskStore lock.
+            self.assertEqual(results, [])
+            self.assertEqual(self._snapshot(), before)
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(sorted(results), ["ok", "refused", "refused", "refused"])
+        task = self._task()
+        self.assertEqual((task["owner"], task["reviewer"], task["generation"]), ("Codex", "Claude", 3))
+        logged = [json.loads(l) for l in ai_status.LOG_FILE.read_text().splitlines()]
+        self.assertEqual(sum(e["type"] == "task_reassigned" for e in logged), 2)
+        self.assertEqual(len([h for h in self._store()["handoffs"] if h["status"] != "done"]), 1)
 
 if __name__ == "__main__":
     unittest.main()

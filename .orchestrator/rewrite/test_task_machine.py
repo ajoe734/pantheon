@@ -459,7 +459,8 @@ class ApprovedAssignmentRestorationPlanTests(unittest.TestCase):
 
     def _plan(self, events, **kw):
         args = dict(current_owner="E", current_reviewer="F", current_generation=3,
-                    handoffs=[{"task_id": "T-1", "from": "B", "to": "A", "status": "done"}])
+                    handoffs=[{"task_id": "T-1", "from": "B", "to": "A", "status": "done",
+                               "created_at": "2026-01-01T01:00:00Z"}])
         args.update(kw)
         return task_machine.plan_approved_assignment_restoration("T-1", events, **args)
 
@@ -495,3 +496,26 @@ class ApprovedAssignmentRestorationPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(TransitionError, "assignment event preceding the approval") as raised:
             self._plan(events[1:], handoffs=[])
         self.assertIn("completed original finalize handoff", str(raised.exception))
+
+    def test_plan_rejects_spoofed_or_out_of_order_finalize_handoff(self) -> None:
+        events = self._events()
+        # A completed handoff that predates the approval (e.g. a reopen) is not
+        # the approval's finalize handoff.
+        old = [{"task_id": "T-1", "from": "B", "to": "A", "status": "done",
+                "created_at": "2026-01-01T00:30:00Z"}]
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=old)
+        # Created after the first hop that superseded it: also refused.
+        late = [{"task_id": "T-1", "from": "B", "to": "A", "status": "done",
+                 "created_at": "2026-01-01T02:30:00Z"}]
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=late)
+        missing_ts = [{"task_id": "T-1", "from": "B", "to": "A", "status": "done"}]
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=missing_ts)
+
+    def test_plan_rejects_first_hop_before_the_approval(self) -> None:
+        events = self._events()
+        events[2] = self._hop(("A", "B"), ("C", "D"), 1, "2026-01-01T00:30:00Z")
+        with self.assertRaisesRegex(TransitionError, "first reassignment is not after the approval"):
+            self._plan(events)
