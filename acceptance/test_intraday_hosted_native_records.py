@@ -4819,3 +4819,124 @@ def test_round18_check_live_binding_pcb_and_replacement_conflicts_cli(tmp_path):
         {**LIVE_OBS, "binding_id": "bind-1", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
         want_code=0,
     )
+
+
+# ------------------------------------------------------------------ Review Round 19 CLI Regressions
+def test_round19_decision_out_pcb_chain_identity_and_conflicts_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    def _edit_chain_file(root, chain_name, filename, fn):
+        path = root / "chains" / chain_name / filename
+        value = json.loads(path.read_text())
+        fn(value)
+        write(path, value)
+
+    def _run_with_obs(src_dir, tag, obs, *, want_code, want_live_reason=None, expected_chains=("c1", "c2")):
+        case_dir = tmp_path / f"r19_{tag}"
+        shutil.copytree(src_dir, case_dir)
+        edit(case_dir / "live_intraday.json", observation=obs)
+        code, rep = _run_cli(case_dir)
+        assert code == want_code, (tag, rep)
+        assert rep["checks"]["sessions"]["status"] == "passed", (tag, rep["checks"]["sessions"])
+        assert rep["checks"]["sessions"]["session_count"] >= 20, (tag, rep["checks"]["sessions"])
+        for cname in expected_chains:
+            assert rep["checks"][f"chain:{cname}"]["status"] == "passed", (tag, cname, rep["checks"].get(f"chain:{cname}"))
+        if want_code == 0:
+            assert rep["verdict"] == "passed", (tag, rep)
+            assert rep["checks"]["live_intraday"]["status"] == "passed", (tag, rep["checks"]["live_intraday"])
+        else:
+            assert rep["verdict"] == "unproven", (tag, rep)
+            assert rep["checks"]["live_intraday"]["reason"] == want_live_reason, (tag, rep["checks"]["live_intraday"])
+        return rep
+
+    # 1. Codex Case 1: full c1 replacement (bind-1 -> bind-2/pcb-A/persona-A),
+    # c2 on bind-2/pcb-B/persona-A with ONLY c2/decision.json metadata.persona_capital_binding_id removed.
+    case1_dir = tmp_path / "r19_case1_base"
+    build(case1_dir)
+    _drop_base_sessions(case1_dir, days=("2026-10-13",))
+    rebind_native_lifecycle(case1_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(case1_dir, "c2", binding_id="bind-2", pcb_id="pcb-B", persona_id="persona-A")
+    _edit_chain_file(case1_dir, "c2", "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id"))
+    for tag, obs in (
+        ("c1_full_c2_decout_pcb_b_obs_a", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"}),
+        ("c1_full_c2_decout_pcb_b_obs_b", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-B", "persona_id": "persona-A"}),
+        ("c1_full_c2_decout_pcb_b_obs_min", {**LIVE_OBS, "binding_id": "bind-2"}),
+    ):
+        rep = _run_with_obs(case1_dir, tag, obs, want_code=1, want_live_reason="live_observation_not_traceable")
+        assert rep["checks"]["chain:c2"]["persona_capital_binding_id"] == "pcb-B", (tag, rep["checks"]["chain:c2"])
+
+    # 2. Codex Case 2: c1 PCB-only + replacement (bind-1 -> bind-2/pcb-A/persona-A), c2 on bind-2/persona-A.
+    obs_bind2_a = {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"}
+    case2_pcb_b_dir = tmp_path / "r19_case2_pcb_b_all"
+    build(case2_pcb_b_dir)
+    _drop_base_sessions(case2_pcb_b_dir, days=("2026-10-13",))
+    make_pcb_only(case2_pcb_b_dir)
+    rebind_native_lifecycle(case2_pcb_b_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(case2_pcb_b_dir, "c2", binding_id="bind-2", pcb_id="pcb-B", persona_id="persona-A")
+    _run_with_obs(case2_pcb_b_dir, "c1_pcbonly_c2_all_pcb_b", obs_bind2_a, want_code=1, want_live_reason="live_observation_not_traceable")
+
+    case2_pcb_b_decout_dir = tmp_path / "r19_case2_pcb_b_decout_only"
+    shutil.copytree(case2_pcb_b_dir, case2_pcb_b_decout_dir)
+    _edit_chain_file(case2_pcb_b_decout_dir, "c2", "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id"))
+    rep = _run_with_obs(case2_pcb_b_decout_dir, "c1_pcbonly_c2_decout_pcb_b", obs_bind2_a, want_code=1, want_live_reason="live_observation_not_traceable")
+    assert rep["checks"]["chain:c2"]["persona_capital_binding_id"] == "pcb-B", rep["checks"]["chain:c2"]
+
+    case2_pcb_a_dir = tmp_path / "r19_case2_pcb_a_all"
+    build(case2_pcb_a_dir)
+    _drop_base_sessions(case2_pcb_a_dir, days=("2026-10-13",))
+    make_pcb_only(case2_pcb_a_dir)
+    rebind_native_lifecycle(case2_pcb_a_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(case2_pcb_a_dir, "c2", binding_id="bind-2", pcb_id="pcb-A", persona_id="persona-A")
+    _run_with_obs(case2_pcb_a_dir, "c1_pcbonly_c2_all_pcb_a", obs_bind2_a, want_code=0)
+
+    case2_pcb_a_decout_dir = tmp_path / "r19_case2_pcb_a_decout_only"
+    shutil.copytree(case2_pcb_a_dir, case2_pcb_a_decout_dir)
+    _edit_chain_file(case2_pcb_a_decout_dir, "c2", "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id"))
+    rep = _run_with_obs(case2_pcb_a_decout_dir, "c1_pcbonly_c2_decout_pcb_a", obs_bind2_a, want_code=0)
+    assert rep["checks"]["chain:c2"]["persona_capital_binding_id"] == "pcb-A", rep["checks"]["chain:c2"]
+    _run_with_obs(
+        case2_pcb_a_decout_dir, "c1_pcbonly_c2_decout_pcb_a_wrong_symbol",
+        {**obs_bind2_a, "symbol": "2317"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+
+    # 3. Replacement per-layer PCB requirement stays enforced even when decision_out and release_binding carry pcb-A.
+    rep_req_dir = tmp_path / "r19_replacement_missing_decision_pcb"
+    build(rep_req_dir)
+    _drop_base_sessions(rep_req_dir, days=("2026-10-13",))
+    rebind_native_lifecycle(rep_req_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _edit_chain_file(rep_req_dir, "c1", "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id"))
+    code, rep = _run_cli(rep_req_dir)
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["chain:c1"]["status"] == "unproven", rep["checks"]["chain:c1"]
+    assert rep["checks"]["chain:c1"]["reason"] == "missing_native_fields", rep["checks"]["chain:c1"]
+    assert "c1/decision.json:metadata.persona_capital_binding_id" in rep["missing"], rep["missing"]
+
+    # 4. Intra-chain same_identity checks downstream records against decision_out PCB when decision omits PCB.
+    grade_bad_dir = tmp_path / "r19_same_identity_grade_conflict"
+    shutil.copytree(case2_pcb_a_decout_dir, grade_bad_dir)
+    _edit_chain_file(grade_bad_dir, "c2", "grade.json", lambda v: v.update(persona_capital_binding_id="pcb-C"))
+    edit(grade_bad_dir / "live_intraday.json", observation=obs_bind2_a)
+    code, rep = _run_cli(grade_bad_dir)
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["chain:c2"]["status"] == "unproven", rep["checks"]["chain:c2"]
+    assert rep["checks"]["chain:c2"]["reason"] == "identity_conflict", rep["checks"]["chain:c2"]
+
+    grade_ok_dir = tmp_path / "r19_same_identity_grade_match"
+    shutil.copytree(case2_pcb_a_decout_dir, grade_ok_dir)
+    _edit_chain_file(grade_ok_dir, "c2", "grade.json", lambda v: v.update(persona_capital_binding_id="pcb-A"))
+    _run_with_obs(grade_ok_dir, "c2_grade_matches_decout_pcb", obs_bind2_a, want_code=0)
+
+    # 5. Same-original-binding conflict when c2/decision.json omits PCB while decision_out carries pcb-B.
+    orig_dir = tmp_path / "r19_orig_bind1_decout_pcb_b"
+    build(orig_dir)
+    _drop_base_sessions(orig_dir, days=("2026-10-13",))
+    _add_native_pcb_only_chain(orig_dir, "c2", binding_id="bind-1", pcb_id="pcb-B", persona_id="persona-A")
+    _edit_chain_file(orig_dir, "c2", "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id"))
+    rep = _run_with_obs(
+        orig_dir, "orig_bind1_c2_decout_pcb_b",
+        {**LIVE_OBS, "binding_id": "bind-1", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+    assert rep["checks"]["chain:c2"]["persona_capital_binding_id"] == "pcb-B", rep["checks"]["chain:c2"]

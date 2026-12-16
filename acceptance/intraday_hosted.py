@@ -2186,16 +2186,23 @@ def check_chain(chain, store, now):
         need(embedded.get("status") == STATUS_PENDING and embedded.get("settlement_mode") == SETTLEMENT_MODE
              and "fill" in embedded and embedded["fill"] is None, "embedded_pending_state")
         need(embedded.get("plan") == plan, "embedded_pending_plan")
+    origin_persona_id = ids("persona_id", decision, pending["decision_out"], settled["decision_out"])
+    origin_pcb = ids("persona_capital_binding_id", decision, pending["decision_out"], settled["decision_out"])
     for record in (pending, settled, graded, settled["fill"]):
-        same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
-                      pending["binding_id"])
+        same_identity(record, tenant, origin_persona_id, origin_pcb, pending["binding_id"])
     need(settled["fill"].get("decision_id") in (None, did), "decision_id_mismatch")
     need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
     check_release_binding(settled, pending["binding_id"], tenant, decision, pending, chain, plan, graded_at)
     release_obj = settled.get("release_binding")
     release_binding_id = release_obj["binding_id"] if isinstance(release_obj, dict) else None
     chain_persona_id = ids(
-        "persona_id", decision, pending["decision_out"], pending, settled, graded, settled["fill"],
+        "persona_id", decision, pending["decision_out"], settled["decision_out"],
+        pending, settled, graded, settled["fill"],
+        *([release_obj] if isinstance(release_obj, dict) else ()),
+    )
+    chain_pcb = ids(
+        "persona_capital_binding_id", decision, pending["decision_out"], settled["decision_out"],
+        pending, settled, graded, settled["fill"],
         *([release_obj] if isinstance(release_obj, dict) else ()),
     )
     need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
@@ -2265,7 +2272,7 @@ def check_chain(chain, store, now):
     need(graded_at <= now, "future_time")
     return {"decision_id": did, "tenant_id": tenant, "persona": persona, "binding_id": pending["binding_id"],
             "replacement_binding_id": release_binding_id,
-            "persona_id": chain_persona_id, "persona_capital_binding_id": ids("persona_capital_binding_id", decision),
+            "persona_id": chain_persona_id, "persona_capital_binding_id": chain_pcb,
             "symbol": symbol, "decision_day": d_day, "target_day": t_day, "fill_price": fill["price"],
             "price_observed_at": fill["price_observed_at"], "graded_at": graded["graded_at"]}
 
