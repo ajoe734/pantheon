@@ -221,13 +221,14 @@ def test_unsigned_edited_or_misbound_context_is_refused_before_any_read():
 
 
 def test_cli_checks_contexts_before_opening_the_evidence_file(tmp_path, monkeypatch, capsys):
-    rows = [_row(0)]
+    rows = [_row(i) for i in range(150)]
     store = tmp_path / "bad.jsonl"
     store.write_text("not json\n", encoding="utf-8")
     contexts = tmp_path / "contexts.json"
     contexts.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (
-        rows, {"q0": {"evi-long"}}, {"queries_scanned": 1, "queries_truncated": False, "duplicate_source_event_ids": []}))
+        rows, {r["query_log_id"]: {"evi-long"} for r in rows},
+        {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}))
     assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
                         "--replay-contexts", str(contexts), "--evidence-store", str(store)]) == 2
     report = json.loads(capsys.readouterr().out)
