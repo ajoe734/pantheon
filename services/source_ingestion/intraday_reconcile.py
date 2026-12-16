@@ -520,6 +520,7 @@ class OfficialDaily:
             if not dates:
                 raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {base}")
             digests: dict[str, Any] = {}
+            session_manifest = None
             if session is None:
                 names = sorted(store.list_symbols())
             else:
@@ -528,8 +529,8 @@ class OfficialDaily:
                 # would reject duplicate forms before reconciliation can compare them.
                 names = sorted({form for sym in session.symbols for form in symbol_forms(sym)})
                 if dates:
-                    manifest = store._manifest(session.day)
-                    digests[session.day] = manifest.get("content_digest")
+                    session_manifest = store._manifest(session.day)
+                    digests[session.day] = session_manifest.get("content_digest")
             rows: list[OfficialRow] = []
             skipped = 0
             for i in range(0, len(names), MAX_SYMBOLS):
@@ -555,7 +556,7 @@ class OfficialDaily:
                                 _venue_market(bar["symbol"])))
             # A concurrent publish can replace the partition between symbol batches.
             # Never attach another generation's day digest to these rows.
-            if session is not None and dates and store._manifest(session.day) != manifest:
+            if session and session_manifest is not None and store._manifest(session.day) != session_manifest:
                 raise ReconcileError(f"daily bars changed during reconciliation for {session.day}")
         except DailyBarsError as exc:
             raise ReconcileError(f"daily bars read refused: {exc}") from exc
