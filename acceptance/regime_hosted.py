@@ -200,3 +200,204 @@ def check_evaluations(receipts, tenant, market, state_id, records):
              and set(new) <= records.keys(), "evaluate_unknown_strategy")
         if index:
             need(result["computed"] is False and not new, "second_evaluate_not_readback")
+
+
+def check_strategies(rows, tenant, market, state_id):
+    records, strategies = {}, set()
+    session, version, revision = market["session"], market["model_set_version"], market["revision"]
+    for row in rows:
+        rec = row["record"]
+        need(REGIME.is_valid(rec), "registry_schema_invalid")
+        rid, sid = rec["regime_id"], rec["strategy_id"]
+        need(text(sid) and rid not in records and sid not in strategies
+             and rid == f"regime:{MARKET}:{sid}:{session}:{version[4:12]}:r{revision}", "strategy_identity_invalid")
+        need(row["owner_tenant"] == tenant and row["session"] == session and row["market"] == MARKET
+             and row["model_status"] == "approved" and row["market_state_state"] == "current"
+             and positive(row["revision"]) and row["revision"] == revision and row["model_set_version"] == version
+             and rec["state"] in ("validated", "active") and rec["metadata"]["market_state_id"] == state_id
+             and rec["metadata"]["model_set_version"] == version and rec["version"] == f"1.{revision - 1}.0"
+             and rec["market_scope"]["markets"] == [MARKET], "strategy_scope_mismatch")
+        need(timestamp(rec["window_start"]) <= timestamp(rec["window_end"])
+             and rec["window_end"] == f"{session}T23:59:59Z"
+             and timestamp(rec["evaluated_at"]) >= timestamp(market["evaluated_at"])
+             and [r["ref_id"] for r in rec["input_refs"] if r["ref_type"] == "market_calendar_session"]
+             == [f"{MARKET}:{session}"], "strategy_session_mismatch")
+        snapshot = rec["feature_snapshot"]
+        axis, horizon = snapshot["profile"]["primary_axis"], snapshot["profile"]["horizon"]
+        need(f"{axis}/{horizon}" in market["models"], "strategy_ungoverned_model")
+        detail = market["axes"][axis][horizon]
+        primary = snapshot["axes"][axis]
+        ref = rec["model_ref"]
+        need(primary["available"] is True and detail["available"] is True
+             and primary["horizon"] == horizon and primary["state"] == detail["state"]
+             and primary["probabilities"] == detail["probabilities"]
+             and rec["confidence"] == detail["probabilities"][detail["state"]]
+             and rec["artifact_id"] == detail["model_artifact_id"]
+             and primary["model"] == ref["model_version"] == detail["model"]
+             and ref["model_family"] == detail["model_family"]
+             and ref["training_dataset_ref"] == "registry:" + detail["model_registry_id"], "strategy_model_mismatch")
+        records[rid] = rec
+        strategies.add(sid)
+    return records
+
+
+def natural_runs(roster, runs, tenant, session):
+    personas, jobs = roster["personas"], roster["jobs"]
+    need(isinstance(personas, list) and isinstance(jobs, dict) and jobs
+         and len(personas) == len(jobs) == len(set(jobs.values()))
+         and set(runs) == set(jobs.values()), "incomplete_roster")
+    expected, seen = {}, set()
+    for persona in personas:
+        pid = persona["persona_id"]
+        job = jobs[pid]
+        need(text(pid) and text(job) and pid not in seen and persona["tenant_id"] == tenant
+             and persona["lifecycle_state"] in controller.ELIGIBLE_STATES
+             and persona.get("status", "active") == "active"
+             and not controller.non_trading_identity_source(persona)
+             and not is_probe_or_test_row(persona), "invalid_enrollment")
+        seen.add(pid)
+        listing = runs[job]
+        entries = listing["entries"]
+        need(isinstance(entries, list) and listing["hasMore"] is False
+             and listing.get("offset", 0) == 0 and type(listing["total"]) is int
+             and listing["total"] == len(entries), "incomplete_cron_listing")
+        for run in entries:
+            need(run.get("jobId", job) == job and positive(run["runAtMs"])
+                 and run["status"] in ("ok", "error", "skipped")
+                 and not run.get("fabricated") and not run.get("replay"), "invalid_cron_run")
+            if controller.session_for_run(run) != session:
+                continue
+            packet_id = controller.packet_identity(persona, job, run)
+            need(packet_id not in expected, "duplicate_run")
+            expected[packet_id] = (persona, job, run)
+    return expected
+
+
+def check_packet(packet, expected, market, records):
+    # Only the controller's envelope extensions live outside the closed OODA schema.
+    extensions = {"tenant_id", "producer", "persona_cycle", "pool_autonomy"}
+    core = {k: v for k, v in packet.items() if k not in extensions}
+    need(OODA.is_valid(core), "ooda_schema_invalid")
+    need(timestamp(packet["created_at"]) <= timestamp(packet["updated_at"]), "packet_time_invalid")
+    if packet.get("closed_at") is not None:
+        timestamp(packet["closed_at"])
+    need(packet["packet_id"] in expected, "packet_without_run")
+    persona, job, run = expected[packet["packet_id"]]
+    producer, cycle = packet["producer"], packet["persona_cycle"]
+    need(packet["tenant_id"] == persona["tenant_id"] and packet["persona_ids"] == [persona["persona_id"]]
+         and packet["loop_type"] == "paper_strategy" and packet["environment"] == "paper"
+         and cycle["phase"] == "terminal" and not cycle.get("pruned")
+         and producer["channel"] == "openclaw_cron_dispatch" and producer["workflow_id"] == controller.WORKFLOW_ID
+         and producer["fabricated"] is False and not producer.get("replay")
+         and producer["cron_job_id"] == job and producer["cron_run_id"] == run.get("runId")
+         and producer["cron_run_at_ms"] == run["runAtMs"] and producer["cron_run_status"] == run["status"]
+         and f"cron-job://{job}" in packet["observe"]["source_refs"]
+         and f"cron-run://{job}/{run.get('runId') or run['runAtMs']}" in packet["observe"]["telemetry_refs"],
+         "packet_origin_mismatch")
+    ref = packet["orient"].get("regime_state_ref")
+    observed = cycle.get("regime", {})
+    bundle = cycle.get("observe_bundle", {})
+    need(observed.get("regime_state_ref") == ref
+         and bundle.get("regime", {}).get("regime_state_ref") == ref
+         and cycle.get("regime_interpretation", {}).get("regime_state_ref", ref) == ref, "packet_refs_disagree")
+    if observed:
+        need(observed["session"] == market["session"] and bundle["regime"] == controller.bound_observe(observed),
+             "packet_observation_conflict")
+        if observed.get("market_state") is not None:
+            need(observed["market_state"] == market, "packet_market_conflict")
+    if ref is None:
+        need(observed.get("status") in (None, "unavailable") and not observed.get("records"), "missing_orient_ref")
+        return False
+    need(observed["status"] == "observed" and observed["market_state"] == market
+         and ref.startswith(controller.REF_PREFIX), "invalid_strategy_ref")
+    rid = ref[len(controller.REF_PREFIX):]
+    need(rid in records and records[rid]["state"] == "active", "dangling_or_inactive_ref")
+    rec = records[rid]
+    summaries = observed["records"]
+    families = bundle["cycle_subject"]["families"]
+    need(isinstance(families, list) and next((s for s in families if s in summaries), None) == rec["strategy_id"]
+         and summaries[rec["strategy_id"]]["regime_id"] == rid
+         and observed["regime_tag"] == rec["regime_class"]
+         and packet.get("strategy_id") in (None, rec["strategy_id"]), "wrong_strategy_ref")
+    for sid, summary in summaries.items():
+        stored = records.get(summary["regime_id"])
+        need(stored and stored["strategy_id"] == sid and stored["state"] == "active"
+             and stored.get("persona_id", persona["persona_id"]) == persona["persona_id"]
+             and summary == controller._summarize_regime_record(sid, stored), "packet_record_conflict")
+    return controller.is_daily_cycle_persona(persona) and run["status"] == "ok"
+
+
+def evaluate(receipts, *, tenant, session):
+    """Never discard a bad sample or expose receipt contents in diagnostics."""
+    data, missing, errors, counts = {}, [], [], {}
+    for name in FILES:
+        path = Path(receipts) / (name + ".json")
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object,
+                               parse_constant=finite, parse_float=finite)
+            if name in ("market", "roster", "runs"):
+                need(isinstance(value, dict), "object_required")
+                need(not any(value.get(k) for k in ("has_more", "hasMore", "truncated")), "truncated")
+            else:
+                need(isinstance(value, list), "list_required")
+                counts[name] = len(value)
+                need(value, "empty_sample")
+            data[name] = value
+        except FileNotFoundError:
+            missing.append(path.name)
+        except Unproven as exc:
+            errors.append(f"{name}.{exc}")
+        except (OSError, ValueError, RecursionError):
+            errors.append(f"{name}.unreadable")
+    if "market" in data and isinstance(data["market"].get("market_states"), list):
+        counts["market_states"] = len(data["market"]["market_states"])
+    stage = "scope"
+    try:
+        need(text(tenant) and date.fromisoformat(session).isoformat() == session and is_trading_day(session),
+             "invalid_scope")
+        if not missing and not errors:
+            stage = "models"
+            models = check_models(data["models"], session)
+            stage = "market"
+            market, state_id = check_market(data["market"], models, session)
+            stage = "strategies"
+            records = check_strategies(data["strategies"], tenant, market, state_id)
+            stage = "evaluations"
+            check_evaluations(data["evaluations"], tenant, market, state_id, records)
+            stage = "runs"
+            expected = natural_runs(data["roster"], data["runs"], tenant, session)
+            counts.update(session_runs=len(expected), checked_packets=0, enrolled_references=0)
+            stage = "packets"
+            seen = set()
+            for index, packet in enumerate(data["packets"]):
+                stage = f"packets[{index}]"
+                need(packet["packet_id"] not in seen, "duplicate_packet")
+                seen.add(packet["packet_id"])
+                if check_packet(packet, expected, market, records):
+                    counts["enrolled_references"] += 1
+                counts["checked_packets"] += 1
+            stage = "packets"
+            need(seen == expected.keys(), "incomplete_packet_set")
+            need(counts["enrolled_references"] > 0, "no_enrolled_reference")
+    except Unproven as exc:
+        errors.append(f"{stage}.{exc}")
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError, RecursionError):
+        errors.append(f"{stage}.missing_or_invalid_field")
+    passed = not errors and not missing
+    return {"verdict": "passed" if passed else "unproven", "exit_code": 0 if passed else 1,
+            "counts": counts, "missing": missing, "reasons": errors}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("receipts")
+    parser.add_argument("--tenant", required=True)
+    parser.add_argument("--session", required=True)
+    args = parser.parse_args(argv)
+    report = evaluate(args.receipts, tenant=args.tenant, session=args.session)
+    print(json.dumps(report, sort_keys=True))
+    return report["exit_code"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
