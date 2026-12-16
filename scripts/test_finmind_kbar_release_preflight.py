@@ -1,0 +1,646 @@
+"""Isolated regression suite for KBar managed-release script checks in deploy_nonprod_vm.sh."""
+from __future__ import annotations
+
+import contextlib
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+DEPLOY_SCRIPT = ROOT / "scripts" / "deploy_nonprod_vm.sh"
+REAL_PREFLIGHT = ROOT / "scripts" / "finmind_kbar_1m_preflight.py"
+REAL_RUN = ROOT / "scripts" / "finmind_kbar_1m_run.py"
+
+CONNECTOR_ID = "tw-finmind-kbar-1m"
+DATASET = "tw_price_1m"
+ALLOWED_HOSTS = "api.finmindtrade.com"
+
+
+class _StubSourceIngestServer:
+    """Local HTTP stub recording all requests to SOURCE_INGEST_API_URL."""
+
+    def __init__(self, *, complete_kbar_flow: bool = False) -> None:
+        self.requests: list[dict[str, object]] = []
+        self.connector_exists = False
+        self.schedule_enabled = False
+        self.complete_kbar_flow = complete_kbar_flow
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _send(self, code: int, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _record(self, method: str) -> dict | None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8") if length else ""
+                parsed = json.loads(raw) if raw.strip() else None
+                outer.requests.append({"method": method, "path": self.path, "body": parsed})
+                return parsed
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._record("GET")
+                if self.path == "/readyz":
+                    self._send(200, {"status": "ok", "live": True, "dependencies": {}})
+                    return
+                if not outer.complete_kbar_flow:
+                    self._send(404, {"detail": "unexpected_get"})
+                    return
+                if self.path == f"/api/source-ingest/connectors/{CONNECTOR_ID}":
+                    if not outer.connector_exists:
+                        self._send(404, {"detail": "not_found"})
+                    else:
+                        self._send(200, {"connector": {"connector_id": CONNECTOR_ID, "status": "enabled", "metadata": {}}, "state": {}})
+                    return
+                if self.path == f"/api/source-ingest/connectors/{CONNECTOR_ID}/schedule":
+                    self._send(200, {"schedule": {"enabled": outer.schedule_enabled}})
+                    return
+                self._send(404, {"detail": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = self._record("POST") or {}
+                if not outer.complete_kbar_flow:
+                    self._send(500, {"detail": "unexpected_post"})
+                    return
+                if self.path == "/api/source-ingest/connectors":
+                    outer.connector_exists = True
+                    self._send(200, {"status": "created"})
+                    return
+                if self.path == "/api/source-ingest/active-universe/schedule":
+                    self._send(200, {"enqueued": [{"connector_id": CONNECTOR_ID}]})
+                    return
+                if self.path == "/api/source-ingest/run-scheduled":
+                    self._send(200, {"ran": [{"connector_id": CONNECTOR_ID, "status": "completed"}], "failed": []})
+                    return
+                self._send(404, {"detail": f"unexpected_post:{self.path}:{body}"})
+
+            def do_PUT(self) -> None:  # noqa: N802
+                body = self._record("PUT") or {}
+                if not outer.complete_kbar_flow:
+                    self._send(500, {"detail": "unexpected_put"})
+                    return
+                if self.path == f"/api/source-ingest/connectors/{CONNECTOR_ID}/schedule":
+                    outer.schedule_enabled = bool(body.get("enabled"))
+                    self._send(200, {"schedule": {"enabled": outer.schedule_enabled}})
+                    return
+                if self.path == f"/api/source-ingest/connectors/{CONNECTOR_ID}/lifecycle":
+                    self._send(200, {"status": "updated"})
+                    return
+                self._send(404, {"detail": "unexpected_put"})
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        self._srv = _Server(("127.0.0.1", 0), Handler)
+        self.port = self._srv.server_address[1]
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_StubSourceIngestServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def _install_docker_stub(tmp_path: Path, *, symbols: str = "2330,2317", with_official_readback: bool = False) -> tuple[Path, Path]:
+    """Create a stub docker binary recording compose/container events."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    events_file = tmp_path / "docker-events.jsonl"
+    state_file = tmp_path / "docker-state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "image_id": "sha256:" + "a" * 64,
+                "compose_image_id": "a" * 64,
+                "container_env": [
+                    "PANTHEON_EXTERNAL_EGRESS=deny",
+                    "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
+                    "PORT=8097",
+                ],
+                "scheduler_env": [
+                    "PANTHEON_TENANT_ID=tenant-dev",
+                    "PANTHEON_ENV=dev",
+                    "GIT_SHA=abc123",
+                    "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=0",
+                ],
+                "symbols": symbols,
+                "controller_token": "stub-controller-token-xyz",
+                "with_official_readback": with_official_readback,
+            }
+        ),
+        encoding="utf-8",
+    )
+    docker_py = f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+events_file = Path({str(events_file)!r})
+state = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
+args = sys.argv[1:]
+
+def record(kind, **kw):
+    with events_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"event": kind, "args": args, **kw}}) + "\\n")
+
+if args[:1] == ["compose"]:
+    rest = args[1:]
+    while rest and rest[0] in ("-p", "-f"):
+        rest = rest[2:]
+    sub = rest[0] if rest else ""
+    if sub == "run":
+        if "runtime-manager" in rest:
+            record("resolve_symbols")
+            print(state["symbols"])
+            sys.exit(0)
+        record("compose_run")
+        sys.exit(0)
+    if sub == "ps":
+        if "source-ingest" in rest:
+            print("cid-source-ingest")
+        elif "source-ingest-scheduler" in rest:
+            print("cid-scheduler")
+        elif "source-ingest-agora-projector" in rest:
+            print("cid-projector")
+        sys.exit(0)
+    if sub == "images":
+        print(state["compose_image_id"])
+        sys.exit(0)
+    if sub == "up":
+        env_snapshot = {{
+            k: os.environ.get(k, "")
+            for k in (
+                "PANTHEON_EXTERNAL_EGRESS",
+                "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS",
+                "FINMIND_API_TOKEN",
+                "SOURCE_INGEST_BOUNDED_CONNECTOR_ID",
+            )
+            if k in os.environ
+        }}
+        record("compose_up", env=env_snapshot)
+        sys.exit(0)
+    if sub in ("build", "rm"):
+        record(f"compose_{{sub}}")
+        sys.exit(0)
+    if sub == "config":
+        if "--format" in rest and "json" in rest:
+            print(json.dumps({{"services": {{"source-ingest": {{"image": "pantheon-source-ingest"}}}}}}))
+        sys.exit(0)
+    record("compose_other")
+    sys.exit(0)
+
+if args[:1] == ["image"] and len(args) > 1 and args[1] == "inspect":
+    print(state["image_id"])
+    sys.exit(0)
+
+if args[:1] == ["ps"]:
+    filter_arg = next((a.split("name=^")[-1].rstrip("$") for a in args if "name=^" in a), "")
+    if filter_arg:
+        print(f"cid-{{filter_arg}}")
+    sys.exit(0)
+
+if args[:1] == ["inspect"]:
+    fmt = args[2] if len(args) > 2 and args[1] == "--format" else ""
+    target = args[-1]
+    if "{{{{.Image}}}}" in fmt:
+        print(state["image_id"])
+    elif "{{{{.Id}}}}" in fmt:
+        print("sha256:" + "b" * 64)
+    elif "org.opencontainers.image.revision" in fmt:
+        print("abc123")
+    elif "Config.Env" in fmt:
+        if target == "cid-scheduler":
+            print(json.dumps(state["scheduler_env"]))
+        else:
+            print(json.dumps(state["container_env"]))
+    elif "State.Status" in fmt:
+        print("exited")
+    elif "State.ExitCode" in fmt:
+        print("0")
+    sys.exit(0)
+
+if args[:1] == ["exec"]:
+    cmd = " ".join(args[1:])
+    record("docker_exec", cmd=cmd)
+    if "controller_token" in cmd:
+        print(state["controller_token"])
+    sys.exit(0)
+
+if args[:1] == ["cp"] and state.get("with_official_readback"):
+    record("docker_cp")
+    Path(args[2]).write_text(json.dumps({{
+        "row1": {{
+            "connectorId": "tw-twse-tpex-official-market",
+            "ingestRunId": "run-1",
+            "sourceId": "src-1",
+            "asOf": "2026-12-09T08:00:00Z",
+            "freshness": {{"sourceTimestamp": "2026-12-09T08:00:00Z", "sourceTimeStatus": "valid", "status": "fresh", "stale": False}},
+        }}
+    }}), encoding="utf-8")
+    sys.exit(0)
+
+if args[:1] in (["stop"], ["start"], ["rm"]):
+    record(f"docker_{{args[0]}}")
+    sys.exit(0)
+
+record("docker_other")
+sys.exit(0)
+"""
+    docker_bin = bin_dir / "docker"
+    docker_bin.write_text(docker_py, encoding="utf-8")
+    docker_bin.chmod(0o755)
+    return bin_dir, events_file
+
+
+def _prepare_managed_dir(
+    tmp_path: Path,
+    *,
+    include_preflight: bool = True,
+    include_run: bool = True,
+    preflight_body: str | None = None,
+    run_body: str | None = None,
+) -> Path:
+    managed = tmp_path / "managed" / "dev-root"
+    managed.mkdir(parents=True, exist_ok=True)
+    (managed / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (managed / "services").symlink_to(ROOT / "services")
+    scripts_dir = managed / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    if include_preflight:
+        text = preflight_body if preflight_body is not None else REAL_PREFLIGHT.read_text(encoding="utf-8")
+        (scripts_dir / "finmind_kbar_1m_preflight.py").write_text(text, encoding="utf-8")
+    if include_run:
+        text = run_body if run_body is not None else REAL_RUN.read_text(encoding="utf-8")
+        (scripts_dir / "finmind_kbar_1m_run.py").write_text(text, encoding="utf-8")
+    return managed
+
+
+def _run_refresh_entrypoint(
+    tmp_path: Path,
+    managed_dir: Path,
+    port: int,
+    bin_dir: Path,
+    *,
+    non_blocking: bool = True,
+    bounded_runtime_run: bool = False,
+    connector_id: str = CONNECTOR_ID,
+    allowed_hosts: str = ALLOWED_HOSTS,
+    dataset: str = DATASET,
+    extra_env: dict[str, str] | None = None,
+    script_path: Path = DEPLOY_SCRIPT,
+) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+    out_file = tmp_path / "outcome.json"
+    out_file.unlink(missing_ok=True)
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["PANTHEON_REMOTE_DIR"] = str(managed_dir)
+    env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
+    env["FINMIND_API_TOKEN"] = "finmind-secret-token-9999"
+    env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
+    if bounded_runtime_run:
+        env.setdefault("PANTHEON_REFRESH_RUN_ID", "48529129855")
+        env.setdefault("PANTHEON_REFRESH_NOW", "2026-12-09T08:00:00Z")
+    if extra_env:
+        env.update(extra_env)
+
+    cmd = ["bash", str(script_path), "--refresh-only"]
+    if non_blocking:
+        cmd.append("--non-blocking")
+    if bounded_runtime_run:
+        cmd.extend(["--bounded-runtime-run", "--run-hosts", allowed_hosts, "--run-max-records", "500", "--run-finmind"])
+    cmd.extend([
+        "--connector-id", connector_id,
+        "--allowed-hosts", allowed_hosts,
+        "--dataset", dataset,
+        "--output", str(out_file),
+    ])
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, cwd=str(ROOT))
+    outcome = json.loads(out_file.read_text(encoding="utf-8")) if out_file.exists() else None
+    return proc, outcome
+
+
+def _events(events_file: Path) -> list[dict]:
+    if not events_file.exists():
+        return []
+    return [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize(
+    ("include_preflight", "include_run", "expected_missing"),
+    [
+        (False, True, ["scripts/finmind_kbar_1m_preflight.py"]),
+        (True, False, ["scripts/finmind_kbar_1m_run.py"]),
+        (False, False, ["scripts/finmind_kbar_1m_preflight.py", "scripts/finmind_kbar_1m_run.py"]),
+    ],
+)
+@pytest.mark.parametrize("bounded_runtime_run", [False, True])
+def test_missing_kbar_scripts_produce_explicit_skipped_receipt_without_mutation(
+    tmp_path: Path,
+    include_preflight: bool,
+    include_run: bool,
+    expected_missing: list[str],
+    bounded_runtime_run: bool,
+) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=include_preflight, include_run=include_run)
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc, outcome = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=True, bounded_runtime_run=bounded_runtime_run,
+            extra_env={"PANTHEON_REFRESH_CALL_ID": "48529129855-call"},
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert outcome is not None
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "managed_release_missing_kbar_scripts"
+    assert outcome["missing_scripts"] == expected_missing
+    assert outcome["managed_dir"] == str(managed)
+    assert outcome["connector_id"] == CONNECTOR_ID
+    assert outcome["dataset"] == DATASET
+    assert outcome["requests_made"] == 0
+    assert outcome["call_id"] == "48529129855-call"
+    for missing_rel in expected_missing:
+        assert missing_rel in outcome["detail"]
+    assert "KBar preflight execution failed: " not in outcome["reason"]
+    # Zero provider or source-ingest API writes/runs beyond /readyz.
+    assert [r["path"] for r in srv.requests] == ["/readyz"]
+    # Zero container mutations (no stop, compose_up, docker_rm, or docker_exec).
+    mutating = [e for e in _events(events_file) if e["event"] not in ("resolve_symbols",)]
+    assert mutating == []
+
+
+def test_missing_run_script_detected_by_run_session_directly_is_skipped(tmp_path: Path) -> None:
+    """Defense-in-depth: if preflight is skipped and only run script is missing, run session still skips cleanly."""
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=False)
+    bin_dir, _ = _install_docker_stub(tmp_path)
+    patched_deploy = tmp_path / "deploy_patched.sh"
+    content = DEPLOY_SCRIPT.read_text(encoding="utf-8").replace(
+        'preflight_output="$(check_finmind_kbar_1m_preflight)"',
+        'preflight_output=\'{"status":"proceed","session_date":"2026-12-09"}\'',
+    )
+    patched_deploy.write_text(content, encoding="utf-8")
+    with _StubSourceIngestServer() as srv:
+        proc, outcome = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=True, script_path=patched_deploy,
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert outcome is not None
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "managed_release_missing_kbar_scripts"
+    assert outcome["missing_scripts"] == ["scripts/finmind_kbar_1m_run.py"]
+    assert outcome["requests_made"] == 0
+    assert {r["path"] for r in srv.requests} == {"/readyz"}
+
+
+@pytest.mark.parametrize("target_name", ["finmind_kbar_1m_preflight.py", "finmind_kbar_1m_run.py"])
+@pytest.mark.parametrize("kind", ["broken_symlink", "directory", "unreadable"])
+def test_unusable_kbar_scripts_fail_closed_not_skipped(tmp_path: Path, target_name: str, kind: str) -> None:
+    if kind == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root ignores 000 read-permission checks")
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True)
+    target = managed / "scripts" / target_name
+    target.unlink()
+    if kind == "broken_symlink":
+        target.symlink_to(managed / "scripts" / "does-not-exist.py")
+    elif kind == "directory":
+        target.mkdir()
+    else:
+        target.write_text("print('{}')\n", encoding="utf-8")
+        target.chmod(0o000)
+
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    try:
+        with _StubSourceIngestServer() as srv:
+            proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+            proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+    finally:
+        if kind == "unreadable" and target.exists():
+            target.chmod(0o644)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_script_unusable"
+        assert outcome["reason"] != "managed_release_missing_kbar_scripts"
+        assert target_name in outcome["reason"]
+        assert target_name in outcome["detail"]
+    assert [r["path"] for r in srv.requests] == ["/readyz", "/readyz"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    ("preflight_body", "expected_error_code", "expected_snippet"),
+    [
+        (
+            "import os, sys\nsys.stderr.write('Bearer secret-jwt-abc FINMIND_API_TOKEN=' + os.environ['FINMIND_API_TOKEN'] + '\\n')\nsys.stderr.write('boom_preflight_crash\\n')\nraise SystemExit(2)\n",
+            "kbar_preflight_execution_failed",
+            "boom_preflight_crash",
+        ),
+        (
+            "import json, sys\nprint(json.dumps({'status': 'skipped', 'reason': 'weekend'}))\nraise SystemExit(1)\n",
+            "kbar_preflight_execution_failed",
+            "rc=1",
+        ),
+        ("pass\n", "kbar_preflight_invalid_output", "empty stdout"),
+        ("print('not-json')\n", "kbar_preflight_invalid_output", "invalid JSON"),
+        ("print('[]')\n", "kbar_preflight_invalid_output", "expected JSON object"),
+        ("print('{\"status\": \"bogus\"}')\n", "kbar_preflight_invalid_output", "invalid status"),
+        ("print('{\"status\": \"proceed\"}')\n", "kbar_preflight_invalid_output", "invalid session_date"),
+        ("print('{\"status\": \"skipped\"}')\n", "kbar_preflight_invalid_output", "missing reason"),
+    ],
+)
+def test_preflight_execution_errors_and_invalid_output_remain_failed_and_redact_secrets(
+    tmp_path: Path,
+    preflight_body: str,
+    expected_error_code: str,
+    expected_snippet: str,
+) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body)
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == expected_error_code
+        assert expected_snippet in outcome["reason"]
+        assert expected_snippet in outcome["detail"]
+        assert outcome["detail"].strip() != ""
+        assert "finmind-secret-token-9999" not in json.dumps(outcome)
+        assert "secret-jwt-abc" not in json.dumps(outcome)
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    ("run_body", "expected_reason", "expected_snippet"),
+    [
+        (
+            "import os, sys\nsys.stderr.write('Bearer tok ' + os.environ['SOURCE_INGEST_CONTROLLER_TOKEN'] + ' ' + os.environ['FINMIND_API_TOKEN'] + '\\n')\nsys.stderr.write('run_boom_exit_3\\n')\nraise SystemExit(3)\n",
+            "kbar_1m_run_failed_rc_3",
+            "run_boom_exit_3",
+        ),
+        (
+            "import json, sys\nprint(json.dumps({'status': 'completed', 'reason': 'refreshed'}))\nraise SystemExit(1)\n",
+            "kbar_1m_run_failed_rc_1",
+            "rc=1",
+        ),
+        ("pass\n", "kbar_1m_run_invalid_receipt", "empty stdout"),
+        ("print('not-json')\n", "kbar_1m_run_invalid_receipt", "invalid JSON"),
+        ("print('[]')\n", "kbar_1m_run_invalid_receipt", "expected JSON object"),
+        ("print('{\"status\": \"bogus\"}')\n", "kbar_1m_run_invalid_receipt", "invalid status"),
+        ("print('{\"status\": \"completed\"}')\n", "kbar_1m_run_invalid_receipt", "missing reason"),
+    ],
+)
+def test_run_script_failures_and_invalid_receipts_stay_failed_and_restore_steady(
+    tmp_path: Path,
+    run_body: str,
+    expected_reason: str,
+    expected_snippet: str,
+) -> None:
+    preflight_ok = 'import json\nprint(json.dumps({"status": "proceed", "session_date": "2026-12-09"}))\n'
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == expected_reason
+        assert expected_snippet in outcome["detail"]
+        assert "finmind-secret-token-9999" not in json.dumps(outcome)
+        assert "stub-controller-token-xyz" not in json.dumps(outcome)
+    # Bounded runtime was entered and restored cleanly for each run.
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("preflight_now", "expected_reason"),
+    [
+        ("2026-12-09T07:49:00Z", "not_yet_published_before_1550_taipei"),
+        ("2026-12-09T11:05:00Z", "broker_window_imminent"),
+    ],
+)
+def test_complete_managed_version_respects_real_preflight_skip_windows(
+    tmp_path: Path, preflight_now: str, expected_reason: str
+) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True)
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc, outcome = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=True,
+            extra_env={"PANTHEON_REFRESH_PREFLIGHT_NOW": preflight_now},
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert outcome is not None
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == expected_reason
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+    assert [r["path"] for r in srv.requests] == ["/readyz"]
+
+
+def test_complete_managed_version_executes_real_kbar_preflight_and_run_end_to_end(tmp_path: Path) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True)
+    bin_dir, events_file = _install_docker_stub(tmp_path, symbols="2330,2317")
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc, outcome = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=True,
+            extra_env={"PANTHEON_REFRESH_PREFLIGHT_NOW": "2026-12-09T08:00:00Z"},
+        )
+        schedule_disabled_on_exit = not srv.schedule_enabled
+    assert proc.returncode == 0, proc.stderr
+    assert outcome is not None
+    assert outcome["status"] == "completed"
+    assert outcome["reason"] == "refreshed"
+    assert outcome["session_date"] == "2026-12-09"
+    assert outcome["symbols"] == 2
+    assert outcome["ran"] == 1
+    assert schedule_disabled_on_exit
+    paths = [r["path"] for r in srv.requests]
+    assert "/api/source-ingest/active-universe/schedule" in paths
+    assert "/api/source-ingest/run-scheduled" in paths
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 2
+    assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ALLOWED_HOSTS
+    assert up_events[0]["env"]["FINMIND_API_TOKEN"] == "finmind-secret-token-9999"
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+def test_missing_credential_still_skips_before_preflight_even_when_scripts_absent(tmp_path: Path) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=False, include_run=False)
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer() as srv:
+        proc, outcome = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=True,
+            extra_env={"FINMIND_API_TOKEN": ""},
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert outcome is not None
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "missing_credential"
+    assert srv.requests == []
+    assert _events(events_file) == []
+
+
+def test_unrelated_connector_works_when_kbar_scripts_are_absent(tmp_path: Path) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=False, include_run=False)
+    bin_dir, _ = _install_docker_stub(tmp_path, with_official_readback=True)
+    patched_deploy = tmp_path / "deploy_official.sh"
+    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = content.replace(
+        '  preflight_output="$(check_taiwan_refresh_preflight "${force}")"',
+        '  preflight_output=\'{"status": "proceed"}\'',
+    ).replace(
+        '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n',
+        "",
+    )
+    patched_deploy.write_text(content, encoding="utf-8")
+    with _StubSourceIngestServer() as srv:
+        proc, outcome = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=False,
+            connector_id="tw-twse-tpex-official-market",
+            allowed_hosts="openapi.twse.com.tw,www.tpex.org.tw",
+            dataset="tw_price_daily",
+            script_path=patched_deploy,
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert outcome is not None
+    assert outcome["status"] == "completed"
+    assert outcome["connector_id"] == "tw-twse-tpex-official-market"

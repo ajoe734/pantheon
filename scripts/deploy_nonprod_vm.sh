@@ -4512,11 +4512,136 @@ PREPARE_DATASET_PY
 
 # tw-finmind-kbar-1m: post-close gate and owner-path run (non-blocking; receipts only).
 check_finmind_kbar_1m_preflight() {
-  PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" python3 "${PANTHEON_REMOTE_DIR:-$(pwd)}/scripts/finmind_kbar_1m_preflight.py"
+  local managed_dir="${PANTHEON_REMOTE_DIR:-$(pwd)}"
+  PYTHONPATH="${managed_dir}:${PYTHONPATH:-}" python3 - "${managed_dir}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" <<'KBAR_PREFLIGHT_PY'
+import json, os, re, subprocess, sys
+from datetime import date
+from pathlib import Path
+
+managed_dir = os.path.abspath(sys.argv[1] or ".")
+log_path = sys.argv[2] if len(sys.argv) > 2 else ""
+cid, dataset = "tw-finmind-kbar-1m", "tw_price_1m"
+required = ("scripts/finmind_kbar_1m_preflight.py", "scripts/finmind_kbar_1m_run.py")
+base = {"connector_id": cid, "dataset": dataset, "managed_dir": managed_dir, "requests_made": 0}
+
+
+def redact(text: str) -> str:
+    if not text:
+        return ""
+    for key in ("FINMIND_API_TOKEN", "SOURCE_INGEST_CONTROLLER_TOKEN"):
+        secret = os.environ.get(key) or ""
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"([Bb]earer)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", text)
+    return re.sub(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)?", "[REDACTED_JWT]", text)
+
+
+def append_log(text: str) -> None:
+    cleaned = redact(text).strip()
+    if not log_path or not cleaned:
+        return
+    try:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(cleaned + "\n")
+    except OSError:
+        pass
+
+
+def diag_line(primary: str, secondary: str, fallback: str) -> str:
+    for chunk in (primary, secondary):
+        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip()]
+        if lines:
+            return " ".join(lines[-1].split())[:240]
+    return fallback
+
+
+def emit(payload: dict) -> None:
+    print(json.dumps(payload, sort_keys=True))
+    raise SystemExit(0)
+
+
+missing, unusable = [], []
+for rel in required:
+    target = os.path.join(managed_dir, rel)
+    if not os.path.lexists(target):
+        missing.append(rel)
+    elif os.path.islink(target) and not os.path.exists(target):
+        unusable.append(f"{rel} (broken symlink)")
+    elif not os.path.isfile(target):
+        unusable.append(f"{rel} (not a regular file)")
+    elif not os.access(target, os.R_OK):
+        unusable.append(f"{rel} (not readable)")
+
+if unusable:
+    detail = "KBar script unusable in managed release: " + ", ".join(unusable)
+    append_log(detail)
+    emit({**base, "status": "error", "error_code": "kbar_script_unusable", "reason": "kbar_script_unusable", "detail": detail})
+
+if missing:
+    detail = "managed release missing required KBar script(s): " + ", ".join(missing)
+    emit({**base, "status": "skipped", "reason": "managed_release_missing_kbar_scripts", "missing_scripts": missing, "detail": detail})
+
+env = dict(os.environ)
+prev_pp = env.get("PYTHONPATH", "")
+env["PYTHONPATH"] = f"{managed_dir}:{prev_pp}" if prev_pp else managed_dir
+proc = subprocess.run(
+    [sys.executable, os.path.join(managed_dir, required[0])],
+    cwd=managed_dir, env=env, capture_output=True, text=True, check=False,
+)
+if proc.returncode != 0:
+    append_log(proc.stderr or proc.stdout)
+    diag = diag_line(proc.stderr, proc.stdout, f"exit_code={proc.returncode}")
+    emit({**base, "status": "error", "error_code": "kbar_preflight_execution_failed",
+          "reason": "kbar_preflight_execution_failed",
+          "exit_code": proc.returncode, "detail": f"KBar preflight execution failed (rc={proc.returncode}): {diag}"})
+
+raw = proc.stdout or ""
+why = ""
+parsed = None
+if "\x00" in raw:
+    why = "stdout contains NUL byte"
+elif not raw.strip():
+    why = "empty stdout"
+else:
+    try:
+        parsed = json.loads(raw.strip())
+    except ValueError as exc:
+        why = f"invalid JSON ({exc})"
+if not why and not isinstance(parsed, dict):
+    why = "expected JSON object"
+if not why:
+    st = parsed.get("status")
+    if not isinstance(st, str) or st not in ("proceed", "skipped", "noop", "error"):
+        why = f"invalid status {st!r}"
+    elif st == "proceed":
+        sd = parsed.get("session_date")
+        try:
+            if not isinstance(sd, str) or date.fromisoformat(sd.strip()).isoformat() != sd.strip():
+                why = f"invalid session_date {sd!r}"
+        except ValueError:
+            why = f"invalid session_date {sd!r}"
+    elif st in ("skipped", "noop"):
+        rs = parsed.get("reason")
+        if not isinstance(rs, str) or not rs.strip():
+            why = f"missing reason for {st}"
+    elif st == "error":
+        rs = parsed.get("detail") or parsed.get("reason")
+        if not isinstance(rs, str) or not rs.strip():
+            why = "missing detail/reason for error"
+if why:
+    append_log(proc.stderr or raw)
+    diag = diag_line(proc.stderr, raw, why)
+    emit({**base, "status": "error", "error_code": "kbar_preflight_invalid_output",
+          "reason": "kbar_preflight_invalid_output",
+          "detail": f"KBar preflight returned invalid output ({why}): {diag}"})
+
+emit(parsed)
+KBAR_PREFLIGHT_PY
 }
 
 run_finmind_kbar_1m_session() {
-  local cid="${1:-}" controller_token="${SOURCE_INGEST_CONTROLLER_TOKEN:-}" token_file="${SOURCE_INGEST_CONTROLLER_TOKEN_FILE:-}" out="" rc=0
+  local cid="${1:-}" controller_token="${SOURCE_INGEST_CONTROLLER_TOKEN:-}" token_file="${SOURCE_INGEST_CONTROLLER_TOKEN_FILE:-}" out=""
+  local managed_dir="${PANTHEON_REMOTE_DIR:-$(pwd)}"
   KBAR_1M_JSON=""
   if [[ -z "${controller_token}" && -n "${token_file}" && -r "${token_file}" ]]; then
     controller_token="$(tr -d '\r\n' < "${token_file}")"
@@ -4533,12 +4658,126 @@ run_finmind_kbar_1m_session() {
     SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS:-900}" \
     SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
     KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}" \
-    PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
-    python3 "${PANTHEON_REMOTE_DIR:-$(pwd)}/scripts/finmind_kbar_1m_run.py" 2>/dev/null
-  )" || rc=$?
-  out="$(printf '%s\n' "${out}" | tail -n1)"
-  if [[ -z "${out}" ]] || ! python3 -c 'import json,sys; json.loads(sys.argv[1])' "${out}" >/dev/null 2>&1; then
-    KBAR_1M_JSON="{\"status\":\"failed\",\"reason\":\"kbar_1m_run_no_receipt_rc_${rc}\",\"requests_made\":0}"
+    PYTHONPATH="${managed_dir}:${PYTHONPATH:-}" \
+    python3 - "${managed_dir}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" <<'KBAR_RUN_PY'
+import json, os, re, subprocess, sys
+
+managed_dir = os.path.abspath(sys.argv[1] or ".")
+log_path = sys.argv[2] if len(sys.argv) > 2 else ""
+cid, dataset = "tw-finmind-kbar-1m", "tw_price_1m"
+rel = "scripts/finmind_kbar_1m_run.py"
+run_path = os.path.join(managed_dir, rel)
+base = {"connector_id": cid, "dataset": dataset, "managed_dir": managed_dir}
+
+
+def redact(text: str) -> str:
+    if not text:
+        return ""
+    for key in ("FINMIND_API_TOKEN", "SOURCE_INGEST_CONTROLLER_TOKEN"):
+        secret = os.environ.get(key) or ""
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"([Bb]earer)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", text)
+    return re.sub(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)?", "[REDACTED_JWT]", text)
+
+
+def append_log(text: str) -> None:
+    cleaned = redact(text).strip()
+    if not log_path or not cleaned:
+        return
+    try:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(cleaned + "\n")
+    except OSError:
+        pass
+
+
+def diag_line(primary: str, secondary: str, fallback: str) -> str:
+    for chunk in (primary, secondary):
+        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip()]
+        if lines:
+            return " ".join(lines[-1].split())[:240]
+    return fallback
+
+
+def emit(payload: dict) -> None:
+    print(json.dumps(payload, sort_keys=True))
+    raise SystemExit(0)
+
+
+unusable = ""
+if not os.path.lexists(run_path):
+    emit({**base, "status": "skipped", "reason": "managed_release_missing_kbar_scripts",
+          "missing_scripts": [rel], "requests_made": 0,
+          "detail": f"managed release missing required KBar script(s): {rel}"})
+if os.path.islink(run_path) and not os.path.exists(run_path):
+    unusable = f"{rel} (broken symlink)"
+elif not os.path.isfile(run_path):
+    unusable = f"{rel} (not a regular file)"
+elif not os.access(run_path, os.R_OK):
+    unusable = f"{rel} (not readable)"
+if unusable:
+    detail = f"KBar script unusable in managed release: {unusable}"
+    append_log(detail)
+    emit({**base, "status": "failed", "reason": "kbar_script_unusable", "requests_made": 0, "detail": detail})
+
+env = dict(os.environ)
+prev_pp = env.get("PYTHONPATH", "")
+env["PYTHONPATH"] = f"{managed_dir}:{prev_pp}" if prev_pp else managed_dir
+proc = subprocess.run([sys.executable, run_path], cwd=managed_dir, env=env, capture_output=True, text=True, check=False)
+raw = proc.stdout or ""
+if proc.returncode != 0:
+    append_log(proc.stderr or raw)
+    diag = diag_line(proc.stderr, raw, f"exit_code={proc.returncode}")
+    reason = f"kbar_1m_run_failed_rc_{proc.returncode}"
+    if "\x00" not in raw and raw.strip():
+        try:
+            maybe = json.loads(raw.strip().splitlines()[-1])
+            if isinstance(maybe, dict) and str(maybe.get("status") or "").lower() == "failed" and isinstance(maybe.get("reason"), str) and maybe["reason"].strip():
+                reason = maybe["reason"].strip()
+        except ValueError:
+            pass
+    emit({**base, "status": "failed", "reason": reason, "exit_code": proc.returncode,
+          "requests_made": 0, "detail": f"KBar run execution failed (rc={proc.returncode}): {diag}"})
+
+why = ""
+parsed = None
+if "\x00" in raw:
+    why = "stdout contains NUL byte"
+elif not raw.strip():
+    why = "empty stdout"
+else:
+    try:
+        parsed = json.loads(raw.strip())
+    except ValueError as exc:
+        why = f"invalid JSON ({exc})"
+if not why and not isinstance(parsed, dict):
+    why = "expected JSON object"
+if not why:
+    st = parsed.get("status")
+    if not isinstance(st, str) or st not in ("completed", "skipped", "failed"):
+        why = f"invalid status {st!r}"
+    elif st in ("completed", "skipped"):
+        rs = parsed.get("reason")
+        if not isinstance(rs, str) or not rs.strip():
+            why = f"missing reason for {st}"
+    elif not isinstance(parsed.get("reason"), str) or not parsed.get("reason", "").strip():
+        parsed = {**parsed, "reason": "kbar_1m_run_failed"}
+if why:
+    append_log(proc.stderr or raw)
+    diag = diag_line(proc.stderr, raw, why)
+    emit({**base, "status": "failed", "reason": "kbar_1m_run_invalid_receipt",
+          "requests_made": 0, "detail": f"KBar run returned invalid receipt ({why}): {diag}"})
+
+if isinstance(parsed.get("detail"), str):
+    parsed["detail"] = redact(parsed["detail"])
+if parsed.get("status") == "failed":
+    append_log(proc.stderr)
+emit(parsed)
+KBAR_RUN_PY
+  )" || true
+  if [[ -z "${out}" ]] || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert isinstance(d, dict)' "${out}" >/dev/null 2>&1; then
+    KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt","requests_made":0}'
     return 0
   fi
   KBAR_1M_JSON="${out}"
@@ -5622,8 +5861,8 @@ OUTCOME_PY
     fi
     preflight_output='{"status":"proceed","reason":"whole_market_per_symbol_cursor"}'
   elif [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-kbar-1m" ]]; then
-    preflight_output="$(check_finmind_kbar_1m_preflight)" || error "KBar preflight execution failed: ${preflight_output}"
-    KBAR_SESSION_DATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("session_date") or "")' "${preflight_output}" 2>/dev/null || true)"
+    preflight_output="$(check_finmind_kbar_1m_preflight)" || error "KBar preflight execution failed: ${preflight_output:-no_output}"
+    KBAR_SESSION_DATE="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d.get("session_date") if isinstance(d, dict) else None) or "")' "${preflight_output}" 2>/dev/null || true)"
     export KBAR_SESSION_DATE
   else
     preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
@@ -5945,12 +6184,15 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     local kbar_status="" kbar_reason=""
     run_finmind_kbar_1m_session "${cid}" || true
     [[ -n "${KBAR_1M_JSON:-}" ]] || KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
-    kbar_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "failed")' "${KBAR_1M_JSON}")"
-    kbar_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason") or "")' "${KBAR_1M_JSON}")"
+    kbar_status="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d.get("status") if isinstance(d, dict) else None) or "failed")' "${KBAR_1M_JSON}" 2>/dev/null || echo failed)"
+    kbar_reason="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d.get("reason") if isinstance(d, dict) else None) or "")' "${KBAR_1M_JSON}" 2>/dev/null || true)"
     write_bounded_refresh_outcome "${kbar_status}" "${kbar_reason:-${kbar_status}}" "${KBAR_1M_JSON}"
     restore_bounded_source_refresh 0
     trap - EXIT INT TERM HUP PIPE
     rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
+    if [[ "${kbar_status}" == "failed" && "${NON_BLOCKING_REFRESH:-false}" != "true" ]]; then
+      return 1
+    fi
     return 0
   fi
 
