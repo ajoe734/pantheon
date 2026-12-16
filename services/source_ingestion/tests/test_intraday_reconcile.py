@@ -1559,3 +1559,504 @@ def test_scheduled_intraday_real_shaped_401_and_403_credential_refusals_account_
     assert secret_token not in persisted_text and f"tail{status_code}" not in persisted_text
     assert secret_token not in json.dumps(failed_row) and f"tail{status_code}" not in json.dumps(failed_row)
     assert "request_url" not in json.dumps(outcome)
+
+
+# ---- read diagnostics: why a target symbol-day has no official row
+def _quote(symbol, *, day=DAY, **kw):
+    return {
+        "symbol": symbol,
+        "date": day,
+        "open": 100,
+        "high": 110,
+        "low": 95,
+        "close": 104,
+        "volume": 27_100_000,
+        "available_time": f"{day}T06:30:00Z",
+        **kw,
+    }
+
+
+def _line(body, source_id="s", **meta):
+    metadata = {**meta}
+    if body is not None:
+        metadata["body"] = body
+    return json.dumps({"source_id": source_id, "metadata": metadata})
+
+
+def _diagnosed(tmp_path, lines, symbols, *, day=DAY, days_arg=None):
+    snap = tmp_path / "off" / "normalized" / "tw_price_daily" / day
+    snap.mkdir(parents=True)
+    (snap / "a.jsonl").write_text("".join(f"{x}\n" for x in lines), encoding="utf-8")
+    store = _store(tmp_path / "store")
+    for s in symbols:
+        store.put_symbol_day(s, day, _bars(s, day=day, fetched=f"{day}T08:00:00Z"))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts/report_intraday_reconciliation.py"),
+        "--store-root",
+        str(tmp_path / "store"),
+        "--official-root",
+        str(tmp_path / "off"),
+    ]
+    if days_arg is not None:
+        cmd.extend(["--days", str(days_arg)])
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=tmp_path)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    return out.stdout, json.loads(out.stdout)
+
+
+def test_report_explains_text_body_beside_normalized_row_and_other_market_valid_row(tmp_path):
+    held = ["1101", "2317", "2330"]
+    day = "2026-12-15"
+    lines = [
+        _line(
+            f"RAW-TEXT {s},100,110",
+            source_id=f"collector:collector-tw-twse-price-history:{s}:abc",
+            normalized_row={
+                "symbol": s,
+                "symbol_canonical": f"{s}.TWSE",
+                "trade_date": day,
+                "exchange": "TWSE",
+                "market": "TW",
+                "open": 100,
+                "high": 110,
+                "low": 95,
+                "close": 104,
+                "volume_shares": 27_100_000,
+            },
+            collector_close={
+                "provisional": True,
+                "official": False,
+                "collector_source_id": "collector-tw-twse-price-history",
+                "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+                "bundle_sha256": "0" * 64,
+                "trade_date": day,
+            },
+        )
+        for s in held
+    ]
+    lines.append(_line(json.dumps(_quote("3105", day=day, market="TPEX")), source_id="tw-official:3105"))
+    text, report = _diagnosed(tmp_path, lines, [*held, "3105"], day=day)
+    assert report["summary"]["outcome_counts"] == {"no_official_row": 3, "pass": 1}
+    assert report["summary"]["decided_symbol_days"] == 4
+    assert report["summary"]["pass_rate"] == "0.25"
+    diag = report["official_read_diagnostics"]
+    assert diag["measured"] is True
+    assert diag["lines"] == {
+        "lines_read": 4,
+        "official_rows": 1,
+        "parse_failed": 3,
+        "missing_required_field": 0,
+        "no_trade_quote": 0,
+        "provisional_non_official": 0,
+    }
+    assert diag["unattributed_skipped_lines"] == 0
+    assert diag["target_missing_rows"]["by_cause"] == {"parse_failed": 3}
+    assert diag["target_missing_rows"]["count"] == 3
+    assert diag["target_missing_rows"]["examples_truncated"] is False
+    assert [e["symbol"] for e in diag["target_missing_rows"]["examples"]] == held
+    assert "RAW-TEXT" not in text
+
+
+def test_report_never_admits_provisional_collector_close_even_with_json_body_or_missing_body(tmp_path):
+    cc_meta = {
+        "provisional": True,
+        "official": False,
+        "collector_source_id": "collector-tw-twse-price-history",
+        "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+        "bundle_sha256": "1" * 64,
+        "trade_date": DAY,
+    }
+    # Case A: provisional JSON body with complete OHLCV alone on a day -> pending_official, never official truth
+    _, report_a = _diagnosed(
+        tmp_path / "a",
+        [_line(json.dumps(_quote("2330", market="TWSE")), collector_close=cc_meta)],
+        ["2330"],
+    )
+    assert report_a["summary"]["outcome_counts"] == {"pending_official": 1}
+    assert report_a["summary"]["decided_symbol_days"] == 0
+    assert report_a["official_read_diagnostics"]["lines"]["provisional_non_official"] == 1
+    assert report_a["official_read_diagnostics"]["lines"]["official_rows"] == 0
+    assert report_a["official_read_diagnostics"]["target_missing_rows"]["by_cause"] == {"provisional_non_official": 1}
+
+    # Case B: provisional JSON body alongside valid TPEx official row -> no_official_row + pass, never provisional truth
+    _, report_b = _diagnosed(
+        tmp_path / "b",
+        [
+            _line(json.dumps(_quote("2330", market="TWSE")), collector_close=cc_meta),
+            _line(json.dumps(_quote("3105", market="TPEX"))),
+        ],
+        ["2330", "3105"],
+    )
+    assert report_b["summary"]["outcome_counts"] == {"no_official_row": 1, "pass": 1}
+    assert report_b["official_read_diagnostics"]["target_missing_rows"]["by_cause"] == {"provisional_non_official": 1}
+
+    # Case C: collector record with NO body, falling back to normalized_row carrying trade_date/volume_shares only
+    _, report_c = _diagnosed(
+        tmp_path / "c",
+        [
+            _line(
+                None,
+                normalized_row={"symbol": "2317", "trade_date": DAY, "close": 104, "volume_shares": 1000},
+                collector_close=cc_meta,
+            )
+        ],
+        ["2317"],
+    )
+    assert report_c["summary"]["outcome_counts"] == {"pending_official": 1}
+    assert report_c["official_read_diagnostics"]["lines"]["missing_required_field"] == 1
+    assert report_c["official_read_diagnostics"]["target_missing_rows"]["by_cause"] == {"missing_required_field": 1}
+
+
+def test_report_separates_skip_categories_and_counts_reconcile(tmp_path):
+    lacking = _quote("1102")
+    del lacking["close"]
+    nothing = dict.fromkeys(("open", "high", "low", "close", "volume"))
+    all_null_with_vol = dict.fromkeys(("open", "high", "low", "close"))
+    all_null_with_vol["volume"] = 10_000
+    no_trade_zero_vol = dict.fromkeys(("open", "high", "low", "close"))
+    no_trade_zero_vol["volume"] = 0
+
+    lines = [
+        "{broken",
+        "[1]",
+        "",
+        _line(json.dumps(_quote("1101", open="abc"))),          # parse_failed (bad number)
+        _line(json.dumps(_quote("1107", open=True))),           # parse_failed (bool price)
+        _line(json.dumps(lacking)),                             # missing_required_field (missing close)
+        _line(json.dumps(_quote("1103", volume=None))),         # missing_required_field (valid prices, null vol)
+        _line(json.dumps(_quote("1108", **all_null_with_vol))), # missing_required_field (null prices, vol > 0)
+        _line(json.dumps(_quote("1104", **nothing))),           # no_trade_quote (all null)
+        _line(json.dumps(_quote("1109", **no_trade_zero_vol))), # no_trade_quote (null prices, vol == 0)
+        _line(json.dumps({"date": DAY}), normalized_row={"symbol": "1105", "date": DAY}),  # missing_required_field
+        _line("RAW-TEXT 2330", normalized_row={"symbol": "2330", "date": DAY}),            # parse_failed alongside valid 2330
+        _line(json.dumps(_quote("2330"))),                      # valid official row
+    ]
+    universe = ["1101", "1102", "1103", "1104", "1105", "1106", "1107", "1108", "1109", "2330"]
+    _, report = _diagnosed(tmp_path, lines, universe)
+    diag = report["official_read_diagnostics"]
+    counts = diag["lines"]
+    assert counts == {
+        "lines_read": 12,
+        "official_rows": 1,
+        "parse_failed": 5,
+        "missing_required_field": 4,
+        "no_trade_quote": 2,
+        "provisional_non_official": 0,
+    }
+    assert counts["lines_read"] == sum(v for k, v in counts.items() if k != "lines_read")
+    assert diag["unattributed_skipped_lines"] == 2
+    missing = diag["target_missing_rows"]
+    assert missing["by_cause"] == {
+        "missing_required_field": 4,
+        "no_source_line": 1,
+        "no_trade_quote": 2,
+        "parse_failed": 2,
+    }
+    assert missing["count"] == sum(missing["by_cause"].values()) == 9
+    assert missing["examples_truncated"] is False
+    # 2330 had a valid official row so it passed and does not appear in target_missing_rows
+    assert report["summary"]["outcome_counts"] == {"no_official_row": 9, "pass": 1}
+    assert report["summary"]["pass_rate"] == "0.1"
+
+
+def test_report_diagnostics_on_empty_sample_absent_date_and_bounded_examples(tmp_path):
+    _, empty = _diagnosed(tmp_path / "e", [], [])
+    diag = empty["official_read_diagnostics"]
+    assert set(diag["lines"].values()) == {0}
+    assert diag["target_missing_rows"]["count"] == 0
+    assert empty["summary"]["pass_rate"] is None
+
+    _, absent = _diagnosed(tmp_path / "a", ["{broken"], ["2330"])
+    diag_absent = absent["official_read_diagnostics"]
+    assert diag_absent["target_missing_rows"]["by_cause"] == {"official_date_absent": 1}
+    assert absent["summary"]["outcome_counts"] == {"pending_official": 1}
+
+    many_syms = [f"{1000 + i}" for i in range(105)]
+    _, bounded = _diagnosed(tmp_path / "b", ["{broken"], many_syms)
+    missing_b = bounded["official_read_diagnostics"]["target_missing_rows"]
+    assert missing_b["count"] == 105
+    assert len(missing_b["examples"]) == 100
+    assert missing_b["examples_truncated"] is True
+
+    # diagnose_since excludes earlier-date target skip attribution while still counting line_counts
+    off_root = tmp_path / "since"
+    (off_root / "normalized" / "tw_price_daily" / "2026-11-09").mkdir(parents=True)
+    (off_root / "normalized" / "tw_price_daily" / "2026-11-09" / "a.jsonl").write_text(
+        _line("BAD-DAY-1", normalized_row={"symbol": "2330", "date": "2026-11-09"}) + "\n",
+        encoding="utf-8",
+    )
+    (off_root / "normalized" / "tw_price_daily" / DAY).mkdir(parents=True)
+    (off_root / "normalized" / "tw_price_daily" / DAY / "a.jsonl").write_text(
+        _line("BAD-DAY-2", normalized_row={"symbol": "2330", "date": DAY}) + "\n",
+        encoding="utf-8",
+    )
+    off = OfficialDaily.from_snapshot(off_root, diagnose_symbols=["2330"], diagnose_since=DAY)
+    assert off.line_counts["parse_failed"] == 2
+    assert off.skip_cause("2330", "2026-11-09") is None
+    assert off.skip_cause("2330", DAY) == "parse_failed"
+
+
+def test_diagnostics_are_unmeasured_without_run_files(tmp_path, monkeypatch):
+    import importlib.util
+
+    off = OfficialDaily([], [])
+    assert off.line_counts is None
+    assert off.skip_cause("2330", DAY) is None
+
+    spec = importlib.util.spec_from_file_location("rep_diag", ROOT / "scripts/report_intraday_reconciliation.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    diag_direct = mod._official_diagnostics(OfficialDaily([], [DAY]), ["2330"], [DAY])
+    assert diag_direct == {
+        "measured": False,
+        "lines": None,
+        "unattributed_skipped_lines": None,
+        "target_missing_rows": {
+            "count": 1,
+            "by_cause": {"not_measured": 1},
+            "examples": [{"symbol": "2330", "session_date": DAY, "cause": "not_measured"}],
+            "examples_truncated": False,
+        },
+    }
+
+    days = _hosted_official(tmp_path / "off", days=1, codes=("2330",))
+    store = _store(tmp_path / "store")
+    store.put_symbol_day("2317", days[0], _bars("2317", day=days[0], fetched=f"{days[0]}T08:00:00Z"))
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    rep = mod.build_report(tmp_path / "store", tmp_path / "off", None, None)
+    diag = rep["official_read_diagnostics"]
+    assert diag["measured"] is False
+    assert diag["lines"] is None
+    assert diag["unattributed_skipped_lines"] is None
+    assert diag["target_missing_rows"]["by_cause"] == {"not_measured": 1}
+
+
+def test_existing_valid_official_rows_ohlcv_ref_and_pass_rate_unchanged(tmp_path):
+    valid_line = _line(json.dumps(_quote("2330", market="TWSE")), source_id="tw-official:tw_price_daily:TWSE:2330")
+    clean_root = tmp_path / "clean"
+    mixed_root = tmp_path / "mixed"
+    for root in (clean_root, mixed_root):
+        (root / "normalized" / "tw_price_daily" / DAY).mkdir(parents=True)
+    (clean_root / "normalized" / "tw_price_daily" / DAY / "a.jsonl").write_text(valid_line + "\n", encoding="utf-8")
+    (mixed_root / "normalized" / "tw_price_daily" / DAY / "a.jsonl").write_text(
+        valid_line + "\n" + "{broken\n" + _line("TEXT", normalized_row={"symbol": "2317", "date": DAY}) + "\n",
+        encoding="utf-8",
+    )
+
+    clean_off = OfficialDaily.from_snapshot(clean_root)
+    mixed_off = OfficialDaily.from_snapshot(mixed_root, diagnose_symbols=["2330", "2317"])
+    c_row = clean_off.rows_for("2330", DAY)[0]
+    m_row = mixed_off.rows_for("2330", DAY)[0]
+    assert m_row.ohlcv() == c_row.ohlcv()
+    assert m_row.market == c_row.market == "TWSE"
+    assert m_row.available_at == c_row.available_at
+    assert m_row.ref == c_row.ref
+
+    store = _store(tmp_path / "store")
+    store.put_symbol_day("2330", DAY, _bars("2330"))
+    c_res = reconcile_symbol_day(store, clean_off, "2330", DAY, CFG, clock=lambda: NOW, write=False)
+    m_res = reconcile_symbol_day(store, mixed_off, "2330", DAY, CFG, clock=lambda: NOW, write=False)
+    assert m_res.outcome == c_res.outcome == "pass"
+    assert m_res.official == c_res.official
+    assert m_res.source_refs == c_res.source_refs
+    assert pass_rate_summary([m_res], CFG) == pass_rate_summary([c_res], CFG)
+
+
+def test_blank_symbol_preserves_date_presence_quarantine_and_missing_field_count(tmp_path):
+    day = "2026-12-15"
+    # 1. Exact CLI reproduction: accepted 2330 minutes + single non-provisional blank-symbol body
+    for name, body in (
+        ("dict_empty", {"symbol": "", "date": day}),
+        ("json_empty", json.dumps({"symbol": "", "date": day})),
+        ("spaces", {"symbol": "   ", "date": day}),
+        ("none_sym", {"symbol": None, "date": day}),
+    ):
+        _, rep = _diagnosed(tmp_path / name, [_line(body)], ["2330"], day=day)
+        assert rep["summary"]["outcome_counts"] == {"no_official_row": 1}
+        assert rep["summary"]["decided_symbol_days"] == 1
+        assert rep["summary"]["pass_rate"] == "0"
+        diag = rep["official_read_diagnostics"]
+        assert diag["lines"] == {
+            "lines_read": 1,
+            "official_rows": 0,
+            "parse_failed": 0,
+            "missing_required_field": 1,
+            "no_trade_quote": 0,
+            "provisional_non_official": 0,
+        }
+        assert diag["unattributed_skipped_lines"] == 1
+        assert diag["target_missing_rows"]["by_cause"] == {"no_source_line": 1}
+
+    # Write-mode reconcile_day still enters the quarantine branch when only blank-symbol row exists
+    off_w = tmp_path / "write_q" / "off"
+    (off_w / "normalized" / "tw_price_daily" / day).mkdir(parents=True)
+    (off_w / "normalized" / "tw_price_daily" / day / "a.jsonl").write_text(
+        _line({"symbol": "", "date": day}) + "\n", encoding="utf-8"
+    )
+    store_w = _store(tmp_path / "write_q" / "store")
+    store_w.put_symbol_day("2330", day, _bars("2330", day=day, fetched=f"{day}T08:00:00Z"))
+    official_w = OfficialDaily.from_snapshot(off_w, diagnose_symbols=["2330"], diagnose_since=day)
+    assert day in official_w.dates_present
+    assert official_w.rows_for("", day) == []
+    res_w = reconcile_day(
+        store_w,
+        official_w,
+        day,
+        CFG,
+        clock=lambda: datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc),
+        write=True,
+    )
+    assert len(res_w) == 1 and res_w[0].outcome == "no_official_row"
+    assert store_w.symbol_day_status("2330", day) == "quarantined"
+
+    # 2. Blank symbol with complete OHLCV: preserves date presence, counts missing_required_field, never admits row
+    _, rep_full = _diagnosed(
+        tmp_path / "full_ohlcv_blank_sym",
+        [_line(_quote("", day=day))],
+        ["2330"],
+        day=day,
+    )
+    assert rep_full["summary"]["outcome_counts"] == {"no_official_row": 1}
+    assert rep_full["summary"]["decided_symbol_days"] == 1
+    assert rep_full["summary"]["pass_rate"] == "0"
+    assert rep_full["official_read_diagnostics"]["lines"]["official_rows"] == 0
+    assert rep_full["official_read_diagnostics"]["lines"]["missing_required_field"] == 1
+
+    # 3. Blank symbol in body with fallback symbol in normalized_row: attributes missing_required_field to 2330
+    _, rep_fb = _diagnosed(
+        tmp_path / "fallback_norm",
+        [_line({"symbol": "", "date": day}, normalized_row={"symbol": "2330", "trade_date": day})],
+        ["2330"],
+        day=day,
+    )
+    assert rep_fb["summary"]["outcome_counts"] == {"no_official_row": 1}
+    assert rep_fb["summary"]["decided_symbol_days"] == 1
+    assert rep_fb["summary"]["pass_rate"] == "0"
+    assert rep_fb["official_read_diagnostics"]["unattributed_skipped_lines"] == 0
+    assert rep_fb["official_read_diagnostics"]["target_missing_rows"]["by_cause"] == {"missing_required_field": 1}
+
+    # 4. Provisional collector_close with blank symbol: must NOT populate dates_present
+    _, rep_prov = _diagnosed(
+        tmp_path / "provisional_blank_sym",
+        [
+            _line(
+                {"symbol": "", "date": day},
+                collector_close={"provisional": True, "official": False, "trade_date": day},
+            )
+        ],
+        ["2330"],
+        day=day,
+    )
+    assert rep_prov["summary"]["outcome_counts"] == {"pending_official": 1}
+    assert rep_prov["summary"]["decided_symbol_days"] == 0
+    assert rep_prov["summary"]["pass_rate"] is None
+    assert rep_prov["official_read_diagnostics"]["lines"]["provisional_non_official"] == 1
+    assert rep_prov["official_read_diagnostics"]["unattributed_skipped_lines"] == 1
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+def test_session_matches_full_reconciliation_with_conflicts_and_components(tmp_path, reader):
+    root = _write_snapshot(tmp_path / "off")
+    prior = "2026-11-09"
+    comp = root / "normalized/tw_price_daily_volume_components" / DAY / "c.jsonl"
+    with comp.open("a") as handle:
+        for sym, day in [("2330", prior), ("9999", DAY)]:
+            print(json.dumps(dict(symbol=sym, date=day, category="block", volume=1, unit="shares")), file=handle)
+
+    extras = [_quote("6488.TWO"), _quote("6488.TPEX", close=105), _quote("9999.TW"),
+              _quote("2317", day=prior)]
+    if reader == "run_files":
+        lines = [_line(q) for q in extras]
+        lines.append(_line(_quote("2317"), collector_close={"provisional": True}))
+        (root / "normalized/tw_price_daily/extra.jsonl").write_text("\r\n".join(lines))
+    else:
+        pytest.importorskip("pyarrow")
+        from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+        store = DailyBarsStore(root)
+        quotes = [*extras, _quote("2330.TWSE", volume=REGULAR + sum(CATS.values()))]
+        for day in (prior, DAY):
+            store.write_day(day, [
+                dict(q, market="TW", trade_date=day, available_time=None, source_id="s", lineage_ref="run",
+                     content_hash=f"{day}-{q['symbol']}", adjusted=False) for q in quotes if q["date"] == day
+            ], ingest_run_id="run")
+
+    symbols = ["2330", "6488", "2317"]
+    full = OfficialDaily.from_snapshot(root, reader=reader)
+    scoped = OfficialDaily.from_snapshot(root, reader=reader, session_date=DAY, symbols=symbols)
+    assert full.dates_present == {prior, DAY} and scoped.dates_present == {DAY}
+    assert set(scoped._components) == {("2330", DAY)}
+    assert scoped.line_counts == full.line_counts
+    assert len(scoped.rows_for("6488", DAY)) == 2
+    assert not scoped.rows_for("2317", prior) and not scoped.rows_for("9999", DAY)
+    minutes = _store(tmp_path / "minutes")
+    for sym in symbols:
+        minutes.put_symbol_day(sym, DAY, _bars(sym))
+    expected = reconcile_day(minutes, full, DAY, CFG, symbols=symbols, clock=lambda: NOW, write=False)
+    results = reconcile_day(minutes, scoped, DAY, CFG, symbols=symbols, clock=lambda: NOW)
+    assert results == expected
+    by_symbol = {r.symbol: r for r in results}
+    assert by_symbol["2330"].outcome == "pass"
+    assert by_symbol["2330"].source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+    assert by_symbol["6488"].outcome == "official_row_conflict"
+    assert by_symbol["2317"].outcome == "no_official_row"
+    for sym in ("6488", "2317"):
+        assert minutes.quarantine_path(sym, DAY).exists()
+        assert _run(minutes, scoped, sym, write=False).outcome == "already_quarantined"
+    # Even a single unreadable component must still invalidate an otherwise valid basis.
+    (comp.parent / "bad.jsonl").write_text("{broken\n")
+    invalid = OfficialDaily.from_snapshot(root, reader=reader, session_date=DAY, symbols=["2330"])
+    assert _run(minutes, invalid, write=False).outcome == "fail"
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+def test_session_distinguishes_absent_day_from_absent_symbol(tmp_path, reader):
+    if reader == "run_files":
+        path = tmp_path / "daily.jsonl"
+        path.write_text(_line(_quote("2330"), collector_close={"official": False}) + "\n")
+    else:
+        _hosted_official(tmp_path, days=1, codes=["9999"])
+
+    def load():
+        return OfficialDaily.from_snapshot(tmp_path, reader=reader, session_date=DAY, symbols=["2330"])
+
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars())
+    assert _run(store, load(), write=False).outcome == "pending_official"
+    if reader == "run_files":
+        # A non-provisional blank symbol establishes the partition, never a bar.
+        with path.open("a") as handle:
+            print(_line(_quote(" ")), file=handle)
+    else:
+        _hosted_official(tmp_path, days=9, codes=["9999"])
+    assert _run(store, load(), write=False).outcome == "no_official_row"
+
+
+def test_session_rejects_daily_bar_generation_change(tmp_path, monkeypatch):
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    day = _hosted_official(tmp_path, days=1)[0]
+    read = DailyBarsReader.read_range
+
+    def replace_after_read(self, *args, **kwargs):
+        result = read(self, *args, **kwargs)
+        store = DailyBarsStore(tmp_path)
+        rows = store._read_day_rows(store.read_manifest(day))
+        store.write_day(day, [dict(r, close=r["close"] + 1, content_hash="changed") for r in rows.values()],
+                        ingest_run_id="bump")
+        return result
+
+    monkeypatch.setattr(DailyBarsReader, "read_range", replace_after_read)
+    with pytest.raises(ReconcileError, match="changed during reconciliation"):
+        OfficialDaily.from_snapshot(tmp_path, reader="daily_bars", session_date=day, symbols=["2330"])
+
+
+def test_session_batches_venue_forms_at_full_universe_size(tmp_path):
+    day = _hosted_official(tmp_path, days=1, codes=["1000", "1199"])[0]
+    symbols = [str(code) for code in range(1000, 1200)]
+    scoped = OfficialDaily.from_snapshot(tmp_path, reader="daily_bars", session_date=day, symbols=symbols)
+    assert set(scoped._rows) == {("1000", day), ("1199", day)}

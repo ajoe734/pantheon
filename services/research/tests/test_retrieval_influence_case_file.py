@@ -4,6 +4,7 @@ Owner responses are controlled fixtures. This proves source integration and
 failure handling; it makes no hosted, retrieval-quality or trading claim.
 """
 from copy import deepcopy
+from datetime import timedelta
 import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -380,9 +381,23 @@ def test_existing_rows_are_not_rewritten_and_keep_their_original_reason(issued_r
     before = json.loads(store.path.read_text())
     new = post(client, {**BODY, "persona_id": "p-new"})
     assert new["case_file_id"] and new["case_file_unavailable_reason"] is None
-    after = {r["demand_id"]: r for r in store.list(TENANT)}
+    before_read_bytes = store.path.read_bytes()
+    after_rows = store.list(TENANT)
+    after = {r["demand_id"]: r for r in after_rows}
     assert after[old["demand_id"]]["case_file_unavailable_reason"] == "case_file_caller_context_missing"
     assert after[old["demand_id"]]["case_file"] is None
     flat = json.dumps(before, sort_keys=True)
     assert json.dumps(after[old["demand_id"]], sort_keys=True) in flat
-    assert ResearchDemandStore(store.path).list(TENANT) == store.list(TENANT)  # reading never rewrites
+    assert ResearchDemandStore(store.path, now=store._now).list(TENANT) == after_rows  # reading never rewrites
+    assert store.path.read_bytes() == before_read_bytes
+
+    expired_rows = ResearchDemandStore(store.path, now=lambda: T0 + timedelta(days=31)).list(TENANT)
+    expired_by_id = {r["demand_id"]: r for r in expired_rows}
+    assert set(expired_by_id) == set(after)
+    assert all(r["status"] == "expired" for r in expired_rows)
+    assert expired_by_id[old["demand_id"]]["case_file_unavailable_reason"] == "case_file_caller_context_missing"
+    assert expired_by_id[old["demand_id"]]["case_file"] is None
+    assert expired_by_id[new["demand_id"]]["case_file_id"] == new["case_file_id"]
+    assert expired_by_id[new["demand_id"]]["case_file_unavailable_reason"] is None
+    assert store.path.read_bytes() == before_read_bytes
+    assert store.list(TENANT) == after_rows

@@ -732,6 +732,7 @@ TASK_ID_COMMAND_ARG_INDEX: dict[str, int] = {
     "progress": 0,
     "note": 0,
     "reopen": 0,
+    "resume_integration": 0,
     "handoff": 0,
     "blocker": 0,
     "done": 0,
@@ -6798,28 +6799,26 @@ def _apply_approved_assignment_restoration(
 
 
 def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
-    """Restore a blocked, exactly-reviewed PR to integration eligibility.
-
-    ``reopen`` means the implementation is no longer accepted and therefore
-    intentionally clears its frozen delivery binding. It must not be used for
-    a transient failure in the serialized integrator itself: doing so loses a
-    valid exact-head approval and creates an avoidable second review cycle.
-
-    This recovery command is deliberately narrower. Only local Human/Ops can
-    use it, only from ``blocked``, and only when the stored PR delivery,
-    review, and GitHub bridge evidence still identify the same approved head.
-    The auto-integrator independently re-reads the live PR, checks, and gate
-    before it can merge anything.
-    """
-
+    """Return an existing approval to the integrator. Never grant a new approval."""
     if len(args) < 2:
         raise SystemExit("Usage: resume_integration <task-id> <message>")
     task_id, message = args[0], args[1]
-    if current_actor() != "Human/Ops":
-        raise SystemExit("Only local Human/Ops may resume a blocked reviewed integration")
+    actor = current_actor()
+    if actor not in {"Orchestrator", "Human/Ops"} or os.environ.get("ORCH_RUN_ID"):
+        raise SystemExit("Only the local task manager may resume integration")
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
+
+    # Automatic recovery cannot release a hold or reverse a human decision.
+    if actor == "Orchestrator":
+        if task.get("status") != "review_approved" or any(task.get(k) for k in (
+            "paused", "manual_hold", "operator_hold", "operator_pause", "waiting_for",
+            "operator_authorization_required", "dispatch_hold_reason", "operator_acceptance",
+            "pending_review_decision", "external_gate", "non_dispatchable",
+        )) or any(b.get("task_id") == task_id and b.get("status") == "open"
+                  for b in state.get("blockers", [])):
+            raise SystemExit("Cannot release a hold or change a review decision")
 
     # Audit and gate interpretation are shared with the merge gate.
     git_scripts = str(ROOT / "scripts" / "git")
@@ -6827,17 +6826,10 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
         sys.path.insert(0, git_scripts)
     import task_review_merge_gate as review_gate
 
-    # A review_approved row is only eligible when the original reviewer was
-    # replaced after approval (approval_reviewer_mismatch).  Everything else
-    # keeps the existing blocked-only lifecycle rule.
-    restore = (
-        str(task.get("status") or "").strip().lower() == "review_approved"
-        or str(task.get("status") or "").strip().lower() == "blocked"
-    )
     audit_events: list[dict[str, Any]] | None = None
     audit_approval = None
     restoration = None
-    if restore:
+    if task.get("status") in {"review_approved", "blocked"}:
         try:
             audit_events = [
                 event
@@ -6931,7 +6923,7 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
     append_log(
         {
             "ts": timestamp,
-            "agent": "Human/Ops",
+            "agent": actor,
             "type": "integration_resumed",
             "task_id": task_id,
             "message": message,

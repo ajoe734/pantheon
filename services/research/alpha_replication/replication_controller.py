@@ -886,7 +886,7 @@ def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
 
     Every whole-market read of the scheduler (the due check's market boundary and each batch) holds
     ``MARKET_EVALUATION_LOCK``, so none of it runs beside a hypothesis-card readiness load or gate evaluation (they
-    would not fit the 768 MB container together); a card that finds the lock taken is deferred, nothing spent.
+    would not fit the 1024 MiB container together); a card that finds the lock taken is deferred, nothing spent.
     Nor does it start on top of what a card left resident: the step is refused, nothing read or recorded as done,
     until ``replace_process_image_for_card`` gives it a new image. A weekly-limit check reads nothing and still runs.
     Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
@@ -997,7 +997,7 @@ def card_blocked_by_retained_memory(tick: Mapping[str, Any]) -> bool:
 
     One card evaluation leaves the backtest stack resident (vectorbt, plotly, numba: about 320 MiB RSS even on a tiny
     store; 700 MiB measured with the real backend) and a template batch or dataset load leaves its allocator arenas,
-    all above the guard's 243 MiB start line at the 768 MiB cap. Nothing in the process can give that back, so
+    all above the guard's 281 MiB start line at the 1024 MiB cap. Nothing in the process can give that back, so
     without a new process image no later card could ever start (measured: deferred on every tick, indefinitely)."""
     from services.research.alpha_replication.revalidation_worker import MARKET_READ_REFUSED
 

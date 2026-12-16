@@ -164,3 +164,26 @@ USING (tenant_id = current_setting('pantheon.current_tenant', true)
 
 GRANT SELECT, INSERT ON retrieval_query_log TO pantheon_retrieval;
 GRANT SELECT, INSERT ON retrieval_query_labels TO pantheon_retrieval;
+
+-- Signed replay context receipt bound 1:1 to query_log_id in the same INSERT transaction.
+-- NULL on historical rows and when no replay signing key is configured; bounded to 8 KiB.
+ALTER TABLE retrieval_query_log ADD COLUMN IF NOT EXISTS replay_context JSONB;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'retrieval_query_log'::regclass
+          AND conname = 'chk_retrieval_query_log_replay_context_bounded'
+    ) THEN
+        ALTER TABLE retrieval_query_log
+            ADD CONSTRAINT chk_retrieval_query_log_replay_context_bounded
+            CHECK (
+                replay_context IS NULL
+                OR (
+                    jsonb_typeof(replay_context) = 'object'
+                    AND octet_length(replay_context::text) <= 8192
+                    AND replay_context ->> 'query_log_id' = query_log_id::text
+                )
+            );
+    END IF;
+END $$;

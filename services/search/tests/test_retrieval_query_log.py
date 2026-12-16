@@ -33,6 +33,8 @@ BODY = {"query": "台積電 法說", "retrieval_mode": "hybrid", "request_id": "
 
 
 def test_every_served_query_is_recorded(client_factory):
+    from services.search.filters import SearchAccessContext, SearchRequest
+
     backend = _backend()
     with client_factory(backend) as client:
         assert client.post("/api/search/query", json=BODY).status_code == 200
@@ -40,6 +42,11 @@ def test_every_served_query_is_recorded(client_factory):
     assert kwargs["query"] == "台積電 法說" and kwargs["retrieval_mode"] == "hybrid"
     assert kwargs["caller_decision_type"] == "cycle_review" and kwargs["source_event_id"] == "evt-1"
     assert kwargs["request_id"] == "r1" and kwargs["latency_ms"] >= 0
+    assert isinstance(kwargs["request"], SearchRequest)
+    assert isinstance(kwargs["context"], SearchAccessContext)
+    assert kwargs["request"].request_id == "r1"
+    assert kwargs["request"].query == "台積電 法說"
+    assert kwargs["context"].persona_id == "p1" and kwargs["context"].workspace_id == "w1"
 
 
 def test_log_records_only_gateway_validated_hits(client_factory):

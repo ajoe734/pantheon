@@ -687,8 +687,8 @@ class _CapturingBackend:
         return hits
 
 
-def _record_served_query(backend: Any, capture: _CapturingBackend, response: Any, context: Any,
-                         body: Any, latency_ms: float) -> None:
+def _record_served_query(backend: Any, capture: _CapturingBackend, request: SearchRequest, response: Any,
+                         context: Any, body: Any, latency_ms: float) -> None:
     """Log what was actually served (gateway-validated, served order); a failed write fails the query."""
     by_id = {hit.id: hit for hit in capture.candidates}
     served = [by_id[r.result_id] for r in response.results if r.result_id in by_id]
@@ -697,6 +697,7 @@ def _record_served_query(backend: Any, capture: _CapturingBackend, response: Any
             context=context, request_id=body.request_id, query=body.query,
             retrieval_mode=response.retrieval_mode, hits=served, latency_ms=latency_ms,
             caller_decision_type=body.caller_decision_type, source_event_id=body.source_event_id,
+            request=request,
         )
     except SearchCapabilityUnavailableError:
         raise
@@ -1236,7 +1237,7 @@ def create_app(
             }
             if isinstance(gateway.retrieval_backend, _CapturingBackend):
                 # The body is finished: the log write is the only work left out of the latency.
-                _record_served_query(retrieval_backend, gateway.retrieval_backend, response, context, body,
+                _record_served_query(retrieval_backend, gateway.retrieval_backend, request, response, context, body,
                                      (_clock() - started) * 1000.0)
             return payload
         except SearchCapabilityUnavailableError as exc:
