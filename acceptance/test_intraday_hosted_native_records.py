@@ -4940,3 +4940,211 @@ def test_round19_decision_out_pcb_chain_identity_and_conflicts_cli(tmp_path):
         want_code=1, want_live_reason="live_observation_not_traceable",
     )
     assert rep["checks"]["chain:c2"]["persona_capital_binding_id"] == "pcb-B", rep["checks"]["chain:c2"]
+
+
+# ------------------------------------------------------------------ Review Round 20 CLI Regressions
+def test_round20_readmitted_recovery_timestamp_strictness_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+    from services.source_ingestion.intraday_store import _gz_bytes
+
+    day, sym = "2026-11-13", "2603"
+
+    def _build_readmitted_base(target_dir, *, refetch_time="2026-11-13T10:00:00Z", resolve_time="2026-11-13T10:00:00Z"):
+        build(target_dir)
+        _drop_base_sessions(target_dir)
+        store = IntradayStore(target_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        return add_readmitted_day(
+            store, sym, day,
+            quarantine_time=f"{day}T09:00:00+00:00",
+            refetch_time=refetch_time,
+            resolve_time=resolve_time,
+        )
+
+    def _rewrite_readmitted_rows(case_dir, mutate_fn):
+        rpath = case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.readmitted.jsonl.gz"
+        with gzip.open(rpath, "rt", encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        mutate_fn(rows)
+        payload = _gz_bytes(_canonical(r) for r in rows)
+        rpath.write_bytes(payload)
+        new_sha = _sha256(payload)
+        spath = case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json"
+        srec = json.loads(spath.read_text(encoding="utf-8"))
+        srec["shard_sha256"] = new_sha
+        srec["source_refs"]["readmitted_rows_sha256"] = new_sha
+        write(spath, srec)
+
+    def _rewrite_refetch_raw_envelope(case_dir, mutate_fn):
+        raw_files = sorted((case_dir / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+        assert len(raw_files) == 1, raw_files
+        rpath = raw_files[0]
+        with gzip.open(rpath, "rt", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        mutate_fn(lines[0]["_envelope"])
+        rpath.write_bytes(_gz_bytes(_canonical(obj) for obj in lines))
+
+    def _edit_json(path, mutate_fn):
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        mutate_fn(obj)
+        write(path, obj)
+
+    def _assert_rejected_cli(case_dir, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 19, (tag, sessions)
+        assert any(
+            r.get("date") == day and r.get("symbol") == sym and r.get("reason") == "invalid_or_missing_time"
+            for r in sessions["rejected_symbol_days"]
+        ), (tag, sessions["rejected_symbol_days"])
+
+    def _assert_passed_cli(case_dir, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 0 and rep["verdict"] == "passed", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 20, (tag, sessions)
+        assert sessions["rejected_symbol_days"] == [], (tag, sessions["rejected_symbol_days"])
+
+    # Baseline passed with 20 sessions.
+    base_dir = tmp_path / "r20_base"
+    _build_readmitted_base(base_dir)
+    _assert_passed_cli(base_dir, "baseline")
+
+    # Confirm native readmit_after_refetch rejects +00:60 and sub-microsecond .0000001Z.
+    for bad_tag, bad_stamp in (
+        ("native_00_60", f"{day}T11:00:00+00:60"),
+        ("native_sub_us", f"{day}T10:00:00.0000001Z"),
+    ):
+        nat_store = IntradayStore(tmp_path / f"r20_{bad_tag}" / "store",
+                                  usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+        res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+        bad_rows = bars(sym, day)
+        bad_rows[-1]["close"] = 120.0
+        nat_store.clock = lambda: q_ts
+        nat_store.put_symbol_day(
+            sym, day, [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bad_rows],
+            raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=bad_rows),
+        )
+        off = OfficialDaily([official(sym, day)], [day])
+        assert reconcile_symbol_day(nat_store, off, sym, day, CFG, clock=lambda: q_ts).outcome == "fail"
+        refetch_rows = [{**b, "fetched_at": f"{day}T10:00:00Z"} for b in bars(sym, day)]
+        refetch_rows[135]["fetched_at"] = bad_stamp
+        nat_res = readmit_after_refetch(nat_store, off, sym, day, refetch_rows, CFG, clock=lambda: res_ts)
+        assert (nat_res.outcome, nat_res.reason) == ("fail", "refetch_not_after_quarantine"), (bad_tag, nat_res)
+
+    # Negative 1 & 2: .readmitted.jsonl.gz rows[135].fetched_at with synced SHA.
+    for tag, bad_stamp in (
+        ("readmitted_row_00_60", f"{day}T11:00:00+00:60"),
+        ("readmitted_row_sub_us", f"{day}T10:00:00.0000001Z"),
+    ):
+        case_dir = tmp_path / f"r20_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        _rewrite_readmitted_rows(case_dir, lambda rows, s=bad_stamp: rows[135].update(fetched_at=s))
+        _assert_rejected_cli(case_dir, tag)
+
+    # Negative 3: raw.refetch _envelope.fetched_at.
+    for tag, bad_stamp in (
+        ("refetch_env_00_60", f"{day}T11:00:00+00:60"),
+        ("refetch_env_sub_us", f"{day}T10:00:00.0000001Z"),
+    ):
+        case_dir = tmp_path / f"r20_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        _rewrite_refetch_raw_envelope(case_dir, lambda env, s=bad_stamp: env.update(fetched_at=s))
+        _assert_rejected_cli(case_dir, tag)
+
+    # Negative 4: sidecar.fetched_at.
+    for tag, bad_stamp in (
+        ("sidecar_fetched_00_60", f"{day}T11:00:00+00:60"),
+        ("sidecar_fetched_sub_us", f"{day}T10:00:00.0000001Z"),
+    ):
+        case_dir = tmp_path / f"r20_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        _edit_json(case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json",
+                   lambda srec, s=bad_stamp: srec.update(fetched_at=s))
+        _assert_rejected_cli(case_dir, tag)
+
+    # Negative 5: synced qrec.quarantined_at & sidecar.quarantine_quarantined_at.
+    for tag, bad_stamp in (
+        ("qrec_quarantined_00_60", f"{day}T10:00:00+00:60"),
+        ("qrec_quarantined_sub_us", f"{day}T09:00:00.0000001Z"),
+    ):
+        case_dir = tmp_path / f"r20_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        _edit_json(case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json",
+                   lambda qrec, s=bad_stamp: qrec.update(quarantined_at=s))
+        _edit_json(case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json",
+                   lambda srec, s=bad_stamp: srec.update(quarantine_quarantined_at=s))
+        _assert_rejected_cli(case_dir, tag)
+
+    # Negative 6: synced qrec.resolved_at & sidecar.quarantine_resolved_at.
+    for tag, bad_stamp in (
+        ("qrec_resolved_00_60", f"{day}T11:00:00+00:60"),
+        ("qrec_resolved_sub_us", f"{day}T10:00:00.0000001Z"),
+    ):
+        case_dir = tmp_path / f"r20_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        _edit_json(case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json",
+                   lambda qrec, s=bad_stamp: qrec.update(resolved_at=s))
+        _edit_json(case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json",
+                   lambda srec, s=bad_stamp: srec.update(quarantine_resolved_at=s))
+        _assert_rejected_cli(case_dir, tag)
+
+    # Negative 7: additional recovery stamps (reconciled_at, bar_availability_ts, stored_at, detail.checked_at).
+    for tag, rel_path, mutator in (
+        (
+            "sidecar_reconciled_00_60",
+            f"store/normalized/tw_price_1m_reconciled/{day}/{sym}.json",
+            lambda obj: obj.update(reconciled_at=f"{day}T11:00:00+00:60"),
+        ),
+        (
+            "sidecar_avail_sub_us",
+            f"store/normalized/tw_price_1m_reconciled/{day}/{sym}.json",
+            lambda obj: obj.update(bar_availability_ts=f"{day}T10:00:00.0000001Z"),
+        ),
+        (
+            "manifest_stored_00_60",
+            f"store/normalized/tw_price_1m/{day}/manifest.json",
+            lambda obj: obj["symbols"][sym].update(stored_at=f"{day}T10:00:00+00:60"),
+        ),
+        (
+            "qrec_checked_00_60",
+            f"store/normalized/tw_price_1m_quarantine/{day}/{sym}.json",
+            lambda obj: obj["detail"].update(checked_at=f"{day}T10:00:00+00:60"),
+        ),
+    ):
+        case_dir = tmp_path / f"r20_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        _edit_json(case_dir / rel_path, mutator)
+        _assert_rejected_cli(case_dir, tag)
+
+    # Positive 1: equivalent +08:00 timezone offset on .readmitted.jsonl.gz rows[135].fetched_at with synced SHA.
+    pos_row_tz = tmp_path / "r20_pos_row_tz"
+    shutil.copytree(base_dir, pos_row_tz)
+    _rewrite_readmitted_rows(pos_row_tz, lambda rows: rows[135].update(fetched_at=f"{day}T18:00:00+08:00"))
+    _assert_passed_cli(pos_row_tz, "pos_row_tz")
+
+    # Positive 2: full native add_readmitted_day with 18:00:00+08:00.
+    pos_native_tz = tmp_path / "r20_pos_native_tz"
+    _build_readmitted_base(pos_native_tz, refetch_time=f"{day}T18:00:00+08:00", resolve_time=f"{day}T10:00:00Z")
+    _assert_passed_cli(pos_native_tz, "pos_native_tz")
+
+    # Positive 3: equivalent +08:00 timezone offsets across qrec, sidecar, and raw.refetch envelope.
+    pos_all_tz = tmp_path / "r20_pos_all_tz"
+    shutil.copytree(base_dir, pos_all_tz)
+    _edit_json(pos_all_tz / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json",
+               lambda qrec: qrec.update(quarantined_at=f"{day}T17:00:00+08:00", resolved_at=f"{day}T18:00:00+08:00"))
+    _edit_json(pos_all_tz / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json",
+               lambda srec: srec.update(
+                   fetched_at=f"{day}T18:00:00+08:00",
+                   quarantine_quarantined_at=f"{day}T17:00:00+08:00",
+                   quarantine_resolved_at=f"{day}T18:00:00+08:00",
+               ))
+    _rewrite_refetch_raw_envelope(pos_all_tz, lambda env: env.update(fetched_at=f"{day}T18:00:00+08:00"))
+    _assert_passed_cli(pos_all_tz, "pos_all_tz")
+
+    # Positive 4: legal microsecond precision via native add_readmitted_day.
+    pos_microsecond = tmp_path / "r20_pos_microsecond"
+    _build_readmitted_base(pos_microsecond, refetch_time=f"{day}T09:30:00.000001Z", resolve_time=f"{day}T10:00:00Z")
+    _assert_passed_cli(pos_microsecond, "pos_microsecond")
