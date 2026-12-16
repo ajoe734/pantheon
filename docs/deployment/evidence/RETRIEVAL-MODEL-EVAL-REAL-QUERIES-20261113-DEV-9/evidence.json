@@ -1,0 +1,48 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-9",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "problem_class": "RC2 case-file query attribution",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "comparison_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
+  "baseline_check": "The comparison commit is an ancestor of the base. No changes between them in services/search/evaluation or services/search/tests/test_retrieval*.",
+  "hosted_evidence": false,
+  "reproduction": {
+    "commit": "961003189b521389daac49a7e7c0160c18f7c897",
+    "command": "timeout 40 python3 -m pytest -q services/search/tests/test_retrieval_label_provenance.py",
+    "exit": 1,
+    "observed": "The same 150 distinct live_request fixtures had tenant, persona, request and returned source IDs but no caller or owner receipt. Empty db_labels yielded 0 qualified queries. Matching db_labels yielded 150.",
+    "after": "Both inventories yield 0. Formal evaluation stops before replay. The SQL regression exercises the real loader and rejects any read of the manual annotation table."
+  },
+  "contract": {
+    "entry_points": "load_recorded_cohort reads only bounded live requests and duplicate-event metadata under read-only pantheon_retrieval RLS. The public load_recorded still returns (rows, labels). It and the shared inventory/formal CLI use recover_owner_labels with duplicate detection beyond the read limit.",
+    "labels": "Only owner citations or verified helped marks that resolve to returned sources qualify. Reject missing subject persona, conflicting scope, caller, event or request, ambiguous returns and retries. Projections may omit the recorded search request ID. The exact request derived from the event is mandatory.",
+    "removed": "No retrieval_query_labels SQL, db_labels argument, early label acceptance, support kind or labelled_from_db total remains in the evaluator. The manual annotation table, its existing data, writer and RLS policies are unchanged.",
+    "runtime": "On demand. Existing limits of 5000 log rows and 2000 owner reads per invocation remain. No scheduled job or new persistent storage. No hosted writes or model changes."
+  },
+  "verification": [
+    {
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Temporary Python 3.12 environment under TMPDIR with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1. PANTHEON_RETRIEVAL_INTEGRATION_DSN targeted an isolated loopback pgvector/pgvector:0.8.0-pg16 via scripts/disposable_container.py with tmpfs data. Replay fixtures also used their own labelled disposable databases and fixed vectors.",
+      "coverage": "Identical inventory and formal denominators. With 150 signed contexts, 149 citations and one matching manual annotation, replay is refused. Supplying the final owner receipt on the same rows allows 750 replay rankings across five modes. Includes Memory helped outcomes, all five caller paths, duplicates beyond the limit, diversity, scope, context and read-only checks.",
+      "passed": 153,
+      "skipped": 0,
+      "warnings": 17,
+      "exit": 0,
+      "seconds": 145.14
+    },
+    {
+      "command": "timeout 60 python3 scripts/ci_test_inventory.py check && timeout 90 python3 scripts/check_test_wall_clock.py check",
+      "exit": 0
+    },
+    {
+      "command": "git grep -n -E 'db_labels|labelled_from_db|retrieval_query_labels' -- 'services/search/evaluation/*.py'",
+      "expected_exit": 1,
+      "result": "No matches"
+    }
+  ],
+  "collection_correction": "The intermediate replay anchor message overstated collection by one. The first integrated run collected and passed 151 tests with zero skips. The final run includes two additional conflicting-request cases.",
+  "parent_handoff": "After independent review and merge, RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted Search version verification, natural sample inventory and evaluation under services/search/evaluation/README.md, Read-only cohort inventory. No parent candidate or hosted acceptance changed.",
+  "residual_findings": []
+}
