@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
-  "tested_source_commit": "ea78a9fa3dbff8c5905fe0926e6ae6acda4a4014",
+  "tested_source_commit": "19e879da2e9d00cbce6a68cbe288a9984196f292",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -44,7 +44,7 @@
         }
       }
     },
-    "candidate_ea78a9fa3d": {
+    "candidate_19e879da2e": {
       "twse_first": {
         "outcome": "official_row_conflict",
         "reason": "conflicting_official_markets",
@@ -61,12 +61,27 @@
         "store_status": "quarantined",
         "official_ref_count": 2
       },
+      "reuse_validation_repro": {
+        "scenario": "09:00Z pass with 2330.TWSE (06:30Z), then prepend same-OHLCV alias 2330 (10:00Z) and reconcile at 11:00Z (and same-time order swap + readmitted reruns).",
+        "da7be53eb7_reopen": "unchanged=True, reconciled_at and 271 bar_availability_ts stayed 09:00Z, record kept 06:30Z/line 1 while result cited line 2.",
+        "candidate_19e879da2e": {
+          "unchanged": false,
+          "official_available_at": "2026-11-10T10:00:00Z",
+          "reconciled_at": "2026-11-10T11:00:00Z",
+          "bar_availability_ts": "2026-11-10T11:00:00Z",
+          "record_official_line": 2,
+          "record_official_rows_count": 2,
+          "readable_bars": 271,
+          "all_bars_availability_ts": "2026-11-10T11:00:00Z"
+        }
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with both official refs and zero writes.",
         "Refetch readmission (readmit_after_refetch) rejects fresh bars with official_row_conflict / conflicting_official_markets and keeps readable_bars == 0.",
         "daily_bars reader (full snapshot and post-close session_date+symbols scope) rejects 2330.TWSE + 2330.TPEX and 2330.TWSE + 2330.TWO with reader='daily_bars' provenance refs.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
+        "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + official_rows); prepended/appended later aliases, same-time alias order swaps, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, market='TW') stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
       ]
     }
@@ -75,14 +90,21 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 40,
+      "passed": 47,
+      "skipped": 0,
+      "failed": 0,
+      "exit": 0
+    },
+    "acceptance_compat": {
+      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
+      "passed": 348,
       "skipped": 0,
       "failed": 0,
       "exit": 0
     },
     "regression": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short",
-      "passed": 217,
+      "passed": 224,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
