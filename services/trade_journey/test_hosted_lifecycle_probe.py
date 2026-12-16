@@ -141,11 +141,11 @@ def test_asyncpg_telemetry_source_filters_watermark_and_snapshot(monkeypatch):
 
 
 _SIGNAL_EVENT_TYPES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
+SIGNAL_PG_FIXTURE_IMAGE = "public.ecr.aws/docker/library/postgres:16-alpine"
 
 
-@pytest.fixture(scope="module")
-def signal_pg_dsn():
-    """The file's opt-in owned loopback PostgreSQL, else a disposable container."""
+def _signal_pg_dsn():
+    """Yield the opt-in owned loopback PostgreSQL DSN, else start a disposable container."""
     explicit = os.getenv("PROBE_TEST_POSTGRES_DSN") or os.getenv("PANTHEON_TEST_POSTGRES_DSN")
     if explicit:
         yield _validate_owned_loopback_pg_dsn(explicit.strip())
@@ -157,11 +157,17 @@ def signal_pg_dsn():
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     name = f"pantheon-signal-qa-{uuid.uuid4().hex[:10]}"
-    subprocess.run(
+    started = subprocess.run(
         ["docker", "run", "--rm", "-d", *label_args("pantheon-signal-qa"), "--name", name,
-         "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", "postgres:16-alpine"],
-        check=True, capture_output=True,
+         "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", SIGNAL_PG_FIXTURE_IMAGE],
+        capture_output=True, text=True,
     )
+    if started.returncode != 0:
+        detail = (started.stderr or started.stdout or "").strip()
+        raise RuntimeError(
+            f"Failed to start disposable PostgreSQL container ({SIGNAL_PG_FIXTURE_IMAGE}) "
+            f"with exit code {started.returncode}: {detail or 'no stderr captured'}"
+        )
     dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
 
     async def ping():
@@ -180,6 +186,12 @@ def signal_pg_dsn():
         yield dsn
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
+
+
+@pytest.fixture(scope="module")
+def signal_pg_dsn():
+    """The file's opt-in owned loopback PostgreSQL, else a disposable container."""
+    yield from _signal_pg_dsn()
 
 
 def _signal_row(event_id, event_type="paper_order_simulated", signal_id=None, metadata=None, **extra):
