@@ -253,21 +253,46 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
     return tuple(sorted(claims))
 
 
+def _same_bare_symbol(candidate: Any, target_bare: str) -> bool:
+    return (
+        bool(target_bare)
+        and isinstance(candidate, str)
+        and bool(candidate.strip())
+        and _bare(candidate) == target_bare
+    )
+
+
+def _mapping_for_other_symbol(mapping: Mapping[str, Any], target_bare: str) -> bool:
+    for key in ("symbol", "symbol_canonical"):
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip() and not _same_bare_symbol(val, target_bare):
+            return True
+    return False
+
+
 def _extract_run_file_markets(sym: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
     """Collect explicit exchange/venue claims from structured fields of a run file record.
 
-    Inspects symbol suffixes and market/venue/exchange fields on ``body``, ``meta``, and
-    ``meta['normalized_row']``; never parses opaque ``source_id`` strings or guesses coarse ``TW``.
+    Inspects symbol suffixes (only when the candidate matches ``sym``'s bare code) and
+    market/venue/exchange fields on ``body``, ``meta``, and ``meta['normalized_row']``;
+    never borrows another stock's market, never parses opaque ``source_id`` strings, and
+    never guesses coarse ``TW``.
     """
-    symbols: list[Any] = [sym, body.get("symbol_canonical"), meta.get("symbol_canonical")]
-    markets: list[Any] = [
-        body.get("market"), body.get("venue"), body.get("exchange"),
-        meta.get("market"), meta.get("venue"), meta.get("exchange"),
-    ]
+    target_bare = _bare(sym)
+    symbols: list[Any] = [sym]
+    for cand in (body.get("symbol_canonical"), meta.get("symbol"), meta.get("symbol_canonical")):
+        if _same_bare_symbol(cand, target_bare):
+            symbols.append(cand)
+    markets: list[Any] = [body.get("market"), body.get("venue"), body.get("exchange")]
+    if not _mapping_for_other_symbol(meta, target_bare):
+        markets.extend((meta.get("market"), meta.get("venue"), meta.get("exchange")))
     norm = meta.get("normalized_row")
     if isinstance(norm, Mapping) and norm is not body:
-        symbols.extend((norm.get("symbol"), norm.get("symbol_canonical")))
-        markets.extend((norm.get("market"), norm.get("venue"), norm.get("exchange")))
+        for cand in (norm.get("symbol"), norm.get("symbol_canonical")):
+            if _same_bare_symbol(cand, target_bare):
+                symbols.append(cand)
+        if not _mapping_for_other_symbol(norm, target_bare):
+            markets.extend((norm.get("market"), norm.get("venue"), norm.get("exchange")))
     return _collect_market_claims(symbols=symbols, markets=markets)
 
 

@@ -752,3 +752,228 @@ def test_daily_bars_alias_addition_refreshes_and_unchanged_rerun_keeps_timestamp
     res4 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t12)
     assert res4.outcome == "pass" and res4.unchanged
     assert res4.reconciled_at == f"{DAY}T11:00:00Z"
+
+
+@pytest.mark.parametrize("pair", [("2330.TWSE", "2330.TPEX"), ("2330.TPEX", "2330.TWSE")])
+def test_run_files_metadata_symbol_cross_market_rejects_in_both_orders_and_all_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pair: tuple[str, str]
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    off_root = _write_run_files(
+        tmp_path / "off",
+        [_line(_quote("2330"), symbol=sym) for sym in pair],
+    )
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"official_row_conflict": 1}
+    assert rep["summary"]["pass_rate"] == "0"
+    assert len(rep["non_pass"]) == 1
+    non_pass = rep["non_pass"][0]
+    assert non_pass["reason"] == "conflicting_official_markets"
+    assert non_pass["official"]["markets"] == ["TPEX", "TWSE"]
+    assert len(non_pass["source_refs"]["official"]) == 2
+
+    official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    res = _run(store, official)
+    assert res.outcome == "official_row_conflict"
+    assert res.reason == "conflicting_official_markets"
+    assert res.official["markets"] == ["TPEX", "TWSE"]
+    assert len(res.source_refs["official"]) == 2
+    assert {ref["line"] for ref in res.source_refs["official"]} == {1, 2}
+    assert store.symbol_day_status("2330", DAY) == "quarantined"
+    assert store.read_rows("2330", DAY) == []
+    assert read_reconciled_rows(store, "2330", DAY) == []
+    qrec = json.loads(store.quarantine_path("2330", DAY).read_text(encoding="utf-8"))
+    assert len(qrec["detail"]["source_refs"]["official"]) == 2
+
+    later = NOW + timedelta(hours=1)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+    readmit = readmit_after_refetch(store, official, "2330", DAY, fresh_bars, CFG, clock=lambda: later)
+    assert readmit.outcome == "official_row_conflict"
+    assert readmit.reason == "conflicting_official_markets"
+    assert readmit.official["markets"] == ["TPEX", "TWSE"]
+    assert len(readmit.source_refs["official"]) == 2
+    assert store.symbol_day_status("2330", DAY) == "quarantined"
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+
+@pytest.mark.parametrize("body_sym,meta_sym", [("2330.TWSE", "2330.TPEX"), ("2330.TPEX", "2330.TWSE")])
+def test_run_files_single_line_body_vs_metadata_symbol_conflict_rejects_all_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body_sym: str, meta_sym: str
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    off_root = _write_run_files(tmp_path / "off", [_line(_quote(body_sym), symbol=meta_sym)])
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"official_row_conflict": 1}
+    assert rep["non_pass"][0]["reason"] == "conflicting_official_markets"
+    assert rep["non_pass"][0]["official"]["markets"] == ["TPEX", "TWSE"]
+    assert len(rep["non_pass"][0]["source_refs"]["official"]) == 1
+
+    official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    res = _run(store, official)
+    assert res.outcome == "official_row_conflict"
+    assert res.reason == "conflicting_official_markets"
+    assert res.official["markets"] == ["TPEX", "TWSE"]
+    assert len(res.source_refs["official"]) == 1
+    assert store.symbol_day_status("2330", DAY) == "quarantined"
+    assert store.read_rows("2330", DAY) == []
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+    later = NOW + timedelta(hours=1)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+    readmit = readmit_after_refetch(store, official, "2330", DAY, fresh_bars, CFG, clock=lambda: later)
+    assert readmit.outcome == "official_row_conflict"
+    assert readmit.reason == "conflicting_official_markets"
+    assert readmit.official["markets"] == ["TPEX", "TWSE"]
+    assert len(readmit.source_refs["official"]) == 1
+    assert store.symbol_day_status("2330", DAY) == "quarantined"
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        _line(_quote("2330", volume=REGULAR + sum(CATS.values())), symbol_canonical="6488.TWSE"),
+        _line(
+            _quote("2330", volume=REGULAR + sum(CATS.values())),
+            normalized_row={
+                **_quote("2330", volume=REGULAR + sum(CATS.values())),
+                "symbol_canonical": "6488.TWSE",
+            },
+        ),
+        _line(_quote("2330", volume=REGULAR + sum(CATS.values())), symbol="6488.TWSE"),
+        _line(_quote("2330", symbol_canonical="6488.TWSE", volume=REGULAR + sum(CATS.values()))),
+        _line(
+            _quote("2330", volume=REGULAR + sum(CATS.values())),
+            normalized_row={"symbol": "6488", "symbol_canonical": "6488.TWSE", "market": "TWSE", "exchange": "TWSE"},
+        ),
+        _line(
+            _quote("2330", volume=REGULAR + sum(CATS.values())),
+            symbol_canonical="6488.TWSE",
+            market="TWSE",
+            venue="TWSE",
+        ),
+    ],
+)
+def test_foreign_symbol_metadata_never_lends_market_for_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    off_root = _write_run_files(tmp_path / "off", [line], components=_twse_components("2330"))
+    off_view = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    rows = off_view.rows_for("2330", DAY)
+    assert len(rows) == 1
+    assert rows[0].market is None
+    assert rows[0].market_claims == ()
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"fail": 1}
+
+    res = _run(store, off_view)
+    assert res.outcome == "fail"
+    assert any(
+        v.get("reason") == "volume_basis_unavailable"
+        and "component_market_unbound_or_mismatch" in str(v.get("basis_reason"))
+        for v in res.violations
+    )
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+    later = NOW + timedelta(hours=1)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+    readmit = readmit_after_refetch(store, off_view, "2330", DAY, fresh_bars, CFG, clock=lambda: later)
+    assert readmit.outcome == "fail"
+    assert any(
+        v.get("reason") == "volume_basis_unavailable"
+        and "component_market_unbound_or_mismatch" in str(v.get("basis_reason"))
+        for v in readmit.violations
+    )
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+
+@pytest.mark.parametrize(
+    "lines,sym,with_comps,expected_market",
+    [
+        (
+            [
+                _line(_quote("2330", volume=REGULAR + sum(CATS.values())), symbol="2330.TWSE"),
+                _line(_quote("2330", volume=REGULAR + sum(CATS.values()))),
+            ],
+            "2330",
+            True,
+            "TWSE",
+        ),
+        (
+            [
+                _line(_quote("2330", volume=REGULAR + sum(CATS.values()))),
+                _line(_quote("2330", volume=REGULAR + sum(CATS.values())), symbol="2330.TWSE"),
+            ],
+            "2330",
+            True,
+            "TWSE",
+        ),
+        (
+            [_line(_quote("2330", volume=REGULAR + sum(CATS.values())), symbol_canonical="2330.TWSE")],
+            "2330",
+            True,
+            "TWSE",
+        ),
+        (
+            [
+                _line(
+                    _quote("2330", volume=REGULAR + sum(CATS.values())),
+                    normalized_row={
+                        **_quote("2330", volume=REGULAR + sum(CATS.values())),
+                        "symbol_canonical": "2330.TWSE",
+                    },
+                )
+            ],
+            "2330",
+            True,
+            "TWSE",
+        ),
+        (
+            [_line(_quote("6488"), symbol="6488.TWO"), _line(_quote("6488"), symbol="6488.TPEX")],
+            "6488",
+            False,
+            "TPEX",
+        ),
+        (
+            [_line(_quote("6488"), symbol="6488.TPEX"), _line(_quote("6488"), symbol="6488.TWO")],
+            "6488",
+            False,
+            "TPEX",
+        ),
+    ],
+)
+def test_same_code_metadata_symbol_aliases_preserve_market_and_components(
+    tmp_path: Path, lines: list[str], sym: str, with_comps: bool, expected_market: str
+) -> None:
+    comps = _twse_components(sym) if with_comps else None
+    off_root = _write_run_files(tmp_path / "off", lines, components=comps)
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day(sym, DAY, _bars(sym))
+    official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    res = _run(store, official, symbol=sym)
+    assert res.outcome == "pass"
+    if with_comps:
+        assert res.source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+    assert official.rows_for(sym, DAY)[0].market in (expected_market, None)
+    assert any(r.market == expected_market for r in official.rows_for(sym, DAY))
+    assert len(read_reconciled_rows(store, sym, DAY)) == 271
