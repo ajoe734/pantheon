@@ -5388,3 +5388,199 @@ def test_round21_readmitted_and_quarantine_provider_published_at_consistency_cli
         lambda env: env.update(quota_meta={"fetched_at": f"{day}T08:30:00Z", "provider_published_at": f"{day}T08:20:00Z"}),
     )
     _assert_passed_cli(pos_none_rows, "pos_none_rows")
+
+
+# ------------------------------------------------------------------ Review Round 22 CLI Regressions
+def test_round22_quarantine_shard_and_incoming_row_stamps_and_dataset_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+    from services.source_ingestion.intraday_store import _gz_bytes
+
+    sym = "2603"
+
+    def _mutate_q_shard_no_rehash(case_dir, day, mutate_fn):
+        spath = case_dir / "store" / "normalized" / "tw_price_1m" / day / f"{sym}.jsonl.gz"
+        with gzip.open(spath, "rt", encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        mutate_fn(rows)
+        spath.write_bytes(_gz_bytes(_canonical(r) for r in rows))
+
+    def _mutate_qrec_incoming(case_dir, day, mutate_fn):
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        mutate_fn(qrec)
+        write(qpath, qrec)
+
+    def _assert_passed_20(case_dir, day, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 0 and rep["verdict"] == "passed", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 20, (tag, sessions)
+        assert day in sessions["sessions"], (tag, sessions["sessions"])
+        assert sessions["rejected_symbol_days"] == [], (tag, sessions["rejected_symbol_days"])
+        assert {"date": day, "symbol": sym, "resolution": "refetch_reconciled_pass"} in sessions["readmitted"], (
+            tag, sessions["readmitted"]
+        )
+
+    def _assert_rejected_19(case_dir, day, want_reason, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 19, (tag, sessions)
+        assert day not in sessions["sessions"], (tag, sessions["sessions"])
+        assert not any(r.get("date") == day and r.get("symbol") == sym for r in sessions["readmitted"]), (
+            tag, sessions["readmitted"]
+        )
+        assert any(
+            r.get("date") == day and r.get("symbol") == sym and r.get("reason") == want_reason
+            for r in sessions["rejected_symbol_days"]
+        ), (tag, sessions["rejected_symbol_days"])
+
+    # Fixture 1: _setup_2603_readmitted (omitted reconciled_at, bar_availability_ts, dataset)
+    day_2603 = "2026-11-13"
+    base_setup = tmp_path / "r22_setup_base"
+    build(base_setup)
+    _drop_base_sessions(base_setup)
+    _setup_2603_readmitted(base_setup, day=day_2603, sym=sym)
+    _assert_passed_20(base_setup, day_2603, "setup_baseline")
+
+    pos_setup_ds = tmp_path / "r22_setup_pos_dataset_1m"
+    shutil.copytree(base_setup, pos_setup_ds)
+    _mutate_q_shard_no_rehash(pos_setup_ds, day_2603, lambda rows: rows[0].update(dataset="tw_price_1m"))
+    _assert_passed_20(pos_setup_ds, day_2603, "setup_pos_dataset_1m")
+
+    for tag, mut, want_reason in [
+        ("setup_neg_reconciled_2099", lambda r: r[0].update(reconciled_at="2099-01-01T00:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("setup_neg_avail_2099", lambda r: r[0].update(bar_availability_ts="2099-01-01T00:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("setup_neg_reconciled_sess", lambda r: r[0].update(reconciled_at=f"{day_2603}T09:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("setup_neg_avail_sess", lambda r: r[0].update(bar_availability_ts=f"{day_2603}T09:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("setup_neg_dataset_daily", lambda r: r[0].update(dataset="tw_price_daily"), "not_minute_data"),
+        ("setup_neg_dataset_none", lambda r: r[0].update(dataset=None), "not_minute_data"),
+        ("setup_neg_dataset_empty", lambda r: r[0].update(dataset=""), "not_minute_data"),
+    ]:
+        case_dir = tmp_path / f"r22_{tag}"
+        shutil.copytree(base_setup, case_dir)
+        _mutate_q_shard_no_rehash(case_dir, day_2603, mut)
+        _assert_rejected_19(case_dir, day_2603, want_reason, tag)
+
+    # Fixture 2: Native FinMindTaiwanKBarAdapter.normalize_kbar_payload -> no_official_row -> readmit_after_refetch
+    base_native = tmp_path / "r22_native_base"
+    build(base_native)
+    _drop_base_sessions(base_native)
+    adapter = FinMindTaiwanKBarAdapter()
+
+    def _raw_rows_from(bar_rows):
+        return [
+            {
+                "stock_id": sym,
+                "date": day_2603,
+                "minute": b["bar_start"][11:19],
+                "open": b["open"],
+                "high": b["high"],
+                "low": b["low"],
+                "close": b["close"],
+                "volume": b["volume"],
+            }
+            for b in bar_rows
+        ]
+
+    def _norm_and_env(bar_rows, fetched_at):
+        raw_rows = _raw_rows_from(bar_rows)
+        norm = adapter.normalize_kbar_payload(raw_rows, symbol=sym, session_date=day_2603, fetched_at=fetched_at)
+        rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+        env = {
+            "dataset": "TaiwanStockKBar",
+            "symbol": sym,
+            "session_date": day_2603,
+            "fetched_at": fetched_at,
+            "response_content_hash": norm.response_content_hash,
+            "raw_row_count": norm.raw_row_count,
+            "kept_bars": norm.kept_bars,
+            "dropped_outside_session": norm.dropped_outside_session,
+            "dropped_malformed": norm.dropped_malformed,
+            "raw_rows": raw_rows,
+        }
+        return rows, env
+
+    q_ts = datetime.fromisoformat(f"{day_2603}T09:00:00+00:00")
+    res_ts = datetime.fromisoformat(f"{day_2603}T10:00:00+00:00")
+    n_store = IntradayStore(base_native / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    init_rows, init_env = _norm_and_env(bars(sym, day_2603), f"{day_2603}T08:00:00Z")
+    assert n_store.put_symbol_day(sym, day_2603, init_rows, raw_envelope=init_env).status == "written"
+    assert reconcile_symbol_day(n_store, OfficialDaily([], [day_2603]), sym, day_2603, CFG, clock=lambda: q_ts).outcome == "no_official_row"
+
+    base_off = official(sym, day_2603)
+    rev_off = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at,
+        {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day_2603}-r22-native-revised")},
+    )
+    n_store.clock = lambda: res_ts
+    rf_rows, rf_env = _norm_and_env(bars(sym, day_2603), f"{day_2603}T09:30:00Z")
+    assert readmit_after_refetch(
+        n_store, OfficialDaily([rev_off], [day_2603]), sym, day_2603, rf_rows, CFG, raw_envelope=rf_env, clock=lambda: res_ts
+    ).outcome == "pass"
+
+    with gzip.open(n_store.shard_path(sym, day_2603), "rt", encoding="utf-8") as fh:
+        native_r0 = json.loads(fh.readline())
+    assert "reconciled_at" in native_r0 and native_r0["reconciled_at"] is None
+    assert "bar_availability_ts" in native_r0 and native_r0["bar_availability_ts"] is None
+    assert "dataset" not in native_r0
+
+    _assert_passed_20(base_native, day_2603, "native_baseline_null_stamps")
+
+    for tag, mut, want_reason in [
+        ("native_neg_reconciled_2099", lambda r: r[0].update(reconciled_at="2099-01-01T00:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("native_neg_avail_2099", lambda r: r[0].update(bar_availability_ts="2099-01-01T00:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("native_neg_dataset_daily", lambda r: r[0].update(dataset="tw_price_daily"), "not_minute_data"),
+    ]:
+        case_dir = tmp_path / f"r22_{tag}"
+        shutil.copytree(base_native, case_dir)
+        _mutate_q_shard_no_rehash(case_dir, day_2603, mut)
+        _assert_rejected_19(case_dir, day_2603, want_reason, tag)
+
+    # Fixture 3: _quarantine_via_backfill_conflict -> readmit_after_refetch incoming_rows dataset and null stamps
+    day_bf = "2026-11-12"
+    base_bf = tmp_path / "r22_backfill_base"
+    build(base_bf)
+    _drop_base_sessions(base_bf)
+    bf_q_ts = datetime.fromisoformat(f"{day_bf}T09:00:00+00:00")
+    bf_rf_ts = f"{day_bf}T09:30:00+00:00"
+    bf_res_ts = datetime.fromisoformat(f"{day_bf}T10:00:00+00:00")
+    bf_store = IntradayStore(base_bf / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: bf_q_ts)
+    _quarantine_via_backfill_conflict(bf_store, sym, day_bf, fetched=f"{day_bf}T08:00:00Z", q_ts=bf_q_ts)
+    bf_off = official(sym, day_bf)
+    bf_rev_off = OfficialRow(
+        bf_off.symbol, bf_off.date, bf_off.open, bf_off.high, bf_off.low, bf_off.close,
+        bf_off.volume, bf_off.available_at,
+        {**bf_off.ref, "line_sha256": _sha256(f"{sym}-{day_bf}-r22-bf-revised")},
+    )
+    bf_store.clock = lambda: bf_res_ts
+    assert readmit_after_refetch(
+        bf_store,
+        OfficialDaily([bf_rev_off], [day_bf]),
+        sym,
+        day_bf,
+        [{**b, "fetched_at": bf_rf_ts} for b in bars(sym, day_bf)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day_bf, fetched=bf_rf_ts),
+        clock=lambda: bf_res_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_bf, day_bf, "bf_baseline")
+
+    pos_bf_ds = tmp_path / "r22_bf_pos_dataset_1m"
+    shutil.copytree(base_bf, pos_bf_ds)
+    _mutate_qrec_incoming(pos_bf_ds, day_bf, lambda q: q["incoming_rows"][0].update(dataset="tw_price_1m"))
+    _assert_passed_20(pos_bf_ds, day_bf, "bf_pos_dataset_1m")
+
+    for tag, mut, want_reason in [
+        ("bf_neg_dataset_daily", lambda q: q["incoming_rows"][0].update(dataset="tw_price_daily"), "not_minute_data"),
+        ("bf_neg_dataset_none", lambda q: q["incoming_rows"][0].update(dataset=None), "not_minute_data"),
+        ("bf_neg_dataset_empty", lambda q: q["incoming_rows"][0].update(dataset=""), "not_minute_data"),
+        ("bf_neg_reconciled_2099", lambda q: q["incoming_rows"][0].update(reconciled_at="2099-01-01T00:00:00Z"), "readmit_quarantine_binding_mismatch"),
+        ("bf_neg_avail_2099", lambda q: q["incoming_rows"][0].update(bar_availability_ts="2099-01-01T00:00:00Z"), "readmit_quarantine_binding_mismatch"),
+    ]:
+        case_dir = tmp_path / f"r22_{tag}"
+        shutil.copytree(base_bf, case_dir)
+        _mutate_qrec_incoming(case_dir, day_bf, mut)
+        _assert_rejected_19(case_dir, day_bf, want_reason, tag)

@@ -808,11 +808,16 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         for i, r in enumerate(q_shard_rows):
             need(isinstance(r, dict) and not r.get("waived") and r.get("replication_eligible") is not False,
                  "waived_not_evidence")
+            need(r.get("dataset", DATASET) == DATASET, "not_minute_data")
             for k in ("bar_start", "fetched_at"):
                 if r.get(k) in (None, ""):
                     raise Unproven("invalid_or_missing_time", f"{shard_rel}:row[{i}].{k}")
             need(native(r.get("symbol")) == code and r.get("session_date") == day,
                  "quarantine_shard_identity_mismatch")
+            need(not any(isinstance(r.get(k), bool) for k in CONTENT_FIELDS),
+                 "readmit_quarantine_binding_mismatch")
+            need(r.get("reconciled_at") is None and r.get("bar_availability_ts") is None,
+                 "readmit_quarantine_binding_mismatch")
             r_got = recovery_ts(r["fetched_at"])
             check_published(r, r_got, parser=recovery_ts)
             need(r_got >= floor, "fetched_before_publication")
@@ -918,11 +923,14 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     for row in incoming_rows:
         need(isinstance(row, dict) and not row.get("waived") and row.get("replication_eligible") is not False,
              "waived_not_evidence")
+        need(row.get("dataset", DATASET) == DATASET, "not_minute_data")
         need(native(row.get("symbol")) == code and row.get("session_date") == day,
              "quarantine_incoming_row_identity_mismatch")
         need(isinstance(row.get("bar_start"), str) and bool(row["bar_start"])
              and recovery_ts(row["bar_start"]).astimezone(TAIPEI_TZ).date().isoformat() == day,
              "quarantine_incoming_row_identity_mismatch")
+        need(row.get("reconciled_at") is None and row.get("bar_availability_ts") is None,
+             "readmit_quarantine_binding_mismatch")
         if row.get("fetched_at") not in (None, ""):
             r_got = recovery_ts(row["fetched_at"])
             check_published(row, r_got, parser=recovery_ts)
