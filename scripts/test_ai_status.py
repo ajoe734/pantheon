@@ -502,6 +502,306 @@ class ArchiveCollisionFenceTests(unittest.TestCase):
                 self._cli()
 
 
+class EngineeringResumeWorktreeTests(unittest.TestCase):
+    """Committed scope amendment + resume lets the original writer keep its WIP.
+
+    Real TaskStore, real blocker command and Dev plan revision, real git
+    worktree and the real planner -> reservation -> process_queue entry. Only
+    the worker process launch and the network fetch are stubbed.
+    """
+
+    OWNER, REVIEWER = "Claude2", "Codex"
+    NEW_SCOPE = "unrelated.py"
+
+    def _fixture(self):
+        _setup_test_isolation(self)
+        self.addCleanup(_teardown_test_isolation, self)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".orchestrator"))
+        from rewrite import test_worker_workspace as workspace_tests
+        import runtime_state
+
+        git = workspace_tests.RecoveryCurrentbaseDeliveryTests(
+            "test_same_owner_resumes_own_dirty_artifact_wip_byte_for_byte"
+        )
+        git.setUp()
+        self.addCleanup(git.doCleanups)
+        sup, ts, config, task = git._real_flow_fixture(owner=self.OWNER, reviewer=self.REVIEWER)
+        root = git.root
+        # As in the real repository, generated worker context is ignored.
+        with (git.repo / ".git" / "info" / "exclude").open("a") as exclude:
+            exclude.write(".orchestrator/\n")
+        store_dir = tempfile.TemporaryDirectory(prefix="engineering-resume-store-")
+        self.addCleanup(store_dir.cleanup)
+        journal = Path(store_dir.name) / "events.jsonl"
+        config["paths"]["status_file"] = str(root / "ai-status.json")
+        config["paths"]["activity_log"] = str(root / "ai-activity-log.jsonl")
+        config.update(
+            task_state_store={"mode": "authoritative", "event_log": str(journal)},
+            watchdog={"supervisor_command": [
+                sys.executable, str(ai_status.ROOT / ".orchestrator" / "supervisor.py")]},
+        )
+        config.setdefault("branch_workflow", {})["dev_branch"] = "dev"
+        live = root / "live.json"
+        live.write_text(json.dumps(config))
+
+        previous = ai_status.STATUS_ROOT
+        ai_status.configure_status_root_paths(root)
+        self.addCleanup(ai_status.configure_status_root_paths, previous)
+        cwd = os.getcwd()
+        os.chdir(root)
+        self.addCleanup(os.chdir, cwd)
+        env = mock.patch.dict(os.environ, {
+            "AI_NAME": "Orchestrator",
+            "PANTHEON_STATUS_ROOT": str(root), "AI_STATUS_ROOT": str(root),
+            "ORCH_STATUS_ROOT": str(root),
+            "PANTHEON_LIVE_SUPERVISOR_CONFIG": str(live),
+            ai_status.TASK_STATE_STORE_MODE_ENV: "authoritative",
+            ai_status.TASK_STATE_EVENT_LOG_ENV: str(journal),
+            common.CANONICAL_TASK_STATE_IDENTITY_ENV: json.dumps(
+                common.canonical_task_state_identity(config)),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        for key in (*ai_status.AUTO_WORKER_ENV_MARKERS, "ORCH_TASK_ID", "ORCH_AGENT_ID",
+                    "ORCH_PROVIDER", "ORCH_SESSION_ID", "ORCH_HEARTBEAT_PATH",
+                    "ORCH_RUNNER_STATUS_PATH", "PANTHEON_WORKER_AGENT"):
+            os.environ.pop(key, None)
+        for patcher in (
+            mock.patch.object(ai_status, "load_config", return_value=config),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        task = {**task, "title": "Deliver import", "brief": "Original goal.",
+                "acceptance": ["preserve data"], "next": "implement",
+                "artifacts": ["pantheon:scoped_service.py", "docs/evidence/"]}
+        del task["review_requeue_intent"]
+        state = ai_status.default_state() | {"tasks": [task], "blockers": [], "handoffs": []}
+        task_state_store.append_state_commit(journal, state, source="isolated-fixture")
+        ai_status.STATUS_FILE.write_text(json.dumps(state))
+        runtime = ts.with_healthy_delivery_health(config, {
+            "version": 2, "workers": {}, "queue": {"version": 2, "events": {}},
+            "seen_event_keys": {},
+        })
+        Path(config["paths"]["state_file"]).parent.mkdir(parents=True, exist_ok=True)
+        runtime_state.save_runtime_state(config, runtime)
+        self.git, self.sup, self.config, self.journal = git, sup, config, journal
+        self.runtime, self.runtime_module = runtime, runtime_state
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        with ai_status.runtime_state_lock(self.config, shared=True), \
+                ai_status.canonical_task_state_lock(shared=False), \
+                ai_status.authoritative_task_state_transaction(), \
+                ai_status.buffer_activity_events():
+            yield ai_status.load_state()
+
+    def _committed(self):
+        return task_state_store.load_snapshot(self.journal)["state"]
+
+    def _dispatch(self):
+        """One supervisor round through the formal entry; returns launch count."""
+        worker_workspace = sys.modules["rewrite.worker_workspace"]
+        sup, launches = self.sup, []
+        status = self._committed()
+        plan = sup.build_dispatch_plan(
+            self.config, self.runtime, status, sup.queue_events(self.runtime), live_total=0)
+        if plan["events"]:
+            with mock.patch.object(sup, "sync_status_pipeline"):
+                self.assertTrue(sup.reserve_dispatch_plan(self.config, self.runtime, plan))
+        with mock.patch.object(worker_workspace, "_fetch_worker_base_ref", return_value=(True, None)), \
+                mock.patch.object(sup, "command_runtime_dispatch_block_reason", return_value=None), \
+                mock.patch.object(sup, "start_worker_for_request",
+                                  side_effect=lambda *a, **k: launches.append(1) or (True, {}, {})), \
+                mock.patch.object(sup, "write_activity_log"), \
+                mock.patch.object(worker_workspace, "write_activity_log") as log:
+            sup.process_queue(self.config, self.runtime)
+        self.refusals = [c.args[1]["resume_refusal"] for c in log.call_args_list
+                         if "resume_refusal" in c.args[1]]
+        self.refresh = [c.args[1]["refresh_status"] for c in log.call_args_list
+                        if "refresh_status" in c.args[1]]
+        return len(launches)
+
+    def _finish_worker(self):
+        for record in self.runtime["queue"]["events"].values():
+            record["status"] = "completed"
+        self.runtime_module.save_runtime_state(self.config, self.runtime)
+
+    def _block_with_wip(self):
+        """The writer is leased normally, leaves WIP and blocks on scope."""
+        self.assertEqual(self._dispatch(), 1)
+        self._finish_worker()
+        with mock.patch.dict(os.environ, {"AI_NAME": self.OWNER}), self._transaction() as state:
+            ai_status.command_blocker(
+                state, [self.git.task_id, "Scope misses unrelated.py", "Human/Ops"])
+            ai_status.sync_all(state, refresh_views=False)
+        self.git._dirty_owned_wip()
+        (self.git.worktree / self.NEW_SCOPE).write_text("# comment restored\n", encoding="utf-8")
+
+    def _resume(self, *, amend=True, commit=True, resolved_by="Orchestrator"):
+        """Dev plan scope revision and unblock in one TaskStore transaction."""
+        from rewrite.dev_plan import apply_dev_plan
+
+        class Abort(Exception):
+            pass
+
+        with contextlib.suppress(Abort), self._transaction() as state:
+            task = state["tasks"][0]
+            if amend:
+                apply_dev_plan(
+                    ai_status, state, task_id=task["id"],
+                    expected_sha256=ai_status.task_mutation_cas_digest(task),
+                    changes={"artifacts": task["artifacts"] + [self.NEW_SCOPE]},
+                    reason="admit the omitted file")
+            else:
+                task["generation"] += 1
+            ai_status.apply_task_lifecycle_transition(task, "reopen")
+            task.pop("waiting_for")
+            ai_status.mark_blockers_resolved(state, task["id"])
+            state["blockers"][-1]["resolved_by"] = resolved_by
+            event = {"ts": ai_status.iso_now(), "agent": "Orchestrator",
+                     "type": "supervisor_plan_revised", "task_id": task["id"],
+                     "message": "resume original writer"}
+            ai_status.append_log(event)
+            if not commit:
+                # The audit row escapes, the TaskStore commit never happens.
+                ai_status.LOG_FILE.write_text(json.dumps(event) + "\n")
+                raise Abort
+            ai_status.sync_all(state, refresh_views=False)
+
+    def _preserved(self):
+        index = self.git._git(self.git.worktree, "ls-files", "--stage")
+        return (self.git._snapshot(), index,
+                (self.git.worktree / self.NEW_SCOPE).read_bytes())
+
+    def _assert_refused_twice(self, before, reason=None):
+        for _ in range(2):
+            self.assertEqual(self._dispatch(), 0)
+            self.assertIn("skipped_dirty_worktree", self.refresh)
+            self.assertEqual(self.refusals, [reason] if reason else [])
+        self.git._assert_wip_preserved(before[0])
+        self.assertEqual(self._preserved()[1:], before[1:])
+        self.assertEqual(self.git._git(self.git.worktree, "stash", "list"), "")
+
+    def test_amended_scope_launches_original_writer_once_and_keeps_wip(self):
+        self._fixture()
+        self._block_with_wip()
+        before = self._preserved()
+        blocked = self._committed()["tasks"][0]
+        self._resume()
+        resumed = self._committed()
+        task = resumed["tasks"][0]
+        self.assertEqual(
+            (task["id"], task["owner"], task.get("target_repo"), task["status"]),
+            (blocked["id"], self.OWNER, blocked.get("target_repo"), "in_progress"))
+        self.assertEqual((blocked["generation"], task["generation"]), (1, 2))
+        self.assertEqual(set(task["artifacts"]) - set(blocked["artifacts"]), {self.NEW_SCOPE})
+        self.assertEqual([b["status"] for b in resumed["blockers"]], ["resolved"])
+        self.assertNotIn("review_requeue_intent", task)
+
+        self.assertEqual(self._dispatch(), 1, (self.refresh, self.refusals))
+        self.git._assert_wip_preserved(before[0])
+        self.assertEqual(self._preserved()[1:], before[1:])
+        self.assertEqual(self.git._git(self.git.worktree, "stash", "list"), "")
+        lease = self.runtime["worker_worktrees"]["leases"][self.git.task_id]
+        self.assertEqual(lease["last_target_agent"].casefold(), self.OWNER.casefold())
+        queued = len(self.runtime["queue"]["events"])
+        self.assertEqual(self._dispatch(), 0)
+        self.assertEqual(len(self.runtime["queue"]["events"]), queued)
+
+    def test_unamended_scope_keeps_out_of_scope_edit(self):
+        self._fixture()
+        self._block_with_wip()
+        before = self._preserved()
+        self._resume(amend=False)
+        self._assert_refused_twice(before)
+
+    def test_resume_without_scope_amendment_is_not_evidence(self):
+        self._fixture()
+        self._block_with_wip()
+        self.git._git(self.git.worktree, "stash", "push", "--", self.NEW_SCOPE)
+        self.git._git(self.git.worktree, "stash", "drop")
+        before = self._preserved()
+        self._resume(amend=False)
+        self._assert_refused_twice(before, "history.scope_amendment")
+
+    def test_audit_only_resume_stays_blocked(self):
+        self._fixture()
+        self._block_with_wip()
+        before = self._preserved()
+        head = task_state_store.load_snapshot(self.journal)["last_event_sha256"]
+        self._resume(commit=False)
+        self.assertIn("supervisor_plan_revised", ai_status.LOG_FILE.read_text())
+        self.assertEqual(task_state_store.load_snapshot(self.journal)["last_event_sha256"], head)
+        self.assertEqual(self._dispatch(), 0)
+        self.assertEqual(self._preserved()[1:], before[1:])
+
+    def test_incomplete_history_refused(self):
+        self._fixture()
+        self._block_with_wip()
+        self._resume()
+        before = self._preserved()
+        worker_workspace = sys.modules["rewrite.worker_workspace"]
+        # The blocked commit lies outside the bounded read window.
+        with mock.patch.object(worker_workspace, "_ENGINEERING_HISTORY_MAX_BYTES", 1):
+            self._assert_refused_twice(before, "history.incomplete")
+        final = self._committed()
+        self.journal.unlink()
+        Path(f"{self.journal}.head.json").unlink()
+        task_state_store.append_state_commit(self.journal, final, source="truncated")
+        # A re-seeded journal holds no per-task chain back to the leased block.
+        self._assert_refused_twice(before, "history.tasks_replaced")
+
+    def test_midway_owner_change_refused(self):
+        self._fixture()
+        self._block_with_wip()
+        for owner in ("Codex2", self.OWNER):
+            with self._transaction() as state:
+                state["tasks"][0].update(owner=owner, generation=state["tasks"][0]["generation"] + 1)
+                ai_status.sync_all(state, refresh_views=False)
+        self._resume()
+        self._assert_refused_twice(self._preserved(), "history.owner")
+
+    def test_unattributed_blocker_resolution_refused(self):
+        self._fixture()
+        self._block_with_wip()
+        self._resume(resolved_by=self.OWNER)
+        self._assert_refused_twice(self._preserved(), "blocker.resolution")
+
+    def test_lease_and_queue_ownership_must_be_exact(self):
+        self._fixture()
+        self._block_with_wip()
+        self._resume()
+        before = self._preserved()
+        lease = self.runtime["worker_worktrees"]["leases"][self.git.task_id]
+        record = self.runtime["queue"]["events"][lease["last_queue_event_id"]]
+        other = {"path": lease["path"], "task_id": "OTHER"}
+        cases = [
+            (lease, "last_target_agent", self.REVIEWER, None),
+            (lease, "path", str(self.git.repo), None),
+            (lease, "source_root", str(self.git.root), "lease.source_root"),
+            (lease, "base_ref", "origin/other", "lease.base_ref"),
+            (lease, "last_queue_event_id", "evt-missing", "lease.last_queue_event_id"),
+            (record["intent"], "task_generation", 2, "queue.task_generation"),
+            (record["intent"], "target_agent", self.REVIEWER, "queue.intent"),
+            (self.runtime["worker_worktrees"]["leases"], "OTHER", other, "conflicting_lease"),
+        ]
+        for target, key, value, reason in cases:
+            with self.subTest(key=key, reason=reason):
+                saved = deepcopy(self.runtime)
+                target[key] = value
+                self._assert_refused_twice(before, reason)
+                # Restore in place so the references above stay valid.
+                if key in saved["worker_worktrees"]["leases"].get(self.git.task_id, {}) and target is lease:
+                    lease[key] = saved["worker_worktrees"]["leases"][self.git.task_id][key]
+                elif target is record["intent"]:
+                    target[key] = saved["queue"]["events"][lease["last_queue_event_id"]]["intent"][key]
+                else:
+                    del target[key]
+        self.assertEqual(self._dispatch(), 1, (self.refresh, self.refusals))
+
+
 class DependencyContractBatchTests(unittest.TestCase):
     def setUp(self):
         _setup_test_isolation(self)

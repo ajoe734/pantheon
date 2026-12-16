@@ -1,0 +1,31 @@
+{
+  "task_id": "DEV-FIX-2201222C510FFC2C",
+  "origin_task": "ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216",
+  "resume_point": "prepare_worker_workspace in .orchestrator/rewrite/worker_workspace.py, reached from the existing process_queue dispatch entry",
+  "base": "origin/dev 1d99a3b647785d2af1e94416472d0285cedd3ecc",
+  "change": {
+    "worker_workspace.py": "With no review_requeue_intent, a dirty worktree is admitted only if committed TaskStore events show the leased owner assignment blocked and later rescoped and unblocked for the same owner and repository. The leased generation comes from the lease's last_queue_event_id queue record. Lease, queue, occupancy and dirty-path checks all fail closed; the refusing field is logged as resume_refusal.",
+    "withdrawn": "The dependency-resume stamp from 459f1967db (scripts/ai_status.py, .orchestrator/test_dispatch_wait.py, unit tests) is removed; both files equal origin/dev."
+  },
+  "evidence_required_for_admission": [
+    "lease: task, path, branch, repository, source_root, base_ref, last_target_agent, last_queue_event_id, last_used_at",
+    "queue record: owner dispatch reason, target agent, task_generation below the current one",
+    "TaskStore: no open blocker; an owner blocker opened after the lease and resolved by Orchestrator",
+    "TaskStore history: unchanged owner and repository, generation steps of at most one, blocked row at the leased generation, artifacts strictly widened since"
+  ],
+  "verification": {
+    "reproduction_on_origin_dev_worker_workspace": "two dispatch rounds, 0 launches, skipped_dirty_worktree both times",
+    "scripts/test_ai_status.py": "565 OK, including 8 EngineeringResumeWorktreeTests",
+    "rewrite.test_worker_workspace": "89 OK",
+    "rewrite/test_dev_plan.py and test_dispatch_wait.py (pytest)": "231 passed, 6 skipped",
+    "test_supervisor": "499 run; 1 failure and 2 errors, the same three tests fail on an unmodified origin/dev copy in this sandbox",
+    "live_journal_read_only_timing": "1594 events (about 28 h) walked in 2.06 s with a 128 MiB window; the window is now 256 MiB"
+  },
+  "pr_8999_prior_failure": "Branch CI Gate run 49711425196 and Canonical Review Gate run 49711425237 on 459f1967db concluded success. The only failing item was the commit status 'Pantheon canonical review gate', pending an independent review.",
+  "limits": [
+    "A block older than the 256 MiB history window (roughly two days at the measured rate) is refused as history.incomplete and the worktree is left untouched.",
+    "resume is recognised only when the resolved blocker records resolved_by Orchestrator, as the current resume transaction does.",
+    "The supervisor_plan_revised resume step has no emitter in this repository; the tests compose it from apply_dev_plan and the reopen transition in one transaction."
+  ],
+  "not_done": "independent review, CI on the new head, post-merge native load check and origin-card lease follow-up"
+}
