@@ -1,0 +1,37 @@
+{
+  "task_id": "DEV-FIX-69A8F96939B2BDAD",
+  "origin_task": "INTRADAY-DAILY-RECONCILE-20261111",
+  "common_issue": "intraday-snapshot-symbol-identity",
+  "status": "blocked_before_implementation_needs_out_of_scope_source_field",
+  "base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "reproduction": {
+    "method": "offline probe: 271 bars of 2330 (tests.test_intraday_reconcile._bars) + official row symbol 2330.TWSE, reconcile_day with a journal LatestMarketSnapshotStore; pytest import stubbed because pytest is not installed for system python3; no tests were run",
+    "outcome": "pass",
+    "result_symbol": "2330",
+    "get_tw_price_1m": {"2330": "hit", "2330.TW": "miss", "2330.TWSE": "miss", "2330.TPEX": "miss"},
+    "result_source_refs_official_keys": ["path", "line", "line_sha256"],
+    "result_official_keys": ["open", "high", "low", "close", "volume"],
+    "run_files_line_with_connector_body_shape": {
+      "body": {"symbol": "2330", "symbol_canonical": "2330.TWSE", "market": "TW", "venue": "TWSE"},
+      "official_row": {"symbol": "2330", "market": "TW"}
+    }
+  },
+  "missing_source_field": {
+    "statement": "No input of project_reconciled_minute_snapshots carries the exchange. Minute rows hold the bare code; ReconciliationResult has no venue.",
+    "paths": [
+      "services/source_ingestion/connectors/taiwan_official.py: normalized daily rows write symbol (bare), symbol_canonical, market=TW, venue",
+      "services/source_ingestion/intraday_reconcile.py: OfficialDaily run_files reader keeps body.symbol and body.market, drops body.venue and body.symbol_canonical",
+      "services/source_ingestion/intraday_reconcile.py: _from_daily_bars derives OfficialRow.market from the symbol suffix, but reconcile_symbol_day does not copy it to ReconciliationResult"
+    ],
+    "reader_mode_note": "code default of PANTHEON_DAILY_PRICE_READER is run_files; the hosted value was not checked"
+  },
+  "proposed_scope_addition": [
+    "services/source_ingestion/intraday_reconcile.py",
+    "services/source_ingestion/tests/test_intraday_reconcile.py"
+  ],
+  "proposed_change": {
+    "reconcile": "Add a venue to OfficialRow (run_files: body.venue / symbol_canonical suffix; daily_bars: symbol suffix) and set it on ReconciliationResult only when every official row of the symbol-day names the same venue. No change to daily truth, tolerances, outcomes or recovery rules.",
+    "projection_and_store": "Within current artifacts: project under the venue-qualified key, withhold when the venue is absent or contradictory, resolve bare and alias reads to that one key, and withdraw by bare code because fail/no-official results may carry no venue."
+  },
+  "not_done": ["product code change", "tests", "storage-mode regression", "hosted writer budget check", "hosted verification"]
+}
