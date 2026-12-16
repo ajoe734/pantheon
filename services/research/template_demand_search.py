@@ -47,7 +47,8 @@ RUN_BUDGET = 50
 # TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
 # 1. Template-search memory: cold bound covers the 563 MiB hosted-shape replay.
 #    Each fresh interpreter counts both its own and the waiting service’s resident pages.
-#    Keep the original 448 MiB export for the independent revalidation worker.
+#    EVALUATION_MEMORY_INCREMENT_BYTES (448 MiB) stays the lower bound of this increment; the alpha worker's own
+#    check reserves SEARCH_COLD_BYTES (ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216).
 # 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
 #    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
 #    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
