@@ -5,12 +5,12 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
-  "tested_source_commit": "56c6c6b768b11f0385bd1aaa580c0276348c95f3",
+  "tested_source_commit": "0bf5e1252c54071735580f27797d48e7bdc431b2",
   "hosted_evidence": false,
   "integration": {
     "entry": [
       "services/source_ingestion/intraday_reconcile.py OfficialDaily._read_snapshot (run_files)",
-      "services/source_ingestion/intraday_reconcile.py OfficialDaily._from_daily_bars (daily_bars)",
+      "services/source_ingestion/intraday_reconcile.py _discover_daily_bars_case_variants + OfficialDaily._from_daily_bars (daily_bars)",
       "services/source_ingestion/intraday_reconcile.py _extract_run_file_markets",
       "services/source_ingestion/intraday_reconcile.py _resolve_official_row",
       "services/source_ingestion/intraday_reconcile.py reconcile_symbol_day -> reconcile_day",
@@ -97,16 +97,27 @@
           "same_code_aliases": "pass with TWSE/TPEX and comparable_volume preserved across 2330/2330.TWSE and 6488.TWO/6488.TPEX"
         }
       },
+      "daily_bars_mixed_case_scoped_repro": {
+        "scenario": "DailyBarsStore.write_records writes 2 rows (0 rejected) for ('2330.TWSE', '2330.TPEx'), ('2330.TWSE', '2330.tpex'), and alphanumeric ('00631L.TWSE', '00631l.TPEx') via metadata.normalized_row.",
+        "reopen_f9cb5a293c": "Full daily_bars snapshot rejected official_row_conflict, while scoped from_snapshot(session_date=DAY, symbols=['2330']), build_report, and scoped readmit_after_refetch (09:30Z refetch / 10:00Z clock) missed the mixed-case row and exposed 271 readable bars.",
+        "candidate_0bf5e1252c": {
+          "build_report": "official_row_conflict / conflicting_official_markets (TPEX, TWSE), 2 daily_bars refs, zero writes",
+          "scoped_snapshot": "2 rows returned for ('2330', DAY) and ('00631L', DAY) via row-group-pruned symbol-column inspection without list_symbols()",
+          "initial_reconcile": "official_row_conflict / conflicting_official_markets, quarantined, 2 daily_bars refs, 0 readable bars",
+          "readmit_after_refetch": "official_row_conflict / conflicting_official_markets from both scoped and full-snapshot quarantine, 0 readable bars",
+          "mixed_case_aliases_and_bounds": "2330.TPEx+2330.tpex, 6488.TPEx+6488.two, 2330.TwSe+2330, and 2330.tw+2330.TWSE pass; coarse 2330.tw stays market=None and fails closed on components; 2500-symbol partition decodes only overlapping row group 1 and respects MAX_SYMBOLS"
+        }
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with both official refs and zero writes.",
         "Refetch readmission (readmit_after_refetch) rejects fresh bars with official_row_conflict / conflicting_official_markets and keeps readable_bars == 0.",
         "metadata.symbol cross-market conflicts (two-row both orders and single-line body.symbol vs metadata.symbol) reject across build_report, initial reconcile, and readmit_after_refetch with preserved source_refs and 0 readable bars.",
         "Foreign-symbol suffixes and metadata/normalized_row market fields (e.g. 6488.TWSE on a 2330 row) never lend a market after bare-symbol verification, failing closed with component_market_unbound_or_mismatch while legal same-code aliases pass.",
-        "daily_bars reader (full snapshot and post-close session_date+symbols scope) rejects 2330.TWSE + 2330.TPEX and 2330.TWSE + 2330.TWO with reader='daily_bars' provenance refs.",
+        "daily_bars reader (full snapshot, post-close session_date+symbols scope, and build_report) discovers actually-stored mixed-case spellings via row-group-pruned symbol-column inspection without list_symbols(), rejects 2330.TWSE + 2330.TPEX / 2330.TWO / 2330.TPEx / 2330.tpex and 00631L.TWSE + 00631l.TPEx with reader='daily_bars' provenance refs, and preserves mixed-case legal aliases.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + official_rows); prepended/appended later aliases, same-time alias order swaps, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
-        "Missing or coarse market (2330, 2330.TW, market='TW') stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
+        "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW') stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
       ]
     }
   },
@@ -114,21 +125,21 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 63,
+      "passed": 77,
       "skipped": 0,
       "failed": 0,
       "exit": 0
     },
     "acceptance_compat": {
-      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
+      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short (4x87 bounded node batches)",
       "passed": 348,
       "skipped": 0,
       "failed": 0,
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short",
-      "passed": 240,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 77 + batch 89 + reconcile 88)",
+      "passed": 254,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
