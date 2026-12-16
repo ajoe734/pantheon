@@ -33,7 +33,8 @@ from services.control_plane.bff.persona_provisioning_coordinator import (
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
 from services.control_plane.persona.persona_strategy_pool import PoolMember
 from services.control_plane.persona.pool_policy import trial_publication
-from services.deployment.runtime_manager_dispatch_adapter import validate_authoritative_readback
+from services.deployment.runtime_manager_dispatch_adapter import (
+    validate_authoritative_readback, verify_forward_replace_parent)
 from services.governance.approval_authority import ApprovalEvidence, ApprovalInvalid
 from services.governance.paper_approval_scope import DEV_PAPER_ENVIRONMENT, ApprovalUsageContext
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
@@ -129,6 +130,8 @@ class Member:
             match(record.metadata, tenant_id=self.tenant)
             # Card registration names the compiled artifact itself as its template.
             require(template_id == self.artifact["artifact_id"], "card_registration_mismatch")
+            # A card's gate counts trials under its own strategy (ReplicationGate._resolve_family_id).
+            match(self.meta, family_id=self.artifact["strategy_id"])
             return dict(kind="source_record", ref=ref)
         template_entry = body["entry"]
         ref = "registry:" + identifier(template_entry["registry_id"])
@@ -136,6 +139,8 @@ class Member:
         require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT), "foreign_template")
         template = validate_alpha_template(template_entry["metadata"]["alpha_template"])
         match(template, template_id=template_id)
+        # Trials are counted per source family (template_demand_search); no other family's count applies.
+        match(self.meta, family_id=f"template:{template['origin']['library']}:{template['family']}")
         match(template_entry, artifact_type="alpha_template", checksum=alpha_template_definition_checksum(template))
         require(template["scope"] == "time_series" and template["status"] not in ("retired", "rejected"),
                 "template_ineligible")
@@ -250,6 +255,11 @@ class Member:
         require(mandate <= config.max_oos_drawdown, "looser_than_gate_policy")
         sharpe, in_sample, hold = (number(details[key]) for key in (
             "out_of_sample_sharpe_ratio", "in_sample_sharpe_ratio", "buy_and_hold_sharpe_ratio"))
+        number(details["out_of_sample_total_return"])
+        # One frequency's trials are part of the family total, never more than it.
+        frequency_trials = details["frequency_trial_count"]
+        require(type(frequency_trials) is int and 0 < frequency_trials <= trials, "invalid_trial_count")
+        match(details, deflated_sharpe_ratio=sharpe - deflation["sharpe_haircut"])
         number(details["tw_0050_sharpe_ratio"])
         folds = [number(v) for v in details["walk_forward_fold_sharpes"]]
         returns = [number(v) for v in details["walk_forward_fold_returns"]]
@@ -341,7 +351,10 @@ class Member:
                     envelope_version=published["envelope_version"])
 
     def paper_runtime(self):
-        _, published = self.published()
+        pool, published = self.published()
+        envelope = read(self.root, "envelope.json")["entry"]
+        match(envelope, registry_id=published["envelope_artifact_id"], version=published["envelope_version"],
+              owner_tenant=self.tenant)
         body = read(self.root, "bindings.json")
         rows = _rows(body)
         require(rows is not None and not _surface_problem(body, "runtime_binding_list"),
@@ -359,7 +372,10 @@ class Member:
         # Running now: already in effect, and never retired.
         instant(binding["effective_at"])
         require(binding.get("retired_at") is None, "binding_retired")
-        match(binding["metadata"], strategy_id=ids.strategy_id)
+        # The publication plan's scope, as runtime-manager persisted it on the binding.
+        match(binding["metadata"], strategy_id=ids.strategy_id, tenant_id=self.tenant, persona_id=self.persona,
+              execution_context="paper", pool_version=pool["pool_version"],
+              persona_capital_binding_id=ids.persona_capital_binding_id)
         require(binding.get("execution_mode") in (None, "paper"), "not_paper_execution")
         for stated in (binding, binding.get("metadata") or {}):
             require(stated.get("tenant_id") in (None, self.tenant), "foreign_binding")
@@ -367,17 +383,28 @@ class Member:
                     "foreign_binding")
             require(stated.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
         require(not validate_binding(RuntimeBinding.from_dict(binding)), "invalid_runtime_binding")
-        # The load proof of the formal paper publication: same plan, artifact, approval, persona and binding.
+        # The load proof of the formal paper publication, which always replaces the running paper binding
+        # (publish_pool_envelope): same plan, artifact, approval, persona, binding and replaced binding.
+        saga = dict(plan_id=published["deployment_plan_id"], capital_pool_id=ids.capital_pool_id,
+                    artifact_id=published["envelope_artifact_id"], artifact_version=published["envelope_version"],
+                    current_stage="paper", target_stage="paper", runtime_action="replace_binding",
+                    strategy_id=ids.strategy_id, approval_decision_id=published["approval_decision_id"])
+        attestation = binding["metadata"].get("authoritative_loader_attestation") or {}
+        source_id = attestation.get("deployment_plan_binding_id")
         require(validate_authoritative_readback(
-                    saga=dict(plan_id=published["deployment_plan_id"], capital_pool_id=ids.capital_pool_id,
-                              artifact_id=published["envelope_artifact_id"],
-                              artifact_version=published["envelope_version"], target_stage="paper",
-                              strategy_id=ids.strategy_id,
-                              approval_decision_id=published["approval_decision_id"]),
-                    binding=binding, expected_binding_id=identifier(binding["binding_id"]),
+                    saga=saga, binding=binding, expected_binding_id=identifier(binding["binding_id"]),
                     expected_persona_capital_binding_id=ids.persona_capital_binding_id,
-                    expected_sponsor_persona_id=self.persona) is None,
+                    expected_sponsor_persona_id=self.persona, expected_source_binding_id=source_id) is None,
                 "load_attestation_mismatch")
+        match(attestation, tenant_id=self.tenant, deployment_plan_current_stage="paper",
+              artifact_checksum=strategy_artifact_checksum(envelope["metadata"]["strategy_artifact"]))
+        by_id = {r.get("binding_id"): r for r in rows}
+        parent_id, error = verify_forward_replace_parent(
+            client=by_id, saga=saga, binding=binding,
+            persona_capital_binding_id=ids.persona_capital_binding_id, require_parent=True)
+        require(error is None and parent_id == source_id, "replaced_binding_unverified")
+        match(by_id[parent_id], artifact_id=published["previous"]["artifact_id"],
+              artifact_version=published["previous"]["version"])
         return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
 
 

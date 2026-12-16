@@ -70,9 +70,9 @@ def approval(entry, **scope):
 
 
 def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
-          stage="active", member_weight=1.0, weight=1.0):
+          family="family", stage="active", member_weight=1.0, weight=1.0):
     """The six readbacks of one strategy, admitted, published and bound to the persona paper pool."""
-    admitted = dict(demand_ref=demand, template_id=template_id, family_id="family")
+    admitted = dict(demand_ref=demand, template_id=template_id, family_id=family)
     entry = registry(artifact, backtest, persona_id=PERSONA, **admitted)
     entry["metadata"].update(admitted, execution_context="paper", capital_scale_pct=0.0)
     entry.update(approval(entry))
@@ -99,10 +99,12 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
                    checks=dict.fromkeys(GATE_CHECKS, True), family_total_trial_count=1,
                    artifact_ref=f"vectorbt://backtest-runs/{backtest}",
                    history_check=dict(sufficient=True, calendar_days=900, trading_days=600))
-    policy = dict(family_id="family", trial_count=1, mandate_max_drawdown=0.25)
+    policy = dict(family_id=family, trial_count=1, mandate_max_drawdown=0.25)
     deflation = GateConfig().compute_deflated_sharpe_threshold(policy["trial_count"])
     details.update({key: deflation[key] for key in (
         "base_sharpe_threshold", "sharpe_haircut", "deflated_sharpe_threshold")})
+    details.update(out_of_sample_total_return=0.1, frequency_trial_count=1,
+                   deflated_sharpe_ratio=sharpe - deflation["sharpe_haircut"])
     details.update(policy, fill_convention=entry["evaluation_summary"]["fill_convention"])
     verdict = proof["owner_verified_binding"]["gate_verdict"]
     verdict.update(policy, verdict_digest=real_backtest_verdict_digest(details))
@@ -115,6 +117,12 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
                                      if c.criterion_id != "real_backtest_validation"]
     proof["metadata"] = dict(backtest_summary=deepcopy(details))
     return publication_of(entry, artifact, origin, stage=stage, member_weight=member_weight, weight=weight)
+
+
+def load_proof(binding, tenant, envelope):
+    """The fields of runtime-manager's authority report that the publish-route fake leaves out."""
+    binding["metadata"]["authoritative_loader_attestation"].update(
+        tenant_id=tenant, artifact_checksum=strategy_artifact_checksum(envelope))
 
 
 def envelope_approved(ids, entry):
@@ -152,12 +160,19 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
         binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id=envelope_id, artifact_version="1.1.0",
         capital_pool_id=ids.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
         plan_id=plan_id, persona_capital_binding_id=ids.persona_capital_binding_id,
-        metadata={"tenant_id": tenant, "persona_id": persona, "strategy_id": ids.strategy_id}).to_dict()
+        metadata=dict(tenant_id=tenant, persona_id=persona, strategy_id=ids.strategy_id, execution_context="paper",
+                      pool_version=1, persona_capital_binding_id=ids.persona_capital_binding_id,
+                      replacement_kind="forward", replacement_parent_binding_id="binding-0")).to_dict()
+    # The publication replaces the paper binding that ran the previous envelope.
+    replaced = dict(binding, binding_id="binding-0", plan_id="plan-0", status="retired", artifact_id="env-0",
+                    artifact_version="1.0.0", metadata={})
     # The load proof runtime-manager stamps on a paper binding it admitted.
     binding["metadata"]["authoritative_loader_attestation"] = publish_route._authority_report(
-        dict(plan_id=plan_id, target_stage="paper", current_stage="none", artifact_id=envelope_id,
-             artifact_version="1.1.0", strategy_id=ids.strategy_id, approval_decision_id=approval_id,
-             capital_pool_id=ids.capital_pool_id), persona, ids.persona_capital_binding_id)
+        dict(plan_id=plan_id, target_stage="paper", current_stage="paper", binding_id="binding-0",
+             artifact_id=envelope_id, artifact_version="1.1.0", strategy_id=ids.strategy_id,
+             approval_decision_id=approval_id, capital_pool_id=ids.capital_pool_id),
+        persona, ids.persona_capital_binding_id)
+    load_proof(binding, tenant, envelope)
     return deepcopy({
         "member.json": {"entry": entry},
         "origin.json": origin,
@@ -177,15 +192,17 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
                 persona_capital_binding_id=ids.persona_capital_binding_id, pool_version=1,
                 pool_digest=published["pool_digest"], previous_envelope_id="env-0",
                 previous_envelope_version="1.0.0", rollback_target_registry_id="env-0")))},
-        "bindings.json": {"data": [binding],
+        "bindings.json": {"data": [binding, replaced],
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     })
 
 
 def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="bt-1", **publication):
     template = template_entry(template_id)
+    source = template["metadata"]["alpha_template"]
     files = chain(compiled(template, demand), {"entry": template}, template_id=template_id,
-                  demand=demand, backtest=backtest, **publication)
+                  demand=demand, backtest=backtest,
+                  family=f"template:{source['origin']['library']}:{source['family']}", **publication)
     entry = files["member.json"]["entry"]
     # What the template gate records about the run it judged.
     entry["replication_proof"].update(candidate_id=entry["registry_id"])
@@ -198,7 +215,8 @@ def card_chain():
     artifact = build_card_strategy_artifact(
         dict(rule, rule_fingerprint="rule-1"), strategy_id="card-strategy", dataset_binding=DATASET,
         source_ids=["src-1"])
-    return chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"])
+    return chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"],
+                 family=artifact["strategy_id"])
 
 
 def run(tmp_path, files):
@@ -354,8 +372,7 @@ def test_trial_capped_weight_passes_and_cannot_exceed_the_member_weight(tmp_path
 def test_retired_binding_is_ignored_but_two_live_bindings_are_not(tmp_path):
     files = template_chain()
     rows = files["bindings.json"]["data"]
-    rows.append(dict(rows[0], binding_id="binding-0", status="retired"))
-    assert run(tmp_path, files)["passed"]
+    assert rows[1]["status"] == "retired" and run(tmp_path, files)["passed"]
     rows[1]["status"] = "paused"
     assert run(tmp_path, files)["segments"]["paper_runtime"]["reason"] == "ambiguous_running_binding"
 
@@ -438,6 +455,10 @@ def publisher_files(world):
     for binding in bindings:
         # The fake runtime owner omits the activation time a real RuntimeBinding always carries.
         binding["effective_at"] = published["published_at"]
+    envelope_entry_ = world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{envelope_id}")]["entry"]
+    for binding in bindings:
+        if binding["status"] == "active":
+            load_proof(binding, publish_route.TENANT, envelope_entry_["metadata"]["strategy_artifact"])
     files = {
         "member.json": {"entry": member},
         "origin.json": source["origin.json"],
@@ -571,6 +592,7 @@ def one_round_trip(summary, binding, details):
 def losing_sharpe(summary, binding, details):
     for holder in (summary, binding, details):
         holder["out_of_sample_sharpe_ratio"] = -5.0
+    details["deflated_sharpe_ratio"] = -5.0 - details["sharpe_haircut"]
 
 
 @pytest.mark.parametrize("build", [template_chain, card_chain])
@@ -694,6 +716,31 @@ def outer(**change):
     return lambda files: envelope_entry(files).update(change)
 
 
+def other_family(files):
+    """Every record of the family says another one, re-digested, while the origin stays."""
+    entry = member_entry(files)
+    for holder in (entry["metadata"], entry["evaluation_summary"], proof_of(files)["evaluation_summary"],
+                   proof_of(files)["owner_verified_binding"]["gate_verdict"]):
+        holder["family_id"] = "template:other:other"
+    recorded(lambda d: d.update(family_id="template:other:other"))(files)
+
+
+def attested(**change):
+    return lambda f: f["bindings.json"]["data"][0]["metadata"]["authoritative_loader_attestation"].update(change)
+
+
+def bound(**change):
+    return lambda f: f["bindings.json"]["data"][0]["metadata"].update(change)
+
+
+def replaced(**change):
+    return lambda f: f["bindings.json"]["data"][1].update(change)
+
+
+def member_checksum(files):
+    attested(artifact_checksum=member_entry(files)["checksum"])(files)
+
+
 FOLDS = "gate_threshold_not_met:walk_forward_consistent_across_folds"
 CONTRADICTIONS = [
     *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
@@ -749,6 +796,21 @@ CONTRADICTIONS = [
     *[("oos_admission", "backtest_run_ref_mismatch", recorded(lambda d, v=v: d.update(artifact_ref=v)))
       for v in ("vectorbt://backtest-runs/bt-other",
                 dict(artifact_type="backtest_run", uri="backtest://bt-other", run_id="bt-other"))],
+    ("paper_runtime", "mismatch_tenant_id", attested(tenant_id="other")),
+    ("paper_runtime", "mismatch_artifact_checksum", member_checksum),
+    ("paper_runtime", "mismatch_deployment_plan_current_stage", attested(deployment_plan_current_stage="live")),
+    ("paper_runtime", "mismatch_pool_version", bound(pool_version=10)),
+    ("paper_runtime", "mismatch_execution_context", bound(execution_context="live")),
+    ("paper_runtime", "load_attestation_mismatch", bound(replacement_parent_binding_id="other")),
+    ("paper_runtime", "load_attestation_mismatch", bound(replacement_kind="rollback")),
+    *[("paper_runtime", "replaced_binding_unverified", replaced(**{key: "other"}))
+      for key in ("binding_id", "runtime_id", "capital_pool_id", "persona_capital_binding_id", "deployment_mode")],
+    ("paper_runtime", "mismatch_artifact_id", replaced(artifact_id="other")),
+    ("paper_runtime", "mismatch_artifact_version", replaced(artifact_version="9.0.0")),
+    ("origin", "mismatch_family_id", other_family),
+    ("oos_admission", "unreadable:KeyError", recorded(lambda d: d.pop("out_of_sample_total_return"))),
+    ("oos_admission", "invalid_trial_count", recorded(lambda d: d.update(frequency_trial_count=2))),
+    ("oos_admission", "mismatch_deflated_sharpe_ratio", recorded(lambda d: d.update(deflated_sharpe_ratio=-10))),
 ]
 
 
