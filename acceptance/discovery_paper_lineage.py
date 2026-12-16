@@ -33,6 +33,7 @@ from services.control_plane.persona.pool_policy import trial_publication
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.models import BUILTIN_TENANT
 from services.registry.portfolio_envelope import is_portfolio
+from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
 
 SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
@@ -61,6 +62,11 @@ class Member:
         self.artifact = self.meta["strategy_artifact"]
         self.checksum = strategy_artifact_checksum(self.artifact)
         match(self.entry, checksum=self.checksum)
+        # One identity everywhere, as the publisher requires before it pins a member.
+        match(self.artifact, artifact_id=self.ref, version=self.entry["version"])
+        self.ids = deterministic_provisioning_ids(ProvisioningRecord(
+            tenant_id=tenant, idempotency_key="pool-publish", request_hash="",
+            normalized_name="", persona_id=persona, request_payload={}))
 
     def factor_rule(self):
         match(self.artifact["strategy_logic"], kind="factor_rule_v1")
@@ -101,6 +107,13 @@ class Member:
 
     def oos_admission(self):
         proof = baseline(self.entry, self.tenant, self.persona, self.ref, self.checksum)
+        # The registry gate derives these from one evaluation; the shared resolver does not recheck them.
+        recorded = self.entry["replication_proof"]
+        verdict = recorded["owner_verified_binding"]["gate_verdict"]
+        details = next(r["details"] for r in recorded["replication_results"]
+                       if r["criterion_id"] == "real_backtest_validation")
+        match(verdict, admission_status="admitted", verdict_digest=real_backtest_verdict_digest(details))
+        match(details, out_of_sample_round_trips=self.entry["evaluation_summary"]["round_trips"])
         match(self.entry["evaluation_summary"], persona_id=self.persona,
               **{key: identifier(self.meta[key]) for key in ("demand_ref", "template_id", "family_id")})
         return dict(backtest_run_id=proof["backtest_run_id"], oos_sharpe=proof["oos_sharpe"],
@@ -110,6 +123,9 @@ class Member:
         pool = read(self.root, "pool.json")
         history = read(self.root, "history.json")["data"]
         entry = publication(pool, history, self.tenant, self.persona, pool.get("pool_version"))
+        number = pool["pool_version"]
+        match(entry, envelope_artifact_id=f"artifact-persona-pool-{self.ids.token}-v{number}",
+              envelope_version=f"1.{number}.0")
         return pool, entry
 
     def pool_publication(self):
@@ -128,11 +144,23 @@ class Member:
 
         envelope_entry = read(self.root, "envelope.json")["entry"]
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
-              version=published["envelope_version"], artifact_state="approved")
+              version=published["envelope_version"], artifact_state="approved",
+              strategy_id=self.ids.strategy_id, artifact_type="execution_bundle")
+        previous = published["previous"]
+        previous_id = identifier(previous["artifact_id"])
+        # The publication scope the coordinator stamps on the registry entry.
+        match(envelope_entry["metadata"], tenant_id=self.tenant, persona_id=self.persona,
+              execution_context="paper", capital_scale_pct=0.0, capital_pool_id=self.ids.capital_pool_id,
+              persona_capital_binding_id=self.ids.persona_capital_binding_id,
+              pool_version=pool["pool_version"], pool_digest=published["pool_digest"],
+              previous_envelope_id=previous_id, previous_envelope_version=identifier(previous["version"]),
+              rollback_target_registry_id=previous_id)
         envelope = envelope_entry["metadata"]["strategy_artifact"]
         validate_strategy_artifact(envelope)
         require(is_portfolio(envelope), "not_a_portfolio_envelope")
-        match(envelope, artifact_id=published["envelope_artifact_id"], version=published["envelope_version"])
+        match(envelope, artifact_id=published["envelope_artifact_id"], version=published["envelope_version"],
+              strategy_id=self.ids.strategy_id)
+        require(previous_id in envelope["lineage"]["parent_registry_ids"], "previous_envelope_not_in_lineage")
         match(envelope_entry, checksum=strategy_artifact_checksum(envelope))
         match(envelope["parameters"], pool_version=pool["pool_version"], pool_digest=published["pool_digest"])
         pinned = [m for m in envelope["strategy_logic"]["members"] if m["member_id"] == self.ref]
@@ -150,9 +178,7 @@ class Member:
         rows = _rows(body)
         require(rows is not None and not _surface_problem(body, "runtime_binding_list"),
                 "runtime_binding_read_unavailable")
-        ids = deterministic_provisioning_ids(ProvisioningRecord(
-            tenant_id=self.tenant, idempotency_key="pool-publish", request_hash="",
-            normalized_name="", persona_id=self.persona, request_payload={}))
+        ids = self.ids
         live = [r for r in rows if r.get("capital_pool_id") == ids.capital_pool_id
                 and r.get("status") not in TERMINAL_RUNTIME_BINDING_STATUSES]
         require(live, "published_but_not_running")

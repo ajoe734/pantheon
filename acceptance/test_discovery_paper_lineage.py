@@ -8,9 +8,13 @@ from acceptance import discovery_paper_lineage as probe
 from acceptance.test_discovery_evolution import PERSONA, TENANT, export, pool_and_publication, registry
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
 from services.control_plane.bff.persona_provisioning_coordinator import deterministic_provisioning_ids
+from services.control_plane.bff.tests import test_persona_pool_publish_route as publish_route
+from services.control_plane.bff.tests.test_persona_pool_publish_route import world  # noqa: F401  (fixture)
+from services.control_plane.persona.persona_strategy_pool import PoolMember, canonical_digest
 from services.registry.alpha_template import (
     alpha_template_definition_checksum, build_alpha_template_registry_payload, load_library_templates)
 from services.registry.portfolio_envelope import build_portfolio_envelope
+from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum
 from services.research.strategy_spec.conversion import build_card_strategy_artifact
 from services.research.template_demand_search import compile_template
@@ -21,6 +25,7 @@ DATASET = dict(dataset_id="governed-tw-bars", source_dataset_refs=["governed-tw-
 IDS = deterministic_provisioning_ids(ProvisioningRecord(
     tenant_id=TENANT, idempotency_key="pool-publish", request_hash="", normalized_name="",
     persona_id=PERSONA, request_payload={}))
+ENVELOPE_ID = f"artifact-persona-pool-{IDS.token}-v1"
 
 
 def template_entry(template_id):
@@ -48,16 +53,22 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     entry = registry(artifact, backtest, persona_id=PERSONA, **admitted)
     entry["metadata"].update(admitted, execution_context="paper")
     ref = entry["registry_id"]
+    # The verdict the gate binds to its own validation details.
+    proof = entry["replication_proof"]
+    details = proof["replication_results"][0]["details"]
+    details["out_of_sample_round_trips"] = entry["evaluation_summary"]["round_trips"]
+    proof["owner_verified_binding"]["gate_verdict"]["verdict_digest"] = real_backtest_verdict_digest(details)
     member = dict(artifact_ref=ref, checksum=entry["checksum"], joined_at="2026-01-01T00:00:00Z",
                   stage=stage, baseline_ref="baseline", demand_ref=demand, risk_weight=member_weight)
     pool, published = pool_and_publication(member, 1)
     published["members"][0].update(version=entry["version"], risk_weight=weight)
+    published.update(envelope_artifact_id=ENVELOPE_ID, previous=dict(artifact_id="env-0", version="1.0.0"))
     envelope = build_portfolio_envelope(
-        artifact_id="env-1", strategy_id="persona-strategy", version="1.1.0", parent_envelope_id="env-0",
+        artifact_id=ENVELOPE_ID, strategy_id=IDS.strategy_id, version="1.1.0", parent_envelope_id="env-0",
         pool_snapshot=dict(pool_version=1, pool_digest=published["pool_digest"]),
         members=[dict(member_id=ref, artifact=deepcopy(artifact), risk_weight=weight, virtual_only=False)])
     binding = RuntimeBinding(
-        binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id="env-1", artifact_version="1.1.0",
+        binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id=ENVELOPE_ID, artifact_version="1.1.0",
         capital_pool_id=IDS.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
         plan_id=IDS.deployment_plan_id, persona_capital_binding_id=IDS.persona_capital_binding_id,
         metadata={"tenant_id": TENANT, "persona_id": PERSONA}).to_dict()
@@ -66,10 +77,16 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
         "origin.json": origin,
         "pool.json": pool,
         "history.json": {"data": dict(tenant_id=TENANT, persona_id=PERSONA, published={"1": published})},
-        "envelope.json": {"entry": dict(registry_id="env-1", owner_tenant=TENANT, artifact_state="approved",
-                                        version="1.1.0",
-                                        checksum=strategy_artifact_checksum(envelope),
-                                        metadata=dict(strategy_artifact=envelope))},
+        "envelope.json": {"entry": dict(
+            registry_id=ENVELOPE_ID, owner_tenant=TENANT, artifact_state="approved", version="1.1.0",
+            strategy_id=IDS.strategy_id, artifact_type="execution_bundle",
+            checksum=strategy_artifact_checksum(envelope),
+            metadata=dict(
+                strategy_artifact=envelope, tenant_id=TENANT, persona_id=PERSONA, execution_context="paper",
+                capital_scale_pct=0.0, capital_pool_id=IDS.capital_pool_id,
+                persona_capital_binding_id=IDS.persona_capital_binding_id, pool_version=1,
+                pool_digest=published["pool_digest"], previous_envelope_id="env-0",
+                previous_envelope_version="1.0.0", rollback_target_registry_id="env-0"))},
         "bindings.json": {"data": [binding],
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     })
@@ -237,3 +254,87 @@ def test_retired_binding_is_ignored_but_two_live_bindings_are_not(tmp_path):
     assert run(tmp_path, files)["passed"]
     rows[1]["status"] = "paused"
     assert run(tmp_path, files)["segments"]["paper_runtime"]["reason"] == "ambiguous_running_binding"
+
+
+def test_member_published_under_another_artifact_identity_is_rejected(tmp_path):
+    """KMID's embedded artifact and backtest renamed to KLEN's ID in the member, pool and envelope."""
+    files = template_chain()
+    other = template_chain("qlib_alpha158:KLEN")["member.json"]["entry"]["registry_id"]
+    files["member.json"]["entry"]["registry_id"] = other
+    pool, history = files["pool.json"], files["history.json"]["data"]["published"]["1"]
+    pool["members"][0]["artifact_ref"] = history["members"][0]["artifact_ref"] = other
+    pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
+    history["pool_digest"] = canonical_digest(pool)
+    entry = files["envelope.json"]["entry"]
+    envelope = entry["metadata"]["strategy_artifact"]
+    envelope["strategy_logic"]["members"][0]["member_id"] = other
+    envelope["parameters"]["pool_digest"] = entry["metadata"]["pool_digest"] = history["pool_digest"]
+    entry["checksum"] = strategy_artifact_checksum(envelope)
+    report = run(tmp_path, files)
+    assert not report["passed"] and set(statuses(report).values()) == {"missing"}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("persona_id", "other"), ("tenant_id", "other"), ("execution_context", "live"), ("capital_scale_pct", 1.0),
+    ("capital_pool_id", "other"), ("persona_capital_binding_id", "other"), ("pool_version", 99),
+    ("pool_digest", "other"), ("previous_envelope_id", "other"), ("previous_envelope_version", "9.9.9"),
+    ("rollback_target_registry_id", "other"),
+])
+def test_envelope_publication_scope_must_match(tmp_path, key, value):
+    files = template_chain()
+    files["envelope.json"]["entry"]["metadata"][key] = value
+    report = run(tmp_path, files)
+    assert report["segments"]["pool_publication"]["reason"] == "mismatch_" + key
+
+
+@pytest.mark.parametrize("key,value", [("strategy_id", "other"), ("artifact_type", "strategy_spec")])
+def test_envelope_entry_identity_must_match(tmp_path, key, value):
+    files = template_chain()
+    files["envelope.json"]["entry"][key] = value
+    assert run(tmp_path, files)["segments"]["pool_publication"]["reason"] == "mismatch_" + key
+
+
+@pytest.mark.parametrize("target,key,value,reason", [
+    ("verdict", "admission_status", "rejected", "mismatch_admission_status"),
+    ("verdict", "verdict_digest", "sha256:other", "mismatch_verdict_digest"),
+    ("details", "out_of_sample_round_trips", 0, "mismatch_out_of_sample_round_trips"),
+])
+def test_contradictory_admission_record_is_rejected(tmp_path, target, key, value, reason):
+    files = template_chain()
+    proof = files["member.json"]["entry"]["replication_proof"]
+    verdict = proof["owner_verified_binding"]["gate_verdict"]
+    details = proof["replication_results"][0]["details"]
+    {"verdict": verdict, "details": details}[target][key] = value
+    if target == "details":
+        # Even a verdict re-digested over the edited details cannot contradict the admitted trade count.
+        verdict["verdict_digest"] = real_backtest_verdict_digest(details)
+    assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
+
+
+def test_real_publisher_output_passes_publication_and_runtime(world, tmp_path):
+    """The envelope, history and binding written by the production publisher and coordinator."""
+    member = template_chain()["member.json"]["entry"]
+    meta = member["metadata"]
+    member["owner_tenant"] = meta["tenant_id"] = publish_route.TENANT
+    meta["persona_id"] = member["evaluation_summary"]["persona_id"] = publish_route.PERSONA
+    ref = member["registry_id"]
+    world.entries[ref] = member
+    world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{ref}")] = {
+        "entry": deepcopy(member), "deployment_stage": "none"}
+    pooled = PoolMember(artifact_ref=ref, checksum=member["checksum"], stage="active", risk_weight=1.0,
+                        baseline_ref=member["approval_decision_id"], joined_at="2026-07-15T00:00:00Z")
+    world.append([pooled], 0)
+    world.publisher.publish(tenant_id=publish_route.TENANT, persona_id=publish_route.PERSONA, requested_by="test")
+    history = world.publisher.history(publish_route.TENANT, publish_route.PERSONA)
+    envelope_id = history["published"]["1"]["envelope_artifact_id"]
+    files = {
+        "member.json": {"entry": member},
+        "pool.json": world.pool.current(publish_route.PERSONA, publish_route.TENANT),
+        "history.json": {"data": history},
+        "envelope.json": world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{envelope_id}")],
+        "bindings.json": {"data": list(world.runtime.bindings.values()),
+                          "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
+    }
+    report = probe.evaluate(export(tmp_path / "snapshot", files), publish_route.TENANT, publish_route.PERSONA)
+    for name in ("pool_publication", "paper_runtime"):
+        assert report["segments"][name]["status"] == "passed", report["segments"][name]
