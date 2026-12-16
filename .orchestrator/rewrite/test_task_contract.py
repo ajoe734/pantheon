@@ -22,6 +22,15 @@ class TaskContractTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "PR approval"):
                 validate_reassignment_against_acceptance(task, new_owner="Claude2", new_reviewer="Codex2")
 
+    def test_original_pair_restoration_is_not_a_general_reassignment_exception(self) -> None:
+        # Moving an approved pair back to its original names is still an
+        # assignment and stays refused; only the audited restore transaction
+        # (command_resume_integration) may do it.
+        task = {"owner": "Claude", "reviewer": "Codex", "status": "review_approved",
+                "review_binding": {"pr": 42}}
+        with self.assertRaisesRegex(ValueError, "PR approval"):
+            validate_reassignment_against_acceptance(task, new_owner="Codex", new_reviewer="Claude")
+
     def test_pending_review_rejection_and_artifact_closeout_can_move(self) -> None:
         for fields in (
             {"status": "review", "delivery_binding": {"kind": "pull_request"}},

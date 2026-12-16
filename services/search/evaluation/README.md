@@ -122,11 +122,18 @@ and `recorded_at`, or `recorded_at` alone when `as_of` is null.
 If any batch query has a missing or
 unusable context, nothing is replayed (`access_context_*` in `missing`).
 
-For each query the authorized evidence objects must all be eligible rows of the
-index and be the same document there: evidence item, bundle and source event
-must equal the repository's (`candidate_scope_mismatch`). They number at most 2000
-(`candidate_scope_exceeds_bound`). Replay ranks the index and evidence as they
-are now, not as they were when the request was served.
+For each query the authorized evidence objects are discovered through bounded
+cursor pagination (`pg_store.fetch_knowledge_object_page` with a fixed
+`max_append_id` scan boundary and strictly increasing `append_id` cursor when
+using the streaming Postgres repository) and filtered with `context.permits` and
+tenant ownership checks before counting. Authorized objects must all be eligible
+rows of the index and be the same document there: evidence item, bundle and
+source event must equal the repository's (`candidate_scope_mismatch`). They
+number at most 2000 (`candidate_scope_exceeds_bound`), never sampled or
+truncated. `keyword_fallback` and `hybrid_rerank` read only that bounded
+verified candidate view (`_BoundedEvidenceView`) rather than re-listing the
+evidence repository. Replay ranks the index and evidence as they are now, not as
+they were when the request was served.
 
 ### Known gaps for real data
 
@@ -140,9 +147,10 @@ are now, not as they were when the request was served.
   actual request-time receipts.
 - `keyword_fallback` cannot keep `keyword_terms`, so a query that has them makes
   that mode `mode_unavailable` (exit 2, no metrics) rather than ranking without them.
-- The streaming Postgres evidence repository refuses to list more than 2000
-  objects, so `keyword_fallback` cannot run over a larger corpus
-  (`candidate_scope_unavailable`).
+- Although the raw streaming Postgres evidence repository may hold more than
+  2000 objects, each query's *authorized* candidate scope remains bounded at
+  `MAX_CANDIDATES = 2000`; queries with more than 2000 authorized objects are
+  still refused (`candidate_scope_exceeds_bound`), never sampled.
 - Latency is measured offline around the gateway call. It excludes
   authentication and response handling and is not served latency.
 
@@ -169,6 +177,14 @@ database is touched. They skip only when Docker is unavailable, and a skip is
 not a pass. They use fixed test vectors and whitespace tokens, so they say
 nothing about retrieval quality. They need `ranx` from
 `services/search/requirements.lock`.
+
+`services/search/tests/test_retrieval_replay_streaming.py` tests bounded
+streaming pagination (over 2000 raw objects with a small authorized set, exact
+page boundaries, fixed scan boundary, strict cursor monotonicity, memory bound,
+>2000 authorized refusal, tenant/legacy isolation and small-corpus parity) both
+offline and against real `PostgresStreamingEvidenceRepository` + `pgvector` on
+the same disposable container fixture. Offline and disposable-PostgreSQL runs
+verify wiring and isolation only; they are not hosted retrieval-quality evidence.
 
 ## Historical manifest
 
