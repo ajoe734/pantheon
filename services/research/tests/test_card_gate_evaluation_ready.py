@@ -241,6 +241,29 @@ def test_a_card_whose_pin_no_longer_rederives_is_evaluated_on_the_current_snapsh
     assert resolved["candidate_pool_market"]["source_refs"] == [f"daily_bars:{resolved['snapshot_id']}"]
 
 
+def test_the_scans_freed_heap_is_handed_back_after_the_market_is_built_and_before_the_gate_reads_it(tmp_path):
+    """The whole-market scan leaves ~260 MiB of freed heap in the process (peak cgroup 911 MiB at the 1024 MiB cap);
+    the resolver returns it to the OS once the market projection exists, never earlier (the scan still needs it) and
+    never after the dataset has been handed to the protocol."""
+    from services.research.alpha_replication import revalidation_worker as worker
+    from services.research import template_demand_search as tds
+
+    _market_store(tmp_path / "store")
+    events: list[str] = []
+    real_market = tds.market_from_dataset
+
+    def market(dataset, **kw):
+        events.append("market_built")
+        return real_market(dataset, **kw)
+
+    resolve = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
+    with mock.patch.object(tds, "market_from_dataset", market), \
+         mock.patch.object(worker, "release_free_memory", lambda: events.append("released")):
+        resolved = resolve({"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"})
+    assert events == ["market_built", "released"]
+    assert resolved["candidate_pool_market"]["symbols"]  # the released memory was not the data
+
+
 def test_a_short_history_symbol_is_not_selected(tmp_path):
     _market_store(tmp_path / "store", short=True)
     resolved = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)(
