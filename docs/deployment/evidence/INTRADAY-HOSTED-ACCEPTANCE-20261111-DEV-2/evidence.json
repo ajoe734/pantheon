@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "0ffd14f5601498a3a66a0c9d1856bd7998cc457a",
+  "base_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -116,6 +116,9 @@
   "review_round_18_hardening": {
     "1_check_live_binding_pcb_and_replacement_identity": "check_chain now exports verified replacement_binding_id (release_binding['binding_id'] when present) and evaluate propagates it into check_live identities. check_live aggregates both persona_capital_binding_id and persona_id per (tenant_id, binding_id) across every passed chain's original and replacement bindings (and known_pids_by_pcb), rejecting any PCB or persona_id conflict on the observed binding without letting any single matching chain mask it, while preserving same-chain (tenant_id, binding_id, symbol) traceability and unrelated-binding isolation."
   },
+  "review_round_19_hardening": {
+    "1_check_chain_decision_out_pcb_propagation": "check_chain now computes origin_persona_id and origin_pcb across decision, pending['decision_out'], and settled['decision_out'] for same_identity(...), and exports chain_pcb aggregated across decision, both decision_out copies, pending, settled, graded, settled['fill'], and release_binding (alongside chain_persona_id across the same layers). check_release_binding continues to require persona_capital_binding_id individually on decision.json, both decision_out copies, and release_binding, and check_live retains same-chain (tenant_id, binding_id, symbol) traceability."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -124,33 +127,32 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 92,
+      "total_collected": 93,
       "batches": [
-        "Slice 0:15: 15 passed in 7.12s (exit 0)",
-        "Slice 15:28: 13 passed in 14.89s (exit 0)",
-        "Slice 28:35: 7 passed in 13.92s (exit 0)",
-        "Slice 35:43: 8 passed in 17.12s (exit 0)",
-        "Slice 43:52: 9 passed in 40.11s (exit 0)",
-        "Slice 52:61: 9 passed in 110.97s (exit 0)",
-        "Slice 61:70: 9 passed in 75.93s (exit 0)",
-        "Slice 70:80: 10 passed in 75.04s (exit 0)",
-        "Slice 80:85: 5 passed in 233.19s (exit 0)",
-        "Slice 85:89: 4 passed in 106.39s (exit 0)",
-        "Slice 89:92: 3 passed in 124.22s (exit 0)"
+        "Slice 0:28: 28 passed in 16.05s (exit 0)",
+        "Slice 28:43: 15 passed in 26.36s (exit 0)",
+        "Slice 43:52: 9 passed in 38.52s (exit 0)",
+        "Slice 52:64: 12 passed in 132.02s (exit 0)",
+        "Slice 64:80: 16 passed in 83.19s (exit 0)",
+        "Slice 80:86: 6 passed in 224.95s (exit 0)",
+        "Slice 86:90: 4 passed in 115.72s (exit 0)",
+        "Slice 90:93: 3 passed in 115.85s (exit 0)"
       ],
-      "summary": "92 passed / 92 collected (0 failed, 0 skipped)"
+      "summary": "93 passed / 93 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 57.85s (exit 0)",
-        "Slice 116:232: 116 passed in 70.95s (exit 0)",
-        "Slice 232:348: 116 passed in 53.83s (exit 0)"
+        "Slice 0:116: 116 passed in 55.30s (exit 0)",
+        "Slice 116:232: 116 passed in 68.97s (exit 0)",
+        "Slice 232:348: 116 passed in 55.22s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round19_decision_out_pcb_chain_identity": "exit 0, verdict=passed, sessions>=20: when c1 is PCB-only+replacement (bind-1/pcb-A -> bind-2/pcb-A/persona-A) and c2 on bind-2/persona-A matches pcb-A (either on all layers or with c2/decision.json metadata.persona_capital_binding_id removed while pending/settlement decision_out carry pcb-A, and when c2/grade.json matches pcb-A), bind-2/pcb-A/persona-A passes and c2 exports persona_capital_binding_id=pcb-A",
+      "negative_round19_decision_out_pcb_conflicts_and_replacement": "exit 1, verdict=unproven: rejects live_observation_not_traceable across bind-2/pcb-A/persona-A, bind-2/pcb-B/persona-A, and minimal bind-2 when c2 omits c2/decision.json PCB while decision_out carries pcb-B (both alongside full c1 and PCB-only c1, plus same-original-binding bind-1 conflict); rejects wrong symbol 2317 on bind-2 with live_observation_not_traceable; rejects c1 replacement missing decision.json PCB with missing_native_fields naming c1/decision.json:metadata.persona_capital_binding_id; rejects c2/grade.json PCB conflict against decision_out pcb-A with identity_conflict",
       "positive_round18_binding_replacement_and_unrelated_isolation": "exit 0, verdict=passed: consistent bind-2/pcb-A PCB-only chain alongside c1 (bind-1/pcb-A -> bind-2/pcb-A/persona-A) passes bind-2/pcb-A/persona-A; independent bind-9/pcb-B/persona-B passes alongside c1 (both bind-9 and bind-1 observations); unrelated c3 (bind-9/pcb-B) stays isolated and passes even when bind-1 has a PCB conflict between c1 and c2",
       "negative_round18_binding_pcb_and_replacement_conflicts": "exit 1, verdict=unproven, live_intraday.reason=live_observation_not_traceable: rejects bind-1 PCB conflict (c1=bind-1/pcb-A->bind-2 + c2=bind-1/pcb-B) across pcb-B/persona-A, pcb-B only, pcb-A/persona-A (no single-chain masking), and omitted optional fields; rejects replacement bind-2 PCB conflict (c1->bind-2/pcb-A + c2=bind-2/pcb-B) across pcb-B/persona-B, pcb-B only, pcb-A/persona-A, and omitted optional fields; rejects replacement bind-2 persona conflict (c1->bind-2/pcb-A/persona-A + c2=bind-2/pcb-A/persona-B); rejects wrong symbol (2317) on bind-2 and c1-only bind-2 observation with no bind-2 chain",
       "positive_round17_live_multi_chain_and_raw_stats": "exit 0, verdict=passed, both chain:c1 (PCB + release persona-A) and chain:c2 (PCB-only) passed for matching persona-A, PCB-only, and no-optional-persona live observations, pure PCB-only control, unrelated bind-9/pcb-Z chain, and cross-binding same-PCB persona-A; sessions=20, rejected=[] when incoming_raw_path omits optional stats or matches FinMindTaiwanKBarAdapter normalization stats (kept_bars=271, dropped_malformed=0, dropped_outside_session=0) on 2603/2026-11-12, 2330/2026-11-10 refetch, and 2330/2026-11-11 raw",
