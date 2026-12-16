@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
+  "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -122,6 +122,9 @@
   "review_round_20_hardening": {
     "1_recovery_timestamp_strictness_parity": "Added recovery_ts(value, missing=None) delegating directly to intraday_reconcile._recovery_timestamp (and optional parser=ts on check_published, check_row_times, and check_volume_basis) without modifying any writer. Enforced recovery_ts across all readmission and quarantine recovery stamps: read_original_record (kind=='readmitted'), readmitted_rows (bar_start, bar_end, fetched_at, provider_published_at), check_readmitted_raw (refetch _envelope.fetched_at, quota_meta.fetched_at, row fetched_at, provider_published_at), check_quarantine_originals (_verify_quarantine_raw, quarantined shard rows, incoming_rows, _prior_refetches, detail.checked_at, detail.source_refs.volume_basis), check_readmitted_origin (official_available_at, quarantined_at, resolved_at, manifest stored_at), check_unavailable_volume_basis (available_at), day_rows (kind=='readmitted' sidecar, original/reconciled row stamps, volume_basis), check_sessions (quarantined_at, resolved_at), and check_chain (D+1 readmitted bar_availability_ts, quarantine_quarantined_at, quarantine_resolved_at), rejecting +00:60 offsets and sub-microsecond stamps while preserving legal +08:00 offsets and microsecond precision."
   },
+  "review_round_21_hardening": {
+    "1_per_response_provider_published_at_consistency": "Updated check_published to return parsed timestamp (or None when omitted), added check_envelope_published (checking _envelope and quota_meta provider_published_at against fetched_at and each other with raw_source_published_at_mismatch on conflict), and added check_row_source_stamps (checking row fetched_at first with row_fetched_at_not_from_source, then comparing explicit row provider_published_at against the exact supplying raw response(s) with row_published_at_not_from_source on contradiction). Applied across check_readmitted_raw (readmitted refetch raw vs .readmitted.jsonl.gz rows), check_quarantine_originals (original raw and raw.add-* envelopes vs quarantined shard rows, _prior_refetches envelope/quota_meta, and incoming_rows on conflicting_duplicate_minute_bars / unsupported_session_shape / conflicting_duplicate_in_batch / conflicting_content_for_existing_key), and check_store_origin (normal raw/add envelopes vs shard rows), preserving equivalent timezone offsets (e.g. 08:20Z == 16:20+08:00) and omitted optional provider_published_at while remaining strictly read-only with zero writer changes."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -130,35 +133,38 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 94,
+      "total_collected": 95,
       "batches": [
-        "Slice 0:28: 28 passed in 16.43s (exit 0)",
-        "Slice 28:43: 15 passed in 27.06s (exit 0)",
-        "Slice 43:52: 9 passed in 40.55s (exit 0)",
-        "Slice 52:64: 12 passed in 133.49s (exit 0)",
-        "Slice 64:80: 16 passed in 83.29s (exit 0)",
-        "Slice 80:86: 6 passed in 227.50s (exit 0)",
-        "Slice 86:90: 4 passed in 114.41s (exit 0)",
-        "Slice 90:94: 4 passed in 157.59s (exit 0)"
+        "Slice 0:28: 28 passed in 15.96s (exit 0)",
+        "Slice 28:43: 15 passed in 27.02s (exit 0)",
+        "Slice 43:52: 9 passed in 41.68s (exit 0)",
+        "Slice 52:64: 12 passed in 142.54s (exit 0)",
+        "Slice 64:80: 16 passed in 87.84s (exit 0)",
+        "Slice 80:86: 6 passed in 238.49s (exit 0)",
+        "Slice 86:90: 4 passed in 126.19s (exit 0)",
+        "Slice 90:93: 3 passed in 127.91s (exit 0)",
+        "Slice 93:95: 2 passed in 82.02s (exit 0)"
       ],
-      "summary": "94 passed / 94 collected (0 failed, 0 skipped)"
+      "summary": "95 passed / 95 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 55.40s (exit 0)",
-        "Slice 116:232: 116 passed in 68.17s (exit 0)",
-        "Slice 232:348: 116 passed in 52.53s (exit 0)"
+        "Slice 0:116: 116 passed in 59.01s (exit 0)",
+        "Slice 116:232: 116 passed in 72.50s (exit 0)",
+        "Slice 232:348: 116 passed in 56.02s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 2.74s (exit 0)"
+      "summary": "22 passed in 2.85s (exit 0)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round21_published_at_tz_and_optional": "exit 0, verdict=passed, sessions=20, rejected=[], chain:c1 passed on D+1 2330/2026-11-11 readmitted fixture (via FinMindTaiwanKBarAdapter.normalize_kbar_payload + _drop_base_sessions(days=(T,'2026-10-13'))) for matching raw/row timestamps, split main+raw.add per-response timestamps, equivalent +08:00 timezone offsets (08:20Z == 16:20+08:00, 07:55Z == 15:55+08:00) on raw envelopes and .readmitted.jsonl.gz rows, and omitted optional provider_published_at on both sides or either side",
+      "negative_round21_published_at_contradictions": "exit 1, verdict=unproven, sessions=19 (2330/2026-11-11 rejected), chain:c1 unproven: rejects mutating ONLY raw.refetch _envelope.provider_published_at to 08:25Z or ONLY original raw _envelope.provider_published_at to 07:58Z (-> row_published_at_not_from_source), rejects quota_meta.provider_published_at contradicting _envelope.provider_published_at on raw.refetch (-> raw_source_published_at_mismatch), and rejects mutating raw.add _envelope.provider_published_at or cross-mixing quarantined shard row[200] provider_published_at across main/raw.add responses (-> row_published_at_not_from_source)",
       "positive_round20_recovery_timestamp_equivalent_offsets_and_microseconds": "exit 0, verdict=passed, sessions=20, rejected=[]: 2603/2026-11-13 readmitted day passes when .readmitted.jsonl.gz rows[135].fetched_at uses 18:00:00+08:00 (with synced SHA), on full native add_readmitted_day(refetch_time=18:00:00+08:00), when qrec/sidecar/raw.refetch use equivalent +08:00 offsets (17:00:00+08:00 quarantined_at, 18:00:00+08:00 resolved_at/fetched_at), and on legal microsecond precision (09:30:00.000001Z)",
       "negative_round20_recovery_timestamp_malformed_offsets_and_sub_microseconds": "exit 1, verdict=unproven, sessions=19 (2603/2026-11-13 rejected with invalid_or_missing_time): rejects 11:00:00+00:60 and 10:00:00.0000001Z (matching native readmit_after_refetch fail/refetch_not_after_quarantine) across .readmitted.jsonl.gz rows[135].fetched_at with synced shard_sha256 & source_refs.readmitted_rows_sha256, raw.refetch _envelope.fetched_at, sidecar.fetched_at, synced qrec.quarantined_at/sidecar.quarantine_quarantined_at, synced qrec.resolved_at/sidecar.quarantine_resolved_at, sidecar.reconciled_at, sidecar.bar_availability_ts, manifest stored_at, and qrec.detail.checked_at",
       "positive_round19_decision_out_pcb_chain_identity": "exit 0, verdict=passed, sessions>=20: when c1 is PCB-only+replacement (bind-1/pcb-A -> bind-2/pcb-A/persona-A) and c2 on bind-2/persona-A matches pcb-A (either on all layers or with c2/decision.json metadata.persona_capital_binding_id removed while pending/settlement decision_out carry pcb-A, and when c2/grade.json matches pcb-A), bind-2/pcb-A/persona-A passes and c2 exports persona_capital_binding_id=pcb-A",
