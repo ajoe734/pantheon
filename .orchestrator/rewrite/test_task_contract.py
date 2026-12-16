@@ -10,6 +10,41 @@ from rewrite.task_contract import (
 
 
 class TaskContractTests(unittest.TestCase):
+    def test_approved_pr_cannot_start_another_assignment_epoch(self) -> None:
+        for fields in (
+            {"review_binding": {"head_sha": "a" * 40}},
+            {"delivery_binding": {"kind": "pull_request"}},
+            {"operator_acceptance": {"decision": "operator-accept", "pr": 42}},
+            {"github_review_bridge": {"decision": "approve", "actor": "Codex"}},
+            {"status": "blocked", "review_binding": {"pr": 42}},
+        ):
+            task = {"owner": "Claude2", "reviewer": "Codex2", "status": "review_approved", **fields}
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "PR approval"):
+                validate_reassignment_against_acceptance(task, new_owner="Claude2", new_reviewer="Codex2")
+
+    def test_original_pair_restoration_is_not_a_general_reassignment_exception(self) -> None:
+        # Moving an approved pair back to its original names is still an
+        # assignment and stays refused; only the audited restore transaction
+        # (command_resume_integration) may do it.
+        task = {"owner": "Claude", "reviewer": "Codex", "status": "review_approved",
+                "review_binding": {"pr": 42}}
+        with self.assertRaisesRegex(ValueError, "PR approval"):
+            validate_reassignment_against_acceptance(task, new_owner="Codex", new_reviewer="Claude")
+
+    def test_pending_review_rejection_and_artifact_closeout_can_move(self) -> None:
+        for fields in (
+            {"status": "review", "delivery_binding": {"kind": "pull_request"}},
+            {"status": "in_progress", "github_review_bridge": {"decision": "reopen"}},
+            {"status": "in_progress", "review_binding": {"approval": "historical context"}},
+            {"status": "blocked", "delivery_binding": {"kind": "pull_request"}},
+            {"status": "review_approved", "delivery_binding": {"kind": "artifact_contract"}},
+        ):
+            with self.subTest(fields=fields):
+                validate_reassignment_against_acceptance(
+                    {"owner": "Claude2", "reviewer": "Codex2", **fields},
+                    new_owner="Claude", new_reviewer="Codex",
+                )
+
     def test_role_based_acceptance_is_allowed(self) -> None:
         validate_role_based_acceptance(
             ["Assigned reviewer approves the exact PR head."],

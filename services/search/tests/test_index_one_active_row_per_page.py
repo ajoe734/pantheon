@@ -2,7 +2,8 @@
 
 Row shapes come from the hosted duplicates seen on 2026-12-10: the cmoney 2330 forum page
 (and its three real index row ids and event times), Instagram tag posts, and repeated DOI paper
-captures. Tests run against a throwaway ``pgvector/pgvector:pg16`` container labelled via
+captures. Tests run against a throwaway container of the image docker-compose.yml pins for
+retrieval-postgres (``PGVECTOR_IMAGE``), labelled via
 ``scripts.disposable_container.label_args`` and skip when Docker is unavailable.
 """
 
@@ -36,6 +37,8 @@ from services.search.index_pipeline import IncrementalIndexPipeline, JsonlIndexP
 from services.search.pg_retrieval import PostgresRetrievalBackend, RetrievalIndexRecord
 from services.source_ingestion.connectors import SourceRecord
 
+# Same version and digest as retrieval-postgres in docker-compose.yml (test_retrieval_activation checks it).
+PGVECTOR_IMAGE = "pgvector/pgvector:0.8.0-pg16@sha256:a132765ec351c65111b5b675928a3a0515a466a40f97277329db8b8209ad8bc9"
 CMONEY_KEY = "url:https://www.cmoney.tw/forum/stock/2330"
 # (row id, row event_time) of three real cmoney rows; the newest capture is the first.
 CMONEY_ROWS = [
@@ -88,7 +91,7 @@ def dsn():
     started = subprocess.run(
         [
             "docker", "run", "--rm", "-d", *label_args("search-one-row-per-page-test"), "--name", name,
-            "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", "pgvector/pgvector:pg16",
+            "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", PGVECTOR_IMAGE,
         ],
         capture_output=True, text=True,
     )

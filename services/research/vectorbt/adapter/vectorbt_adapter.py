@@ -2582,7 +2582,11 @@ def _measure_pit_history(
             except (ValueError, TypeError, IndexError):
                 return None
 
+        from services.registry.candidate_pool import GATE_MARKET_FUNDAMENTAL_DATASETS
+
         wanted_codes = {w[0] for w in wanted}
+        universe = (dataset.get("candidate_pool_market") or {}).get("fundamental_universe") or {}
+        non_filers = {_norm_key(s) for s in universe.get("non_filers", ())}
         inst_maps: dict[str, Mapping[str, Any]] = {}
         global_map: dict[str, Any] = {}
         if isinstance(raw_features, Mapping):
@@ -2679,7 +2683,8 @@ def _measure_pit_history(
             worst_n: int | None = None
             worst_days: int | None = None
             bar_aligned = False
-            for code in sorted(wanted_codes):
+            required_codes = wanted_codes - non_filers if ds in GATE_MARKET_FUNDAMENTAL_DATASETS else wanted_codes
+            for code in sorted(required_codes):
                 res = _measure_symbol(code, name, ds, fld, lag_days)
                 if res is None:
                     missing_codes.append(code)

@@ -803,3 +803,41 @@ def test_llm_step_split_reads_same_real_ledger_row_read_only(tmp_path):
     assert all(out[k] is None for k in ("compile_calls", "extraction_calls", "extraction_calls_per_source"))
     assert out["calls_split_reason"] == "ledger_compile_calls_column_missing"
     assert path.read_bytes() == before
+
+
+def test_data_needs_are_tenant_market_scoped_ordered_capped_and_never_zero_when_missing(tmp_path):
+    from services.source_ingestion.hypothesis_compiler import CompilerStore
+
+    queue = tmp_path / "q.sqlite3"
+    path = tmp_path / "hypothesis_compiler.sqlite"
+
+    def read(tenant="t1"):
+        return ds.read_discovery_summary(queue_path=queue, tenant_id=tenant)["data_needs"]
+
+    assert read() == {"status": "unavailable", "source": ds.NEEDS_SOURCE,
+                      "reason": "compiler_store_missing"}
+    with sqlite3.connect(path) as legacy:
+        legacy.execute("CREATE TABLE needs_data_counts(dataset TEXT PRIMARY KEY, count INTEGER NOT NULL)")
+        legacy.execute("INSERT INTO needs_data_counts VALUES('legacy', 9)")
+    assert read()["reason"] == "data_needs_not_recorded_yet"
+
+    store = CompilerStore(path)
+    # The new table exists but holds nothing: history without attribution is not a valid zero.
+    assert read() == {"status": "unavailable", "source": ds.NEEDS_SOURCE, "reason": "only_unattributed_history"}
+    for i in range(ds.MAX_DATA_NEEDS_PER_MARKET + 2):
+        store.count_needs_data(f"d{i:02d}", "c1", tenant_id="t1", market="TW")
+    store.count_needs_data("d05", "c2", tenant_id="t1", market="TW")
+    store.count_needs_data("d05", "c2", tenant_id="t1", market="TW")
+    store.count_needs_data("unparsable_signal_input", "c1", tenant_id="t1", market="TW")
+    store.count_needs_data("other", "c1", tenant_id="t2", market="TW")
+    store.count_needs_data("no_market", "c3", tenant_id="t1", market_reason="market_not_declared")
+    store.count_needs_data("no_tenant", "c4", market="TW")
+
+    section = read()
+    tw = section["by_market"]["TW"]
+    assert list(section["by_market"]) == ["TW"] and tw["truncated"] is True
+    assert len(tw["datasets"]) == ds.MAX_DATA_NEEDS_PER_MARKET
+    assert tw["datasets"][:2] == [{"dataset": "d05", "cards": 2}, {"dataset": "d00", "cards": 1}]
+    assert section["market_unattributed"] == {"market_not_declared": 1}
+    assert "legacy" not in json.dumps(section) and "no_tenant" not in json.dumps(section)
+    assert read("t2")["by_market"]["TW"]["datasets"] == [{"dataset": "other", "cards": 1}]

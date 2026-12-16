@@ -26,16 +26,23 @@ existed before it. A probe whose answer waits for or depends on the daily cycle,
 ledger, a natural market or meeting event, data accumulated after the deploy, or an operator
 decision is a **state probe**.
 
-State probes are listed, by probe id with owner and a one-line reason, only in
-`acceptance/state_probes.json` (probe files are not moved or edited). The release stage
-(`dev_acceptance_stage.py run`, the default) does not execute them and names them in the
-`stateProbes` field of its verdict. The same stage in `state` mode runs only the listed probes
-once per weekday from `persona-day-acceptance.yml` against the pair hosted is serving: it
-reads `/bff/version` and the frontend `deployment.json` before and after the probes and a
-changed pair makes that run `pending`. Its verdict artifact (`acceptance-state-verdict-<run>`,
-30 days) names the served pair and each probe with its owner. A state probe that passes on a
-served pair whose backend contains a chain's merge is that chain's hosted acceptance evidence.
+The stage lists state probes by id, owner and reason in `acceptance/state_probes.json`.
 Every listed id must match a probe file in `acceptance/probes` or `scripts/acceptance`.
+The release stage (`dev_acceptance_stage.py run`) skips these probes and names them in
+the `stateProbes` field of its verdict.
+
+`.github/workflows/dev-state-probes-acceptance.yml` runs the listed probes in `state` mode
+after each successful `Pantheon Nonprod Deploy` dispatch on `dev`, even if release acceptance
+failed. It also runs on weekdays at 11:30 UTC and on manual dispatch. Failed or cancelled
+deploys skip the job and produce no state verdict. The separate `persona-day-acceptance.yml`
+workflow keeps its own daily and manual checks.
+
+Only the `acceptance-state-verdict-<run>-<attempt>` artifact (30 days) reports probe results
+and owners. The workflow conclusion carries no probe result. Compare `servedPair` with the
+backend and frontend commits in the deploy-triggered run title. The stage reads `/bff/version`
+and the frontend `deployment.json` before and after probing. A change makes the verdict
+`pending`. A passing state probe on a stable pair whose backend contains a chain's merge
+is hosted acceptance evidence for that chain.
 
 ### Accepted baseline of record
 
@@ -241,6 +248,13 @@ row, lacks `meta.hidden_non_real_count`, reports `meta.surfaces.research_demands
 open persona demands unreadable from the Research owner), or lists a row whose `persona_ids` are all test-scope personas
 (`GET /bff/management/persona-fleet?data_scope=test`). Tests: `acceptance/test_mgmt_strategy_meeting_research_readable.py` with
 `fixtures/hosted_mgmt_strategy_meeting_research_20261120.json`.
+
+BFF-STRATEGY-PAPER-RESULTS-20261215 (same probe id, no new probe): for each listed strategy whose `runtimeStatus` is
+`running` it also reads `GET /bff/strategies/{id}/paper-results` (GET only, one request per running strategy) and fails when
+a section (`account`, `fills`, `costs`, `equity`) is unavailable, `costs.matches_ledger` is not true, `fills_total` differs
+from the strategy's `totalTrades`, `slippage.status` is not `not_modeled`, or an equity row is earlier than
+`equity.series_start`. A read error is a failure (`paper_results_read_failed`), never an empty pass. Tests use the three
+recorded hosted paper accounts of 2026-12-15 (`services/control-plane/bff/tests/fixtures/hosted_paper_accounts_20261215.json`).
 
 ## mgmt-evolution-pages-readable probe (`acceptance/probes/mgmt-evolution-pages-readable`)
 

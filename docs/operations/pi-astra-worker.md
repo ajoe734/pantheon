@@ -38,13 +38,13 @@ authority.
 
 `agents.piastra.max_parallel` is one. The account id names the upstream
 ChatGPT account, not the client: lanes logged in to the same account must
-share one id and one cap. Since 2026-09-29 the operator logs `~/.codex`,
-`~/.codex2` and the Pi agent directory in to one ChatGPT account, so every
-Codex lane and `providers.pi_astra` use account `codex1`, capped at four
-concurrent workers in `ready_dispatcher.max_concurrent_per_account`. Account
-ids do not affect reviewer eligibility; Codex and Codex2 still review each
-other. Compare the logged-in account ids again whenever a login changes, and
-split the account id only when the logins really differ.
+share one id and one cap. Since 2026-12-15 each Codex lane has one login:
+all `Codex` slots use `~/.codex` (account `codex1`) and all `Codex2` slots use
+`~/.codex-lupin` (account `lupinchen`, cap three, shared with
+`providers.pi_astra`). No lane uses `~/.codex2`. The caps are in
+`ready_dispatcher.max_concurrent_per_account`. Compare the logged-in account
+ids again whenever a login changes, and split the account id only when the
+logins really differ.
 
 ## Dispatch routing
 

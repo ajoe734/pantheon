@@ -20,7 +20,7 @@ from pathlib import Path
 import statistics
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import pytest
@@ -764,6 +764,26 @@ def _measure_solo_routes(
 # Always-on deterministic tests (zero wall-clock bounds, zero opt-in required)
 # ---------------------------------------------------------------------------
 
+def _set_complete_read_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow full owner fan-out under CPU contention or profiler overhead."""
+    from services.control_plane.bff.governance import service as gsvc
+    from services.control_plane.bff.management_read_models import service as msvc
+
+    monkeypatch.setenv("PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("PANTHEON_BFF_DATA_SOURCES_READ_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_TIMEOUT_SECONDS", "30")
+    # The inbox budget is capped at one second. Patch both the definition and the imported alias.
+    monkeypatch.setattr(msvc, "human_inbox_surface_timeout_seconds", lambda: 30.0)
+    monkeypatch.setattr(gsvc, "human_inbox_surface_timeout_seconds", lambda: 30.0)
+
+
+@pytest.fixture
+def complete_read_budgets(monkeypatch):
+    _set_complete_read_budgets(monkeypatch)
+
+
+@pytest.mark.usefixtures("complete_read_budgets")
 def test_calibrated_fixture_matches_hosted_shapes_and_six_read_contract(calibrated_control_room_client):
     """AC2/AC10: Calibrated fixture issues all six control-room reads together and matches hosted shapes."""
     client, server = calibrated_control_room_client
@@ -827,6 +847,7 @@ def test_calibrated_fixture_matches_hosted_shapes_and_six_read_contract(calibrat
     assert server.ledger.raw_total_bytes >= 9_000_000
 
 
+@pytest.mark.usefixtures("complete_read_budgets")
 def test_six_read_page_load_duplicate_owner_reads_are_deterministic(calibrated_control_room_client):
     """Deterministic proof that cockpit and shell-summary share cold owner reads."""
     client, server = calibrated_control_room_client
@@ -927,19 +948,12 @@ def test_opt_in_control_room_cpu_inventory_profile(
     # every cockpit section (including meetings/research inside human_inbox) completes and
     # receives full CPU and owner-read attribution. Unprofiled and counterfactual passes keep
     # every production read budget completely unchanged.
-    from services.control_plane.bff.governance import service as gsvc
-    from services.control_plane.bff.management_read_models import service as msvc
     restore_hooks = _install_route_and_section_hooks(client, server)
     owner_events, restore_owner = _install_owner_read_recorder(server)
     profiler = ControlRoomCpuProfiler()
     try:
         with monkeypatch.context() as mp_prof:
-            mp_prof.setenv("PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS", "60")
-            mp_prof.setenv("PANTHEON_BFF_DATA_SOURCES_READ_TIMEOUT_SECONDS", "60")
-            mp_prof.setenv("PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS", "60")
-            mp_prof.setenv("RESEARCH_ORCHESTRATOR_TIMEOUT_SECONDS", "30")
-            mp_prof.setattr(msvc, "human_inbox_surface_timeout_seconds", lambda: 30.0)
-            mp_prof.setattr(gsvc, "human_inbox_surface_timeout_seconds", lambda: 30.0)
+            _set_complete_read_budgets(mp_prof)
             hs._clear_all_caches(server)
             threading.setprofile_all_threads(profiler.trace)
             t0_cpu = time.process_time()
@@ -2192,6 +2206,20 @@ def test_opt_in_control_room_cpu_inventory_profile(
     Path(out_path).write_text(json.dumps(output_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _read_timeout_sections(value: Any, path: str = "$") -> Iterator[str]:
+    """Include nested inbox contributors even when the aggregate has a different reason."""
+    if isinstance(value, dict):
+        reason = value.get("reason")
+        if isinstance(reason, str) and ("read_timeout" in reason or "timed out" in reason):
+            yield f"{path} ({reason})"
+        for key, child in value.items():
+            yield from _read_timeout_sections(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _read_timeout_sections(child, f"{path}[{index}]")
+
+
+@pytest.mark.usefixtures("complete_read_budgets")
 def test_one_owner_state_read_matches_legacy_on_five_paired_rounds(calibrated_control_room_client):
     """Real client + loopback owner; all six routes equal, no candidate production patches."""
     client, server = calibrated_control_room_client
@@ -2214,6 +2242,10 @@ def test_one_owner_state_read_matches_legacy_on_five_paired_rounds(calibrated_co
         for embedded in ((False, True) if round_index % 2 == 0 else (True, False)):
             server.embed_source_state = embedded
             result = _measure_unprofiled_concurrent(client, server, SIX_CONTROL_ROOM_ROUTES, auth, repeats=1)
+            side = "embedded" if embedded else "legacy"
+            for route in SIX_CONTROL_ROOM_ROUTES:
+                timeouts = list(_read_timeout_sections(result["bodies"][route]))
+                assert not timeouts, f"round {round_index + 1} {side} {route} read_timeout: {timeouts}"
             counts = result["owner_calls"]
             assert counts["source_mgmt_list_sources"] == 1
             assert counts.get("source_mgmt_get_source", 0) == (0 if embedded else 35)

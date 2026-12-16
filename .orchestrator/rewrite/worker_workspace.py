@@ -35,6 +35,7 @@ from typing import Any, Callable, Mapping
 
 from adapters.base import DeliveryRequest
 from common import (
+    TASK_STATE_EVENT_LOG_ENV,
     _fsync_directory,
     config_path,
     durable_write_bytes,
@@ -44,6 +45,7 @@ from common import (
     read_regular_file_bytes,
     read_regular_file_snapshot,
     task_branch_matches,
+    task_state_store_runtime_env,
     utc_now,
 )
 from dispatch_policy import (
@@ -1084,6 +1086,182 @@ def _task_artifact_covers(artifacts: list[str], path: str) -> bool:
     return False
 
 
+# Upper bound on the journal suffix one engineering-resume proof may read.
+_ENGINEERING_HISTORY_MAX_BYTES = 256 * 1024 * 1024
+
+
+def _committed_events_newest_first(event_log: str, snapshot: Mapping[str, Any]):
+    """Yield committed TaskStore events backwards from the snapshot head.
+
+    Each event must carry its own valid digest and be the one its successor
+    links to. Only the bounded suffix is read, never the whole journal.
+    """
+    from rewrite import task_state_store
+
+    position = int(snapshot["byte_size"])
+    floor = max(0, position - _ENGINEERING_HISTORY_MAX_BYTES)
+    expected = snapshot["last_event_sha256"]
+    sequence = int(snapshot["event_count"])
+    pending = b""
+    descriptor = os.open(event_log, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        while position > floor:
+            size = min(1024 * 1024, position - floor)
+            position -= size
+            lines = (os.pread(descriptor, size, position) + pending).split(b"\n")
+            # Short of the file start, the first piece may be a partial line.
+            pending = lines.pop(0) if position else b""
+            for raw in reversed(lines):
+                if not raw.strip():
+                    continue
+                event = json.loads(raw)
+                task_state_store.validate_event(
+                    event,
+                    expected_sequence=sequence,
+                    previous_sha256=event.get("previous_event_sha256"),
+                )
+                if event["event_sha256"] != expected:
+                    raise ValueError("task-state history chain mismatch")
+                expected = event["previous_event_sha256"]
+                sequence -= 1
+                yield event
+    finally:
+        os.close(descriptor)
+
+
+def _engineering_resume_refusal(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+    *,
+    actor: str,
+    repository_id: str,
+    branch: str,
+    worktree_path: Path,
+    source_root: Path,
+    base_ref: str,
+) -> str | None:
+    """Return why a blocked-then-rescoped task may not keep its dirty worktree.
+
+    ``None`` means committed facts show that this writer held this worktree at
+    the leased generation, blocked there, and the same task was later widened
+    and unblocked for the same owner. The lease has no generation of its own:
+    it comes from the queue event the lease names. Audit or activity rows are
+    never read, so an uncommitted transaction proves nothing.
+    """
+    supervisor = _supervisor_module()
+    task_id = str(task.get("id") or "")
+    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
+    lease = leases.get(task_id)
+    if not isinstance(lease, Mapping):
+        return "lease"
+    for field, expected in (
+        ("task_id", task_id), ("workspace_task_id", task_id),
+        ("repository_id", repository_id), ("base_ref", base_ref),
+    ):
+        if str(lease.get(field) or "") != expected:
+            return f"lease.{field}"
+    if not task_branch_matches(str(lease.get("branch") or ""), branch):
+        return "lease.branch"
+    for field, expected_path in (("path", worktree_path), ("source_root", source_root)):
+        if not lease.get(field) or Path(str(lease[field])).resolve() != expected_path.resolve():
+            return f"lease.{field}"
+    if supervisor.canonical_agent_name(config, str(lease.get("last_target_agent") or "")) != actor:
+        return "lease.last_target_agent"
+    if any(
+        key != task_id and isinstance(other, Mapping) and other.get("path")
+        and _paths_overlap(worktree_path, Path(str(other["path"])))
+        for key, other in leases.items()
+    ):
+        return "conflicting_lease"
+    active_statuses = set(ready_dispatch_settings(config).get("active_worker_statuses", []))
+    if any(
+        str(worker.get("task_id") or "") == task_id
+        and worker.get("status") in active_statuses
+        for worker in (state.get("workers") or {}).values()
+    ):
+        return "active_worker"
+
+    record = ((state.get("queue") or {}).get("events") or {}).get(
+        str(lease.get("last_queue_event_id") or "")
+    )
+    intent = record.get("intent") if isinstance(record, Mapping) else None
+    if not isinstance(intent, Mapping):
+        return "lease.last_queue_event_id"
+    generation = task_generation(task)
+    leased = intent.get("task_generation")
+    if type(leased) is not int or not 0 < leased < generation:
+        return "queue.task_generation"
+    if (
+        intent.get("task_id") != task_id
+        or intent.get("reason") not in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}
+        or supervisor.canonical_agent_name(config, str(intent.get("target_agent") or "")) != actor
+    ):
+        return "queue.intent"
+
+    if task.get("waiting_for"):
+        return "task.waiting_for"
+    try:
+        since = datetime.fromisoformat(str(lease.get("last_used_at") or "").replace("Z", "+00:00"))
+
+        def after_lease(value: Any) -> bool:
+            return datetime.fromisoformat(str(value or "").replace("Z", "+00:00")) >= since
+
+        from rewrite import task_state_store
+
+        event_log = task_state_store_runtime_env(config)[TASK_STATE_EVENT_LOG_ENV]
+        snapshot = task_state_store.load_snapshot(event_log)
+        rows = [row for row in snapshot["state"].get("tasks", []) if row.get("id") == task_id]
+        if rows != [task]:
+            return "task_snapshot"
+        blockers = [
+            item for item in snapshot["state"].get("blockers", [])
+            if item.get("task_id") == task_id
+        ]
+        if any(item.get("status") != "resolved" for item in blockers):
+            return "blocker.open"
+        if not any(
+            item.get("owner") == task.get("owner")
+            and item.get("resolved_by") == "Orchestrator"
+            and after_lease(item.get("created_at")) and after_lease(item.get("resolved_at"))
+            for item in blockers
+        ):
+            return "blocker.resolution"
+
+        newer = generation
+        for event in _committed_events_newest_first(event_log, snapshot):
+            if not after_lease(event.get("committed_at")):
+                break
+            delta = event["delta"]
+            if any(op["path"][0] == "tasks" for op in delta["ops"]):
+                return "history.tasks_replaced"
+            changes = delta.get("tasks") or {}
+            if task_id in changes.get("remove", []):
+                return "history.task_removed"
+            row = next((r for r in changes.get("upsert", []) if r.get("id") == task_id), None)
+            if row is None:
+                continue
+            for field in ("owner", "target_repo"):
+                if row.get(field) != task.get(field):
+                    return f"history.{field}"
+            if row.get("status") not in {"todo", "in_progress", "blocked"}:
+                return "history.status"
+            row_generation = task_generation(row)
+            if not max(leased, newer - 1) <= row_generation <= newer:
+                return "history.generation_chain"
+            if row_generation == leased:
+                # Newest committed row of the leased assignment.
+                if row.get("status") != "blocked":
+                    return "history.block"
+                if not set(row.get("artifacts") or []) < set(task.get("artifacts") or []):
+                    return "history.scope_amendment"
+                return None
+            newer = row_generation
+    except Exception:  # noqa: BLE001 - unreadable evidence never admits WIP
+        return "history.unreadable"
+    return "history.incomplete"
+
+
 def _same_owner_reopen_wip_may_resume(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -1094,11 +1272,14 @@ def _same_owner_reopen_wip_may_resume(
     branch: str,
     worktree_path: Path,
     target_agent: str | None,
+    source_root: Path,
+    base_ref: str,
 ) -> bool:
     """Allow the original owner to continue its own dirty task-artifact WIP.
 
     Exact canonical facts must agree: an in-progress task with a canonical
-    review-requeue record for the same generation/owner/reviewer, a dispatch
+    review-requeue record (or, with none, a committed engineering scope
+    amendment and resume) for the same generation/owner/reviewer, a dispatch
     to that owner (never the reviewer), the task's own branch and a lease (if
     any) for this very path, no other active worker on the path, and every
     dirty path covered by the task's declared artifacts. Nothing is committed,
@@ -1126,20 +1307,21 @@ def _same_owner_reopen_wip_may_resume(
     ):
         return False
     record = supervisor.task_review_requeue_record(task)
-    if record is None:
-        return False
     generation = task_generation(task)
     try:
         if int(request.metadata.get("task_generation") or -1) != generation:
             return False
     except (TypeError, ValueError):
         return False
-    embedded = (request.metadata.get("task") or {}).get(
-        supervisor.REVIEW_REQUEUE_INTENT_KEY
-    )
-    if isinstance(embedded, Mapping) and str(embedded.get("intent_id") or "") != str(
-        record.get("intent_id") or ""
-    ):
+    if record is not None:
+        embedded = (request.metadata.get("task") or {}).get(
+            supervisor.REVIEW_REQUEUE_INTENT_KEY
+        )
+        if isinstance(embedded, Mapping) and str(
+            embedded.get("intent_id") or ""
+        ) != str(record.get("intent_id") or ""):
+            return False
+    elif task.get(supervisor.REVIEW_REQUEUE_INTENT_KEY) is not None:
         return False
     actor = supervisor.canonical_agent_name(config, str(target_agent or ""))
     owner = supervisor.canonical_agent_name(config, str(task.get("owner") or ""))
@@ -1169,6 +1351,8 @@ def _same_owner_reopen_wip_may_resume(
     ):
         return False
     artifacts = [str(item) for item in (task.get("artifacts") or [])]
+    if record is None:
+        artifacts = [item.removeprefix(f"{repository_id}:") for item in artifacts]
     entries = _git_dirty_entries(worktree_path)
     if not entries:
         return False
@@ -1177,6 +1361,16 @@ def _same_owner_reopen_wip_may_resume(
         if "U" in code or code[:1] in {"R", "C"} or code[1:2] in {"R", "C"}:
             return False
         if not _task_artifact_covers(artifacts, entry["path"]):
+            return False
+    if record is None:
+        # Last, so history is read only for an otherwise admissible dirty tree.
+        refusal = _engineering_resume_refusal(
+            config, state, task, actor=actor, repository_id=repository_id,
+            branch=branch, worktree_path=worktree_path,
+            source_root=source_root, base_ref=base_ref,
+        )
+        if refusal:
+            request.metadata["owner_wip_resume_refusal"] = refusal
             return False
     return True
 
@@ -1759,6 +1953,7 @@ def prepare_worker_workspace(
     # Reused and recreated task branches share exactly one refresh/admission
     # policy. Only a brand-new branch created at the pinned base needs no merge.
     request.metadata.pop("owner_wip_resume_admitted", None)
+    request.metadata.pop("owner_wip_resume_refusal", None)
     if reused or creation_origin != "base_snapshot":
         if reused and not recovery_workspace and _same_owner_reopen_wip_may_resume(
             config, state, request,
@@ -1767,6 +1962,8 @@ def prepare_worker_workspace(
             branch=branch,
             worktree_path=worktree_path,
             target_agent=target_agent,
+            source_root=repo_root,
+            base_ref=base_ref,
         ):
             refresh_ok, refresh_status = _resume_owner_wip_worktree(
                 worktree_path, base_sha
@@ -1794,6 +1991,8 @@ def prepare_worker_workspace(
             "workspace_base_sha": base_sha,
             "refresh_ok": refresh_ok,
             "refresh_status": refresh_status,
+            **({"resume_refusal": request.metadata["owner_wip_resume_refusal"]}
+               if "owner_wip_resume_refusal" in request.metadata else {}),
         })
         if not refresh_ok and refresh_status != "skipped_non_fast_forward":
             return False, (
@@ -3804,7 +4003,8 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
 
     Runs at the orphan-prune cadence.  Covers the dirty-worktree archive root,
     worker temp entries that are not per-run dirs (those belong to
-    ``prune_orphan_worker_temp``), and Antigravity CLI history.
+    ``prune_orphan_worker_temp``), Antigravity CLI history, and idle one-off
+    entries that task commands leave directly under ``host_temp_root``.
     """
 
     settings = host_storage.host_storage_settings(config)
@@ -3815,6 +4015,7 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
             "archive_max_total_gb",
             "worker_temp_idle_hours",
             "antigravity_cli_retention_days",
+            "host_temp_idle_hours",
         )
     ):
         return {}
@@ -3824,7 +4025,14 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
     cli_roots = (
         antigravity_cli_roots(config) if settings["antigravity_cli_retention_days"] > 0 else []
     )
-    references = host_storage.live_path_references([temp_root, *cli_roots])
+    cleanup = config.get("worker_worktree_cleanup")
+    cleanup = cleanup if isinstance(cleanup, Mapping) else {}
+    host_temp_roots = (
+        [Path(os.path.expanduser(str(cleanup.get("host_temp_root") or "/tmp")))]
+        if settings["host_temp_idle_hours"] > 0
+        else []
+    )
+    references = host_storage.live_path_references([temp_root, *cli_roots, *host_temp_roots])
     archives = host_storage.sweep_worktree_archives(
         _worktree_archive_root(config),
         retention_seconds=settings["archive_retention_days"] * 86400,
@@ -3851,16 +4059,40 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
         )
         antigravity["removed"] += result["removed"]
         antigravity["freed_bytes"] += result["freed_bytes"]
+    host_temp: dict[str, Any] = {"removed": [], "failed": [], "linked_worktrees": [], "freed_bytes": 0}
+    for host_temp_root in host_temp_roots:
+        host_temp = host_storage.sweep_host_temp(
+            host_temp_root,
+            idle_seconds=settings["host_temp_idle_hours"] * 3600,
+            references=references,
+            protected=[
+                _worker_worktree_base_root(config, worker_worktree_settings(config)),
+                _worktree_archive_root(config),
+                temp_root,
+                config_path(config, "status_file").parents[0],
+                *cli_roots,
+            ],
+            now=now,
+            max_deletions=limit,
+        )
     summary = {
         "at": utc_now(),
         "archives_removed": len(archives["removed"]),
         "archives_kept_bytes": archives["kept_bytes"],
         "worker_temp_removed": temp["removed"][:50],
         "antigravity_history_removed": antigravity["removed"],
-        "freed_bytes": archives["freed_bytes"] + temp["freed_bytes"] + antigravity["freed_bytes"],
+        "host_temp_removed": len(host_temp["removed"]),
+        "host_temp_removed_names": host_temp["removed"][:50],
+        "host_temp_failed": host_temp["failed"][:20],
+        "host_temp_linked_worktrees": host_temp["linked_worktrees"][:20],
+        "freed_bytes": sum(
+            part["freed_bytes"] for part in (archives, temp, antigravity, host_temp)
+        ),
     }
     state.setdefault("worker_worktree_cleanup", {})["host_storage_sweep"] = summary
-    if summary["freed_bytes"] or archives["removed"] or temp["removed"] or antigravity["removed"]:
+    if any(
+        (summary["freed_bytes"], archives["removed"], temp["removed"], antigravity["removed"], host_temp["removed"])
+    ):
         write_activity_log(
             config,
             {
@@ -3869,7 +4101,8 @@ def sweep_host_storage(config: dict[str, Any], state: dict[str, Any]) -> dict[st
                     f"Host storage caps freed {summary['freed_bytes'] / host_storage.GIB:.2f} GiB: "
                     f"{summary['archives_removed']} worktree archive(s), "
                     f"{len(temp['removed'])} idle worker temp entr(ies), "
-                    f"{antigravity['removed']} Antigravity history entr(ies)."
+                    f"{antigravity['removed']} Antigravity history entr(ies), "
+                    f"{len(host_temp['removed'])} idle host temp entr(ies)."
                 ),
                 **summary,
             },

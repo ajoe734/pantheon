@@ -25,6 +25,14 @@ GIB = 1024 ** 3
 DEFAULT_MIN_ENTRY_AGE_SECONDS = 3600.0
 PROTECTED_ARCHIVE_REASONS = frozenset({"recovery_uncommitted_wip_quarantine"})
 ANTIGRAVITY_HISTORY_DIRS = ("conversations", "brain", "annotations", "log")
+# Shared temp entries that belong to the desktop, a CLI daemon or an agent
+# session rather than to a finished job, plus flock files (removing one while
+# a process is about to lock it would let two holders in).
+HOST_TEMP_KEEP_PREFIXES = (".", "codex-daemon-", "codex-bwrap-", "snap", "systemd-", "tmux-")
+HOST_TEMP_KEEP_SUFFIXES = (".lock",)
+# Well under watchdog heartbeat_stale_seconds (300): the sweep runs inside the
+# supervisor cycle, so a large backlog is spread over several passes.
+HOST_TEMP_PASS_SECONDS = 30.0
 
 
 def host_storage_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -47,6 +55,7 @@ def host_storage_settings(config: Mapping[str, Any]) -> dict[str, Any]:
         "archive_retention_days": number(cleanup, "archive_retention_days", 0.0),
         "archive_max_total_gb": number(cleanup, "archive_max_total_gb", 0.0),
         "worker_temp_idle_hours": number(cleanup, "worker_temp_idle_hours", 0.0),
+        "host_temp_idle_hours": number(cleanup, "host_temp_idle_hours", 0.0),
         "antigravity_cli_retention_days": number(cleanup, "antigravity_cli_retention_days", 0.0),
         "max_deletions_per_pass": int(number(cleanup, "host_storage_max_deletions_per_pass", 2000)),
     }
@@ -88,7 +97,9 @@ def live_path_references(roots: Iterable[Path], *, proc_root: Path = Path("/proc
     """Paths strictly under ``roots`` that a live process uses.
 
     A path counts when it is a process cwd, appears in its argv or
-    environment (for example ``VIRTUAL_ENV`` or ``PATH``), or is an open file.
+    environment (for example ``VIRTUAL_ENV`` or ``PATH``), is an open file, or
+    is bind-mounted into its mount namespace.  The last one is the only trace a
+    running container leaves: its environ and fds belong to root.
     A reference to a root itself (a supervisor exporting the root) does not
     pin anything under it.
     """
@@ -106,7 +117,7 @@ def live_path_references(roots: Iterable[Path], *, proc_root: Path = Path("/proc
     for process in processes:
         if process.name == self_pid:
             continue
-        for name in ("cmdline", "environ"):
+        for name in ("cmdline", "environ", "mountinfo"):
             try:
                 text = (process / name).read_bytes().replace(b"\0", b"\n").decode("utf-8", "ignore")
             except OSError:
@@ -131,11 +142,18 @@ def path_in_use(path: Path, references: set[Path]) -> bool:
     return any(ref == path or path in ref.parents for ref in references)
 
 
-def _newer_than(path: Path, cutoff: float) -> bool:
-    """True once any entry under ``path`` (itself included) is newer than cutoff."""
+def _newer_than(path: Path, cutoff: float, *, use_ctime: bool = False) -> bool:
+    """True once any entry under ``path`` (itself included) is newer than cutoff.
+
+    ``use_ctime`` also counts the change time: an unpacked archive or an
+    installed package keeps old mtimes although it was written just now.
+    """
+
+    def stamp(info: os.stat_result) -> float:
+        return max(info.st_mtime, info.st_ctime) if use_ctime else info.st_mtime
 
     try:
-        if os.lstat(path).st_mtime >= cutoff:
+        if stamp(os.lstat(path)) >= cutoff:
             return True
     except OSError:
         return False
@@ -144,7 +162,7 @@ def _newer_than(path: Path, cutoff: float) -> bool:
     for current, dirs, files in os.walk(path, followlinks=False):
         for name in (*dirs, *files):
             try:
-                if os.lstat(os.path.join(current, name)).st_mtime >= cutoff:
+                if stamp(os.lstat(os.path.join(current, name))) >= cutoff:
                     return True
             except OSError:
                 continue
@@ -285,6 +303,108 @@ def sweep_idle_entries(
         if _remove(path):
             summary["removed"].append(entry.name)
             summary["freed_bytes"] += size
+    return summary
+
+
+def _remove_disposable(path: Path) -> bool:
+    """Remove as much of ``path`` as this user can; True when nothing is left.
+
+    Read-only directories are made writable once.  Files another uid wrote
+    (a container running as root) stay, and the caller reports the entry.
+    """
+
+    def retry(function: Callable[[str], Any], target: str, _error: Any) -> None:
+        try:
+            os.chmod(os.path.dirname(target), 0o700)
+            if os.path.isdir(target) and not os.path.islink(target):
+                os.chmod(target, 0o700)
+            function(target)
+        except OSError:
+            pass
+
+    if path.is_symlink() or not path.is_dir():
+        return _remove(path)
+    shutil.rmtree(path, onerror=retry)
+    return not os.path.lexists(path)
+
+
+def _holds_linked_worktree(path: Path) -> bool:
+    """True when ``path`` or a direct child is a registered git worktree."""
+
+    if path.is_symlink() or not path.is_dir():
+        return False
+    try:
+        children = [Path(entry.path) for entry in os.scandir(path) if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return False
+    return any((candidate / ".git").is_file() for candidate in (path, *children))
+
+
+def sweep_host_temp(
+    directory: Path,
+    *,
+    idle_seconds: float,
+    references: set[Path],
+    protected: Iterable[Path] = (),
+    now: float | None = None,
+    max_deletions: int = 2000,
+    max_seconds: float = HOST_TEMP_PASS_SECONDS,
+) -> dict[str, Any]:
+    """Remove this user's idle one-off entries from the shared temp directory.
+
+    Workers are given a private TMPDIR that is deleted with the run, but task
+    commands also write repository copies and venvs straight to ``/tmp``.
+    ``protected`` paths and whatever contains them belong to another sweep.
+    Sockets, devices, other users' entries, agent session scratchpads and
+    registered git worktrees (they can hold uncommitted work and need
+    ``git worktree remove``) are kept.
+    """
+
+    now = time.time() if now is None else now
+    summary: dict[str, Any] = {"removed": [], "failed": [], "linked_worktrees": [], "freed_bytes": 0}
+    base = Path(directory)
+    if idle_seconds <= 0 or base.is_symlink() or not base.is_dir():
+        return summary
+    uid = os.getuid()
+    owned: list[tuple[float, str]] = []
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return summary
+    for entry in entries:
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        kind = info.st_mode
+        if info.st_uid != uid or not (stat.S_ISDIR(kind) or stat.S_ISREG(kind) or stat.S_ISLNK(kind)):
+            continue
+        if entry.name == f"claude-{uid}" or entry.name.startswith(HOST_TEMP_KEEP_PREFIXES):
+            continue
+        if entry.name.endswith(HOST_TEMP_KEEP_SUFFIXES):
+            continue
+        owned.append((info.st_mtime, entry.name))
+    cutoff = now - idle_seconds
+    kept_roots = {Path(item) for item in protected}
+    deadline = time.monotonic() + max_seconds
+    for _mtime, name in sorted(owned):
+        if len(summary["removed"]) >= max_deletions or time.monotonic() >= deadline:
+            break
+        path = base / name
+        if path_in_use(path, kept_roots) or path_in_use(path, references):
+            continue
+        if _newer_than(path, cutoff, use_ctime=True):
+            continue
+        if _holds_linked_worktree(path):
+            summary["linked_worktrees"].append(name)
+            continue
+        size = tree_bytes(path)
+        if _remove_disposable(path):
+            summary["removed"].append(name)
+            summary["freed_bytes"] += size
+        else:
+            summary["failed"].append(name)
+            summary["freed_bytes"] += max(0, size - tree_bytes(path))
     return summary
 
 

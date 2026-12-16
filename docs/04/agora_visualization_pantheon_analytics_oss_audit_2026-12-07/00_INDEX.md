@@ -68,3 +68,7 @@ The 2026-12-08 review is pinned to Pantheon `ead9b7c60d5dfb4e74f9da9c4d588132a4a
 The v2.2 guidance over-constrained owner reuse to an existing store and used an integration handoff that the supervisor does not implement. Subsequent freezes also disagreed on wire formats and froze unsafe numerical/time semantics. Revision 2.3 corrects those requirements in place. It acknowledges that the old data switch and duplicated hand-written ChartSpec V1 type have been removed in source; their remaining source/query and newer interaction-version defects still need repair.
 
 The five freezes have distinct contract authority, not competing definitions. Registry checksum is prefixed SHA-256 over exact file bytes; new interactions use versioned `params`; the new query variant carries `data_source_id + query`; one complete bundle releases all schema groups; and one real task chain owns Alias A retirement. No document publication constitutes runtime repair or hosted acceptance.
+
+## Remaining work (2026-12-15)
+
+Open gaps in this design are listed with their owners and dispositions in the [work packages](../pantheon_delivery_work_packages_2026-12-15/02_AGORA_FRONTEND_TASKS.md), items G01–G04 and F01–F06. That list does not change the contracts in this pack.

@@ -2190,6 +2190,42 @@ class WorkerTempDirTests(unittest.TestCase):
         self.assertEqual(state["worker_worktree_cleanup"]["host_storage_sweep"], summary)
         self.assertEqual(activity.call_args.args[1]["type"], "host_storage_swept")
 
+    def test_host_temp_sweep_is_opt_in_and_keeps_supervisor_directories(self) -> None:
+        shared = Path(self._tmp.name) / "shared-tmp"
+        files = {
+            name: shared / name / "f"
+            for name in ("review-copy", "worktrees", "archive", "worker-temp", "coordination")
+        }
+        for path in files.values():
+            path.parent.mkdir(parents=True)
+            path.write_text("x", encoding="utf-8")
+        config = {
+            "paths": {"status_file": str(shared / "coordination" / "ai-status.json")},
+            "worker_worktrees": {"root": str(shared / "worktrees")},
+            "worker_worktree_cleanup": {
+                "host_temp_root": str(shared),
+                "archive_root": str(shared / "archive"),
+                "archive_retention_days": 14,
+            },
+        }
+        later = time.time() + 3 * 86400
+        with (
+            mock.patch.object(worker_workspace, "write_activity_log") as activity,
+            mock.patch.object(worker_workspace.time, "time", return_value=later),
+            mock.patch.dict(
+                os.environ, {worker_workspace.WORKER_TEMP_ROOT_ENV: str(shared / "worker-temp")}
+            ),
+        ):
+            self.assertEqual(worker_workspace.sweep_host_storage(config, {})["host_temp_removed"], 0)
+            self.assertTrue(files["review-copy"].exists())
+            activity.assert_not_called()
+            config["worker_worktree_cleanup"]["host_temp_idle_hours"] = 48
+            summary = worker_workspace.sweep_host_storage(config, {})
+        self.assertEqual(summary["host_temp_removed_names"], ["review-copy"])
+        self.assertEqual(summary["host_temp_failed"], [])
+        self.assertEqual(sorted(path.name for path in shared.iterdir()), ["archive", "coordination", "worker-temp", "worktrees"])
+        self.assertIn("1 idle host temp entr(ies)", activity.call_args.args[1]["message"])
+
 
 class CodexWorkerCatalogCleanupTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -361,8 +361,13 @@ def _aggregate_group_surface(
     snapshot_at: Optional[str] = None,
     unavailable_message: Optional[str] = None,
     degraded_message: Optional[str] = None,
+    contributor_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     now = snapshot_at or _utc_now_rfc3339()
+    named = (
+        [(name, surf) for name, surf in zip(contributor_names, surfaces) if isinstance(surf, dict)]
+        if contributor_names is not None else None
+    )
     valid_surfaces = [s for s in surfaces if isinstance(s, dict)]
     if not valid_surfaces:
         return {
@@ -381,17 +386,124 @@ def _aggregate_group_surface(
             "snapshot_at": now,
         }
     if any(st in ("degraded", "unavailable") for st in statuses):
-        return {
+        degraded_surface: Dict[str, Any] = {
             "status": "degraded",
             "source": "bff_composed",
             "message": degraded_message or f"One or more contributing surfaces for {group_name} are degraded.",
             "snapshot_at": now,
         }
+        if named is not None:
+            degraded_surface["degraded_contributors"] = _degraded_contributors(named)
+        return degraded_surface
     return {
         "status": "ok",
         "source": "bff_composed",
         "snapshot_at": now,
     }
+
+
+REASON_NOT_REPORTED = "reason_not_reported"
+
+# Set only while the cockpit overview is built, so other callers' payloads stay byte-identical.
+_NAME_DEGRADED_CONTRIBUTORS: ContextVar[bool] = ContextVar("name_degraded_contributors", default=False)
+
+
+# The closed list a degraded cockpit contributor may name; BFF_API_CONTRACT.md shows the same list.
+COCKPIT_CAUSE_CODES: Dict[str, Any] = {
+    "contributors": (
+        "runtime_bindings", "telemetry_summaries", "paper_runtime_monitoring_sessions",
+        "paper_live_drift_reports", "trading_pulse_row_health", "today", "attention",
+    ),
+    "reasons": (
+        "source_unavailable", "served_from_local_snapshot", "tenant_scope_unverified",
+        "persona_directory_unavailable", "runtime_bindings_unavailable", "binding_identity_unverified",
+        "telemetry_summary_missing", "monitoring_session_missing", "monitoring_session_ended",
+        "drift_report_missing", "cycle_owner_unavailable", "cycle_owner_unconfigured",
+        "operator_scope_unverified", REASON_NOT_REPORTED,
+    ),
+}
+
+
+def _overview_contributor_names(names: Sequence[str]) -> Optional[Sequence[str]]:
+    return names if _NAME_DEGRADED_CONTRIBUTORS.get() else None
+
+
+def _leaf_contributor(name: str, surface: Dict[str, Any]) -> Dict[str, Any]:
+    reason = surface.get("reason")
+    leaf: Dict[str, Any] = {
+        "surface": name,
+        "status": surface.get("status"),
+        "reason": reason if isinstance(reason, str) and reason.strip() else REASON_NOT_REPORTED,
+    }
+    members = surface.get("members")
+    if isinstance(members, list) and members:
+        leaf["members"] = [dict(m) for m in members if isinstance(m, dict)]
+    return leaf
+
+
+def _affected_members(rows: Sequence[Dict[str, Any]], reason_for: Any) -> List[Dict[str, Any]]:
+    """The traders a cause hits: one entry per (persona, reason), in row order."""
+    members: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        reasons = reason_for(row)
+        for reason in ([reasons] if isinstance(reasons, str) else reasons or []):
+            key = (str(row.get("persona_id") or ""), reason)
+            if key in seen:
+                continue
+            seen.add(key)
+            members.append({"persona_id": row.get("persona_id"), "persona_name": row.get("persona_name"),
+                            "reason": reason})
+    return members
+
+
+def _name_cause(surface: Dict[str, Any], reason: str, members: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Overview path only: put the cause on a degraded surface as a code (and the traders it names)."""
+    if not _NAME_DEGRADED_CONTRIBUTORS.get() or surface.get("status") not in ("degraded", "unavailable"):
+        return
+    surface["reason"] = reason
+    if members:
+        surface["members"] = members
+
+
+def _row_health_reasons(row: Dict[str, Any]) -> List[str]:
+    checks = _trading_pulse_row_health(row).get("checks")
+    checks = checks if isinstance(checks, dict) else {}
+    reasons: List[str] = []
+    telemetry = checks.get("telemetry_summary") or {}
+    if telemetry and telemetry.get("applies", True) and telemetry.get("status") != "ok":
+        reasons.append("telemetry_summary_missing")
+    monitoring = checks.get("paper_runtime_monitoring") or {}
+    if monitoring and monitoring.get("applies", True) and monitoring.get("status") != "ok":
+        reasons.append("monitoring_session_missing" if monitoring.get("status") == "unavailable"
+                       else "monitoring_session_ended")
+    return reasons
+
+
+def _degraded_contributors(named: Sequence[Tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Name the lowest failing contributors; a nested aggregate hands over its own list instead of itself."""
+    out: List[Dict[str, Any]] = []
+    for name, surf in named:
+        if surf.get("status") not in ("degraded", "unavailable"):
+            continue
+        nested = surf.get("degraded_contributors")
+        for entry in nested if isinstance(nested, list) and nested else [_leaf_contributor(name, surf)]:
+            if isinstance(entry, dict) and entry not in out:  # one failing source shared by two aggregates is named once
+                out.append(dict(entry))
+    return out
+
+
+def _with_degraded_contributors(name: str, surface: Any) -> Any:
+    """A degraded overview surface that no aggregate named is its own contributor."""
+    if (
+        not isinstance(surface, dict)
+        or surface.get("status") != "degraded"
+        or surface.get("degraded_contributors")
+    ):
+        return surface
+    return {**surface, "degraded_contributors": [_leaf_contributor(name, surface)]}
 
 
 # ---------------------------------------------------------------------------
@@ -2253,22 +2365,82 @@ def _strategy_runtime_status(binding: Dict[str, Any]) -> Tuple[str, Optional[str
     return "unknown", f"binding_status_{status or 'missing'}"
 
 
+def read_strategy_bindings(store: Any) -> Optional[List[Any]]:
+    """The RuntimeBinding owner read; None when unavailable (never an empty success)."""
+    if store is None or not hasattr(store, "list_runtime_bindings"):
+        return None
+    try:
+        return list(store.list_runtime_bindings() or [])
+    except Exception:
+        return None
+
+
+def read_strategy_telemetry(store: Any, *, raise_errors: bool = False) -> Optional[List[Any]]:
+    """The Telemetry summaries owner read; None when unavailable.
+
+    ``raise_errors`` keeps the owner's typed failure (timeout, refusal) for a
+    caller that reports the reason instead of a bare "unavailable".
+    """
+    if store is None or not hasattr(store, "list_telemetry_summaries"):
+        return None
+    try:
+        res = store.list_telemetry_summaries() or []
+    except Exception:
+        if raise_errors:
+            raise
+        return None
+    return list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
+
+
 def read_strategy_runtime_truth_inputs(store: Any) -> Tuple[Optional[List[Any]], List[Any]]:
     """The two owner reads behind runtime truth: bindings (None when unavailable) and telemetry."""
-    if store is None or not hasattr(store, "list_runtime_bindings"):
+    bindings = read_strategy_bindings(store)
+    if bindings is None:
         return None, []
-    try:
-        bindings = store.list_runtime_bindings() or []
-    except Exception:
-        return None, []
-    telemetry: List[Any] = []
-    if hasattr(store, "list_telemetry_summaries"):
-        try:
-            res = store.list_telemetry_summaries() or []
-            telemetry = list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
-        except Exception:
-            telemetry = []
-    return list(bindings), telemetry
+    return bindings, read_strategy_telemetry(store) or []
+
+
+def _admitted_strategy_bindings(
+    store: Any, bindings: List[Any], persona_directory: Optional[Any]
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """The one admitted-binding selection (oldest first; the latest per strategy wins)."""
+    admitted, _personas, scope = _pulse_operator_scope(
+        store, [b for b in bindings if isinstance(b, dict)],
+        list(persona_directory) if persona_directory is not None else None)
+    if scope.get("status") == "unavailable":
+        return None, scope.get("reason") or "scope_unavailable"
+    return sorted(admitted, key=lambda b: str(b.get("activated_at") or b.get("created_at") or "")), None
+
+
+def select_strategy_paper_account(
+    store: Any, bindings: Optional[List[Any]], strategy_id: str, persona_directory: Optional[Any] = None
+) -> Dict[str, Any]:
+    """The admitted binding of one strategy, with no telemetry and no metric read.
+
+    Same selection as ``read_strategy_runtime_truth``; used by the lazy
+    paper-results route so the account history read can start before telemetry.
+    Returns {"status": "ok"|"unavailable", "reason", "binding": {...}|None}.
+    """
+    if bindings is None:
+        return {"status": "unavailable", "reason": "runtime_bindings_unavailable", "binding": None}
+    admitted, reason = _admitted_strategy_bindings(store, bindings, persona_directory)
+    if admitted is None:
+        return {"status": "unavailable", "reason": reason, "binding": None}
+    chosen = None
+    for binding in admitted:
+        if binding.get("strategy_id") == strategy_id:
+            chosen = binding  # latest admitted binding wins
+    if chosen is None:
+        return {"status": "ok", "reason": None, "binding": None}
+    return {"status": "ok", "reason": None, "binding": chosen,
+            "account": {"runtime_id": _trading_pulse_runtime_id(chosen) or None,
+                        "binding_id": _trading_pulse_binding_id(chosen) or str(chosen.get("id") or "") or None,
+                        "stage": _trading_pulse_stage(chosen)}}
+
+
+def select_binding_summary(binding: Dict[str, Any], telemetry: List[Any], snapshot_at: str) -> Optional[Dict[str, Any]]:
+    """The strategy list's binding/telemetry join for one binding (no metric projection)."""
+    return _pulse_binding_telemetry(binding, _pulse_telemetry_index(telemetry), snapshot_at)
 
 
 def read_strategy_runtime_truth(
@@ -2293,14 +2465,12 @@ def read_strategy_runtime_truth(
     )
     if bindings is None:
         return {"status": "unavailable", "reason": "runtime_bindings_unavailable", "by_strategy": {}}
-    admitted, _personas, scope = _pulse_operator_scope(
-        store, [b for b in bindings if isinstance(b, dict)],
-        list(persona_directory) if persona_directory is not None else None)
-    if scope.get("status") == "unavailable":
-        return {"status": "unavailable", "reason": scope.get("reason") or "scope_unavailable", "by_strategy": {}}
+    admitted, scope_reason = _admitted_strategy_bindings(store, bindings, persona_directory)
+    if admitted is None:
+        return {"status": "unavailable", "reason": scope_reason, "by_strategy": {}}
     index = _pulse_telemetry_index(telemetry)
     by_strategy: Dict[str, Dict[str, Any]] = {}
-    for binding in sorted(admitted, key=lambda b: str(b.get("activated_at") or b.get("created_at") or "")):
+    for binding in admitted:
         sid = binding.get("strategy_id")
         if not isinstance(sid, str) or not sid.strip():
             continue
@@ -2320,6 +2490,15 @@ def read_strategy_runtime_truth(
             else "missing" if pnl is None else "stale" if stale else "fresh",
             "metricsReason": None if pnl is not None else reasons.get("pnl") or "not_observed",
             "runtimeStatus": runtime_status, "runtimeStatusReason": runtime_reason,
+            # The admitted binding's account identity and its own telemetry
+            # record, for the lazy paper-results route. Not a DTO field: the
+            # strategy DTO copies named keys only.
+            "paperAccount": {
+                "runtime_id": _trading_pulse_runtime_id(binding) or None,
+                "binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or "") or None,
+                "stage": _trading_pulse_stage(binding),
+                "summary": raw,
+            },
         }
     return {"status": "ok", "reason": None, "by_strategy": by_strategy}
 
@@ -4430,7 +4609,10 @@ class ManagementService:
         # overall_status/headline/group_counts follow the returned group status (real
         # pending governance, active incidents, triggered kill switch included, per
         # BFF-COCKPIT-HEALTH-SEMANTICS-20261023); meta.surfaces stays availability-only.
-        overall_surface = _aggregate_group_surface("health_status", list(group_surfaces.values()), snapshot_at=snap)
+        overall_surface = _aggregate_group_surface(
+            "health_status", list(group_surfaces.values()), snapshot_at=snap,
+            contributor_names=_overview_contributor_names(list(group_surfaces)),
+        )
         group_reasons = {s.get("reason") for s in group_surfaces.values() if isinstance(s, dict) and s.get("reason")}
         if "read_timeout" in group_reasons:
             overall_surface["reason"] = "read_timeout"
@@ -4917,10 +5099,12 @@ class ManagementService:
             surf: Dict[str, Any] = {"status": "ok" if src not in {"missing", "unavailable"} else "unavailable", "source": src}
             if src in {"missing", "unavailable"}:
                 surf.setdefault("staleness", {"served_from": "unverifiable", "last_known_at": snap})
+                _name_cause(surf, "source_unavailable")
             elif src == "local_snapshot":
                 surf["status"] = "degraded"
                 surf["note"] = "Served from local BFF snapshot fallback instead of a backend-owned read store."
                 surf["staleness"] = {"served_from": "local_snapshot", "last_known_at": snap}
+                _name_cause(surf, "served_from_local_snapshot")
             return surf
 
         runtime_surface = _make_dataset_surface("runtime_bindings")
@@ -4928,6 +5112,8 @@ class ManagementService:
         if runtime_rows and len(telemetry_rows) < len(runtime_rows) and telemetry_surface.get("status") == "ok":
             telemetry_surface["status"] = "degraded"
             telemetry_surface["message"] = "Telemetry summary missing for one or more cockpit runtimes."
+            _name_cause(telemetry_surface, "telemetry_summary_missing", _affected_members(
+                runtime_rows, lambda r: None if isinstance(r.get("telemetry_summary"), dict) else "telemetry_summary_missing"))
             telemetry_surface.setdefault(
                 "staleness",
                 {"served_from": "unverifiable", "last_known_at": snap},
@@ -4936,6 +5122,7 @@ class ManagementService:
         if operator_scope["status"] != "verified":
             runtime_surface.update(status="unavailable" if operator_scope["status"] == "unavailable" else "degraded",
                                    message=operator_scope["reason"])
+            _name_cause(runtime_surface, operator_scope.get("reason") or "operator_scope_unverified")
         monitoring_surface = _make_dataset_surface("paper_runtime_monitoring_sessions")
         paper_runtime_count = int(coverage.get("paper_runtime_count") or 0)
         monitoring_coverage_count = int(coverage.get("monitoring_coverage_count") or 0)
@@ -4953,6 +5140,10 @@ class ManagementService:
             monitoring_surface["message"] = (
                 "Paper runtime monitoring session missing for one or more paper runtimes."
             )
+            _name_cause(monitoring_surface, "monitoring_session_missing", _affected_members(
+                [r for r in runtime_rows if _trading_pulse_stage(r) == "paper"
+                 and not isinstance(r.get("paper_runtime_monitoring"), dict)],
+                lambda r: "monitoring_session_missing"))
             monitoring_surface.setdefault(
                 "staleness",
                 {"served_from": "unverifiable", "last_known_at": snap},
@@ -4975,6 +5166,10 @@ class ManagementService:
             paper_live_drift_surface["message"] = (
                 "Paper/live baseline comparison missing for one or more cockpit runtimes."
             )
+            _name_cause(paper_live_drift_surface, "drift_report_missing", _affected_members(
+                [r for r in runtime_rows if str(r.get("runtime_id") or "") in set(baseline_required_ids)
+                 and str(r.get("runtime_id") or "") not in baseline_available_ids],
+                lambda r: "drift_report_missing"))
             paper_live_drift_surface.setdefault(
                 "staleness",
                 {"served_from": "unverifiable", "last_known_at": snap},
@@ -4986,11 +5181,16 @@ class ManagementService:
             snapshot_at=snap,
             unavailable_message="Trading pulse baseline comparison unavailable.",
             degraded_message="Trading pulse baseline comparison is degraded because one or more paper/live drift reports are missing.",
+            contributor_names=_overview_contributor_names(("runtime_bindings", "paper_live_drift_reports")),
         )
         row_health_surface = _trading_pulse_row_health_surface(
             runtime_rows,
             snapshot_at=snap,
         )
+        if row_health_surface.get("status") == "degraded":
+            members = _affected_members(runtime_rows, _row_health_reasons)
+            _name_cause(row_health_surface, members[0]["reason"] if members else REASON_NOT_REPORTED, members)
+
         trading_surface = _aggregate_group_surface(
             "management_trading_pulse",
             [
@@ -5004,6 +5204,10 @@ class ManagementService:
             snapshot_at=snap,
             unavailable_message="Trading pulse aggregate unavailable.",
             degraded_message="Trading pulse aggregate is available, but runtime, telemetry, monitoring, row health, or baseline coverage is degraded.",
+            contributor_names=_overview_contributor_names((
+                "runtime_bindings", "telemetry_summaries", "paper_runtime_monitoring_sessions",
+                "paper_live_drift_reports", "baseline_comparison", "trading_pulse_row_health",
+            )),
         )
 
         pnl_groups = _pulse_pnl_groups(runtime_rows)
@@ -6267,18 +6471,15 @@ class ManagementService:
             kill_switch_state=runtime_health.get("safe_mode_state"),
             snapshot_at=snapshot_at,
         )
+        attention_surface: Dict[str, Any] = {
+            "status": incident_surface_status,
+            "source": "bff_composed",
+            "snapshot_at": snapshot_at,
+        }
+        _name_cause(attention_surface, "source_unavailable")
         return {
             **attention,
-            "meta": {
-                "snapshot_at": snapshot_at,
-                "surfaces": {
-                    "attention": {
-                        "status": incident_surface_status,
-                        "source": "bff_composed",
-                        "snapshot_at": snapshot_at,
-                    }
-                },
-            },
+            "meta": {"snapshot_at": snapshot_at, "surfaces": {"attention": attention_surface}},
         }
 
     # -----------------------------------------------------------------------
@@ -6323,6 +6524,7 @@ class ManagementService:
 
         deadline_token = management_read_deadline.set(time.monotonic() + BUILD_DEADLINE_SECONDS)
         referenced_token = referenced_personas_only.set(True)
+        naming_token = _NAME_DEGRADED_CONTRIBUTORS.set(True)
         try:
             store = self._resolve_store()
             results: Dict[str, Dict[str, Any]] = {}
@@ -6393,6 +6595,7 @@ class ManagementService:
                 results.setdefault(name, failure(name, deadline_reason))
             return results
         finally:
+            _NAME_DEGRADED_CONTRIBUTORS.reset(naming_token)
             referenced_personas_only.reset(referenced_token)
             management_read_deadline.reset(deadline_token)
 
@@ -6658,6 +6861,9 @@ class ManagementService:
         today_surface = today_section.get("meta", {}).get("surfaces", {}).get("today", {"status": "ok", "source": "persona_cycle_owner"})
         attention_surface = attention_section.get("meta", {}).get("surfaces", {}).get("attention", {"status": "ok", "source": "bff_composed"})
 
+        cockpit_contributor_names = [
+            "operator_home", "health_status", "alerts", "human_inbox", "trading_pulse", "management_anomalies",
+        ]
         cockpit_contributors = [
             operator_home.get("meta", {}).get("surfaces", {}).get("operator_home", {"status": "ok"}),
             runtime_health.get("meta", {}).get("surfaces", {}).get("health_status", {"status": "ok"}),
@@ -6666,9 +6872,14 @@ class ManagementService:
             tp_surface,
             anomalies_payload.get("meta", {}).get("surfaces", {}).get("management_anomalies", {"status": "ok"}),
         ]
-        cockpit_surface = _aggregate_group_surface("management_cockpit", [
-            surface for surface in cockpit_contributors if surface.get("status") != "not_requested"
-        ], snapshot_at=snap)
+        requested_contributors = [
+            (name, surface) for name, surface in zip(cockpit_contributor_names, cockpit_contributors)
+            if surface.get("status") != "not_requested"
+        ]
+        cockpit_surface = _aggregate_group_surface(
+            "management_cockpit", [surface for _, surface in requested_contributors], snapshot_at=snap,
+            contributor_names=[name for name, _ in requested_contributors] if view == "overview" else None,
+        )
 
         tp_data = trading_pulse.get("data") if isinstance(trading_pulse.get("data"), dict) else trading_pulse
 
@@ -6726,6 +6937,11 @@ class ManagementService:
             payload["data"]["attention"] = {
                 key: value for key, value in attention_section.items() if key not in {"active_items", "stale_items"}
             }
+            overview_surfaces = payload["meta"]["surfaces"]
+            for surface_name in (
+                "management_cockpit", "runtime_health", "trading_pulse", "management_trading_pulse", "today", "attention",
+            ):
+                overview_surfaces[surface_name] = _with_degraded_contributors(surface_name, overview_surfaces[surface_name])
             capital = section("capital_snapshot", "capital_snapshot")
             surface = capital["meta"]["surfaces"]["capital_snapshot"]
             payload["meta"]["surfaces"]["capital_snapshot"] = surface

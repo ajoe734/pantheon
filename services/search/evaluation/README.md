@@ -1,13 +1,16 @@
 # Real-query retrieval evaluation
 
 `run_retrieval_eval.py` scores queries that the live Search path recorded in
-`retrieval_query_log`. It reads the log, `retrieval_query_labels` and owner
-receipts only. It does not replay queries, run a ranker, load an embedding
-model, write to any store or generate a query set.
+`retrieval_query_log`, using labels from `retrieval_query_labels` and owner
+receipts. It writes to no store and generates no query set. The five-mode
+comparison comes from `replay_rankings.py`, which re-ranks the same labelled
+batch read-only; without `--replay-contexts` nothing is replayed and no
+embedding model is loaded.
 
 ```bash
 python -m services.search.evaluation.run_retrieval_eval \
   --tenant <tenant> --persona <authorized-persona> [--persona ...] \
+  [--replay-contexts <contexts.json> [--evidence-store <evidence.jsonl>]] \
   --report <report.json>
 ```
 
@@ -26,6 +29,7 @@ Persona-private rows are read only under an explicit `--persona` scope with RLS.
 | Field | Meaning |
 | --- | --- |
 | `group_diagnostics` | recall@10, nDCG@10 and p95 per (model, logged mode). Each group covers its own queries, so groups are not comparable with each other. |
+| `replay` | per query and mode: `ranker_version`, model name and revision, measured latency, returned source ids, candidate count and time boundary. No query text. |
 | `comparison.status` | `complete` or `incomplete`; never `complete` when scoring is refused or fails (`scoring_unavailable` in `missing`) |
 | `comparison.missing` | reason, mode, affected query count and up to 20 `query_log_id`s |
 | `comparison.metrics` | one row per mode, filled only when `complete` |
@@ -41,38 +45,166 @@ several modes counts once towards 150.
 
 ## Complete comparison
 
-The five modes are `keyword_fallback`, `lexical`, `dense`, `hybrid` and
-`hybrid_rerank`. A query is identified by tenant, persona, workspace and exact
-query text. Requests that are not live, not in the authorized scope or synthetic
-are ignored; `label_recovery` counts them. An eligible request without a label
-still counts, and shows as a `label_mismatch` against a labelled one. The batch
-is every such query with a label in any mode. It is
-complete only if each mode has exactly one sample for every batch query, all
-samples of a query carry the same labels, every sample has a measured latency,
-`dense`, `hybrid` and `hybrid_rerank` name one embedding model, the batch has at
-least 150 queries and the log read was not truncated by `--max-queries`.
+The batch is every live, in-scope, non-synthetic query with a label. A query is
+identified by tenant, persona, workspace and exact query text, and is ranked
+once per mode. Logged rankings are never comparison candidates. The comparison
+is complete only if every mode ranked every batch query, all logged requests of
+a query carry the same labels, every ranking has a measured latency, `dense`,
+`hybrid` and `hybrid_rerank` name one embedding model, the batch has at least
+150 queries and the log read was not truncated by `--max-queries`.
 
-A mode is decided by the ranking implementation, not by the mode name:
-
-| Comparison mode | Ranker | Recorded in the query log |
+| Comparison mode | `ranker_version` | Replayed through |
 | --- | --- | --- |
-| `keyword_fallback` | `keyword-v1` (gateway, no Postgres backend) | no |
-| `lexical` | `postgres-fts-v1` | `full_text` and `keyword` (same SQL) |
-| `dense` | `postgres-pgvector-v1` | `semantic` |
-| `hybrid` | `postgres-hybrid-rrf-v1` | `hybrid` |
-| `hybrid_rerank` | none implemented | no |
+| `keyword_fallback` | `keyword-v1` | `SearchGateway` without a backend (`KeywordRetriever` over the evidence repository) |
+| `lexical` | `postgres-fts-v1` | `PostgresRetrievalBackend` `full_text` |
+| `dense` | `postgres-pgvector-v1` | `PostgresRetrievalBackend` `semantic` |
+| `hybrid` | `postgres-hybrid-rrf-v1` | `PostgresRetrievalBackend` `hybrid` |
+| `hybrid_rerank` | `hybrid-bm25-rerank-v1` | top 50 of `hybrid`, reordered |
 
-**So the query log alone cannot produce a complete comparison today.** Missing:
+`hybrid-bm25-rerank-v1` is Okapi BM25 (`FullTextRetriever`, k1 1.2, b 0.75) over
+the jieba-segmented query and document text. Term statistics come from the 50
+first-stage candidates, single-character tokens are ignored, and ties and
+non-matching candidates keep their first-stage order. It is not a neural
+reranker. The pinned `bge-reranker-v2-m3` belongs to the Hindsight image only;
+it is not packaged with Search.
 
-- `keyword_fallback` rankings are not logged.
-- No reranker exists.
-- The log does not keep the access context or filters of a request, so this
-  runner cannot reproduce the other modes for a recorded query.
+Replay calls the gateway with no snapshot store on read-only database sessions
+and never calls the HTTP query path, so no query is logged.
+
+### Replay contexts
+
+The query log does not keep a request's roles, scopes, entitlements,
+environment, purpose, filters or `keyword_terms`, and no receipt records them.
+`--replay-contexts` is a JSON object keyed by `query_log_id`; each value states
+all of them as recorded for that request:
+
+```json
+{"query_log_id": "", "request_id": "", "tenant_id": "", "persona_id": "", "workspace_id": "",
+ "role_refs": [], "environment": "", "access_scopes": [], "license_scopes": [],
+ "sensitivity_scopes": [], "capital_pool_scopes": [], "entitlements": [],
+ "purpose": "", "require_citations": true, "as_of": null, "filters": {},
+ "keyword_terms": [], "signature": ""}
+```
+
+At serving time, with the resolved `SearchAccessContext`, the exact
+`SearchRequest` passed to the gateway, and the `query_log_id` returned by
+`record_query`, the in-memory conversion is
+
+```python
+from services.search.evaluation.replay_context import build_replay_context
+
+entry = build_replay_context(
+    request, context, query_log_id=query_log_id, signing_key=key, query_text=body.query
+)
+```
+
+The caller supplies `query_log_id` (non-empty, unpadded string) and a nonempty
+byte key. The helper performs no I/O. Supply
+the exact text that will go to `record_query` because the log retains outer
+whitespace and `SearchRequest.query` strips it. Omitting `query_text` signs
+`request.query`. A different effective query, conflicting request and access
+identities, or a structured alpha request raises `ReplayContextError`.
+
+The entry contains the effective `SearchFilters.to_dict()` after source type,
+time window and purpose normalization. The gateway uses these filters for
+eligibility. Replay checks the actor for consistency at capture and retains the
+resolved roles and scopes. The wire format excludes actor and trace metadata.
+Comparison modes set their own retrieval mode and depth. The original query
+text stays in the log and participates in the signature.
+
+`replay_context.sign_context` (also exported by `replay_rankings`) computes
+HMAC-SHA256 over the exact query text and all other entry fields (including
+`query_log_id`). The evaluator
+reads the verification key from `PANTHEON_REPLAY_CONTEXT_KEY`. A missing key
+or a signature mismatch yields `access_context_untraceable`.
+Time filters (`event_time_*`, `available_time_lte`) must parse or the context is
+refused (`access_context_invalid`). Duplicate `query_log_id` keys in `--replay-contexts`
+or duplicate `query_log_id` rows in the batch yield `access_context_duplicate`
+before any ranking backend or evidence store is opened; duplicate nested JSON
+keys inside an entry yield `access_context_invalid`. All of this is checked
+before the evidence file or retrieval backend is opened for ranking.
+
+All top-level fields (including `query_log_id`) are required; legacy entries
+without `query_log_id` are refused (`access_context_invalid`) with no
+compatibility fallback or historical backfill. Each entry's `query_log_id`,
+`request_id`, `tenant_id`, `persona_id`, and `workspace_id` must match both
+the outer JSON key and the logged row (`access_context_mismatch` on mismatch or
+misplacement). Two rows sharing identical query text and `request_id` but
+distinct `query_log_id`s keep distinct signed receipts; consistent multi-row
+groups still choose the row with the earliest effective `as_of` (bounded by
+`recorded_at`, or `recorded_at` alone when `as_of` is null), while conflicting
+scopes across rows of one query still refuse the group (`access_context_conflict`).
+If any batch query has a missing, duplicate, mismatched or unusable context,
+nothing is replayed (`access_context_*` in `missing`).
+
+For each query the authorized evidence objects are discovered through bounded
+cursor pagination (`pg_store.fetch_knowledge_object_page` with a fixed
+`max_append_id` scan boundary and strictly increasing `append_id` cursor when
+using the streaming Postgres repository) and filtered with `context.permits` and
+tenant ownership checks before counting. Authorized objects must all be eligible
+rows of the index and be the same document there: evidence item, bundle and
+source event must equal the repository's (`candidate_scope_mismatch`). They
+number at most 2000 (`candidate_scope_exceeds_bound`), never sampled or
+truncated. `keyword_fallback` and `hybrid_rerank` read only that bounded
+verified candidate view (`_BoundedEvidenceView`) rather than re-listing the
+evidence repository. Replay ranks the index and evidence as they are now, not as
+they were when the request was served.
+
+### Known gaps for real data
+
+- The serving path does not yet call the converter or persist a receipt. The
+  next step for `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113` is to pass the
+  resolved request through `_record_served_query` and bind its signed entry
+  with the returned `query_log_id` inside the existing `PostgresRetrievalBackend.record_query`
+  transaction. Review the storage budget, retention, cleanup and manifest before
+  enabling any writer.
+  Never reconstruct contexts from historical rows. Evaluation still needs
+  actual request-time receipts and real hosted measurements.
+- `keyword_fallback` cannot keep `keyword_terms`, so a query that has them makes
+  that mode `mode_unavailable` (exit 2, no metrics) rather than ranking without them.
+- Although the raw streaming Postgres evidence repository may hold more than
+  2000 objects, each query's *authorized* candidate scope remains bounded at
+  `MAX_CANDIDATES = 2000`; queries with more than 2000 authorized objects are
+  still refused (`candidate_scope_exceeds_bound`), never sampled.
+- Latency is measured offline around the gateway call. It excludes
+  authentication and response handling and is not served latency.
 
 Do not fill these gaps by renaming another mode's rows. A complete comparison
 and the keep or switch decision remain with
 `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`, measured on the dev host.
 Offline tests are wiring checks, not retrieval-quality or hosted evidence.
+
+### Tests
+
+`services/search/tests/test_retrieval_replay_context.py` checks the domain
+objects, signed JSON, `query_log_id` requirement, the existing `prepare` entry
+point and batch refusal using an isolated test key.
+
+`services/search/tests/test_retrieval_replay_log_identity.py` checks strict
+duplicate JSON key refusal (`replay_batch` and CLI), duplicate batch row refusal,
+per-row `query_log_id` consistency across outer key / entry / row / HMAC, legacy
+format rejection, and multi-row same-text/same-request distinction.
+
+`services/search/tests/test_retrieval_eval_replay.py` has two kinds of test.
+The offline ones use a stand-in for the PostgreSQL backend and check wiring and
+admission only. The eight `test_pg_*` tests run the real lexical, dense, hybrid
+and second-stage rankings, the read-only session and the CLI against a throwaway
+container of the image `docker-compose.yml` pins for `retrieval-postgres`
+(`PGVECTOR_IMAGE` in `test_index_one_active_row_per_page.py`). The container
+carries the `scripts/disposable_container.py` labels, listens on localhost only
+and is removed when the module finishes. No DSN is needed and no product
+database is touched. They skip only when Docker is unavailable, and a skip is
+not a pass. They use fixed test vectors and whitespace tokens, so they say
+nothing about retrieval quality. They need `ranx` from
+`services/search/requirements.lock`.
+
+`services/search/tests/test_retrieval_replay_streaming.py` tests bounded
+streaming pagination (over 2000 raw objects with a small authorized set, exact
+page boundaries, fixed scan boundary, strict cursor monotonicity, memory bound,
+>2000 authorized refusal, tenant/legacy isolation and small-corpus parity) both
+offline and against real `PostgresStreamingEvidenceRepository` + `pgvector` on
+the same disposable container fixture. Offline and disposable-PostgreSQL runs
+verify wiring and isolation only; they are not hosted retrieval-quality evidence.
 
 ## Historical manifest
 

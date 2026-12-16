@@ -1,0 +1,1229 @@
+"""Offline W5 receipt check for INTRADAY-HOSTED-ACCEPTANCE-20261111 (built by ...-DEV).
+
+Read-only over one receipt directory of unmodified native readbacks. No network, no
+scheduling, no writes, no recomputation standing in for a recorded fill. Anything
+absent stays ``unproven`` and names the missing original. Exit 0 only for ``passed``.
+
+Receipt directory (native owner outputs, copied as they are):
+
+* ``identity/deployment.json``  frontend ``/deployment.json``
+* ``identity/version.json``     BFF ``/bff/version``
+* ``mount.json``                ``intraday_store.measure_mount(store_root)`` run on the host
+* ``store/``                    the ``INTRADAY_STORE_ROOT`` tree (normalized/tw_price_1m*,
+                                reconciliation sidecars, quarantine records)
+* ``chains/<name>/``            ``decision.json`` (decision record), ``pending.json``
+                                (``<id>#intraday-pending``), ``settlement.json``
+                                (``<id>#intraday-settlement``), ``grade.json``
+                                (``<id>#intraday-grade``)
+* ``live_intraday.json``        the ``no_live_intraday_feed`` unavailable readback
+
+Rules: SD_INTRADAY_MINUTE_BARS section 6.3, 6.4 and 9 (W5); DEV_PLAN section 4 (W5).
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import math
+import re
+import sys
+from functools import lru_cache
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from services.execution.lean_runtime.instrument_candidates import (
+    TAIPEI_TZ,
+    normalize_underlying_code,
+    in_regular_session,
+    is_trading_day,
+    next_trading_day,
+    session_bounds as _session_bounds,
+    submission_cutoff,
+)
+from services.execution.lean_runtime.intraday_settlement import (
+    GRADE_DONE,
+    INTRADAY_FREQUENCIES,
+    SETTLEMENT_MODE,
+    STATUS_PENDING,
+    STATUS_SETTLED,
+    bars_per_session,
+    frequency_minutes,
+    parse_ts,
+)
+
+from services.source_ingestion.connectors.finmind_taiwan import (
+    FINMIND_KBAR_DATASET, FinMindTaiwanKBarAdapter, _stable_hash)
+from services.research.intraday_bars import IntradayBarsError, aggregate_session
+from services.source_ingestion.intraday_backfill import kbar_publication_time
+from services.source_ingestion.intraday_reconcile import (
+    OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, aggregate_minutes, evaluate_aggregate, load_config,
+    read_reconciled_rows, RECORD_SCHEMA)
+from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
+from services.source_ingestion.intraday_store import (
+    CONTENT_FIELDS, DATASET, MANIFEST_SCHEMA, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
+    _canonical, _sha256)
+
+
+@lru_cache(maxsize=None)
+def session_bounds(day):
+    """Memoized governed session bounds (pure per date; avoids re-reading the holiday catalog per row)."""
+    return _session_bounds(day)
+
+
+MIN_SESSIONS = 20
+DEPLOY_STATES = {"accepted", "functional-accepted"}
+NO_LIVE = "no_live_intraday_feed"
+BAR_CORE = ("symbol", "session_date", "bar_start", "bar_end", "open", "high", "low", "close", "volume")
+PAPER_PRODUCER = "paper-signal-producer"
+QUARANTINE_SCHEMA = "tw_price_1m_quarantine.v1"
+REPLAY_MARKS = ("replay", "is_replay", "replay_run")
+
+
+class Unproven(ValueError):
+    """Fixed diagnostic code; ``missing`` names an absent original."""
+
+    def __init__(self, code, missing=None):
+        super().__init__(code)
+        self.code, self.missing = code, missing
+
+
+def as_list(value):
+    return [] if not value else ([value] if isinstance(value, str) else list(value))
+
+
+def need(condition, code):
+    if not condition:
+        raise Unproven(code)
+
+
+def pairs(items, native_truncated=False):
+    """``truncated`` is a native grade field (closing-session cut), never a receipt cut there."""
+    obj = dict(items)
+    need(len(items) == len(obj), "duplicate_key")
+    need(not obj.get("has_more") and (native_truncated or not obj.get("truncated")), "truncated_receipt")
+    return obj
+
+
+def read_json(path, label, native_truncated=False):
+    if not path.is_file():
+        raise Unproven("missing_original", label)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"),
+                           object_pairs_hook=lambda items: pairs(items, native_truncated))
+    except ValueError as exc:
+        if isinstance(exc, Unproven):
+            raise
+        raise Unproven("unreadable_" + label) from exc
+    need(isinstance(value, dict), "not_an_object_" + label)
+    return value
+
+
+def strict_loads(raw):
+    """json.loads that refuses a duplicate key anywhere: the native reader would silently keep the last one."""
+    def hook(items):
+        obj = dict(items)
+        need(len(items) == len(obj), "duplicate_key")
+        return obj
+    try:
+        return json.loads(raw, object_pairs_hook=hook)
+    except Unproven:
+        raise
+    except ValueError as exc:
+        raise Unproven("unreadable_native_original") from exc
+
+
+def read_gz_strict(path):
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            return [strict_loads(line) for line in handle if line.strip()]
+    except (OSError, EOFError) as exc:
+        raise Unproven("unreadable_native_original") from exc
+
+
+def ts(value):
+    try:
+        return parse_ts(value)
+    except ValueError as exc:
+        raise Unproven("invalid_or_missing_time") from exc
+
+
+def text(value, code):
+    need(isinstance(value, str) and value.strip() and value == value.strip(), code)
+    return value
+
+
+def replay_nodes(node):
+    """Every nested object of a native record; a replay mark at any depth is not evidence."""
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from replay_nodes(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from replay_nodes(value)
+
+
+def no_replay_marks(*records):
+    for top in records:
+        for node in replay_nodes(top):
+            for mark in REPLAY_MARKS:
+                need(not node.get(mark), "replay_not_evidence")
+            for key in ("mode", "run_mode", "label", "evidence_mode", "settlement_mode", "environment"):
+                need(str(node.get(key)).lower() != "replay", "replay_not_evidence")
+            need(node.get("live_or_paper_evidence") is not False, "replay_not_evidence")
+
+
+def not_replay(*records):
+    no_replay_marks(*records)
+    for record in records:
+        need(record.get("settlement_mode") in (None, SETTLEMENT_MODE), "settlement_mode_conflict")
+        meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        for mark in REPLAY_MARKS:
+            need(not record.get(mark) and not meta.get(mark), "replay_not_evidence")
+        for key in ("mode", "run_mode", "label", "evidence_mode", "environment"):
+            need("replay" not in (str(record.get(key)), str(meta.get(key))), "replay_not_evidence")
+        # paper_signal_producer stamps binding.environment (paper); anything else is not paper evidence
+        need(record.get("environment") in (None, "paper") and meta.get("environment") in (None, "paper"),
+             "environment_not_paper")
+        # a parked decision_out is still pending: no settled status on it
+        need(meta.get("settlement_status") in (None, STATUS_PENDING) and record.get("settlement_status") in (None, STATUS_PENDING),
+             "decision_out_already_settled")
+        # native paper_signal_producer metadata field: replay is never evidence, nothing else may contradict the mode
+        need(meta.get("settlement_mode") != "replay", "replay_not_evidence")
+        need(meta.get("settlement_mode") in (None, SETTLEMENT_MODE), "settlement_mode_conflict")
+        # alpha_templates.evaluator stamps replays live_or_paper_evidence=False
+        need(record.get("live_or_paper_evidence") is not False and meta.get("live_or_paper_evidence") is not False,
+             "replay_not_evidence")
+
+
+# ------------------------------------------------------------------ identity and mount
+SHA40 = re.compile(r"[0-9a-f]{40}")
+
+
+def sha_of(manifest, keys, nested, code):
+    """One complete lowercase SHA; every present alias must agree (mirrors capture_frontend)."""
+    found = [manifest[k] for k in keys if k in manifest]
+    if nested[0] in manifest:  # a present nested section must itself name its SHA (fetch_dev_artifact_evidence)
+        need(isinstance(manifest[nested[0]], dict) and nested[1] in manifest[nested[0]], code)
+        found.append(manifest[nested[0]][nested[1]])
+    need(found, code)
+    need(all(isinstance(v, str) and SHA40.fullmatch(v) for v in found) and len(set(found)) == 1, code)
+    return found[0]
+
+
+def check_identity(root, expected_backend=None, expected_frontend=None):
+    absent = [f"identity/{n}.json" for n in ("deployment", "version") if not (root / "identity" / (n + ".json")).is_file()]
+    if absent:
+        raise Unproven("missing_original", absent)
+    manifest = read_json(root / "identity" / "deployment.json", "identity/deployment.json")
+    version = read_json(root / "identity" / "version.json", "identity/version.json")
+    no_replay_marks(manifest, version)  # native originals, checked before any value is read from them
+    need(manifest.get("schemaVersion") == 1 and manifest.get("app") == "execute-plans"
+         and manifest.get("repository") == "ajoe734/execute-plans" and manifest.get("sourceBranch") == "dev",
+         "manifest_not_formal_dev")
+    need(manifest.get("bffCommitEvidence") is True, "bff_commit_evidence_missing")
+    need(manifest.get("deploymentState") in DEPLOY_STATES, "deployment_not_accepted")
+    backend = sha_of(manifest, ("bffCommit", "bffSourceCommitSha"), ("bff", "sourceCommitSha"), "missing_or_ambiguous_bff_sha")
+    frontend = sha_of(manifest, ("frontendSha", "commit"), ("frontend", "commitSha"), "missing_or_ambiguous_frontend_sha")
+    # auto_deploy_dev_pair coherent_served: the admission record of each layer must carry the served SHA
+    admission = manifest.get("releaseAdmission")
+    need(isinstance(admission, dict), "release_admission_missing")
+    for layer, served in (("backend", backend), ("frontend", frontend)):
+        need(isinstance(admission.get(layer), dict) and admission[layer].get("commitSha") == served,
+             "release_admission_sha_mismatch")
+    need(version.get("source_commit_sha") == backend, "fe_bff_pair_mismatch")
+    # auto_deploy_dev_pair: the build mode must agree with the declared profile (never a write mode the profile forbids)
+    profile = manifest.get("deploymentProfile", manifest.get("profile"))
+    need(profile in ("read-only", "operator-live"), "deployment_profile_invalid")
+    mode = manifest.get("buildMode")
+    need(isinstance(mode, dict), "build_mode_missing")
+    posture = version.get("config_posture")
+    posture = posture if isinstance(posture, dict) else {}
+    absent = [f"identity/deployment.json:buildMode.{k}" for k in ("VITE_BFF_MODE", "VITE_BFF_FALLBACK", "VITE_BFF_EMBEDDED_BEARER_TOKEN")
+              if mode.get(k) in (None, "")]
+    absent += [f"identity/version.json:config_posture.{k}" for k in ("auth_mode", "auth_stub") if posture.get(k) is None]
+    if absent:
+        raise Unproven("missing_native_fields", absent)
+    need(mode.get("VITE_BFF_REAL_WRITES") == ("true" if profile == "operator-live" else "false")
+         and mode.get("VITE_BFF_ALLOW_DEV_STUB_WRITES") == "false", "profile_build_mode_conflict")
+    # auto_deploy_dev_pair.inspect_pair: live, strict, no embedded token, strict non-stub auth
+    need(mode["VITE_BFF_MODE"] == "live" and mode["VITE_BFF_FALLBACK"] == "strict"
+         and mode["VITE_BFF_EMBEDDED_BEARER_TOKEN"] == "false"
+         and posture["auth_mode"] == "strict" and posture["auth_stub"] is False, "profile_auth_posture_inconsistent")
+    need(expected_backend in (None, backend), "backend_not_expected")
+    need(expected_frontend in (None, frontend), "frontend_not_expected")
+    return {"backend_sha": backend, "frontend_sha": frontend}
+
+
+def check_mount(root, expected_host=None, expected_store_path=None, now=None):
+    mount = read_json(root / "mount.json", "mount.json")
+    no_replay_marks(mount)
+    for key in ("df_source", "df_mount", "hostname", "path", "measured_path", "measured_at"):
+        text(mount.get(key), "mount_missing_" + key)
+    need("df_error" not in mount, "mount_df_unavailable")  # native measure_mount stamps df_error when df failed
+    size, avail = mount.get("df_size_bytes"), mount.get("df_avail_bytes")
+    need(all(type(v) is int and v > 0 for v in (size, avail)) and avail <= size, "mount_capacity_invalid")
+    need(now is None or ts(mount["measured_at"]) <= now, "future_time")
+    need(expected_host and expected_store_path, "host_or_store_path_not_pinned")
+    need(mount["hostname"] == expected_host, "mount_other_host")
+    need(mount["df_mount"] != "/" and Path(mount["df_mount"]).is_absolute()
+         and Path(mount["path"]).is_relative_to(mount["df_mount"]) and Path(mount["measured_path"]).is_absolute()
+         and mount["measured_path"] != "/" and Path(mount["path"]).is_relative_to(mount["measured_path"])
+         and Path(mount["measured_path"]).is_relative_to(mount["df_mount"]), "mount_unrelated_to_store")
+    need(mount["path"] == expected_store_path, "mount_other_store_path")
+    return {"hostname": mount["hostname"], "df_mount": mount["df_mount"],
+            "df_size_bytes": size, "df_avail_bytes": avail}
+
+
+# ------------------------------------------------------------------ sessions
+def native(symbol):
+    return normalize_underlying_code(text(symbol, "missing_symbol"))
+
+
+def check_published(row, fetched):
+    """A supplier-given ``provider_published_at`` can never be later than the fetch; absent is not invented."""
+    published = row.get("provider_published_at")
+    if published is not None:
+        need(ts(published) <= fetched, "published_after_fetched")
+
+
+def check_row_times(rows, record=None):
+    need(rows, "no_reconciled_rows")
+    for row in rows:
+        need(row.get("replication_eligible") is True and row.get("waived") is False, "waived_not_evidence")
+        need(row.get("dataset", "tw_price_1m") == "tw_price_1m", "not_minute_data")
+        need(isinstance(row.get("bar_start"), str) and "T" in row["bar_start"], "daily_only_data")
+        fetched, reconciled, available = (ts(row.get(k)) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
+        end = ts(row.get("bar_end"))
+        need(fetched <= reconciled <= available and end <= available, "row_time_order")
+        check_published(row, fetched)
+        need(available > session_bounds(ts(row["bar_start"]).astimezone(TAIPEI_TZ).date())[1], "availability_before_close")
+        if record is not None:
+            need(available <= ts(record["bar_availability_ts"]), "row_availability_after_record")
+
+
+def read_original_record(store_root, day, symbol):
+    """The sidecar's own stamps, checked before any value derived from it."""
+    label = f"reconciliation record {day}/{symbol}.json"
+    path = Path(store_root) / RECONCILED_DIR / day / (symbol + ".json")
+    rec = read_json(path, label)
+    gaps = [f"{label}:{k}" for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "official_available_at")
+            if rec.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("invalid_or_missing_time", ", ".join(gaps))
+    need(rec.get("schema_version") == RECORD_SCHEMA, "reconciliation_schema_mismatch")
+    need(rec.get("session_date") == day and native(rec.get("symbol")) == native(symbol), "record_identity_mismatch")
+    for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "official_available_at"):
+        ts(rec[k])
+    return rec
+
+
+def read_raw_envelope(path, label):
+    try:
+        lines = read_gz_strict(path)
+    except Unproven as exc:
+        if exc.code == "duplicate_key":
+            raise
+        raise Unproven("unreadable_native_raw_source", label) from exc
+    need(lines and isinstance(lines[0], dict) and isinstance(lines[0].get("_envelope"), dict), "raw_envelope_invalid")
+    return lines[0]["_envelope"], lines[1:]
+
+
+def shard_rows(store, symbol, day):
+    """Stored minute rows; a corrupt shard or a row without its stamp is a structured, named gap."""
+    label = f"normalized/tw_price_1m/{day}/{symbol}"
+    try:
+        if store.symbol_day_status(symbol, day) != "accepted":
+            rows = []
+        else:
+            shard = store.shard_path(symbol, day)
+            rows = read_gz_strict(shard) if shard.exists() else []
+    except Unproven as exc:
+        if exc.code == "duplicate_key":
+            raise
+        raise Unproven("unreadable_minute_shard", f"{label}:shard") from exc
+    except (OSError, EOFError, ValueError, IntradayStoreError) as exc:
+        raise Unproven("unreadable_minute_shard", f"{label}:shard") from exc
+    # the stored original itself must never carry a waiver or an ineligibility the reader would overwrite
+    for r in rows:
+        need(isinstance(r, dict) and not r.get("waived") and r.get("replication_eligible") is not False, "waived_not_evidence")
+    gaps = [f"{label}:row[{i}].{k}" for i, r in enumerate(rows)
+            for k in ("bar_start", "fetched_at") if not isinstance(r, dict) or r.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("invalid_or_missing_time", gaps)
+    return rows
+
+
+def read_manifest_strict(store, day):
+    """The minute manifest original with a duplicate key refused (``store.read_manifest`` keeps the last one)."""
+    label = f"normalized/tw_price_1m/{day}/manifest.json"
+    mpath = store.manifest_path(day)
+    if not mpath.exists():
+        raise Unproven("missing_original", label)
+    try:
+        manifest = strict_loads(mpath.read_text(encoding="utf-8"))
+    except Unproven as exc:
+        if exc.code == "duplicate_key":
+            raise
+        raise Unproven("unreadable_minute_manifest", label) from exc
+    except (OSError, ValueError) as exc:
+        raise Unproven("unreadable_minute_manifest", label) from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("symbols", {}), dict):
+        raise Unproven("unreadable_minute_manifest", label)
+    need(manifest.get("schema_version") == MANIFEST_SCHEMA, "manifest_schema_mismatch")
+    return manifest
+
+
+def check_manifest_summary(manifest, label):
+    """intraday_store._write_manifest's own day summary: counts and hash recomputed from the entries, never trusted."""
+    symbols = manifest.get("symbols")
+    if not isinstance(symbols, dict) or not all(isinstance(e, dict) for e in symbols.values()):
+        raise Unproven("manifest_summary_mismatch", f"{label}/manifest.json:symbols")
+    try:
+        rows = sum(int(e.get("row_count") or 0) for e in symbols.values())
+    except (TypeError, ValueError) as exc:
+        raise Unproven("manifest_summary_mismatch", f"{label}/manifest.json:symbols") from exc
+    gaps = [f"{label}/manifest.json:{k}" for k in ("symbol_count", "row_count", "content_hash") if manifest.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    need(type(manifest["symbol_count"]) is int and manifest["symbol_count"] == len(symbols)
+         and type(manifest["row_count"]) is int and manifest["row_count"] == rows, "manifest_summary_mismatch")
+    want = _sha256(_canonical({s: [e.get("status"), e.get("content_hash")] for s, e in sorted(symbols.items())}))
+    need(manifest["content_hash"] == want, "manifest_summary_mismatch")
+
+
+def check_store_origin(store, symbol, day, fetched):
+    """Minute manifest, then every native raw envelope it cites, opened and re-hashed."""
+    label = f"normalized/tw_price_1m/{day}"
+    manifest = read_manifest_strict(store, day)
+    need(manifest.get("dataset") == DATASET and manifest.get("session_date") == day, "manifest_not_minute_dataset")
+    check_manifest_summary(manifest, label)
+    entry = manifest["symbols"].get(symbol) if manifest.get("symbols") else None
+    if not isinstance(entry, dict):
+        raise Unproven("missing_original", f"{label}/manifest.json:symbols.{symbol}")
+    need(entry.get("status") == "accepted" and not entry.get("waived")
+         and entry.get("replication_eligible") is not False, "manifest_entry_not_accepted")
+    no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
+    refs, want = entry.get("raw_responses") or [], entry.get("raw_response_hash")
+    named = f"raw/tw_price_1m/{day}/{symbol}.raw.jsonl.gz"
+    if not want or not isinstance(refs, list) or not refs:
+        raise Unproven("missing_native_raw_source", named)
+    raw_dir = store.raw_path(symbol, day).parent.resolve()
+    seen, stamps, expected, supplied = set(), [], {}, {}
+    floor = kbar_publication_time(date.fromisoformat(day))
+    for ref in refs:
+        rel = ref.get("path") if isinstance(ref, dict) else None
+        raw = (Path(store.root) / rel) if isinstance(rel, str) and rel else None
+        if raw is None or not raw.is_file():
+            raise Unproven("missing_native_raw_source", named)
+        need(raw.resolve().parent == raw_dir and raw.name.startswith(symbol + ".raw"), "raw_source_identity")
+        header, raw_rows = read_raw_envelope(raw, str(rel))
+        no_replay_marks(header, *raw_rows)  # original rows, before normalization; shared by D, D+1 and the count
+        need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == symbol
+             and header.get("session_date") == day, "raw_source_identity")
+        need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
+        need(header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+        if header.get("fetched_at") in (None, ""):
+            raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
+        got = ts(header.get("fetched_at"))
+        quota = header.get("quota_meta")  # intraday_backfill copies the supplier's own fetched_at here
+        if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
+            need(ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
+        for holder in (header, quota if isinstance(quota, dict) else {}):
+            check_published(holder, got)
+        need(got >= floor, "fetched_before_publication")  # SD 6.4 step 1: KBar is published 15:50
+        stamps.append(got)
+        seen.add(ref["hash"])
+        # The formal adapter re-parses the original rows; additive refetches only add minutes.
+        norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+            raw_rows, symbol=symbol, session_date=day, fetched_at=header["fetched_at"])
+        need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes, "raw_source_not_normalizable")
+        need(norm.kept_bars > 0, "raw_source_without_bars")
+        for record in norm.records:
+            parsed = record.metadata["normalized_row"]
+            core = tuple(parsed.get(k) for k in BAR_CORE)
+            need(expected.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
+            supplied.setdefault(parsed["bar_start"], set()).add(got)
+    need(want in seen, "raw_source_hash_mismatch")
+    need(max(stamps) == fetched, "raw_source_fetched_at_mismatch")
+    stored = shard_rows(store, symbol, day)
+    shard = {r.get("bar_start"): tuple(r.get(k) for k in BAR_CORE) for r in stored}
+    need(shard and shard == expected and entry.get("row_count") == len(expected), "raw_source_shard_mismatch")
+    # Each stored row is stamped by the response that actually supplied that minute.
+    for row in stored:
+        need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
+        check_published(row, ts(row.get("fetched_at")))
+    return entry
+
+
+HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def check_source_refs(rec, entry, day, symbol):
+    """The reconciliation record's own official and minute source refs, each hash tied to its original."""
+    label = f"reconciliation record {day}/{symbol}.json"
+    refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
+    official = refs.get("official") if isinstance(refs.get("official"), dict) else {}
+    minute = refs.get("minute") if isinstance(refs.get("minute"), dict) else {}
+    wanted = {"official_row_hash": rec.get("official_row_hash"),
+              "source_refs.official.path": official.get("path"),
+              "source_refs.official.line_sha256": official.get("line_sha256"),
+              "source_refs.minute.raw_response_hash": minute.get("raw_response_hash"),
+              "source_refs.minute.shard_sha256": minute.get("shard_sha256"),
+              "source_refs.minute.content_hash": minute.get("content_hash")}
+    gaps = [f"{label}:{k}" for k, v in wanted.items() if not isinstance(v, str) or not v.strip()]
+    if gaps:
+        raise Unproven("missing_native_source_refs", gaps)
+    line = wanted["source_refs.official.line_sha256"]
+    need(HEX64.fullmatch(line) and line.strip("0") and line == wanted["official_row_hash"], "official_source_hash_mismatch")
+    need(minute["raw_response_hash"] == entry.get("raw_response_hash"), "minute_source_hash_mismatch")
+    need(minute["shard_sha256"] == entry.get("shard_sha256") and minute["content_hash"] == entry.get("content_hash"),
+         "minute_source_hash_mismatch")
+
+
+def dec(value, code):
+    try:
+        out = Decimal(value) if isinstance(value, str) and value.strip() == value and value else None
+    except InvalidOperation:
+        out = None
+    need(out is not None and out.is_finite(), code)
+    return out
+
+
+def official_values(rec, label):
+    """The sidecar's own official row; any absent value is a named gap, never filled in."""
+    official = rec.get("official")
+    keys = (*PRICE_FIELDS, "volume")
+    gaps = [f"{label}:official.{k}" for k in keys if not isinstance(official, dict) or official.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    return {k: dec(official[k], "official_value_invalid") for k in keys}
+
+
+def check_volume_basis(rec, reconciled, label):
+    """Mirror intraday_reconcile.volume_basis: every configured category once, a bound market and unit,
+    a non-negative amount, a known availability, and the comparable volume equal to total minus components."""
+    refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
+    if "volume_basis" not in refs:
+        raise Unproven("missing_native_source_refs", [f"{label}:source_refs.volume_basis"])
+    basis = refs["volume_basis"]
+    need(isinstance(basis, dict), "volume_basis_invalid")
+    if basis.get("component_available_at") not in (None, ""):
+        need(ts(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
+    need(basis.get("status") == "ok", "volume_basis_not_ok")
+    total = official_values(rec, label)["volume"]
+    comps = basis.get("components")
+    need(isinstance(comps, list), "volume_basis_invalid")
+    need(basis.get("official_total_volume") in (None, "") or dec(basis["official_total_volume"], "volume_basis_invalid") == total,
+         "volume_basis_invalid")
+    if not comps:  # legal shape: no component evidence -> the official total itself
+        need(basis.get("basis") == "official_total" and basis.get("component_available_at") in (None, ""),
+             "volume_basis_invalid")
+        return total
+    need(basis.get("basis") == "official_total_minus_non_regular_categories", "volume_basis_invalid")
+    gaps = [f"{label}:source_refs.volume_basis.components[{i}].available_at" for i, c in enumerate(comps)
+            if not isinstance(c, dict) or c.get("available_at") in (None, "")]
+    if basis.get("component_available_at") in (None, ""):
+        gaps.append(f"{label}:source_refs.volume_basis.component_available_at")
+    if gaps:
+        raise Unproven("invalid_or_missing_time", gaps)
+    categories = [c.get("category") for c in comps]
+    wanted = set(load_config().volume_component_categories)
+    absent = sorted(wanted - set(categories))
+    if absent:
+        raise Unproven("volume_component_category_missing",
+                       [f"{label}:source_refs.volume_basis.components[category={k}]" for k in absent])
+    need(len(categories) == len(set(categories)) and set(categories) == wanted, "volume_component_category_invalid")
+    markets = {c.get("market") for c in comps}
+    need(len(markets) == 1 and next(iter(markets)) in ("TWSE", "TPEX"), "component_market_unbound_or_mismatch")
+    amount = Decimal(0)
+    for c in comps:
+        need(c.get("unit") in ("shares", "lots"), "component_unit_or_amount_unsupported")
+        shares = dec(c.get("shares"), "component_unit_or_amount_unsupported")
+        need(shares >= 0, "component_negative")
+        amount += shares
+    times = [ts(c["available_at"]) for c in comps]
+    need(all(t <= reconciled for t in times), "component_after_reconciled")
+    need(ts(basis["component_available_at"]) == max(times), "component_available_at_mismatch")
+    comparable = total - amount
+    need(comparable >= 0, "components_exceed_official_total")
+    need(dec(basis.get("non_regular_total"), "volume_basis_invalid") == amount
+         and dec(basis.get("comparable_volume"), "volume_basis_invalid") == comparable, "volume_basis_invalid")
+    return comparable
+
+
+def check_official_agreement(rec, agg, comparable, day, code):
+    """The sidecar's own official row against the original minutes, by the formal tolerance (a contradiction is no pass)."""
+    label = f"reconciliation record {day}/{code}.json"
+    keys = (*PRICE_FIELDS, "volume")
+    values = official_values(rec, label)
+    row = OfficialRow(code, day, *(values[k] for k in keys), None, {})
+    basis = {"status": "ok", "volume": comparable,
+             "basis": "official_total" if comparable == values["volume"] else "official_total_minus_non_regular_categories"}
+    violations = evaluate_aggregate(agg, row, load_config(), basis)
+    if violations:
+        raise Unproven("official_minute_contradiction:" + ",".join(sorted({v["reason"] for v in violations})))
+
+
+def check_original_minutes(store, code, day, rec, entry):
+    """Hashes and the sidecar's observed aggregate are verified against the stored original minutes.
+
+    Nothing is replaced by the recomputation: a stamp that differs from the original is a failure.
+    """
+    stored = shard_rows(store, code, day)
+    ordered = sorted(stored, key=lambda r: r["bar_start"])
+    content = _sha256(_canonical([[r["bar_start"], *(r.get(k) for k in CONTENT_FIELDS)] for r in ordered]))
+    shard = store.shard_path(code, day)
+    need(shard.is_file() and entry.get("content_hash") == content == rec.get("content_hash")
+         == (rec["source_refs"]["minute"].get("content_hash"))
+         and entry.get("shard_sha256") == _sha256(shard.read_bytes()) == rec.get("shard_sha256"),
+         "content_hash_not_original")
+    agg = aggregate_minutes(ordered, load_config())
+    want = {k: _fmt(agg.get(k)) for k in (*PRICE_FIELDS, "volume", "raw_volume", "bar_count", "coverage",
+                                        "longest_missing_run")}
+    got = rec.get("observed")
+    need(isinstance(got, dict) and all(got.get(k) == json.loads(_canonical(v)) for k, v in want.items()),
+         "observed_not_original_minutes")
+    return agg
+
+
+def day_rows(store, symbol, day, now=None):
+    """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
+    code = native(symbol)
+    rec = read_original_record(store.root, day, code)
+    no_replay_marks(rec)  # shared by D and D+1 and by the session count
+    absent = [f"reconciliation record {day}/{code}.json:{k}" for k in ("waived", "replication_eligible") if k not in rec]
+    if absent:  # intraday_reconcile._write_record always writes both; an absent flag is not an explicit non-waiver
+        raise Unproven("missing_native_fields", absent)
+    need(rec.get("outcome") == "pass" and rec["waived"] is False and rec["replication_eligible"] is True
+         and rec.get("kind") == "reconciled", "reconciliation_not_pass")
+    fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
+    entry = check_store_origin(store, code, day, fetched)
+    check_source_refs(rec, entry, day, code)
+    # sidecar's own count and hashes must be the original's: manifest entry and the rows actually stored
+    stored_count = len(shard_rows(store, code, day))
+    minute_ref = rec["source_refs"]["minute"]
+    need(type(rec.get("row_count")) is int and rec["row_count"] == stored_count == entry.get("row_count")
+         and minute_ref.get("row_count") in (None, stored_count), "sidecar_row_count_mismatch")
+    need(isinstance(rec.get("content_hash"), str) and HEX64.fullmatch(rec["content_hash"]) and rec["content_hash"].strip("0")
+         and rec["content_hash"] == entry.get("content_hash") and rec.get("shard_sha256") == entry.get("shard_sha256"),
+         "minute_source_hash_mismatch")
+    agg = check_original_minutes(store, code, day, rec, entry)
+    need(fetched <= reconciled <= available, "record_time_order")
+    need(now is None or available <= now, "not_yet_available_at_now")
+    need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
+    comparable = check_volume_basis(rec, reconciled, f"reconciliation record {day}/{code}.json")
+    check_official_agreement(rec, agg, comparable, day, code)
+    for row in shard_rows(store, code, day):  # read_reconciled_rows overwrites both stamps: a non-empty original must agree
+        if row.get("reconciled_at") not in (None, ""):
+            need(ts(row["reconciled_at"]) == reconciled, "original_reconciled_at_conflict")
+        if row.get("bar_availability_ts") not in (None, ""):
+            ends = [ts(row[k]) for k in ("bar_end", "fetched_at") if row.get(k) not in (None, "")]
+            need(ts(row["bar_availability_ts"]) == max(ends + [reconciled]), "original_availability_conflict")
+    need(available > session_bounds(date.fromisoformat(day))[1], "record_availability_before_close")
+    try:
+        rows = read_reconciled_rows(store, code, day)
+    except (OSError, EOFError, ValueError, IntradayStoreError) as exc:
+        raise Unproven("unreadable_minute_shard", f"normalized/tw_price_1m/{day}/{code}:shard") from exc
+    gaps = [f"normalized/tw_price_1m/{day}/{code}:reconciled_row[{i}].{k}" for i, r in enumerate(rows)
+            for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "bar_end") if r.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("invalid_or_missing_time", gaps)
+    no_replay_marks(*rows)
+    check_row_times(rows, rec)
+    need(max(ts(r["bar_availability_ts"]) for r in rows) == available, "record_availability_mismatch")
+    need(max(ts(r.get("fetched_at")) for r in rows) == fetched, "row_fetched_at_mismatch")
+    need(all(ts(r["reconciled_at"]) == reconciled for r in rows), "record_reconciled_mismatch")
+    return rows
+
+
+def check_sessions(store_root, now=None):
+    store = IntradayStore(store_root)
+    records = Path(store_root) / RECONCILED_DIR
+    good, bad, missing, waived, seen = {}, [], [], 0, set()
+    for path in sorted(records.glob("*/*.json")) if records.is_dir() else []:
+        day, symbol = path.parent.name, path.stem
+        try:
+            need(date.fromisoformat(day).isoformat() == day, "noncanonical_date_dir")
+            need(is_trading_day(day), "not_a_trading_day")
+            rec = read_json(path, "reconciliation_record")
+            if rec.get("waived"):
+                waived += 1
+                continue
+            key = (day, native(symbol))
+            need(key not in seen, "duplicate_symbol_day")
+            seen.add(key)
+            day_rows(store, symbol, day, now)
+            good.setdefault(day, set()).add(key[1])
+        except (Unproven, ValueError, OSError, EOFError, AttributeError, TypeError, IntradayStoreError) as exc:
+            bad.append({"date": day, "symbol": symbol, "reason": getattr(exc, "code", type(exc).__name__)})
+            missing.extend(as_list(getattr(exc, "missing", None)))
+    quarantined = []
+    qdir = Path(store_root) / QUARANTINE_DIR
+    for path in sorted(qdir.glob("*/*.json")) if qdir.is_dir() else []:
+        try:
+            rec = read_json(path, "quarantine_record")
+            text(rec.get("reason"), "quarantine_without_reason")
+            need(rec.get("schema_version") == QUARANTINE_SCHEMA, "quarantine_not_formal_record")
+            no_replay_marks(rec)
+            sidecar = Path(store_root) / RECONCILED_DIR / path.parent.name / (native(path.stem) + ".json")
+            if (rec.get("waived") or rec.get("resolved_at") or rec.get("resolution")
+                    or (sidecar.is_file() and read_json(sidecar, "reconciliation_record").get("waived"))):
+                continue  # a waived/resolved quarantine is not evidence (counted under waived_symbol_days elsewhere)
+            need(ts(rec.get("quarantined_at")) > session_bounds(date.fromisoformat(path.parent.name))[0], "quarantine_before_session")
+            need(rec.get("session_date") == path.parent.name and native(rec.get("symbol")) == native(path.stem),
+                 "quarantine_identity_mismatch")
+            need(date.fromisoformat(path.parent.name).isoformat() == path.parent.name
+                 and is_trading_day(path.parent.name), "quarantine_not_trading_day")
+            need(now is None or ts(rec.get("quarantined_at")) <= now, "quarantine_not_yet_recorded")
+            manifest = read_manifest_strict(store, path.parent.name)
+            need(manifest.get("dataset") == DATASET and manifest.get("session_date") == path.parent.name,
+                 "manifest_not_minute_dataset")
+            check_manifest_summary(manifest, f"normalized/tw_price_1m/{path.parent.name}")  # same day summary as the clean path
+            entry = (manifest.get("symbols") or {}).get(native(path.stem))
+            if not isinstance(entry, dict):
+                raise Unproven("missing_original", f"normalized/tw_price_1m/{path.parent.name}/manifest.json:symbols.{path.stem}")
+            need(entry.get("status") == STATUS_QUARANTINED and entry.get("reason") == rec["reason"],
+                 "quarantine_not_in_manifest")
+            no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
+            if entry.get("waived"):
+                continue
+            need(native(path.stem) not in good.get(path.parent.name, ()), "quarantined_day_counted")
+            quarantined.append({"date": path.parent.name, "symbol": path.stem, "reason": rec["reason"]})
+        except (Unproven, OSError, ValueError, IntradayStoreError) as exc:
+            bad.append({"date": path.parent.name, "symbol": path.stem, "reason": getattr(exc, "code", "unreadable"),
+                        "quarantine": True})
+            missing.extend(as_list(getattr(exc, "missing", None)))
+    return {"sessions": sorted(good), "session_count": len(good), "symbol_days": sum(map(len, good.values())),
+            "rejected_symbol_days": bad, "waived_symbol_days": waived, "quarantined": quarantined,
+            "missing_originals": missing}
+
+
+# ------------------------------------------------------------------ next-session chain
+def meta_of(record):
+    return record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+
+
+def ids(key, *records):
+    """Every value a layer carries for one identity field; two different values conflict."""
+    found = {r.get(key) for rec in records for r in (rec, meta_of(rec)) if r.get(key) is not None}
+    need(len(found) <= 1, "identity_conflict")
+    return found.pop() if found else None
+
+
+def person(decision, label="decision.json"):
+    tenant = text(decision.get("tenant_id"), "missing_tenant_id")
+    need(ids("tenant_id", decision) in (None, tenant), "tenant_mismatch")
+    persona, binding = ids("persona_id", decision), ids("persona_capital_binding_id", decision)
+    absent = [f"{label}:metadata.{k}" for k, v in (("persona_id", persona), ("persona_capital_binding_id", binding))
+              if v is None]
+    if len(absent) == 2:
+        raise Unproven("missing_persona_identity", absent)
+    return tenant, text(persona or binding, "missing_persona_identity")
+
+
+def native_bar(bars, start):
+    hit = [b for b in bars if ts(b["bar_start"]) == start]
+    need(len(hit) == 1 and hit[0].get("partial") is not True, "bar_missing_or_partial")
+    return hit[0]
+
+
+def session_bars(rows, freq, symbol, day):
+    try:
+        return [b.to_dict() for b in aggregate_session(rows, freq, symbol=symbol, session_date=day)]
+    except IntradayBarsError as exc:
+        raise Unproven("bars_not_aggregable") from exc
+
+
+def same_identity(record, tenant, persona_id, pcb, binding):
+    """Identity a native record carries must not contradict the decision's, field by field; absent is not forced."""
+    for src in (record, meta_of(record)):
+        need(src.get("tenant_id") in (None, tenant), "identity_conflict")
+        need(src.get("persona_id") in (None, persona_id), "identity_conflict")
+        need(src.get("persona_capital_binding_id") in (None, pcb), "identity_conflict")
+        need(src.get("binding_id") in (None, binding), "identity_conflict")
+
+
+def check_release_binding(settled, binding, tenant, decision, chain, plan, graded_at):
+    """A native binding replacement (paper_signal_producer retire path) must keep tenant and persona."""
+    keys = ("retired_binding_id", "replacement_binding_id", "release_binding", "retired_at", "target_open_before_retirement")
+    if not any(k in settled for k in keys):
+        return
+    gaps = [f"{chain.name}/settlement.json:{k}" for k in keys if settled.get(k) in (None, "", {})]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    release = settled["release_binding"]
+    # paper_signal_producer: a binding retired at or before the target open supersedes; only an earlier open may fill
+    need(settled["target_open_before_retirement"] is True
+         and ts(plan["execution_target_bar_start"]) < ts(settled["retired_at"]), "retired_before_target_open")
+    need(isinstance(release, dict) and settled["retired_binding_id"] == binding
+         and settled["replacement_binding_id"] == release.get("binding_id") != binding, "release_binding_conflict")
+    carried = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("tenant_id", "persona_capital_binding_id")
+               if release.get(k) in (None, "")]
+    if carried:
+        raise Unproven("missing_native_fields", carried)
+    not_replay(release)
+    need(release["tenant_id"] == tenant, "release_binding_other_tenant")
+    for key in ("persona_capital_binding_id", "persona_id"):
+        want = ids(key, decision)
+        have = [v for v in (release.get(key), meta_of(release).get(key)) if v is not None]
+        need(all(v == want for v in have) and (key != "persona_capital_binding_id" or have), "release_binding_other_persona")
+    # _shared_successor: same runtime and pool as the retired binding, explicitly paper (never inferred)
+    absent = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("runtime_id", "capital_pool_id", "deployment_mode")
+              if release.get(k) in (None, "")]
+    wanted = {k: ids(k, decision, settled["decision_out"]) for k in ("runtime_id", "capital_pool_id")}
+    absent += [f"{chain.name}/decision.json:{k}" for k, v in wanted.items() if v is None]
+    if absent:
+        raise Unproven("missing_native_fields", absent)
+    need(release["deployment_mode"] == "paper", "release_binding_not_paper")
+    need(release["runtime_id"] == wanted["runtime_id"], "release_binding_other_runtime")
+    need(release["capital_pool_id"] == wanted["capital_pool_id"], "release_binding_other_capital_pool")
+    need(ts(settled["retired_at"]) <= graded_at, "retired_after_grading")  # a retirement cannot post-date the grade citing it
+
+
+def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
+    """Native producer record: decision.json, both decision_out copies and the plan agree; nothing is filled in."""
+    need(pending["binding_id"] == settled["binding_id"] and isinstance(pending["binding_id"], str), "binding_id_mismatch")
+    need(pending["settlement_mode"] == SETTLEMENT_MODE == settled["settlement_mode"], "not_delayed_simulated")
+    need(pending["decision_out"] == settled["decision_out"], "decision_out_mismatch")
+    need(pending["direction"] == settled["direction"], "direction_mismatch")
+    out = pending["decision_out"]
+    need(isinstance(out, dict) and isinstance(out.get("metadata"), dict), "decision_out_invalid")
+    not_replay(out, settled["decision_out"])
+    out_meta, dmeta = meta_of(out), meta_of(decision)
+    need(out["decision_id"] == did and native(out["symbol"]) == native(decision["symbol"]), "decision_out_identity")
+    for meta in (dmeta, out_meta):  # producer's raw_symbol is the original market-input symbol
+        need(meta.get("raw_symbol") is None or native(meta["raw_symbol"]) == native(decision["symbol"]), "decision_out_identity")
+    need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
+    # one strategy original: the producer's decision_id is hashed from these artifact fields, so all copies must carry one
+    sd = settled["decision_out"]
+    art = {k: ids(k, decision, out, sd) for k in ("artifact_registry_id", "artifact_id", "artifact_version", "artifact_checksum", "action", "strategy_id")}
+    top = ("action", "strategy_id")  # producer stamps these at top level, the rest under metadata
+    missing = [f"{chain.name}/{label}:{'' if k in top else 'metadata.'}{k}" for label, rec in
+               (("decision.json", decision), ("pending.json:decision_out", out), ("settlement.json:decision_out", sd))
+               for k in art if (rec.get(k) if k in top else meta_of(rec).get(k)) in (None, "")]
+    if missing:
+        raise Unproven("missing_native_fields", missing)
+    need(all(isinstance(v, str) for v in art.values()), "artifact_identity_invalid")
+    # producer loads the artifact with registry_id=artifact_id, so both must name the one registry record
+    need(art["artifact_id"] == art["artifact_registry_id"], "artifact_identity_conflict")
+    ids("source_worker", decision, out, settled["decision_out"])  # producer identity must not contradict across copies
+    ids("market_input_snapshot_id", decision, out)  # the producer's one snapshot id: any two layers differing conflict
+    keys = ("persona_id", "persona_capital_binding_id")
+    for key in keys:
+        need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
+             "decision_out_persona")
+    for key in ("runtime_id", "signal_id", "capital_pool_id"):  # one native decision: no layer may carry another identity
+        ids(key, decision, out, settled["decision_out"])
+    if all(ids(k, out) is None for k in keys):
+        raise Unproven("missing_persona_identity", [f"{chain.name}/pending.json:decision_out.metadata.{k}" for k in keys])
+    # at least one same-named, non-empty identity field must be carried by both layers
+    need(any(ids(k, out) and ids(k, out) == ids(k, decision) for k in keys), "decision_out_persona")
+    bound = [v for v in (decision["binding_id"], dmeta.get("binding_id"), out["binding_id"], out_meta.get("binding_id"))
+             if v is not None]
+    need(all(v == pending["binding_id"] for v in bound), "decision_binding_mismatch")
+    need(len({str(v).upper() for v in (decision["direction"], out["direction"], pending["direction"])}) == 1
+         and str(decision["direction"]).upper() in ("LONG", "SHORT"), "decision_direction_mismatch")
+    need({"BUY": "LONG", "SELL": "SHORT"}.get(art["action"].upper()) == str(decision["direction"]).upper(), "action_direction_conflict")
+    need(ts(out["timestamp"]) == ts(decision["timestamp"]), "decision_out_time")
+    decided, available = ts(plan["decision_time"]), ts(plan["bar_availability_ts"])
+    for label, meta in (("decision", dmeta), ("decision_out", out_meta)):
+        need(meta["market_input_bar_frequency"] == plan["bar_frequency"], "decision_frequency_conflict")
+        need(ts(meta["bar_availability_ts"]) == available, "decision_out_availability")
+        need(ts(meta["decision_time"]) == decided, "decision_out_time")
+        need(ts(meta["market_input_observed_at"]) == available, "market_input_observed_conflict")  # producer takes both from observed_at
+        for key, want in (("market_input_event_time", plan["bar_event_time"]),
+                          ("execution_target_bar_start", plan["execution_target_bar_start"])):
+            need(key not in meta or ts(meta[key]) == ts(want), "decision_out_" + key)
+        if label == "decision_out":
+            need(ts(meta.get("market_input_event_time")) == ts(plan["bar_event_time"]), "decision_out_market_input_event_time")
+    need(ts(dmeta["market_input_observed_at"]) == ts(out_meta["market_input_observed_at"]), "market_input_observed_conflict")
+    for top in (decision, out):
+        if top.get("bar_availability_ts") is not None:
+            need(ts(top["bar_availability_ts"]) == available, "decision_out_availability")
+
+
+CONTENT_REF = re.compile(r"intraday-store://" + DATASET + r"/(\d{4}-\d{2}-\d{2})/([^/?#]+)\?sha256=([0-9a-f]{64})")
+
+
+SNAPSHOT_ID = re.compile(r"mss-[0-9a-f]{24}")  # requirement_state.MarketSnapshot.snapshot_id
+LINEAGE_KEYS = ("source_ids", "connector_ids", "content_refs", "ingest_run_ids")
+
+
+def lineage_gaps(chain, decision, pending, settled):
+    """Per-file native lineage gaps of all three producer copies, collected before any comparison."""
+    gaps = []
+    for label, rec in (("decision.json", decision), ("pending.json:decision_out", pending.get("decision_out")),
+                       ("settlement.json:decision_out", settled.get("decision_out"))):
+        if not isinstance(rec, dict):
+            continue
+        meta = meta_of(rec)
+        data = meta.get("market_data") if isinstance(meta.get("market_data"), dict) else {}
+        lineage = meta.get("market_input_lineage")
+        pairs_ = (("market_input_snapshot_id", meta.get("market_input_snapshot_id")),
+                  ("market_input_ref", meta.get("market_input_ref")),
+                  ("market_data.source_ref", data.get("source_ref")), ("market_input_lineage", lineage))
+        gaps += [f"{chain.name}/{label}:metadata.{k}" for k, v in pairs_ if v in (None, "", {}, [])]
+        if isinstance(lineage, dict):
+            gaps += [f"{chain.name}/{label}:metadata.market_input_lineage.{k}" for k in LINEAGE_KEYS
+                     if lineage.get(k) in (None, "", [], {})]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+
+
+def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, decided, available):
+    """The producer's K4 snapshot stamps, each layer cross-checked against every symbol-day the snapshot cites."""
+    gaps, sources = [], {}
+    for label, rec in (("decision.json", decision), ("pending.json:decision_out", out)):
+        meta = meta_of(rec)
+        data = meta.get("market_data") if isinstance(meta.get("market_data"), dict) else {}
+        sources[label] = (meta.get("market_input_snapshot_id"), meta.get("market_input_ref"), data.get("source_ref"),
+                          meta.get("market_input_lineage"))
+        gaps += [f"{chain.name}/{label}:metadata.{k}" for k, v in zip(
+            ("market_input_snapshot_id", "market_input_ref", "market_data.source_ref", "market_input_lineage"),
+            sources[label]) if v in (None, "", {}, [])]
+    lacking = [f"{chain.name}/{label}:metadata.market_input_lineage.{k}" for label, rec in
+               (("decision.json", decision), ("pending.json:decision_out", out))
+               for lineage in [meta_of(rec).get("market_input_lineage")] if isinstance(lineage, dict)
+               for k in LINEAGE_KEYS if lineage.get(k) in (None, "", [], {})]
+    if gaps or lacking:
+        raise Unproven("missing_native_fields", gaps + lacking)
+    shas = {}
+    for (snapshot, ref, data_ref, lineage) in sources.values():
+        need(isinstance(snapshot, str) and ref == data_ref == f"source-ingest://snapshots/{snapshot}",
+             "snapshot_ref_conflict")
+        need(SNAPSHOT_ID.fullmatch(snapshot) is not None, "snapshot_id_not_native")
+        need(isinstance(lineage, dict) and lineage.get("source_ids") == [MINUTE_SOURCE_ID]
+             and lineage.get("connector_ids") == [MINUTE_CONNECTOR_ID], "snapshot_lineage_not_minute")
+        for k in LINEAGE_KEYS:
+            need(isinstance(lineage[k], list) and all(isinstance(v, str) and v.strip() and v != "unknown"
+                                                       for v in lineage[k]), "snapshot_lineage_invalid")
+        need(isinstance(lineage.get("content_refs"), list) and lineage["content_refs"], "snapshot_lineage_invalid")
+        got = {}
+        for content in lineage["content_refs"]:
+            hit = CONTENT_REF.fullmatch(content) if isinstance(content, str) else None
+            need(hit is not None, "snapshot_content_ref_invalid")
+            need(native(hit.group(2)) == code and hit.group(1) <= d_day, "snapshot_lineage_other_symbol_or_day")
+            got[hit.group(1)] = hit.group(3)
+        need(len(got) == len(lineage["content_refs"]) and d_day in got, "snapshot_lineage_other_symbol_or_day")
+        # intraday_reconcile projects with the default run id of each cited day; any other run is unrelated
+        need(set(lineage["ingest_run_ids"]) == {f"intraday-reconcile-{day}" for day in got}, "snapshot_lineage_run_mismatch")
+        shas[json.dumps(sorted(lineage["content_refs"]))] = got
+    need(len(shas) == 1 and len({sources[k][0] for k in sources}) == 1, "snapshot_ref_conflict")
+    need(len({json.dumps(v[3], sort_keys=True) for v in sources.values()}) == 1, "snapshot_lineage_conflict")
+    for day, sha in next(iter(shas.values())).items():
+        need(is_trading_day(day), "snapshot_lineage_not_trading_day")
+        # every cited day must itself be a real, passed, unwaived, non-replay reconciled day that was readable
+        # at the decision time; the other 20 sessions can never stand in for it.
+        rows = day_rows(store, symbol, day, decided)
+        need(max(ts(r["bar_availability_ts"]) for r in rows) <= available, "snapshot_day_after_observation")
+        minute = ((read_original_record(store.root, day, code).get("source_refs") or {}).get("minute") or {})
+        need(minute.get("shard_sha256") == sha, "snapshot_lineage_shard_mismatch")
+
+
+PLAN_FIELDS = ('bar_frequency', 'horizon_bars', 'decision_day', 'target_day', 'decision_time', 'bar_event_time', 'bar_availability_ts', 'window_closes_at', 'execution_target_bar_start', 'expires_at')
+OUT_FIELDS = ('decision_id', 'symbol', 'tenant_id', 'direction', 'binding_id', 'timestamp', 'metadata.tenant_id', 'metadata.decision_time', 'metadata.market_input_observed_at', 'metadata.market_input_bar_frequency', 'metadata.bar_availability_ts', 'metadata.market_input_event_time', 'metadata.market_input_bar', 'metadata.market_data.close', 'metadata.market_data.event_time')
+PAPER_KEYS = ("source_worker", "environment", "metadata.is_real_order", "metadata.is_real_capital")
+NATIVE_FIELDS = {
+    "decision": PAPER_KEYS + ("decision_id", "symbol", "tenant_id", "timestamp", "direction", "binding_id",
+                 "metadata.decision_time", "metadata.market_input_observed_at",
+                 "metadata.market_input_bar_frequency", "metadata.bar_availability_ts",
+                 "metadata.market_input_event_time", "metadata.market_input_bar",
+                 "metadata.market_data.close", "metadata.market_data.event_time"),
+    "pending": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan", "decision_out")
+               + tuple("decision_out." + k for k in PAPER_KEYS) + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
+    "settlement": ("decision_id", "symbol", "binding_id", "direction", "status", "settlement_mode", "plan",
+                   "decision_out", "fill.price", "fill.bar_start", "fill.price_observed_at",
+                   "fill.settlement_mode") + tuple("decision_out." + k for k in PAPER_KEYS)
+                  + tuple("plan." + k for k in PLAN_FIELDS) + tuple("decision_out." + k for k in OUT_FIELDS),
+    "grade": ("decision_id", "status", "graded_at", "entry_open", "exit_close", "gross_return", "signed_return",
+              "horizon_bar_start", "truncated", "price_observed_at", "settlement_mode", "bar_frequency", "horizon_bars"),
+}
+
+
+def dig(record, dotted):
+    for part in dotted.split("."):
+        record = record.get(part) if isinstance(record, dict) else None
+    return record
+
+
+def number(value):
+    need(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value), "grade_value_invalid")
+    return float(value)
+
+
+def check_chain(chain, store, now):
+    names = ("decision", "pending", "settlement", "grade")
+    docs, absent = {}, []
+    for name in names:
+        try:
+            docs[name] = read_json(chain / (name + ".json"), f"{chain.name}/{name}.json", native_truncated=name == "grade")
+        except Unproven as exc:
+            if exc.code != "missing_original":
+                raise
+            absent.append(exc.missing)
+    if absent:
+        raise Unproven("missing_original", absent)
+    decision, pending, settled, graded = (docs[n] for n in names)
+    gaps = [f"{chain.name}/{n}.json:{k}" for n, keys in NATIVE_FIELDS.items() for k in keys
+            if dig(docs[n], k) in (None, "", {})]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    tenant, persona = person(decision, f"{chain.name}/decision.json")
+    graded_at = ts(graded.get("graded_at"))
+    did, symbol = text(decision.get("decision_id"), "missing_decision_id"), text(decision.get("symbol"), "missing_symbol")
+    code = native(symbol)
+    for record in (pending, settled, graded):
+        need(record.get("decision_id") == did, "decision_id_mismatch")
+        need(native(record.get("symbol", symbol) if record is graded else record["symbol"]) == code, "symbol_mismatch")
+    not_replay(decision, pending, settled, graded)
+    for rec in (decision, pending["decision_out"], settled["decision_out"]):
+        need(isinstance(rec, dict), "decision_out_invalid")
+        # paper_signal_producer stamps exactly these on every decision it emits (paper, never real order/capital)
+        need(rec["source_worker"] == PAPER_PRODUCER and rec["environment"] == "paper"
+             and rec["metadata"].get("is_real_order") is False and rec["metadata"].get("is_real_capital") is False,
+             "not_paper_signal_producer_record")
+    need(isinstance(settled.get("fill"), dict), "missing_fill")
+    not_replay(settled["fill"])
+    plan = pending.get("plan")
+    need(isinstance(plan, dict), "missing_plan")
+    if "fill" not in pending:  # pending_record writes fill=null explicitly: an absent key is a missing field
+        raise Unproven("missing_native_fields", [f"{chain.name}/pending.json:fill"])
+    need(pending.get("status") == STATUS_PENDING and "fill" in pending and pending["fill"] is None,
+         "pending_original_not_pending")
+    freq = plan.get("bar_frequency")
+    need(freq in INTRADAY_FREQUENCIES, "not_intraday_frequency")
+    frequency_minutes(freq)
+    lineage_gaps(chain, decision, pending, settled)
+    check_origin(chain, decision, pending, settled, plan, tenant, persona, did)
+    embedded = decision.get("intraday_settlement")  # producer's own copy; never a substitute for pending.json
+    if embedded is not None:
+        need(isinstance(embedded, dict), "embedded_pending_invalid")
+        no_replay_marks(embedded)
+        if "fill" not in embedded:
+            raise Unproven("missing_native_fields", [f"{chain.name}/decision.json:intraday_settlement.fill"])
+        need(embedded.get("decision_id") == did and native(embedded.get("symbol")) == code, "embedded_pending_identity")
+        need(str(embedded.get("direction")).upper() == str(pending["direction"]).upper(), "embedded_pending_direction")
+        need(embedded.get("status") == STATUS_PENDING and embedded.get("settlement_mode") == SETTLEMENT_MODE
+             and "fill" in embedded and embedded["fill"] is None, "embedded_pending_state")
+        need(embedded.get("plan") == plan, "embedded_pending_plan")
+    for record in (pending, settled, graded, settled["fill"]):
+        same_identity(record, tenant, ids("persona_id", decision), ids("persona_capital_binding_id", decision),
+                      pending["binding_id"])
+    need(settled["fill"].get("decision_id") in (None, did), "decision_id_mismatch")
+    need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
+    check_release_binding(settled, pending["binding_id"], tenant, decision, chain, plan, graded_at)
+    need(graded.get("bar_frequency") == freq and graded.get("horizon_bars") == plan.get("horizon_bars"), "grade_plan_conflict")
+    need(type(plan.get("horizon_bars")) is int and plan["horizon_bars"] >= 1, "horizon_invalid")
+    d_day, t_day = plan["decision_day"], plan["target_day"]
+    need(date.fromisoformat(t_day) == next_trading_day(date.fromisoformat(d_day)), "target_not_next_trading_day")
+    target = date.fromisoformat(t_day)
+    need(ts(plan["bar_event_time"]).astimezone(TAIPEI_TZ).date().isoformat() == d_day, "plan_decision_day")
+    need(ts(plan["window_closes_at"]) == submission_cutoff(target), "plan_window_not_governed")
+    need(ts(plan["expires_at"]) == submission_cutoff(next_trading_day(target)), "plan_expiry_not_governed")
+    decided, available = ts(plan["decision_time"]), ts(plan["bar_availability_ts"])
+    need(ts(decision.get("timestamp")) == decided, "decision_time_mismatch")
+    need(not in_regular_session(decided), "decision_inside_session")
+    need(available <= decided < submission_cutoff(date.fromisoformat(t_day)), "decision_window")
+    need(ts(plan["execution_target_bar_start"]) == session_bounds(date.fromisoformat(t_day))[0], "target_bar_start")
+    # D data: the decided bucket's own recorded availability, never earlier than its row stamps.
+    d_bars = session_bars(day_rows(store, symbol, d_day, now), freq, code, d_day)
+    end = ts(plan["bar_event_time"])
+    d_bar = [b for b in d_bars if ts(b["bar_end"]) == end and b.get("partial") is not True]
+    need(len(d_bar) == 1 and ts(d_bar[0]["bar_availability_ts"]) == available, "decision_bar_availability_mismatch")
+    # The producer's own decision price and bar identity (market_input_bar, market_data) must be that D bucket.
+    for rec in (decision, pending["decision_out"]):
+        meta, data = meta_of(rec), meta_of(rec).get("market_data")
+        need(isinstance(data, dict), "decision_market_data_invalid")
+        need(ts(meta["market_input_bar"]) == end and ts(data["event_time"]) == end
+             and ts(meta["market_input_event_time"]) == end, "decision_bar_identity_mismatch")
+        need(number(data["close"]) == number(d_bar[0]["close"]), "decision_price_not_d_bucket_close")
+    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day, symbol, decided, available)
+    # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
+    t_rows = day_rows(store, symbol, t_day, now)
+    t_bars = session_bars(t_rows, freq, code, t_day)
+    first = native_bar(t_bars, session_bounds(date.fromisoformat(t_day))[0])
+    need(settled.get("status") == STATUS_SETTLED and settled.get("settlement_mode") == SETTLEMENT_MODE, "not_delayed_simulated")
+    fill = settled.get("fill")
+    need(isinstance(fill, dict) and fill.get("settlement_mode") == SETTLEMENT_MODE, "missing_fill")
+    need(fill.get("is_live_fill_evidence") is False and fill.get("execution_latency_claim") is None, "fill_claims_live")
+    observed = ts(fill.get("price_observed_at"))
+    t_close = session_bounds(date.fromisoformat(t_day))[1]
+    need(observed == ts(first["bar_availability_ts"]) and observed > t_close, "fill_before_target_reconciled")
+    need(observed >= max(ts(r["reconciled_at"]) for r in t_rows), "fill_before_reconciled_at")
+    need(observed <= ts(plan["expires_at"]), "fill_after_expiry")
+    need(ts(fill.get("bar_start")) == ts(first["bar_start"]), "fill_bar_mismatch")
+    need(fill.get("price") == first.get("open"), "fill_price_not_observed_open")
+    need(settled.get("plan") == plan, "settlement_plan_mismatch")
+    # Step 6: grade only after the horizon bucket is available.
+    need(graded.get("status") == GRADE_DONE and graded.get("settlement_mode") == SETTLEMENT_MODE, "grade_not_done")
+    need(graded.get("price_observed_at") == fill["price_observed_at"], "grade_fill_mismatch")
+    width = frequency_minutes(freq)
+    per_session = bars_per_session(freq) + (1 if freq == "1m" else 0)
+    index = min(plan["horizon_bars"], per_session) - 1
+    want = session_bounds(date.fromisoformat(t_day))[0] + timedelta(minutes=index * width)
+    horizon = native_bar(t_bars, want)
+    need(ts(graded.get("horizon_bar_start")) == want, "grade_horizon_bar_mismatch")
+    need(graded.get("entry_open") == fill["price"] and graded.get("exit_close") == horizon.get("close"), "grade_not_from_observed_bars")
+    need(graded_at >= ts(horizon["bar_availability_ts"]) and graded_at >= observed, "graded_before_horizon_available")
+    # Native grade() output must be self-consistent; a closing-session cut is its own ``truncated`` flag.
+    gross = number(graded["exit_close"]) / number(graded["entry_open"]) - 1.0
+    sign = -1.0 if str(settled.get("direction")).upper() == "SHORT" else 1.0
+    need(math.isclose(number(graded["gross_return"]), gross, rel_tol=1e-9, abs_tol=1e-12)
+         and math.isclose(number(graded["signed_return"]), sign * gross, rel_tol=1e-9, abs_tol=1e-12), "grade_return_mismatch")
+    need(graded["truncated"] is (plan["horizon_bars"] > per_session or horizon.get("half_bucket") is True), "grade_truncated_mismatch")
+    need(graded_at <= now, "future_time")
+    return {"decision_id": did, "tenant_id": tenant, "persona": persona, "binding_id": pending["binding_id"],
+            "persona_id": ids("persona_id", decision), "persona_capital_binding_id": ids("persona_capital_binding_id", decision),
+            "symbol": symbol, "decision_day": d_day, "target_day": t_day, "fill_price": fill["price"],
+            "price_observed_at": fill["price_observed_at"], "graded_at": graded["graded_at"]}
+
+
+def check_live(root, identities=(), now=None):
+    """Native ``SignalDecisionUnavailable`` (code/detail only) plus a traceable in-session observation.
+
+    The exception itself carries no time or identity, so the receipt must name the original
+    it was read from and bind the observation to a passed chain's tenant, binding and symbol.
+    """
+    live = read_json(root / "live_intraday.json", "live_intraday.json")
+    obs = live.get("observation")
+    gaps = [f"live_intraday.json:{k}" for k in ("code", "detail") if live.get(k) in (None, "")]
+    gaps += [f"live_intraday.json:observation.{k}" for k in
+             ("source_ref", "observed_at", "decision_time", "tenant_id", "binding_id", "symbol")
+             if not isinstance(obs, dict) or obs.get(k) in (None, "")]
+    if gaps:
+        raise Unproven("missing_native_fields", gaps)
+    need(live["code"] == NO_LIVE and not live.get("fill") and live.get("status", "unavailable") == "unavailable",
+         "live_intraday_not_unavailable")
+    text(live["detail"], "live_detail_invalid")
+    for node in replay_nodes(live):  # an unavailable feed can carry no fill/price/settlement evidence anywhere
+        need(node.get("status", "unavailable") == "unavailable", "live_intraday_not_unavailable")
+        for key, value in node.items():
+            need(not (any(t in str(key).lower() for t in ("fill", "price", "settle", "execut"))
+                      and value not in (None, "", {}, [], False)), "live_intraday_not_unavailable")
+    not_replay(live, obs)
+    seen, decided = ts(obs["observed_at"]), ts(obs["decision_time"])
+    need(in_regular_session(seen) and in_regular_session(decided), "live_probe_outside_session")
+    need(now is None or decided <= now, "future_time")
+    need(seen <= decided and seen.astimezone(TAIPEI_TZ).date() == decided.astimezone(TAIPEI_TZ).date(), "live_observation_conflict")
+    # the envelope, its metadata, the observation and its metadata: any identity they carry must be one value
+    layers = (live, meta_of(live), obs, meta_of(obs))
+    for k in ("tenant_id", "binding_id", "symbol", "persona_id", "persona_capital_binding_id"):
+        found = {native(r[k]) if k == "symbol" else r[k] for r in layers if r.get(k) is not None}
+        need(len(found) <= 1, "identity_conflict")
+    for k in ("tenant_id", "binding_id"):
+        need(ids(k, live, obs) == obs[k], "identity_conflict")
+    need(native(ids("symbol", live, obs)) == native(obs["symbol"]), "identity_conflict")
+    key = (obs["tenant_id"], obs["binding_id"], native(obs["symbol"]))
+    carried = {k: ids(k, live, obs) for k in ("persona_id", "persona_capital_binding_id")}
+    if not any(ident[:3] == key and all(v is None or v == dict(ident[3])[k] for k, v in carried.items())
+               for ident in identities):
+        raise Unproven("live_observation_not_traceable", "live_intraday.json:observation.<passed chain identity>")
+    return {"code": NO_LIVE, "source_ref": text(obs["source_ref"], "live_source_invalid")}
+
+
+# ------------------------------------------------------------------ report
+def conflicting_chains(chains):
+    """Chains whose immutable originals disagree about one decision_id; unrelated decisions stay independent."""
+    groups, prints = {}, {}
+    for chain in chains:
+        raw, found = {}, set()
+        for name in ("decision", "pending", "settlement", "grade"):
+            try:
+                raw[name] = (chain / (name + ".json")).read_bytes()
+                value = json.loads(raw[name])
+            except (OSError, ValueError):
+                raw[name] = raw.get(name)
+                continue
+            if isinstance(value, dict) and isinstance(value.get("decision_id"), str):
+                found.add(value["decision_id"])
+        prints[chain] = raw
+        for did in found:
+            groups.setdefault(did, []).append(chain)
+    bad = set()
+    for members in groups.values():
+        if len(members) > 1 and len({tuple(sorted(prints[c].items())) for c in members}) > 1:
+            bad.update(members)
+    return bad
+
+
+def section(report, name, fn, *args):
+    try:
+        report["checks"][name] = {"status": "passed", **fn(*args)}
+    except Unproven as exc:
+        report["checks"][name] = {"status": "unproven", "reason": exc.code}
+        report["missing"].extend(as_list(exc.missing))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, IntradayStoreError) as exc:
+        report["checks"][name] = {"status": "failed", "reason": type(exc).__name__}
+
+
+def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_host=None,
+             expected_store_path=None, now=None):
+    root = Path(root)
+    now = now or datetime.now(TAIPEI_TZ)
+    report = {"checks": {}, "missing": []}
+    section(report, "identity", check_identity, root, expected_backend, expected_frontend)
+    section(report, "mount", check_mount, root, expected_host, expected_store_path, now)
+    store_root = root / "store"
+    if not store_root.is_dir():
+        report["checks"]["sessions"] = {"status": "unproven", "reason": "missing_original"}
+        report["missing"].append("store/")
+    else:
+        sessions = check_sessions(store_root, now)
+        enough = (sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
+                  and not sessions["missing_originals"]
+                  and not any(b.get("quarantine") for b in sessions["rejected_symbol_days"]))
+        reason = (None if enough else
+                  "fewer_than_20_distinct_sessions" if sessions["session_count"] < MIN_SESSIONS else
+                  "original_missing" if sessions["missing_originals"] else
+                  "quarantine_record_rejected" if any(b.get("quarantine") for b in sessions["rejected_symbol_days"]) else
+                  "no_quarantine_with_reason")
+        report["checks"]["sessions"] = {"status": "passed" if enough else "unproven", "reason": reason, **sessions}
+        report["missing"].extend(sessions["missing_originals"])
+        if not enough and not sessions["quarantined"]:
+            report["missing"].append("normalized/tw_price_1m_quarantine record")
+    chains = sorted(p for p in (root / "chains").glob("*") if p.is_dir()) if (root / "chains").is_dir() else []
+    if not chains:
+        report["checks"]["chain"] = {"status": "unproven", "reason": "missing_original"}
+        report["missing"].append("chains/<name>/")
+    elif store_root.is_dir():
+        conflicts = conflicting_chains(chains)
+        for chain in chains:
+            if chain in conflicts:
+                report["checks"]["chain:" + chain.name] = {"status": "unproven", "reason": "conflicting_decision_originals"}
+                report["missing"].append(f"chains/{chain.name}: one decision_id with differing originals")
+                continue
+            section(report, "chain:" + chain.name, check_chain, chain, IntradayStore(store_root), now)
+        report["checks"]["chain"] = {"status": "passed" if any(
+            report["checks"]["chain:" + c.name]["status"] == "passed" for c in chains) else "unproven",
+            "reason": None}
+    else:
+        report["checks"]["chain"] = {"status": "unproven", "reason": "store_missing"}
+    idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"]),
+               (("persona_id", c["persona_id"]), ("persona_capital_binding_id", c["persona_capital_binding_id"])))
+              for k, c in report["checks"].items()
+              if k.startswith("chain:") and c["status"] == "passed"}
+    section(report, "live_intraday", check_live, root, idents, now)
+    statuses = {c["status"] for k, c in report["checks"].items() if not k.startswith("chain:")}
+    report["verdict"] = "failed" if "failed" in statuses else ("passed" if statuses == {"passed"} else "unproven")
+    report["exit_code"] = 0 if report["verdict"] == "passed" else 1
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("receipts")
+    parser.add_argument("--backend-sha")
+    parser.add_argument("--frontend-sha")
+    parser.add_argument("--host", help="expected hosted dev hostname")
+    parser.add_argument("--store-path", help="expected INTRADAY_STORE_ROOT")
+    args = parser.parse_args(argv)
+    report = evaluate(args.receipts, expected_backend=args.backend_sha, expected_frontend=args.frontend_sha,
+                      expected_host=args.host, expected_store_path=args.store_path)
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+    return report["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

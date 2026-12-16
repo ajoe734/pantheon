@@ -964,6 +964,8 @@ jobs:
       - docs-only
     if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
+      - name: Record misc job start
+        run: echo "MISC_JOB_STARTED=$EPOCHSECONDS" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -982,46 +984,87 @@ jobs:
       - name: Run misc service tests (parallel per service)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
+        env:
+          SUITE_LIMIT_SECONDS: "810"
+          TEST_STACK_DUMP_SECONDS: "180"
         run: |
           set -euo pipefail
-          # Same 5 independent service suites, each in its own isolated pytest
-          # process with dedicated TMPDIR and data dirs (so persona and
-          # evolution never share /tmp/pantheon/evolution or /tmp/pantheon/incident).
-          # persona's rendered-compose test reads the profile-gated persona
-          # service from docker-compose.yml (profiles: core, root).
-          mkdir -p "$RUNNER_TEMP/misc-logs"
-          for s in persona execution registry evolution policy-learning; do
-            mkdir -p "$RUNNER_TEMP/misc-data/$s/tmp" "$RUNNER_TEMP/misc-data/$s/evo" "$RUNNER_TEMP/misc-data/$s/inc" "$RUNNER_TEMP/misc-data/$s/data"
+          # All four slots share one deadline. Leave 30s for SIGKILL, 5s to
+          # drain output and 55s to report, even after a slow dependency install.
+          deadline=$((EPOCHSECONDS + SUITE_LIMIT_SECONDS))
+          job_deadline=$((MISC_JOB_STARTED + 20*60 - 90))
+          if (( job_deadline < deadline )); then deadline=$job_deadline; fi
+          ulimit -c 0
+          logs="$RUNNER_TEMP/misc-logs"
+          mkdir -p "$logs"
+          suites=(persona execution registry evolution policy-learning)
+          for s in "${suites[@]}"; do
+            mkdir -p "$RUNNER_TEMP/misc-data/$s"/{tmp,evo,inc,data}
+            : >"$logs/$s.result"
           done
-          TMPDIR="$RUNNER_TEMP/misc-data/persona/tmp" \
+          suite() {
+            local name=$1 start=$EPOCHSECONDS
+            local remaining=$((deadline - start))
+            shift
+            if (( remaining <= 0 )); then
+              echo "Shared time budget exhausted before $name could start" >"$logs/$name.log"
+              echo "not-started 0 0" >"$logs/$name.result"
+              return
+            fi
+            echo "Starting services/$name (budget ${remaining}s)"
+            # GNU timeout owns the process group. If pytest exits on ABRT,
+            # also clean up children that ignored it and still hold the pipe.
+            # Keep the last 4 MiB including assertion summaries and stacks.
+            local code=0 status
+            {
+              TMPDIR="$RUNNER_TEMP/misc-data/$name/tmp" timeout -s ABRT -k 30 "$remaining" "$@" &
+              pid=$!
+              rc=0
+              wait "$pid" || rc=$?
+              kill -KILL -- "-$pid" 2>/dev/null || true
+              exit "$rc"
+            } 2>&1 | timeout -s KILL "$((remaining + 35))" tail -c 4194304 >"$logs/$name.log" || {
+              status=("${PIPESTATUS[@]}")
+              code=${status[0]}
+              if (( status[1] != 0 )); then code=log-failed; fi
+            }
+            if [[ $code == 0 && ! -s "$logs/$name.log" ]]; then code=no-output; fi
+            echo "$code $((EPOCHSECONDS - start)) $remaining" >"$logs/$name.result"
+            echo "Finished services/$name (exit $code)"
+          }
+          # Keep literal pytest invocations for ci_test_inventory.py. Persona
+          # needs the core profile for its rendered-compose test.
+          dump="faulthandler_timeout=$TEST_STACK_DUMP_SECONDS"
           EVOLUTION_DATA_DIR="$RUNNER_TEMP/misc-data/persona/evo" \
           INCIDENT_DATA_DIR="$RUNNER_TEMP/misc-data/persona/inc" \
-          COMPOSE_PROFILES=core python3 -m pytest -q -p no:cacheprovider services/persona >"$RUNNER_TEMP/misc-logs/persona.log" 2>&1 & p_persona=$!
-          TMPDIR="$RUNNER_TEMP/misc-data/execution/tmp" \
-            python3 -m pytest -q -p no:cacheprovider services/execution >"$RUNNER_TEMP/misc-logs/execution.log" 2>&1 & p_execution=$!
-          TMPDIR="$RUNNER_TEMP/misc-data/registry/tmp" \
+          COMPOSE_PROFILES=core \
+            suite persona python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/persona &
+          suite execution python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/execution &
           WANDB_LOCAL_STORE_DIR="$RUNNER_TEMP/misc-data/registry/data" \
-            python3 -m pytest -q -p no:cacheprovider services/registry >"$RUNNER_TEMP/misc-logs/registry.log" 2>&1 & p_registry=$!
+            suite registry python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/registry &
           (
-            set +e
-            s_rc=0
-            TMPDIR="$RUNNER_TEMP/misc-data/evolution/tmp" \
             EVOLUTION_DATA_DIR="$RUNNER_TEMP/misc-data/evolution/evo" \
             INCIDENT_DATA_DIR="$RUNNER_TEMP/misc-data/evolution/inc" \
-              python3 -m pytest -q -p no:cacheprovider services/evolution >"$RUNNER_TEMP/misc-logs/evolution.log" 2>&1 || s_rc=1
-            TMPDIR="$RUNNER_TEMP/misc-data/policy-learning/tmp" \
+              suite evolution python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/evolution
             POLICY_LEARNING_DATA_DIR="$RUNNER_TEMP/misc-data/policy-learning/data" \
-              python3 -m pytest -q -p no:cacheprovider services/policy-learning >"$RUNNER_TEMP/misc-logs/policy-learning.log" 2>&1 || s_rc=1
-            exit "$s_rc"
-          ) & p_ep=$!
+              suite policy-learning python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/policy-learning
+          ) &
+          wait
           rc=0
-          for pid in "$p_persona" "$p_execution" "$p_registry" "$p_ep"; do
-            wait "$pid" || rc=1
-          done
-          for suite in evolution execution registry policy-learning persona; do
-            echo "::group::services/$suite"
-            cat "$RUNNER_TEMP/misc-logs/$suite.log"
+          for name in "${suites[@]}"; do
+            if ! read -r code seconds budget <"$logs/$name.result" ||
+               [[ ! $seconds =~ ^[0-9]+$ || ! $budget =~ ^[0-9]+$ ]]; then
+              code=missing
+              seconds=unknown
+            fi
+            echo "::group::services/$name (exit $code, ${seconds}s)"
+            cat "$logs/$name.log" || rc=1
             echo "::endgroup::"
+            case "$code" in
+              0) ;;
+              124|137) rc=1; echo "::error title=Misc suite hung::$name ran past ${budget}s" ;;
+              *) rc=1; echo "::error title=Misc suite failed::$name exited $code after ${seconds}s" ;;
+            esac
           done
           exit "$rc"
 
