@@ -11633,14 +11633,14 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(task["status"], "blocked")
         self.assertEqual(task["waiting_for"], "Human/Ops")
 
-    def test_resume_integration_requires_local_human_ops(self) -> None:
+    def test_resume_integration_rejects_workers(self) -> None:
         task = self.state["tasks"][0]
         task["status"] = "blocked"
         task["waiting_for"] = "Human/Ops"
 
         with (
             mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
-            self.assertRaisesRegex(SystemExit, "Only local Human/Ops"),
+            self.assertRaisesRegex(SystemExit, "Only the local task manager"),
         ):
             ai_status.command_resume_integration(
                 self.state,
@@ -20865,7 +20865,7 @@ class ApprovedAssignmentRestorationTests(unittest.TestCase):
     def _build(self, *, hops=1, status="review_approved"):
         self.state = deepcopy(self._pristine_state)  # no leakage between subtests
         task = self.state["tasks"][0]
-        self._set_pr_delivery_binding(pr=8938, head_sha="a" * 40)
+        self._set_pr_delivery_binding(pr=714, head_sha="a" * 40)
         binding = {f: task[ai_status.DELIVERY_BINDING_KEY][f]
                    for f in ("pr", "head_sha", "head_branch", "base")}
         bridge = {**binding, "repository": "ajoe734/pantheon", "decision": "approve",
@@ -20919,7 +20919,7 @@ class ApprovedAssignmentRestorationTests(unittest.TestCase):
         contract = review_gate.contract_from_task_row(task)
         events = [json.loads(line) for line in ai_status.LOG_FILE.read_text().splitlines()]
         approval = review_gate.load_approval_record("REG-002", events=events)
-        pr = {"number": 8938, "headRefName": "task/REG-002", "headRefOid": "a" * 40,
+        pr = {"number": task["review_binding"]["pr"], "headRefName": "task/REG-002", "headRefOid": "a" * 40,
               "baseRefName": "dev", "isDraft": False, "state": "OPEN",
               "commits": [{"oid": "a" * 40, "committedDate": "2026-04-06T13:30:00Z"}]}
         return review_gate.evaluate_gate(
@@ -20929,6 +20929,41 @@ class ApprovedAssignmentRestorationTests(unittest.TestCase):
         return (self.journal.read_bytes(), ai_status.LOG_FILE.read_bytes())
 
     # -- tests --------------------------------------------------------
+    def test_manager_recovers_only_the_audited_assignment(self):
+        self._build(hops=2)
+        state = self._store()
+        row = state["tasks"][0]
+        before = deepcopy(row)
+        args = [row["id"], "Restore from review history"]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator", ai_status.LOCAL_HUMAN_OPS_ENV: ""}):
+            ai_status.command_resume_integration(state, args)
+            self.assertEqual((row["owner"], row["reviewer"]), self.PAIRS[0])
+            self.assertEqual(row["generation"], before["generation"] + 1)
+            for field in ("status", "review_binding", "delivery_binding", "github_review_bridge"):
+                self.assertEqual(row[field], before[field])
+            event = json.loads(ai_status.LOG_FILE.read_text().splitlines()[-1])
+            self.assertEqual(event["agent"], "Orchestrator")
+            self.assertNotIn("operator_mode", event)
+            self.assertIn("approved_assignment_restoration", event)
+            with self.assertRaises(SystemExit):
+                ai_status.command_resume_integration(state, args)
+
+    def test_manager_cannot_clear_holds_or_act_as_a_worker(self):
+        self._build()
+        state = self._store()
+        row = state["tasks"][0]
+        args = [row["id"], "retry"]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator", ai_status.LOCAL_HUMAN_OPS_ENV: ""}):
+            for patch in ({"manual_hold": True}, {"waiting_for": "Human/Ops"},
+                          {"status": "blocked"}, {"pending_review_decision": True}):
+                with self.subTest(patch=patch), mock.patch.dict(row, patch):
+                    before = deepcopy(state)
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_resume_integration(state, args)
+                    self.assertEqual(state, before)
+            with mock.patch.dict(os.environ, {"ORCH_RUN_ID": "worker"}), self.assertRaises(SystemExit):
+                ai_status.command_resume_integration(state, args)
+
     def test_restore_reproduces_mismatch_then_restores_original_pair_once(self) -> None:
         events = self._build()
         for _round in range(3):  # consecutive rounds keep failing before the restore
