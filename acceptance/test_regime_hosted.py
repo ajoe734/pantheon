@@ -31,7 +31,7 @@ def approved_receipt():
     }
     return {
         "registry_id": "registry-a", "artifact_state": "approved", "strategy_id": family,
-        "version": "1.6710.49767", "artifact_type": "model_artifact", "checksum": checksum,
+        "version": "1.73770.99844", "artifact_type": "model_artifact", "checksum": checksum,
         "approver": "regime-validation-gate", "approval_decision_id": f"regime-validation:{artifact}",
         "approved_at": "2026-12-01T10:00:00Z", "lineage": {"source_dataset_refs": [INPUT]},
         "evaluation_summary": {"model_version": version, "validation": validation},
@@ -222,3 +222,45 @@ def test_bad_json_is_redacted(tmp_path, capture, raw):
     (tmp_path / "models.json").write_text(raw, encoding="utf-8")
     report = probe.evaluate(tmp_path, tenant=TENANT, session=DAY)
     assert report["exit_code"] == 1 and "private-data" not in str(report)
+
+
+def test_cached_first_call_and_unserved_candidate(tmp_path, capture):
+    for call in capture["evaluations"]:
+        sets = call["response"]["sets"]
+        sets[0].update(computed=False, new_regime_ids=[])
+        sets.append({"model_status": "candidate", "model_set_version": "set-other"})
+    assert check(tmp_path, capture)["exit_code"] == 0
+
+
+def test_strategy_must_have_been_active(tmp_path, capture):
+    capture["strategies"][0]["record"]["state"] = "validated"
+    assert check(tmp_path, capture)["reasons"] == ["packets[0].dangling_or_inactive_ref"]
+
+
+def test_mutating_all_packet_copies_cannot_override_store(tmp_path, capture):
+    cycle = capture["packets"][1]["persona_cycle"]
+    for observed in (cycle["regime"], cycle["observe_bundle"]["regime"]):
+        observed["records"][SID]["confidence"] = 0.5
+    assert check(tmp_path, capture)["reasons"] == ["packets[1].packet_record_conflict"]
+
+
+def test_consultable_only_is_not_an_enrolled_trader(tmp_path, capture):
+    capture["roster"]["personas"][0]["lifecycle_state"] = "consultable"
+    assert check(tmp_path, capture)["reasons"] == ["packets.no_enrolled_reference"]
+
+
+def test_taipei_session_crosses_utc_midnight(tmp_path, capture):
+    ms = int(datetime.fromisoformat("2026-12-01T16:30:00+00:00").timestamp() * 1000)
+    capture["runs"][JOB]["entries"][0]["runAtMs"] = ms
+    capture["packets"][0]["producer"]["cron_run_at_ms"] = ms
+    assert check(tmp_path, capture)["exit_code"] == 0
+
+
+def test_model_version_tracks_registry_fingerprint(tmp_path, capture):
+    capture["models"][0]["version"] = "1.2.3"
+    assert check(tmp_path, capture)["reasons"] == ["models.model_version_invalid"]
+
+
+def test_governance_folds_must_cover_history(tmp_path, capture):
+    capture["models"][0]["evaluation_summary"]["validation"]["folds"][0]["test_sessions"] = 1
+    assert check(tmp_path, capture)["reasons"] == ["models.walk_forward_gap"]

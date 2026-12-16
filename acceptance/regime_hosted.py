@@ -34,9 +34,10 @@ from jsonschema import Draft7Validator, FormatChecker
 from acceptance.persona_day import is_probe_or_test_row
 from services.execution.lean_runtime.instrument_candidates import is_trading_day
 from services.persona import persona_cycle_controller as controller
-from services.registry.regime.evaluator import HORIZONS, MARKET, MODEL_AXES, MODEL_FAMILY, model_set_version
+from services.registry.regime.evaluator import HORIZONS, MARKET, MAX_STALE_DAYS, MODEL_AXES, MODEL_FAMILY, model_set_version
 from services.registry.regime.store import market_state_id
 from services.research.regime.features import RegimeConfig
+from services.research.regime.registration import APPROVER, _semver
 
 SERVICES = Path(__file__).resolve().parents[1] / "services"
 FILES = ("models", "market", "evaluations", "strategies", "roster", "runs", "packets")
@@ -102,6 +103,8 @@ def validation(entry, meta):
          and protocol["inference"] == "filtered_online_only"
          and protocol["window"] == "expanding", "training_history_invalid")
     config = RegimeConfig()
+    expected_cadence = config.volatility_return_window[meta["horizon"]] if meta["axis"] == "volatility" else 1
+    need(cadence == expected_cadence, "training_cadence_mismatch")
     limits = {"history": config.min_training_sessions, "refits": config.min_refits,
               "label_stability": config.min_label_stability,
               "expected_duration_sessions": config.min_expected_duration_sessions,
@@ -110,6 +113,13 @@ def validation(entry, meta):
     need(gates["history"]["value"] == rows * cadence
          and isinstance(report["folds"], list)
          and gates["refits"]["value"] == len(report["folds"]), "history_or_refits_mismatch")
+    end = None
+    for fold in report["folds"]:
+        start, length = fold["train_sessions"], fold["test_sessions"]
+        need(positive(start) and positive(length) and start >= config.min_training_sessions
+             and (end is None or start == end), "walk_forward_gap")
+        end = start + length
+    need(end == rows * cadence, "walk_forward_incomplete")
     for name, limit in limits.items():
         gate = gates[name]
         value, threshold = gate["value"], gate["threshold"]
@@ -137,12 +147,12 @@ def check_models(entries, session):
         method = meta["model_family"]
         library = meta["library"].split(" ", 1)[-1]
         need(entry["strategy_id"] == family and entry["artifact_type"] == "model_artifact"
-             and re.fullmatch(r"\d+\.\d+\.\d+", entry["version"])
+             and entry["version"] == _semver(checksum)
              and meta["regime_classifier"] is True and meta["model_artifact_id"] == artifact
-             and method in MODEL_FAMILY and text(library)
+             and method == ("markov_switching" if axis == "volatility" else "jumpmodels-cjm") and text(library)
              and meta["model_version"] == f"{method}@{library}/{artifact}", "model_version_invalid")
         need(entry["artifact_state"] == "approved" and meta["scope"] == "paper"
-             and entry["approver"] == "regime-validation-gate"
+             and entry["approver"] == APPROVER
              and entry["approval_decision_id"] == f"regime-validation:{artifact}", "paper_approval_missing")
         refs = meta["input_refs"]
         need(isinstance(refs, list) and refs and all(r.startswith("feature://") for r in refs)
@@ -189,7 +199,7 @@ def check_evaluations(receipts, tenant, market, state_id, records):
         need(isinstance(sets, list) and all(s["model_status"] in ("approved", "candidate") for s in sets),
              "evaluate_sets_invalid")
         approved = [s for s in sets if s["model_status"] == "approved"]
-        need(len(approved) == 1, "evaluate_approved_set_not_unique")
+        need(len(approved) == 1 and len(sets) <= 2, "evaluate_approved_set_not_unique")
         result = approved[0]
         need(result["model_set_version"] == market["model_set_version"]
              and result["market_state_id"] == state_id and positive(result["revision"])
@@ -200,6 +210,8 @@ def check_evaluations(receipts, tenant, market, state_id, records):
              and set(new) <= records.keys(), "evaluate_unknown_strategy")
         if index:
             need(result["computed"] is False and not new, "second_evaluate_not_readback")
+        elif result["computed"]:
+            need(set(new) == records.keys(), "first_evaluate_incomplete")
 
 
 def check_strategies(rows, tenant, market, state_id):
@@ -212,6 +224,8 @@ def check_strategies(rows, tenant, market, state_id):
         need(text(sid) and rid not in records and sid not in strategies
              and rid == f"regime:{MARKET}:{sid}:{session}:{version[4:12]}:r{revision}", "strategy_identity_invalid")
         need(row["owner_tenant"] == tenant and row["session"] == session and row["market"] == MARKET
+             and rec.get("owner_tenant", tenant) == rec.get("tenant_id", tenant) == tenant
+             and rec.get("session", session) == session and rec.get("model_status", "approved") == "approved"
              and row["model_status"] == "approved" and row["market_state_state"] == "current"
              and positive(row["revision"]) and row["revision"] == revision and row["model_set_version"] == version
              and rec["state"] in ("validated", "active") and rec["metadata"]["market_state_id"] == state_id
@@ -224,10 +238,17 @@ def check_strategies(rows, tenant, market, state_id):
              == [f"{MARKET}:{session}"], "strategy_session_mismatch")
         snapshot = rec["feature_snapshot"]
         axis, horizon = snapshot["profile"]["primary_axis"], snapshot["profile"]["horizon"]
-        need(f"{axis}/{horizon}" in market["models"], "strategy_ungoverned_model")
+        need(axis in MODEL_AXES and horizon in HORIZONS and f"{axis}/{horizon}" in market["models"],
+             "strategy_ungoverned_model")
         detail = market["axes"][axis][horizon]
         primary = snapshot["axes"][axis]
         ref = rec["model_ref"]
+        age = (date.fromisoformat(session) - date.fromisoformat(detail["as_of_session"])).days
+        need(0 <= age <= MAX_STALE_DAYS[horizon] and primary["as_of_session"] == detail["as_of_session"]
+             and rec["window_start"] == detail["window_start"] + "T00:00:00Z"
+             and {r["ref_id"] for r in rec["input_refs"] if r["ref_type"] == "dataset_version"}
+             == set(market["input_refs"]) and detail["input_refs"]
+             and set(detail["input_refs"]) <= set(market["input_refs"]), "strategy_inputs_mismatch")
         need(primary["available"] is True and detail["available"] is True
              and primary["horizon"] == horizon and primary["state"] == detail["state"]
              and primary["probabilities"] == detail["probabilities"]
@@ -259,11 +280,13 @@ def natural_runs(roster, runs, tenant, session):
         listing = runs[job]
         entries = listing["entries"]
         need(isinstance(entries, list) and listing["hasMore"] is False
+             and not listing.get("truncated") and not listing.get("has_more")
              and listing.get("offset", 0) == 0 and type(listing["total"]) is int
              and listing["total"] == len(entries), "incomplete_cron_listing")
         for run in entries:
             need(run.get("jobId", job) == job and positive(run["runAtMs"])
                  and run["status"] in ("ok", "error", "skipped")
+                 and (run.get("runId") is None or text(run["runId"]))
                  and not run.get("fabricated") and not run.get("replay"), "invalid_cron_run")
             if controller.session_for_run(run) != session:
                 continue
@@ -288,7 +311,7 @@ def check_packet(packet, expected, market, records):
          and packet["loop_type"] == "paper_strategy" and packet["environment"] == "paper"
          and cycle["phase"] == "terminal" and not cycle.get("pruned")
          and producer["channel"] == "openclaw_cron_dispatch" and producer["workflow_id"] == controller.WORKFLOW_ID
-         and producer["fabricated"] is False and not producer.get("replay")
+         and producer["fabricated"] is False and not producer.get("replay") and not producer.get("is_replay")
          and producer["cron_job_id"] == job and producer["cron_run_id"] == run.get("runId")
          and producer["cron_run_at_ms"] == run["runAtMs"] and producer["cron_run_status"] == run["status"]
          and f"cron-job://{job}" in packet["observe"]["source_refs"]
@@ -300,7 +323,7 @@ def check_packet(packet, expected, market, records):
     need(observed.get("regime_state_ref") == ref
          and bundle.get("regime", {}).get("regime_state_ref") == ref
          and cycle.get("regime_interpretation", {}).get("regime_state_ref", ref) == ref, "packet_refs_disagree")
-    if observed:
+    if observed or "regime" in bundle:
         need(observed["session"] == market["session"] and bundle["regime"] == controller.bound_observe(observed),
              "packet_observation_conflict")
         if observed.get("market_state") is not None:
