@@ -16,8 +16,9 @@ labelled queries exist or when the set looks templated.
 Per (model, logged mode) scores are diagnostics only. The comparison section
 scores a read-only replay of the same labelled batch (replay_rankings.py) and is
 complete only when all five modes ranked every batch query; otherwise it lists
-what is missing. A query is replayed only with the recorded access context given
-by --replay-contexts. Exit code 0 = complete comparison, 2 = unavailable or
+what is missing. A query is replayed only with the signed access context receipt
+persisted in retrieval_query_log.replay_context or explicitly supplied via
+--replay-contexts. Exit code 0 = complete comparison, 2 = unavailable or
 comparison_incomplete.
 Scoring is evidence only, never authority to switch a model.
 """
@@ -1897,8 +1898,8 @@ def replay_batch(
     labels: Mapping[str, set[str]],
     *,
     dsn: str,
-    contexts_path: Path | None,
-    evidence_store: Path | None,
+    contexts_path: Path | None = None,
+    evidence_store: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Replay the labelled batch read-only; return (rankings, refusals)."""
     from services.search.evaluation import replay_context, replay_rankings
@@ -1906,7 +1907,7 @@ def replay_batch(
     batch, mismatched = query_batch(rows, labels)
     for group in mismatched:  # no single label set to score against
         del batch[_query_identity(group[0])]
-    contexts: Mapping[str, Any] = {}
+    contexts: Mapping[str, Any] | None = None
     if contexts_path is not None:
         try:
             contexts = replay_context.parse_replay_contexts(contexts_path.read_text(encoding="utf-8"))
@@ -1915,7 +1916,7 @@ def replay_batch(
                 {str(r.get("query_log_id") or "") for group in batch.values() for r in group}
             )
             return [], [{"reason": exc.reason, "detail": exc.detail, "query_log_ids": refused_ids}]
-    key = os.getenv(replay_rankings.SIGNING_KEY_ENV, "").encode("utf-8") or None
+    key = replay_context.configured_signing_key()
     # Every recorded context is traced to its request before any document is opened.
     prepared, refusals = replay_rankings.prepare(batch, contexts, key)
     if refusals or not prepared:
@@ -1947,7 +1948,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--persona-memory-store", type=Path, default=None,
                         help="optional read-only persona memory JSON path")
     parser.add_argument("--replay-contexts", type=Path, default=None,
-                        help="JSON {query_log_id: recorded access context}; without it nothing is replayed")
+                        help="optional external JSON {query_log_id: recorded access context}; defaults to persisted retrieval_query_log.replay_context")
     parser.add_argument("--evidence-store", type=Path, default=None,
                         help="evidence JSONL behind the index (unused when SEARCH_EVIDENCE_BACKEND=postgres)")
     parser.add_argument("--report", type=Path)

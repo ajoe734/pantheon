@@ -4,13 +4,15 @@
 `retrieval_query_log`, using labels from `retrieval_query_labels` and owner
 receipts. It writes to no store and generates no query set. The five-mode
 comparison comes from `replay_rankings.py`, which re-ranks the same labelled
-batch read-only; without `--replay-contexts` nothing is replayed and no
+batch read-only using the signed `replay_context` receipts persisted in
+`retrieval_query_log` (or an explicit `--replay-contexts` JSON file); without
+signed receipts and `PANTHEON_REPLAY_CONTEXT_KEY`, nothing is replayed and no
 embedding model is loaded.
 
 ```bash
 python -m services.search.evaluation.run_retrieval_eval \
   --tenant <tenant> --persona <authorized-persona> [--persona ...] \
-  [--replay-contexts <contexts.json> [--evidence-store <evidence.jsonl>]] \
+  [--replay-contexts <contexts.json>] [--evidence-store <evidence.jsonl>] \
   --report <report.json>
 ```
 
@@ -78,10 +80,23 @@ and never calls the HTTP query path, so no query is logged.
 
 ### Replay contexts
 
-The query log does not keep a request's roles, scopes, entitlements,
-environment, purpose, filters or `keyword_terms`, and no receipt records them.
-`--replay-contexts` is a JSON object keyed by `query_log_id`; each value states
-all of them as recorded for that request:
+`retrieval_query_log` keeps a nullable `replay_context` JSONB column bounded to
+`MAX_REPLAY_CONTEXT_BYTES = 8192` bytes (enforced in both `replay_context.py`
+and `chk_retrieval_query_log_replay_context_bounded`). At serving time,
+`_record_served_query` passes the resolved `SearchAccessContext`, the normalized
+`SearchRequest`, and raw `body.query` into `PostgresRetrievalBackend.record_query`.
+When `PANTHEON_REPLAY_CONTEXT_KEY` is configured, `record_query` generates the
+row's `query_log_id`, calls `build_replay_context`, and inserts both the log row
+and signed `replay_context` in the same `INSERT` transaction while preserving
+`pantheon_retrieval`'s `SELECT, INSERT` privileges and RLS policies. When the
+key is unset (or on historical rows), `replay_context` stays `NULL` and normal
+search serving succeeds without writing receipts.
+
+By default (`--replay-contexts` omitted), `run_retrieval_eval.py` reads
+`row["replay_context"]` from the RLS-filtered `retrieval_query_log` rows; when
+`--replay-contexts` is supplied, it reads that external JSON object keyed by
+`query_log_id` instead (no fallback between the two). Each entry states all
+serving conditions:
 
 ```json
 {"query_log_id": "", "request_id": "", "tenant_id": "", "persona_id": "", "workspace_id": "",
@@ -92,7 +107,7 @@ all of them as recorded for that request:
 ```
 
 At serving time, with the resolved `SearchAccessContext`, the exact
-`SearchRequest` passed to the gateway, and the `query_log_id` returned by
+`SearchRequest` passed to the gateway, and the pre-generated `query_log_id` for
 `record_query`, the in-memory conversion is
 
 ```python
@@ -104,7 +119,8 @@ entry = build_replay_context(
 ```
 
 The caller supplies `query_log_id` (non-empty, unpadded string) and a nonempty
-byte key. The helper performs no I/O. Supply
+byte key. The helper performs no I/O and refuses entries exceeding 8192 bytes
+(`access_context_oversized`). Supply
 the exact text that will go to `record_query` because the log retains outer
 whitespace and `SearchRequest.query` strips it. Omitting `query_text` signs
 `request.query`. A different effective query, conflicting request and access
@@ -157,14 +173,12 @@ they were when the request was served.
 
 ### Known gaps for real data
 
-- The serving path does not yet call the converter or persist a receipt. The
-  next step for `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113` is to pass the
-  resolved request through `_record_served_query` and bind its signed entry
-  with the returned `query_log_id` inside the existing `PostgresRetrievalBackend.record_query`
-  transaction. Review the storage budget, retention, cleanup and manifest before
-  enabling any writer.
-  Never reconstruct contexts from historical rows. Evaluation still needs
-  actual request-time receipts and real hosted measurements.
+- Live hosted serving has not yet configured `PANTHEON_REPLAY_CONTEXT_KEY` or
+  measured real hosted `retrieval_query_log` row cadence, size, and retention;
+  until the parent task (`RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`) verifies
+  hosted storage capacity and key provisioning, live `replay_context` remains
+  `NULL` and historical rows without receipts are never reconstructed or
+  backfilled.
 - `keyword_fallback` cannot keep `keyword_terms`, so a query that has them makes
   that mode `mode_unavailable` (exit 2, no metrics) rather than ranking without them.
 - Although the raw streaming Postgres evidence repository may hold more than

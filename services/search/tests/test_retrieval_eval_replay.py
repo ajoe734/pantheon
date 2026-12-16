@@ -484,7 +484,6 @@ def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path):
     context = SearchAccessContext(
         tenant_id=pg_corpus.tenant, persona_id="owner", workspace_id="w1", access_scopes=("research",),
     )
-    entries = {}
     hit = SimpleNamespace(id="ko-long", metadata={}, evidence_item_id="evi-long")
     for i, query in enumerate(QUERIES):
         request = SearchRequest(
@@ -493,21 +492,15 @@ def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path):
         )
         query_log_id = pg_corpus.backend.record_query(
             context=context, request_id=request.request_id, query=query, retrieval_mode=request.retrieval_mode, hits=[hit],
-            latency_ms=3.0)
-        entry = build_replay_context(
-            request, context, query_log_id=query_log_id, signing_key=KEY, query_text=query
-        )
-        entries[query_log_id] = entry
+            latency_ms=3.0, request=request)
         pg_corpus.backend.record_label(
             tenant_id=pg_corpus.tenant, query_log_id=query_log_id, source_event_id="evi-long",
             labelled_by="reviewer", persona_id="owner")
     logged = pg_corpus.backend.list_query_log(context)
-    contexts = tmp_path / "contexts.json"
-    contexts.write_text(json.dumps(entries), encoding="utf-8")
     report_path = tmp_path / "report.json"
     assert runner.main([
         "--dsn", pg_corpus.dsn, "--tenant", pg_corpus.tenant, "--persona", "owner",
-        "--replay-contexts", str(contexts), "--evidence-store", str(pg_corpus.store),
+        "--evidence-store", str(pg_corpus.store),
         "--report", str(report_path)]) == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert [m["mode"] for m in report["comparison"]["metrics"]] == list(MODES)

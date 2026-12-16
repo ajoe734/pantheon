@@ -47,12 +47,37 @@ CREATE INDEX IF NOT EXISTS idx_search_retrieval_page_dedupe_key
       AND NULLIF(btrim(metadata ->> 'source_dedupe_key'), '') IS NOT NULL;
 
 """
+POST_REPLAY_CONTEXT_BLOCK = """
+
+-- Signed replay context receipt bound 1:1 to query_log_id in the same INSERT transaction.
+-- NULL on historical rows and when no replay signing key is configured; bounded to 8 KiB.
+ALTER TABLE retrieval_query_log ADD COLUMN IF NOT EXISTS replay_context JSONB;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'retrieval_query_log'::regclass
+          AND conname = 'chk_retrieval_query_log_replay_context_bounded'
+    ) THEN
+        ALTER TABLE retrieval_query_log
+            ADD CONSTRAINT chk_retrieval_query_log_replay_context_bounded
+            CHECK (
+                replay_context IS NULL
+                OR (
+                    jsonb_typeof(replay_context) = 'object'
+                    AND octet_length(replay_context::text) <= 8192
+                    AND replay_context ->> 'query_log_id' = query_log_id::text
+                )
+            );
+    END IF;
+END $$;"""
 
 
 def _pre_8778_schema() -> str:
     current = SCHEMA_FILE.read_text(encoding="utf-8")
     assert POST_8778_BLOCK in current, "schema file no longer contains the #8778 block verbatim"
-    return current.replace(POST_8778_BLOCK, "")
+    assert POST_REPLAY_CONTEXT_BLOCK in current, "schema file no longer contains the replay_context block verbatim"
+    return current.replace(POST_8778_BLOCK, "").replace(POST_REPLAY_CONTEXT_BLOCK, "")
 
 
 def test_pre_8778_fixture_is_the_real_historical_file():
@@ -129,7 +154,18 @@ def test_start_adds_superseded_by_to_a_pre_8778_table_and_refresh_writes_it(old_
     with psycopg.connect(old_db, autocommit=True) as conn:
         conn.execute("SET row_security = off")
         before = conn.execute("SELECT id, event_time, embedding IS NOT NULL FROM search_retrieval_index ORDER BY id").fetchall()
+        conn.execute(
+            "INSERT INTO retrieval_query_log "
+            "(query_log_id, tenant_id, persona_id, workspace_id, persona_private, request_id, query_text, "
+            "retrieval_mode, model_name, latency_ms) "
+            "VALUES ('00000000-0000-0000-0000-000000000099'::uuid, 'default', 'owner', 'w1', TRUE, "
+            "'pre-upgrade-req', '歷史查詢', 'hybrid', 'legacy-model', 2.5)"
+        )
+        qlog_before = conn.execute(
+            "SELECT query_log_id::text, request_id, query_text FROM retrieval_query_log ORDER BY query_log_id"
+        ).fetchall()
     assert len(before) == 3
+    assert len(qlog_before) == 1
 
     repo = JsonlEvidenceRepository(tmp_path / "evidence.jsonl")
     _populate_cmoney_repo(repo)
@@ -138,6 +174,21 @@ def test_start_adds_superseded_by_to_a_pre_8778_table_and_refresh_writes_it(old_
     assert any("search retrieval schema step completed: applied" in r.getMessage() for r in caplog.records)
 
     assert _schema_facts(old_db) == {"column": True, "index_valid": True}
+    with psycopg.connect(old_db, autocommit=True) as conn:
+        conn.execute("SET row_security = off")
+        replay_col = conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name='retrieval_query_log' "
+            "AND column_name='replay_context'"
+        ).fetchone()
+        replay_chk = conn.execute(
+            "SELECT 1 FROM pg_constraint WHERE conrelid = 'retrieval_query_log'::regclass "
+            "AND conname = 'chk_retrieval_query_log_replay_context_bounded'"
+        ).fetchone()
+        qlog_after = conn.execute(
+            "SELECT query_log_id::text, request_id, query_text, replay_context FROM retrieval_query_log ORDER BY query_log_id"
+        ).fetchall()
+    assert replay_col is not None and replay_chk is not None
+    assert qlog_after == [(*qlog_before[0], None)], "historical query log rows are preserved with NULL replay_context"
     assert client.get("/readyz").status_code == 200
     with psycopg.connect(old_db, autocommit=True) as conn:
         conn.execute("SET row_security = off")
@@ -161,20 +212,35 @@ def test_start_adds_superseded_by_to_a_pre_8778_table_and_refresh_writes_it(old_
 def test_second_start_on_a_current_schema_writes_nothing_and_takes_no_lock(old_db, tmp_path, caplog):
     backend = _backend(old_db)
     assert backend.setup_schema(skip_if_current=True) is True  # first start applies
+    with psycopg.connect(old_db, autocommit=True) as conn:
+        conn.execute("SET row_security = off")
+        conn.execute(
+            "INSERT INTO retrieval_query_log "
+            "(query_log_id, tenant_id, persona_id, workspace_id, persona_private, request_id, query_text, "
+            "retrieval_mode, model_name, latency_ms) "
+            "VALUES ('00000000-0000-0000-0000-000000000098'::uuid, 'default', 'owner', 'w1', TRUE, "
+            "'second-start-req', '歷史查詢', 'hybrid', 'legacy-model', 1.5)"
+        )
 
     def snapshot():
         with psycopg.connect(old_db, autocommit=True) as conn:
             conn.execute("SET row_security = off")
-            return conn.execute(
+            idx_rows = conn.execute(
                 "SELECT id, xmin::text, updated_at FROM search_retrieval_index ORDER BY id"
             ).fetchall()
+            qlog_rows = conn.execute(
+                "SELECT query_log_id::text, xmin::text, replay_context FROM retrieval_query_log ORDER BY query_log_id"
+            ).fetchall()
+            return idx_rows, qlog_rows
 
     rows_before = snapshot()
+    assert len(rows_before[1]) == 1
     # A writer keeps ROW EXCLUSIVE open for the whole second start: a start that took a conflicting
     # table lock (ALTER TABLE, CREATE INDEX, POLICY) would hit lock_timeout and report not ready.
     writer = psycopg.connect(old_db, autocommit=False)
     writer.execute("SET row_security = off")
     writer.execute("LOCK TABLE search_retrieval_index IN ROW EXCLUSIVE MODE")
+    writer.execute("LOCK TABLE retrieval_query_log IN ROW EXCLUSIVE MODE")
     with psycopg.connect(old_db, autocommit=True) as conn:
         conn.execute("ALTER DATABASE CURRENT_DATABASE SET lock_timeout = '5s'".replace("CURRENT_DATABASE", f'"{conn.info.dbname}"'))
     try:
