@@ -1,0 +1,89 @@
+{
+  "task_id": "DEV-FIX-449ECB9ED73EB315",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "work_package": "RC1 WP1.4",
+  "shared_problem": "ingest-receipt-retention-test-clock",
+  "origin": {
+    "original_task": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-9",
+    "reconnect_point": "After merge, sync the original branch from dev through its normal workflow and rerun Branch CI Test sweep (shard 0). The original task retains its candidate, delivery and external acceptance."
+  },
+  "base": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+  "test_file": "scripts/test_migrate_ingest_receipts.py",
+  "test_blob": "eb946438dd83b1e4335518c373544a3ea8e34d01",
+  "reproduction": {
+    "method": "On the base, run test_retention_runs_on_the_write_path_once_a_day in two isolated pytest processes with scheduler.datetime.now frozen at the indicated UTC instants. Log the real scan_journal drop_ids on the daily write.",
+    "cause": "The original fixture used NOW minus 0.1 days for ingest-000003. The automatic scans used the host date. scan_journal drops unpinned rows strictly older than the cutoff at second precision.",
+    "created_at": "2026-11-16T21:36:00Z",
+    "2026-12-16T21:36:00Z": {
+      "drop_ids": [
+        "ingest-000004"
+      ],
+      "pytest_exit": 0
+    },
+    "2026-12-16T21:36:01Z": {
+      "drop_ids": [
+        "ingest-000003",
+        "ingest-000004"
+      ],
+      "pytest_exit": 1,
+      "failure": "Line 196 expected ingest-000003 to be present, got None."
+    }
+  },
+  "coverage": {
+    "scan": "The real scan keeps both receipts at 30 days. One second later it drops only the unpinned receipt.",
+    "startup": "The store reads the same UTC NOW as _ts(). A later run for connector f prevents newest-run pinning from masking the fresh receipt assertion.",
+    "write": "A scheduler-local monotonic clock drives upsert_receipt. Expired rows survive at 86400 seconds and are removed at 86401. The fresh receipt and 40-day-old newest run survive.",
+    "scope": "Test code and evidence only. No changes to runtime, retention policy, schedule, CI selection, hosted resources or recurring writers."
+  },
+  "verification": {
+    "environment": "Python 3.12.3, pytest 9.2.0, provision_python_distribution.py with supervisor dependency interpreter and temporary venv",
+    "original_failure_instant_after_fix": "2026-12-16T21:36:01Z outer clock, 1 passed, exit 0. Daily scan dropped only ingest-000004 and ingest-000005.",
+    "clock_isolation": "pytest -q scripts/test_migrate_ingest_receipts.py -k test_retention_ with outer scheduler datetime set to Jan 1 UTC in 2020 (TZ=Asia/Taipei) and 2040 (TZ=America/Los_Angeles). Each ran 3 passed, 14 deselected, exit 0. Both scheduler clock bindings restored after each run.",
+    "python3 -m pytest -q -ra scripts/test_migrate_ingest_receipts.py": "17 passed, 0 skipped, exit 0",
+    "python3 -m pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py": "44 passed, 0 skipped, exit 0",
+    "python3 scripts/ci_test_inventory.py check": "exit 0",
+    "python3 scripts/check_test_wall_clock.py check": "exit 0",
+    "python3 -m py_compile scripts/test_migrate_ingest_receipts.py": "exit 0",
+    "git diff --check origin/dev...HEAD": "exit 0",
+    "official_sweep_shard_0": {
+      "command": "python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 600",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/49922907050/job/153867690256",
+      "tested_head": "35dcaafa80014ac127874472045536a069f241b4",
+      "conclusion": "success",
+      "wall_seconds": 842,
+      "batches": 108,
+      "files": {
+        "selected": 500,
+        "with_executed_tests": 491,
+        "all_skipped": 6,
+        "zero_collected": 3,
+        "failed": 0
+      },
+      "tests_from_per_file_summaries": {
+        "passed": 10825,
+        "skipped": 134,
+        "failed": 0
+      },
+      "migration_file": {
+        "passed": 17,
+        "skipped": 0
+      },
+      "artifact_evidence_file": {
+        "passed": 119,
+        "skipped": 0
+      }
+    },
+    "local_sweep_attempt": {
+      "result": "Timed out at the 1500 s foreground limit, exit 124. Partial results only. The official CI totals above exclude this attempt.",
+      "files_reported": 365,
+      "passed_tests_reported": 8179,
+      "skipped_tests_reported": 38,
+      "failed_tests_reported": 2,
+      "migration_file": "17 passed, 0 skipped"
+    }
+  },
+  "residual_findings": [
+    "scripts/test_fetch_dev_artifact_evidence.py:197, baseline-public and candidate-public. The worker umask 0077 turns mkdir(mode=0o755) into a private directory, so neither case raised. In an isolated process with umask 0022, python3 -m pytest -q scripts/test_fetch_dev_artifact_evidence.py passed all 119 tests (exit 0). The official job also passed all 119. This separate test fixture was left unchanged."
+  ]
+}
