@@ -21086,6 +21086,123 @@ class ApprovedAssignmentRestorationTests(unittest.TestCase):
                     self._run()
                 self.assertEqual(self._snapshot(), before)
 
+    RUN = "codex-20260406T135000Z-aaaaaaaa"
+    GENERATION = "worker-process-generation-sha256:" + "a" * 64
+
+    def _runtime_events(self, events, *, release=True, observed="worker_governance_lease_termination_deferred",
+                        revise=True):
+        """The original card's shape: an exited reviewer run observed after approval."""
+        started = {"type": "worker_started", "task_id": "REG-002", "agent": "Orchestrator",
+                   "ts": "2026-04-06T13:50:00Z", "worker_run_id": self.RUN,
+                   "process_generation": self.GENERATION}
+        seen = {"type": observed, "task_id": "REG-002", "agent": "Orchestrator",
+                "ts": "2026-04-06T14:00:05Z", "worker_run_id": self.RUN,
+                "process_generation": self.GENERATION, "task_status": "review_approved",
+                "reason_code": "authorized_transition_termination_pending_confirmation"}
+        done = {"type": "worker_completed", "task_id": "REG-002", "agent": "Orchestrator",
+                "ts": "2026-04-06T14:00:30Z", "worker_run_id": self.RUN}
+        extra = [seen] + ([done] if release else [])
+        if revise:
+            revision = {"type": "supervisor_plan_revised", "task_id": "REG-002",
+                        "agent": "Orchestrator", "ts": "2026-04-06T16:00:00Z",
+                        "message": "plan", "base": "b" * 64, "changes": {"next": ["old", "new"]}}
+            revision["event_id"] = "ai-status-event-" + ai_status._canonical_json_sha256(revision)
+            self.assertTrue(ai_status._self_consistent_event_id_matches(revision))
+            extra.append(revision)
+        combined = [events[0], started, events[1], *extra, *events[2:]]
+        self._write_events(combined)
+        return combined
+
+    def test_restore_ignores_settled_lease_observations_but_only_restores_once(self) -> None:
+        for observed in ("worker_governance_lease_termination_deferred",
+                         "worker_governance_lease_preserved"):
+            with self.subTest(observed=observed):
+                events = self._runtime_events(self._build(hops=2), observed=observed)
+                for _round in range(3):  # the gate keeps refusing while the pair is wrong
+                    self.assertEqual(self._gate(self._task()).reason, "approval_reviewer_mismatch")
+                original_log = ai_status.LOG_FILE.read_bytes()
+                before = self._store()
+                self.assertEqual(self._run(), 0)
+                task = self._task()
+                self.assertEqual((task["owner"], task["reviewer"], task["generation"]),
+                                 ("Codex", "Claude", 4))
+                for key in (ai_status.DELIVERY_BINDING_KEY, ai_status.APPROVAL_BINDING_KEY,
+                            ai_status.GITHUB_REVIEW_BRIDGE_KEY):
+                    self.assertEqual(task[key], before["tasks"][0][key])
+                log = ai_status.LOG_FILE.read_bytes()
+                self.assertTrue(log.startswith(original_log))
+                added = [json.loads(l) for l in log[len(original_log):].decode().splitlines()]
+                self.assertEqual([e["type"] for e in added], ["task_reassigned"])
+                self.assertEqual(added[0]["approved_assignment_restoration"]["hop_event_ids"],
+                                 [e["event_id"] for e in events if e["type"] == "task_reassigned"])
+                self.assertTrue(self._gate(task).allow_merge)
+                replay = self._snapshot()
+                with self.assertRaises(SystemExit):  # replay is refused and changes nothing
+                    self._run()
+                self.assertEqual(self._snapshot(), replay)
+
+    def test_restore_refuses_pending_termination_or_later_write_without_any_change(self) -> None:
+        def worker_still_leased(events):
+            self._write_runtime(workers={self.RUN: {"status": "running", "task_id": "REG-002"}})
+        def dispatch_still_queued(events):
+            self._write_runtime(queue={"events": {
+                "evt": {"status": "queued", "intent": {"task_id": "REG-002"}}}})
+        def progress_written(events):
+            events.append({"type": "progress", "task_id": "REG-002", "agent": "Codex"})
+        def approval_revoked(events):
+            events.append({"type": "reopen", "task_id": "REG-002", "agent": "Claude"})
+        def revision_changes_status(events):
+            revision = next(e for e in events if e["type"] == "supervisor_plan_revised")
+            revision["changes"]["status"] = ["blocked", "in_progress"]
+
+        for case, reason in (
+            (worker_still_leased, "active worker lease"),
+            (dispatch_still_queued, "queued or launching dispatch intent"),
+            (progress_written, "post-approval progress"),
+            (approval_revoked, "approval was revoked by reopen"),
+            (revision_changes_status, "post-approval supervisor_plan_revised"),
+        ):
+            with self.subTest(case=case.__name__):
+                # Settled audit history; the live runtime or later write decides.
+                events = self._runtime_events(self._build(hops=2))
+                case(events)
+                self._write_events(events)
+                before = self._snapshot()
+                for _round in range(3):  # consecutive rounds fail identically and change nothing
+                    with self.assertRaisesRegex((SystemExit, RuntimeError), reason):
+                        self._run()
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_restore_refuses_unsettled_or_unproven_lease_events_without_any_change(self) -> None:
+        def find(events, kind): return next(e for e in events if e["type"] == kind)
+        def unreleased(events): events[:] = [e for e in events if e["type"] != "worker_completed"]
+        def no_start(events): events[:] = [e for e in events if e["type"] != "worker_started"]
+        def other_generation(events):
+            find(events, "worker_governance_lease_termination_deferred")["process_generation"] = "x"
+        def forged_actor(events):
+            find(events, "worker_governance_lease_termination_deferred")["agent"] = "Claude2"
+        def started_late(events):
+            started = find(events, "worker_started")
+            events.remove(started)
+            events.append(dict(started, ts="2026-04-06T14:30:00Z"))
+        def revision_status(events):
+            find(events, "supervisor_plan_revised")["changes"]["status"] = ["blocked", "in_progress"]
+        def revision_digest(events): find(events, "supervisor_plan_revised")["message"] = "edited"
+        def worker_still_leased(events):
+            self._write_runtime(workers={self.RUN: {"status": "running", "task_id": "REG-002"}})
+
+        for case in (unreleased, no_start, other_generation, forged_actor, started_late,
+                     revision_status, revision_digest, worker_still_leased):
+            with self.subTest(case=case.__name__):
+                events = self._runtime_events(self._build(hops=2))
+                case(events)
+                self._write_events(events)
+                before = self._snapshot()
+                for _round in range(3):  # consecutive rounds fail identically and change nothing
+                    with self.assertRaises((SystemExit, RuntimeError)):
+                        self._run()
+                    self.assertEqual(self._snapshot(), before)
+
     def test_restore_scope_itself_refuses_a_pending_review_decision_intent(self) -> None:
         self._build()
         task = self._task()

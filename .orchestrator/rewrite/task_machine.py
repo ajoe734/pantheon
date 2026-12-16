@@ -429,6 +429,58 @@ _APPROVAL_FACTS = {
 }
 
 
+def _restoration_observation_gaps(
+    before: list[Mapping[str, object]], after: list[Mapping[str, object]]
+) -> list[str]:
+    """Name the post-approval observations whose own proof is missing.
+
+    A lease observation must name the exact process generation of a run started
+    before the approval and be followed by that run's release.  A plan revision
+    must be the supervisor's, rewrite only ``next`` and match its digest.  A
+    run started after the approval is a second writer.
+    """
+
+    def run_of(event: Mapping[str, object]) -> tuple[str, str]:
+        return (
+            str(event.get("worker_run_id") or "").strip(),
+            str(event.get("process_generation") or "").strip(),
+        )
+
+    started = dict(
+        run_of(e) for e in before
+        if e.get("type") == "worker_started" and e.get("agent") == "Orchestrator"
+    )
+    released: set[str] = set()
+    problems: list[str] = []
+    for event in reversed(after):
+        kind = str(event.get("type") or "")
+        trusted = event.get("agent") == "Orchestrator"
+        run, generation = run_of(event)
+        refused = f"post-approval {kind} event by {event.get('agent')!r}"
+        if kind == "worker_started":
+            problems.append(refused)
+        elif kind in {"worker_completed", "worker_superseded"}:
+            if trusted and run and generation in {"", started.get(run)}:
+                released.add(run)
+        elif kind in {"worker_governance_lease_termination_deferred", "worker_governance_lease_preserved"}:
+            if not (trusted and run and generation and generation == started.get(run)):
+                problems.append(refused)
+            elif run not in released:
+                problems.append(f"release of the worker lease observed for run {run}")
+        elif kind == "supervisor_plan_revised":
+            changes = event.get("changes")
+            payload = {key: value for key, value in event.items() if key != "event_id"}
+            if (
+                not trusted
+                or not isinstance(changes, Mapping)
+                or set(changes) != {"next"}
+                or ("event_id" in event
+                    and event["event_id"] != "ai-status-event-" + _canonical_json_sha256(payload))
+            ):
+                problems.append(refused)
+    return problems
+
+
 @dataclass(frozen=True)
 class ApprovedAssignmentRestoration:
     """Provable original binding of an approval plus the hops that left it."""
@@ -509,6 +561,7 @@ def plan_approved_assignment_restoration(
     after = rows[approval_index + 1 :]
 
     hops: list[ValidatedAssignmentActivityEvent] = []
+    problems.extend(_restoration_observation_gaps(before, after))
     for event in after:
         kind = str(event.get("type") or "")
         if kind != "task_reassigned":
