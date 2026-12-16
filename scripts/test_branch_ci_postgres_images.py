@@ -89,3 +89,9 @@ def test_required_service_suites_check_propagates_the_postgres_result(result: st
         check=False,
     )
     assert completed.returncode == exit_code
+
+
+def test_signal_fixture_uses_the_service_container_instead_of_pulling_again() -> None:
+    run = _step("service-suites-postgres", "Run postgres service tests (parallel per isolated database)")["run"]
+    trade_journey = run[run.index('TMPDIR="$RUNNER_TEMP/pg-tmp/trade_journey"'):]
+    assert "PROBE_TEST_POSTGRES_DSN=postgresql://postgres@127.0.0.1:5432/trade_journey_test " in trade_journey
