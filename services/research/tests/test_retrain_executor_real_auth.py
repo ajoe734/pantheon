@@ -626,7 +626,7 @@ def registered_retrain(world):
 
 
 @pytest.mark.parametrize("race", [False, True], ids=["initial-read", "after-409"])
-@pytest.mark.parametrize("fault", ["decision", "parent", "parameters", "producer", "tenant", "oos", None])
+@pytest.mark.parametrize("fault", ["decision", "parent", "parameters", "producer", "tenant", "oos", "version", "state", None])
 def test_retrain_readback_checks_each_binding(world, registered_retrain, monkeypatch, race, fault):
     """Replay the same Training receipt, changing one field at the Registry or backtest boundary."""
     from services.registry.strategy_artifact import strategy_artifact_checksum
@@ -666,6 +666,10 @@ def test_retrain_readback_checks_each_binding(world, registered_retrain, monkeyp
             entry["producer_run_id"] = "wrong-proof"
         elif fault == "tenant":
             entry["owner_tenant"] = "wrong-tenant"
+        elif fault == "version":
+            entry["version"] = "invalid"
+        elif fault == "state":
+            entry["artifact_state"] = "retired"
         elif fault == "oos":
             owned = research._owned_backtest_binding
             monkeypatch.setattr(research, "_owned_backtest_binding",
@@ -694,11 +698,8 @@ def test_retrain_readback_checks_each_binding(world, registered_retrain, monkeyp
         assert [w["registry_id"] for w in recorded["registry_writebacks"]] == admissions == [child_id]
 
 
-def test_pool_readback_binds_single_id_case_and_owner_proof(world, registered_retrain):
+def _pool_readback(world, run):
     """Controlled pool envelope. Real producer proof verification has separate owner readback tests."""
-    from services.research.alpha_replication.evolution_search import EvolutionSearchError, verify_retrain_candidate
-
-    run, _ = registered_retrain
     child_id = run["candidate_artifact_id"]
     entry = _registry_entry(world, child_id)[1]["entry"]
     child = entry["metadata"]["strategy_artifact"]
@@ -714,7 +715,15 @@ def test_pool_readback_binds_single_id_case_and_owner_proof(world, registered_re
                  replication_proof={"owner_verified_binding": binding})
     expected = dict(judged=child, registry_id=child_id, tenant_id=TENANT, verdict=verdict,
                     child_context=context, persona_id=PERSONA_BETTER, evaluation_digest="test-evaluation")
+    return entry, expected
+
+
+def test_pool_readback_binds_single_id_case_and_owner_proof(world, registered_retrain):
+    from services.research.alpha_replication.evolution_search import EvolutionSearchError, verify_retrain_candidate
+
+    entry, expected = _pool_readback(world, registered_retrain[0])
     verify_retrain_candidate(entry, **expected)
+    entry["artifact_state"] = "approved"
     for field in ("evaluation_digest", "producer_verified", "artifact_checksum", "backtest_run_id"):
         changed = copy.deepcopy(entry)
         del changed["replication_proof"]["owner_verified_binding"][field]
@@ -723,6 +732,56 @@ def test_pool_readback_binds_single_id_case_and_owner_proof(world, registered_re
     entry["metadata"]["case_file_digest"] = "other-case"
     with pytest.raises(EvolutionSearchError, match="candidate_pool_proof_mismatch"):
         verify_retrain_candidate(entry, **expected)
+
+
+@pytest.mark.parametrize("pool", [True, False], ids=["pool", "non-pool"])
+def test_approved_child_survives_restart_and_retry(world, registered_retrain, monkeypatch, tmp_path, pool):
+    from fastapi.testclient import TestClient
+
+    research = world.research
+    run = copy.deepcopy(registered_retrain[0])
+    child_id = run["candidate_artifact_id"]
+    params = run["parameters"]
+    monkeypatch.setattr(research, "store", research.build_research_orchestrator_store(tmp_path))
+    if pool:
+        entry, expected = _pool_readback(world, run)
+        params["pool_member"] = {"persona_id": PERSONA_BETTER, "artifact_ref": params["target_artifact_id"]}
+        run.update(evolution_child_context=expected["child_context"], out_of_sample_gate=expected["verdict"])
+
+        def owned(backtest_id, tenant_id):
+            assert (backtest_id, tenant_id) == (expected["verdict"]["backtest_run_id"], TENANT)
+            return dict(status="completed", decision_id=params["decision_id"], artifact_checksum=entry["checksum"],
+                        evaluation_digest=expected["evaluation_digest"])
+
+        monkeypatch.setattr(research, "_owned_backtest_binding", owned)
+    else:
+        entry = _registry_entry(world, child_id)[1]["entry"]
+    entry["artifact_state"] = "approved"
+    calls, admissions = [], []
+    call = research._retrain_call
+
+    def read(**kw):
+        calls.append((kw["service"], kw["method"]))
+        return {"entry": entry} if kw["url"].endswith("/" + child_id) else call(**kw)
+
+    monkeypatch.setattr(research, "_retrain_call", read)
+    monkeypatch.setattr(research, "_admit_evolution_child", lambda _, cid: admissions.append(cid))
+    before = len(world.oos_judged)
+    # PoolOwner advanced the child before the original run became terminal.
+    _as_left_by_a_restart(world, run, drop=("outcome", "outcome_reason"))
+    client = TestClient(research.app)
+    for run_id in (run["run_id"], "retry-approved"):
+        if run_id != run["run_id"]:
+            research.store.put_run(dict(run_id=run_id, parameters=params, status="queued", created_at=research.utc_now()))
+        research.resume_retrain_runs()
+        result = _wait(client, run_id)
+        _settle(world, run_id)
+        assert result["outcome"] == "candidate_created", result
+        assert result["candidate_artifact_id"] == child_id
+        assert [w["registry_id"] for w in result["registry_writebacks"]] == [child_id]
+    assert calls == [("registry", "GET")] * 4
+    assert admissions == [child_id, child_id]
+    assert len(world.oos_judged) == before
 
 
 def test_evaluation_started_after_the_fixture_date_has_passed_reaches_the_same_outcome(world):
