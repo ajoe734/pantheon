@@ -3345,3 +3345,235 @@ def test_round11_original_raw_add_shard_consistency_and_provider_empty_cli(root,
     assert r3c["checks"]["sessions"]["session_count"] == 19
     assert any(b["date"] == day and b["reason"] == "raw_source_without_bars"
                for b in r3c["checks"]["sessions"]["rejected_symbol_days"]), r3c["checks"]["sessions"]
+
+
+# ------------------------------------------------------------------ Review Round 12 CLI Regressions
+def test_round12_requarantine_prior_refetch_and_incoming_raw_consistency_cli(root, tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    day, sym = "2026-11-13", "2603"
+    base_off = official(sym, day)
+    raw_dir_rel = f"store/raw/tw_price_1m/{day}"
+    qrec_rel = f"store/normalized/tw_price_1m_quarantine/{day}/{sym}.json"
+    manifest_rel = f"store/normalized/tw_price_1m/{day}/manifest.json"
+
+    def _off_with_close(close_val, tag):
+        return OfficialRow(
+            base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low,
+            probe.Decimal(str(close_val)), base_off.volume, base_off.available_at,
+            {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-{tag}")},
+        )
+
+    def _rewrite_raw_fetched(raw_path, new_fetched):
+        with gzip.open(raw_path, "rt", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        lines[0]["_envelope"]["fetched_at"] = new_fetched
+        if isinstance(lines[0]["_envelope"].get("quota_meta"), dict):
+            lines[0]["_envelope"]["quota_meta"]["fetched_at"] = new_fetched
+        with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
+            fh.write("\n".join(_canonical(x) for x in lines) + "\n")
+
+    def _build_direct_first_time(case_dir, second_reason):
+        build(case_dir)
+        _drop_base_sessions(case_dir)
+        store = IntradayStore(case_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        t_init = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+        t_q = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+        rf_ts = f"{day}T09:30:00+00:00"
+        t_res = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+        init_rows = [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)]
+        store.clock = lambda: t_init
+        assert store.put_symbol_day(
+            sym, day, init_rows, raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=init_rows),
+        ).status == "written"
+        if second_reason == "no_official_row":
+            q_off = OfficialDaily([], [day])
+        else:
+            q_off = OfficialDaily([_off_with_close(104.0, "c-a"), _off_with_close(106.0, "c-b")], [day])
+        store.clock = lambda: t_q
+        q_res = reconcile_symbol_day(store, q_off, sym, day, CFG, clock=lambda: t_q)
+        assert q_res.outcome == second_reason
+        store.clock = lambda: t_res
+        res = readmit_after_refetch(
+            store, OfficialDaily([_off_with_close(104.0, "direct-pass")], [day]), sym, day,
+            [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+            CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=lambda: t_res,
+        )
+        assert res.outcome == "pass", res
+
+    def _build_requarantine(case_dir, *, with_orig_shard, second_reason):
+        build(case_dir)
+        _drop_base_sessions(case_dir)
+        store = IntradayStore(case_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        if with_orig_shard:
+            t_init = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+            init_rows = [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)]
+            store.clock = lambda: t_init
+            assert store.put_symbol_day(
+                sym, day, init_rows,
+                raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=init_rows),
+            ).status == "written"
+        _quarantine_via_backfill_conflict(
+            store, sym, day, fetched=f"{day}T08:15:00Z", q_ts=datetime.fromisoformat(f"{day}T08:20:00+00:00"),
+        )
+        rf1_ts = f"{day}T09:30:00+00:00"
+        t_res1 = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+        rows1 = [{**b, "fetched_at": rf1_ts} for b in bars(sym, day)]
+        rows1[-1]["close"] = 105.0
+        env1 = raw_kbar_envelope(sym, day, fetched=rf1_ts, rows=rows1)
+        store.clock = lambda: t_res1
+        res1 = readmit_after_refetch(
+            store, OfficialDaily([_off_with_close(105.0, "r12-off1")], [day]),
+            sym, day, rows1, CFG, raw_envelope=env1, clock=lambda: t_res1,
+        )
+        assert res1.outcome == "pass", res1
+
+        t_q2 = datetime.fromisoformat(f"{day}T10:15:00+00:00")
+        if second_reason == "no_official_row":
+            q2_off = OfficialDaily([], [day])
+        else:
+            q2_off = OfficialDaily([_off_with_close(105.0, "r12-c-a"), _off_with_close(107.0, "r12-c-b")], [day])
+        store.clock = lambda: t_q2
+        q2_res = reconcile_symbol_day(store, q2_off, sym, day, CFG, clock=lambda: t_q2)
+        assert q2_res.outcome == second_reason
+
+        rf2_ts = f"{day}T10:30:00+00:00"
+        t_res2 = datetime.fromisoformat(f"{day}T11:00:00+00:00")
+        rows2 = [{**b, "fetched_at": rf2_ts} for b in bars(sym, day)]
+        rows2[-1]["close"] = 108.0
+        env2 = raw_kbar_envelope(sym, day, fetched=rf2_ts, rows=rows2)
+        store.clock = lambda: t_res2
+        res2 = readmit_after_refetch(
+            store, OfficialDaily([_off_with_close(108.0, "r12-off2")], [day]),
+            sym, day, rows2, CFG, raw_envelope=env2, clock=lambda: t_res2,
+        )
+        assert res2.outcome == "pass", res2
+        first_refetch_path = f"raw/tw_price_1m/{day}/{sym}.raw.refetch-{env1['response_content_hash'][:16]}.jsonl.gz"
+        return first_refetch_path
+
+    # 1. Positive controls: first-time direct reconciliation quarantines pass.
+    for second_reason in ("no_official_row", "official_row_conflict"):
+        direct_dir = tmp_path / f"r12_direct_{second_reason}"
+        _build_direct_first_time(direct_dir, second_reason)
+        c_ok, r_ok = _run_cli(direct_dir)
+        assert c_ok == 0 and r_ok["verdict"] == "passed", (second_reason, r_ok)
+        assert r_ok["checks"]["sessions"]["session_count"] == 20
+        assert r_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # 2. Positive & negative CLI matrix across {with_orig_shard, shardless} x {no_official_row, official_row_conflict}.
+    for with_orig_shard in (True, False):
+        shard_tag = "with_shard" if with_orig_shard else "shardless"
+        for second_reason in ("no_official_row", "official_row_conflict"):
+            pos_dir = tmp_path / f"r12_pos_{shard_tag}_{second_reason}"
+            first_refetch_rel = _build_requarantine(
+                pos_dir, with_orig_shard=with_orig_shard, second_reason=second_reason,
+            )
+            c_ok, r_ok = _run_cli(pos_dir)
+            assert c_ok == 0 and r_ok["verdict"] == "passed", (shard_tag, second_reason, r_ok)
+            assert r_ok["checks"]["sessions"]["session_count"] == 20
+            assert r_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+            # Issue 1a: delete the first raw.refetch-*.jsonl.gz -> exit 1 / unproven / 19.
+            neg1a = tmp_path / f"r12_neg1a_del_refetch_{shard_tag}_{second_reason}"
+            shutil.copytree(pos_dir, neg1a)
+            (neg1a / "store" / first_refetch_rel).unlink()
+            c1a, r1a = _run_cli(neg1a)
+            assert c1a == 1 and r1a["verdict"] == "unproven", (shard_tag, second_reason, r1a)
+            assert r1a["checks"]["sessions"]["session_count"] == 19
+            assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                       for b in r1a["checks"]["sessions"]["rejected_symbol_days"]), r1a["checks"]["sessions"]
+
+            # Issue 1b: rewrite first raw.refetch fetched_at <= 08:15Z (08:05Z earlier and 08:15Z equal) -> exit 1 / 19.
+            for bad_ts, ts_tag in ((f"{day}T08:05:00Z", "before"), (f"{day}T08:15:00Z", "equal")):
+                neg1b = tmp_path / f"r12_neg1b_early_{ts_tag}_{shard_tag}_{second_reason}"
+                shutil.copytree(pos_dir, neg1b)
+                _rewrite_raw_fetched(neg1b / "store" / first_refetch_rel, bad_ts)
+                c1b, r1b = _run_cli(neg1b)
+                assert c1b == 1 and r1b["verdict"] == "unproven", (shard_tag, second_reason, ts_tag, r1b)
+                assert r1b["checks"]["sessions"]["session_count"] == 19
+                assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                           for b in r1b["checks"]["sessions"]["rejected_symbol_days"]), r1b["checks"]["sessions"]
+
+    # 3. Issue 2 negatives on with_shard official_row_conflict (and no_official_row):
+    for second_reason in ("official_row_conflict", "no_official_row"):
+        base_dir = tmp_path / f"r12_pos_with_shard_{second_reason}"
+        qrec_base = json.loads((base_dir / qrec_rel).read_text(encoding="utf-8"))
+        conflict_rel = qrec_base["incoming_raw_path"]
+        assert conflict_rel and "raw.conflict-" in conflict_rel
+
+        # 2a (exact Codex repro): delete raw.conflict, pop incoming_raw_path, clear qrec/manifest incoming_raw_refs,
+        # while leaving incoming_raw_response_hash present -> exit 1 / unproven / 19 (missing_native_raw_source).
+        neg2a = tmp_path / f"r12_neg2a_codex_repro_{second_reason}"
+        shutil.copytree(base_dir, neg2a)
+        (neg2a / "store" / conflict_rel).unlink()
+        q2a = json.loads((neg2a / qrec_rel).read_text(encoding="utf-8"))
+        q2a.pop("incoming_raw_path", None)
+        q2a["incoming_raw_refs"] = []
+        write(neg2a / qrec_rel, q2a)
+        m2a_store = IntradayStore(neg2a / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                  clock=lambda: datetime.fromisoformat(f"{day}T10:15:00+00:00"))
+        m2a = m2a_store.read_manifest(day)
+        m2a["symbols"][sym]["incoming_raw_refs"] = []
+        m2a_store._write_manifest(day, m2a)
+        c2a, r2a = _run_cli(neg2a)
+        assert c2a == 1 and r2a["verdict"] == "unproven", (second_reason, r2a)
+        assert r2a["checks"]["sessions"]["session_count"] == 19
+        assert any(b["date"] == day and b["reason"] == "missing_native_raw_source"
+                   for b in r2a["checks"]["sessions"]["rejected_symbol_days"]), r2a["checks"]["sessions"]
+
+        # 2b: keep incoming_raw_path & incoming_raw_response_hash, clear incoming_raw_refs & delete raw.conflict -> rejected.
+        neg2b = tmp_path / f"r12_neg2b_clear_refs_keep_path_{second_reason}"
+        shutil.copytree(base_dir, neg2b)
+        (neg2b / "store" / conflict_rel).unlink()
+        q2b = json.loads((neg2b / qrec_rel).read_text(encoding="utf-8"))
+        q2b["incoming_raw_refs"] = []
+        write(neg2b / qrec_rel, q2b)
+        m2b_store = IntradayStore(neg2b / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                  clock=lambda: datetime.fromisoformat(f"{day}T10:15:00+00:00"))
+        m2b = m2b_store.read_manifest(day)
+        m2b["symbols"][sym]["incoming_raw_refs"] = []
+        m2b_store._write_manifest(day, m2b)
+        c2b, r2b = _run_cli(neg2b)
+        assert c2b == 1 and r2b["verdict"] == "unproven", (second_reason, r2b)
+        assert r2b["checks"]["sessions"]["session_count"] == 19
+        assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                   for b in r2b["checks"]["sessions"]["rejected_symbol_days"]), r2b["checks"]["sessions"]
+
+        # 2c: keep incoming_raw_refs & raw.conflict, null incoming_raw_response_hash -> rejected.
+        neg2c = tmp_path / f"r12_neg2c_null_hash_{second_reason}"
+        shutil.copytree(base_dir, neg2c)
+        q2c = json.loads((neg2c / qrec_rel).read_text(encoding="utf-8"))
+        q2c["incoming_raw_response_hash"] = None
+        write(neg2c / qrec_rel, q2c)
+        m2c_store = IntradayStore(neg2c / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                  clock=lambda: datetime.fromisoformat(f"{day}T10:15:00+00:00"))
+        m2c = m2c_store.read_manifest(day)
+        m2c["symbols"][sym]["incoming_raw_response_hash"] = None
+        m2c_store._write_manifest(day, m2c)
+        c2c, r2c = _run_cli(neg2c)
+        assert c2c == 1 and r2c["verdict"] == "unproven", (second_reason, r2c)
+        assert r2c["checks"]["sessions"]["session_count"] == 19
+        assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                   for b in r2c["checks"]["sessions"]["rejected_symbol_days"]), r2c["checks"]["sessions"]
+
+        # 2d: strip all incoming_raw_path/hash/refs from qrec+manifest while leaving raw.conflict on disk -> rejected.
+        neg2d = tmp_path / f"r12_neg2d_orphan_conflict_raw_{second_reason}"
+        shutil.copytree(base_dir, neg2d)
+        q2d = json.loads((neg2d / qrec_rel).read_text(encoding="utf-8"))
+        q2d.pop("incoming_raw_path", None)
+        q2d["incoming_raw_response_hash"] = None
+        q2d["incoming_raw_refs"] = []
+        write(neg2d / qrec_rel, q2d)
+        m2d_store = IntradayStore(neg2d / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                  clock=lambda: datetime.fromisoformat(f"{day}T10:15:00+00:00"))
+        m2d = m2d_store.read_manifest(day)
+        m2d["symbols"][sym]["incoming_raw_response_hash"] = None
+        m2d["symbols"][sym]["incoming_raw_refs"] = []
+        m2d_store._write_manifest(day, m2d)
+        c2d, r2d = _run_cli(neg2d)
+        assert c2d == 1 and r2d["verdict"] == "unproven", (second_reason, r2d)
+        assert r2d["checks"]["sessions"]["session_count"] == 19
+        assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                   for b in r2d["checks"]["sessions"]["rejected_symbol_days"]), r2d["checks"]["sessions"]
+        assert any((neg2d / raw_dir_rel).glob(f"{sym}.raw.conflict-*.jsonl.gz"))

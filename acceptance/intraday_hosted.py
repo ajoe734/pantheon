@@ -637,14 +637,22 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     write_at = q_at if q_stored_at is None else q_stored_at
     orig_raw_hash = entry.get("raw_response_hash")
     need(qrec.get("original_raw_response_hash") == orig_raw_hash, "readmit_quarantine_binding_mismatch")
-    need(qrec.get("incoming_raw_response_hash") == entry.get("incoming_raw_response_hash"),
+    q_in_path = qrec.get("incoming_raw_path")
+    q_in_hash = qrec.get("incoming_raw_response_hash")
+    need(q_in_hash == entry.get("incoming_raw_response_hash"),
          "readmit_quarantine_binding_mismatch")
-    q_in_refs = qrec.get("incoming_raw_refs") if qrec.get("incoming_raw_refs") is not None else []
-    e_in_refs = entry.get("incoming_raw_refs") if entry.get("incoming_raw_refs") is not None else []
+    q_in_refs = qrec.get("incoming_raw_refs")
+    e_in_refs = entry.get("incoming_raw_refs")
     need(isinstance(q_in_refs, list) and isinstance(e_in_refs, list) and q_in_refs == e_in_refs,
          "readmit_quarantine_binding_mismatch")
-    if qrec.get("incoming_raw_path") is not None:
-        need({"path": qrec["incoming_raw_path"], "response_hash": qrec.get("incoming_raw_response_hash")} in q_in_refs,
+    if q_in_path is not None or q_in_hash is not None or q_in_refs:
+        if q_in_path is None:
+            raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+        need(isinstance(q_in_path, str) and bool(q_in_path.strip()) and q_in_path == q_in_path.strip(),
+             "readmit_quarantine_binding_mismatch")
+        need(isinstance(q_in_hash, str) and bool(q_in_hash.strip()) and q_in_hash == q_in_hash.strip(),
+             "readmit_quarantine_binding_mismatch")
+        need({"path": q_in_path, "response_hash": q_in_hash} in q_in_refs,
              "readmit_quarantine_binding_mismatch")
 
     def _verify_quarantine_raw(raw_path, rel, want_hash, upper_bound=q_at):
@@ -764,10 +772,12 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
              "readmit_quarantine_binding_mismatch")
     verified_incoming_raws = {}
     for idx, ref in enumerate(q_in_refs):
-        need(isinstance(ref, dict), "readmit_quarantine_binding_mismatch")
+        need(isinstance(ref, dict) and set(ref.keys()) == {"path", "response_hash"},
+             "readmit_quarantine_binding_mismatch")
         rel = text(ref.get("path"), "raw_source_identity")
         want_h = ref.get("response_hash")
-        need(isinstance(want_h, str) and bool(want_h.strip()), "raw_source_hash_mismatch")
+        need(isinstance(want_h, str) and bool(want_h.strip()) and want_h == want_h.strip(),
+             "raw_source_hash_mismatch")
         ref_path = store_root / rel
         need(
             ref_path.name in (f"{code}.raw.jsonl.gz", f"{code}.raw.conflict-{want_h[:16]}.jsonl.gz"),
@@ -777,6 +787,13 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         ref_upper = q_at if (idx == 0 or rel == raw_main_rel) else write_at
         verified_incoming_raws[rel] = _verify_quarantine_raw(ref_path, rel, want_h, upper_bound=ref_upper)
         verified_raw = True
+
+    if raw_dir.is_dir():
+        for conflict_raw in sorted(raw_dir.glob(f"{code}.raw.conflict-*.jsonl.gz")):
+            conflict_resolved = conflict_raw.resolve()
+            need(conflict_resolved.parent == raw_dir, "raw_source_identity")
+            conflict_rel = conflict_resolved.relative_to(store_root).as_posix()
+            need(conflict_rel in verified_incoming_raws, "readmit_quarantine_binding_mismatch")
 
     if not verified_raw:
         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
@@ -892,6 +909,10 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     }
 
     q_comp_by_sha = {}
+    conflict_fetched_max = (
+        max(got for _, _, got in verified_incoming_raws.values())
+        if verified_incoming_raws else None
+    )
     if reason in RECON_OUTCOMES:
         need(incoming_count == 0 and not incoming_rows, "readmit_quarantine_binding_mismatch")
         need(detail.get("outcome") == RECON_OUTCOMES[reason], "readmit_quarantine_binding_mismatch")
@@ -940,10 +961,12 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 matched_prior = [
                     (rows, got) for rows, sha, got in _prior_refetches()
                     if len(rows) == prev_count and sha == prev_sha
+                    and (conflict_fetched_max is None or got > conflict_fetched_max)
                 ]
                 need(bool(matched_prior), "readmit_quarantine_binding_mismatch")
                 evaluated_rows, evaluated_fetched_max = matched_prior[0]
             else:
+                need(conflict_fetched_max is None, "readmit_quarantine_binding_mismatch")
                 if not orig_raw_hash:
                     raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
                 if not expected_orig:
@@ -1002,13 +1025,16 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 if shard_bytes_sha is None:
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(checked_at >= shard_fetched_max, "readmit_quarantine_binding_mismatch")
+                if conflict_fetched_max is not None:
+                    need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
+                         "readmit_quarantine_binding_mismatch")
             else:
                 if not q_in_refs:
                     if orig_raw_hash is None:
                         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
                     raise Unproven("raw_source_without_bars")
                 need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
-                need(any(got <= checked_at for _, _, got in _prior_refetches()),
+                need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
                      "readmit_quarantine_binding_mismatch")
             need(detail_minute is None
                  and detail.get("reason") == "no_official_row_for_symbol_day"
@@ -1023,13 +1049,16 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 if shard_bytes_sha is None:
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(checked_at >= shard_fetched_max, "readmit_quarantine_binding_mismatch")
+                if conflict_fetched_max is not None:
+                    need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
+                         "readmit_quarantine_binding_mismatch")
             else:
                 if not q_in_refs:
                     if orig_raw_hash is None:
                         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
                     raise Unproven("raw_source_without_bars")
                 need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
-                need(any(got <= checked_at for _, _, got in _prior_refetches()),
+                need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
                      "readmit_quarantine_binding_mismatch")
             need(detail_minute is None
                  and detail.get("reason") == "conflicting_official_rows"

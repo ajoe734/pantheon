@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "base_commit": "b9b0cab5d1af529bf141aebaf5cc448a052f26a3",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -91,6 +91,10 @@
   "review_round_11_hardening": {
     "1_independent_original_raw_add_normalization_and_shard_consistency": "In check_quarantine_originals, tagged original raw/add envelopes ('main' vs 'add') and normalized all source_raws via FinMindTaiwanKBarAdapter().normalize_kbar_payload before checking manifest.shard/content_hash: main raw may hold 0 bars for legitimate provider_empty origins while any raw.add-*.jsonl.gz with 0 kept_bars fails closed with raw_source_without_bars. Whenever expected_orig is non-empty or manifest claims a shard, check_quarantine_originals now checks on-disk shard existence before manifest.shard/content_hash (failing closed with missing_original naming normalized/tw_price_1m/<day>/<sym>.jsonl.gz even when manifest shard/content_hash/row_count are nulled), enforces manifest/shard/raw consistency, rejects orphaned on-disk shards when expected_orig is empty, and branches downstream reconciliation_* / conflicting_content_for_existing_key checks on expected_orig while preserving legitimate provider_empty->conflict and provider_empty->raw.add->quarantine paths."
   },
+  "review_round_12_hardening": {
+    "1_requarantine_prior_refetch_after_conflict": "In check_quarantine_originals, compute conflict_fetched_max from verified incoming_raw_refs and require a prior raw.refetch-*.jsonl.gz with conflict_fetched_max < got <= checked_at on reconciliation_no_official_row and reconciliation_official_row_conflict re-quarantines (both with and without an original accepted shard, never substituting the original shard), and on reconciliation_fail readmitted_rows_sha256 re-quarantines (while rejecting reconciliation_fail without readmitted_rows_sha256 whenever conflict_fetched_max is set).",
+    "2_incoming_raw_path_hash_refs_and_conflict_files": "Enforce strict bidirectional consistency among qrec/manifest incoming_raw_refs (must be lists), incoming_raw_path, incoming_raw_response_hash, and on-disk {code}.raw.conflict-*.jsonl.gz files: non-empty incoming_raw_response_hash or incoming_raw_refs requires non-empty incoming_raw_path (raising missing_native_raw_source when incoming_raw_path is absent), requires exact {'path', 'response_hash'} entries in incoming_raw_refs, and rejects any unreferenced on-disk raw.conflict file with readmit_quarantine_binding_mismatch."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -99,26 +103,29 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 83,
+      "total_collected": 84,
       "batches": [
-        "Slice 0:28: 28 passed in 16.46s (exit 0)",
-        "Slice 28:52: 24 passed in 80.04s (exit 0)",
-        "Slice 52:68: 16 passed in 234.65s (exit 0)",
-        "Slice 68:83: 15 passed in 184.68s (exit 0)"
+        "Slice 0:28: 28 passed in 17.51s (exit 0)",
+        "Slice 28:52: 24 passed in 74.83s (exit 0)",
+        "Slice 52:68: 16 passed in 178.44s (exit 0)",
+        "Slice 68:84: 16 passed in 219.51s (exit 0)"
       ],
-      "summary": "83 passed / 83 collected (0 failed, 0 skipped)"
+      "summary": "84 passed / 84 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 86.94s (exit 0)",
-        "Slice 116:232: 116 passed in 115.03s (exit 0)",
-        "Slice 232:348: 116 passed in 99.86s (exit 0)"
+        "Slice 0:116: 116 passed in 69.14s (exit 0)",
+        "Slice 116:232: 116 passed in 85.05s (exit 0)",
+        "Slice 232:348: 116 passed in 63.25s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round12_direct_and_requarantine_chains": "exit 0, verdict=passed, sessions=20, rejected=[] for first-time direct no_official_row / official_row_conflict quarantines and complete {with_shard, shardless} x {no_official_row, official_row_conflict} backfill->readmit(09:30Z close=105)->reconcile_symbol_day(10:15Z)->readmit(10:30Z close=108) chains",
+      "negative_round12_missing_or_early_prior_refetch": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch across both {with_shard, shardless} x {no_official_row, official_row_conflict} when deleting first raw.refetch or rewriting fetched_at to 08:05Z (<08:15Z conflict) or 08:15Z (==conflict)",
+      "negative_round12_incoming_raw_path_hash_refs_tampering": "exit 1, verdict=unproven, sessions=19 on official_row_conflict and no_official_row with original shard when deleting raw.conflict + popping incoming_raw_path + clearing incoming_raw_refs while leaving incoming_raw_response_hash (-> missing_native_raw_source), clearing incoming_raw_refs + deleting raw.conflict while keeping path/hash, nulling incoming_raw_response_hash, or leaving orphan raw.conflict on disk (-> readmit_quarantine_binding_mismatch)",
       "positive_abs_and_rel": "exit 0, verdict=passed, sessions=22, readmitted=2, equal_to_abs=True",
       "positive_put_symbol_day_batch_and_existing_key_readmit": "exit 0, verdict=passed with matching incoming_raw_path + raw_envelope",
       "positive_official_revision_different_hash": "exit 0, verdict=passed on revised OfficialRow line_sha256",
