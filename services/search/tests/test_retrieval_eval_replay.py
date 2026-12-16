@@ -97,7 +97,9 @@ def _context(row, *, access_scopes=("research",), as_of=None, keyword_terms=()):
         query=row["query_text"], request_id=row["request_id"], retrieval_mode=row["retrieval_mode"],
         persona_id=context.persona_id, workspace_id=context.workspace_id, keyword_terms=keyword_terms,
     )
-    return build_replay_context(request, context, signing_key=KEY, query_text=row["query_text"])
+    return build_replay_context(
+        request, context, query_log_id=row["query_log_id"], signing_key=KEY, query_text=row["query_text"]
+    )
 
 
 class _Index:
@@ -164,6 +166,7 @@ def _by_mode(ranked):
     ({"persona_id": "other"}, "access_context_mismatch"),
     ({"workspace_id": "other"}, "access_context_mismatch"),
     ({"request_id": "other"}, "access_context_mismatch"),
+    ({"query_log_id": "other"}, "access_context_mismatch"),
     ({"role_refs": []}, "access_context_invalid"),
     ({"license_scopes": []}, "access_context_invalid"),
     ({"access_scopes": "research"}, "access_context_invalid"),
@@ -171,6 +174,7 @@ def _by_mode(ranked):
     ({"as_of": "yesterday"}, "access_context_invalid"),
     ({"tenant": "default"}, "access_context_invalid"),
     ("missing_field", "access_context_invalid"),
+    ("missing_query_log_id", "access_context_invalid"),
 ])
 def test_one_unusable_context_reads_no_document(broken, reason):
     rows = [_row(0), _row(1)]
@@ -179,6 +183,8 @@ def test_one_unusable_context_reads_no_document(broken, reason):
         del contexts["q1"]
     elif broken == "missing_field":
         del contexts["q1"]["entitlements"]
+    elif broken == "missing_query_log_id":
+        del contexts["q1"]["query_log_id"]
     else:
         contexts["q1"] = _sign(rows[1], {**contexts["q1"], **broken})
     # No backend and no repository: any read would fail this test.
@@ -215,13 +221,14 @@ def test_unsigned_edited_or_misbound_context_is_refused_before_any_read():
 
 
 def test_cli_checks_contexts_before_opening_the_evidence_file(tmp_path, monkeypatch, capsys):
-    rows = [_row(0)]
+    rows = [_row(i) for i in range(150)]
     store = tmp_path / "bad.jsonl"
     store.write_text("not json\n", encoding="utf-8")
     contexts = tmp_path / "contexts.json"
     contexts.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (
-        rows, {"q0": {"evi-long"}}, {"queries_scanned": 1, "queries_truncated": False, "duplicate_source_event_ids": []}))
+        rows, {r["query_log_id"]: {"evi-long"} for r in rows},
+        {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}))
     assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
                         "--replay-contexts", str(contexts), "--evidence-store", str(store)]) == 2
     report = json.loads(capsys.readouterr().out)
@@ -477,28 +484,23 @@ def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path):
     context = SearchAccessContext(
         tenant_id=pg_corpus.tenant, persona_id="owner", workspace_id="w1", access_scopes=("research",),
     )
-    entries = {}
     hit = SimpleNamespace(id="ko-long", metadata={}, evidence_item_id="evi-long")
     for i, query in enumerate(QUERIES):
         request = SearchRequest(
             request_id=f"r-{i}", query=query, retrieval_mode="hybrid",
             persona_id=context.persona_id, workspace_id=context.workspace_id,
         )
-        entry = build_replay_context(request, context, signing_key=KEY, query_text=query)
         query_log_id = pg_corpus.backend.record_query(
             context=context, request_id=request.request_id, query=query, retrieval_mode=request.retrieval_mode, hits=[hit],
-            latency_ms=3.0)
-        entries[query_log_id] = entry
+            latency_ms=3.0, request=request)
         pg_corpus.backend.record_label(
             tenant_id=pg_corpus.tenant, query_log_id=query_log_id, source_event_id="evi-long",
             labelled_by="reviewer", persona_id="owner")
     logged = pg_corpus.backend.list_query_log(context)
-    contexts = tmp_path / "contexts.json"
-    contexts.write_text(json.dumps(entries), encoding="utf-8")
     report_path = tmp_path / "report.json"
     assert runner.main([
         "--dsn", pg_corpus.dsn, "--tenant", pg_corpus.tenant, "--persona", "owner",
-        "--replay-contexts", str(contexts), "--evidence-store", str(pg_corpus.store),
+        "--evidence-store", str(pg_corpus.store),
         "--report", str(report_path)]) == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert [m["mode"] for m in report["comparison"]["metrics"]] == list(MODES)

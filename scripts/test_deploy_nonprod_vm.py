@@ -4314,16 +4314,22 @@ def test_advisory_script_check_success_is_recorded_as_passed():
 
 # --- DEV-DEPLOY-DOCKER-MAINTENANCE-BOUNDS-20261117 ---------------------------
 
+def _cache_reads(calls: list) -> list:
+    return [c for c in calls if c[0] == "curl"]
+
+
 def _run_cache_cap(
     tmp_path: Path, *, cache_bytes_gb: float = 49.8, after_gb: float = 19.9, help_flag: str = "--reserved-space",
     prune_sleep: float = 0.0, protect_ok: bool = True, timeout: str = "45", component: str = "root",
-    df_sleeps: tuple[float, ...] = (), deploy_env: str = "dev", builder_prune_enabled: str = "true",
+    read_sleeps: tuple[float, ...] = (), deploy_env: str = "dev", builder_prune_enabled: str = "true",
+    response: str | None = None, curl_exit: int = 0, docker_host: str = "unix:///var/run/docker.sock",
+    buildx_builder: str = "", builds: int = 1,
 ):
     state = tmp_path / "cache.json"
     calls = tmp_path / "calls.jsonl"
-    df_count = tmp_path / "df_count.txt"
+    read_count = tmp_path / "read_count.txt"
     state.write_text(json.dumps({"gb": cache_bytes_gb}), encoding="utf-8")
-    df_count.write_text("0", encoding="utf-8")
+    read_count.write_text("0", encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "docker"
@@ -4336,13 +4342,11 @@ with Path({str(calls)!r}).open("a") as h:
     h.write(json.dumps(args) + "\\n")
 st = Path({str(state)!r})
 if args[:2] == ["system", "df"]:
-    cnt_path = Path({str(df_count)!r})
-    idx = int(cnt_path.read_text())
-    cnt_path.write_text(str(idx + 1))
-    sleeps = {list(df_sleeps)!r}
-    if idx < len(sleeps) and sleeps[idx] > 0:
-        time.sleep(sleeps[idx])
-    print("Images|3GB"); print("Build Cache|%sGB" % json.loads(st.read_text())["gb"]); sys.exit(0)
+    time.sleep(30); sys.exit(1)  # the hosted global walk never finishes in budget
+if args[:2] == ["context", "show"]:
+    print("default"); sys.exit(0)
+if args[:2] == ["context", "inspect"]:
+    print({docker_host!r}); sys.exit(0)
 if args[:3] == ["builder", "prune", "--help"]:
     print("      {help_flag} bytes   keep"); sys.exit(0)
 if args[:2] == ["builder", "prune"]:
@@ -4353,6 +4357,31 @@ sys.exit(0)
         encoding="utf-8",
     )
     stub.chmod(0o755)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+with Path({str(calls)!r}).open("a") as h:
+    h.write(json.dumps(["curl", *sys.argv[1:]]) + "\\n")
+cnt_path = Path({str(read_count)!r})
+idx = int(cnt_path.read_text())
+cnt_path.write_text(str(idx + 1))
+sleeps = {list(read_sleeps)!r}
+if idx < len(sleeps) and sleeps[idx] > 0:
+    time.sleep(sleeps[idx])
+if {curl_exit}:
+    sys.exit({curl_exit})
+response = {response!r}
+if response is None:
+    size = int(round(json.loads(Path({str(state)!r}).read_text())["gb"] * 10**9))
+    usage = {{"TotalSize": size, "TotalCount": 1}} if size else {{}}
+    response = json.dumps({{"BuildCacheUsage": usage}})
+sys.stdout.write(response)
+""",
+        encoding="utf-8",
+    )
+    curl.chmod(0o755)
     runner = tmp_path / "run.sh"
     runner.write_text(
         "set -euo pipefail\ninfo() { echo \"[info] $*\"; }\n"
@@ -4360,13 +4389,13 @@ sys.exit(0)
         + _prune_shell_function("dev_docker_builder_cache_bytes")
         + _prune_shell_function("dev_docker_size_to_bytes")
         + _prune_shell_function("cap_dev_docker_builder_cache_after_build")
-        + '\ncap_dev_docker_builder_cache_after_build "after_build"\n',
+        + '\ncap_dev_docker_builder_cache_after_build "after_build"\n' * builds,
         encoding="utf-8",
     )
     env = {
         **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PANTHEON_DEPLOY_ENV": deploy_env,
         "PANTHEON_DEPLOY_COMPONENT": component, "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS": timeout,
-        "PANTHEON_DEV_DOCKER_BUILDER_PRUNE": builder_prune_enabled,
+        "PANTHEON_DEV_DOCKER_BUILDER_PRUNE": builder_prune_enabled, "BUILDX_BUILDER": buildx_builder,
     }
     t0 = time.monotonic()
     res = subprocess.run(["bash", str(runner)], env=env, capture_output=True, text=True, check=False, timeout=60)
@@ -4434,13 +4463,13 @@ def _parse_advisory_result(stdout: str) -> dict:
     return json.loads(line.split(" ", 1)[1])
 
 
-def test_build_cache_cap_bounds_slow_system_df_and_reports_unverifiable_cap(tmp_path: Path) -> None:
-    # Reproduces Root 47274656383: stuck `docker system df` both before and after prune.
-    res, calls = _run_cache_cap(tmp_path, df_sleeps=(30.0, 30.0), timeout="1")
+def test_build_cache_cap_bounds_slow_cache_query_and_reports_unverifiable_cap(tmp_path: Path) -> None:
+    # Both reads stall (shape of Root 47274656383): the cap stays unverifiable.
+    res, calls = _run_cache_cap(tmp_path, read_sleeps=(30.0, 30.0), timeout="1")
     assert res.returncode == 0, res.stderr
     assert res.elapsed < 5.0, f"advisory reads exceeded declared bound: {res.elapsed:.2f}s"
-    assert "before_read (docker system df) timed out after 1s (status 124)" in res.stdout
-    assert "after_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "before_read (build-cache query) timed out after 1s (status 124)" in res.stdout
+    assert "after_read (build-cache query) timed out after 1s (status 124)" in res.stdout
     assert "status=not_done reason=cache_size_unverifiable" in res.stdout
     assert "before_bytes=unknown after_bytes=unknown" in res.stdout
     advisory = _parse_advisory_result(res.stdout)
@@ -4453,10 +4482,10 @@ def test_build_cache_cap_bounds_slow_system_df_and_reports_unverifiable_cap(tmp_
 
 
 def test_build_cache_cap_slow_after_read_cannot_report_verified_cap(tmp_path: Path) -> None:
-    res, calls = _run_cache_cap(tmp_path, df_sleeps=(0.0, 30.0), timeout="1", cache_bytes_gb=49.8, after_gb=19.9)
+    res, calls = _run_cache_cap(tmp_path, read_sleeps=(0.0, 30.0), timeout="1", cache_bytes_gb=49.8, after_gb=19.9)
     assert res.returncode == 0, res.stderr
     assert res.elapsed < 4.0, f"after read exceeded declared bound: {res.elapsed:.2f}s"
-    assert "after_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "after_read (build-cache query) timed out after 1s (status 124)" in res.stdout
     assert "status=not_done reason=cache_size_unverifiable" in res.stdout
     assert "before_bytes=49800000000 after_bytes=unknown" in res.stdout
     advisory = _parse_advisory_result(res.stdout)
@@ -4467,10 +4496,10 @@ def test_build_cache_cap_slow_after_read_cannot_report_verified_cap(tmp_path: Pa
 
 
 def test_build_cache_cap_slow_before_read_prunes_and_verifies_when_after_succeeds(tmp_path: Path) -> None:
-    res, calls = _run_cache_cap(tmp_path, df_sleeps=(30.0, 0.0), timeout="1", cache_bytes_gb=49.8, after_gb=19.9)
+    res, calls = _run_cache_cap(tmp_path, read_sleeps=(30.0, 0.0), timeout="1", cache_bytes_gb=49.8, after_gb=19.9)
     assert res.returncode == 0, res.stderr
     assert res.elapsed < 4.0, f"before read exceeded declared bound: {res.elapsed:.2f}s"
-    assert "before_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "before_read (build-cache query) timed out after 1s (status 124)" in res.stdout
     assert "status=done reason=none cap=20GB before_bytes=unknown after_bytes=19900000000" in res.stdout
     advisory = _parse_advisory_result(res.stdout)
     assert advisory["status"] == "passed" and advisory["reason"] == ""
@@ -4478,38 +4507,175 @@ def test_build_cache_cap_slow_before_read_prunes_and_verifies_when_after_succeed
     assert prunes == [["builder", "prune", "-f", "--reserved-space", "20GB"]]
 
 
-def test_build_cache_cap_minimizes_redundant_system_df_calls_on_skip_or_double_timeout(tmp_path: Path) -> None:
-    # 1. Image protection failure: no prune ran, so after reuses before without a second system df.
+def test_build_cache_cap_minimizes_redundant_reads_on_skip_or_double_timeout(tmp_path: Path) -> None:
+    # 1. Image protection failure: no prune ran, so after reuses before without a second read.
     d1 = tmp_path / "protect_fail"
     d1.mkdir()
     res1, calls1 = _run_cache_cap(d1, protect_ok=False)
     assert res1.returncode == 0, res1.stderr
     assert "status=not_done reason=image_protection_incomplete" in res1.stdout
     assert "before_bytes=49800000000 after_bytes=49800000000" in res1.stdout
-    assert len([c for c in calls1 if c[:2] == ["system", "df"]]) == 1
+    assert len(_cache_reads(calls1)) == 1
     assert not [c for c in calls1 if c[:2] == ["builder", "prune"] and c[2:3] != ["--help"]]
 
-    # 2. Invalid timeout: never runs an unbounded docker system df.
+    # 2. Invalid timeout: never runs an unbounded read.
     d2 = tmp_path / "invalid_timeout"
     d2.mkdir()
-    res2, calls2 = _run_cache_cap(d2, df_sleeps=(30.0,), timeout="999")
+    res2, calls2 = _run_cache_cap(d2, read_sleeps=(30.0,), timeout="999")
     assert res2.returncode == 0, res2.stderr
     assert res2.elapsed < 3.0
     assert "status=not_done reason=invalid_timeout" in res2.stdout
     assert "before_bytes=unknown after_bytes=unknown" in res2.stdout
-    assert not [c for c in calls2 if c[:2] == ["system", "df"]]
+    assert not _cache_reads(calls2)
     assert not [c for c in calls2 if c[:2] == ["builder", "prune"]]
 
     # 3. Both before_read and prune time out: skips redundant third timeout on after_read.
     d3 = tmp_path / "double_timeout"
     d3.mkdir()
-    res3, calls3 = _run_cache_cap(d3, df_sleeps=(30.0, 30.0), prune_sleep=30.0, timeout="1")
+    res3, calls3 = _run_cache_cap(d3, read_sleeps=(30.0, 30.0), prune_sleep=30.0, timeout="1")
     assert res3.returncode == 0, res3.stderr
     assert res3.elapsed < 5.0, f"double timeout exceeded bound: {res3.elapsed:.2f}s"
     assert "skipping after_read after before_read and prune both timed out" in res3.stdout
     assert "status=not_done reason=prune_timeout_1s" in res3.stdout
     assert "before_bytes=unknown after_bytes=unknown" in res3.stdout
-    assert len([c for c in calls3 if c[:2] == ["system", "df"]]) == 1
+    assert len(_cache_reads(calls3)) == 1
+
+
+def test_build_cache_cap_two_builds_verify_while_global_system_df_stalls(tmp_path: Path) -> None:
+    # Hosted 49233176179 / 49248562343: before and after `docker system df` hit
+    # rc124 (four reads). The stub's `system df` still stalls; the query does not.
+    res, calls = _run_cache_cap(tmp_path, cache_bytes_gb=15, after_gb=14, timeout="5", builds=2)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.count("status=done reason=none cap=20GB") == 2
+    assert "before_bytes=15000000000 after_bytes=14000000000" in res.stdout
+    assert "timed out" not in res.stdout
+    assert not [c for c in calls if c[:2] == ["system", "df"]]
+    assert _cache_reads(calls) == [[
+        "curl", "--fail", "--silent", "--unix-socket", "/var/run/docker.sock",
+        "http://localhost/v1.52/system/df?type=build-cache",
+    ]] * 4
+
+
+@pytest.mark.parametrize(
+    ("size", "verdict"),
+    [
+        (0, "status=done"),
+        (16 * 1024**3, "status=done"),
+        (16 * 1024**3 + 1, "status=not_done reason=still_over_cap"),
+        (2**63 - 1, "status=not_done reason=still_over_cap"),
+    ],
+)
+def test_build_cache_cap_compares_exact_bytes_with_binary_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, verdict: str,
+) -> None:
+    monkeypatch.setenv("PANTHEON_DEV_DOCKER_BUILDER_KEEP_STORAGE", "16GB")
+    # Docker omits zero fields: an empty cache answers {"BuildCacheUsage": {}}.
+    usage = {"TotalSize": size, "TotalCount": 3} if size else {}
+    res, _ = _run_cache_cap(tmp_path, response=json.dumps({"BuildCacheUsage": usage}))
+    assert res.returncode == 0, res.stderr
+    assert verdict in res.stdout
+    assert f"before_bytes={size} after_bytes={size}" in res.stdout
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"response": ""},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 12'},
+        {"response": "{}"},
+        {"response": '{"BuildCacheUsage": null}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": "12GB"}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": -1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 2, "Reclaimable": 5}}'},
+        {"response": '{"BuildCacheUsage": {"Reclaimable": 20000000000}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 9223372036854775808, "TotalCount": 1}}'},
+        {"response": '{"BuildCacheUsage": {"ActiveCount": 1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": "0"}}'},
+        {"response": '{"BuildCacheUsage": {"Items": {}}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "Reclaimable": 6}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "ActiveCount": 2}}'},
+        # Record lists in the same response that contradict the totals.
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 1, "Items": [{"ID": "abc", "Size": 20000000000, "Shared": true}]}, "BuildCache": [{"ID": "abc", "Size": 20000000000, "Shared": true}]}'},
+        {"response": '{"BuildCacheUsage": {}, "BuildCache": [{"ID": "abc", "Size": 20000000000, "Shared": true}]}'},
+        {"response": '{"BuildCacheUsage": {"totalSize": 20000000000, "totalCount": 1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 2, "Items": [{"Size": 5}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1}, "BuildCache": []}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1}, "BuildCache": [{"Size": 6}]}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 5, "TotalCount": 1, "Items": [{"Size": "5"}]}}'},
+        # Duplicate keys, and records without an explicit Size (never omitted by Docker).
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1, "TotalSize": 20000000000, "TotalSize": 1}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 1, "Items": [{"Size": 20000000000, "Size": 1}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 2, "Items": [{"Size": 1}, {"size": 20000000000, "Shared": true}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 1, "TotalCount": 2}, "BuildCache": [{"Size": 1}, {"Shared": true}]}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1, "Items": [{}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1}, "BuildCache": [{"Size": 1}]}'},
+        # Wrong-case or conflicting field names; empty record lists prove nothing.
+        {"response": '{"BuildCacheUsage": {"totalSize": 20000000000, "totalCount": 1}, "BuildCache": []}'},
+        {"response": '{"BuildCacheUsage": {"totalSize": 20000000000, "totalCount": 1, "Items": []}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1, "totalSize": 20000000000, "Items": [{"Size": 0}]}}'},
+        {"response": '{"BuildCacheUsage": {"TotalSize": 0, "totalSize": 20000000000}}'},
+        {"response": '{"BuildCacheUsage": {"TotalCount": 1, "Items": [{"Size": 0, "size": 20000000000}]}}'},
+        {"response": '{"BuildCacheUsage": {}, "buildCache": [{"Size": 20000000000}]}'},
+        {"response": '{"BuildCacheUsage": {"Total_Size": 20000000000}, "BuildCache": []}'},
+        # Fields at the wrong level, unknown fields, and a raw NUL inside a number.
+        {"response": '{"BuildCacheUsage":{},"TotalSize":20000000000,"TotalCount":1}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"TotalSize":1,"BuildCache":[{"Size":20000000000}]}}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"Total_Size":20000000000,"Items":[{"Size":0}]}}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"TotalSize":1,"Items":[{"Size":1,"TotalSize":20000000000}]}}'},
+        {"response": '{"BuildCacheUsage":{"TotalCount":1,"TotalSize":1\x002}}'},
+        {"curl_exit": 22},
+        {"docker_host": "tcp://10.0.0.2:2375"},
+        {"buildx_builder": "some-container-builder"},
+    ],
+)
+def test_build_cache_cap_stays_unverifiable_without_trusted_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: dict,
+) -> None:
+    monkeypatch.setenv("PANTHEON_DEV_DOCKER_BUILDER_KEEP_STORAGE", "16GB")
+    res, calls = _run_cache_cap(tmp_path, help_flag="--keep-storage", **fault)
+    assert res.returncode == 0, res.stderr
+    assert "status=not_done reason=cache_size_unverifiable" in res.stdout
+    assert "before_bytes=unknown after_bytes=unknown" in res.stdout
+    advisory = _parse_advisory_result(res.stdout)
+    assert advisory["status"] == "failed" and "cache_size_unverifiable" in advisory["reason"]
+    assert not [c for c in calls if c[:2] == ["system", "df"]]
+    if "docker_host" in fault or "buildx_builder" in fault:
+        assert not _cache_reads(calls)
+        assert "before_read (build-cache query) exited with status 65" in res.stdout
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '{"BuildCacheUsage": {}, "BuildCache": []}',
+        '{"BuildCacheUsage": {"Items": []}, "BuildCache": null}',
+        '{"BuildCacheUsage": {"TotalCount": 1, "Items": [{"Size": 0}]}, "BuildCache": [{"Size": 0}]}',
+        '{"BuildCacheUsage": {"TotalCount": 1}, "BuildCache": [{"Size": 0}]}',
+    ],
+)
+def test_build_cache_cap_accepts_zero_proven_by_empty_or_complete_records(tmp_path: Path, response: str) -> None:
+    res, _ = _run_cache_cap(tmp_path, response=response)
+    assert "status=done" in res.stdout and "before_bytes=0 after_bytes=0" in res.stdout
+
+
+def test_build_cache_cap_reads_response_larger_than_argv_limit(tmp_path: Path) -> None:
+    items = [{"ID": str(i), "Size": 1, "Shared": i % 2 == 0, "Description": "x" * 200} for i in range(1000)]
+    response = json.dumps({"BuildCache": items, "BuildCacheUsage": {"TotalSize": 1000, "TotalCount": 1000, "Items": items}})
+    assert len(response) > 128 * 1024
+    stub = tmp_path / "response.json"
+    stub.write_text(response, encoding="utf-8")
+    runner = tmp_path / "run.sh"
+    runner.write_text(
+        "set -euo pipefail\n"
+        f'timeout() {{ cat "{stub}"; }}\n'
+        + _prune_shell_function("dev_docker_builder_cache_bytes")
+        + "\ndev_docker_builder_cache_bytes 5\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(["bash", str(runner)], capture_output=True, text=True, check=False, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "1000"
 
 
 def test_docker_storage_diagnostics_bounded_in_dev_and_skips_after_when_no_prune_ran(tmp_path: Path) -> None:
@@ -4625,8 +4791,9 @@ def test_dev_docker_diagnostics_bound_preserves_existing_gates_and_reuses_timeou
     for fn_name in ("dev_docker_builder_cache_bytes", "cap_dev_docker_builder_cache_after_build"):
         fn_src = _prune_shell_function(fn_name)
         assert "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS" in fn_src
-    df_bytes_src = _prune_shell_function("dev_docker_builder_cache_bytes")
-    assert 'timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df' in df_bytes_src
+    bytes_src = _prune_shell_function("dev_docker_builder_cache_bytes")
+    assert 'timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" bash -c' in bytes_src
+    assert "/system/df?type=build-cache" in bytes_src and "$(docker system df" not in bytes_src
     diag_src = _prune_shell_function("docker_storage_diagnostics")
     assert 'timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df' in diag_src
 
@@ -4661,8 +4828,10 @@ from pathlib import Path
 args = sys.argv[1:]
 with Path({str(docker_calls)!r}).open("a") as h:
     h.write(json.dumps(args) + "\\n")
-if args[:2] == ["system", "df"]:
-    print("Images|3GB"); print("Build Cache|19.9GB"); sys.exit(0)
+if args[:2] == ["context", "show"]:
+    print("default")
+if args[:2] == ["context", "inspect"]:
+    print("unix:///var/run/docker.sock")
 if args[:3] == ["builder", "prune", "--help"]:
     print("      --reserved-space bytes   keep"); sys.exit(0)
 sys.exit(0)
@@ -4670,6 +4839,18 @@ sys.exit(0)
         encoding="utf-8",
     )
     mock_docker.chmod(0o755)
+    mock_curl = bin_dir / "curl"
+    mock_curl.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(docker_calls)!r}).open("a") as h:
+    h.write(json.dumps(["curl", *sys.argv[1:]]) + "\\n")
+print(json.dumps({{"BuildCacheUsage": {{"TotalSize": 19900000000, "TotalCount": 1}}}}))
+""",
+        encoding="utf-8",
+    )
+    mock_curl.chmod(0o755)
 
     def _run_consumer(name: str, body: str, env_val: str | None) -> tuple[subprocess.CompletedProcess, list, list]:
         timeout_calls.unlink(missing_ok=True)
@@ -4736,7 +4917,7 @@ sys.exit(0)
                 "999",
             )
             assert res_arg.returncode == 0 and res_arg.stderr == "" and res_arg.stdout.strip() == "19900000000"
-            assert t_arg == [["--signal=TERM", "--kill-after=10s", f"{norm}s", "docker", "system", "df", "--format", "{{.Type}}|{{.Size}}"]]
+            assert [c[:5] for c in t_arg] == [["--signal=TERM", "--kill-after=10s", f"{norm}s", "bash", "-c"]]
             assert d_arg
 
     invalid_cases = [

@@ -1,0 +1,179 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "agent": "Antigravity2",
+  "reviewer": "Codex",
+  "base_commit": "9299b3d91187b12b58874e8113ace380c97091d8",
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "delivery_state_target": "merged_pending_hosted_acceptance_by_parent",
+  "summary": "Added single-pass bounded read diagnostics in OfficialDaily.from_snapshot (run_files) and read-only official_read_diagnostics reporting in scripts/report_intraday_reconciliation.py so absent official rows and skipped snapshot lines are categorized and counted without changing reconciliation outcomes, pass-rate denominators, provisional handling, or data files.",
+  "reproduction": {
+    "scenario": "Offline 2026-12-15 snapshot shaped like three quarantined TWSE symbols (1101, 2317, 2330) carrying plain-text metadata.body alongside structured metadata.normalized_row and metadata.collector_close (provisional=true, official=false), plus one valid TPEx official row (3105) on the same date.",
+    "observed_before_fix_on_6946c32ac8": {
+      "dates_present": [
+        "2026-12-15"
+      ],
+      "rows_for": {
+        "1101": 0,
+        "2317": 0,
+        "2330": 0,
+        "3105": 1
+      },
+      "summary_outcome_counts": {
+        "no_official_row": 3,
+        "pass": 1
+      },
+      "decided_symbol_days": 4,
+      "pass_rate": "0.25",
+      "has_official_read_diagnostics": false,
+      "gap": "OfficialDaily.from_snapshot silently skipped the three unreadable lines with no per-category or per-symbol-day diagnostic."
+    },
+    "observed_after_fix": {
+      "summary_outcome_counts": {
+        "no_official_row": 3,
+        "pass": 1
+      },
+      "decided_symbol_days": 4,
+      "pass_rate": "0.25",
+      "official_read_diagnostics": {
+        "measured": true,
+        "lines": {
+          "lines_read": 4,
+          "official_rows": 1,
+          "parse_failed": 3,
+          "missing_required_field": 0,
+          "no_trade_quote": 0,
+          "provisional_non_official": 0
+        },
+        "unattributed_skipped_lines": 0,
+        "target_missing_rows": {
+          "count": 3,
+          "by_cause": {
+            "parse_failed": 3
+          },
+          "examples": [
+            {
+              "symbol": "1101",
+              "session_date": "2026-12-15",
+              "cause": "parse_failed"
+            },
+            {
+              "symbol": "2317",
+              "session_date": "2026-12-15",
+              "cause": "parse_failed"
+            },
+            {
+              "symbol": "2330",
+              "session_date": "2026-12-15",
+              "cause": "parse_failed"
+            }
+          ],
+          "examples_truncated": false
+        }
+      },
+      "raw_text_leaked_to_report": false
+    },
+    "blank_symbol_date_presence_regression": {
+      "scenario": "Accepted 2330 minute bars on 2026-12-15 with official snapshot containing a single non-provisional line metadata.body={\"symbol\":\"\",\"date\":\"2026-12-15\"} (dict/JSON-string/whitespace/null symbol), plus full-OHLCV blank-symbol, normalized_row fallback symbol, write-mode quarantine, and provisional blank-symbol checks.",
+      "regression_on_2c53edb8e8": "OfficialDaily.from_snapshot raised KeyError before dates.add(day), changing outcome from no_official_row (denominator 1, pass_rate \"0\", quarantine branch) to pending_official (denominator 0, pass_rate null).",
+      "observed_after_fix_and_baseline_6946c32ac8": {
+        "dates_present": [
+          "2026-12-15"
+        ],
+        "summary_outcome_counts": {
+          "no_official_row": 1
+        },
+        "decided_symbol_days": 1,
+        "pass_rate": "0",
+        "write_mode_quarantined": true,
+        "official_rows": 0,
+        "missing_required_field": 1,
+        "provisional_blank_symbol_populates_dates_present": false,
+        "data_tree_unchanged": true
+      }
+    }
+  },
+  "diagnostic_contract": {
+    "skip_categories_precedence": [
+      "parse_failed",
+      "missing_required_field",
+      "no_trade_quote",
+      "provisional_non_official"
+    ],
+    "reconcilable_invariants": [
+      "lines_read == official_rows + parse_failed + missing_required_field + no_trade_quote + provisional_non_official",
+      "target_missing_rows.count == sum(target_missing_rows.by_cause.values())",
+      "len(target_missing_rows.examples) <= 100 (MISSING_EXAMPLE_LIMIT) with examples_truncated bool"
+    ],
+    "bounded_memory_and_privacy": [
+      "Diagnostics are accumulated inside the single run_files scan without a second full-store scan.",
+      "Only fixed category counts and target symbol-day skip categories (bounded by diagnose_symbols and diagnose_since) are retained; raw line/body contents are never stored or emitted."
+    ],
+    "provisional_non_admission": "Records with metadata.collector_close provisional=true or official=false never populate dates_present or OfficialRow, even if body is valid JSON with full OHLCV.",
+    "daily_bars_mode": "OfficialDaily._from_daily_bars and direct OfficialDaily(...) keep line_counts=None; report_intraday_reconciliation.py reports measured=false, lines=null, unattributed_skipped_lines=null, and target_missing_rows cause='not_measured'."
+  },
+  "scope": {
+    "owned_files": [
+      "services/source_ingestion/intraday_reconcile.py",
+      "scripts/report_intraday_reconciliation.py",
+      "services/source_ingestion/tests/test_intraday_reconcile.py",
+      "docs/deployment/evidence/INTRADAY-DAILY-RECONCILE-20261111-DEV/evidence.json"
+    ],
+    "explicit_non_changes": [
+      "No second official reader added and default reader not switched to daily_bars",
+      "No data rewrite, backfill, or source refetch",
+      "No provisional close admission as official truth",
+      "No changes to quarantine, readmission, PIT availability, price/volume/coverage/gap tolerances, or pass-rate denominators",
+      "No edits to parent task INTRADAY-DAILY-RECONCILE-20261111"
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "cadence": "On-demand read-only execution of scripts/report_intraday_reconciliation.py only; in-memory bounded counts and stdout/explicit-output JSON only.",
+    "storage_manifest_check": "python3 scripts/check_storage_manifest.py passed: true (395 entries, 4 waivers, 0 failures).",
+    "read_only_verified": "Pre/post byte-equality assertions across all store and snapshot files in test_intraday_reconcile.py."
+  },
+  "residual_findings": [
+    {
+      "id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-RF1",
+      "summary": "On both baseline 6946c32ac8 and current head, a non-provisional snapshot row with complete OHLCV and an invalid calendar date (e.g. date=\"2026-12-35\") causes scripts/report_intraday_reconciliation.py to exit 1 with IntradayStoreError when reconcile_day calls _safe_date. Pre-existing baseline behavior outside this task's scope; surfaced in handoff for coordinator register disposition."
+    }
+  ],
+  "verification": {
+    "isolated_only": true,
+    "batches": {
+      "intraday_reconcile_store_backfill_projection": {
+        "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider -rs --tb=short services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_snapshot_projection.py",
+        "result": "126 passed, 0 skipped, 0 failed in 44.21s",
+        "exit_code": 0
+      },
+      "offline_cli_blank_symbol_reproduction": {
+        "command": "$PANTHEON_PY scripts/report_intraday_reconciliation.py --store-root <tmp>/store --official-root <tmp>/off",
+        "result": "summary.outcome_counts={\"no_official_row\":1}, decided_symbol_days=1, pass_rate=\"0\", lines.official_rows=0, lines.missing_required_field=1, data_tree_unchanged=true",
+        "exit_code": 0
+      },
+      "ci_test_inventory": {
+        "command": "python3 scripts/ci_test_inventory.py check",
+        "result": "test inventory ok",
+        "exit_code": 0
+      },
+      "check_test_wall_clock": {
+        "command": "python3 scripts/check_test_wall_clock.py check",
+        "result": "test wall-clock check: ok",
+        "exit_code": 0
+      },
+      "check_storage_manifest": {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "result": "passed: true, entries: 395, waivers: 4, failures: []",
+        "exit_code": 0
+      }
+    }
+  },
+  "handback": {
+    "for_parent_task": "INTRADAY-DAILY-RECONCILE-20261111",
+    "rejoin_point": "After independent review by Codex and merge to dev, INTRADAY-DAILY-RECONCILE-20261111 can run scripts/report_intraday_reconciliation.py (read-only) against the hosted dev store/official snapshot and inspect official_read_diagnostics alongside summary/per_day_outcomes without mutating data or relaxing thresholds."
+  }
+}

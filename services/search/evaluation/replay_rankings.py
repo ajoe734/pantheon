@@ -6,13 +6,14 @@ are the existing KeywordRetriever path and PostgresRetrievalBackend's
 full_text, semantic and hybrid paths. hybrid_rerank reorders a deeper hybrid
 result with FullTextRetriever's Okapi BM25.
 
-The query log keeps tenant, persona and workspace but not the rest of a
-request's access context or filters. Replay therefore needs the recorded
-context of each request, stated field by field; nothing is defaulted or
-inferred, and a query without it is not replayed.
+The query log stores tenant, persona, workspace and, when signed at serving time,
+the request's ``replay_context`` receipt; otherwise an external mapping of
+recorded contexts may be supplied. Nothing is defaulted or inferred, and a
+query without a verified receipt is not replayed.
 """
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 from dataclasses import asdict, replace
 import time
@@ -23,6 +24,7 @@ from services.search.evaluation.replay_context import (
     SIGNING_KEY_ENV as SIGNING_KEY_ENV,
     ReplayContextError as _Unreplayable,
     recorded_context as _recorded_context,
+    row_query_log_id as _row_query_log_id,
     sign_context as sign_context,
     timestamp as _timestamp,
 )
@@ -452,22 +454,45 @@ def _refusal(exc: _Unreplayable, rows: Sequence[Mapping[str, Any]], mode: str | 
 
 def prepare(
     batch: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]],
-    contexts: Mapping[str, Any],
+    contexts: Mapping[str, Any] | None = None,
     signing_key: bytes | None = None,
 ) -> tuple[dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]], list[dict[str, Any]]]:
     """Validate every recorded context without opening any document; refusals when any is unusable."""
+    if contexts is not None and not isinstance(contexts, Mapping):
+        all_ids = sorted({str(r.get("query_log_id") or "") for rows in batch.values() for r in rows})
+        return {}, [{"reason": "access_context_invalid", "detail": "contexts must be a mapping", "query_log_ids": all_ids}]
+
     refusals: list[dict[str, Any]] = []
+    log_id_counts: Counter[str] = Counter()
+    for rows in batch.values():
+        for row in rows:
+            try:
+                log_id_counts[_row_query_log_id(row)] += 1
+            except _Unreplayable:
+                pass
+    dup_batch_ids = sorted(lid for lid, count in log_id_counts.items() if count > 1)
+    if dup_batch_ids:
+        refusals.append({
+            "reason": "access_context_duplicate",
+            "detail": f"duplicate query_log_id in batch: {', '.join(dup_batch_ids)}",
+            "query_log_ids": dup_batch_ids,
+        })
+        return {}, refusals
+
     prepared: dict[tuple[str, ...], tuple[str, SearchAccessContext, SearchRequest]] = {}
+    checked_outer_keys: set[str] = set()
     for identity, rows in batch.items():
         try:
             if not rows:
                 raise _Unreplayable("access_context_unavailable")
             recorded = []
             for row in rows:
-                log_id = str(row.get("query_log_id") or "")
-                if not log_id.strip():
-                    raise _Unreplayable("access_context_invalid", "query_log_id")
-                context, request = _recorded_context(row, contexts.get(log_id), signing_key, top_k=METRIC_DEPTH)
+                log_id = _row_query_log_id(row)
+                checked_outer_keys.add(log_id)
+                entry = contexts.get(log_id) if contexts is not None else row.get("replay_context")
+                context, request = _recorded_context(
+                    row, entry, signing_key, top_k=METRIC_DEPTH, expected_query_log_id=log_id,
+                )
                 if identity != (context.tenant_id, context.persona_id, context.workspace_id, row["query_text"]):
                     raise _Unreplayable("access_context_mismatch", "batch identity")
                 recorded.append((log_id, context, request))
@@ -478,12 +503,45 @@ def prepare(
             continue
         # The row whose context is used is the one reported.
         prepared[identity] = min(recorded, key=lambda item: _timestamp(item[1].as_of))
+
+    if contexts is not None:
+        for outer_key, entry in contexts.items():
+            if outer_key in checked_outer_keys:
+                continue
+            if not isinstance(outer_key, str) or not outer_key.strip() or outer_key != outer_key.strip():
+                refusals.append({
+                    "reason": "access_context_invalid",
+                    "detail": "outer query_log_id key",
+                    "query_log_ids": [str(outer_key)],
+                })
+                continue
+            if not isinstance(entry, Mapping):
+                refusals.append({
+                    "reason": "access_context_invalid",
+                    "detail": "entry must be a mapping",
+                    "query_log_ids": [outer_key],
+                })
+                continue
+            inner_id = entry.get("query_log_id")
+            if not isinstance(inner_id, str) or not inner_id.strip() or inner_id != inner_id.strip():
+                refusals.append({
+                    "reason": "access_context_invalid",
+                    "detail": "query_log_id",
+                    "query_log_ids": [outer_key],
+                })
+                continue
+            if inner_id != outer_key:
+                refusals.append({
+                    "reason": "access_context_mismatch",
+                    "detail": f"outer key {outer_key} != query_log_id {inner_id}",
+                    "query_log_ids": sorted({outer_key, inner_id}),
+                })
     return ({}, refusals) if refusals else (prepared, refusals)
 
 
 def replay(
     batch: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]],
-    contexts: Mapping[str, Any],
+    contexts: Mapping[str, Any] | None = None,
     *,
     backend: Any,
     repository: Any,
@@ -492,9 +550,10 @@ def replay(
 ) -> tuple[dict[tuple[str, ...], list[dict[str, Any]]], list[dict[str, Any]]]:
     """Rank every query of ``batch`` with every mode.
 
-    ``batch`` maps a query identity to its logged rows; ``contexts`` maps query_log_id to the
-    recorded request context. Returns (rows by identity, refusals). All contexts are checked
-    before anything is read, so a batch with an unusable context reads no document.
+    ``batch`` maps a query identity to its logged rows; ``contexts`` (when provided) maps
+    query_log_id to the recorded request context, otherwise each row's persisted
+    ``replay_context`` receipt is used. Returns (rows by identity, refusals). All contexts are
+    checked before anything is read, so a batch with an unusable context reads no document.
     """
     prepared, refusals = prepare(batch, contexts, signing_key)
     if refusals:

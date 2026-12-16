@@ -8024,11 +8024,16 @@ prune_dev_docker_storage_for_build() {
   docker_storage_diagnostics "after prune"
 }
 
-# Build cache size in bytes from `docker system df` ("Build Cache" row), or
-# "unknown". Docker prints decimal units (kB/MB/GB); the cap is parsed the way
-# Docker parses --reserved-space (binary), so the comparison errs permissive.
-# Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s)
-# so a slow or stalled daemon metadata walk cannot hold a Dev deploy.
+# Build cache size in bytes, or "unknown". Asks the daemon that
+# `docker system df` and `docker builder prune` talk to for its build cache only
+# (GET /system/df?type=build-cache), so no image, container or volume walk can
+# stall it. BuildCacheUsage.TotalSize is the number Docker 29 prints in the
+# `docker system df` "Build Cache" row (every record, shared ones included), in
+# exact bytes; the cap is parsed the way Docker parses --keep-storage (binary).
+# The CLI offers no such query without buildx, which the Dev host lacks. Exit 65
+# means the daemon or builder identity cannot be confirmed (non-local endpoint,
+# or BUILDX_BUILDER naming another builder).
+# Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s).
 dev_docker_builder_cache_bytes() {
   local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
   if (( $# > 0 )); then
@@ -8043,20 +8048,62 @@ dev_docker_builder_cache_bytes() {
   if ! command -v timeout >/dev/null 2>&1; then
     return 127
   fi
-  local df_out="" rc=0 row=""
-  df_out="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null)" || rc=$?
+  # The raw response is piped to the parser (a Bash variable drops NUL bytes).
+  # Docker omits a zero TotalSize, so its absence is zero only for an empty cache
+  # or when complete records add up to zero; every record carries Size. Duplicate,
+  # unknown or misplaced fields, mistyped, contradictory or beyond-int64 (Bash
+  # arithmetic) usage is unknown, as are record lists that disagree with the
+  # totals. An empty record list proves no zero.
+  local usage="" rc=0
+  usage="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" bash -c '
+    context="$(docker context show)" || exit
+    [[ -z "${BUILDX_BUILDER:-}" || "${BUILDX_BUILDER}" == "${context}" ]] || exit 65
+    host="$(docker context inspect --format "{{.Endpoints.docker.Host}}")" || exit
+    [[ "${host}" == unix:///* ]] || exit 65
+    exec curl --fail --silent --unix-socket "${host#unix://}" "http://localhost/v1.52/system/df?type=build-cache"
+  ' 2>/dev/null | python3 -c '
+import json, sys
+# The closed v1.52 shape, level by level (" Parents" is the upstream JSON tag).
+top = {"BuildCacheUsage", "BuildCache"}
+counts = ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")
+record = {"ID", " Parents", "Type", "Description", "InUse", "Shared", "Size",
+          "CreatedAt", "LastUsedAt", "UsageCount"}
+def unique_keys(pairs):
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise ValueError("duplicate key")
+    return d
+
+try:
+    r = json.load(sys.stdin, object_pairs_hook=unique_keys)
+    u = r["BuildCacheUsage"]
+    n = [u.get(k, 0) for k in counts]
+    size, count, active, reclaimable = n
+    details = [d for d in (u.get("Items"), r.get("BuildCache")) if d is not None]
+    ok = (
+        r.keys() <= top
+        and u.keys() <= {*counts, "Items"}
+        and all(type(v) is int and 0 <= v < 2**63 for v in n)
+        and reclaimable <= size
+        and active <= count
+        and (count > 0 or size == 0)
+        and ("TotalSize" in u or any(details) or not any(u.values()))
+        and all(
+            type(d) is list
+            and len(d) == count
+            and all(type(i) is dict and i.keys() <= record and type(i.get("Size")) is int and i["Size"] >= 0 for i in d)
+            and sum(i["Size"] for i in d) == size
+            for d in details
+        )
+    )
+    print(size if ok else "unknown")
+except Exception:
+    print("unknown")
+')" || rc=$?
   if (( rc != 0 )); then
     return "${rc}"
   fi
-  row="$(printf '%s\n' "${df_out}" | grep -i '^Build Cache|' | head -n1 || true)"
-  python3 -c '
-import re, sys
-m = re.match(r"^[^|]*\|\s*([0-9.]+)\s*([kKmMgGtTpP]?)[bB]?\s*$", sys.argv[1])
-if not m:
-    print("unknown"); raise SystemExit
-units = {"": 1, "k": 1000, "m": 1000**2, "g": 1000**3, "t": 1000**4, "p": 1000**5}
-print(int(float(m.group(1)) * units[m.group(2).lower()]))
-' "${row}"
+  printf '%s\n' "${usage}"
 }
 
 dev_docker_size_to_bytes() {
@@ -8106,9 +8153,9 @@ cap_dev_docker_builder_cache_after_build() {
     before="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || before_rc=$?
     [[ -n "${before}" ]] || before="unknown"
     if (( before_rc == 124 || before_rc == 137 )); then
-      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) timed out after ${timeout_seconds}s (status ${before_rc}); continuing with before_bytes=unknown"
+      info "warning: dev_builder_cache_cap ${phase} before_read (build-cache query) timed out after ${timeout_seconds}s (status ${before_rc}); continuing with before_bytes=unknown"
     elif (( before_rc != 0 )); then
-      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) exited with status ${before_rc}; continuing with before_bytes=unknown"
+      info "warning: dev_builder_cache_cap ${phase} before_read (build-cache query) exited with status ${before_rc}; continuing with before_bytes=unknown"
     fi
   fi
 
@@ -8138,9 +8185,9 @@ cap_dev_docker_builder_cache_after_build() {
       after="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || after_rc=$?
       [[ -n "${after}" ]] || after="unknown"
       if (( after_rc == 124 || after_rc == 137 )); then
-        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) timed out after ${timeout_seconds}s (status ${after_rc}); reporting after_bytes=unknown"
+        info "warning: dev_builder_cache_cap ${phase} after_read (build-cache query) timed out after ${timeout_seconds}s (status ${after_rc}); reporting after_bytes=unknown"
       elif (( after_rc != 0 )); then
-        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) exited with status ${after_rc}; reporting after_bytes=unknown"
+        info "warning: dev_builder_cache_cap ${phase} after_read (build-cache query) exited with status ${after_rc}; reporting after_bytes=unknown"
       fi
     fi
     if (( rc == 124 || rc == 137 )); then

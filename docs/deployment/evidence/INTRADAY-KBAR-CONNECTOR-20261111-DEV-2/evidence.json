@@ -1,0 +1,76 @@
+{
+  "task_id": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "development_for": "INTRADAY-KBAR-CONNECTOR-20261111",
+  "resume_point": "After merge, the original receipt collector for INTRADAY-KBAR-CONNECTOR-20261111 reads `dev_builder_cache_cap` from the next normal Dev build, then compares it with the WP3.3 same-mount capacity (INTRADAY-KBAR-CONNECTOR-20261111-DEV) and the KBar schedule result. The original card and its candidate are unchanged.",
+  "base_sha": "bd2f7a3a503c02b354aaec4a95ae7a2cb99da3a0",
+  "problem": {
+    "runs": "49233176179 job 151461690062 and 49248562343 job 151512577819",
+    "observed": "Both after_build reads of both builds (4) hit rc124 at 45s: status=not_done reason=cache_size_unverifiable cap=16GB before_bytes=unknown after_bytes=unknown (Human/Ops readback 2026-12-14; job 151512577819 log re-read by the owner).",
+    "relation_to_8429": "#8429 bounded dev_docker_builder_cache_bytes with the timeout but kept the global `docker system df` walk."
+  },
+  "builder_and_statistics_facts": {
+    "hosted_has_no_buildx": "Job 151512577819 log prints the CLI warning `Install the buildx component to build images with BuildKit` around the `docker builder prune` calls. `docker builder du` / `docker buildx du` exist only in the buildx plugin, so neither is usable there.",
+    "same_builder": "Without buildx, `docker builder prune` is the engine prune API of the daemon's embedded BuildKit; `docker system df` reports that same builder. The new query goes to the unix socket of the endpoint the docker CLI itself uses.",
+    "same_statistic": "moby docker-v29.1.3 daemon/server/router/system/system_routes.go: `type=build-cache` calls only s.builder.DiskUsage, the same call the unfiltered request makes; daemon/internal/builder-next/builder.go sets TotalSize = sum of every record size. docker/cli v29.1.3 cli/command/system/df.go formats the Build Cache row from that BuildCache usage.",
+    "unit": "Exact bytes. The CLI row was the same number rounded to 4 significant decimal digits. The cap is still parsed as binary units.",
+    "local_check": "Read-only on the development host (Docker 29.7.2): the new function returned 7507044522 while `docker system df` printed `Build Cache|7.507GB`; the sum of all item sizes was 7507044522 and the sum of non-shared items 1060168842.",
+    "cap_scope_note": "BuildKit v0.33.0 cache/manager.go prune excludes Shared records when applying keep-storage, while the reported total (before and after this change) includes them. total >= non-shared, so this can report still_over_cap too often but cannot pass falsely. Unchanged by this task."
+  },
+  "change": {
+    "scripts/deploy_nonprod_vm.sh": "dev_docker_builder_cache_bytes replaces `docker system df` with GET /v1.52/system/df?type=build-cache under the same single timeout; exit 65 and unknown for a non-unix endpoint or a BUILDX_BUILDER naming another builder; unknown for command failure or an untrusted response. before_read/after_read messages say `build-cache query`. docker_storage_diagnostics, prune commands, call counts, the cap, image protection, rollback and health gates are unchanged.",
+    "scripts/test_deploy_nonprod_vm.py": "Cache cap stubs answer the context lookup and the query while `system df` stalls. Adds two consecutive builds, zero / at-cap / over-cap, malformed responses, command failure, identity mismatch and a response larger than the argv limit."
+  },
+  "verification": {
+    "reproduction": "Same stub (`docker system df` stalls, query answers), cap_dev_docker_builder_cache_after_build run twice with timeout=1: base script made 4 system df calls, all rc124, both builds not_done cache_size_unverifiable; new script made 0 system df calls and 4 queries, both builds status=done with numeric before/after.",
+    "bash_n": "bash -n scripts/deploy_nonprod_vm.sh passed",
+    "deploy_vm_tests": "Review-round-5 candidate, scripts/test_deploy_nonprod_vm.py with provisioned dependencies, three bounded batches covering all 355 tests: -k 'build_cache or diagnostics_bound or docker_storage' 66 passed; the other 289 by node id, 148 passed 2 skipped (first 150) and 135 passed 4 skipped (remaining 139; PostgreSQL-dependent skips); all exit 0. bash -n and git diff --check passed.",
+    "adjacent_tests": "telemetry_prune, management_ai_postgres_bootstrap, deploy bootstrap, env parity, source_ingest diagnostics, runtime state, compensation, release gate and measure_hosted_storage tests: 247 passed, 16 skipped, 8 failed.",
+    "pre_existing_failures": "The same 8 test ids (3 bootstrap_contract, 3 env_parity, 2 source_ingest_deploy_diagnostics) fail on an export of the base SHA in the same venv."
+  },
+  "not_proven": [
+    "Hosted duration of the build-cache query. The stubs cannot measure it; if it exceeds the timeout the result stays unknown / not_done.",
+    "Hosted result itself: needs the receipt from a normal build after merge. No hosted operation or manual build was performed.",
+    "Source capacity recovery: a working cache read does not show that disk_budget_exhausted is resolved."
+  ],
+  "review_round_1": {
+    "reviewed_head": "11913916c49594448237dbd7ec58aa39f52af371",
+    "findings": "Two false passes: Reclaimable-only usage read as 0 bytes, and TotalSize 9223372036854775808 overflowed Bash arithmetic; both reported done/passed.",
+    "fix": "Absent TotalSize is zero only when every other usage field is zero or empty. Counts and sizes must be non-negative int64; mistyped or contradictory usage (Reclaimable > TotalSize, ActiveCount > TotalCount, size or Items without TotalCount) is unknown.",
+    "regressions": "Both reviewer responses plus type and contradiction cases run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage, asserting unknown, not_done cache_size_unverifiable and advisory failed. int64 max stays still_over_cap."
+  },
+  "review_round_2": {
+    "reviewed_head": "1f6e02615f5fec7bb19f2567466b26808f92ba2b",
+    "findings": "Three false passes: TotalSize 1 beside a 20000000000-byte shared record read as 1 byte; BuildCacheUsage {} beside the same BuildCache record read as 0; lower-case totalSize/totalCount read as an empty cache.",
+    "fix": "Each record list present in the same response (BuildCacheUsage.Items, BuildCache) must have TotalCount entries whose sizes, shared ones included, sum to TotalSize. Absent TotalSize is zero only when every usage value is zero or empty and BuildCache is empty. No added query or prune.",
+    "regressions": "The three reviewer responses plus count, byte-sum, empty-list and size-type contradictions run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage (unknown, not_done cache_size_unverifiable, advisory failed). Empty responses with empty or null record lists stay done at 0 bytes.",
+    "local_check": "Read-only on the development host (Docker 29.7.2, API v1.52): the response carries both BuildCache and Items (45 records, shared included) and the function still returned 7507044522. The hosted 29.1.3 response was not observed."
+  },
+  "review_round_3": {
+    "reviewed_head": "c3b9a3de659f5ca10cc2942e70b4c73ff3fc7a4f",
+    "findings": "Two false passes read as 1 byte: a duplicate TotalSize key (the last one won), and a record without Size counted as 0 beside a 20000000000-byte one. A legal zero (TotalSize omitted, TotalCount 1, record Size 0) read as unknown.",
+    "fix": "Duplicate JSON keys are rejected; every record in either list needs an explicit non-negative integer Size; an omitted TotalSize is zero when the cache is empty or a complete record list proves it. No added query or prune.",
+    "regressions": "Both reviewer responses, related duplicate / missing-Size cases and the two zero shapes run through cap_dev_docker_builder_cache_after_build. Against the c3b9a3de script, 6 of the new cases fail."
+  },
+  "review_round_4": {
+    "reviewed_head": "4bdd2cb8404e3856f35e81a78f44f6fd477ad0f9",
+    "findings": "Three false passes read as 0 bytes: lower-case totalSize/totalCount beside an empty BuildCache or Items list (an empty list let the absent-TotalSize check pass), and lower-case totalSize beside TotalCount 1 with a Size 0 record.",
+    "fix": "A field name differing only in case from a canonical one, including a case-variant pair, is rejected like a duplicate key. An absent TotalSize is zero only with a non-empty record list or when every usage value is zero or empty. No added query or prune.",
+    "regressions": "The three reviewer responses plus case-conflict, record-level size, top-level buildCache and unknown-field cases run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage. All 7 fail against the 4bdd2cb8 script and pass now.",
+    "local_check": "Read-only on the development host: the function returned 7507044522 while `docker system df` printed `Build Cache|7.507GB`."
+  },
+  "review_round_5": {
+    "reviewed_head": "eb2006b97bfec9f8fa20e31c9300776116cc5f94",
+    "findings": "Four false passes: fields were checked by name but not by level (top-level TotalSize/TotalCount read as 0; BuildCache nested inside BuildCacheUsage read as 1; Total_Size read as 0), and Bash command substitution dropped a raw NUL, turning invalid JSON into 12.",
+    "fix": "Closed v1.52 schema per level (top, BuildCacheUsage, records), taken from moby docker-v29.1.3 types including the upstream \" Parents\" tag; unknown or misplaced keys and duplicates are unknown. The response is piped straight to the parser under pipefail, keeping the query exit code and the single timeout. No added query or prune.",
+    "regressions": "The three schema responses, a record carrying a usage field and the raw NUL case run through cap_dev_docker_builder_cache_after_build with 16GB and --keep-storage. All 5 fail against the eb2006b9 script and pass now.",
+    "local_check": "Read-only on the development host (Docker 29.7.2): the function returned 7507044522 while `docker system df` printed `Build Cache|7.507GB`. moby docker-v29.1.3 source read for the hosted shape: a non-verbose 1.52 build-cache response carries BuildCacheUsage (with Items) and the legacy BuildCache list; the hosted response itself was not observed."
+  },
+  "ci_return_1": {
+    "returned_head": "a8199e66bb5a86244ab9056ab2c33bff4c1eb3c5",
+    "failure": "Service suites (postgres) and the aggregate Service suites failed on one test, services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing (timing flake, 1 failed 634 passed). No file under services/ is changed by this task.",
+    "fix": "Merged dev, which carries 393c2178bc TEST-PANEL-LEASE-HANG-DETERMINISTIC-20261215 (deterministic version of that test). The task diff against dev is unchanged: the three declared artifacts only. scripts/deploy_nonprod_vm.sh and scripts/test_deploy_nonprod_vm.py are byte-identical to the previously reviewed head.",
+    "verification": "After the merge: bash -n scripts/deploy_nonprod_vm.sh passed; test_panel_lease_renewal.py 4 passed; scripts/test_deploy_nonprod_vm.py all 355 tests in three bounded batches: 66 passed, then 148 passed 2 skipped, then 139 passed; all exit 0."
+  }
+}

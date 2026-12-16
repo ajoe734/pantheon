@@ -190,6 +190,7 @@ class _RankedStubBackend:
         latency_ms: float,
         caller_decision_type: str | None = None,
         source_event_id: str | None = None,
+        request: Any = None,
     ) -> str:
         self.recorded_queries.append(
             {
