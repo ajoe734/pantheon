@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -131,6 +131,9 @@
   "review_round_23_hardening": {
     "1_shared_official_source_ref_and_daily_bars_date_verification": "Added shared verify_official_ref helper in acceptance/intraday_hosted.py and wired all three official source-ref sites: check_official_source_ref (sidecars), check_quarantine_originals reconciliation_fail detail.source_refs.official, and check_quarantine_originals reconciliation_official_row_conflict detail.source_refs.official list (with rec_official_reader propagated from check_readmitted_origin). For reader=='daily_bars' (matching intraday_reconcile.py:563-574, 628-634), requires exact keys {reader, path, line, line_sha256, content_digest, source_id}, exact session date path daily_bars/_manifest/date=<day>.json, line is None, source_id is None, non-zero 64-hex content_digest, official_available_at == <day>T14:30:00+08:00 on sidecars, checked_at >= <day>T14:30:00+08:00 on reconciliation_fail, single reader and single content_digest across reconciliation_official_row_conflict items, and same-line_sha256 reader agreement between sidecar and quarantine detail; preserves run_files legal write-date partition paths (.jsonl, positive int line, optional trimmed source_id, non-daily_bars paths), same-day official revisions, and existing volume basis without touching services/* or SD tolerances."
   },
+  "review_round_24_hardening": {
+    "1_official_line_sha256_receipt_and_quarantine_identity_consistency": "Extended verify_official_ref in acceptance/intraday_hosted.py to return (reader, line_sha256, content_digest, source_id) and wired out_official_refs + rec_official_source_id across check_official_source_ref, check_source_refs, check_quarantine_originals, check_readmitted_origin, day_rows, check_sessions, check_snapshot_origin, check_chain, and evaluate: (a) within a readmitted symbol-day, matching official line_sha256 across sidecar source_refs.official and quarantine detail.source_refs.official (reconciliation_fail and reconciliation_official_row_conflict, and within conflict item lists) must agree on explicit source_id (failing closed with readmit_quarantine_binding_mismatch); (b) across all valid reconciled/readmitted sidecars and unresolved reconciliation_fail / reconciliation_official_row_conflict quarantine details in the receipt, any shared official line_sha256 must map to a single (symbol, day, reader, source_id) identity (failing closed with official_source_ref_conflict across all conflicting sidecars, readmitted rows, unresolved quarantines, and chain day_rows), while preserving run_files legal write-date partitions, re-emitted byte-identical JSONL lines for the same (symbol, day, source_id), same-day different-hash revisions, and optional omitted/None source_id."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -139,43 +142,45 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 97,
+      "total_collected": 98,
       "batches": [
-        "Slice 0:28: 28 passed in 13.72s (exit 0)",
-        "Slice 28:43: 15 passed in 26.80s (exit 0)",
-        "Slice 43:52: 9 passed in 40.95s (exit 0)",
-        "Slice 52:64: 12 passed in 190.97s (exit 0)",
-        "Slice 64:80: 16 passed in 99.68s (exit 0)",
-        "Slice 80:86: 6 passed in 342.94s (exit 0)",
-        "Slice 86:90: 4 passed in 156.85s (exit 0)",
-        "Slice 90:93: 3 passed in 168.85s (exit 0)",
-        "Slice 93:96: 3 passed in 163.64s (exit 0)",
-        "Slice 96:97 (test_round23): 1 passed in 76.94s (exit 0)"
+        "Slice 0:28: 28 passed in 19.61s (exit 0)",
+        "Slice 28:43: 15 passed in 33.96s (exit 0)",
+        "Slice 43:52: 9 passed in 47.29s (exit 0)",
+        "Slice 52:64: 12 passed in 173.62s (exit 0)",
+        "Slice 64:80: 16 passed in 102.40s (exit 0)",
+        "Slice 80:86: 6 passed in 273.08s (exit 0)",
+        "Slice 86:90: 4 passed in 157.34s (exit 0)",
+        "Slice 90:93: 3 passed in 153.61s (exit 0)",
+        "Slice 93:96: 3 passed in 154.71s (exit 0)",
+        "Slice 96:98 (test_round23 + test_round24): 2 passed in 151.71s (exit 0)"
       ],
-      "summary": "97 passed / 97 collected (0 failed, 0 skipped)"
+      "summary": "98 passed / 98 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 66.46s (exit 0)",
-        "Slice 116:232: 116 passed in 90.41s (exit 0)",
-        "Slice 232:348: 116 passed in 71.45s (exit 0)"
+        "Slice 0:116: 116 passed in 65.24s (exit 0)",
+        "Slice 116:232: 116 passed in 83.85s (exit 0)",
+        "Slice 232:348: 116 passed in 62.31s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 2.41s (exit 0)"
+      "summary": "22 passed in 2.39s (exit 0)"
     },
     "post_fix_intraday_reconcile_and_bounds_suites": {
       "files": [
-        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified): 88 passed in 49.62s (exit 0)",
-        "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 6 passed in 24.60s (exit 0)"
+        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified): 88 passed in 37.01s (exit 0)",
+        "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 6 passed in 16.67s (exit 0)"
       ]
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round24_run_files_line_sha256_consistency": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains 2026-11-13: built 2026-11-12 normal pass and 2026-11-13 minute-close-120 fail -> 09:30Z refetch -> 10:00Z readmit_after_refetch from 2026-11-16/run-01.jsonl (source_id=src-rf-1); preserves same-day different-hash revision on 2026-11-17/run-02.jsonl (source_id=src-rf-2, close=104.2), re-emitted byte-identical JSONL line for same (symbol, day, source_id) on different path/line, run_files reconciliation_official_row_conflict -> readmit_after_refetch, and optional source_id=None on both sides",
+      "negative_round24_run_files_line_sha256_conflicts": "exit 1, verdict=unproven across all 10 negative cases: rejects 11/13 sidecar official+official_row_hash swapped to 11/12 line 1 (sessions=18, both days official_source_ref_conflict + 11/13 quarantine rejected), 11/13 sidecar/quarantine source_id='other-source'/None/omitted on shared line_sha256 (sessions=19, readmit_quarantine_binding_mismatch), line_sha256-only control (sessions=19, official_source_hash_mismatch), quarantine-detail-only 11/12 swap under revised 11/13 (sessions=18, official_source_ref_conflict), cross-symbol 2330/11/12 borrowing 2603/11/12 (official_source_ref_conflict), unresolved 2317/10/12 quarantine detail borrowing 2603/11/12 (quarantined=[] + official_source_ref_conflict), run_files reconciliation_official_row_conflict sidecar/duplicate-item source_id mismatch (readmit_quarantine_binding_mismatch), and 22-session 2603/11/12 borrowing 2330/11/11 T-day ref (chain:c1 official_source_ref_conflict)",
       "positive_round23_official_source_ref_daily_bars_and_run_files": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains 2026-11-13: built 2026-11-10 and 2026-11-13 identical OHLCV via DailyBarsStore.write_day + OfficialDaily.from_snapshot(reader='daily_bars') across Shape A (readmit_after_refetch), Shape B (same-day revision reconcile_symbol_day), normal reconciled 2026-11-12 day, reconciliation_official_row_conflict -> readmit_after_refetch, daily_bars + 4-component volume basis, and run_files legal write-date partitions (2026-11-16/run-01.jsonl -> 2026-11-17/run-02.jsonl -> 2026-11-18/run-03.jsonl)",
       "negative_round23_official_source_ref_tampering": "exit 1, verdict=unproven, sessions=19 (target day excluded from sessions and readmitted): rejects sidecar source_refs.official.path -> date=2026-11-10.json or date=2099-12-31.json or full 2026-11-10 ref swap with synced official_row_hash across Shape A/B (-> official_source_ref_invalid), quarantine detail.source_refs.official.path -> date=2026-11-10.json or full 2026-11-10 swap across Shape A/B (-> readmit_quarantine_binding_mismatch), deleted/empty/all-zero content_digest (-> missing_native_source_refs / official_source_ref_invalid / readmit_quarantine_binding_mismatch), missing/invalid reader, non-null line/source_id, wrong official_available_at/early checked_at, reconciliation_official_row_conflict single-item wrong date/swap/deleted/mismatched content_digest (-> readmit_quarantine_binding_mismatch), normal reconciled 2026-11-12 wrong-date path (-> official_source_ref_invalid), and run_files sidecar pointing to daily_bars/_manifest/date=2026-11-10.json or 2026-11-13.json (-> official_source_ref_invalid)",
       "positive_round22_quarantine_shard_and_incoming_dataset_and_null_stamps": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains target day across _setup_2603_readmitted (omitted stamps/dataset and explicit dataset='tw_price_1m'), native FinMindTaiwanKBarAdapter.normalize_kbar_payload no_official_row -> readmit_after_refetch (explicit JSON null reconciled_at/bar_availability_ts and omitted dataset), and _quarantine_via_backfill_conflict -> readmit_after_refetch (omitted dataset and explicit dataset='tw_price_1m')",
