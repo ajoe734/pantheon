@@ -1,7 +1,10 @@
 """Offline contract examples. No fits, Registry mutations or hosted evidence."""
 import copy
 import json
+import subprocess
+import sys
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -127,8 +130,24 @@ def test_native_chain_is_read_only(tmp_path, capture, capsys):
     assert before == {p: p.read_bytes() for p in tmp_path.iterdir()}
 
 
+def test_cli_without_training_dependencies(tmp_path, capture):
+    write_capture(tmp_path, capture)
+    script = """
+import runpy, sys
+sys.modules.update(dict.fromkeys(("numpy", "pandas", "services.research.regime")))
+runpy.run_module("acceptance.regime_hosted", run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), "--tenant", TENANT, "--session", DAY],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["counts"]["checked_packets"] == 2
+
+
 @pytest.mark.parametrize("path,value", [
     ("models.0.version", ""), ("models.0.approval_decision_id", None), ("models.0.artifact_state", "candidate"),
+    ("models.0.approver", "other"), ("models.0.evaluation_summary.validation.protocol.cadence_sessions", 5),
     ("models.0.metadata.scope", "live"), ("models.0.metadata.model_version", "unregistered"),
     ("models.0.evaluation_summary.validation.passed", False),
     ("models.0.evaluation_summary.validation.gates.history.value", 20),
@@ -264,3 +283,12 @@ def test_model_version_tracks_registry_fingerprint(tmp_path, capture):
 def test_governance_folds_must_cover_history(tmp_path, capture):
     capture["models"][0]["evaluation_summary"]["validation"]["folds"][0]["test_sessions"] = 1
     assert check(tmp_path, capture)["reasons"] == ["models.walk_forward_gap"]
+
+
+@pytest.mark.parametrize("gate,relaxed", [
+    ("history", 2449), ("refits", 2), ("label_stability", 0.79),
+    ("expected_duration_sessions", 4), ("switches_per_year", 7),
+])
+def test_receipt_cannot_relax_governance_limits(tmp_path, capture, gate, relaxed):
+    capture["models"][0]["evaluation_summary"]["validation"]["gates"][gate]["threshold"] = relaxed
+    assert check(tmp_path, capture)["reasons"] == ["models.validation_gate_failed"]

@@ -36,11 +36,22 @@ from services.execution.lean_runtime.instrument_candidates import is_trading_day
 from services.persona import persona_cycle_controller as controller
 from services.registry.regime.evaluator import HORIZONS, MARKET, MAX_STALE_DAYS, MODEL_AXES, MODEL_FAMILY, model_set_version
 from services.registry.regime.store import market_state_id
-from services.research.regime.features import RegimeConfig
-from services.research.regime.registration import APPROVER, _semver
 
 SERVICES = Path(__file__).resolve().parents[1] / "services"
 FILES = ("models", "market", "evaluations", "strategies", "roster", "runs", "packets")
+
+# Pin the paper receipt contract from services/research/regime/{features,registration}.py.
+# Reading a capture must not require the model training environment.
+APPROVER = "regime-validation-gate"
+VOLATILITY_CADENCE = {"short": 1, "medium": 5}
+GATE_LIMITS = {"history": 2450, "refits": 3, "label_stability": 0.8,
+               "expected_duration_sessions": 5, "switches_per_year": 6}
+
+
+def registry_version(checksum):
+    """Registry registration._semver uses the first 48 bits of the fingerprint."""
+    n = int(checksum[:12], 16)
+    return f"1.{n % 100000}.{(n // 100000) % 100000}"
 
 
 class Unproven(ValueError):
@@ -102,13 +113,8 @@ def validation(entry, meta):
     need(positive(rows) and positive(cadence) and rows == meta["training_sessions"]
          and protocol["inference"] == "filtered_online_only"
          and protocol["window"] == "expanding", "training_history_invalid")
-    config = RegimeConfig()
-    expected_cadence = config.volatility_return_window[meta["horizon"]] if meta["axis"] == "volatility" else 1
+    expected_cadence = VOLATILITY_CADENCE[meta["horizon"]] if meta["axis"] == "volatility" else 1
     need(cadence == expected_cadence, "training_cadence_mismatch")
-    limits = {"history": config.min_training_sessions, "refits": config.min_refits,
-              "label_stability": config.min_label_stability,
-              "expected_duration_sessions": config.min_expected_duration_sessions,
-              "switches_per_year": config.max_switches_per_year}
     gates = report["gates"]
     need(gates["history"]["value"] == rows * cadence
          and isinstance(report["folds"], list)
@@ -116,11 +122,11 @@ def validation(entry, meta):
     end = None
     for fold in report["folds"]:
         start, length = fold["train_sessions"], fold["test_sessions"]
-        need(positive(start) and positive(length) and start >= config.min_training_sessions
+        need(positive(start) and positive(length) and start >= GATE_LIMITS["history"]
              and (end is None or start == end), "walk_forward_gap")
         end = start + length
     need(end == rows * cadence, "walk_forward_incomplete")
-    for name, limit in limits.items():
+    for name, limit in GATE_LIMITS.items():
         gate = gates[name]
         value, threshold = gate["value"], gate["threshold"]
         need(gate["passed"] is True and type(value) in (int, float)
@@ -147,7 +153,7 @@ def check_models(entries, session):
         method = meta["model_family"]
         library = meta["library"].split(" ", 1)[-1]
         need(entry["strategy_id"] == family and entry["artifact_type"] == "model_artifact"
-             and entry["version"] == _semver(checksum)
+             and entry["version"] == registry_version(checksum)
              and meta["regime_classifier"] is True and meta["model_artifact_id"] == artifact
              and method == ("markov_switching" if axis == "volatility" else "jumpmodels-cjm") and text(library)
              and meta["model_version"] == f"{method}@{library}/{artifact}", "model_version_invalid")
