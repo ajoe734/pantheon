@@ -1,0 +1,188 @@
+"""Offline W3 lineage check: one discovery strategy, from its origin to a running paper binding.
+
+Original card: DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110 (keeps hosted and real-browser acceptance).
+
+Reads one directory of unmodified owner GET readbacks for a single pool member. No network,
+store construction, worker tick or write. GET sources (tenant scoped, read principals):
+
+* member.json    registry  GET /api/registry/entries/{artifact_ref}
+* origin.json    the one origin the member artifact cites in ``provenance_refs``:
+                 ``registry:<id>`` -> registry GET /api/registry/entries/<id> (alpha template);
+                 ``source:<id>``   -> source ingest GET /api/source-ingest/source-records/<id>
+* pool.json      persona   GET /api/personas/{persona_id}/strategy-pool/versions/{pool_version}
+* history.json   BFF       GET /bff/personas/{persona_id}/strategy-pool/publish-history
+* envelope.json  registry  GET /api/registry/entries/{envelope_artifact_id}
+* bindings.json  BFF       GET /api/v1/runtime-bindings
+
+``pool_version`` and ``envelope_artifact_id`` are those of the envelope the persona's paper
+binding currently runs. Every segment is judged against the same member artifact, so evidence
+of two strategies cannot be combined. Exit 0 only when every segment passes; otherwise 1.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from acceptance.discovery_evolution import Pending, baseline, identifier, match, publication, read, require
+from acceptance.persona_pool_refill_day import RUNNING_STATUS, _rows, _surface_problem
+from services.control_plane.bff.persona_provisioning_coordinator import deterministic_provisioning_ids
+from services.control_plane.bff.persona_provisioning import ProvisioningRecord
+from services.registry.models import BUILTIN_TENANT
+from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
+
+SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
+
+
+def resolved(node, params):
+    """Expression with every declared constant substituted, so rule and template compare by value."""
+    if isinstance(node, list):
+        return [resolved(item, params) for item in node]
+    if not isinstance(node, dict):
+        return node
+    if "const_param" in node:
+        require(node["const_param"] in params, "undeclared_rule_constant")
+        return {"const": params[node["const_param"]]}
+    return {key: resolved(value, params) for key, value in node.items()}
+
+
+class Member:
+    def __init__(self, root, tenant, persona):
+        self.root, self.tenant, self.persona = root, tenant, persona
+        self.entry = read(root, "member.json")["entry"]
+        self.ref = identifier(self.entry["registry_id"])
+        self.meta = self.entry["metadata"]
+        match(self.entry, owner_tenant=tenant)
+        match(self.meta, tenant_id=tenant, persona_id=persona, execution_context="paper")
+        self.artifact = self.meta["strategy_artifact"]
+        self.checksum = strategy_artifact_checksum(self.artifact)
+        match(self.entry, checksum=self.checksum)
+
+    def factor_rule(self):
+        match(self.artifact["strategy_logic"], kind="factor_rule_v1")
+        validate_strategy_artifact(self.artifact)
+        return dict(artifact_ref=self.ref, version=identifier(self.entry["version"]), checksum=self.checksum)
+
+    def origin(self):
+        cited = [r for r in self.artifact["provenance_refs"] if r.startswith(("registry:", "source:"))]
+        require(cited, "no_source_or_template_cited")
+        body = read(self.root, "origin.json")
+        template_id = identifier(self.meta["template_id"])
+        demand = identifier(self.meta["demand_ref"])
+        if "source_record" in body:
+            record = body["source_record"]
+            ref = "source:" + identifier(record["source_id"])
+            require(ref in cited, "source_record_not_cited")
+            if record.get("tenant_id") is not None:
+                match(record, tenant_id=self.tenant)
+            # Card registration names the compiled artifact itself as its template.
+            require(template_id == self.artifact["artifact_id"], "card_registration_mismatch")
+            return dict(kind="source_record", ref=ref)
+        template_entry = body["entry"]
+        ref = "registry:" + identifier(template_entry["registry_id"])
+        require(ref in cited, "template_not_cited")
+        require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT, None), "foreign_template")
+        template = template_entry["metadata"]["alpha_template"]
+        match(template, template_id=template_id)
+        params = self.artifact["parameters"]
+        logic = self.artifact["strategy_logic"]
+        require(resolved(logic["signal"], params) == resolved(template["expression"], params),
+                "rule_differs_from_template")
+        require(all(item in logic["inputs"] for item in template["inputs"]), "rule_inputs_differ_from_template")
+        require(demand in self.artifact["lineage"]["source_run_ids"], "unbound_discovery_demand")
+        return dict(kind="alpha_template", ref=ref, template_id=template_id)
+
+    def oos_admission(self):
+        proof = baseline(self.entry, self.tenant, self.persona, self.ref, self.checksum)
+        return dict(backtest_run_id=proof["backtest_run_id"], oos_sharpe=proof["oos_sharpe"],
+                    approval_decision_id=identifier(self.entry["approval_decision_id"]))
+
+    def published(self):
+        pool = read(self.root, "pool.json")
+        history = read(self.root, "history.json")["data"]
+        entry = publication(pool, history, self.tenant, self.persona, pool.get("pool_version"))
+        return pool, entry
+
+    def pool_publication(self):
+        pool, published = self.published()
+        live = [m for m in pool["members"] if m["artifact_ref"] == self.ref and m["stage"] != "removed"]
+        require(len(live) == 1, "not_a_live_pool_member")
+        member = live[0]
+        match(member, checksum=self.checksum, baseline_ref=identifier(self.entry["approval_decision_id"]))
+        if member.get("demand_ref") is not None:
+            match(member, demand_ref=self.meta.get("demand_ref"))
+        pin = next(p for p in published["members"] if p["artifact_ref"] == self.ref)
+        match(pin, version=self.entry["version"], virtual_only=False)
+        require(pin["risk_weight"] > 0, "no_paper_risk_weight")
+
+        envelope_entry = read(self.root, "envelope.json")["entry"]
+        match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
+              artifact_state="approved")
+        envelope = envelope_entry["metadata"]["strategy_artifact"]
+        match(envelope, artifact_id=published["envelope_artifact_id"], version=published["envelope_version"])
+        match(envelope_entry, checksum=strategy_artifact_checksum(envelope))
+        match(envelope["parameters"], pool_version=pool["pool_version"], pool_digest=published["pool_digest"])
+        pinned = [m for m in envelope["strategy_logic"]["members"] if m["member_id"] == self.ref]
+        require(len(pinned) == 1, "member_not_in_envelope")
+        match(pinned[0], checksum=self.checksum, virtual_only=False)
+        require(strategy_artifact_checksum(pinned[0]["artifact"]) == self.checksum, "envelope_artifact_differs")
+        return dict(pool_version=pool["pool_version"], stage=member["stage"],
+                    envelope_artifact_id=published["envelope_artifact_id"],
+                    envelope_version=published["envelope_version"])
+
+    def paper_runtime(self):
+        _, published = self.published()
+        body = read(self.root, "bindings.json")
+        rows = _rows(body)
+        require(rows is not None and not _surface_problem(body, "runtime_binding_list"),
+                "runtime_binding_read_unavailable")
+        ids = deterministic_provisioning_ids(ProvisioningRecord(
+            tenant_id=self.tenant, idempotency_key="pool-publish", request_hash="",
+            normalized_name="", persona_id=self.persona, request_payload={}))
+        live = [r for r in rows if r.get("capital_pool_id") == ids.capital_pool_id
+                and r.get("status") == RUNNING_STATUS]
+        require(live, "published_but_not_running")
+        require(len(live) == 1, "ambiguous_running_binding")
+        match(live[0], artifact_id=published["envelope_artifact_id"],
+              artifact_version=published["envelope_version"], deployment_mode="paper")
+        tenant = (live[0].get("metadata") or {}).get("tenant_id")
+        require(tenant in (None, self.tenant), "foreign_binding")
+        return dict(runtime_id=identifier(live[0]["runtime_id"]), capital_pool_id=ids.capital_pool_id)
+
+
+def _segment(judge):
+    try:
+        return dict(status="passed", **judge())
+    except Pending as exc:
+        return dict(status="missing", reason=str(exc))
+    except (KeyError, TypeError, ValueError, AttributeError, StopIteration, OSError) as exc:
+        # Only the error class: readback contents never reach the report.
+        return dict(status="missing", reason="unreadable:" + type(exc).__name__)
+
+
+def evaluate(root, tenant, persona):
+    try:
+        member = Member(Path(root), identifier(tenant), identifier(persona))
+    except (Pending, KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        reason = str(exc) if isinstance(exc, Pending) else "unreadable:" + type(exc).__name__
+        return dict(passed=False, member=dict(status="missing", reason=reason),
+                    segments={name: dict(status="missing", reason="member_unverified") for name in SEGMENTS})
+    segments = {name: _segment(getattr(member, name)) for name in SEGMENTS}
+    return dict(passed=all(s["status"] == "passed" for s in segments.values()),
+                member=dict(status="passed", tenant_id=tenant, persona_id=persona, artifact_ref=member.ref),
+                segments=segments)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--snapshot", required=True, help="directory of owner GET readbacks for one member")
+    parser.add_argument("--tenant", required=True)
+    parser.add_argument("--persona", required=True)
+    args = parser.parse_args(argv)
+    report = evaluate(args.snapshot, args.tenant, args.persona)
+    print(json.dumps(report, sort_keys=True, ensure_ascii=False))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
