@@ -1,0 +1,196 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-4",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_commit": "d6f09a3bcf64d7f384f67268f69e7c788af4f86b",
+  "previous_delivery": {
+    "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-3",
+    "pr": 8989,
+    "merge_commit": "6a004d44f0d5b27817d57277fa51033cc026c028",
+    "ancestor_verified": true
+  },
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "reproduction": {
+    "entry_point": "services.search.evaluation.run_retrieval_eval.replay_batch",
+    "environment": "Isolated disposable pgvector:0.8.0-pg16 container with SEARCH_EVIDENCE_BACKEND=postgres and SEARCH_EVIDENCE_LOAD_MODE=streaming",
+    "base_commit": "d6f09a3bcf64d7f384f67268f69e7c788af4f86b",
+    "raw_same_tenant_knowledge_objects": 2001,
+    "authorized_knowledge_objects": 3,
+    "ranked_count": 0,
+    "refusals": [
+      {
+        "reason": "candidate_scope_unavailable",
+        "detail": "EvidenceValidationError: list_knowledge_objects exceeds the bounded streaming cap; use fetch_knowledge_object_page",
+        "query_log_ids": [
+          "q0"
+        ]
+      }
+    ]
+  },
+  "failure_comparison": [
+    {
+      "case": "2001 same-tenant raw knowledge objects with 3 authorized objects",
+      "before": "Refused with candidate_scope_unavailable (EvidenceValidationError: list_knowledge_objects exceeds the bounded streaming cap)",
+      "after": "All 5 comparison modes complete via replay_batch and CLI with candidate_count=3 and expected ranker_versions"
+    },
+    {
+      "case": "Exact page boundaries (200, 400, 401, 2000, 2001 with page_size=200)",
+      "before": "Unavailable above 2000 raw objects",
+      "after": "All authorized objects at boundary positions included; 5 modes complete"
+    },
+    {
+      "case": "Fixed scan boundary (max_append_id) and cursor monotonicity",
+      "before": "list_knowledge_objects materialized rows without fixed snapshot boundary",
+      "after": "Rows appended above max_append_id mid-scan are excluded; non-increasing or out-of-bound append_id refuses with candidate_scope_unavailable"
+    },
+    {
+      "case": "More than MAX_CANDIDATES (2001) authorized objects",
+      "before": "Refused with candidate_scope_unavailable before authorization when streaming",
+      "after": "Refused with candidate_scope_exceeds_bound; comparison.status=incomplete and metrics=[] (2000 exact bound accepted offline)"
+    },
+    {
+      "case": "Index missing or mismatched source/evidence_item/bundle",
+      "before": "Refused with candidate_scope_mismatch",
+      "after": "Preserved: refused with candidate_scope_mismatch; CLI exits 2 with comparison.status=incomplete and metrics=[]"
+    },
+    {
+      "case": "Cross-tenant same-id twin and legacy tenant-less object",
+      "before": "Cross-tenant ignored/denied; legacy tenant-less refused with candidate_scope_mismatch",
+      "after": "Preserved: cross-tenant same-id twin skipped without collision; legacy tenant-less refused with candidate_scope_mismatch"
+    },
+    {
+      "case": "keyword_terms present on request",
+      "before": "keyword_fallback refused with mode_unavailable (keyword_terms_require_postgres_retrieval)",
+      "after": "Preserved: keyword_fallback refused with mode_unavailable; other 4 modes rank"
+    }
+  ],
+  "scope": {
+    "streaming_scan": "replay_rankings._authorized_scope iterates _iter_candidate_pages using pg_store.fetch_knowledge_object_page with a fixed SELECT MAX(append_id) upper bound and strictly increasing append_id cursor. Unmodified PostgresStreamingEvidenceRepository runs over one read-only session (_ReadOnlyStreamingSession) with per-page scoped batch point reads (_batch_read_scoped) under QUERY_READ_STATEMENT_TIMEOUT_MS, applying context.permits and tenant ownership validation per object.",
+    "bounded_keyword_path": "SearchGateway keyword_fallback and hybrid_rerank _bm25_rerank read only _BoundedEvidenceView constructed from the verified authorized candidates (<= MAX_CANDIDATES=2000), eliminating the second full repository enumeration.",
+    "invariants_preserved": "MAX_CANDIDATES (2000), pg_store._STREAM_LIST_CAP (2000), SearchAccessContext.permits, index consistency checks, all 5 comparison modes, small-corpus parity, time-cutoff min(recorded_at, as_of), and keyword_terms refusal remain unchanged. Online search and index admission paths were not modified.",
+    "runtime_budget": {
+      "new_persistent_writers": 0,
+      "new_tables_or_schedules": 0,
+      "incremental_persisted_bytes_per_day": 0,
+      "memory_bound": "O(page_size + authorized_candidates <= 2000)"
+    }
+  },
+  "verification": {
+    "environment": "Temporary checkout-scoped Python 3.12.3 venv in $TMPDIR with ranx 0.3.21, jieba 0.42.1, psycopg 3.3.6 (Batches A+B); worker dependency Python without ranx (Batch C, matching branch-ci.yml); offline fakes plus disposable pgvector/pgvector:0.8.0-pg16 container on localhost using fixed test vectors and space-separated lexical tokens.",
+    "setup": "Offline and isolated PostgreSQL streaming tests in test_retrieval_replay_streaming.py reuse the test_index_one_active_row_per_page.py pgvector_dsn disposable container fixture (labelled via scripts/disposable_container.py) with isolated <schema>.source_evidence tables and read-only replay sessions. No hosted environment or real query logs were touched.",
+    "exit_code": 0,
+    "passed": 106,
+    "skipped": 0,
+    "failed": 0,
+    "seconds": 225.07,
+    "by_suite": [
+      {
+        "file": "test_retrieval_replay_context.py",
+        "passed": 35,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "file": "test_retrieval_eval_replay.py",
+        "passed": 36,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "file": "test_retrieval_replay_streaming.py",
+        "passed": 19,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "file": "test_search_memory_bound.py",
+        "passed": 16,
+        "skipped": 0,
+        "failed": 0
+      }
+    ],
+    "batches": [
+      {
+        "name": "batch_a_replay_and_streaming",
+        "command": "timeout 600 <tmp-venv>/bin/python -m pytest -q -rs --tb=short --durations=10 --junitxml=<tmp>/pytest-replay.xml services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_streaming.py",
+        "exit_code": 0,
+        "passed": 90,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 176.06
+      },
+      {
+        "name": "batch_b_memory_bound_standalone",
+        "command": "timeout 300 <tmp-venv>/bin/python -m pytest -q -rs --tb=short --durations=10 --junitxml=<tmp>/pytest-memory.xml services/search/tests/test_search_memory_bound.py",
+        "exit_code": 0,
+        "passed": 16,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 49.01
+      },
+      {
+        "name": "batch_c_ci_exact_single_process_without_ranx",
+        "command": "timeout 300 <dependency-python> -m pytest -q -p no:cacheprovider -rs --tb=short --junitxml=<tmp>/pytest-ci-like.xml services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_streaming.py services/search/tests/test_search_memory_bound.py",
+        "exit_code": 0,
+        "passed": 95,
+        "skipped": 11,
+        "failed": 0,
+        "seconds": 59.25,
+        "by_suite": [
+          {
+            "file": "test_retrieval_replay_context.py",
+            "passed": 35,
+            "skipped": 0,
+            "failed": 0
+          },
+          {
+            "file": "test_retrieval_eval_replay.py",
+            "passed": 26,
+            "skipped": 10,
+            "failed": 0
+          },
+          {
+            "file": "test_retrieval_replay_streaming.py",
+            "passed": 18,
+            "skipped": 1,
+            "failed": 0
+          },
+          {
+            "file": "test_search_memory_bound.py",
+            "passed": 16,
+            "skipped": 0,
+            "failed": 0
+          }
+        ]
+      }
+    ],
+    "isolated_pg_observed": {
+      "raw_objects_scanned": 2001,
+      "authorized_candidates": 3,
+      "peak_candidates": 3,
+      "skipped_unauthorized_objects": 1998,
+      "cli_queries_replayed": 150,
+      "cli_replay_rows": 750,
+      "cli_exit_code": 0,
+      "cli_mismatch_exit_code": 2,
+      "writes_performed": 0
+    },
+    "cleanup": "Verified no leftover pantheon-repro-dev4-* or pantheon-one-row-page-* Docker containers remain after the run.",
+    "hosted_distinction": "All passing runs are offline and isolated disposable-PostgreSQL wiring/boundary verifications; they do not substitute for hosted dev execution or retrieval quality measurement."
+  },
+  "residual_findings": [
+    {
+      "file": "services/search/tests/test_search_memory_bound.py",
+      "test": "test_streaming_drain_peak_memory_depends_on_batch_not_row_count",
+      "severity": "low",
+      "detail": "_GeneratedKoTable.connect() defines a nested `class Conn` with closure cycles on every call (~260 cyclic classes during the 4,000-row drain); when `ranx` is imported earlier in the same pytest process (~252k GC-tracked module objects vs ~8.7k baseline), CPython's gen-2 GC heuristic (long_lived_pending / long_lived_total > 0.25) defers collection during the 4,000-row loop, causing peaks[4_000] (~922 KB) to exceed peaks[500] * 1.5 (~858 KB). Passes cleanly in its own pytest process (16/16) and in the single-process CI environment without ranx. Left test_search_memory_bound.py untouched as out of scope."
+    }
+  ],
+  "handback": [
+    "Parent task RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted real-query evaluation, natural-sample thresholds, and keep/switch model decision.",
+    "Reattachment point: services/search/evaluation/replay_rankings.py now supports streaming corpora > 2000 raw objects for replay_batch and CLI main() once serving-path signed context receipts are bound in record_query (pending shared manifest handoff).",
+    "No hosted operations, real queries, or production schema/limit changes were performed."
+  ]
+}

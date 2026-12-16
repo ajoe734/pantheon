@@ -379,6 +379,26 @@ def test_cli_refuses_a_missing_evidence_store(tmp_path, monkeypatch, capsys):
     assert report["status"] == "unavailable" and "--evidence-store" in report["reason"]
 
 
+def test_keyword_fallback_reads_bounded_verified_view_without_relisting(tmp_path, monkeypatch, plain_text):
+    repository = _corpus(tmp_path / "e.jsonl")
+    backend = _Index(repository)
+    row = _row()
+    list_calls: list[object] = []
+    original_list = repository.list_knowledge_objects
+
+    def _counting_list(tenant_id=replay_rankings._UNSCOPED):
+        list_calls.append(tenant_id)
+        return original_list(tenant_id=tenant_id)
+
+    monkeypatch.setattr(repository, "list_knowledge_objects", _counting_list)
+    ranked, refusals = _replay([row], {"q0": _context(row)}, repository, backend)
+    assert refusals == []
+    # Only the initial scope scan calls list_knowledge_objects (tenant + legacy); keyword_fallback
+    # and hybrid_rerank read the bounded verified view without re-listing the repository.
+    assert list_calls == ["default", None]
+    assert set(_by_mode(ranked)) == set(runner.RANKER_MODES)
+
+
 # ---- isolated pgvector -------------------------------------------------------
 
 
