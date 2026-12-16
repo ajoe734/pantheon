@@ -26,11 +26,15 @@ PAPER = SourceRecord("paper-1", "papers", "paper", "private title", "private ref
 
 @pytest.fixture
 def theme():
+    return _theme("2026-11-18", "2026-11-18T09:00:00Z", "2026-11-18T09:05:00Z")
+
+
+def _theme(day, event, available):
     post = {
         "kind": "theme_post", "tenant_id": TENANT, "platform": "ptt",
-        "week": "2026-W47", "day": "2026-11-18", "author": "hashed",
-        "available": "2026-11-18T09:05:00Z", "first_seen": "2026-11-18T09:05:00Z",
-        "event_time": "2026-11-18T09:00:00Z", "source_id": "raw-post",
+        "week": "2026-W47", "day": day, "author": "hashed",
+        "available": available, "first_seen": available,
+        "event_time": event, "source_id": "raw-post",
         "post_id": "post-1", "excerpt": QUOTE,
     }
     rows = community_theme_rows_from_ledger(
@@ -218,6 +222,22 @@ def test_only_attributable_weekly_themes_count(snapshots, theme, issue):
     assert result["verdict"] == "failed"
     assert result["missing_origins"] == ["community_theme"]
     assert result["errors"] == {"origin_mismatch" if issue == "raw_post" else "invalid_weekly_theme": 1}
+
+
+@pytest.mark.parametrize("day,event,available,valid", [
+    ("2026-11-15", "2026-11-15T15:59:59Z", "2026-11-18T09:05:00Z", False),
+    ("2026-11-16", "2026-11-15T16:00:00Z", "2026-11-18T09:05:00Z", True),
+    ("2026-11-18", "2026-11-18T09:05:01Z", "2026-11-18T09:05:00Z", False),
+    ("2026-11-22", "2026-11-22T15:59:59Z", "2026-11-23T09:05:00Z", True),
+    ("2026-11-23", "2026-11-22T16:00:00Z", "2026-11-22T16:00:00Z", False),
+])
+def test_weekly_post_event_window(snapshots, day, event, available, valid):
+    ledger, queue, add = snapshots
+    add(PAPER, "paper")
+    add(_theme(day, event, available), "community_theme")
+    result = probe.check(ledger, queue, TENANT)
+    assert result["verdict"] == ("passed" if valid else "failed")
+    assert result["errors"] == ({} if valid else {"invalid_weekly_theme": 1})
 
 
 def test_pruned_history_fails_unless_outside_requested_window(snapshots, theme):

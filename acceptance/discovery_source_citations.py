@@ -19,7 +19,7 @@ from pathlib import Path
 from jsonschema import Draft7Validator
 
 from services.source_ingestion.connectors.base import SourceRecord
-from services.source_ingestion.connectors.collector_bundle import _feature_time, _theme_week_bounds
+from services.source_ingestion.connectors.collector_bundle import _TAIPEI_TZ, _feature_time, _theme_week_bounds
 from services.source_ingestion.distillation_worker import (
     PRUNED_PAYLOAD_JSON,
     source_version_digest_matches,
@@ -72,7 +72,12 @@ def _weekly_theme(source: SourceRecord) -> bool:
             return False
         if not all(isinstance(post.get(key), str) and post[key].strip() for key in ("source_id", "post_id")):
             return False
-        if _feature_time(post["available_time"]) > available:
+        # The collector groups by local event day. Late arrivals can become
+        # available after week close, up to the digest's availability time.
+        event = _feature_time(post["event_time"])
+        if not start <= event.astimezone(_TAIPEI_TZ).date() <= end:
+            return False
+        if not event <= _feature_time(post["available_time"]) <= available:
             return False
     return (
         source.source_id in identities
