@@ -64,8 +64,8 @@
   "The checker does not rerun the backtest. The full evaluation is not an owner readback, so its protocol and benchmark prerequisites, and the figures themselves, rest on the registry owner's verification at registration (owner_verified_binding). Recorded transaction costs, fold counts and profit share are rechecked from the recorded details."
  ],
  "verification": {
-  "acceptance/test_discovery_paper_lineage.py": "279 passed",
-  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "447 passed",
+  "acceptance/test_discovery_paper_lineage.py": "343 passed",
+  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "511 passed",
   "scripts/ci_test_inventory.py check": "ok",
   "git diff --check": "clean"
  },
@@ -128,5 +128,14 @@
   "regression": "the current test file run against the reopened checker: 37 failed, 242 passed; against the fixed checker: 279 passed",
   "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 447 passed; ci_test_inventory ok; git diff --check clean",
   "limit": "the binding list must include the retired replaced binding; a list that omits it reports replaced_binding_unverified (fail closed)"
+ },
+ "review_rework_10": {
+  "reopened_head": "a6c8c2c937ee9f4941186469c4d8159dc61ebbc0",
+  "findings": "three false passes: Registry view outer deployment_stage (member or envelope canary/live) and loader attestation registry_deployment_stage unchecked; load attestation plan runtime action, transition, capital scale, rollback target and allowed scope unchecked, and replaced parent status or tenant unchecked; admission recorded trial_frequency, undefined_sharpe, and screen_contribution comparison (another run id, negative improvement) unchecked",
+  "reused_logic": "deploy_authority.py paper contract (registry stages none/paper, plan scale/rollback/runtime action, paper scope); RuntimeBindingStore.cutover (source retired, retired_at); ReplicationGate._is_unmodified_default_screen/_is_registered_entry_only and DAILY_BAR_FREQUENCY; GateConfig.min_screen_oos_sharpe_improvement",
+  "positive_fixtures": "member and envelope readbacks carry the view deployment_stage; publisher fixture takes plan scale, rollback, transition and action from the real publisher plan, and stamps retired_at on the replaced binding the fake runtime omits; the default screen keeps its no-comparison positive (real GET chain unchanged); a full screen comparison positive covers the Sharpe and total-return fallback metrics",
+  "regression": "the current test file run against the reopened checker: 59 failed, 284 passed; against the fixed checker: 343 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 511 passed; ci_test_inventory ok; git diff --check clean",
+  "limit": "only the daily gate is recomputed: an intraday or non-1d recorded run is reported not_daily_backtest (fail closed). A screened artifact that is neither the default screen nor entry-only and lacks screen_contribution is reported screen_not_compared."
  }
 }

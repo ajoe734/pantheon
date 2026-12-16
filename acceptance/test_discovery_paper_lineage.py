@@ -119,10 +119,13 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     return publication_of(entry, artifact, origin, stage=stage, member_weight=member_weight, weight=weight)
 
 
-def load_proof(binding, tenant, envelope):
+def load_proof(binding, tenant, envelope, plan):
     """The fields of runtime-manager's authority report that the publish-route fake leaves out."""
     binding["metadata"]["authoritative_loader_attestation"].update(
-        tenant_id=tenant, artifact_checksum=strategy_artifact_checksum(envelope))
+        tenant_id=tenant, artifact_checksum=strategy_artifact_checksum(envelope), registry_deployment_stage="none",
+        allowed_deployment_scope="paper", persona_capital_binding_status="active", single_runtime_enforced=True,
+        **{"deployment_plan_" + key: deepcopy(plan[key])
+           for key in ("transition_type", "runtime_action", "scale", "rollback")})
 
 
 def envelope_approved(ids, entry):
@@ -165,22 +168,26 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
                       replacement_kind="forward", replacement_parent_binding_id="binding-0")).to_dict()
     # The publication replaces the paper binding that ran the previous envelope.
     replaced = dict(binding, binding_id="binding-0", plan_id="plan-0", status="retired", artifact_id="env-0",
-                    artifact_version="1.0.0", metadata={})
+                    artifact_version="1.0.0", metadata={},
+                    retired_at="2026-01-01T00:00:00Z")
     # The load proof runtime-manager stamps on a paper binding it admitted.
     binding["metadata"]["authoritative_loader_attestation"] = publish_route._authority_report(
         dict(plan_id=plan_id, target_stage="paper", current_stage="paper", binding_id="binding-0",
              artifact_id=envelope_id, artifact_version="1.1.0", strategy_id=ids.strategy_id,
              approval_decision_id=approval_id, capital_pool_id=ids.capital_pool_id),
         persona, ids.persona_capital_binding_id)
-    load_proof(binding, tenant, envelope)
+    load_proof(binding, tenant, envelope, dict(
+        transition_type="replace", runtime_action="replace_binding",
+        scale=dict(capital_scale_pct=0.0, gross_scale_pct=100.0),
+        rollback=dict(target_artifact_id="env-0", target_version="1.0.0", action_type="pause_then_replace")))
     return deepcopy({
-        "member.json": {"entry": entry},
+        "member.json": {"entry": entry, "deployment_stage": "none"},
         "origin.json": origin,
         "pool.json": pool,
         "history.json": {"data": dict(
             tenant_id=tenant, persona_id=persona, published={"1": published},
             current_envelope=dict(pool_version=1, artifact_id=envelope_id, version="1.1.0", plan_id=plan_id))},
-        "envelope.json": {"entry": envelope_approved(ids, dict(
+        "envelope.json": {"deployment_stage": "none", "entry": envelope_approved(ids, dict(
             registry_id=envelope_id, owner_tenant=tenant, artifact_state="approved", version="1.1.0",
             strategy_id=ids.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
             checksum=strategy_artifact_checksum(envelope),
@@ -455,16 +462,26 @@ def publisher_files(world):
     for binding in bindings:
         # The fake runtime owner omits the activation time a real RuntimeBinding always carries.
         binding["effective_at"] = published["published_at"]
+        # Nor does it stamp the time cutover retired the replaced binding.
+        if binding["status"] == "retired":
+            binding["retired_at"] = published["published_at"]
     envelope_entry_ = world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{envelope_id}")]["entry"]
+    plan_path = f"/api/deployment/plans/{published['deployment_plan_id']}"
+    # The fake plan store keeps the derived transition and action; the posted body carries scale and rollback.
+    posted, = (call[3] for call in world.transport.calls
+               if call[0] == "POST" and call[2] == "/api/deployment/plans" and call[3]["plan_id"] ==
+               published["deployment_plan_id"])
+    plan = {**world.transport.objects[("deployment", plan_path)], **{k: posted[k] for k in ("scale", "rollback")}}
     for binding in bindings:
         if binding["status"] == "active":
-            load_proof(binding, publish_route.TENANT, envelope_entry_["metadata"]["strategy_artifact"])
+            load_proof(binding, publish_route.TENANT, envelope_entry_["metadata"]["strategy_artifact"], plan)
     files = {
-        "member.json": {"entry": member},
+        "member.json": {"entry": member, "deployment_stage": "none"},
         "origin.json": source["origin.json"],
         "pool.json": world.pool.current(publish_route.PERSONA, publish_route.TENANT),
         "history.json": {"data": history},
-        "envelope.json": world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{envelope_id}")],
+        # The fake registry returns the entry alone; the real view always derives a deployment stage.
+        "envelope.json": {"entry": envelope_entry_, "deployment_stage": "none"},
         "bindings.json": {"data": bindings,
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     }
@@ -478,7 +495,7 @@ def evaluate_world(tmp_path, files):
 def test_real_publisher_output_passes_every_segment(world, tmp_path):
     files, _ = publisher_files(world)
     report = evaluate_world(tmp_path / "snapshot", files)
-    assert report["passed"], report["segments"]
+    assert report["passed"], {k: v.get("reason") for k, v in report["segments"].items() if "reason" in v}
 
 
 def test_superseded_publication_cannot_be_reported_as_running(world, tmp_path):
@@ -741,6 +758,33 @@ def member_checksum(files):
     attested(artifact_checksum=member_entry(files)["checksum"])(files)
 
 
+def screen(gap=1.0, **change):
+    """A recorded screen comparison of the judged run, with the control ``gap`` Sharpe below the screened run."""
+    def edit(d):
+        sharpe, total, run = (d[key] for key in ("out_of_sample_sharpe_ratio", "out_of_sample_total_return",
+                                                 "backtest_run_id"))
+        d["screen_contribution"] = dict(
+            status="contributes", screened_backtest_run_id=run, control_backtest_run_id=run + "-entry-only",
+            required_sharpe_improvement=GateConfig().min_screen_oos_sharpe_improvement, screened_oos_sharpe=sharpe,
+            screened_oos_total_return=total, control_oos_sharpe=sharpe - gap, control_oos_total_return=total,
+            comparison_metric="oos_sharpe", oos_improvement=sharpe - (sharpe - gap), oos_sharpe_improvement=sharpe - (sharpe - gap))
+        d["screen_contribution"].update(change)
+    return recorded(edit)
+
+
+def stages(name, **change):
+    return lambda files: files[name].update(change)
+
+
+def plan_scale(**change):
+    return attested(deployment_plan_scale=dict(capital_scale_pct=0.0, gross_scale_pct=100.0) | change)
+
+
+def plan_rollback(**change):
+    return lambda f: f["bindings.json"]["data"][0]["metadata"]["authoritative_loader_attestation"][
+        "deployment_plan_rollback"].update(change)
+
+
 FOLDS = "gate_threshold_not_met:walk_forward_consistent_across_folds"
 CONTRADICTIONS = [
     *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
@@ -793,6 +837,35 @@ CONTRADICTIONS = [
       for key, value in (("deflated_sharpe_threshold", 10.0), ("family_total_trial_count", 1000))],
     ("oos_admission", "mismatch_status",
      recorded(lambda d: d.update(screen_contribution={"status": "screen_dropped"}))),
+    ("oos_admission", "mismatch_screened_backtest_run_id", screen(screened_backtest_run_id="bt-other")),
+    ("oos_admission", "mismatch_oos_improvement", screen(oos_improvement=-5)),
+    ("oos_admission", "screen_adds_nothing", screen(gap=0.0)),
+    ("oos_admission", "mismatch_comparison_metric", screen(comparison_metric="oos_total_return")),
+    ("oos_admission", "not_daily_backtest", recorded(lambda d: d.update(trial_frequency="1m"))),
+    ("oos_admission", "not_daily_backtest", recorded(lambda d: d.update(intraday={}))),
+    ("oos_admission", "undefined_sharpe_recorded",
+     recorded(lambda d: d.update(undefined_sharpe={"out_of_sample": "zero_variance"}))),
+    ("oos_admission", "unverified_registry_baseline", recorded(lambda d: d.update(status="failed"))),
+    ("oos_admission", "unverified_registry_baseline", recorded(lambda d: d.update(failed_checks=["x"]))),
+    ("member", "not_paper_deployment_stage", stages("member.json", deployment_stage="live")),
+    ("member", "not_paper_deployment_stage", stages("member.json", deployment_stage=None)),
+    ("member", "not_paper_deployment_stage", lambda f: member_entry(f).update(deployment_summary=dict(current_stage="live"))),
+    ("pool_publication", "not_paper_deployment_stage", stages("envelope.json", deployment_stage="canary")),
+    ("pool_publication", "not_paper_deployment_stage", stages("envelope.json", deployment_stage="live")),
+    ("paper_runtime", "not_paper_deployment_stage", attested(registry_deployment_stage="live")),
+    ("paper_runtime", "mismatch_deployment_plan_runtime_action", attested(deployment_plan_runtime_action="deploy")),
+    ("paper_runtime", "mismatch_deployment_plan_transition_type", attested(deployment_plan_transition_type="activate")),
+    ("paper_runtime", "mismatch_capital_scale_pct", plan_scale(capital_scale_pct=10)),
+    ("paper_runtime", "capital_ramp_scheduled", plan_scale(ramp_schedule=["10"])),
+    ("paper_runtime", "mismatch_target_version", plan_rollback(target_version="9.9.9")),
+    ("paper_runtime", "mismatch_target_artifact_id", plan_rollback(target_artifact_id="other")),
+    ("paper_runtime", "mismatch_allowed_deployment_scope", attested(allowed_deployment_scope="none")),
+    ("paper_runtime", "mismatch_allowed_deployment_scope", attested(allowed_deployment_scope="live")),
+    ("paper_runtime", "mismatch_persona_capital_binding_status", attested(persona_capital_binding_status="inactive")),
+    ("paper_runtime", "mismatch_status", replaced(status="failed")),
+    ("paper_runtime", "unreadable:KeyError", lambda f: f["bindings.json"]["data"][1].pop("retired_at")),
+    ("paper_runtime", "foreign_binding", replaced(metadata={"tenant_id": "other"})),
+    ("paper_runtime", "foreign_binding", replaced(tenant_id="other")),
     *[("oos_admission", "backtest_run_ref_mismatch", recorded(lambda d, v=v: d.update(artifact_ref=v)))
       for v in ("vectorbt://backtest-runs/bt-other",
                 dict(artifact_type="backtest_run", uri="backtest://bt-other", run_id="bt-other"))],
@@ -902,8 +975,21 @@ def test_stage_outside_the_pool_member_contract_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("build", [template_chain, card_chain])
-def test_contributing_screen_and_matching_gate_summary_pass(tmp_path, build):
+@pytest.mark.parametrize("comparison", [screen(), screen(
+    control_oos_sharpe=None, comparison_metric="oos_total_return", oos_sharpe_improvement=None,
+    oos_improvement=0.1, screened_oos_total_return=0.1, control_oos_total_return=0.0)])
+def test_contributing_screen_and_matching_gate_summary_pass(tmp_path, build, comparison):
     files = build()
-    recorded(lambda d: d.update(screen_contribution={"status": "contributes"}))(files)
+    comparison(files)
     proof_of(files)["metadata"].update(passed_all_required=True, optional_pass_rate=1.0)
     assert run(tmp_path, files)["passed"]
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+@pytest.mark.parametrize("default,entry_only,passed", [(True, False, True), (False, True, True), (False, False, False)])
+def test_screen_without_a_comparison_needs_the_gate_exemption(tmp_path, monkeypatch, build, default, entry_only, passed):
+    monkeypatch.setattr(probe.ReplicationGate, "_is_unmodified_default_screen", staticmethod(lambda a: default))
+    monkeypatch.setattr(probe.ReplicationGate, "_is_registered_entry_only", staticmethod(lambda a: entry_only))
+    report = run(tmp_path, build())
+    assert report["passed"] is passed
+    assert passed or report["segments"]["oos_admission"]["reason"] == "screen_not_compared"

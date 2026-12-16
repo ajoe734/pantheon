@@ -42,6 +42,7 @@ from services.registry.models import BUILTIN_TENANT, ArtifactType, Lineage, Stor
 from services.registry.portfolio_envelope import is_portfolio
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
+from services.research.replication.gate import DAILY_BAR_FREQUENCY, ReplicationGate
 from services.research.replication.gate_config import GateConfig
 from services.research.replication.mechanism_tests import MECHANISM_TESTED, MECHANISM_UNTESTED
 from services.research.vectorbt.adapter.vectorbt_adapter import (
@@ -50,6 +51,27 @@ from services.runtime_manager.runtime_binding import RuntimeBinding, validate_bi
 from services.source_ingestion.connectors.base import SourceRecord
 
 SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
+
+
+# Registry deployment stages deploy_authority.py admits for a paper RuntimeBinding.
+PAPER_REGISTRY_STAGES = ("none", "paper")
+
+
+def paper_view(root, name):
+    """The entry of a RegistryEntryView GET, whose derived and recorded stages are both paper-compatible."""
+    body = read(root, name)
+    require(body.get("deployment_stage") in PAPER_REGISTRY_STAGES, "not_paper_deployment_stage")
+    summary = body["entry"].get("deployment_summary") or {}
+    require(summary.get("current_stage") in (None, *PAPER_REGISTRY_STAGES), "not_paper_deployment_stage")
+    return body["entry"]
+
+
+def own_binding(row, tenant, persona):
+    """No tenant or persona a binding states may be another one."""
+    for stated in (row, row.get("metadata") or {}):
+        require(stated.get("tenant_id") in (None, tenant), "foreign_binding")
+        require(all(stated.get(key) in (None, persona) for key in ("persona_id", "sponsor_persona_id")),
+                "foreign_binding")
 
 
 def resolved(node, params):
@@ -97,7 +119,7 @@ def approved(entry, **scope):
 class Member:
     def __init__(self, root, tenant, persona):
         self.root, self.tenant, self.persona = root, tenant, persona
-        self.entry = read(root, "member.json")["entry"]
+        self.entry = paper_view(root, "member.json")
         self.ref = identifier(self.entry["registry_id"])
         self.meta = self.entry["metadata"]
         match(self.entry, owner_tenant=tenant)
@@ -134,6 +156,7 @@ class Member:
             match(self.meta, family_id=self.artifact["strategy_id"])
             return dict(kind="source_record", ref=ref)
         template_entry = body["entry"]
+        require(body.get("deployment_stage") in (None, *PAPER_REGISTRY_STAGES), "not_paper_deployment_stage")
         ref = "registry:" + identifier(template_entry["registry_id"])
         require(ref in cited, "template_not_cited")
         require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT), "foreign_template")
@@ -243,10 +266,14 @@ class Member:
         match(details, family_total_trial_count=trials,
               **{key: float(deflation[key]) for key in (
                   "base_sharpe_threshold", "sharpe_haircut", "deflated_sharpe_threshold")})
-        # A screen that adds nothing is vetoed whatever the other checks say.
-        if "screen_contribution" in details:
-            match(details["screen_contribution"], status="contributes")
+        # Only the daily gate is recomputed here; intraday evidence has its own thresholds.
+        require("intraday" not in details and all(stated in (None, DAILY_BAR_FREQUENCY) for stated in (
+                    self.artifact["parameters"].get("bar_frequency"), details.get("trial_frequency"))),
+                "not_daily_backtest")
+        # A passed daily run has no undefined Sharpe and no failed check.
+        require(details.get("undefined_sharpe") in (None, {}), "undefined_sharpe_recorded")
         run = identifier(details["backtest_run_id"])
+        self.screen_check(details, run)
         require(details["artifact_ref"] in (
                     f"vectorbt://backtest-runs/{run}",
                     dict(artifact_type="backtest_run", uri=f"backtest://{run}", run_id=run)),
@@ -283,6 +310,30 @@ class Member:
         require(len(returns) == len(folds), "fold_count_mismatch")
         match(details, max_fold_profit_share=share)
 
+    def screen_check(self, details, run):
+        """The recorded screened-versus-whole-boundary comparison is of this run and was won.
+
+        Like the gate, only the default screen and a registered entry-only form need no comparison.
+        """
+        if "screen_contribution" not in details:
+            require("screen" not in self.artifact["strategy_logic"]
+                    or ReplicationGate._is_unmodified_default_screen(self.artifact)
+                    or ReplicationGate._is_registered_entry_only(self.artifact), "screen_not_compared")
+            return
+        screen = details["screen_contribution"]
+        required = GateConfig().min_screen_oos_sharpe_improvement
+        match(screen, status="contributes", screened_backtest_run_id=run,
+              control_backtest_run_id=run + "-entry-only", required_sharpe_improvement=required,
+              screened_oos_sharpe=details["out_of_sample_sharpe_ratio"],
+              screened_oos_total_return=details["out_of_sample_total_return"])
+        # An undefined control Sharpe falls back to after-cost total return, as the gate does.
+        by_sharpe = screen["control_oos_sharpe"] is not None
+        metric = "sharpe" if by_sharpe else "total_return"
+        improvement = number(screen["screened_oos_" + metric]) - number(screen["control_oos_" + metric])
+        match(screen, comparison_metric="oos_" + metric, oos_improvement=improvement,
+              oos_sharpe_improvement=improvement if by_sharpe else None)
+        require(improvement > (required if by_sharpe else 0.0), "screen_adds_nothing")
+
     def published(self):
         pool = read(self.root, "pool.json")
         history = read(self.root, "history.json")["data"]
@@ -313,7 +364,7 @@ class Member:
         # Active members publish their own weight; a trial may be capped below it, never raised.
         require(trial_publication(member, pin["risk_weight"])[0] == pin["risk_weight"], "publication_weight")
 
-        envelope_entry = read(self.root, "envelope.json")["entry"]
+        envelope_entry = paper_view(self.root, "envelope.json")
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
               version=published["envelope_version"], artifact_state="approved",
               strategy_id=self.ids.strategy_id, artifact_type="execution_bundle",
@@ -352,7 +403,7 @@ class Member:
 
     def paper_runtime(self):
         pool, published = self.published()
-        envelope = read(self.root, "envelope.json")["entry"]
+        envelope = paper_view(self.root, "envelope.json")
         match(envelope, registry_id=published["envelope_artifact_id"], version=published["envelope_version"],
               owner_tenant=self.tenant)
         body = read(self.root, "bindings.json")
@@ -377,10 +428,8 @@ class Member:
               execution_context="paper", pool_version=pool["pool_version"],
               persona_capital_binding_id=ids.persona_capital_binding_id)
         require(binding.get("execution_mode") in (None, "paper"), "not_paper_execution")
+        own_binding(binding, self.tenant, self.persona)
         for stated in (binding, binding.get("metadata") or {}):
-            require(stated.get("tenant_id") in (None, self.tenant), "foreign_binding")
-            require(all(stated.get(key) in (None, self.persona) for key in ("persona_id", "sponsor_persona_id")),
-                    "foreign_binding")
             require(stated.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
         require(not validate_binding(RuntimeBinding.from_dict(binding)), "invalid_runtime_binding")
         # The load proof of the formal paper publication, which always replaces the running paper binding
@@ -396,15 +445,29 @@ class Member:
                     expected_persona_capital_binding_id=ids.persona_capital_binding_id,
                     expected_sponsor_persona_id=self.persona, expected_source_binding_id=source_id) is None,
                 "load_attestation_mismatch")
+        previous = published["previous"]
+        # What deploy_authority.py read from the publication plan and capital owner when it admitted the load.
         match(attestation, tenant_id=self.tenant, deployment_plan_current_stage="paper",
-              artifact_checksum=strategy_artifact_checksum(envelope["metadata"]["strategy_artifact"]))
+              artifact_checksum=strategy_artifact_checksum(envelope["metadata"]["strategy_artifact"]),
+              deployment_plan_transition_type="replace", deployment_plan_runtime_action="replace_binding",
+              allowed_deployment_scope="paper", persona_capital_binding_status="active",
+              single_runtime_enforced=True)
+        require(attestation["registry_deployment_stage"] in PAPER_REGISTRY_STAGES, "not_paper_deployment_stage")
+        scale = attestation["deployment_plan_scale"]
+        match(scale, capital_scale_pct=0.0, gross_scale_pct=100.0)
+        require(not scale.get("ramp_schedule"), "capital_ramp_scheduled")
+        match(attestation["deployment_plan_rollback"], target_artifact_id=previous["artifact_id"],
+              target_version=previous["version"], action_type="pause_then_replace")
         by_id = {r.get("binding_id"): r for r in rows}
         parent_id, error = verify_forward_replace_parent(
             client=by_id, saga=saga, binding=binding,
             persona_capital_binding_id=ids.persona_capital_binding_id, require_parent=True)
         require(error is None and parent_id == source_id, "replaced_binding_unverified")
-        match(by_id[parent_id], artifact_id=published["previous"]["artifact_id"],
-              artifact_version=published["previous"]["version"])
+        # RuntimeBindingStore.cutover retires the source it replaces.
+        parent = by_id[parent_id]
+        match(parent, status="retired", artifact_id=previous["artifact_id"], artifact_version=previous["version"])
+        instant(parent["retired_at"])
+        own_binding(parent, self.tenant, self.persona)
         return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
 
 
