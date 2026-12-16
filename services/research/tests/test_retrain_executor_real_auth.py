@@ -530,24 +530,53 @@ def test_child_rejected_on_the_untouched_oos_window_is_never_registered(world):
         assert _registry_entry(world, artifact_id)[0] == 404
 
 
-def test_existing_candidate_id_alone_can_adopt_another_decisions_child(world):
-    """RC2 counterexample. Characterize the current read_child shortcut for the original owner."""
+@pytest.mark.parametrize("race", [False, True], ids=["initial-read", "after-409"])
+def test_existing_candidate_cannot_adopt_another_decisions_child(world, monkeypatch, race):
+    """Keep the real Registry collision, including its conflict response and second GET."""
     parent_id = "artifact-retrain-better-v1"
-    decision_id = "dec-existing-id"
+    decision_id = "dec-existing-race" if race else "dec-existing-id"
     child_id = _registered_id(parent_id, decision_id)
-    status, seeded = _http(
-        "POST", f"{world.registry_server.url}/api/registry/strategy-artifacts/{parent_id}/mutate",
-        world.tokens["RESEARCH_REGISTRY_SERVICE_TOKEN"],
-        {"new_artifact_id": child_id, "new_version": "1.0.1",
-         "parameter_updates": {"lookback_bars": 4}, "source_run_ids": ["dec-other-source"]},
-    )
-    assert status in (200, 201), seeded
+    call = world.research._retrain_call
+    reads, conflicts, admissions = [], [], []
+    seeded = []
+
+    def register(artifact_id, version):
+        status, view = _http(
+            "POST", f"{world.registry_server.url}/api/registry/strategy-artifacts/{parent_id}/mutate",
+            world.tokens["RESEARCH_REGISTRY_SERVICE_TOKEN"],
+            {"new_artifact_id": artifact_id, "new_version": version,
+             "parameter_updates": {"lookback_bars": 4}, "source_run_ids": ["dec-other-source"]},
+        )
+        assert status in (200, 201), view
+        return view
+
+    def observe(**kwargs):
+        if kwargs["url"].endswith("/" + child_id):
+            reads.append(child_id)
+        if race and kwargs["url"].endswith("/mutate"):
+            # Same ID with different content returns 400. A competing version gives a real 409.
+            register(child_id + "-sibling", kwargs["body"]["new_version"])
+        try:
+            return call(**kwargs)
+        except world.research._OwnerRejection as exc:
+            if kwargs["method"] == "POST":
+                conflicts.append(exc.status)
+                seeded.append(register(child_id, "1.0.2"))
+            raise
+
+    monkeypatch.setattr(world.research, "_retrain_call", observe)
+    monkeypatch.setattr(world.research, "_admit_evolution_child", lambda _, cid: admissions.append(cid))
+    if not race:
+        seeded.append(register(child_id, "1.0.1"))
     before = len(world.oos_judged)
     run = _run(world, parent_id, decision_id)
-    assert run["outcome"] == "candidate_created" and run["candidate_artifact_id"] == child_id
-    assert len(world.oos_judged) == before and not run.get("out_of_sample_gate")
+    assert len(reads) == (2 if race else 1)
+    assert conflicts == ([409] if race else [])
+    assert len(world.oos_judged) == before + int(race)
+    assert run["outcome"] == "evaluation_rejected", run
+    assert not run.get("candidate_artifact_id") and not run.get("registry_writebacks") and not admissions
     status, view = _registry_entry(world, child_id)
-    assert status == 200 and view["entry"]["checksum"] == seeded["entry"]["checksum"]
+    assert status == 200 and view["entry"]["checksum"] == seeded[0]["entry"]["checksum"]
     assert view["entry"]["lineage"]["source_run_ids"] == ["dec-other-source"]
     assert run["parameters"]["decision_id"] == decision_id
     assert view["entry"]["metadata"]["strategy_artifact"]["parameters"]["lookback_bars"] == 4
