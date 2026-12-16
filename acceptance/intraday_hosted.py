@@ -295,7 +295,30 @@ def check_published(row, fetched, *, parser=ts):
     """A supplier-given ``provider_published_at`` can never be later than the fetch; absent is not invented."""
     published = row.get("provider_published_at")
     if published is not None:
-        need(parser(published) <= fetched, "published_after_fetched")
+        parsed = parser(published)
+        need(parsed <= fetched, "published_after_fetched")
+        return parsed
+    return None
+
+
+def check_envelope_published(header, fetched, *, parser=ts):
+    """Verify envelope/quota_meta ``provider_published_at`` against ``fetched`` and each other."""
+    hdr_pub = check_published(header, fetched, parser=parser)
+    quota = header.get("quota_meta")
+    quota_pub = check_published(quota, fetched, parser=parser) if isinstance(quota, dict) else None
+    if hdr_pub is not None and quota_pub is not None:
+        need(hdr_pub == quota_pub, "raw_source_published_at_mismatch")
+    return hdr_pub if hdr_pub is not None else quota_pub
+
+
+def check_row_source_stamps(row, supplied_stamps, *, parser=ts):
+    """Verify row ``fetched_at`` and explicit ``provider_published_at`` against the response(s) supplying that bar."""
+    row_got = parser(row.get("fetched_at"))
+    matches = [src_pub for src_got, src_pub in supplied_stamps if src_got == row_got]
+    need(matches, "row_fetched_at_not_from_source")
+    row_pub = check_published(row, row_got, parser=parser)
+    if row_pub is not None:
+        need(any(src_pub is None or src_pub == row_pub for src_pub in matches), "row_published_at_not_from_source")
 
 
 def check_row_times(rows, record=None, *, parser=ts):
@@ -450,14 +473,14 @@ def check_store_origin(store, symbol, day, fetched):
         quota = header.get("quota_meta")  # intraday_backfill copies the supplier's own fetched_at here
         if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
             need(ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
-        for holder in (header, quota if isinstance(quota, dict) else {}):
-            check_published(holder, got)
+        raw_pub = check_envelope_published(header, got)
         need(got >= floor, "fetched_before_publication")  # SD 6.4 step 1: KBar is published 15:50
         stamps.append(got)
         seen.add(ref["hash"])
         # The formal adapter re-parses the original rows; additive refetches only add minutes.
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
-            raw_rows, symbol=symbol, session_date=day, fetched_at=header["fetched_at"])
+            raw_rows, symbol=symbol, session_date=day, fetched_at=header["fetched_at"],
+            provider_published_at=header.get("provider_published_at"))
         check_raw_norm_stats(header, norm)
         need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes, "raw_source_not_normalizable")
         need(norm.kept_bars > 0, "raw_source_without_bars")
@@ -465,7 +488,7 @@ def check_store_origin(store, symbol, day, fetched):
             parsed = record.metadata["normalized_row"]
             core = tuple(parsed.get(k) for k in BAR_CORE)
             need(expected.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
-            supplied.setdefault(parsed["bar_start"], set()).add(got)
+            supplied.setdefault(parsed["bar_start"], set()).add((got, raw_pub))
     need(want in seen, "raw_source_hash_mismatch")
     need(max(stamps) == fetched, "raw_source_fetched_at_mismatch")
     stored = shard_rows(store, symbol, day)
@@ -473,8 +496,7 @@ def check_store_origin(store, symbol, day, fetched):
     need(shard and shard == expected and entry.get("row_count") == len(expected), "raw_source_shard_mismatch")
     # Each stored row is stamped by the response that actually supplied that minute.
     for row in stored:
-        need(ts(row.get("fetched_at")) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
-        check_published(row, ts(row.get("fetched_at")))
+        check_row_source_stamps(row, supplied[row["bar_start"]], parser=ts)
     return entry
 
 
@@ -640,8 +662,7 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
         quota = header.get("quota_meta")
         if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
             need(recovery_ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
-        for holder in (header, quota if isinstance(quota, dict) else {}):
-            check_published(holder, got, parser=recovery_ts)
+        raw_pub = check_envelope_published(header, got, parser=recovery_ts)
         need(got >= floor, "fetched_before_publication")
         need(now is None or got <= now, "not_yet_available_at_now")
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
@@ -660,19 +681,18 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
         if got <= q_at:
             prior_refetches.append((got, ordered_raw))
         else:
-            post_quarantine.append((got, expected))
+            post_quarantine.append((got, raw_pub, expected))
     if not post_quarantine:
         raise Unproven("refetch_not_after_quarantine")
     need(len(post_quarantine) == 1, "readmit_quarantine_binding_mismatch")
     for prior_got, prior_ordered in prior_refetches:
         need(prior_floor is None or prior_got > prior_floor, "readmit_quarantine_binding_mismatch")
         need(_prior_refetch_valid(prior_ordered, cfg), "readmit_quarantine_binding_mismatch")
-    got, expected = post_quarantine[0]
+    got, raw_pub, expected = post_quarantine[0]
     need(got == fetched, "raw_source_fetched_at_mismatch")
     need(stored_shard == expected, "raw_source_shard_mismatch")
     for row in stored:
-        need(recovery_ts(row.get("fetched_at")) == got, "row_fetched_at_not_from_source")
-        check_published(row, got, parser=recovery_ts)
+        check_row_source_stamps(row, ((got, raw_pub),), parser=recovery_ts)
 
 
 def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=None, *,
@@ -723,11 +743,10 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         quota = header.get("quota_meta")
         if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
             need(recovery_ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
-        for holder in (header, quota if isinstance(quota, dict) else {}):
-            check_published(holder, got, parser=recovery_ts)
+        raw_pub = check_envelope_published(header, got, parser=recovery_ts)
         need(got >= floor, "fetched_before_publication")
         need(got <= upper_bound, "raw_source_fetched_at_mismatch")
-        return header, raw_rows, got
+        return header, raw_rows, got, raw_pub
 
     verified_raw = False
     source_raws = []
@@ -746,7 +765,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         verified_raw = True
 
     expected_orig, supplied_orig = {}, {}
-    for raw_kind, header, raw_rows, got in source_raws:
+    for raw_kind, header, raw_rows, got, raw_pub in source_raws:
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
             raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"],
             provider_published_at=header.get("provider_published_at"),
@@ -760,7 +779,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             parsed = record.metadata["normalized_row"]
             core = tuple(parsed.get(k) for k in BAR_CORE)
             need(expected_orig.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
-            supplied_orig.setdefault(parsed["bar_start"], set()).add(got)
+            supplied_orig.setdefault(parsed["bar_start"], set()).add((got, raw_pub))
 
     shard_bytes_sha = shard_content = shard_row_count = None
     ordered_q = shard_fetched_max = orig_by_start = None
@@ -809,7 +828,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         shard = {r["bar_start"]: tuple(r.get(k) for k in BAR_CORE) for r in q_shard_rows}
         need(len(shard) == len(q_shard_rows) and shard == expected_orig, "raw_source_shard_mismatch")
         for row in q_shard_rows:
-            need(recovery_ts(row["fetched_at"]) in supplied_orig[row["bar_start"]], "row_fetched_at_not_from_source")
+            check_row_source_stamps(row, supplied_orig[row["bar_start"]], parser=recovery_ts)
     else:
         need(entry.get("row_count") in (0, None), "readmit_quarantine_binding_mismatch")
         need(not store.shard_path(code, day).exists(), "readmit_quarantine_binding_mismatch")
@@ -852,7 +871,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         shard_fetched_max
         if shard_fetched_max is not None
         else max(
-            [got for _, _, _, got in source_raws]
+            [got for _, _, _, got, _ in source_raws]
             + ([verified_incoming_raws[q_in_refs[0]["path"]][2]] if q_in_refs else []),
             default=None,
         )
@@ -860,7 +879,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
 
     reason = qrec["reason"]
     incoming_norms = {}
-    for rel, (r_hdr, r_raw_rows, _r_got) in verified_incoming_raws.items():
+    for rel, (r_hdr, r_raw_rows, _r_got, _r_pub) in verified_incoming_raws.items():
         need(all(isinstance(row, dict) for row in r_raw_rows), "readmit_quarantine_binding_mismatch")
         r_norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
             r_raw_rows, symbol=code, session_date=day, fetched_at=r_hdr["fetched_at"],
@@ -944,8 +963,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             quota = header.get("quota_meta")
             if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
                 need(recovery_ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
-            for holder in (header, quota if isinstance(quota, dict) else {}):
-                check_published(holder, got, parser=recovery_ts)
+            check_envelope_published(header, got, parser=recovery_ts)
             need(got >= floor, "fetched_before_publication")
             if got > q_at:
                 continue
@@ -990,7 +1008,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
 
     q_comp_by_sha = {}
     conflict_fetched_max = (
-        max(got for _, _, got in verified_incoming_raws.values())
+        max(got for _, _, got, _ in verified_incoming_raws.values())
         if verified_incoming_raws else None
     )
     if reason in RECON_OUTCOMES:
@@ -1168,7 +1186,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         in_path = qrec.get("incoming_raw_path")
         if not isinstance(in_path, str) or in_path not in verified_incoming_raws:
             raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
-        in_hdr, in_raw_rows, in_got = verified_incoming_raws[in_path]
+        in_hdr, in_raw_rows, in_got, in_pub = verified_incoming_raws[in_path]
         norm = incoming_norms.get(in_path)
         if norm is None:
             norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
@@ -1190,6 +1208,9 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  "readmit_quarantine_binding_mismatch")
             need(actual.get("fetched_at") not in (None, "") and recovery_ts(actual["fetched_at"]) == in_got,
                  "raw_source_fetched_at_mismatch")
+            actual_pub = check_published(actual, in_got, parser=recovery_ts)
+            if in_pub is not None and actual_pub is not None:
+                need(actual_pub == in_pub, "row_published_at_not_from_source")
             need(not any(isinstance(actual.get(k), bool) for k in CONTENT_FIELDS),
                  "readmit_quarantine_binding_mismatch")
             need(actual.get("reconciled_at") is None and actual.get("bar_availability_ts") is None,
@@ -1200,7 +1221,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         in_path = qrec.get("incoming_raw_path")
         if not isinstance(in_path, str) or in_path not in verified_incoming_raws:
             raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
-        in_hdr, in_raw_rows, in_got = verified_incoming_raws[in_path]
+        in_hdr, in_raw_rows, in_got, in_pub = verified_incoming_raws[in_path]
         need(qrec.get("incoming_raw_response_hash") == in_hdr.get("response_content_hash"),
              "readmit_quarantine_binding_mismatch")
         if reason == "conflicting_duplicate_in_batch":
@@ -1234,7 +1255,9 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                      "readmit_quarantine_binding_mismatch")
                 need(actual.get("fetched_at") not in (None, "") and recovery_ts(actual["fetched_at"]) == in_got,
                      "raw_source_fetched_at_mismatch")
-                check_published(actual, in_got, parser=recovery_ts)
+                actual_pub = check_published(actual, in_got, parser=recovery_ts)
+                if in_pub is not None and actual_pub is not None:
+                    need(actual_pub == in_pub, "row_published_at_not_from_source")
                 need(actual.get("reconciled_at") is None and actual.get("bar_availability_ts") is None,
                      "readmit_quarantine_binding_mismatch")
                 actual_cores.append(tuple(actual.get(k) for k in BAR_CORE))
@@ -1281,7 +1304,9 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                      "readmit_quarantine_binding_mismatch")
                 need(actual.get("fetched_at") not in (None, "") and recovery_ts(actual["fetched_at"]) == in_got,
                      "raw_source_fetched_at_mismatch")
-                check_published(actual, in_got, parser=recovery_ts)
+                actual_pub = check_published(actual, in_got, parser=recovery_ts)
+                if in_pub is not None and actual_pub is not None:
+                    need(actual_pub == in_pub, "row_published_at_not_from_source")
                 need(actual.get("reconciled_at") is None and actual.get("bar_availability_ts") is None,
                      "readmit_quarantine_binding_mismatch")
     else:

@@ -5148,3 +5148,243 @@ def test_round20_readmitted_recovery_timestamp_strictness_cli(tmp_path):
     pos_microsecond = tmp_path / "r20_pos_microsecond"
     _build_readmitted_base(pos_microsecond, refetch_time=f"{day}T09:30:00.000001Z", resolve_time=f"{day}T10:00:00Z")
     _assert_passed_cli(pos_microsecond, "pos_microsecond")
+
+
+# ------------------------------------------------------------------ Review Round 21 CLI Regressions
+def test_round21_readmitted_and_quarantine_provider_published_at_consistency_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+    from services.source_ingestion.intraday_store import _gz_bytes
+
+    day = T  # 2026-11-11 (D+1 target session for chain:c1)
+    sym = SYMBOL  # 2330
+    adapter = FinMindTaiwanKBarAdapter()
+
+    def _raw_rows_from(bar_rows):
+        return [
+            {
+                "stock_id": sym,
+                "date": day,
+                "minute": b["bar_start"][11:19],
+                "open": b["open"],
+                "high": b["high"],
+                "low": b["low"],
+                "close": b["close"],
+                "volume": b["volume"],
+            }
+            for b in bar_rows
+        ]
+
+    def _make_norm_and_env(bar_rows, *, fetched_at, published_at=None, quota_meta=None):
+        raw_rows = _raw_rows_from(bar_rows)
+        norm = adapter.normalize_kbar_payload(
+            raw_rows,
+            symbol=sym,
+            session_date=day,
+            fetched_at=fetched_at,
+            provider_published_at=published_at,
+        )
+        rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+        env = {
+            "dataset": "TaiwanStockKBar",
+            "symbol": sym,
+            "session_date": day,
+            "fetched_at": fetched_at,
+            "response_content_hash": norm.response_content_hash,
+            "raw_row_count": norm.raw_row_count,
+            "kept_bars": norm.kept_bars,
+            "dropped_outside_session": norm.dropped_outside_session,
+            "dropped_malformed": norm.dropped_malformed,
+            "raw_rows": raw_rows,
+        }
+        if published_at is not None:
+            env["provider_published_at"] = published_at
+        if quota_meta is not None:
+            env["quota_meta"] = quota_meta
+        return rows, env
+
+    def _build_d1_readmitted(
+        target_dir,
+        *,
+        orig_pub=f"{day}T07:55:00Z",
+        orig_fetch=f"{day}T08:00:00Z",
+        refetch_pub=f"{day}T08:20:00Z",
+        refetch_fetch=f"{day}T08:30:00Z",
+        q_time=f"{day}T08:15:00+00:00",
+        res_time=f"{day}T09:00:00+00:00",
+        split_orig=False,
+    ):
+        build(target_dir)
+        _drop_base_sessions(target_dir, days=(T, "2026-10-13"))
+        q_ts = datetime.fromisoformat(q_time)
+        res_ts = datetime.fromisoformat(res_time)
+        store = IntradayStore(target_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+        off = OfficialDaily([official(sym, day)], [day])
+
+        bad_bars = bars(sym, day)
+        bad_bars[-1]["close"] = 120.0
+        if split_orig:
+            part1_rows, part1_env = _make_norm_and_env(bad_bars[:200], fetched_at=orig_fetch, published_at=orig_pub)
+            part2_rows, part2_env = _make_norm_and_env(
+                bad_bars[200:],
+                fetched_at=f"{day}T08:10:00Z",
+                published_at=f"{day}T08:05:00Z",
+            )
+            assert store.put_symbol_day(sym, day, part1_rows, raw_envelope=part1_env).status == "written"
+            assert store.put_symbol_day(sym, day, part2_rows, raw_envelope=part2_env).status == "added"
+        else:
+            orig_rows, orig_env = _make_norm_and_env(bad_bars, fetched_at=orig_fetch, published_at=orig_pub)
+            assert store.put_symbol_day(sym, day, orig_rows, raw_envelope=orig_env).status == "written"
+
+        q_res = reconcile_symbol_day(store, off, sym, day, CFG, clock=lambda: q_ts)
+        assert q_res.outcome == "fail", q_res
+
+        store.clock = lambda: res_ts
+        rf_rows, rf_env = _make_norm_and_env(bars(sym, day), fetched_at=refetch_fetch, published_at=refetch_pub)
+        r_res = readmit_after_refetch(store, off, sym, day, rf_rows, CFG, raw_envelope=rf_env, clock=lambda: res_ts)
+        assert r_res.outcome == "pass", r_res
+
+    def _rewrite_gz_envelope(rpath, mutate_fn):
+        with gzip.open(rpath, "rt", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        mutate_fn(lines[0]["_envelope"])
+        rpath.write_bytes(_gz_bytes(_canonical(obj) for obj in lines))
+
+    def _rewrite_readmitted_rows(case_dir, mutate_fn):
+        rpath = case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.readmitted.jsonl.gz"
+        with gzip.open(rpath, "rt", encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        mutate_fn(rows)
+        payload = _gz_bytes(_canonical(r) for r in rows)
+        rpath.write_bytes(payload)
+        new_sha = _sha256(payload)
+        spath = case_dir / "store" / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json"
+        srec = json.loads(spath.read_text(encoding="utf-8"))
+        srec["shard_sha256"] = new_sha
+        srec["source_refs"]["readmitted_rows_sha256"] = new_sha
+        write(spath, srec)
+
+    def _rewrite_quarantined_shard(case_dir, mutate_fn):
+        spath = case_dir / "store" / "normalized" / "tw_price_1m" / day / f"{sym}.jsonl.gz"
+        with gzip.open(spath, "rt", encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        mutate_fn(rows)
+        payload = _gz_bytes(_canonical(r) for r in rows)
+        spath.write_bytes(payload)
+        new_sha = _sha256(payload)
+        mpath = case_dir / "store" / "normalized" / "tw_price_1m" / day / "manifest.json"
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        manifest["symbols"][sym]["shard_sha256"] = new_sha
+        write(mpath, manifest)
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        qrec["detail"]["source_refs"]["minute"]["shard_sha256"] = new_sha
+        write(qpath, qrec)
+
+    def _assert_passed_cli(case_dir, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 0 and rep["verdict"] == "passed", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 20, (tag, sessions)
+        assert sessions["rejected_symbol_days"] == [], (tag, sessions["rejected_symbol_days"])
+        c1 = rep["checks"]["chain:c1"]
+        assert c1["status"] == "passed", (tag, c1)
+
+    def _assert_rejected_cli(case_dir, tag, want_reason):
+        code, rep = _run_cli(case_dir)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 19, (tag, sessions)
+        assert any(
+            r.get("date") == day and r.get("symbol") == sym and r.get("reason") == want_reason
+            for r in sessions["rejected_symbol_days"]
+        ), (tag, sessions["rejected_symbol_days"])
+        c1 = rep["checks"]["chain:c1"]
+        assert c1["status"] == "unproven" and c1["reason"] == want_reason, (tag, c1)
+
+    # Baseline passed: D+1 2330/2026-11-11 readmitted with matching raw and row provider_published_at.
+    base_dir = tmp_path / "r21_base"
+    _build_d1_readmitted(base_dir)
+    _assert_passed_cli(base_dir, "baseline")
+
+    # Negative 1: mutate ONLY raw.refetch _envelope.provider_published_at to 08:25Z (all other files untouched).
+    neg_refetch = tmp_path / "r21_neg_refetch_pub"
+    shutil.copytree(base_dir, neg_refetch)
+    refetch_files = sorted((neg_refetch / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+    assert len(refetch_files) == 1, refetch_files
+    _rewrite_gz_envelope(refetch_files[0], lambda env: env.update(provider_published_at=f"{day}T08:25:00Z"))
+    _assert_rejected_cli(neg_refetch, "neg_refetch_pub", "row_published_at_not_from_source")
+
+    # Negative 2: mutate ONLY original raw _envelope.provider_published_at to 07:58Z (all other files untouched).
+    neg_orig = tmp_path / "r21_neg_orig_pub"
+    shutil.copytree(base_dir, neg_orig)
+    orig_raw = neg_orig / "store" / "raw" / "tw_price_1m" / day / f"{sym}.raw.jsonl.gz"
+    _rewrite_gz_envelope(orig_raw, lambda env: env.update(provider_published_at=f"{day}T07:58:00Z"))
+    _assert_rejected_cli(neg_orig, "neg_orig_pub", "row_published_at_not_from_source")
+
+    # Negative 3: quota_meta.provider_published_at contradicts _envelope.provider_published_at on raw.refetch.
+    neg_quota = tmp_path / "r21_neg_quota_pub"
+    shutil.copytree(base_dir, neg_quota)
+    refetch_files_q = sorted((neg_quota / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+    assert len(refetch_files_q) == 1, refetch_files_q
+    _rewrite_gz_envelope(
+        refetch_files_q[0],
+        lambda env: env.update(quota_meta={"fetched_at": f"{day}T08:30:00Z", "provider_published_at": f"{day}T08:25:00Z"}),
+    )
+    _assert_rejected_cli(neg_quota, "neg_quota_pub", "raw_source_published_at_mismatch")
+
+    # Positive 3 & Negative 4: multi-response original (main + raw.add) per-response provider_published_at attribution.
+    split_base = tmp_path / "r21_split_base"
+    _build_d1_readmitted(split_base, split_orig=True)
+    _assert_passed_cli(split_base, "split_base")
+
+    neg_add = tmp_path / "r21_neg_add_pub"
+    shutil.copytree(split_base, neg_add)
+    add_files = sorted((neg_add / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.add-*.jsonl.gz"))
+    assert len(add_files) == 1, add_files
+    _rewrite_gz_envelope(add_files[0], lambda env: env.update(provider_published_at=f"{day}T08:08:00Z"))
+    _assert_rejected_cli(neg_add, "neg_add_pub", "row_published_at_not_from_source")
+
+    neg_cross_shard = tmp_path / "r21_neg_cross_shard"
+    shutil.copytree(split_base, neg_cross_shard)
+    _rewrite_quarantined_shard(neg_cross_shard, lambda rows: rows[200].update(provider_published_at=f"{day}T07:55:00Z"))
+    _assert_rejected_cli(neg_cross_shard, "neg_cross_shard", "row_published_at_not_from_source")
+
+    # Positive 1: equivalent timezone offsets (08:20Z == 16:20+08:00, 07:55Z == 15:55+08:00).
+    pos_tz_env = tmp_path / "r21_pos_tz_env"
+    shutil.copytree(base_dir, pos_tz_env)
+    refetch_files_tz = sorted((pos_tz_env / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+    assert len(refetch_files_tz) == 1, refetch_files_tz
+    _rewrite_gz_envelope(refetch_files_tz[0], lambda env: env.update(provider_published_at=f"{day}T16:20:00+08:00"))
+    _rewrite_gz_envelope(
+        pos_tz_env / "store" / "raw" / "tw_price_1m" / day / f"{sym}.raw.jsonl.gz",
+        lambda env: env.update(provider_published_at=f"{day}T15:55:00+08:00"),
+    )
+    _assert_passed_cli(pos_tz_env, "pos_tz_env")
+
+    pos_tz_row = tmp_path / "r21_pos_tz_row"
+    shutil.copytree(base_dir, pos_tz_row)
+    _rewrite_readmitted_rows(pos_tz_row, lambda rows: rows[0].update(provider_published_at=f"{day}T16:20:00+08:00"))
+    _assert_passed_cli(pos_tz_row, "pos_tz_row")
+
+    # Positive 2: optional provider_published_at omitted (both sides, envelope-only omitted, and row-only omitted).
+    pos_none_both = tmp_path / "r21_pos_none_both"
+    _build_d1_readmitted(pos_none_both, orig_pub=None, refetch_pub=None)
+    _assert_passed_cli(pos_none_both, "pos_none_both")
+
+    pos_none_env = tmp_path / "r21_pos_none_env"
+    shutil.copytree(base_dir, pos_none_env)
+    refetch_files_ne = sorted((pos_none_env / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+    assert len(refetch_files_ne) == 1, refetch_files_ne
+    _rewrite_gz_envelope(refetch_files_ne[0], lambda env: env.pop("provider_published_at", None))
+    _assert_passed_cli(pos_none_env, "pos_none_env")
+
+    pos_none_rows = tmp_path / "r21_pos_none_rows"
+    shutil.copytree(pos_none_both, pos_none_rows)
+    refetch_files_nr = sorted((pos_none_rows / "store" / "raw" / "tw_price_1m" / day).glob(f"{sym}.raw.refetch-*.jsonl.gz"))
+    assert len(refetch_files_nr) == 1, refetch_files_nr
+    _rewrite_gz_envelope(
+        refetch_files_nr[0],
+        lambda env: env.update(quota_meta={"fetched_at": f"{day}T08:30:00Z", "provider_published_at": f"{day}T08:20:00Z"}),
+    )
+    _assert_passed_cli(pos_none_rows, "pos_none_rows")
