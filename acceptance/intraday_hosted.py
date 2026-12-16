@@ -775,6 +775,25 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
 
     reason = qrec["reason"]
+    shardless_norms = {}
+    if orig_raw_hash is None:
+        for rel, (r_hdr, r_raw_rows, _r_got) in verified_incoming_raws.items():
+            need(all(isinstance(row, dict) for row in r_raw_rows), "readmit_quarantine_binding_mismatch")
+            r_norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+                r_raw_rows, symbol=code, session_date=day, fetched_at=r_hdr["fetched_at"],
+                provider_published_at=r_hdr.get("provider_published_at"))
+            need(_triggers_shardless_quarantine(r_norm), "readmit_quarantine_binding_mismatch")
+            shardless_norms[rel] = r_norm
+        if reason in ("conflicting_duplicate_minute_bars", "unsupported_session_shape", "conflicting_duplicate_in_batch") and q_at < write_at:
+            need(
+                any(
+                    verified_incoming_raws[rel][2] <= q_at
+                    and (len(q_in_refs) == 1 or rel != qrec.get("incoming_raw_path"))
+                    and _triggers_shardless_quarantine(r_norm, reason)
+                    for rel, r_norm in shardless_norms.items()
+                ),
+                "readmit_quarantine_binding_mismatch",
+            )
     detail = qrec.get("detail")
     need(isinstance(detail, dict), "readmit_quarantine_binding_mismatch")
     incoming_rows = qrec.get("incoming_rows")
@@ -859,6 +878,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         "reconciliation_official_row_conflict": "official_row_conflict",
     }
 
+    q_comp_by_sha = {}
     if reason in RECON_OUTCOMES:
         need(incoming_count == 0 and not incoming_rows, "readmit_quarantine_binding_mismatch")
         need(detail.get("outcome") == RECON_OUTCOMES[reason], "readmit_quarantine_binding_mismatch")
@@ -947,10 +967,11 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  or dec(vb["official_total_volume"], "readmit_quarantine_binding_mismatch") == off_row.volume,
                  "readmit_quarantine_binding_mismatch")
             if vb["status"] == "ok":
-                comp_vol = check_volume_basis(detail, checked_at, f"{q_label}:detail")
+                comp_vol = check_volume_basis(detail, checked_at, f"{q_label}:detail",
+                                              require_native_ref=True, out_components=q_comp_by_sha)
                 basis_eval = {"status": "ok", "volume": comp_vol, "basis": vb["basis"]}
             else:
-                check_unavailable_volume_basis(vb, off_row, cfg, checked_at)
+                q_comp_by_sha.update(check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=now))
                 basis_eval = {"status": "unavailable", "reason": vb["reason"], "volume": None,
                               "basis": vb["basis"]}
             expected_violations = json.loads(_canonical(evaluate_aggregate(expected_agg, off_row, cfg, basis_eval)))
@@ -1028,9 +1049,11 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         if not isinstance(in_path, str) or in_path not in verified_incoming_raws:
             raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
         in_hdr, in_raw_rows, in_got = verified_incoming_raws[in_path]
-        norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
-            in_raw_rows, symbol=code, session_date=day, fetched_at=in_hdr["fetched_at"],
-            provider_published_at=in_hdr.get("provider_published_at"))
+        norm = shardless_norms.get(in_path)
+        if norm is None:
+            norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+                in_raw_rows, symbol=code, session_date=day, fetched_at=in_hdr["fetched_at"],
+                provider_published_at=in_hdr.get("provider_published_at"))
         need(set(detail.keys()) == {"conflicting_duplicates", "unsupported_session_minutes"}
              and detail["conflicting_duplicates"] == list(norm.conflicting_duplicates)
              and detail["unsupported_session_minutes"] == list(norm.unsupported_session_minutes),
@@ -1139,6 +1162,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                      "readmit_quarantine_binding_mismatch")
     else:
         raise Unproven("readmit_quarantine_binding_mismatch")
+    return q_comp_by_sha
 
 
 def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
@@ -1194,9 +1218,10 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
     q_stored_at = ts(entry["stored_at"])
     need(now is None or q_stored_at <= now, "quarantine_not_yet_recorded")
     need(q_at <= q_stored_at <= res_at, "readmit_time_order")
-    check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=now,
-                               q_stored_at=q_stored_at,
-                               rec_official_sha=rec_off_sha, rec_official_vals=rec_off_vals)
+    q_comp_by_sha = check_quarantine_originals(
+        store, code, day, qrec, entry, q_at, q_label, now=now,
+        q_stored_at=q_stored_at, rec_official_sha=rec_off_sha, rec_official_vals=rec_off_vals,
+    )
 
     stored = readmitted_rows(store, code, day)
     check_readmitted_raw(store, code, day, stored, fetched, q_at, now)
@@ -1205,7 +1230,7 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
          and minute_ref.get("row_count") in (None, len(stored)), "sidecar_row_count_mismatch")
     need(isinstance(rec.get("content_hash"), str) and HEX64.fullmatch(rec["content_hash"])
          and rec["content_hash"].strip("0"), "minute_source_hash_mismatch")
-    return stored, readmitted_sha, readmit_shape
+    return stored, readmitted_sha, readmit_shape, q_comp_by_sha
 
 
 def dec(value, code):
@@ -1227,7 +1252,53 @@ def official_values(rec, label):
     return {k: dec(official[k], "official_value_invalid") for k in keys}
 
 
-def check_unavailable_volume_basis(vb, off_row, cfg, checked_at):
+def _triggers_shardless_quarantine(norm, expected_reason=None):
+    """True iff normalized raw rows legitimately trigger a shard-less backfill/batch quarantine."""
+    if expected_reason == "conflicting_duplicate_minute_bars":
+        return bool(norm.conflicting_duplicates)
+    if expected_reason == "unsupported_session_shape":
+        return not norm.conflicting_duplicates and bool(norm.unsupported_session_minutes)
+    if expected_reason == "conflicting_duplicate_in_batch":
+        return bool(norm.conflicting_duplicates) and not norm.unsupported_session_minutes
+    return bool(norm.conflicting_duplicates) or bool(norm.unsupported_session_minutes)
+
+
+def _check_component_ref(comp, idx, label, *, require_native_ref=False, err_code=None):
+    """Verify native ``volume_basis.components[*].ref`` provenance and hash."""
+    ref = comp.get("ref")
+    if ref is None:
+        if err_code:
+            raise Unproven(err_code)
+        raise Unproven("missing_native_source_refs", [f"{label}:source_refs.volume_basis.components[{idx}].ref"])
+    need(isinstance(ref, dict), err_code or "volume_basis_invalid")
+    line_sha = ref.get("line_sha256")
+    if line_sha in (None, ""):
+        if err_code:
+            raise Unproven(err_code)
+        raise Unproven("missing_native_source_refs",
+                       [f"{label}:source_refs.volume_basis.components[{idx}].ref.line_sha256"])
+    need(isinstance(line_sha, str) and bool(HEX64.fullmatch(line_sha)) and bool(line_sha.strip("0")),
+         err_code or "volume_basis_invalid")
+    path = ref.get("path")
+    if require_native_ref:
+        if path in (None, ""):
+            if err_code:
+                raise Unproven(err_code)
+            raise Unproven("missing_native_source_refs",
+                           [f"{label}:source_refs.volume_basis.components[{idx}].ref.path"])
+        need(isinstance(path, str) and bool(path.strip()) and path == path.strip()
+             and not Path(path).is_absolute() and ".." not in Path(path).parts,
+             err_code or "volume_basis_invalid")
+    elif path is not None:
+        need(isinstance(path, str) and bool(path.strip()) and path == path.strip()
+             and not Path(path).is_absolute() and ".." not in Path(path).parts,
+             err_code or "volume_basis_invalid")
+    if "line" in ref and ref["line"] is not None:
+        need(type(ref["line"]) is int and ref["line"] >= 1, err_code or "volume_basis_invalid")
+    return line_sha
+
+
+def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None):
     """Verify native ``intraday_reconcile.volume_basis`` ``status='unavailable'`` structure and reason."""
     need(isinstance(vb, dict)
          and set(vb.keys()) == {"official_total_volume", "components", "basis", "status", "reason"},
@@ -1262,15 +1333,19 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at):
     markets = set()
     shares_list = []
     avail_times = []
-    for c in comps:
+    comp_by_sha = {}
+    for idx, c in enumerate(comps):
         need(isinstance(c, dict)
              and set(c.keys()) == {"category", "shares", "unit", "market", "ref", "available_at"},
              "readmit_quarantine_binding_mismatch")
         need(isinstance(c["ref"], dict) and isinstance(c["category"], str) and isinstance(c["unit"], str)
              and (c["market"] is None or isinstance(c["market"], str)),
              "readmit_quarantine_binding_mismatch")
+        line_sha = _check_component_ref(c, idx, "", require_native_ref=True,
+                                        err_code="readmit_quarantine_binding_mismatch")
         markets.add(c["market"])
         if c["shares"] is None:
+            sh = None
             observed_problems.add("component_unit_or_amount_unsupported")
         else:
             need(c["unit"] in ("shares", "lots"), "readmit_quarantine_binding_mismatch")
@@ -1286,10 +1361,16 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at):
         seen_cats.add(cat)
         avail = c["available_at"]
         if avail is None:
+            avail_t = None
             avail_times.append(None)
         else:
             text(avail, "readmit_quarantine_binding_mismatch")
-            avail_times.append(ts(avail))
+            avail_t = ts(avail)
+            need(avail_t <= checked_at and (now is None or avail_t <= now),
+                 "readmit_quarantine_binding_mismatch")
+            avail_times.append(avail_t)
+        sig = (cat, sh, c["unit"], c["market"], avail_t)
+        need(comp_by_sha.setdefault(line_sha, sig) == sig, "readmit_quarantine_binding_mismatch")
 
     for missing_cat in sorted(need_cats - seen_cats):
         observed_problems.add(f"component_category_missing:{missing_cat}")
@@ -1312,9 +1393,11 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at):
                  "component_stock_or_date_mismatch",
              },
              "readmit_quarantine_binding_mismatch")
+    return comp_by_sha
 
 
-def check_volume_basis(rec, reconciled, label):
+def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
+                       peer_components=None, out_components=None):
     """Mirror intraday_reconcile.volume_basis: every configured category once, a bound market and unit,
     a non-negative amount, a known availability, and the comparable volume equal to total minus components."""
     refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
@@ -1351,11 +1434,15 @@ def check_volume_basis(rec, reconciled, label):
     markets = {c.get("market") for c in comps}
     need(len(markets) == 1 and next(iter(markets)) in ("TWSE", "TPEX"), "component_market_unbound_or_mismatch")
     amount = Decimal(0)
-    for c in comps:
+    comp_entries = []
+    for idx, c in enumerate(comps):
+        line_sha = _check_component_ref(c, idx, label, require_native_ref=require_native_ref)
         need(c.get("unit") in ("shares", "lots"), "component_unit_or_amount_unsupported")
         shares = dec(c.get("shares"), "component_unit_or_amount_unsupported")
         need(shares >= 0, "component_negative")
         amount += shares
+        if require_native_ref:
+            comp_entries.append((line_sha, (c["category"], shares, c["unit"], c["market"], ts(c["available_at"]))))
     times = [ts(c["available_at"]) for c in comps]
     need(all(t <= reconciled for t in times), "component_after_reconciled")
     need(ts(basis["component_available_at"]) == max(times), "component_available_at_mismatch")
@@ -1363,6 +1450,14 @@ def check_volume_basis(rec, reconciled, label):
     need(comparable >= 0, "components_exceed_official_total")
     need(dec(basis.get("non_regular_total"), "volume_basis_invalid") == amount
          and dec(basis.get("comparable_volume"), "volume_basis_invalid") == comparable, "volume_basis_invalid")
+    if require_native_ref:
+        seen_by_sha = {}
+        for line_sha, sig in comp_entries:
+            need(seen_by_sha.setdefault(line_sha, sig) == sig, "readmit_quarantine_binding_mismatch")
+            if peer_components is not None and line_sha in peer_components:
+                need(peer_components[line_sha] == sig, "readmit_quarantine_binding_mismatch")
+        if out_components is not None:
+            out_components.update(seen_by_sha)
     return comparable
 
 
@@ -1439,8 +1534,10 @@ def day_rows(store, symbol, day, now=None):
     need(rec["config_hash"] == cfg.config_hash and rec["tolerances"] == cfg.tolerances(),
          "reconciliation_config_mismatch")
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
+    q_comp_by_sha = None
     if kind == "readmitted":
-        stored, readmitted_sha, readmit_shape = check_readmitted_origin(store, code, day, rec, fetched, reconciled, now)
+        stored, readmitted_sha, readmit_shape, q_comp_by_sha = check_readmitted_origin(
+            store, code, day, rec, fetched, reconciled, now)
         agg = check_original_minutes(store, code, day, rec, readmitted_sha=readmitted_sha,
                                      readmit_shape=readmit_shape, stored=stored)
     else:
@@ -1459,7 +1556,10 @@ def day_rows(store, symbol, day, now=None):
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
-    comparable = check_volume_basis(rec, reconciled, f"reconciliation record {day}/{code}.json")
+    comparable = check_volume_basis(
+        rec, reconciled, f"reconciliation record {day}/{code}.json",
+        require_native_ref=(kind == "readmitted"), peer_components=q_comp_by_sha,
+    )
     check_official_agreement(rec, agg, comparable, day, code)
     for row in stored:  # read_reconciled_rows overwrites both stamps: a non-empty original must agree
         if row.get("reconciled_at") not in (None, ""):

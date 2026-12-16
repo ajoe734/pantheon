@@ -78,6 +78,10 @@
     "2_unavailable_volume_basis_consistency": "Added check_unavailable_volume_basis mirroring intraday_reconcile.volume_basis: rejects empty components on status=='unavailable', validates exact keys/types/units/availability, and verifies sorted canonical reason tokens match observed component defects, component_availability_unknown, or components_exceed_official_total.",
     "3_release_binding_nonempty_trimmed_identities": "Updated ids() to perform exact-type list comparison without TypeError on unhashable values, and tightened check_release_binding and check_origin to enforce text() (non-empty trimmed strings) on binding_id, retired_binding_id, replacement_binding_id, runtime_id, and capital_pool_id across decision, decision_out, and release_binding."
   },
+  "review_round_8_hardening": {
+    "1_volume_basis_component_ref_and_cross_chain_consistency": "Added _check_component_ref and cross-chain line_sha256 signature verification across quarantine detail.source_refs.volume_basis (both status=='ok' and status=='unavailable') and readmitted sidecar source_refs.volume_basis: requires non-empty ref dict, relative path, valid 64-hex non-zero line_sha256, and positive int line when present; enforces available_at <= checked_at and <= now on status=='unavailable'; rejects same-line_sha256 content mismatches (e.g. reverting readmitted ref.line_sha256 to quarantine hash or mutating shares for same line_sha256) while preserving genuine component revisions and legacy reconciled fixtures.",
+    "2_shardless_quarantine_raw_content_triggers": "check_quarantine_originals now normalizes every verified incoming_raw_refs envelope via FinMindTaiwanKBarAdapter().normalize_kbar_payload when orig_raw_hash is None and requires each ref to actually trigger a shard-less quarantine (conflicting_duplicates or unsupported_session_minutes); when q_at < write_at on repeated same-reason quarantines, requires an earlier ref (<= q_at) matching that quarantine reason, rejecting clean 271-row or empty [] first raw replacements while preserving mixed-reason and backfill->readmit->re-quarantine chains."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -86,29 +90,30 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 78,
+      "total_collected": 80,
       "batches": [
-        "Slice 0:20: 20 passed in 6.62s (exit 0)",
-        "Slice 20:28: 8 passed in 12.37s (exit 0)",
-        "Slice 28:36: 8 passed in 15.79s (exit 0)",
-        "Slice 36:44: 8 passed in 18.64s (exit 0)",
-        "Slice 44:52: 8 passed in 45.00s (exit 0)",
-        "Slice 52:58: 6 passed in 68.61s (exit 0)",
-        "Slice 58:63: 5 passed in 94.86s (exit 0)",
-        "Slice 63:78 (-k round7): 15 passed in 49.32s (exit 0)"
+        "Slice 0:20: 20 passed in 6.58s (exit 0)",
+        "Slice 20:28: 8 passed in 11.64s (exit 0)",
+        "Slice 28:36: 8 passed in 14.39s (exit 0)",
+        "Slice 36:44: 8 passed in 15.84s (exit 0)",
+        "Slice 44:52: 8 passed in 35.43s (exit 0)",
+        "Slice 52:58: 6 passed in 52.40s (exit 0)",
+        "Slice 58:63: 5 passed in 73.10s (exit 0)",
+        "Slice 63:78: 15 passed in 51.00s (exit 0)",
+        "Slice 78:80 (-k round8): 2 passed in 42.53s (exit 0)"
       ],
-      "summary": "78 passed / 78 collected (0 failed, 0 skipped)"
+      "summary": "80 passed / 80 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:58: 58 passed in 42.45s (exit 0)",
-        "Slice 58:116: 58 passed in 40.94s (exit 0)",
-        "Slice 116:174: 58 passed in 34.72s (exit 0)",
-        "Slice 174:232: 58 passed in 56.32s (exit 0)",
-        "Slice 232:290: 58 passed in 37.62s (exit 0)",
-        "Slice 290:348: 58 passed in 24.98s (exit 0)"
+        "Slice 0:58: 58 passed in 28.80s (exit 0)",
+        "Slice 58:116: 58 passed in 29.78s (exit 0)",
+        "Slice 116:174: 58 passed in 24.31s (exit 0)",
+        "Slice 174:232: 58 passed in 48.02s (exit 0)",
+        "Slice 232:290: 58 passed in 35.40s (exit 0)",
+        "Slice 290:348: 58 passed in 23.28s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 6 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
@@ -119,6 +124,9 @@
       "positive_shape_b_reconcile_rewrite": "exit 0, verdict=passed with 9 observed keys and source_refs.minute.readmitted_rows_sha256",
       "positive_volume_basis_4_components_and_unavailable_quarantine": "exit 0, verdict=passed for 4-component TWSE status=ok quarantine->readmit and 3-component status=unavailable quarantine->readmit",
       "positive_repeated_same_reason_backfill_quarantine": "exit 0, verdict=passed when 2nd same-reason backfill quarantine at 09:00Z preserves quarantined_at=08:15Z, stored_at=09:00Z, 2 incoming_raw_refs, and 271 readmitted rows; 19+1->20 sessions",
+      "positive_round8_component_revision_mixed_reason_and_backfill_requarantine": "exit 0, verdict=passed, sessions=20, rejected=[] for OfficialDaily._load_components 4-component revision (5000000->1), 3-component unavailable->readmit, mixed-reason unsupported_session_shape->conflicting_duplicate_minute_bars, and backfill->readmit->backfill re-quarantine->readmit",
+      "negative_round8_component_ref_hash_and_unavailable_tampering": "exit 1, verdict=unproven, sessions=19 (reverting readmitted ref.line_sha256 to quarantine hash -> readmit_quarantine_binding_mismatch; empty line_sha256 / deleted ref / deleted ref.path on sidecar or quarantine detail -> missing_native_source_refs; unavailable shares=2 same hash / available_at=2099 / ref={} -> readmit_quarantine_binding_mismatch)",
+      "negative_round8_shardless_first_raw_clean_empty_or_mismatch": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when first raw.jsonl.gz + incoming_raw_refs[0].response_hash replaced by clean 271 rows (_store_result -> written), empty [] rows (_store_result -> provider_empty), or unsupported_session_shape under conflicting_duplicate_minute_bars",
       "negative_round7_missing_first_quarantine_raw_and_ref_order": "exit 1, verdict=unproven, sessions=19; removing qrec/manifest incoming_raw_refs[0] + 2603.raw.jsonl.gz -> missing_native_raw_source naming raw/tw_price_1m/2026-11-12/2603.raw.jsonl.gz; reversed refs -> readmit_quarantine_binding_mismatch",
       "negative_round7_unavailable_volume_basis_tampering": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when components=[], all 4 categories present with missing reason, 2 missing with 1 named, or fabricated component_availability_unknown / components_exceed_official_total",
       "negative_round7_release_binding_invalid_identity_types": "exit 1, verdict=unproven for blank/padded/False/[] replacement_binding_id+binding_id (-> release_binding_conflict), runtime_id (-> release_binding_other_runtime), and capital_pool_id (-> release_binding_other_capital_pool), while valid make_pcb_only+rebind_native_lifecycle baseline passes exit 0",
