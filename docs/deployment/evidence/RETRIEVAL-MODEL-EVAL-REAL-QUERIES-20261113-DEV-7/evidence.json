@@ -1,0 +1,193 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-7",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "agent": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_commit": "ad5069059c4655f96ff6038dacf772cd13ea1620",
+  "previous_deliveries": [
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-3",
+      "pr": 8989,
+      "merge_commit": "6a004d44f0d5b27817d57277fa51033cc026c028",
+      "ancestor_verified": true
+    },
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-4",
+      "pr": 8998,
+      "merge_commit": "1d99a3b647785d2af1e94416472d0285cedd3ecc",
+      "ancestor_verified": true
+    },
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-5",
+      "pr": 9000,
+      "merge_commit": "7de366ffcf88ce81b92271323eebd3d8a89a681d",
+      "ancestor_verified": true
+    },
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-6",
+      "pr": 9004,
+      "merge_commit": "6013dcab3f80b86b5dba8b9906863231ca1b18b2",
+      "ancestor_verified": true
+    }
+  ],
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "delivery_state_target": "merged_pending_hosted_acceptance_by_parent",
+  "summary": "Wired formal Search query serving to persist a same-transaction, query_log_id-bound HMAC-SHA256 replay_context JSONB receipt in retrieval_query_log when PANTHEON_REPLAY_CONTEXT_KEY is configured, defaulted read-only evaluation to row['replay_context'] while preserving --replay-contexts override and historical NULL refusals, and updated docs/operations/storage-manifest.json for retrieval_query_log.",
+  "reproduction": {
+    "observed_before_fix": {
+      "served_query_record_query_kwargs": [
+        "caller_decision_type",
+        "context",
+        "hits",
+        "latency_ms",
+        "query",
+        "request_id",
+        "retrieval_mode",
+        "source_event_id"
+      ],
+      "has_request_kwarg": false,
+      "sql_has_replay_context_column": false,
+      "replay_without_contexts_path": {
+        "ranked_len": 0,
+        "refusals": [
+          {
+            "reason": "access_context_unavailable",
+            "detail": "",
+            "query_log_ids": [
+              "00000000-0000-0000-0000-000000000001"
+            ]
+          }
+        ]
+      }
+    },
+    "observed_after_fix": {
+      "http_status": 200,
+      "has_request_kwarg": true,
+      "record_query_kwargs_includes_request": true,
+      "sql_has_replay_context_column": true,
+      "sql_has_bounded_check": true,
+      "replay_without_contexts_path": "Reads persisted row['replay_context'] by default after verifying signature and query_log_id binding; historical NULL or tampered receipts are refused without inference or backfill."
+    }
+  },
+  "failure_comparison": {
+    "missing_signing_key": "Serving continues returning HTTP 200 with replay_context = NULL; read-only replay refuses the row as access_context_unavailable.",
+    "signing_or_oversize_failure": "With PANTHEON_REPLAY_CONTEXT_KEY set, build_replay_context failure or payload > 8192 bytes raises through _record_served_query into HTTP 501 retrieval_query_log_unavailable without exposing key material, scopes, or entitlements, and Postgres CheckViolation rolls back the insert.",
+    "historical_null_or_tampered_row": "Never inferred or backfilled; refused by replay_rankings/run_retrieval_eval.",
+    "cross_tenant_or_rls_blocked_row": "RLS prevents cross-tenant/cross-persona readback; pantheon_retrieval role grants remain SELECT, INSERT only (UPDATE/DELETE raise InsufficientPrivilege)."
+  },
+  "scope": {
+    "owned_files": [
+      "services/search/main.py",
+      "services/search/pg_retrieval.py",
+      "services/search/sql/retrieval_index.sql",
+      "services/search/evaluation/replay_context.py",
+      "services/search/evaluation/replay_rankings.py",
+      "services/search/evaluation/run_retrieval_eval.py",
+      "services/search/evaluation/README.md",
+      "docs/operations/storage-manifest.json",
+      "services/search/tests/test_retrieval_served_context.py",
+      "services/search/tests/test_retrieval_eval_replay.py",
+      "services/search/tests/test_retrieval_query_log.py",
+      "services/search/tests/test_retrieval_replay_log_identity.py",
+      "services/search/tests/test_retrieval_schema_on_start.py",
+      "services/search/tests/test_e2e_eligibility_before_rank.py",
+      "docs/deployment/evidence/RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-7/evidence.json"
+    ],
+    "non_product_test_files_outside_initial_packet": [
+      "services/search/tests/test_retrieval_schema_on_start.py",
+      "services/search/tests/test_e2e_eligibility_before_rank.py"
+    ],
+    "explicit_non_changes": [
+      "No UPDATE or DELETE grants on retrieval_query_log and no changes to existing RLS policies",
+      "No hosted configuration or docker-compose secret enabling PANTHEON_REPLAY_CONTEXT_KEY",
+      "No backfill of historical retrieval_query_log rows",
+      "No edits to parent task RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113"
+    ]
+  },
+  "runtime_budget": {
+    "manifest_entry": "retrieval_query_log",
+    "cadence": "per formal POST /api/search/query or POST /api/search/v2/query call (plus existing 200ms background batcher flush)",
+    "measured_receipt_bytes": {
+      "typical_case_file_query_compact_utf8": 904,
+      "typical_case_file_query_pg_jsonb_text_upper_bound": 966,
+      "max_16x64_cjk_keyword_terms_compact_utf8": 4208,
+      "max_16x64_cjk_keyword_terms_pg_jsonb_text_upper_bound": 4294,
+      "hard_cap_bytes": 8192
+    },
+    "check_constraint": "chk_retrieval_query_log_replay_context_bounded",
+    "count_at_hosted_scale": "Unchanged row count (~5000 queries/day max, 180-day retention cap ~900,000 rows); adds at most 8192 bytes JSONB per row when PANTHEON_REPLAY_CONTEXT_KEY is configured, 0 bytes (NULL) when unset.",
+    "cleanup": "Existing retrieval_query_log retention / cleanup policy; no new writer, table, role, or temp directory added."
+  },
+  "verification": {
+    "isolated_only": true,
+    "storage_manifest_unittest": {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest",
+      "result": "Ran 11 tests OK",
+      "exit_code": 0
+    },
+    "storage_manifest_check": {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "passed: true, entries: 395, waivers: 4, failures: []",
+      "exit_code": 0
+    },
+    "ci_like_search_suite_venv_pantheon": {
+      "command": ".venv-pantheon/bin/python -m pytest services/search/tests --ignore=services/search/tests/test_qdrant_backend.py",
+      "result": "509 passed, 79 skipped (missing optional ranx or unconfigured PANTHEON_RETRIEVAL_INTEGRATION_DSN), 3 failed in test_zh_segmentation.py due to absent jieba in base venv; test_zh_segmentation.py passed 3/3 in eval venv.",
+      "exit_code": 1
+    },
+    "zh_segmentation_eval_venv": {
+      "command": "$EVAL_VENV/bin/python -m pytest services/search/tests/test_zh_segmentation.py",
+      "result": "3 passed in 0.99s",
+      "exit_code": 0
+    },
+    "qdrant_backend_eval_venv": {
+      "command": "$EVAL_VENV/bin/python -m pytest services/search/tests/test_qdrant_backend.py",
+      "result": "4 skipped in 2.29s (no local Qdrant server at localhost:26333)",
+      "exit_code": 0
+    },
+    "e2e_eligibility_venv_pantheon": {
+      "command": ".venv-pantheon/bin/python -m pytest services/search/tests/test_e2e_eligibility_before_rank.py",
+      "result": "19 passed, 2 skipped (PANTHEON_SEARCH_POSTGRES_DSN not set)",
+      "exit_code": 0
+    },
+    "eval_replay_and_schema_suites_pgvector": {
+      "command": "$EVAL_VENV/bin/python -m pytest services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_replay_log_identity.py services/search/tests/test_retrieval_eval_minimum_cohort.py services/search/tests/test_retrieval_replay_streaming.py services/search/tests/test_retrieval_schema_on_start.py",
+      "result": "126 passed, 0 skipped, 0 failed in 304.62s (disposable pgvector/pgvector:0.8.0-pg16 container)",
+      "exit_code": 0
+    },
+    "served_context_suite_eval_venv_after_final_edit": {
+      "command": "$EVAL_VENV/bin/python -m pytest services/search/tests/test_retrieval_served_context.py",
+      "result": "11 passed, 0 skipped, 0 failed in 39.66s (disposable pgvector/pgvector:0.8.0-pg16 container)",
+      "exit_code": 0
+    },
+    "served_context_suite_venv_pantheon_after_final_edit": {
+      "command": ".venv-pantheon/bin/python -m pytest services/search/tests/test_retrieval_served_context.py",
+      "result": "7 passed, 4 skipped (missing ranx), 0 failed in 4.30s",
+      "exit_code": 0
+    },
+    "query_log_and_activation_suites_pgvector": {
+      "command": "$EVAL_VENV/bin/python -m pytest services/search/tests/test_retrieval_query_log.py services/search/tests/test_retrieval_activation.py",
+      "result": "79 passed, 0 skipped, 0 failed in 72.05s (disposable pgvector/pgvector:0.8.0-pg16 container via PANTHEON_RETRIEVAL_INTEGRATION_DSN)",
+      "exit_code": 0
+    },
+    "ci_guards": {
+      "run_adapter_checks": "status: passed (exit 0)",
+      "ci_test_inventory": "test inventory ok (exit 0)",
+      "test_check_test_wall_clock": "24 passed (exit 0)",
+      "check_test_wall_clock": "test wall-clock check: ok (exit 0)"
+    }
+  },
+  "cleanup": {
+    "disposable_containers_remaining": 0,
+    "check_command": "docker ps -a --filter name=pantheon-"
+  },
+  "handback": {
+    "for_parent_task": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+    "remaining_for_hosted_acceptance": [
+      "Provide a persistent KMS-backed PANTHEON_REPLAY_CONTEXT_KEY (or equivalent operator secret) in the Search serving and read-only evaluator environment before expecting non-NULL receipts on hosted dev.",
+      "Collect a minimum cohort of >= 150 post-rollout formal served queries containing persisted non-NULL replay_context receipts (historical pre-rollout NULL rows are intentionally refused).",
+      "Execute the read-only real-query 5-mode evaluator against hosted/copied real rows once the secret and cohort exist."
+    ]
+  }
+}

@@ -463,3 +463,78 @@ def test_importing_replay_context_does_not_load_heavy_search_or_eval_modules():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_persisted_row_replay_context_enforces_log_id_binding_without_contexts_file(monkeypatch, tmp_path):
+    store = tmp_path / "e.jsonl"
+    repo = _corpus(store)
+    req, ctx = _served("shared-req-id")
+    entry_a = build_replay_context(req, ctx, query_log_id="log-a", signing_key=KEY, query_text=QUERY)
+    entry_b = build_replay_context(req, ctx, query_log_id="log-b", signing_key=KEY, query_text=QUERY)
+
+    # 1. Swapped persisted receipt (log-b carries log-a's receipt) refuses before opening backend.
+    with monkeypatch.context() as m:
+        backend_inits, repo_builds = _install_backend_spy(m)
+        row_a = {**_row("log-a", request_id="shared-req-id", recorded_at=NOW), "replay_context": entry_a}
+        row_b_swapped = {**_row("log-b", request_id="shared-req-id", recorded_at=NOW), "replay_context": entry_a}
+        ranked_bad, refusals_bad = runner.replay_batch(
+            [row_a, row_b_swapped],
+            {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=None,
+            evidence_store=store,
+        )
+        assert ranked_bad == []
+        assert [r["reason"] for r in refusals_bad] == ["access_context_mismatch"]
+        assert backend_inits == [] and repo_builds == []
+
+    # 2. Tampered persisted signature refuses before opening backend.
+    with monkeypatch.context() as m:
+        backend_inits, repo_builds = _install_backend_spy(m)
+        row_tampered = {**_row("log-a", request_id="shared-req-id"), "replay_context": {**entry_a, "signature": "0" * 64}}
+        ranked_t, refusals_t = runner.replay_batch(
+            [row_tampered],
+            {"log-a": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=None,
+            evidence_store=store,
+        )
+        assert ranked_t == []
+        assert [r["reason"] for r in refusals_t] == ["access_context_untraceable"]
+        assert backend_inits == [] and repo_builds == []
+
+    # 3. Duplicate query_log_id rows in batch refuse without opening backend.
+    with monkeypatch.context() as m:
+        backend_inits, repo_builds = _install_backend_spy(m)
+        row_a = {**_row("log-a", request_id="shared-req-id"), "replay_context": entry_a}
+        ranked_dup, refusals_dup = runner.replay_batch(
+            [row_a, dict(row_a)],
+            {"log-a": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=None,
+            evidence_store=store,
+        )
+        assert ranked_dup == []
+        assert [(r["reason"], r["query_log_ids"]) for r in refusals_dup] == [("access_context_duplicate", ["log-a"])]
+        assert backend_inits == [] and repo_builds == []
+
+    # 4. Valid distinct persisted receipts on same query text + request_id select earliest as_of row.
+    calls = []
+    with monkeypatch.context() as m:
+        m.setattr(replay_rankings, "ReplayReadOnlyBackend", lambda _dsn: _SpyIndex(repo, calls))
+        row_a = {**_row("log-a", request_id="shared-req-id", recorded_at=NOW), "replay_context": entry_a}
+        row_b = {
+            **_row("log-b", request_id="shared-req-id", recorded_at=NOW - timedelta(seconds=30)),
+            "replay_context": entry_b,
+        }
+        ranked_ok, refusals_ok = runner.replay_batch(
+            [row_a, row_b],
+            {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=None,
+            evidence_store=store,
+        )
+        assert refusals_ok == []
+        assert len(ranked_ok) == 5
+        assert {r["query_log_id"] for r in ranked_ok} == {"log-b"}
+        assert calls

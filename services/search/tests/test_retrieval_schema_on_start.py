@@ -47,12 +47,37 @@ CREATE INDEX IF NOT EXISTS idx_search_retrieval_page_dedupe_key
       AND NULLIF(btrim(metadata ->> 'source_dedupe_key'), '') IS NOT NULL;
 
 """
+POST_REPLAY_CONTEXT_BLOCK = """
+
+-- Signed replay context receipt bound 1:1 to query_log_id in the same INSERT transaction.
+-- NULL on historical rows and when no replay signing key is configured; bounded to 8 KiB.
+ALTER TABLE retrieval_query_log ADD COLUMN IF NOT EXISTS replay_context JSONB;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'retrieval_query_log'::regclass
+          AND conname = 'chk_retrieval_query_log_replay_context_bounded'
+    ) THEN
+        ALTER TABLE retrieval_query_log
+            ADD CONSTRAINT chk_retrieval_query_log_replay_context_bounded
+            CHECK (
+                replay_context IS NULL
+                OR (
+                    jsonb_typeof(replay_context) = 'object'
+                    AND octet_length(replay_context::text) <= 8192
+                    AND replay_context ->> 'query_log_id' = query_log_id::text
+                )
+            );
+    END IF;
+END $$;"""
 
 
 def _pre_8778_schema() -> str:
     current = SCHEMA_FILE.read_text(encoding="utf-8")
     assert POST_8778_BLOCK in current, "schema file no longer contains the #8778 block verbatim"
-    return current.replace(POST_8778_BLOCK, "")
+    assert POST_REPLAY_CONTEXT_BLOCK in current, "schema file no longer contains the replay_context block verbatim"
+    return current.replace(POST_8778_BLOCK, "").replace(POST_REPLAY_CONTEXT_BLOCK, "")
 
 
 def test_pre_8778_fixture_is_the_real_historical_file():
@@ -138,6 +163,16 @@ def test_start_adds_superseded_by_to_a_pre_8778_table_and_refresh_writes_it(old_
     assert any("search retrieval schema step completed: applied" in r.getMessage() for r in caplog.records)
 
     assert _schema_facts(old_db) == {"column": True, "index_valid": True}
+    with psycopg.connect(old_db, autocommit=True) as conn:
+        replay_col = conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name='retrieval_query_log' "
+            "AND column_name='replay_context'"
+        ).fetchone()
+        replay_chk = conn.execute(
+            "SELECT 1 FROM pg_constraint WHERE conrelid = 'retrieval_query_log'::regclass "
+            "AND conname = 'chk_retrieval_query_log_replay_context_bounded'"
+        ).fetchone()
+    assert replay_col is not None and replay_chk is not None
     assert client.get("/readyz").status_code == 200
     with psycopg.connect(old_db, autocommit=True) as conn:
         conn.execute("SET row_security = off")
