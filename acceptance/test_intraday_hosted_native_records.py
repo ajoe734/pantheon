@@ -2841,3 +2841,235 @@ def test_round9_advancing_clock_mixed_and_repeated_shardless_quarantine_cli(root
     assert cr_ok == 0 and rr_ok["verdict"] == "passed", rr_ok
     assert rr_ok["checks"]["sessions"]["session_count"] == 20
     assert rr_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+
+# ------------------------------------------------------------------ Review Round 10 CLI Regressions
+def test_round10_shard_backed_repeated_and_mixed_quarantine_early_raw_cli(root, tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    _drop_base_sessions(root)
+    day, sym = "2026-11-13", "2603"
+    base_off = official(sym, day)
+    rev_off = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at,
+        {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-r10-revised")},
+    )
+    clean_bars = bars(sym, day)
+    clean_raw_rows = raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=clean_bars)["raw_rows"]
+    c4 = 101.5 if clean_raw_rows[4]["close"] != 101.5 else 102.5
+    c5 = 101.5 if clean_raw_rows[5]["close"] != 101.5 else 102.5
+    conflict_raw_rows_1 = [*clean_raw_rows, dict(clean_raw_rows[4], close=c4)]
+    conflict_raw_rows_2 = [*clean_raw_rows, dict(clean_raw_rows[5], close=c5)]
+    unsup_raw_rows = [*clean_raw_rows, {**clean_raw_rows[-1], "minute": "13:33:00"}]
+    existing_conflict_raw_rows = [
+        dict(r, close=c4) if idx == 4 else dict(r)
+        for idx, r in enumerate(clean_raw_rows)
+    ]
+
+    init_start = datetime.fromisoformat(f"{day}T08:05:00+00:00")
+    q1_start = datetime.fromisoformat(f"{day}T08:15:00+00:00")
+    q2_start = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_start = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+
+    raw_main_rel = f"raw/tw_price_1m/{day}/{sym}.raw.jsonl.gz"
+    qrec_rel = f"store/normalized/tw_price_1m_quarantine/{day}/{sym}.json"
+    manifest_rel = f"store/normalized/tw_price_1m/{day}/manifest.json"
+
+    # Positive A (exact Codex repro + advancing clock): shard exists, then 2 same-reason backfill quarantines.
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    rep0 = BackfillReport()
+    store.clock = _make_step_clock(init_start)
+    _store_result(
+        store, FinMindTaiwanKBarAdapter(), rep0, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": clean_raw_rows}, quota_meta={"fetched_at": f"{day}T08:00:00Z"}),
+        lambda _d: True, clock=store.clock,
+    )
+    assert rep0.written == 1
+
+    rep1 = BackfillReport()
+    store.clock = _make_step_clock(q1_start)
+    _store_result(
+        store, FinMindTaiwanKBarAdapter(), rep1, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": conflict_raw_rows_1}, quota_meta={"fetched_at": f"{day}T08:10:00Z"}),
+        lambda _d: True, clock=store.clock,
+    )
+    assert rep1.quarantined == 1
+
+    rep2 = BackfillReport()
+    store.clock = _make_step_clock(q2_start)
+    _store_result(
+        store, FinMindTaiwanKBarAdapter(), rep2, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": conflict_raw_rows_2}, quota_meta={"fetched_at": f"{day}T08:30:00Z"}),
+        lambda _d: True, clock=store.clock,
+    )
+    assert rep2.quarantined == 1
+
+    qrec_a = json.loads((root / qrec_rel).read_text(encoding="utf-8"))
+    man_a = json.loads((root / manifest_rel).read_text(encoding="utf-8"))
+    assert qrec_a["quarantined_at"] == "2026-11-13T08:15:00Z"
+    assert man_a["symbols"][sym]["stored_at"] == "2026-11-13T09:00:00.001000Z"
+    assert len(qrec_a["incoming_raw_refs"]) == 2
+
+    res_clock_a = _make_step_clock(res_start)
+    store.clock = res_clock_a
+    res_a = readmit_after_refetch(
+        store, OfficialDaily([rev_off], [day]), sym, day,
+        [{**b, "fetched_at": rf_ts} for b in clean_bars],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=res_clock_a,
+    )
+    assert res_a.outcome == "pass", res_a
+    ca_ok, ra_ok = _run_cli(root)
+    assert ca_ok == 0 and ra_ok["verdict"] == "passed", ra_ok
+    assert ra_ok["checks"]["sessions"]["session_count"] == 20
+    assert ra_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Negatives 1-4 on Positive A: delete first conflict file and point incoming_raw_refs[0] to invalid/wrong-reason raw.
+    first_conflict_rel = qrec_a["incoming_raw_refs"][0]["path"]
+    neg_cases = [
+        ("shard_same_ref0_normal_raw", None),
+        ("shard_same_ref0_empty_raw", []),
+        ("shard_same_ref0_unsupported_shape", unsup_raw_rows),
+        ("shard_same_ref0_existing_key_only", existing_conflict_raw_rows),
+    ]
+    for label, replacement_rows in neg_cases:
+        case_dir = tmp_path / label
+        shutil.copytree(root, case_dir)
+        (case_dir / "store" / first_conflict_rel).unlink()
+        if replacement_rows is None:
+            new_rel = raw_main_rel
+            new_hash = qrec_a["original_raw_response_hash"]
+        else:
+            new_hash = _stable_hash({"rows": replacement_rows})
+            new_rel = f"raw/tw_price_1m/{day}/{sym}.raw.conflict-{new_hash[:16]}.jsonl.gz"
+            new_env = {
+                "dataset": "TaiwanStockKBar", "symbol": sym, "session_date": day,
+                "fetched_at": f"{day}T08:10:00Z", "response_content_hash": new_hash,
+                "raw_row_count": len(replacement_rows), "raw_rows": replacement_rows,
+            }
+            _write_raw_gz(case_dir / "store" / new_rel, new_env)
+        for p, is_manifest in ((case_dir / qrec_rel, False), (case_dir / manifest_rel, True)):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            target = data["symbols"][sym] if is_manifest else data
+            target["incoming_raw_refs"][0] = {"path": new_rel, "response_hash": new_hash}
+            write(p, data)
+        cb, rb = _run_cli(case_dir)
+        assert cb == 1 and rb["verdict"] == "unproven", (label, rb)
+        assert rb["checks"]["sessions"]["session_count"] == 19, (label, rb["checks"]["sessions"])
+        assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                   for b in rb["checks"]["sessions"]["rejected_symbol_days"]), (label, rb["checks"]["sessions"])
+
+    # Positive B: legitimate shard-backed existing-key conflict -> conflicting_duplicate_minute_bars + advancing clock.
+    exist_mixed_dir = tmp_path / "shard_existing_to_dup_mixed"
+    build(exist_mixed_dir)
+    _drop_base_sessions(exist_mixed_dir)
+    eb_store = IntradayStore(exist_mixed_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    eb_rep0 = BackfillReport()
+    eb_store.clock = _make_step_clock(init_start)
+    _store_result(
+        eb_store, FinMindTaiwanKBarAdapter(), eb_rep0, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": clean_raw_rows}, quota_meta={"fetched_at": f"{day}T08:00:00Z"}),
+        lambda _d: True, clock=eb_store.clock,
+    )
+    assert eb_rep0.written == 1
+    eb_conflict_bars = [{**b, "fetched_at": f"{day}T08:10:00Z"} for b in clean_bars]
+    eb_conflict_bars[4]["close"] = c4
+    eb_conflict_env = raw_kbar_envelope(sym, day, fetched=f"{day}T08:10:00Z", rows=eb_conflict_bars)
+    eb_store.clock = _make_step_clock(q1_start)
+    eb_put = eb_store.put_symbol_day(sym, day, eb_conflict_bars, raw_envelope=eb_conflict_env)
+    assert eb_put.status == "quarantined" and eb_put.reason == "conflicting_content_for_existing_key"
+    eb_rep2 = BackfillReport()
+    eb_store.clock = _make_step_clock(q2_start)
+    _store_result(
+        eb_store, FinMindTaiwanKBarAdapter(), eb_rep2, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": conflict_raw_rows_2}, quota_meta={"fetched_at": f"{day}T08:30:00Z"}),
+        lambda _d: True, clock=eb_store.clock,
+    )
+    assert eb_rep2.quarantined == 1
+    eb_res_clock = _make_step_clock(res_start)
+    eb_store.clock = eb_res_clock
+    assert readmit_after_refetch(
+        eb_store, OfficialDaily([rev_off], [day]), sym, day,
+        [{**b, "fetched_at": rf_ts} for b in clean_bars],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=eb_res_clock,
+    ).outcome == "pass"
+    ceb_ok, reb_ok = _run_cli(exist_mixed_dir)
+    assert ceb_ok == 0 and reb_ok["verdict"] == "passed", reb_ok
+    assert reb_ok["checks"]["sessions"]["session_count"] == 20
+    assert reb_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Negatives on Positive B: replacing first existing-key conflict ref with normal raw or empty [] fails closed.
+    qrec_b = json.loads((exist_mixed_dir / qrec_rel).read_text(encoding="utf-8"))
+    b_first_rel = qrec_b["incoming_raw_refs"][0]["path"]
+    for label, replacement_rows in (
+        ("shard_mixed_ref0_normal_raw", None),
+        ("shard_mixed_ref0_empty_raw", []),
+    ):
+        case_dir = tmp_path / label
+        shutil.copytree(exist_mixed_dir, case_dir)
+        (case_dir / "store" / b_first_rel).unlink()
+        if replacement_rows is None:
+            new_rel = raw_main_rel
+            new_hash = qrec_b["original_raw_response_hash"]
+        else:
+            new_hash = _stable_hash({"rows": replacement_rows})
+            new_rel = f"raw/tw_price_1m/{day}/{sym}.raw.conflict-{new_hash[:16]}.jsonl.gz"
+            new_env = {
+                "dataset": "TaiwanStockKBar", "symbol": sym, "session_date": day,
+                "fetched_at": f"{day}T08:10:00Z", "response_content_hash": new_hash,
+                "raw_row_count": len(replacement_rows), "raw_rows": replacement_rows,
+            }
+            _write_raw_gz(case_dir / "store" / new_rel, new_env)
+        for p, is_manifest in ((case_dir / qrec_rel, False), (case_dir / manifest_rel, True)):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            target = data["symbols"][sym] if is_manifest else data
+            target["incoming_raw_refs"][0] = {"path": new_rel, "response_hash": new_hash}
+            write(p, data)
+        cb, rb = _run_cli(case_dir)
+        assert cb == 1 and rb["verdict"] == "unproven", (label, rb)
+        assert rb["checks"]["sessions"]["session_count"] == 19, (label, rb["checks"]["sessions"])
+        assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                   for b in rb["checks"]["sessions"]["rejected_symbol_days"]), (label, rb["checks"]["sessions"])
+
+    # Positive C: legitimate shard-backed unsupported_session_shape -> conflicting_duplicate_minute_bars + advancing clock.
+    unsup_mixed_dir = tmp_path / "shard_unsup_to_dup_mixed"
+    build(unsup_mixed_dir)
+    _drop_base_sessions(unsup_mixed_dir)
+    uc_store = IntradayStore(unsup_mixed_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    uc_rep0 = BackfillReport()
+    uc_store.clock = _make_step_clock(init_start)
+    _store_result(
+        uc_store, FinMindTaiwanKBarAdapter(), uc_rep0, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": clean_raw_rows}, quota_meta={"fetched_at": f"{day}T08:00:00Z"}),
+        lambda _d: True, clock=uc_store.clock,
+    )
+    assert uc_rep0.written == 1
+    uc_rep1 = BackfillReport()
+    uc_store.clock = _make_step_clock(q1_start)
+    _store_result(
+        uc_store, FinMindTaiwanKBarAdapter(), uc_rep1, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": unsup_raw_rows}, quota_meta={"fetched_at": f"{day}T08:10:00Z"}),
+        lambda _d: True, clock=uc_store.clock,
+    )
+    assert uc_rep1.quarantined == 1
+    uc_rep2 = BackfillReport()
+    uc_store.clock = _make_step_clock(q2_start)
+    _store_result(
+        uc_store, FinMindTaiwanKBarAdapter(), uc_rep2, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": conflict_raw_rows_2}, quota_meta={"fetched_at": f"{day}T08:30:00Z"}),
+        lambda _d: True, clock=uc_store.clock,
+    )
+    assert uc_rep2.quarantined == 1
+    uc_res_clock = _make_step_clock(res_start)
+    uc_store.clock = uc_res_clock
+    assert readmit_after_refetch(
+        uc_store, OfficialDaily([rev_off], [day]), sym, day,
+        [{**b, "fetched_at": rf_ts} for b in clean_bars],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=uc_res_clock,
+    ).outcome == "pass"
+    cuc_ok, ruc_ok = _run_cli(unsup_mixed_dir)
+    assert cuc_ok == 0 and ruc_ok["verdict"] == "passed", ruc_ok
+    assert ruc_ok["checks"]["sessions"]["session_count"] == 20
+    assert ruc_ok["checks"]["sessions"]["rejected_symbol_days"] == []

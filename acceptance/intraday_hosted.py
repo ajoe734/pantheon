@@ -775,27 +775,31 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
 
     reason = qrec["reason"]
-    shardless_norms = {}
-    if orig_raw_hash is None:
-        for rel, (r_hdr, r_raw_rows, _r_got) in verified_incoming_raws.items():
-            need(all(isinstance(row, dict) for row in r_raw_rows), "readmit_quarantine_binding_mismatch")
-            r_norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
-                r_raw_rows, symbol=code, session_date=day, fetched_at=r_hdr["fetched_at"],
-                provider_published_at=r_hdr.get("provider_published_at"))
-            need(_triggers_shardless_quarantine(r_norm), "readmit_quarantine_binding_mismatch")
-            shardless_norms[rel] = r_norm
-        if reason in ("conflicting_duplicate_minute_bars", "unsupported_session_shape", "conflicting_duplicate_in_batch"):
-            in_path = qrec.get("incoming_raw_path")
-            if isinstance(in_path, str) and in_path in verified_incoming_raws and verified_incoming_raws[in_path][2] > q_at:
-                need(
-                    any(
-                        rel != in_path
-                        and verified_incoming_raws[rel][2] <= q_at
-                        and _triggers_shardless_quarantine(r_norm, reason)
-                        for rel, r_norm in shardless_norms.items()
-                    ),
-                    "readmit_quarantine_binding_mismatch",
-                )
+    incoming_norms = {}
+    for rel, (r_hdr, r_raw_rows, _r_got) in verified_incoming_raws.items():
+        need(all(isinstance(row, dict) for row in r_raw_rows), "readmit_quarantine_binding_mismatch")
+        r_norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+            r_raw_rows, symbol=code, session_date=day, fetched_at=r_hdr["fetched_at"],
+            provider_published_at=r_hdr.get("provider_published_at"))
+        need(_triggers_incoming_quarantine(r_norm, orig_by_start), "readmit_quarantine_binding_mismatch")
+        incoming_norms[rel] = r_norm
+    if reason in (
+        "conflicting_duplicate_minute_bars",
+        "unsupported_session_shape",
+        "conflicting_duplicate_in_batch",
+        "conflicting_content_for_existing_key",
+    ):
+        in_path = qrec.get("incoming_raw_path")
+        if isinstance(in_path, str) and in_path in verified_incoming_raws and verified_incoming_raws[in_path][2] > q_at:
+            need(
+                any(
+                    rel != in_path
+                    and verified_incoming_raws[rel][2] <= q_at
+                    and _triggers_incoming_quarantine(r_norm, orig_by_start, reason)
+                    for rel, r_norm in incoming_norms.items()
+                ),
+                "readmit_quarantine_binding_mismatch",
+            )
     detail = qrec.get("detail")
     need(isinstance(detail, dict), "readmit_quarantine_binding_mismatch")
     incoming_rows = qrec.get("incoming_rows")
@@ -1051,7 +1055,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         if not isinstance(in_path, str) or in_path not in verified_incoming_raws:
             raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
         in_hdr, in_raw_rows, in_got = verified_incoming_raws[in_path]
-        norm = shardless_norms.get(in_path)
+        norm = incoming_norms.get(in_path)
         if norm is None:
             norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
                 in_raw_rows, symbol=code, session_date=day, fetched_at=in_hdr["fetched_at"],
@@ -1141,9 +1145,11 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  and detail["conflict_count"] == len(conflicts)
                  and detail["bar_starts"] == conflicts[:50],
                  "readmit_quarantine_binding_mismatch")
-            norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
-                in_raw_rows, symbol=code, session_date=day, fetched_at=in_hdr["fetched_at"],
-                provider_published_at=in_hdr.get("provider_published_at"))
+            norm = incoming_norms.get(in_path)
+            if norm is None:
+                norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+                    in_raw_rows, symbol=code, session_date=day, fetched_at=in_hdr["fetched_at"],
+                    provider_published_at=in_hdr.get("provider_published_at"))
             need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes,
                  "readmit_quarantine_binding_mismatch")
             expected_by_start = {
@@ -1254,15 +1260,36 @@ def official_values(rec, label):
     return {k: dec(official[k], "official_value_invalid") for k in keys}
 
 
-def _triggers_shardless_quarantine(norm, expected_reason=None):
-    """True iff normalized raw rows legitimately trigger a shard-less backfill/batch quarantine."""
+def _has_existing_key_conflict(norm, orig_by_start):
+    """True iff normalized raw rows legitimately trigger an existing-key conflict against ``orig_by_start``."""
+    if not orig_by_start or norm.conflicting_duplicates or norm.unsupported_session_minutes:
+        return False
+    for record in norm.records:
+        parsed = record.metadata["normalized_row"]
+        bar_start = parsed["bar_start"]
+        if bar_start in orig_by_start and (
+            tuple(orig_by_start[bar_start].get(f) for f in CONTENT_FIELDS)
+            != tuple(parsed.get(f) for f in CONTENT_FIELDS)
+        ):
+            return True
+    return False
+
+
+def _triggers_incoming_quarantine(norm, orig_by_start=None, expected_reason=None):
+    """True iff normalized raw rows legitimately trigger an incoming-raw quarantine."""
     if expected_reason == "conflicting_duplicate_minute_bars":
         return bool(norm.conflicting_duplicates)
     if expected_reason == "unsupported_session_shape":
         return not norm.conflicting_duplicates and bool(norm.unsupported_session_minutes)
     if expected_reason == "conflicting_duplicate_in_batch":
         return bool(norm.conflicting_duplicates) and not norm.unsupported_session_minutes
-    return bool(norm.conflicting_duplicates) or bool(norm.unsupported_session_minutes)
+    if expected_reason == "conflicting_content_for_existing_key":
+        return _has_existing_key_conflict(norm, orig_by_start)
+    return (
+        bool(norm.conflicting_duplicates)
+        or bool(norm.unsupported_session_minutes)
+        or _has_existing_key_conflict(norm, orig_by_start)
+    )
 
 
 def _check_component_ref(comp, idx, label, *, require_native_ref=False, err_code=None):
