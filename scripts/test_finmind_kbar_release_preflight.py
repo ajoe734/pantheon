@@ -314,12 +314,15 @@ def _run_refresh_entrypoint(
 ) -> tuple[subprocess.CompletedProcess[str], dict | None]:
     out_file = tmp_path / "outcome.json"
     out_file.unlink(missing_ok=True)
+    state_root = tmp_path / "bounded-runtime-state"
+    state_root.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["PANTHEON_REMOTE_DIR"] = str(managed_dir)
     env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
     env["FINMIND_API_TOKEN"] = "finmind-secret-token-9999"
     env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
+    env["BOUNDED_RUNTIME_STATE_ROOT"] = str(state_root)
     if bounded_runtime_run:
         env.setdefault("PANTHEON_REFRESH_RUN_ID", "48529129855")
         env.setdefault("PANTHEON_REFRESH_NOW", "2026-12-09T08:00:00Z")
@@ -1833,3 +1836,495 @@ def test_preflight_and_run_preserve_priority_fields_preceded_by_35_meta_keys(tmp
     assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
     assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
     assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("preflight_payload", "expected_snippet", "bounded_runtime_run"),
+    [
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            True,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": -1,
+            },
+            "contradictory exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "holiday",
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            True,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "noop",
+                "reason": "already_done",
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": False,
+            },
+            "invalid exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": True,
+            },
+            "invalid exit_code",
+            True,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": "0",
+            },
+            "invalid exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "exit_code": "Bearer secret-jwt-abc FINMIND_API_TOKEN=finmind-secret-token-9999",
+            },
+            "invalid exit_code",
+            False,
+        ),
+    ],
+)
+def test_preflight_conflicting_or_invalid_exit_code_fails_closed_without_run_or_mutation(
+    tmp_path: Path,
+    preflight_payload: dict[str, object],
+    expected_snippet: str,
+    bounded_runtime_run: bool,
+) -> None:
+    preflight_body = f"import json\nprint(json.dumps({preflight_payload!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=None
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir, non_blocking=True, bounded_runtime_run=bounded_runtime_run
+        )
+        proc_blk, out_blk = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir, non_blocking=False, bounded_runtime_run=bounded_runtime_run
+        )
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_preflight_invalid_output"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert outcome["requests_made"] == 0
+        assert expected_snippet in outcome["detail"]
+        assert expected_snippet in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "secret-jwt-abc" not in dumped
+    assert [r["path"] for r in srv.requests] == ["/readyz", "/readyz"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+    assert list((tmp_path / "bounded-runtime-state").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected_snippet", "bounded_runtime_run"),
+    [
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "completed",
+                "reason": "refreshed",
+                "session_date": "2026-12-09",
+                "symbols": 2,
+                "enqueued": 1,
+                "ran": 1,
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "completed",
+                "reason": "refreshed",
+                "session_date": "2026-12-09",
+                "symbols": 2,
+                "enqueued": 1,
+                "ran": 1,
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            True,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "kbar_not_run",
+                "ran": 0,
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "kbar_not_run",
+                "ran": 0,
+                "exit_code": 2,
+            },
+            "contradictory exit_code",
+            True,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "completed",
+                "reason": "refreshed",
+                "session_date": "2026-12-09",
+                "symbols": 2,
+                "enqueued": 1,
+                "ran": 1,
+                "exit_code": False,
+            },
+            "invalid exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "completed",
+                "reason": "refreshed",
+                "session_date": "2026-12-09",
+                "symbols": 2,
+                "enqueued": 1,
+                "ran": 1,
+                "exit_code": "Bearer tok stub-controller-token-xyz finmind-secret-token-9999",
+            },
+            "invalid exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "kbar_not_run",
+                "ran": 0,
+                "exit_code": True,
+            },
+            "invalid exit_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "kbar_not_run",
+                "ran": 0,
+                "exit_code": "2",
+            },
+            "invalid exit_code",
+            False,
+        ),
+    ],
+)
+def test_run_conflicting_or_invalid_exit_code_fails_closed_and_restores_steady(
+    tmp_path: Path,
+    receipt: dict[str, object],
+    expected_snippet: str,
+    bounded_runtime_run: bool,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = f"import json\nprint(json.dumps({receipt!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_state = tmp_path / "state-nb"
+    blk_state = tmp_path / "state-blk"
+    nb_state.mkdir()
+    blk_state.mkdir()
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(
+            tmp_path,
+            managed,
+            srv.port,
+            bin_dir,
+            non_blocking=True,
+            bounded_runtime_run=bounded_runtime_run,
+            extra_env={"BOUNDED_RUNTIME_STATE_ROOT": str(nb_state)},
+        )
+        proc_blk, out_blk = _run_refresh_entrypoint(
+            tmp_path,
+            managed,
+            srv.port,
+            bin_dir,
+            non_blocking=False,
+            bounded_runtime_run=bounded_runtime_run,
+            extra_env={"BOUNDED_RUNTIME_STATE_ROOT": str(blk_state)},
+        )
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_invalid_receipt"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert "requests_made" not in outcome
+        assert expected_snippet in outcome["detail"]
+        assert expected_snippet in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "stub-controller-token-xyz" not in dumped
+        assert "Bearer tok" not in dumped
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    if bounded_runtime_run:
+        assert len(up_events) == 2
+        assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+        assert (nb_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
+        assert (blk_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
+    else:
+        assert len(up_events) == 4
+        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+@pytest.mark.parametrize("exit_code_patch", [{}, {"exit_code": 0}])
+@pytest.mark.parametrize("bounded_runtime_run", [False, True])
+def test_preflight_absent_or_zero_exit_code_with_real_run_completes(
+    tmp_path: Path,
+    exit_code_patch: dict[str, object],
+    bounded_runtime_run: bool,
+) -> None:
+    preflight_payload = {
+        "connector_id": CONNECTOR_ID,
+        "dataset": DATASET,
+        "status": "proceed",
+        "session_date": "2026-12-09",
+        **exit_code_patch,
+    }
+    preflight_body = f"import json\nprint(json.dumps({preflight_payload!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=None
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_state = tmp_path / "state-nb"
+    blk_state = tmp_path / "state-blk"
+    nb_state.mkdir()
+    blk_state.mkdir()
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(
+            tmp_path,
+            managed,
+            srv.port,
+            bin_dir,
+            non_blocking=True,
+            bounded_runtime_run=bounded_runtime_run,
+            extra_env={"BOUNDED_RUNTIME_STATE_ROOT": str(nb_state)},
+        )
+        proc_blk, out_blk = _run_refresh_entrypoint(
+            tmp_path,
+            managed,
+            srv.port,
+            bin_dir,
+            non_blocking=False,
+            bounded_runtime_run=bounded_runtime_run,
+            extra_env={"BOUNDED_RUNTIME_STATE_ROOT": str(blk_state)},
+        )
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["reason"] == "refreshed"
+        assert outcome["session_date"] == "2026-12-09"
+        assert outcome["symbols"] == 2
+        assert outcome["enqueued"] == 1
+        assert outcome["ran"] == 1
+    assert len([r for r in srv.requests if r["path"] == "/api/source-ingest/run-scheduled"]) == 2
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    if bounded_runtime_run:
+        assert len(up_events) == 2
+        assert (nb_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
+        assert (blk_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
+    else:
+        assert len(up_events) == 4
+        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+@pytest.mark.parametrize("exit_code_patch", [{}, {"exit_code": 0}])
+@pytest.mark.parametrize("run_status", ["completed", "skipped"])
+def test_run_absent_or_zero_exit_code_succeeds_and_restores_steady(
+    tmp_path: Path,
+    exit_code_patch: dict[str, object],
+    run_status: str,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    if run_status == "completed":
+        receipt: dict[str, object] = {
+            "connector_id": CONNECTOR_ID,
+            "dataset": DATASET,
+            "status": "completed",
+            "reason": "refreshed",
+            "session_date": "2026-12-09",
+            "symbols": 2,
+            "enqueued": 1,
+            "ran": 1,
+            **exit_code_patch,
+        }
+    else:
+        receipt = {
+            "connector_id": CONNECTOR_ID,
+            "dataset": DATASET,
+            "status": "skipped",
+            "reason": "kbar_not_run",
+            "ran": 0,
+            **exit_code_patch,
+        }
+    run_body = f"import json\nprint(json.dumps({receipt!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == run_status
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+@pytest.mark.parametrize("exit_code_patch", [{}, {"exit_code": 0}])
+def test_preflight_skipped_absent_or_zero_exit_code_succeeds_without_mutation(
+    tmp_path: Path,
+    exit_code_patch: dict[str, object],
+) -> None:
+    preflight_payload = {
+        "connector_id": CONNECTOR_ID,
+        "dataset": DATASET,
+        "status": "skipped",
+        "reason": "weekend",
+        **exit_code_patch,
+    }
+    preflight_body = f"import json\nprint(json.dumps({preflight_payload!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=None
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "skipped"
+        assert outcome["reason"] == "weekend"
+    assert [r["path"] for r in srv.requests] == ["/readyz", "/readyz"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+def test_write_bounded_refresh_outcome_streams_base_json_without_mktemp() -> None:
+    script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    writer = script_text.split("  write_bounded_refresh_outcome() {", 1)[1].split(
+        "  handle_pre_mutation_refresh_exit() {", 1
+    )[0]
+    assert "mktemp" not in writer
+    assert "3< <(printf '%s' \"${base_json}\")" in writer
+    assert "os.fdopen(3," in writer

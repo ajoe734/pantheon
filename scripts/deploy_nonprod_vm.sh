@@ -4809,6 +4809,10 @@ if not why:
         why = "invalid identity: " + ", ".join(bad_id)
 if not why and "requests_made" in parsed and parsed["requests_made"] is not None and not is_int(parsed["requests_made"], 0):
     why = f"invalid requests_made {preview(parsed['requests_made'])}"
+if not why:
+    xc = parsed.get("exit_code")
+    if xc is not None and (isinstance(xc, bool) or not isinstance(xc, int)):
+        why = f"invalid exit_code {preview(xc)}"
 if not why and st != ("error" if is_preflight else "failed"):
     kind = "preflight" if is_preflight else "receipt"
     for ef in ("error", "error_code"):
@@ -4816,6 +4820,8 @@ if not why and st != ("error" if is_preflight else "failed"):
         if ev is not None and (not isinstance(ev, str) or ev.strip()):
             why = f"contradictory {ef} {preview(ev)} for {st} {kind}"
             break
+    if not why and parsed.get("exit_code") not in (None, 0):
+        why = f"contradictory exit_code {preview(parsed['exit_code'])} for {st} {kind}"
 if not why and not is_preflight and st == "completed":
     sd = parsed.get("session_date")
     try:
@@ -5868,14 +5874,13 @@ execute_bounded_source_refresh_entrypoint() {
   BOUNDED_REFRESH_READBACK_OUTCOME_JSON=""
   write_bounded_refresh_outcome() {
     [[ -n "${output_path:-}" ]] || return 0
-    local out_status="$1" out_reason="$2" base_json="${3:-${BOUNDED_REFRESH_READBACK_OUTCOME_JSON:-}}" base_file="" py_rc=0
-    base_file="$(mktemp)"
-    printf '%s' "${base_json}" > "${base_file}"
+    local out_status="$1" out_reason="$2" base_json="${3:-${BOUNDED_REFRESH_READBACK_OUTCOME_JSON:-}}"
     PREVIOUS_PROFILE_ACTION="${PREVIOUS_PROFILE_ACTION:-none}" PREVIOUS_PROFILE_PIDS="${PREVIOUS_PROFILE_PIDS:-}" PREVIOUS_PROFILE_SECONDS="${PREVIOUS_PROFILE_SECONDS:-0}" \
-    python3 - "${output_path}" "${out_status}" "${out_reason:0:2048}" "${base_file}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" <<'OUTCOME_PY' || py_rc=$?
+    python3 - "${output_path}" "${out_status}" "${out_reason:0:2048}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" 3< <(printf '%s' "${base_json}") <<'OUTCOME_PY'
 import json, os, pathlib, sys
-out_path, status, reason, base_file, log_file, connector_id, dataset = sys.argv[1:8]
-base_raw = pathlib.Path(base_file).read_text(encoding="utf-8", errors="replace") if base_file and pathlib.Path(base_file).is_file() else ""
+out_path, status, reason, log_file, connector_id, dataset = sys.argv[1:7]
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as base_fh:
+    base_raw = base_fh.read()
 payload = {}
 if base_raw:
     try:
@@ -5910,8 +5915,6 @@ if os.environ.get("PREVIOUS_PROFILE_ACTION", "none") != "none":
     payload["previous_profile_process"] = {"action": os.environ["PREVIOUS_PROFILE_ACTION"], "pids": os.environ.get("PREVIOUS_PROFILE_PIDS", ""), "seconds": int(os.environ.get("PREVIOUS_PROFILE_SECONDS") or 0)}
 pathlib.Path(out_path).write_text(json.dumps(payload, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 OUTCOME_PY
-    rm -f "${base_file}"
-    return "${py_rc}"
   }
   handle_pre_mutation_refresh_exit() {
     local rc=$?
