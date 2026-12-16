@@ -330,12 +330,56 @@ def _jsonl_lines(path: Path) -> Iterable[tuple[int, str]]:
 
 
 @dataclass(frozen=True)
-class _OfficialSession:
-    day: str
+class _OfficialSelection:
+    days: frozenset[str]
     symbols: frozenset[str]
 
     def includes(self, symbol: str, day: str) -> bool:
-        return day == self.day and _bare(symbol) in self.symbols
+        return day in self.days and _bare(symbol) in self.symbols
+
+
+class _ReportWindow:
+    """First N intended sessions, even when write partitions arrive out of trade-date order."""
+
+    def __init__(self, stored_days: Sequence[str], symbols: Iterable[str], limit: int) -> None:
+        self.symbols = frozenset(_bare(s) for s in symbols)
+        self.first = min(stored_days, default=None)
+        self.limit = limit
+        self.available = set(stored_days)
+        # For run files the upper bound can only move earlier. A negative limit
+        # retains the existing Python slice semantics (all but the last K days).
+        initial = sorted(self.available)[:limit] if limit >= 0 else self.available
+        self.rows: dict[str, list[OfficialRow]] = {day: [] for day in initial}
+        self.skips: dict[str, dict[str, str]] = {}
+
+    def eligible(self, day: str) -> bool:
+        # With no minute data, only an explicit universe starts an official calendar.
+        return day >= self.first if self.first is not None else bool(self.symbols)
+
+    def _within_limit(self, day: str) -> bool:
+        return self.limit < 0 or len(self.rows) < self.limit or (self.limit > 0 and day <= max(self.rows))
+
+    def observe(self, day: str) -> None:
+        if day in self.available or not self.eligible(day):
+            return
+        self.available.add(day)
+        if self._within_limit(day):
+            self.rows[day] = []
+            if self.limit > 0 and len(self.rows) > self.limit:
+                last = max(self.rows)
+                del self.rows[last]
+                self.skips.pop(last, None)
+
+    def skip(self, symbol: str, day: str, category: str) -> None:
+        # A provisional or malformed line may precede the line establishing its date.
+        # Track only the strongest cause, without admitting the date to the calendar.
+        if symbol in self.symbols and self.eligible(day) and self._within_limit(day):
+            causes = self.skips.setdefault(day, {})
+            if symbol not in causes or SKIP_CATEGORIES.index(category) < SKIP_CATEGORIES.index(causes[symbol]):
+                causes[symbol] = category
+
+    def window(self) -> list[str]:
+        return sorted(self.available)[:self.limit]
 
 
 class OfficialDaily:
@@ -379,22 +423,36 @@ class OfficialDaily:
         """Official daily rows. ``reader`` is ``run_files`` (default) or ``daily_bars``; ``None`` takes the
         named setting ``PANTHEON_DAILY_PRICE_READER`` like every other daily price reader.
 
-        Post-close supplies both ``session_date`` and ``symbols``. Omit both for the full report.
+        Post-close supplies both ``session_date`` and ``symbols``. Omit both for a full snapshot.
         ``run_files`` counts every non-blank line as an official row or as one of ``SKIP_CATEGORIES``
         (``line_counts``); ``skip_cause`` answers only for ``diagnose_symbols`` (optionally bounded by
         ``diagnose_since``), keeping retained diagnostics bounded.
         """
         if (session_date is None) != (symbols is None):
             raise ReconcileError("session_date and symbols must be supplied together")
-        session = None
+        selection = None
         if session_date is not None and symbols is not None:
-            session = _OfficialSession(_safe_date(session_date), frozenset(_bare(s) for s in symbols))
+            selection = _OfficialSelection(frozenset([_safe_date(session_date)]), frozenset(_bare(s) for s in symbols))
+        return cls._read_snapshot(root, reader, selection, diagnose_symbols, diagnose_since)
+
+    @classmethod
+    def for_report(cls, root: str | Path, stored_days: Sequence[str], symbols: Iterable[str],
+                   limit: int) -> tuple["OfficialDaily", list[str], int]:
+        """Read the selected source once, returning a scoped view, window and full calendar size."""
+        report = _ReportWindow(stored_days, symbols, limit)
+        official = cls._read_snapshot(root, reader=None, report=report)
+        return official, report.window(), len(report.available)
+
+    @classmethod
+    def _read_snapshot(cls, root: str | Path, reader: str | None, selection: _OfficialSelection | None = None,
+                       diagnose_symbols: Iterable[str] = (), diagnose_since: str | None = None,
+                       report: _ReportWindow | None = None) -> "OfficialDaily":
         if reader is None:
             from .market_data_storage import daily_price_reader_mode
 
             reader = daily_price_reader_mode()
         if reader == "daily_bars":
-            return cls._from_daily_bars(root, session)
+            return cls._from_daily_bars(root, selection, report)
         if reader != "run_files":
             raise ReconcileError(f"reader {reader!r} is not one of run_files, daily_bars")
         base = Path(root)
@@ -417,6 +475,8 @@ class OfficialDaily:
             counts[category] += 1
             if identity is None:
                 unattributed += 1
+            elif report is not None:
+                report.skip(*identity, category)
             elif identity[0] in targets and (diagnose_since is None or identity[1] >= diagnose_since):
                 target_skips.setdefault(identity, set()).add(category)
 
@@ -463,7 +523,9 @@ class OfficialDaily:
                     continue
                 # Partitions can be write dates. A non-provisional row for a different
                 # symbol still establishes the trading day, even if OHLCV is incomplete.
-                if session is None or day == session.day:
+                if report is not None:
+                    report.observe(day)
+                if selection is None or day in selection.days:
                     dates.add(day)
                 if not sym_ok:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
@@ -474,22 +536,32 @@ class OfficialDaily:
                     skip(_skip_category(body), (_bare(sym), day))  # not an official bar
                     continue
                 counts["official_rows"] += 1
-                if session is not None and not session.includes(sym, day):
+                if selection is not None and not selection.includes(sym, day):
+                    continue
+                if report is not None and (day not in report.rows or _bare(sym) not in report.symbols):
                     continue
                 avail = _parse_ts(body.get("available_time") or meta.get("available_time"))
                 mkt = body.get("market")
-                rows.append(OfficialRow(
+                bucket = rows if report is None else report.rows[day]
+                bucket.append(OfficialRow(
                     sym, day, *vals, avail,
                     {"path": path.relative_to(base).as_posix(), "line": number,
                      "line_sha256": _sha256(line), "source_id": rec.get("source_id")},
                     None if mkt is None else str(mkt).upper(),
                 ))
-        out = cls(rows, dates, cls._load_components(snapshot_root, session))
+        if report is not None:
+            window = report.window()
+            selection = _OfficialSelection(frozenset(window), report.symbols)
+            dates.intersection_update(window)
+            rows = [row for day in window for row in report.rows[day]]
+            target_skips = {(sym, day): {cause} for day in window for sym, cause in report.skips.get(day, {}).items()}
+        out = cls(rows, dates, cls._load_components(snapshot_root, selection))
         out.line_counts, out.unattributed_skips, out._target_skips = counts, unattributed, target_skips
         return out
 
     @classmethod
-    def _from_daily_bars(cls, root: str | Path, session: _OfficialSession | None = None) -> "OfficialDaily":
+    def _from_daily_bars(cls, root: str | Path, selection: _OfficialSelection | None = None,
+                         report: _ReportWindow | None = None) -> "OfficialDaily":
         """The same rows from ``DailyBarsReader``. Differences from the run file read, all named:
 
         * ``available_time`` is not stored: it is the regular 14:30 Taipei publish time of the trade date
@@ -521,17 +593,20 @@ class OfficialDaily:
             if not dates:
                 raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {base}")
             digests: dict[str, Any] = {}
-            session_manifest = None
-            if session is None:
+            manifests = {}
+            if report is not None:
+                report.available.update(d for d in dates if report.eligible(d))
+                selection = _OfficialSelection(frozenset(report.window()), report.symbols)
+            if selection is None:
                 names = sorted(store.list_symbols())
             else:
-                dates = [session.day] if session.day in dates else []
+                dates = [d for d in dates if d in selection.days]
                 # Request exact forms in the same order as the full read. any_form
                 # would reject duplicate forms before reconciliation can compare them.
-                names = sorted({form for sym in session.symbols for form in symbol_forms(sym)})
-                if dates:
-                    session_manifest = store._manifest(session.day)
-                    digests[session.day] = session_manifest.get("content_digest")
+                names = sorted({form for sym in selection.symbols for form in symbol_forms(sym)})
+                if names or report is None:
+                    manifests = {day: store._manifest(day) for day in dates}
+                    digests = {day: manifest.get("content_digest") for day, manifest in manifests.items()}
             rows: list[OfficialRow] = []
             skipped = 0
             for i in range(0, len(names), MAX_SYMBOLS):
@@ -547,6 +622,8 @@ class OfficialDaily:
                             # a stored float has no int/float spelling: integral values print as integers, as a JSON
                             # integer does in the run file (numeric equality is exact either way)
                             vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
+                            if selection is not None and day not in manifests:
+                                raise ReconcileError(f"unexpected daily bars date during reconciliation: {day}")
                             if day not in digests:
                                 digests[day] = store._manifest(day).get("content_digest")
                             ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
@@ -557,16 +634,17 @@ class OfficialDaily:
                                 _venue_market(bar["symbol"])))
             # A concurrent publish can replace the partition between symbol batches.
             # Never attach another generation's day digest to these rows.
-            if session and session_manifest is not None and store._manifest(session.day) != session_manifest:
-                raise ReconcileError(f"daily bars changed during reconciliation for {session.day}")
+            for day, manifest in manifests.items():
+                if store._manifest(day) != manifest:
+                    raise ReconcileError(f"daily bars changed during reconciliation for {day}")
         except DailyBarsError as exc:
             raise ReconcileError(f"daily bars read refused: {exc}") from exc
-        out = cls(rows, dates, cls._load_components(snapshot_root, session))
+        out = cls(rows, dates, cls._load_components(snapshot_root, selection))
         out.skipped_without_volume = skipped
         return out
 
     @staticmethod
-    def _load_components(root: Path, session: _OfficialSession | None = None) -> list[VolumeComponent]:
+    def _load_components(root: Path, selection: _OfficialSelection | None = None) -> list[VolumeComponent]:
         """Optional ``normalized/tw_price_daily_volume_components`` jsonl: one line per official
         category {symbol,date,market,category,volume,unit(shares|lots),available_time}."""
         base = root / "normalized" / "tw_price_daily_volume_components"
@@ -585,7 +663,7 @@ class OfficialDaily:
                     body = json.loads(body) if isinstance(body, str) else dict(body)
                     ref["source_id"] = rec.get("source_id")
                     component = _component_from_body(body, ref, meta.get("available_time"))
-                    if session is None or session.includes(component.symbol, component.date):
+                    if selection is None or selection.includes(component.symbol, component.date):
                         out.append(component)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     # Unparseable line: keep an unusable marker so the basis is unavailable, never zero.
