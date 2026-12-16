@@ -442,13 +442,9 @@ def taiwan_session_state(snapshot_at: Optional[Any] = None) -> Dict[str, Any]:
             "reason": "weekend",
         }
 
-    is_holiday = False
-    try:
-        from services.execution.lean_runtime.instrument_candidates import governed_twse_holidays
+    from services.execution.lean_runtime.instrument_candidates import is_trading_day
 
-        is_holiday = local_date in governed_twse_holidays(local_date)
-    except Exception:
-        is_holiday = False
+    is_holiday = not is_trading_day(local_date)
 
     if is_holiday:
         return {

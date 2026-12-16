@@ -1557,6 +1557,21 @@ and retain full-read fallback for older served BFF versions.
   failing contributors instead of naming itself. `ok` surfaces carry neither list. The list is built
   by `_aggregate_group_surface` from its new optional `contributor_names` argument; callers that do
   not pass it return byte-identical output. No writer, job, emitter or thread is involved.
+- *Closed cause list (BFF-COCKPIT-CAUSE-CODES-HOLIDAYS-20261215; constant `COCKPIT_CAUSE_CODES`).* On the
+  overview path a `degraded_contributors` entry may also carry `members: [{persona_id, persona_name,
+  reason}]` naming the affected traders (one entry per trader and reason). Contributor names that can
+  reach a cockpit card: `runtime_bindings`; `telemetry_summaries`; `paper_runtime_monitoring_sessions`;
+  `paper_live_drift_reports`; `trading_pulse_row_health`; `today`; `attention`. Contributor and member
+  reason codes: `source_unavailable`; `served_from_local_snapshot`; `tenant_scope_unverified`;
+  `persona_directory_unavailable`; `runtime_bindings_unavailable`; `binding_identity_unverified`;
+  `telemetry_summary_missing`; `monitoring_session_missing`; `monitoring_session_ended`;
+  `drift_report_missing`; `cycle_owner_unavailable`; `cycle_owner_unconfigured`;
+  `operator_scope_unverified`; `reason_not_reported` (last fallback only). An unreadable incident
+  source gives `attention` the reason `source_unavailable`. Other responses are unchanged.
+- Taiwan holidays: `taiwan_session_state` uses the governed calendar `is_trading_day`
+  (`services/execution/lean_runtime/instrument_candidates.py`); a weekday holiday such as 2026-12-25 is a
+  closed day (`reason: official_holiday`), so `pnlToday` is null with `not_a_trading_day` and runtime
+  freshness in `get_operator_health_status` treats it as a closed session.
 - `GET /bff/management/portfolio-book` and the overview share one valuation, so they serve the same
   `pnlToday` and `unavailable_reasons` for the same inputs.
 
