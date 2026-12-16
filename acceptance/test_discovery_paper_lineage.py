@@ -54,11 +54,13 @@ def source_record(source_id="src-1", tenant=TENANT):
                         content_ref="ref", metadata={"tenant_id": tenant}).to_dict()
 
 
-def approval(entry):
+def approval(entry, **scope):
     """The decided decision Registry stores on an entry it advanced to approved."""
+    meta = entry["metadata"]
+    scope = scope or dict(persona_id=meta["persona_id"], proposal_id=meta["demand_ref"])
     decision_id = entry["approval_decision_id"]
     return dict(approved_at="2026-01-01T00:00:00Z", approval_evidence=dict(
-        decision_id=decision_id, tenant_id=entry["owner_tenant"], target_type="registry_entry",
+        **scope, decision_id=decision_id, tenant_id=entry["owner_tenant"], target_type="registry_entry",
         target_id=entry["registry_id"], target_version=entry["version"], candidate_digest=entry["checksum"],
         decision_state="decided", decision="approved", actor_id="automated-replication-gate",
         actor_role="automated_gate", risk_level="low", decided_at="2026-01-01T00:00:00Z",
@@ -101,6 +103,9 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     verdict = proof["owner_verified_binding"]["gate_verdict"]
     verdict.update(policy, verdict_digest=real_backtest_verdict_digest(details))
     proof["replication_status"] = "passed"
+    proof["owner_verified_binding"]["evaluation_digest"] = "sha256:" + "0" * 64
+    proof["replication_results"].append(dict(criterion_id="mechanism_stage", passed=True,
+                                             details=dict(mechanism_status="mechanism_untested")))
     gate = GateConfig()
     proof["replication_results"] += [dict(criterion_id=c.criterion_id, passed=True) for c in gate.get_all_criteria()
                                      if c.criterion_id != "real_backtest_validation"]
@@ -108,8 +113,12 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     return publication_of(entry, artifact, origin, stage=stage, member_weight=member_weight, weight=weight)
 
 
-def with_approval(entry):
-    return entry | approval(entry)
+def envelope_approved(ids, entry):
+    artifact = entry["metadata"]["strategy_artifact"]
+    entry.update(lineage=Lineage.from_dict(artifact["lineage"]).__dict__,
+                 storage_ref=dict(backend="inline", path="$.entry.metadata.strategy_artifact"))
+    return entry | approval(entry, persona_id=entry["metadata"]["persona_id"], capital_pool_id=ids.capital_pool_id,
+                            proposal_id=f"persona-pool-publish-pool-{ids.token}-v1")
 
 
 def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0, weight=1.0):
@@ -147,7 +156,7 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
         "history.json": {"data": dict(
             tenant_id=tenant, persona_id=persona, published={"1": published},
             current_envelope=dict(pool_version=1, artifact_id=envelope_id, version="1.1.0", plan_id=plan_id))},
-        "envelope.json": {"entry": with_approval(dict(
+        "envelope.json": {"entry": envelope_approved(ids, dict(
             registry_id=envelope_id, owner_tenant=tenant, artifact_state="approved", version="1.1.0",
             strategy_id=ids.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
             checksum=strategy_artifact_checksum(envelope),
@@ -649,6 +658,33 @@ def borrowed_approval(files):
     envelope_entry(files)["approval_evidence"] = deepcopy(member_entry(files)["approval_evidence"])
 
 
+def proof_of(files):
+    return member_entry(files)["replication_proof"]
+
+
+def mechanism(*, passed=None, status=None, stated=None):
+    """Edit the mechanism stage, its details, or only the copies the proof states elsewhere."""
+    def apply(files):
+        proof = proof_of(files)
+        stage = next(r for r in proof["replication_results"] if r["criterion_id"] == "mechanism_stage")
+        if passed is not None:
+            stage["passed"] = passed
+        if status:
+            stage["details"]["mechanism_status"] = status
+        if stated:
+            proof["metadata"].update(mechanism_status=stated, mechanism=dict(mechanism_status=stated))
+    return apply
+
+
+def drop_mechanism(files):
+    results = proof_of(files)["replication_results"]
+    results[:] = [r for r in results if r["criterion_id"] != "mechanism_stage"]
+
+
+def outer(**change):
+    return lambda files: envelope_entry(files).update(change)
+
+
 FOLDS = "gate_threshold_not_met:walk_forward_consistent_across_folds"
 CONTRADICTIONS = [
     *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
@@ -677,6 +713,24 @@ CONTRADICTIONS = [
     ("paper_runtime", "unreadable:ValueError", binding(effective_at="soon")),
     ("paper_runtime", "binding_retired", binding(retired_at="2026-01-02T00:00:00Z")),
     ("paper_runtime", "binding_retired", binding(retired_at="soon")),
+    *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
+      for key in ("persona_id", "proposal_id")],
+    *[("pool_publication", "mismatch_" + key, decision(envelope_entry, **{key: "other"}))
+      for key in ("persona_id", "capital_pool_id", "proposal_id")],
+    ("oos_admission", "invalid_time", decision(member_entry, decided_at="2999-01-01T00:00:00Z")),
+    ("pool_publication", "invalid_time", decision(envelope_entry, decided_at="2999-01-01T00:00:00Z")),
+    ("oos_admission", "decided_after_approval",
+     lambda f: member_entry(f).update(approved_at="2025-12-31T00:00:00Z")),
+    ("oos_admission", "mechanism_veto", mechanism(passed=False, status="contradicted", stated="contradicted")),
+    ("oos_admission", "mechanism_veto", mechanism(passed=False)),
+    ("oos_admission", "mechanism_veto", mechanism(status="contradicted")),
+    ("oos_admission", "mechanism_veto", drop_mechanism),
+    ("oos_admission", "mismatch_mechanism_status", mechanism(stated="contradicted")),
+    *[("oos_admission", "invalid_evaluation_digest",
+       lambda f, v=v: proof_of(f)["owner_verified_binding"].update(evaluation_digest=v))
+      for v in ("sha256:", "sha256:other", "sha256:" + "0" * 63)],
+    ("pool_publication", "mismatch_lineage", outer(lineage={"parent_registry_ids": ["wrong"]})),
+    ("pool_publication", "mismatch_storage_ref", outer(storage_ref={"backend": "inline", "path": "$.other"})),
 ]
 
 

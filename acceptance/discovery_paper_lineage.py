@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from acceptance.discovery_evolution import (
@@ -39,6 +40,7 @@ from services.registry.portfolio_envelope import is_portfolio
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
 from services.research.replication.gate_config import GateConfig
+from services.research.replication.mechanism_tests import MECHANISM_TESTED, MECHANISM_UNTESTED
 from services.research.vectorbt.adapter.vectorbt_adapter import (
     TAIWAN_BROKER_COMMISSION_RATE, TAIWAN_EQUITY_TRANSACTION_TAX_RATE, TAIWAN_ETF_TRANSACTION_TAX_RATE)
 from services.runtime_manager.runtime_binding import RuntimeBinding, validate_binding
@@ -59,12 +61,27 @@ def resolved(node, params):
     return {key: resolved(value, params) for key, value in node.items()}
 
 
-def approved(entry):
-    """The Governance decision Registry recorded on this entry, judged as of the approval it admitted."""
+def artifact_view(entry, artifact):
+    """The envelope Registry requires of a StrategyArtifact view (_is_strategy_artifact_view)."""
+    match(entry, registry_id=artifact["artifact_id"], version=artifact["version"],
+          checksum=strategy_artifact_checksum(artifact), artifact_type=ArtifactType.EXECUTION_BUNDLE.value,
+          strategy_id=artifact["strategy_id"],
+          storage_ref=dict(backend=StorageBackend.INLINE.value, path="$.entry.metadata.strategy_artifact"))
+    # The registry read spells unset lineage fields as null; the artifact omits them.
+    match(dict(lineage=Lineage.from_dict(entry["lineage"]).to_dict()),
+          lineage=Lineage.from_dict(artifact["lineage"]).to_dict())
+
+
+def approved(entry, **scope):
+    """The Governance decision Registry recorded on this entry, judged as of the approval it admitted.
+
+    ``scope`` is what its proposer bound the decision to (persona, proposal, capital pool).
+    """
     recorded = entry["approval_evidence"]
     match(recorded, decision_id=identifier(entry["approval_decision_id"]), tenant_id=entry["owner_tenant"],
           target_type="registry_entry", target_id=entry["registry_id"], target_version=entry["version"],
-          candidate_digest=entry["checksum"])
+          candidate_digest=entry["checksum"], **scope)
+    require(instant(recorded["decided_at"]) <= instant(entry["approved_at"]), "decided_after_approval")
     try:
         # A scoped approval admits only dev paper at zero capital; an unscoped one ignores the context.
         ApprovalEvidence.model_validate(recorded).require_valid(
@@ -84,15 +101,8 @@ class Member:
         match(self.meta, tenant_id=tenant, persona_id=persona, execution_context="paper", capital_scale_pct=0.0)
         self.artifact = self.meta["strategy_artifact"]
         self.checksum = strategy_artifact_checksum(self.artifact)
-        match(self.entry, checksum=self.checksum)
         # One identity everywhere, as the publisher requires before it pins a member.
-        match(self.artifact, artifact_id=self.ref, version=self.entry["version"])
-        # The envelope the registry requires of a StrategyArtifact view (_is_strategy_artifact_view).
-        match(self.entry, artifact_type=ArtifactType.EXECUTION_BUNDLE.value, strategy_id=self.artifact["strategy_id"],
-              storage_ref=dict(backend=StorageBackend.INLINE.value, path="$.entry.metadata.strategy_artifact"))
-        # The registry read spells unset lineage fields as null; the artifact omits them.
-        match(dict(lineage=Lineage.from_dict(self.entry["lineage"]).to_dict()),
-              lineage=Lineage.from_dict(self.artifact["lineage"]).to_dict())
+        artifact_view(self.entry, self.artifact)
         self.ids = deterministic_provisioning_ids(ProvisioningRecord(
             tenant_id=tenant, idempotency_key="pool-publish", request_hash="",
             normalized_name="", persona_id=persona, request_payload={}))
@@ -137,7 +147,8 @@ class Member:
 
     def oos_admission(self):
         proof = baseline(self.entry, self.tenant, self.persona, self.ref, self.checksum)
-        approved(self.entry)
+        # Template and card registration propose for the demand's persona, under the demand id.
+        approved(self.entry, persona_id=self.persona, proposal_id=identifier(self.meta["demand_ref"]))
         # The registry gate derives these from one evaluation; the shared resolver does not recheck them.
         recorded = self.entry["replication_proof"]
         # A template run's gate names the artifact and the demand. Card registration (the artifact
@@ -146,7 +157,10 @@ class Member:
             match(recorded, candidate_id=self.ref)
             match(recorded["metadata"], source_task_id=self.meta["demand_ref"])
         verdict = recorded["owner_verified_binding"]["gate_verdict"]
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", recorded["owner_verified_binding"]["evaluation_digest"]),
+                "invalid_evaluation_digest")
         details = self.gate_details(recorded)
+        self.mechanism_check(recorded)
         match(verdict, admission_status="admitted", verdict_digest=real_backtest_verdict_digest(details),
               **{key: details[key] for key in ("family_id", "trial_count", "mandate_max_drawdown")})
         summary = self.entry["evaluation_summary"]
@@ -177,6 +191,18 @@ class Member:
         require(not passed or sum(passed) / len(passed) >= config.ADMISSION_THRESHOLD_OPTIONAL,
                 "optional_criteria_below_threshold")
         return next(r["details"] for r in results if r["criterion_id"] == "real_backtest_validation")
+
+    def mechanism_check(self, proof):
+        """ReplicationGate vetoes a contradicted card mechanism whatever the other criteria say."""
+        found = [r for r in proof["replication_results"] if r["criterion_id"] == "mechanism_stage"]
+        require(len(found) == 1 and found[0]["passed"] is True, "mechanism_veto")
+        status = found[0]["details"]["mechanism_status"]
+        require(status in (MECHANISM_TESTED, MECHANISM_UNTESTED), "mechanism_veto")
+        # Every other place the proof or entry states the status must say the same.
+        for holder in (proof, proof.get("metadata"), self.meta):
+            for stated in (holder, (holder or {}).get("mechanism")):
+                if "mechanism_status" in (stated or {}):
+                    match(stated, mechanism_status=status)
 
     def gate_checks(self, details):
         """The gate's checks, recomputed from the figures it recorded (PromotionGate, ReplicationGate).
@@ -260,7 +286,9 @@ class Member:
               version=published["envelope_version"], artifact_state="approved",
               strategy_id=self.ids.strategy_id, artifact_type="execution_bundle",
               approval_decision_id=published["approval_decision_id"])
-        approved(envelope_entry)
+        # The coordinator's pool-envelope proposal (publish_pool_envelope).
+        approved(envelope_entry, persona_id=self.persona, capital_pool_id=self.ids.capital_pool_id,
+                 proposal_id=f"persona-pool-publish-pool-{self.ids.token}-v{pool['pool_version']}")
         # What the coordinator registers for a pool envelope: paper only, this pool version.
         match(envelope_entry["evaluation_summary"], admission="persona_pool_envelope", execution_context="paper",
               capital_scale_pct=0.0, pool_version=pool["pool_version"])
@@ -279,7 +307,7 @@ class Member:
         match(envelope, artifact_id=published["envelope_artifact_id"], version=published["envelope_version"],
               strategy_id=self.ids.strategy_id)
         require(previous_id in envelope["lineage"]["parent_registry_ids"], "previous_envelope_not_in_lineage")
-        match(envelope_entry, checksum=strategy_artifact_checksum(envelope))
+        artifact_view(envelope_entry, envelope)
         match(envelope["parameters"], pool_version=pool["pool_version"], pool_digest=published["pool_digest"])
         pinned = [m for m in envelope["strategy_logic"]["members"] if m["member_id"] == self.ref]
         require(len(pinned) == 1, "member_not_in_envelope")
