@@ -13,7 +13,6 @@
       "revalidation_worker.py (container limit, memory_refusal docstring, check_market_memory_or_in_flight, _process_entry docstring)",
       "replication_controller.py (start_template_evaluation, card_blocked_by_retained_memory)",
       "card_production_wiring.py (768 MiB worker)",
-      "template_demand_search.py comment only (448 MiB export for the revalidation worker)",
       "tests: comments naming 243/448/768 MiB"
     ],
     "peak_reduction": {
@@ -37,7 +36,8 @@
       },
       "object_lifetimes": "records (dataset) and candidate_pool_market stay referenced by the worker until the gate has re-run the protocol (the gate re-verifies against the same dataset), so they are not dropped; only freed garbage is returned.",
       "test": "test_the_scans_freed_heap_is_handed_back_after_the_market_is_built_and_before_the_gate_reads_it (order: market_built, released; data intact)"
-    }
+    },
+    "comments_left_as_is": "template_demand_search.py (a comment naming the 448 MiB export) and test_template_pass_governance_wiring.py (a comment) are outside the task artifact contract (the handoff gate refuses them); their earlier comment-only edits were reverted to origin/dev. Residual: that one comment in template_demand_search.py still says 448 MiB for the revalidation worker."
   },
   "tests_changed_to_new_contract": {
     "rule": "768 MiB -> 1024 MiB, 448 MiB -> 640 MiB, 244/243 MiB -> 282/281 MiB, 243.2 -> 281.6 MiB, 805306368 -> 1073741824 in reason strings. No assertion weakened: the same refuse-above/pass-at-the-line pairs, the same reasons, the same counts.",
@@ -49,7 +49,6 @@
       "services/research/tests/test_gate_market_fundamentals.py": "memory_probe limits 768 -> 1024 MiB (not in the scoped list; it fails at 768 MiB with the 640 MiB reserve, 100+640 > 90% of 768)",
       "services/research/tests/test_card_admission_unserved_inputs.py": "memory_probe limits 768 -> 1024 MiB (same reason)",
       "services/research/tests/test_hypothesis_card_gate_candidate.py": "memory_probe limit 768 -> 1024 MiB (same reason)",
-      "services/research/tests/test_template_pass_governance_wiring.py": "comment only",
       "scripts/test_compose_memory_limits.py": "floor for alpha-replication-worker 512 -> 1024"
     },
     "new_tests": [
@@ -168,6 +167,7 @@
     "Cards using fundamentals, index or flow inputs (general replay path) are not measured, as stated in the source document.",
     "Not changed, found while tracing: the first VectorbtBackend.run of a card adds about 226 MiB and the protocol runs twice per card (once in the worker, once more in the gate re-verification); the second run does not raise the peak. A change there would touch the vectorbt adapter, outside this task.",
     "Tests that run a real market evaluation through the controller with the real memory probe depend on the RSS of the pytest worker; this head fixes the one that failed in CI (controller _config). No other such test failed in the full run, but the start line of 281 MiB makes the pattern more sensitive than the old 473 MiB (1 GiB fallback limit).",
-    "The dev checkout's own python environment used for quick local runs lacked vectorbt/pyarrow, so test_controller_discovers_canonical_id_and_reads_authority_before_success and one daily-bars test also fail there on origin/dev; the CI-recipe venv passes them."
+    "The dev checkout's own python environment used for quick local runs lacked vectorbt/pyarrow, so test_controller_discovers_canonical_id_and_reads_authority_before_success and one daily-bars test also fail there on origin/dev; the CI-recipe venv passes them.",
+    "Stale comments outside the artifact contract, left for a follow-up: services/research/template_demand_search.py (448 MiB export for the revalidation worker) and services/research/tests/test_template_pass_governance_wiring.py (World limit 768 MiB; comment only, the test does not depend on it)."
   ]
 }

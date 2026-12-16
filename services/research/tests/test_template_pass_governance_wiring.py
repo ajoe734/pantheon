@@ -230,7 +230,7 @@ def governance_world(tmp_path, monkeypatch):
     from services.research.tests.test_card_admission_production_integration import World
 
     dataset = _recorded_dataset()
-    # The card worker's World overrides the limit with 1024 MiB. The orchestrator
+    # The card worker's World overrides the limit with 768 MiB. The orchestrator
     # needs OwnerEnvironment's 2 GiB fallback even on the first cold search.
     limit_reader = search.container_memory_limit_bytes
     world = World(tmp_path, monkeypatch, dataset=dataset)
