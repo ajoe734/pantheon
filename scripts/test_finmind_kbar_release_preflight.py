@@ -926,6 +926,8 @@ def test_run_non_utf8_bytes_fail_with_diagnostic_reason_and_restore_steady(
     [
         ({"intraday_status": "failed"}, "contradictory intraday_status"),
         ({"intraday_status": "error"}, "contradictory intraday_status"),
+        ({"error": "HTTP 402", "error_code": "provider_402_quota_stop"}, "contradictory error"),
+        ({"error_code": "provider_402_quota_stop"}, "contradictory error_code"),
         ({"session_date": "2026-12-08"}, "does not match preflight"),
         ({"session_date": "bad-date"}, "invalid completed session_date"),
         ({"ran": 0}, "invalid completed count"),
@@ -1157,3 +1159,159 @@ def test_oversized_run_outputs_stay_bounded_redacted_and_write_outcome(
     assert len(up_events) == 4
     assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
     assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("preflight_payload", "expected_snippet", "bounded_runtime_run"),
+    [
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "error": "calendar read failed",
+                "error_code": "calendar_read_failed",
+            },
+            "contradictory error",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "proceed",
+                "session_date": "2026-12-09",
+                "error_code": "calendar_read_failed",
+            },
+            "contradictory error_code",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "holiday",
+                "error": "calendar read failed",
+                "error_code": "calendar_read_failed",
+            },
+            "contradictory error",
+            False,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "skipped",
+                "reason": "holiday",
+                "error_code": "calendar_read_failed",
+            },
+            "contradictory error_code",
+            True,
+        ),
+        (
+            {
+                "connector_id": CONNECTOR_ID,
+                "dataset": DATASET,
+                "status": "noop",
+                "reason": "already_done",
+                "error": "Bearer secret-jwt-abc FINMIND_API_TOKEN=finmind-secret-token-9999",
+            },
+            "contradictory error",
+            False,
+        ),
+    ],
+)
+def test_preflight_contradictory_error_fields_fail_closed_without_run_or_mutation(
+    tmp_path: Path,
+    preflight_payload: dict[str, object],
+    expected_snippet: str,
+    bounded_runtime_run: bool,
+) -> None:
+    preflight_body = f"import json\nprint(json.dumps({preflight_payload!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=None
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir, non_blocking=True, bounded_runtime_run=bounded_runtime_run
+        )
+        proc_blk, out_blk = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir, non_blocking=False, bounded_runtime_run=bounded_runtime_run
+        )
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_preflight_invalid_output"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert expected_snippet in outcome["detail"]
+        assert expected_snippet in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "secret-jwt-abc" not in dumped
+    assert [r["path"] for r in srv.requests] == ["/readyz", "/readyz"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    ("receipt_patch", "expected_snippet"),
+    [
+        ({"error": "HTTP 402", "error_code": "provider_402_quota_stop"}, "contradictory error"),
+        ({"error_code": "provider_402_quota_stop"}, "contradictory error_code"),
+        ({"error": "Bearer tok stub-controller-token-xyz finmind-secret-token-9999"}, "contradictory error"),
+    ],
+)
+def test_run_skipped_contradictory_error_fields_fail_closed_and_restore_steady(
+    tmp_path: Path,
+    receipt_patch: dict[str, object],
+    expected_snippet: str,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    receipt = {
+        "connector_id": CONNECTOR_ID,
+        "dataset": DATASET,
+        "status": "skipped",
+        "reason": "kbar_not_run",
+        "ran": 0,
+        **receipt_patch,
+    }
+    run_body = f"import json\nprint(json.dumps({receipt!r}))\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_invalid_receipt"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert expected_snippet in outcome["detail"]
+        assert expected_snippet in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "stub-controller-token-xyz" not in dumped
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2

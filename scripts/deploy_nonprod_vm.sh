@@ -4757,6 +4757,13 @@ if not why:
         why = "invalid identity: " + ", ".join(bad_id)
 if not why and "requests_made" in parsed and parsed["requests_made"] is not None and not is_int(parsed["requests_made"], 0):
     why = f"invalid requests_made {preview(parsed['requests_made'])}"
+if not why and st != ("error" if is_preflight else "failed"):
+    kind = "preflight" if is_preflight else "receipt"
+    for ef in ("error", "error_code"):
+        ev = parsed.get(ef)
+        if ev is not None and (not isinstance(ev, str) or ev.strip()):
+            why = f"contradictory {ef} {preview(ev)} for {st} {kind}"
+            break
 if not why and not is_preflight and st == "completed":
     sd = parsed.get("session_date")
     try:
@@ -4776,12 +4783,6 @@ if not why and not is_preflight and st == "completed":
             why = f"invalid intraday_status {preview(ist)}"
         elif isinstance(ist, str) and ist.strip().lower() in {"failed", "error", "dlq"}:
             why = f"contradictory intraday_status {preview(ist)} for completed receipt"
-    if not why:
-        for ef in ("error", "error_code"):
-            ev = parsed.get(ef)
-            if ev is not None and (not isinstance(ev, str) or ev.strip()):
-                why = f"contradictory {ef} {preview(ev)} for completed receipt"
-                break
 if not why and not is_preflight and st == "skipped":
     if "symbols" in parsed and parsed["symbols"] is not None and not is_int(parsed["symbols"], 0):
         why = f"invalid symbols {preview(parsed['symbols'])}"
