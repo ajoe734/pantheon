@@ -56,6 +56,51 @@ def validate_demand(record: Mapping[str, Any]) -> None:
         raise DemandError("; ".join(errors))
 
 
+def is_demand_expired(row: Mapping[str, Any], *, now: datetime) -> bool:
+    """Return True when an open demand has reached or passed its expiry instant."""
+    return row.get("status") == "open" and _parse(row["expires_at"]) <= now
+
+
+def is_demand_open(row: Mapping[str, Any], *, now: datetime) -> bool:
+    """Return True when a demand is open and strictly before its expiry instant."""
+    return row.get("status") == "open" and _parse(row["expires_at"]) > now
+
+
+def _compact_attempts_copy(row: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Return a copy of ``row`` with long-closed template attempts compacted, plus whether anything changed."""
+    discovery = row.get("discovery")
+    template_search = discovery.get("template_search") if isinstance(discovery, Mapping) else None
+    attempts = template_search.get("attempts") if isinstance(template_search, Mapping) else None
+    if not isinstance(attempts, Mapping):
+        return dict(row), False
+    compacted_attempts: dict[str, Any] = {}
+    changed = False
+    for key, attempt in attempts.items():
+        if isinstance(attempt, Mapping) and ("gate" in attempt or "artifact" in attempt):
+            compacted_attempts[key] = {**{k: attempt[k] for k in _COMPACTED_ATTEMPT_KEYS if k in attempt}, "compacted": True}
+            changed = True
+        else:
+            compacted_attempts[key] = attempt
+    if not changed:
+        return dict(row), False
+    projected = dict(row)
+    projected["discovery"] = {**discovery, "template_search": {**template_search, "attempts": compacted_attempts}}
+    return projected, True
+
+
+def project_demand(row: Mapping[str, Any], *, now: datetime) -> tuple[dict[str, Any], bool]:
+    """Pure read/write projection of expiry and closed-attempt compaction without mutating inputs or disk."""
+    projected = dict(row)
+    changed = False
+    if is_demand_expired(projected, now=now):
+        projected["status"] = "expired"
+        changed = True
+    if projected.get("status") != "open" and _parse(projected["expires_at"]) + CLOSED_COMPACT_AFTER <= now:
+        projected, compacted = _compact_attempts_copy(projected)
+        changed = changed or compacted
+    return projected, changed
+
+
 class ResearchDemandStore:
     """Tenant-partitioned JSON document store with a cross-process lock."""
 
@@ -130,12 +175,11 @@ class ResearchDemandStore:
     def _expire(self, rows: list[dict[str, Any]]) -> bool:
         changed = False
         now = self._now()
-        for row in rows:
-            if row["status"] == "open" and _parse(row["expires_at"]) <= now:
-                row["status"] = "expired"
+        for i, row in enumerate(rows):
+            projected, row_changed = project_demand(row, now=now)
+            if row_changed:
+                rows[i] = projected
                 changed = True
-            if row["status"] != "open" and _parse(row["expires_at"]) + CLOSED_COMPACT_AFTER <= now:
-                changed = self._compact_attempts(row) or changed
         return changed
 
     @staticmethod
@@ -184,13 +228,8 @@ class ResearchDemandStore:
             lock.close()
 
     def list(self, tenant_id: str, persona_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
-        lock = self._locked()
-        try:
-            rows = self._load()
-            if self._expire(rows):
-                self._save(rows)
-        finally:
-            lock.close()
+        now = self._now()
+        rows = [project_demand(r, now=now)[0] for r in self._load()]
         return [r for r in rows if r["tenant_id"] == tenant_id
                 and (persona_id is None or r["persona_id"] == persona_id)
                 and (status is None or r["status"] == status)]
@@ -271,12 +310,13 @@ class ResearchDemandStore:
         lock = self._locked()
         try:
             rows = self._load()
-            self._expire(rows)
+            changed = self._expire(rows)
             for row in rows:
                 if (row["tenant_id"], row["demand_id"]) != (tenant_id, demand_id):
                     continue
                 if row["status"] != "open":
-                    self._save(rows)
+                    if changed:
+                        self._save(rows)
                     raise DemandError(f"demand {demand_id} is {row['status']}, not open")
                 discovery = dict(row.get("discovery") or {})
                 previous = discovery.get("template_search") or {}
@@ -288,6 +328,8 @@ class ResearchDemandStore:
                 validate_demand(row)
                 self._save(rows)
                 return dict(row)
+            if changed:
+                self._save(rows)
             raise DemandError(f"demand {demand_id} not found")
         finally:
             lock.close()
