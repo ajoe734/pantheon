@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from services.research import query_plan as qp
-from services.research.query_plan import QueryPlanError, QueryPlanStore, build_proposal
+from services.research.query_plan import QueryPlanError, QueryPlanStore, build_proposal, project_query_plan_task
 from services.research.research_demand import ResearchDemandStore
 from services.research.tests.test_research_demand import BODY
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
@@ -196,3 +196,298 @@ def test_http_final_demand_closure_withdraws_task_readback(tmp_path, monkeypatch
         assert got["history"][0]["demand_ids"] == task["query_plan"]["demand_ids"]
         assert got["query_plan"]["revision"] == 2
     assert len(client.get("/api/research-orchestrator/tasks").json()) == 1
+
+
+def _install_write_spy(monkeypatch, calls: list[str]) -> None:
+    for cls, name in (
+        (ResearchDemandStore, "_locked"),
+        (ResearchDemandStore, "_save"),
+        (QueryPlanStore, "refresh"),
+        (QueryPlanStore, "_withdraw"),
+        (QueryPlanStore, "_write"),
+    ):
+        orig = getattr(cls, name)
+
+        def _spy(self, *args, _orig=orig, _label=f"{cls.__name__}.{name}", **kwargs):
+            calls.append(_label)
+            return _orig(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, name, _spy)
+
+
+def _snapshot_files(directory: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
+
+
+def _remove_locks(directory: Path) -> None:
+    for lock_path in directory.glob("*.lock"):
+        lock_path.unlink()
+
+
+@pytest.mark.parametrize("mode", ["list", "detail", "alternating"])
+def test_http_task_list_and_detail_get_have_no_write_or_lock_side_effects_on_expiry(tmp_path, monkeypatch, mode):
+    from services.research.tests.test_persona_demand_routes_auth import SECRET, _cycle_headers
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", SECRET)
+    module = _load_service_module(data_dir=str(tmp_path))
+    clock = [NOW]
+    module.research_demand_store = ResearchDemandStore(tmp_path / "demands.json", now=lambda: clock[0])
+    module.query_plan_store = QueryPlanStore(tmp_path / "plans.json", now=lambda: clock[0])
+    client = TestClient(module.app)
+    headers = _cycle_headers()
+
+    # Empty store reads also emit zero files or locks.
+    assert client.get("/api/research-orchestrator/tasks").json() == []
+    assert client.get("/api/research-orchestrator/tasks/missing").status_code == 404
+    assert _snapshot_files(tmp_path) == {}
+
+    created = client.post(
+        "/api/research/persona-demands",
+        headers=headers,
+        json=dict(BODY, mandate="Taiwan momentum", missing_datasets=["tw-margin-balance"]),
+    )
+    assert created.status_code == 201, created.text
+    task = client.get("/api/research-orchestrator/tasks").json()[0]
+    assert task["status"] == "proposed" and task["query_plan"]["fetch_policy_diff"]
+
+    _remove_locks(tmp_path)
+    before = _snapshot_files(tmp_path)
+    assert set(before) >= {"demands.json", "plans.json"}
+    assert json.loads(before["demands.json"].decode())[0]["status"] == "open"
+    assert json.loads(before["plans.json"].decode())[task["task_id"]]["status"] == "proposed"
+
+    calls: list[str] = []
+    _install_write_spy(monkeypatch, calls)
+
+    clock[0] = NOW + timedelta(days=60)
+    results = []
+    for step in range(3):
+        clock[0] = NOW + timedelta(days=60, seconds=step * 5)
+        if mode == "list" or (mode == "alternating" and step % 2 == 0):
+            listed = client.get("/api/research-orchestrator/tasks")
+            assert listed.status_code == 200 and len(listed.json()) == 1
+            results.append(listed.json()[0])
+        else:
+            detail = client.get(f"/api/research-orchestrator/tasks/{task['task_id']}")
+            assert detail.status_code == 200
+            results.append(detail.json())
+
+    assert client.get("/api/research-orchestrator/tasks", params={"status": "no_change"}).json() == [results[0]]
+    assert client.get("/api/research-orchestrator/tasks", params={"status": "proposed"}).json() == []
+
+    assert calls == []
+    assert _snapshot_files(tmp_path) == before
+    for got in results:
+        assert got == results[0]
+        assert got["status"] == "no_change"
+        assert got["source_refs"] == []
+        plan = got["query_plan"]
+        assert plan["demand_ids"] == []
+        assert plan["matched_terms"] == {}
+        assert plan["changes"] == {}
+        assert plan["json_patch"] == []
+        assert plan["fetch_policy_diff"] == ""
+        assert plan["revision"] == 2
+        assert got["history"][0]["revision"] == 1
+        assert got["history"][0]["demand_ids"] == task["query_plan"]["demand_ids"]
+        assert got["history"][0]["fetch_policy_diff"] == task["query_plan"]["fetch_policy_diff"]
+
+
+def test_post_expiry_reconcile_open_and_restart_preserve_history_without_duplicate_revisions(tmp_path, monkeypatch):
+    from services.research.tests.test_persona_demand_routes_auth import SECRET, _cycle_headers
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", SECRET)
+
+    # Path A: read-time expiry followed by repeated reconcile + service restart.
+    dir_a = tmp_path / "reconcile"
+    module_a = _load_service_module(data_dir=str(dir_a))
+    clock_a = [NOW]
+    module_a.research_demand_store = ResearchDemandStore(dir_a / "demands.json", now=lambda: clock_a[0])
+    module_a.query_plan_store = QueryPlanStore(dir_a / "plans.json", now=lambda: clock_a[0])
+    client_a = TestClient(module_a.app)
+    headers = _cycle_headers()
+    created = client_a.post(
+        "/api/research/persona-demands",
+        headers=headers,
+        json=dict(BODY, mandate="Taiwan momentum", missing_datasets=["tw-margin-balance"]),
+    )
+    assert created.status_code == 201
+    task_id = client_a.get("/api/research-orchestrator/tasks").json()[0]["task_id"]
+
+    clock_a[0] = NOW + timedelta(days=60)
+    projected = client_a.get(f"/api/research-orchestrator/tasks/{task_id}").json()
+    assert projected["status"] == "no_change" and projected["query_plan"]["revision"] == 2
+    assert json.loads((dir_a / "plans.json").read_text())[task_id]["query_plan"]["revision"] == 1
+
+    rec1 = client_a.post("/api/research/persona-demands/reconcile", headers=headers, json={"persona_id": "p1", "members": []})
+    assert rec1.status_code == 200
+    assert rec1.json()["demands"][0]["status"] == "expired"
+    persisted_after_1 = json.loads((dir_a / "plans.json").read_text())[task_id]
+    assert persisted_after_1["status"] == "no_change" and persisted_after_1["query_plan"]["revision"] == 2
+    assert len(persisted_after_1["history"]) == 1
+
+    rec2 = client_a.post("/api/research/persona-demands/reconcile", headers=headers, json={"persona_id": "p1", "members": []})
+    assert rec2.status_code == 200
+    persisted_after_2 = json.loads((dir_a / "plans.json").read_text())[task_id]
+    assert persisted_after_2 == persisted_after_1
+
+    restarted_a = _load_service_module(data_dir=str(dir_a))
+    restarted_a.research_demand_store = ResearchDemandStore(dir_a / "demands.json", now=lambda: clock_a[0])
+    restarted_a.query_plan_store = QueryPlanStore(dir_a / "plans.json", now=lambda: clock_a[0])
+    read_restarted = TestClient(restarted_a.app).get(f"/api/research-orchestrator/tasks/{task_id}").json()
+    assert read_restarted == persisted_after_1
+
+    # Path B: read-time expiry followed by opening a new demand in a later ISO week without prior reconcile.
+    dir_b = tmp_path / "new_week_open"
+    module_b = _load_service_module(data_dir=str(dir_b))
+    clock_b = [NOW]
+    module_b.research_demand_store = ResearchDemandStore(dir_b / "demands.json", now=lambda: clock_b[0])
+    module_b.query_plan_store = QueryPlanStore(dir_b / "plans.json", now=lambda: clock_b[0])
+    client_b = TestClient(module_b.app)
+    assert client_b.post(
+        "/api/research/persona-demands",
+        headers=headers,
+        json=dict(BODY, mandate="Taiwan momentum", missing_datasets=["tw-margin-balance"]),
+    ).status_code == 201
+    old_task = client_b.get("/api/research-orchestrator/tasks").json()[0]
+
+    clock_b[0] = NOW + timedelta(days=60)
+    assert client_b.get("/api/research-orchestrator/tasks").json()[0]["status"] == "no_change"
+    open_new = client_b.post(
+        "/api/research/persona-demands",
+        headers=headers,
+        json=dict(BODY, mandate="Taiwan value", missing_datasets=["tw-margin-balance"]),
+    )
+    assert open_new.status_code == 201 and open_new.json()["created"] is True
+
+    # Repeat reconcile must not bump old_task or new_task revisions.
+    assert client_b.post("/api/research/persona-demands/reconcile", headers=headers, json={"persona_id": "p1", "members": []}).status_code == 200
+    assert client_b.post("/api/research/persona-demands/reconcile", headers=headers, json={"persona_id": "p1", "members": []}).status_code == 200
+
+    tasks_b = {t["task_id"]: t for t in client_b.get("/api/research-orchestrator/tasks").json()}
+    assert len(tasks_b) == 2
+    assert tasks_b[old_task["task_id"]]["status"] == "no_change"
+    assert tasks_b[old_task["task_id"]]["query_plan"]["revision"] == 2
+    assert len(tasks_b[old_task["task_id"]]["history"]) == 1
+    new_task = next(t for tid, t in tasks_b.items() if tid != old_task["task_id"])
+    assert new_task["status"] == "proposed" and new_task["query_plan"]["revision"] == 1
+    assert json.loads((dir_b / "plans.json").read_text()) == tasks_b
+
+    restarted_b = _load_service_module(data_dir=str(dir_b))
+    restarted_b.research_demand_store = ResearchDemandStore(dir_b / "demands.json", now=lambda: clock_b[0])
+    restarted_b.query_plan_store = QueryPlanStore(dir_b / "plans.json", now=lambda: clock_b[0])
+    assert {t["task_id"]: t for t in TestClient(restarted_b.app).get("/api/research-orchestrator/tasks").json()} == tasks_b
+
+
+def test_query_plan_read_projection_cross_tenant_cross_week_partial_unexpired_and_satisfied(tmp_path, monkeypatch):
+    from services.research.tests.test_persona_demand_routes_auth import SECRET, _cycle_headers, _headers
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", SECRET)
+    module = _load_service_module(data_dir=str(tmp_path))
+    clock = [NOW]
+    module.research_demand_store = ResearchDemandStore(tmp_path / "demands.json", now=lambda: clock[0])
+    module.query_plan_store = QueryPlanStore(tmp_path / "plans.json", now=lambda: clock[0])
+    client = TestClient(module.app)
+
+    t1_headers = _cycle_headers()
+    t2_headers = _headers(actor="persona-pool-cycle", tenant="tenant-other")
+    t2_headers["X-Tenant-Id"] = "tenant-other"
+
+    # Cross-week (W46 + W47) and partial expiry setup for tenant-dev, plus unexpired tenant-other.
+    d1 = client.post(
+        "/api/research/persona-demands",
+        headers=t1_headers,
+        json=dict(BODY, mandate="Taiwan", missing_datasets=[]),
+    ).json()
+    clock[0] = NOW + timedelta(days=7)
+    d2 = client.post(
+        "/api/research/persona-demands",
+        headers=t1_headers,
+        json=dict(BODY, short_measure="effective_bets", mandate="momentum", missing_datasets=[]),
+    ).json()
+    clock[0] = NOW + timedelta(days=20)
+    d_other = client.post(
+        "/api/research/persona-demands",
+        headers=t2_headers,
+        json=dict(BODY, mandate="Taiwan momentum"),
+    ).json()
+    assert d_other["status"] == "open"
+
+    # Satisfied-demand closure in another isolated store checks readback after +60d.
+    sat_task_store = QueryPlanStore(tmp_path / "sat_plans.json", now=lambda: clock[0])
+    sat_demands = [{**demand(), "tenant_id": "tsat", "demand_id": "dsat", "status": "open", "expires_at": (clock[0] + timedelta(days=20)).isoformat()}]
+    sat_task = sat_task_store.refresh("tsat", sat_demands)
+    sat_demands[0]["status"] = "satisfied"
+    sat_demands[0]["satisfied_at"] = (clock[0] + timedelta(days=1)).isoformat()
+    sat_withdrawn = sat_task_store.refresh("tsat", [])
+    assert sat_withdrawn["task_id"] == sat_task["task_id"] and sat_withdrawn["query_plan"]["revision"] == 2
+    assert project_query_plan_task(sat_withdrawn, sat_demands, now=clock[0] + timedelta(days=60)) == sat_withdrawn
+
+    # Unexpired boundary: just before d1 expires (NOW + 29d 23h) -> all stay proposed rev 1 with zero writes.
+    _remove_locks(tmp_path)
+    before_unexpired = _snapshot_files(tmp_path)
+    calls: list[str] = []
+    with monkeypatch.context() as spy:
+        _install_write_spy(spy, calls)
+
+        clock[0] = NOW + timedelta(days=29, hours=23)
+        tasks_unexpired = {t["task_id"]: t for t in client.get("/api/research-orchestrator/tasks").json()}
+        assert len(tasks_unexpired) == 3
+        assert all(t["status"] == "proposed" and t["query_plan"]["revision"] == 1 for t in tasks_unexpired.values())
+        assert calls == [] and _snapshot_files(tmp_path) == before_unexpired
+
+        # Partial expiry (NOW + 31d): d1 (W46) expired, d2 (W47) + d_other still open.
+        # W46 task withdraws to no_change rev 2; W47 task updates in place (stays W47) to [d2] rev 2; tenant-other stays rev 1.
+        clock[0] = NOW + timedelta(days=31)
+        tasks_partial = client.get("/api/research-orchestrator/tasks").json()
+        assert len(tasks_partial) == 3
+        t1_tasks = sorted((t for t in tasks_partial if t["tenant_id"] == "tenant-dev"), key=lambda t: t["query_plan"]["week"])
+        t2_task = next(t for t in tasks_partial if t["tenant_id"] == "tenant-other")
+        w46, w47 = t1_tasks
+        assert w46["status"] == "no_change" and w46["query_plan"]["demand_ids"] == [] and w46["query_plan"]["revision"] == 2
+        assert w47["query_plan"]["week"] == "2026-W47"
+        assert w47["status"] == "proposed" and w47["query_plan"]["demand_ids"] == [d2["demand_id"]]
+        assert set(w47["query_plan"]["matched_terms"]) == {"momentum"}
+        assert w47["query_plan"]["revision"] == 2 and w47["history"][0]["demand_ids"] == [d1["demand_id"], d2["demand_id"]]
+        assert t2_task["status"] == "proposed" and t2_task["query_plan"]["revision"] == 1
+        assert client.get(f"/api/research-orchestrator/tasks/{w47['task_id']}").json() == w47
+        assert calls == [] and _snapshot_files(tmp_path) == before_unexpired
+
+        # Cross-week total expiry for tenant-dev before any write (NOW + 45d): both W46 and W47 withdraw from stored rev 1 -> rev 2.
+        clock[0] = NOW + timedelta(days=45)
+        tasks_t1_expired = {t["task_id"]: t for t in client.get("/api/research-orchestrator/tasks").json()}
+        assert tasks_t1_expired[w46["task_id"]]["status"] == "no_change"
+        assert tasks_t1_expired[w46["task_id"]]["query_plan"]["revision"] == 2
+        assert tasks_t1_expired[w47["task_id"]]["status"] == "no_change"
+        assert tasks_t1_expired[w47["task_id"]]["query_plan"]["revision"] == 2
+        assert len(tasks_t1_expired[w47["task_id"]]["history"]) == 1
+        assert tasks_t1_expired[t2_task["task_id"]]["status"] == "proposed"
+        assert tasks_t1_expired[t2_task["task_id"]]["query_plan"]["revision"] == 1
+        assert calls == [] and _snapshot_files(tmp_path) == before_unexpired
+
+    # Reconcile at +31d persists partial expiry cleanly without duplicate revisions.
+    clock[0] = NOW + timedelta(days=31)
+    assert client.post("/api/research/persona-demands/reconcile", headers=t1_headers, json={"persona_id": "p1", "members": []}).status_code == 200
+    assert client.post("/api/research/persona-demands/reconcile", headers=t1_headers, json={"persona_id": "p1", "members": []}).status_code == 200
+    persisted_partial = json.loads((tmp_path / "plans.json").read_text())
+    assert persisted_partial[w46["task_id"]]["query_plan"]["revision"] == 2
+    assert persisted_partial[w47["task_id"]]["query_plan"]["revision"] == 2
+    assert persisted_partial[w47["task_id"]]["query_plan"]["demand_ids"] == [d2["demand_id"]]
+    assert persisted_partial[t2_task["task_id"]]["query_plan"]["revision"] == 1
+
+    # After +31d partial state is persisted, advancing to +45d projects rev 3 withdrawal with zero writes.
+    _remove_locks(tmp_path)
+    before_final = _snapshot_files(tmp_path)
+    calls_final: list[str] = []
+    with monkeypatch.context() as spy:
+        _install_write_spy(spy, calls_final)
+        clock[0] = NOW + timedelta(days=45)
+        after_partial_expired = {t["task_id"]: t for t in client.get("/api/research-orchestrator/tasks").json()}
+        assert after_partial_expired[w47["task_id"]]["status"] == "no_change"
+        assert after_partial_expired[w47["task_id"]]["query_plan"]["revision"] == 3
+        assert len(after_partial_expired[w47["task_id"]]["history"]) == 2
+        assert after_partial_expired[t2_task["task_id"]]["status"] == "proposed"
+        assert calls_final == [] and _snapshot_files(tmp_path) == before_final
