@@ -6,17 +6,18 @@
   "evidence_kind": "local_synthetic_regression",
   "hosted_evidence": false,
   "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "tested_source_commit": "c452364dc34c699f9ed44798240f92f0257089d0",
+  "tested_source_commit": "6dca0ae0bbda0c5b3c71218111590959c93cdb20",
   "tested_git_blobs": {
-    "acceptance/discovery_source_citations.py": "b01b7a78f9c5768712835d80701d499de107828e",
-    "acceptance/test_discovery_source_citations.py": "03b47ea16287230655178e044cb7cfb68b905d75"
+    "acceptance/discovery_source_citations.py": "068c3775ebfe22cfbf486b83349bf913671ee403",
+    "acceptance/test_discovery_source_citations.py": "c687d11ff72fbe56a8b12e7ab5742c5d2027cd53"
   },
   "reproduction_before": [
     "Set the only hypothesis_card in acceptance.test_discovery_pipeline_day.good_board() to source_family news. stage_hypothesis_cards(board, NOW) passed with verified_last_24h=1. The daily stage has no W2 origin coverage requirement.",
-    "Two synthetic papers with the same source_id and a common first 12 characters had distinct source_version_digest values. Calling verify_cited_spans on that prefix against the other version returned zero repairs. A quote alone cannot establish the version."
+    "Two synthetic papers with the same source_id and a common first 12 characters had distinct source_version_digest values. Calling verify_cited_spans on that prefix against the other version returned zero repairs. A quote alone cannot establish the version.",
+    "With the new tests against 6d0bd88e8d, pytest -q acceptance/test_discovery_source_citations.py -k only_attributable --tb=line exited 1. Six inconsistent records received valid queue digests and passed the old probe. The cases were blank_source, invalid_post, future_post, wrong_bounds, changed_body and wrong_ref."
   ],
   "contract": {
-    "producer": "PR #8437 (7cf7e207fb22139c6da2741a476418b9af7e3e7d), collector_bundle.community_theme_rows_to_records. Require a social weekly digest, matching collector/platform/week identity, closed week availability and underlying post references.",
+    "producer": "PR #8437 (7cf7e207fb22139c6da2741a476418b9af7e3e7d), collector_bundle.community_theme_rows_to_records. Check the weekly digest body against content_hash and content_ref, collector/platform/week identity and week boundaries. Each underlying post must have nonblank source and post IDs and be available by the digest availability time, which must be at or after week close.",
     "scope": "Read retained ExtractionLedger.cards, including cards skipped downstream by the compiler. Require one distillation_outbox match per (source_id, digest). Unbound rows fail because tenant and enqueue time cannot be attributed. Exclude other tenants and rows enqueued before --since. Read distillation_source_versions.payload_json only by that same key.",
     "verification": "Check the normalized event, SourceRecord identity, tenant, family and source_version_digest_matches. Use extraction_origin, stored_text and hypothesis_card_contract_schema. Call verify_cited_spans separately on copies of all persisted top-level, screen, entry and prediction spans. A rejected span fails the sample even when other cards verify.",
     "counts": "cards counts contract-valid target cards after source binding. verified_cards requires every citation. citations equals original_offsets plus reanchored plus rejected. Offsets refer to persisted spans. Original model positions prior to ingestion repair are unavailable."
@@ -26,12 +27,12 @@
     "validation": [
       {
         "command": "timeout 45 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py",
-        "passed": 48,
+        "passed": 54,
         "exit": 0
       },
       {
         "command": "timeout 150 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py acceptance/test_discovery_pipeline_day.py services/source_ingestion/tests/test_hypothesis_extraction.py -k 'discovery or collector_weekly_community_theme or citation' --maxfail=2",
-        "passed": 183,
+        "passed": 189,
         "deselected": 170,
         "warnings": 2,
         "exit": 0
@@ -44,7 +45,7 @@
       "snapshot_bytes_unchanged": true
     },
     "retention_regression": "test_pruned_history_fails_unless_outside_requested_window uses DistillationJobQueue.prune with its default retention. One older payload is pruned. The full scan fails with missing_version even with both origins verified. The inclusive seven-day window retains the boundary card and passes.",
-    "extra_smoke": "Prior offline run on e371fcab27 used #8437 test_hypothesis_extraction._collector_theme_and_raw_records, one synthetic paper and synthetic cards quoting each final 20 characters. CLI exit 0, one verified card and one original-offset citation per origin."
+    "extra_smoke": "Offline run on 6dca0ae0bb used #8437 test_hypothesis_extraction._collector_theme_and_raw_records with two posts, one synthetic paper and synthetic cards quoting each final 20 characters. CLI exit 0, one verified card and one original-offset citation per origin."
   },
   "hosted": {
     "status": "not_run",
@@ -57,6 +58,7 @@
   },
   "runtime_budget": "Manual read-only invocation. One sequential ledger scan with indexed queue lookups. One aggregate JSON report on stdout. No recurring jobs, persistent writes, new storage or daily growth.",
   "residual_findings": [
+    "Head 6d0bd88e8d, https://github.com/ajoe734/pantheon/actions/runs/49900762691. Docker Hub rejected PostgreSQL pulls with toomanyrequests in Smoke acceptance (153787190042) and Service suites (postgres) (153787189729) before tests. Service suites (misc) (153787189509) failed in the retirement release history fixture starting postgres:16-alpine with exit 125, cause unconfirmed. Weekly validation changes do not address runner infrastructure.",
     "Previous head f7c792f91f, https://github.com/ajoe734/pantheon/actions/runs/49897086600. Docker Hub returned toomanyrequests for PostgreSQL in Smoke acceptance and Service suites (postgres), and Redis in Test sweep shard 1. Service suites (misc) failed during signal_pg_dsn setup with docker run postgres:16-alpine exit 125, stderr unavailable. Check the new run independently. No CI or service changes in this task."
   ]
 }
