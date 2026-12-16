@@ -2,8 +2,8 @@
   "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV",
   "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
   "agent": "Antigravity2",
-  "reviewer": "Claude",
-  "base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+  "reviewer": "Codex",
+  "base_commit": "9299b3d91187b12b58874e8113ace380c97091d8",
   "hosted_evidence": false,
   "acceptance_complete": false,
   "delivery_state_target": "merged_pending_hosted_acceptance_by_parent",
@@ -73,6 +73,25 @@
         }
       },
       "raw_text_leaked_to_report": false
+    },
+    "blank_symbol_date_presence_regression": {
+      "scenario": "Accepted 2330 minute bars on 2026-12-15 with official snapshot containing a single non-provisional line metadata.body={\"symbol\":\"\",\"date\":\"2026-12-15\"} (dict/JSON-string/whitespace/null symbol), plus full-OHLCV blank-symbol, normalized_row fallback symbol, write-mode quarantine, and provisional blank-symbol checks.",
+      "regression_on_2c53edb8e8": "OfficialDaily.from_snapshot raised KeyError before dates.add(day), changing outcome from no_official_row (denominator 1, pass_rate \"0\", quarantine branch) to pending_official (denominator 0, pass_rate null).",
+      "observed_after_fix_and_baseline_6946c32ac8": {
+        "dates_present": [
+          "2026-12-15"
+        ],
+        "summary_outcome_counts": {
+          "no_official_row": 1
+        },
+        "decided_symbol_days": 1,
+        "pass_rate": "0",
+        "write_mode_quarantined": true,
+        "official_rows": 0,
+        "missing_required_field": 1,
+        "provisional_blank_symbol_populates_dates_present": false,
+        "data_tree_unchanged": true
+      }
     }
   },
   "diagnostic_contract": {
@@ -117,12 +136,23 @@
     "storage_manifest_check": "python3 scripts/check_storage_manifest.py passed: true (395 entries, 4 waivers, 0 failures).",
     "read_only_verified": "Pre/post byte-equality assertions across all store and snapshot files in test_intraday_reconcile.py."
   },
+  "residual_findings": [
+    {
+      "id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-RF1",
+      "summary": "On both baseline 6946c32ac8 and current head, a non-provisional snapshot row with complete OHLCV and an invalid calendar date (e.g. date=\"2026-12-35\") causes scripts/report_intraday_reconciliation.py to exit 1 with IntradayStoreError when reconcile_day calls _safe_date. Pre-existing baseline behavior outside this task's scope; surfaced in handoff for coordinator register disposition."
+    }
+  ],
   "verification": {
     "isolated_only": true,
     "batches": {
       "intraday_reconcile_store_backfill_projection": {
         "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider -rs --tb=short services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_snapshot_projection.py",
-        "result": "125 passed, 0 skipped, 0 failed in 39.98s",
+        "result": "126 passed, 0 skipped, 0 failed in 44.21s",
+        "exit_code": 0
+      },
+      "offline_cli_blank_symbol_reproduction": {
+        "command": "$PANTHEON_PY scripts/report_intraday_reconciliation.py --store-root <tmp>/store --official-root <tmp>/off",
+        "result": "summary.outcome_counts={\"no_official_row\":1}, decided_symbol_days=1, pass_rate=\"0\", lines.official_rows=0, lines.missing_required_field=1, data_tree_unchanged=true",
         "exit_code": 0
       },
       "ci_test_inventory": {
@@ -139,16 +169,11 @@
         "command": "python3 scripts/check_storage_manifest.py",
         "result": "passed: true, entries: 395, waivers: 4, failures: []",
         "exit_code": 0
-      },
-      "check_commit_trailers_anchor": {
-        "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id INTRADAY-DAILY-RECONCILE-20261111-DEV",
-        "result": "passed on anchor commit 9a52703694",
-        "exit_code": 0
       }
     }
   },
   "handback": {
     "for_parent_task": "INTRADAY-DAILY-RECONCILE-20261111",
-    "rejoin_point": "After independent review by Claude and merge to dev, INTRADAY-DAILY-RECONCILE-20261111 can run scripts/report_intraday_reconciliation.py (read-only) against the hosted dev store/official snapshot and inspect official_read_diagnostics alongside summary/per_day_outcomes without mutating data or relaxing thresholds."
+    "rejoin_point": "After independent review by Codex and merge to dev, INTRADAY-DAILY-RECONCILE-20261111 can run scripts/report_intraday_reconciliation.py (read-only) against the hosted dev store/official snapshot and inspect official_read_diagnostics alongside summary/per_day_outcomes without mutating data or relaxing thresholds."
   }
 }

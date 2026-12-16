@@ -1863,3 +1863,95 @@ def test_existing_valid_official_rows_ohlcv_ref_and_pass_rate_unchanged(tmp_path
     assert m_res.official == c_res.official
     assert m_res.source_refs == c_res.source_refs
     assert pass_rate_summary([m_res], CFG) == pass_rate_summary([c_res], CFG)
+
+
+def test_blank_symbol_preserves_date_presence_quarantine_and_missing_field_count(tmp_path):
+    day = "2026-12-15"
+    # 1. Exact CLI reproduction: accepted 2330 minutes + single non-provisional blank-symbol body
+    for name, body in (
+        ("dict_empty", {"symbol": "", "date": day}),
+        ("json_empty", json.dumps({"symbol": "", "date": day})),
+        ("spaces", {"symbol": "   ", "date": day}),
+        ("none_sym", {"symbol": None, "date": day}),
+    ):
+        _, rep = _diagnosed(tmp_path / name, [_line(body)], ["2330"], day=day)
+        assert rep["summary"]["outcome_counts"] == {"no_official_row": 1}
+        assert rep["summary"]["decided_symbol_days"] == 1
+        assert rep["summary"]["pass_rate"] == "0"
+        diag = rep["official_read_diagnostics"]
+        assert diag["lines"] == {
+            "lines_read": 1,
+            "official_rows": 0,
+            "parse_failed": 0,
+            "missing_required_field": 1,
+            "no_trade_quote": 0,
+            "provisional_non_official": 0,
+        }
+        assert diag["unattributed_skipped_lines"] == 1
+        assert diag["target_missing_rows"]["by_cause"] == {"no_source_line": 1}
+
+    # Write-mode reconcile_day still enters the quarantine branch when only blank-symbol row exists
+    off_w = tmp_path / "write_q" / "off"
+    (off_w / "normalized" / "tw_price_daily" / day).mkdir(parents=True)
+    (off_w / "normalized" / "tw_price_daily" / day / "a.jsonl").write_text(
+        _line({"symbol": "", "date": day}) + "\n", encoding="utf-8"
+    )
+    store_w = _store(tmp_path / "write_q" / "store")
+    store_w.put_symbol_day("2330", day, _bars("2330", day=day, fetched=f"{day}T08:00:00Z"))
+    official_w = OfficialDaily.from_snapshot(off_w, diagnose_symbols=["2330"], diagnose_since=day)
+    assert day in official_w.dates_present
+    assert official_w.rows_for("", day) == []
+    res_w = reconcile_day(
+        store_w,
+        official_w,
+        day,
+        CFG,
+        clock=lambda: datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc),
+        write=True,
+    )
+    assert len(res_w) == 1 and res_w[0].outcome == "no_official_row"
+    assert store_w.symbol_day_status("2330", day) == "quarantined"
+
+    # 2. Blank symbol with complete OHLCV: preserves date presence, counts missing_required_field, never admits row
+    _, rep_full = _diagnosed(
+        tmp_path / "full_ohlcv_blank_sym",
+        [_line(_quote("", day=day))],
+        ["2330"],
+        day=day,
+    )
+    assert rep_full["summary"]["outcome_counts"] == {"no_official_row": 1}
+    assert rep_full["summary"]["decided_symbol_days"] == 1
+    assert rep_full["summary"]["pass_rate"] == "0"
+    assert rep_full["official_read_diagnostics"]["lines"]["official_rows"] == 0
+    assert rep_full["official_read_diagnostics"]["lines"]["missing_required_field"] == 1
+
+    # 3. Blank symbol in body with fallback symbol in normalized_row: attributes missing_required_field to 2330
+    _, rep_fb = _diagnosed(
+        tmp_path / "fallback_norm",
+        [_line({"symbol": "", "date": day}, normalized_row={"symbol": "2330", "trade_date": day})],
+        ["2330"],
+        day=day,
+    )
+    assert rep_fb["summary"]["outcome_counts"] == {"no_official_row": 1}
+    assert rep_fb["summary"]["decided_symbol_days"] == 1
+    assert rep_fb["summary"]["pass_rate"] == "0"
+    assert rep_fb["official_read_diagnostics"]["unattributed_skipped_lines"] == 0
+    assert rep_fb["official_read_diagnostics"]["target_missing_rows"]["by_cause"] == {"missing_required_field": 1}
+
+    # 4. Provisional collector_close with blank symbol: must NOT populate dates_present
+    _, rep_prov = _diagnosed(
+        tmp_path / "provisional_blank_sym",
+        [
+            _line(
+                {"symbol": "", "date": day},
+                collector_close={"provisional": True, "official": False, "trade_date": day},
+            )
+        ],
+        ["2330"],
+        day=day,
+    )
+    assert rep_prov["summary"]["outcome_counts"] == {"pending_official": 1}
+    assert rep_prov["summary"]["decided_symbol_days"] == 0
+    assert rep_prov["summary"]["pass_rate"] is None
+    assert rep_prov["official_read_diagnostics"]["lines"]["provisional_non_official"] == 1
+    assert rep_prov["official_read_diagnostics"]["unattributed_skipped_lines"] == 1

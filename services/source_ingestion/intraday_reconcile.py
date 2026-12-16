@@ -407,7 +407,7 @@ class OfficialDaily:
                     if not isinstance(rec, Mapping):
                         raise TypeError("record must be a mapping")
                     raw_meta = rec.get("metadata")
-                    if raw_meta is None:
+                    if not raw_meta:
                         meta: Mapping[str, Any] = {}
                     elif isinstance(raw_meta, Mapping):
                         meta = raw_meta
@@ -418,8 +418,6 @@ class OfficialDaily:
                     if not isinstance(body, Mapping):
                         raise TypeError("body must be a mapping")
                     raw_sym, raw_day = body["symbol"], body["date"]
-                    if raw_sym is None or not str(raw_sym).strip() or raw_day is None or not str(raw_day).strip():
-                        raise KeyError("symbol or date blank")
                     sym, day = str(raw_sym).upper(), str(raw_day)[:10]
                 except KeyError:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
@@ -427,10 +425,21 @@ class OfficialDaily:
                 except (ValueError, TypeError, AttributeError):
                     skip(SKIP_PARSE_FAILED, _skipped_identity(rec, body))
                     continue
+                sym_ok = raw_sym is not None and bool(str(raw_sym).strip())
+                day_ok = raw_day is not None and bool(str(raw_day).strip())
                 if _is_provisional(meta):
-                    skip(SKIP_PROVISIONAL, (_bare(sym), day))
+                    skip(
+                        SKIP_PROVISIONAL,
+                        (_bare(sym), day) if (sym_ok and day_ok) else _skipped_identity(rec, body),
+                    )
+                    continue
+                if not day_ok:
+                    skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
                 dates.add(day)
+                if not sym_ok:
+                    skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
+                    continue
                 vals = [_dec(body.get(k)) for k in PRICE_FIELDS]
                 vals.append(_official_volume_shares(body))
                 if any(v is None for v in vals):
