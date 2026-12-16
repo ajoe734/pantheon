@@ -23,6 +23,17 @@
   },
   "verification": [
     {
+      "source_commit": "eb3660bc2a901dcc47f673cebab03349da5bb543",
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Temporary Python 3.12 with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 using its bundled dict.txt. Isolated loopback PostgreSQL 16.10 with pgvector/pgvector:0.8.0-pg16, tmpfs and scripts/disposable_container.py. Container stopped on exit.",
+      "regression": "On 8a0837326c with the new tests, -k 'snapshot or decision_key' failed 4 and passed 1. A blank or null first evidence reference promoted a snapshot to deciding packet. A mismatched Persona decision key also qualified. After checking the original first slot and the decision ID, all 17 provenance tests passed.",
+      "passed": 163,
+      "skipped": 0,
+      "warnings": 18,
+      "exit": 0,
+      "seconds": 260.57
+    },
+    {
       "source_commit": "a829da0332475402cf79cbd21a31426777b131f0",
       "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
       "environment": "Python 3.12 in TMPDIR with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1. SEARCH_JIEBA_DICTIONARY pointed to jieba's bundled dict.txt. PANTHEON_RETRIEVAL_INTEGRATION_DSN targeted a fresh loopback pgvector/pgvector:0.8.0-pg16 container with tmpfs via scripts/disposable_container.py.",
@@ -58,6 +69,13 @@
   "collection_correction": "The intermediate replay anchor message overstated collection by one. The first integrated run collected and passed 151 tests with zero skips. The final run includes two additional conflicting-request cases.",
   "parent_handoff": "After independent review and merge, RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted Search version verification, natural sample inventory and evaluation under services/search/evaluation/README.md, Read-only cohort inventory. No parent candidate or hosted acceptance changed.",
   "residual_findings": [
+    {
+      "class": "WP1.4 required checks",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49906540853",
+      "head": "8a0837326cd253d37f138fbf4af73873dd9808cb",
+      "finding": "Smoke and postgres jobs exhausted retries on Docker Hub login limits for postgres:16 and postgres:16-alpine. Five execution release-history fixtures in misc returned Docker exit 125 for postgres:16-alpine with no daemon cause reported. The Search suite in heavy installs passed 508 tests with 113 skipped and 4 subtests passed.",
+      "follow_up": "The coordinator should track CI image availability with DEV-FIX-D855C1DF71D28867 (PR #9023) and verify the separate misc fixtures. No CI changes or check exemptions in PR #9022."
+    },
     {
       "class": "WP1.4 required checks",
       "run": "https://github.com/ajoe734/pantheon/actions/runs/49898911550",
