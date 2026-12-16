@@ -209,9 +209,9 @@ def test_duplicate_top_level_json_key_refuses_entire_batch_without_opening_backe
         e0_other = build_replay_context(
             req0, SearchAccessContext(
                 tenant_id=ctx0.tenant_id, persona_id=ctx0.persona_id, workspace_id=ctx0.workspace_id,
-                role_refs=ctx0.role_refs, environment=ctx0.environment, access_scopes=("risk-committee",),
-                license_scopes=ctx0.license_scopes, sensitivity_scopes=ctx0.sensitivity_scopes,
-                entitlements=ctx0.entitlements,
+                actor_ref=ctx0.actor_ref, role_refs=ctx0.role_refs, environment=ctx0.environment,
+                access_scopes=("risk-committee",), license_scopes=ctx0.license_scopes,
+                sensitivity_scopes=ctx0.sensitivity_scopes, entitlements=ctx0.entitlements,
             ),
             query_log_id="q0", signing_key=KEY, query_text=QUERY,
         )
@@ -390,55 +390,58 @@ def test_same_text_and_request_different_query_log_ids_are_distinguishable(monke
     row_b = _row("log-b", request_id="shared-req-id", recorded_at=NOW - timedelta(seconds=30))
 
     # 1. Reusing log-a's receipt for log-b must fail without opening backend.
-    backend_inits, repo_builds = _install_backend_spy(monkeypatch)
-    bad_ctx_path = tmp_path / "swapped.json"
-    bad_ctx_path.write_text(json.dumps({"log-a": entry_a, "log-b": entry_a}), encoding="utf-8")
-    ranked_bad, refusals_bad = runner.replay_batch(
-        [row_a, row_b],
-        {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
-        dsn="postgresql://unused/unused",
-        contexts_path=bad_ctx_path,
-        evidence_store=store,
-    )
-    assert ranked_bad == []
-    assert [r["reason"] for r in refusals_bad] == ["access_context_mismatch"]
-    assert backend_inits == []
-    assert repo_builds == []
+    with monkeypatch.context() as m:
+        backend_inits, repo_builds = _install_backend_spy(m)
+        bad_ctx_path = tmp_path / "swapped.json"
+        bad_ctx_path.write_text(json.dumps({"log-a": entry_a, "log-b": entry_a}), encoding="utf-8")
+        ranked_bad, refusals_bad = runner.replay_batch(
+            [row_a, row_b],
+            {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=bad_ctx_path,
+            evidence_store=store,
+        )
+        assert ranked_bad == []
+        assert [r["reason"] for r in refusals_bad] == ["access_context_mismatch"]
+        assert backend_inits == []
+        assert repo_builds == []
 
     # 2. Consistent pair succeeds across all 5 modes and reports earliest as_of row (log-b).
     calls = []
-    monkeypatch.setattr(replay_rankings, "ReplayReadOnlyBackend", lambda _dsn: _SpyIndex(repo, calls))
-    good_ctx_path = tmp_path / "good.json"
-    good_ctx_path.write_text(json.dumps({"log-a": entry_a, "log-b": entry_b}), encoding="utf-8")
-    ranked_ok, refusals_ok = runner.replay_batch(
-        [row_a, row_b],
-        {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
-        dsn="postgresql://unused/unused",
-        contexts_path=good_ctx_path,
-        evidence_store=store,
-    )
-    assert refusals_ok == []
-    assert len(ranked_ok) == 5
-    assert {r["query_log_id"] for r in ranked_ok} == {"log-b"}
-    assert calls
+    with monkeypatch.context() as m:
+        m.setattr(replay_rankings, "ReplayReadOnlyBackend", lambda _dsn: _SpyIndex(repo, calls))
+        good_ctx_path = tmp_path / "good.json"
+        good_ctx_path.write_text(json.dumps({"log-a": entry_a, "log-b": entry_b}), encoding="utf-8")
+        ranked_ok, refusals_ok = runner.replay_batch(
+            [row_a, row_b],
+            {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=good_ctx_path,
+            evidence_store=store,
+        )
+        assert refusals_ok == []
+        assert len(ranked_ok) == 5
+        assert {r["query_log_id"] for r in ranked_ok} == {"log-b"}
+        assert calls
 
     # 3. Conflicting scopes across log-a and log-b still refuse the group without backend reads.
-    backend_inits2, repo_builds2 = _install_backend_spy(monkeypatch)
-    _, ctx_other = _served("shared-req-id", access_scopes=("research", "risk-committee"))
-    entry_b_conflict = build_replay_context(req, ctx_other, query_log_id="log-b", signing_key=KEY, query_text=QUERY)
-    conflict_ctx_path = tmp_path / "conflict.json"
-    conflict_ctx_path.write_text(json.dumps({"log-a": entry_a, "log-b": entry_b_conflict}), encoding="utf-8")
-    ranked_conf, refusals_conf = runner.replay_batch(
-        [row_a, row_b],
-        {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
-        dsn="postgresql://unused/unused",
-        contexts_path=conflict_ctx_path,
-        evidence_store=store,
-    )
-    assert ranked_conf == []
-    assert [r["reason"] for r in refusals_conf] == ["access_context_conflict"]
-    assert backend_inits2 == []
-    assert repo_builds2 == []
+    with monkeypatch.context() as m:
+        backend_inits2, repo_builds2 = _install_backend_spy(m)
+        _, ctx_other = _served("shared-req-id", access_scopes=("research", "risk-committee"))
+        entry_b_conflict = build_replay_context(req, ctx_other, query_log_id="log-b", signing_key=KEY, query_text=QUERY)
+        conflict_ctx_path = tmp_path / "conflict.json"
+        conflict_ctx_path.write_text(json.dumps({"log-a": entry_a, "log-b": entry_b_conflict}), encoding="utf-8")
+        ranked_conf, refusals_conf = runner.replay_batch(
+            [row_a, row_b],
+            {"log-a": {"evi-long"}, "log-b": {"evi-long"}},
+            dsn="postgresql://unused/unused",
+            contexts_path=conflict_ctx_path,
+            evidence_store=store,
+        )
+        assert ranked_conf == []
+        assert [r["reason"] for r in refusals_conf] == ["access_context_conflict"]
+        assert backend_inits2 == []
+        assert repo_builds2 == []
 
 
 def test_importing_replay_context_does_not_load_heavy_search_or_eval_modules():
