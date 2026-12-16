@@ -572,6 +572,21 @@ def readmitted_rows(store, symbol, day):
     return rows
 
 
+def _prior_refetch_valid(ordered_rows, cfg):
+    """Return True iff normalized prior refetch rows satisfy native readmit_after_refetch preconditions."""
+    if not ordered_rows or len({r["bar_start"] for r in ordered_rows}) != len(ordered_rows):
+        return False
+    agg = aggregate_minutes(ordered_rows, cfg)
+    return (
+        not agg.get("malformed")
+        and "open" in agg
+        and not agg["outside_session"]
+        and agg["bar_count"] == len(ordered_rows)
+        and agg["coverage"] >= cfg.min_coverage
+        and agg["longest_missing_run"] <= cfg.max_gap_minutes
+    )
+
+
 def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
     """Verify native refetch raw envelope(s) against the stored readmitted rows and quarantine timing."""
     store_root = Path(store.root).resolve()
@@ -580,6 +595,7 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
     if not candidates:
         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.refetch-*.jsonl.gz")
     floor = kbar_publication_time(date.fromisoformat(day))
+    cfg = load_config()
     stored_shard = {r.get("bar_start"): tuple(r.get(k) for k in BAR_CORE) for r in stored}
     matched = False
     for raw in candidates:
@@ -605,12 +621,15 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
         need(got >= floor, "fetched_before_publication")
         need(now is None or got <= now, "not_yet_available_at_now")
         norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
-            raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"])
+            raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"],
+            provider_published_at=header.get("provider_published_at"))
         need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes, "raw_source_not_normalizable")
         need(norm.kept_bars > 0, "raw_source_without_bars")
         expected = {}
+        ordered_raw = []
         for record in norm.records:
             parsed = record.metadata["normalized_row"]
+            ordered_raw.append(parsed)
             core = tuple(parsed.get(k) for k in BAR_CORE)
             need(expected.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
         if len(candidates) == 1:
@@ -621,7 +640,9 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
                 need(ts(row.get("fetched_at")) == got, "row_fetched_at_not_from_source")
                 check_published(row, got)
             matched = True
-        elif got > q_at and got == fetched and stored_shard == expected and all(ts(r.get("fetched_at")) == got for r in stored):
+        elif got <= q_at:
+            need(_prior_refetch_valid(ordered_raw, cfg), "readmit_quarantine_binding_mismatch")
+        elif got == fetched and stored_shard == expected and all(ts(r.get("fetched_at")) == got for r in stored):
             for row in stored:
                 check_published(row, got)
             matched = True
@@ -858,7 +879,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
 
     prior_refetch_cache = None
 
-    def _prior_refetches():
+    def _prior_refetches(cfg):
         nonlocal prior_refetch_cache
         if prior_refetch_cache is not None:
             return prior_refetch_cache
@@ -897,6 +918,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 [r.metadata["normalized_row"] for r in norm.records],
                 key=lambda r: r["bar_start"],
             )
+            need(_prior_refetch_valid(ordered_prior, cfg), "readmit_quarantine_binding_mismatch")
             prior_sha = _sha256(_gz_bytes(_canonical(r) for r in ordered_prior))
             out.append((ordered_prior, prior_sha, got))
         prior_refetch_cache = out
@@ -959,8 +981,9 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                     raise Unproven("missing_native_source_refs", [f"{q_label}:detail.source_refs.minute.row_count"])
                 need(type(prev_count) is int and prev_count > 0, "readmit_quarantine_binding_mismatch")
                 matched_prior = [
-                    (rows, got) for rows, sha, got in _prior_refetches()
+                    (rows, got) for rows, sha, got in _prior_refetches(cfg)
                     if len(rows) == prev_count and sha == prev_sha
+                    and got <= checked_at
                     and (conflict_fetched_max is None or got > conflict_fetched_max)
                 ]
                 need(bool(matched_prior), "readmit_quarantine_binding_mismatch")
@@ -1026,7 +1049,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(checked_at >= shard_fetched_max, "readmit_quarantine_binding_mismatch")
                 if conflict_fetched_max is not None:
-                    need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
+                    need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches(cfg)),
                          "readmit_quarantine_binding_mismatch")
             else:
                 if not q_in_refs:
@@ -1034,7 +1057,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
                     raise Unproven("raw_source_without_bars")
                 need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
-                need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
+                need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches(cfg)),
                      "readmit_quarantine_binding_mismatch")
             need(detail_minute is None
                  and detail.get("reason") == "no_official_row_for_symbol_day"
@@ -1050,7 +1073,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(checked_at >= shard_fetched_max, "readmit_quarantine_binding_mismatch")
                 if conflict_fetched_max is not None:
-                    need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
+                    need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches(cfg)),
                          "readmit_quarantine_binding_mismatch")
             else:
                 if not q_in_refs:
@@ -1058,7 +1081,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                         raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
                     raise Unproven("raw_source_without_bars")
                 need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
-                need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches()),
+                need(any(conflict_fetched_max < got <= checked_at for _, _, got in _prior_refetches(cfg)),
                      "readmit_quarantine_binding_mismatch")
             need(detail_minute is None
                  and detail.get("reason") == "conflicting_official_rows"

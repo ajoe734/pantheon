@@ -3577,3 +3577,208 @@ def test_round12_requarantine_prior_refetch_and_incoming_raw_consistency_cli(roo
         assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
                    for b in r2d["checks"]["sessions"]["rejected_symbol_days"]), r2d["checks"]["sessions"]
         assert any((neg2d / raw_dir_rel).glob(f"{sym}.raw.conflict-*.jsonl.gz"))
+
+
+# ------------------------------------------------------------------ Review Round 13 CLI Regressions
+def test_round13_prior_refetch_readmit_preconditions_cli(root, tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+    from services.source_ingestion.intraday_reconcile import _fmt, aggregate_minutes, evaluate_aggregate
+    from services.source_ingestion.intraday_store import _gz_bytes
+
+    day, sym = "2026-11-13", "2603"
+    base_off = official(sym, day)
+    qrec_rel = f"store/normalized/tw_price_1m_quarantine/{day}/{sym}.json"
+
+    def _off_with_close(close_val, tag):
+        return OfficialRow(
+            base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low,
+            probe.Decimal(str(close_val)), base_off.volume, base_off.available_at,
+            {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-{tag}")},
+        )
+
+    def _drop_bars_keep_ohlcv(rows, drop_indices):
+        drop_set = set(drop_indices)
+        removed_vol = sum(rows[i]["volume"] for i in drop_set)
+        kept = [{**r} for i, r in enumerate(rows) if i not in drop_set]
+        kept[0]["volume"] += removed_vol
+        return kept
+
+    def _replace_prior_refetch(case_dir, old_rel, new_rows, fetched_ts):
+        (case_dir / "store" / old_rel).unlink()
+        env = raw_kbar_envelope(sym, day, fetched=fetched_ts, rows=new_rows)
+        new_path = case_dir / "store" / "raw" / "tw_price_1m" / day / f"{sym}.raw.refetch-{env['response_content_hash'][:16]}.jsonl.gz"
+        _write_raw_gz(new_path, env)
+        return env
+
+    def _build_chain(case_dir, *, with_orig_shard, second_reason, drop_indices=()):
+        build(case_dir)
+        _drop_base_sessions(case_dir)
+        store = IntradayStore(case_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        if with_orig_shard:
+            t_init = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+            init_rows = [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)]
+            store.clock = lambda: t_init
+            assert store.put_symbol_day(
+                sym, day, init_rows,
+                raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=init_rows),
+            ).status == "written"
+        _quarantine_via_backfill_conflict(
+            store, sym, day, fetched=f"{day}T08:15:00Z", q_ts=datetime.fromisoformat(f"{day}T08:20:00+00:00"),
+        )
+        rf1_ts = f"{day}T09:30:00+00:00"
+        t_res1 = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+        rows1 = [{**b, "fetched_at": rf1_ts} for b in bars(sym, day)]
+        rows1[-1]["close"] = 105.0
+        if drop_indices:
+            rows1 = _drop_bars_keep_ohlcv(rows1, drop_indices)
+        env1 = raw_kbar_envelope(sym, day, fetched=rf1_ts, rows=rows1)
+        norm1 = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+            env1["raw_rows"], symbol=sym, session_date=day, fetched_at=rf1_ts,
+        )
+        norm_rows1 = [dict(r.metadata["normalized_row"]) for r in norm1.records]
+        store.clock = lambda: t_res1
+        res1 = readmit_after_refetch(
+            store, OfficialDaily([_off_with_close(105.0, "r13-off1")], [day]),
+            sym, day, norm_rows1, CFG, raw_envelope=env1, clock=lambda: t_res1,
+        )
+        assert res1.outcome == "pass", res1
+
+        t_q2 = datetime.fromisoformat(f"{day}T10:15:00+00:00")
+        if second_reason == "no_official_row":
+            q2_off = OfficialDaily([], [day])
+        elif second_reason == "official_row_conflict":
+            q2_off = OfficialDaily([_off_with_close(105.0, "r13-c-a"), _off_with_close(107.0, "r13-c-b")], [day])
+        else:  # reconciliation_fail
+            q2_off = OfficialDaily([_off_with_close(108.0, "r13-fail-off2")], [day])
+        store.clock = lambda: t_q2
+        q2_res = reconcile_symbol_day(store, q2_off, sym, day, CFG, clock=lambda: t_q2)
+        assert q2_res.outcome == ("fail" if second_reason == "fail" else second_reason)
+
+        rf2_ts = f"{day}T10:30:00+00:00"
+        t_res2 = datetime.fromisoformat(f"{day}T11:00:00+00:00")
+        rows2 = [{**b, "fetched_at": rf2_ts} for b in bars(sym, day)]
+        rows2[-1]["close"] = 108.0
+        env2 = raw_kbar_envelope(sym, day, fetched=rf2_ts, rows=rows2)
+        store.clock = lambda: t_res2
+        res2 = readmit_after_refetch(
+            store, OfficialDaily([_off_with_close(108.0, "r13-off2")], [day]),
+            sym, day, rows2, CFG, raw_envelope=env2, clock=lambda: t_res2,
+        )
+        assert res2.outcome == "pass", res2
+        return f"raw/tw_price_1m/{day}/{sym}.raw.refetch-{env1['response_content_hash'][:16]}.jsonl.gz"
+
+    # 1. Verify native writer readmit_after_refetch boundary verdicts without modifying writer or SD.
+    for drop_idx, want_outcome, want_reason in (
+        (range(125, 136), "fail", "gap_too_long"),
+        (range(15, 211, 15), "fail", "coverage_below_minimum"),
+        (range(125, 135), "pass", ""),
+        (range(15, 196, 15), "pass", ""),
+    ):
+        w_dir = tmp_path / f"native_writer_{want_reason or len(list(drop_idx))}"
+        build(w_dir)
+        _drop_base_sessions(w_dir)
+        w_store = IntradayStore(w_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        _quarantine_via_backfill_conflict(
+            w_store, sym, day, fetched=f"{day}T08:15:00Z", q_ts=datetime.fromisoformat(f"{day}T08:20:00+00:00"),
+        )
+        rf_ts = f"{day}T09:30:00+00:00"
+        res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+        w_rows = _drop_bars_keep_ohlcv([{**b, "fetched_at": rf_ts} for b in bars(sym, day)], drop_idx)
+        w_rows[-1]["close"] = 105.0
+        w_store.clock = lambda: res_ts
+        w_res = readmit_after_refetch(
+            w_store, OfficialDaily([_off_with_close(105.0, f"w-{len(w_rows)}")], [day]),
+            sym, day, w_rows, CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts, rows=w_rows),
+            clock=lambda: res_ts,
+        )
+        assert w_res.outcome == want_outcome and w_res.reason == want_reason, (want_outcome, want_reason, w_res)
+
+    # 2. Formal CLI Matrix A: {with_shard, shardless} x {no_official_row, official_row_conflict}.
+    rf1_ts = f"{day}T09:30:00+00:00"
+    for with_orig_shard in (True, False):
+        shard_tag = "with_shard" if with_orig_shard else "shardless"
+        for second_reason in ("no_official_row", "official_row_conflict"):
+            # Positive boundary controls (10 consecutive missing, 13 scattered missing).
+            for b_tag, drop_idx in (("gap10", range(125, 135)), ("cov13", range(15, 196, 15))):
+                pos_b = tmp_path / f"r13_pos_{b_tag}_{shard_tag}_{second_reason}"
+                _build_chain(pos_b, with_orig_shard=with_orig_shard, second_reason=second_reason, drop_indices=drop_idx)
+                c_pos, r_pos = _run_cli(pos_b)
+                assert c_pos == 0 and r_pos["verdict"] == "passed", (b_tag, shard_tag, second_reason, r_pos)
+                assert r_pos["checks"]["sessions"]["session_count"] == 20
+                assert r_pos["checks"]["sessions"]["rejected_symbol_days"] == []
+
+            # Full baseline -> Negative 1 (1-bar first raw.refetch across all 4 combos).
+            base_dir = tmp_path / f"r13_base_{shard_tag}_{second_reason}"
+            first_ref_rel = _build_chain(base_dir, with_orig_shard=with_orig_shard, second_reason=second_reason)
+            c_ok, r_ok = _run_cli(base_dir)
+            assert c_ok == 0 and r_ok["verdict"] == "passed", (shard_tag, second_reason, r_ok)
+
+            full_rows1 = [{**b, "fetched_at": rf1_ts} for b in bars(sym, day)]
+            full_rows1[-1]["close"] = 105.0
+            neg_one = tmp_path / f"r13_neg_1bar_{shard_tag}_{second_reason}"
+            shutil.copytree(base_dir, neg_one)
+            _replace_prior_refetch(neg_one, first_ref_rel, full_rows1[:1], rf1_ts)
+            c_1, r_1 = _run_cli(neg_one)
+            assert c_1 == 1 and r_1["verdict"] == "unproven", (shard_tag, second_reason, r_1)
+            assert r_1["checks"]["sessions"]["session_count"] == 19
+            assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                       for b in r_1["checks"]["sessions"]["rejected_symbol_days"]), r_1["checks"]["sessions"]
+
+            # Negative 2 (11 consecutive missing -> gap_too_long) & Negative 3 (14 scattered missing -> coverage_below_minimum).
+            if (with_orig_shard, second_reason) in ((True, "no_official_row"), (False, "official_row_conflict")):
+                for n_tag, drop_idx in (("gap11", range(125, 136)), ("cov14", range(15, 211, 15))):
+                    neg_b = tmp_path / f"r13_neg_{n_tag}_{shard_tag}_{second_reason}"
+                    shutil.copytree(base_dir, neg_b)
+                    _replace_prior_refetch(neg_b, first_ref_rel, _drop_bars_keep_ohlcv(full_rows1, drop_idx), rf1_ts)
+                    c_b, r_b = _run_cli(neg_b)
+                    assert c_b == 1 and r_b["verdict"] == "unproven", (n_tag, shard_tag, second_reason, r_b)
+                    assert r_b["checks"]["sessions"]["session_count"] == 19
+                    assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                               for b in r_b["checks"]["sessions"]["rejected_symbol_days"]), r_b["checks"]["sessions"]
+
+    # 3. Formal CLI Matrix B: reconciliation_fail with detail.source_refs.minute.readmitted_rows_sha256.
+    for with_orig_shard in (True, False):
+        shard_tag = "with_shard" if with_orig_shard else "shardless"
+        for b_tag, drop_idx in (("gap10", range(125, 135)), ("cov13", range(15, 196, 15))):
+            pos_f = tmp_path / f"r13_fail_pos_{b_tag}_{shard_tag}"
+            _build_chain(pos_f, with_orig_shard=with_orig_shard, second_reason="fail", drop_indices=drop_idx)
+            cf_ok, rf_ok = _run_cli(pos_f)
+            assert cf_ok == 0 and rf_ok["verdict"] == "passed", (b_tag, shard_tag, rf_ok)
+            assert rf_ok["checks"]["sessions"]["session_count"] == 20
+            assert rf_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+        base_f = tmp_path / f"r13_fail_base_{shard_tag}"
+        first_fail_rel = _build_chain(base_f, with_orig_shard=with_orig_shard, second_reason="fail")
+        full_rows1 = [{**b, "fetched_at": rf1_ts} for b in bars(sym, day)]
+        full_rows1[-1]["close"] = 105.0
+        for n_tag, bad_rows in (
+            ("1bar", full_rows1[:1]),
+            ("gap11", _drop_bars_keep_ohlcv(full_rows1, range(125, 136))),
+            ("cov14", _drop_bars_keep_ohlcv(full_rows1, range(15, 211, 15))),
+        ):
+            neg_f = tmp_path / f"r13_fail_neg_{n_tag}_{shard_tag}"
+            shutil.copytree(base_f, neg_f)
+            bad_env = _replace_prior_refetch(neg_f, first_fail_rel, bad_rows, rf1_ts)
+            bad_norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+                bad_env["raw_rows"], symbol=sym, session_date=day, fetched_at=rf1_ts,
+            )
+            bad_ordered = sorted([r.metadata["normalized_row"] for r in bad_norm.records], key=lambda r: r["bar_start"])
+            bad_sha = _sha256(_gz_bytes(_canonical(r) for r in bad_ordered))
+            bad_agg = aggregate_minutes(bad_ordered, CFG)
+            qrec = json.loads((neg_f / qrec_rel).read_text(encoding="utf-8"))
+            qrec["detail"]["source_refs"]["minute"] = {"readmitted_rows_sha256": bad_sha, "row_count": len(bad_ordered)}
+            qrec["detail"]["observed"] = {
+                k: json.loads(_canonical(_fmt(bad_agg.get(k))))
+                for k in (*probe.PRICE_FIELDS, "volume", "raw_volume", "bar_count", "coverage", "longest_missing_run")
+            }
+            off2 = _off_with_close(108.0, "r13-fail-off2")
+            exp_viols = json.loads(_canonical(evaluate_aggregate(bad_agg, off2, CFG, {"status": "ok", "volume": off2.volume, "basis": "official_total"})))
+            qrec["detail"]["violations"] = exp_viols
+            qrec["detail"]["reason"] = ",".join(sorted({v["reason"] for v in exp_viols}))
+            write(neg_f / qrec_rel, qrec)
+            cf_bad, rf_bad = _run_cli(neg_f)
+            assert cf_bad == 1 and rf_bad["verdict"] == "unproven", (n_tag, shard_tag, rf_bad)
+            assert rf_bad["checks"]["sessions"]["session_count"] == 19
+            assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                       for b in rf_bad["checks"]["sessions"]["rejected_symbol_days"]), rf_bad["checks"]["sessions"]
