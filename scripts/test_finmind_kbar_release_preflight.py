@@ -309,7 +309,9 @@ def _strict_json_loads(raw: str) -> dict:
     def _reject(token: str) -> None:
         raise ValueError(f"non-finite JSON constant {token}")
 
-    return json.loads(raw, parse_constant=_reject)
+    data = json.loads(raw, parse_constant=_reject)
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return data
 
 
 def _run_refresh_entrypoint(
@@ -2578,3 +2580,313 @@ def test_multibyte_error_json_payload_stays_within_outcome_byte_budget(
         assert len(json.dumps(outcome["log"])) - 2 <= 4096
         assert len(json.dumps(outcome["detail"])) - 2 <= 512
         assert len(json.dumps(outcome["reason"])) - 2 <= (512 if target_mode == "preflight" else 240)
+
+
+def test_preflight_error_with_lone_surrogate_detail_preserves_diagnostics(tmp_path: Path) -> None:
+    preflight_body = (
+        'print(\'{"connector_id": "tw-finmind-kbar-1m", "dataset": "tw_price_1m", '
+        '"status": "error", "reason": "provider_402_quota_stop", '
+        '"detail": "HTTP 402: upstream \\\\ud800 Bearer finmind-secret-token-9999"}\')\n'
+    )
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body)
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for sub_dir, outcome in ((nb_dir, out_nb), (blk_dir, out_blk)):
+        assert outcome is not None
+        raw_bytes = (sub_dir / "outcome.json").read_bytes()
+        assert b"finmind-secret-token-9999" not in raw_bytes
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_preflight_invalid_output"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert outcome["requests_made"] == 0
+        assert "no_output" not in outcome["reason"]
+        assert "invalid UTF-8" in outcome["reason"]
+        assert "provider_402_quota_stop" in outcome["detail"]
+        assert "HTTP 402: upstream" in outcome["detail"]
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        assert "invalid UTF-8" in outcome["log"]
+        assert "provider_402_quota_stop" in outcome["log"]
+        assert "HTTP 402: upstream" in outcome["log"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+def test_run_failed_with_lone_surrogate_detail_preserves_diagnostics_and_restores_steady(tmp_path: Path) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = (
+        'print(\'{"connector_id": "tw-finmind-kbar-1m", "dataset": "tw_price_1m", '
+        '"status": "failed", "reason": "provider_402_quota_stop", '
+        '"detail": "HTTP 402: upstream \\\\ud800 stub-controller-token-xyz"}\')\n'
+    )
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for sub_dir, outcome in ((nb_dir, out_nb), (blk_dir, out_blk)):
+        assert outcome is not None
+        raw_bytes = (sub_dir / "outcome.json").read_bytes()
+        assert b"stub-controller-token-xyz" not in raw_bytes
+        assert b"finmind-secret-token-9999" not in raw_bytes
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_invalid_receipt"
+        assert "requests_made" not in outcome
+        assert "invalid UTF-8" in outcome["detail"]
+        assert "provider_402_quota_stop" in outcome["detail"]
+        assert "HTTP 402: upstream" in outcome["detail"]
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        assert "invalid UTF-8" in outcome["log"]
+        assert "provider_402_quota_stop" in outcome["log"]
+        assert "HTTP 402: upstream" in outcome["log"]
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+def test_run_completed_with_lone_surrogate_reason_fails_closed_instead_of_completed(tmp_path: Path) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = (
+        'print(\'{"connector_id": "tw-finmind-kbar-1m", "dataset": "tw_price_1m", '
+        '"status": "completed", "session_date": "2026-12-09", '
+        '"symbols": 1, "enqueued": 1, "ran": 1, "reason": "\\\\ud800"}\')\n'
+    )
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_invalid_receipt"
+        assert "requests_made" not in outcome
+        assert "invalid UTF-8" in outcome["detail"]
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        assert "invalid UTF-8" in outcome["log"]
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("target_mode", "raw_json", "exit_code"),
+    [
+        (
+            "preflight",
+            '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","status":"skipped","reason":"\\ud800"}',
+            0,
+        ),
+        (
+            "preflight",
+            '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","status":"proceed","session_date":"2026-12-09","\\ud800":"x"}',
+            0,
+        ),
+        (
+            "run",
+            '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","status":"completed","session_date":"2026-12-09","symbols":1,"enqueued":1,"ran":1,"reason":"ok","meta":["\\udfff"]}',
+            0,
+        ),
+        (
+            "run",
+            '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","status":"completed","session_date":"2026-12-09","symbols":1,"enqueued":1,"ran":1,"reason":"\\udc00\\ud800"}',
+            0,
+        ),
+        (
+            "run",
+            '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","status":"failed","reason":"provider_402_\\ud800","requests_made":3}',
+            2,
+        ),
+    ],
+)
+def test_other_lone_and_reversed_surrogates_fail_closed(
+    tmp_path: Path,
+    target_mode: str,
+    raw_json: str,
+    exit_code: int,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    script_body = f"import sys\nprint({raw_json!r})\nsys.exit({exit_code})\n"
+    if target_mode == "preflight":
+        preflight_body, run_body = script_body, None
+    else:
+        preflight_body, run_body = preflight_ok, script_body
+
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert "requests_made" not in outcome or (target_mode == "preflight" and outcome["requests_made"] == 0)
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        if exit_code == 0:
+            assert "invalid UTF-8" in outcome["detail"]
+            assert "invalid UTF-8" in outcome["log"]
+        else:
+            assert outcome["reason"] == f"kbar_1m_run_failed_rc_{exit_code}"
+    if target_mode == "preflight":
+        assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+    else:
+        up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+        assert len(up_events) == 4
+        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+def test_valid_paired_emoji_surrogate_escapes_are_preserved(tmp_path: Path) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+
+    # 1. Preflight status=error with valid paired emoji surrogate escape
+    pre_dir = tmp_path / "pre-err"
+    pre_dir.mkdir()
+    pre_managed = _prepare_managed_dir(
+        pre_dir,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=(
+            'print(\'{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m",'
+            '"status":"error","reason":"provider_402_quota_stop","detail":"HTTP 402: upstream \\\\ud83d\\\\ude80"}\')\n'
+        ),
+    )
+    pre_bin, pre_events = _install_docker_stub(pre_dir)
+    pre_nb, pre_blk = pre_dir / "nb", pre_dir / "blk"
+    pre_nb.mkdir()
+    pre_blk.mkdir()
+
+    # 2. Run status=failed with valid paired emoji surrogate escape
+    fail_dir = tmp_path / "run-fail"
+    fail_dir.mkdir()
+    fail_managed = _prepare_managed_dir(
+        fail_dir,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=preflight_ok,
+        run_body=(
+            'print(\'{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m",'
+            '"status":"failed","reason":"provider_402_quota_stop","detail":"HTTP 402: upstream \\\\ud83d\\\\ude80","requests_made":2}\')\n'
+        ),
+    )
+    fail_bin, fail_events = _install_docker_stub(fail_dir)
+    fail_nb, fail_blk = fail_dir / "nb", fail_dir / "blk"
+    fail_nb.mkdir()
+    fail_blk.mkdir()
+
+    # 3. Run status=completed with valid paired emoji surrogate escape
+    ok_dir = tmp_path / "run-ok"
+    ok_dir.mkdir()
+    ok_managed = _prepare_managed_dir(
+        ok_dir,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=preflight_ok,
+        run_body=(
+            'print(\'{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m",'
+            '"status":"completed","session_date":"2026-12-09","symbols":1,"enqueued":1,"ran":1,'
+            '"reason":"refreshed \\\\ud83d\\\\ude80"}\')\n'
+        ),
+    )
+    ok_bin, ok_events = _install_docker_stub(ok_dir)
+    ok_nb, ok_blk = ok_dir / "nb", ok_dir / "blk"
+    ok_nb.mkdir()
+    ok_blk.mkdir()
+
+    with _StubSourceIngestServer() as srv:
+        p_pre_nb, o_pre_nb = _run_refresh_entrypoint(pre_nb, pre_managed, srv.port, pre_bin, non_blocking=True)
+        p_pre_blk, o_pre_blk = _run_refresh_entrypoint(pre_blk, pre_managed, srv.port, pre_bin, non_blocking=False)
+        p_fail_nb, o_fail_nb = _run_refresh_entrypoint(fail_nb, fail_managed, srv.port, fail_bin, non_blocking=True)
+        p_fail_blk, o_fail_blk = _run_refresh_entrypoint(fail_blk, fail_managed, srv.port, fail_bin, non_blocking=False)
+        p_ok_nb, o_ok_nb = _run_refresh_entrypoint(ok_nb, ok_managed, srv.port, ok_bin, non_blocking=True)
+        p_ok_blk, o_ok_blk = _run_refresh_entrypoint(ok_blk, ok_managed, srv.port, ok_bin, non_blocking=False)
+
+    assert p_pre_nb.returncode == 0
+    assert p_pre_blk.returncode != 0
+    for outcome in (o_pre_nb, o_pre_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "HTTP 402: upstream 🚀"
+        assert outcome["detail"] == "HTTP 402: upstream 🚀"
+        assert "HTTP 402: upstream 🚀" in outcome["log"]
+        assert "provider_402_quota_stop" in outcome["log"]
+    assert [e for e in _events(pre_events) if e["event"] != "resolve_symbols"] == []
+
+    assert p_fail_nb.returncode == 0
+    assert p_fail_blk.returncode != 0
+    for outcome in (o_fail_nb, o_fail_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "provider_402_quota_stop"
+        assert outcome["detail"] == "HTTP 402: upstream 🚀"
+        assert outcome["requests_made"] == 2
+        assert "HTTP 402: upstream 🚀" in outcome["log"]
+    fail_up = [e for e in _events(fail_events) if e["event"] == "compose_up"]
+    assert len(fail_up) == 4
+    assert fail_up[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert fail_up[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+    assert p_ok_nb.returncode == 0
+    assert p_ok_blk.returncode == 0
+    for outcome in (o_ok_nb, o_ok_blk):
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["reason"] == "refreshed 🚀"
+        assert outcome["log"] == ""
+    ok_up = [e for e in _events(ok_events) if e["event"] == "compose_up"]
+    assert len(ok_up) == 4
+    assert ok_up[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert ok_up[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"

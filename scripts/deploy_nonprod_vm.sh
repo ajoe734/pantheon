@@ -4535,7 +4535,7 @@ def reject_non_finite(token):
 def redact(text):
     if not text:
         return ""
-    text = text.replace("\x00", "\\x00")
+    text = text.replace("\x00", "\\x00").encode("utf-8", errors="backslashreplace").decode("utf-8")
     for key in ("FINMIND_API_TOKEN", "SOURCE_INGEST_CONTROLLER_TOKEN"):
         secret = os.environ.get(key) or ""
         if secret:
@@ -4577,8 +4577,16 @@ def no_dups(pairs):
     return out
 
 
+def check_utf8(obj):
+    try:
+        json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"invalid UTF-8 ({e.reason})")
+    return obj
+
+
 def loads_strict(text):
-    return json.loads(text, parse_constant=reject_non_finite, object_pairs_hook=no_dups)
+    return check_utf8(json.loads(text, parse_constant=reject_non_finite, object_pairs_hook=no_dups))
 
 
 def is_int(val, min_val=0):
@@ -4606,31 +4614,15 @@ def sanitize_obj(obj, depth=0):
             for k in PRIORITY_KEYS:
                 if k in obj:
                     v = obj[k]
-                    if k in ("connector_id", "dataset", "status"):
-                        out[k] = v
-                    elif k == "reason" and isinstance(v, str):
-                        out[k] = clip(v, 240)
-                    elif k == "error_code" and isinstance(v, str):
-                        out[k] = clip(v, 120)
-                    else:
-                        out[k] = sanitize_obj(v, 1)
-            for k, v in obj.items():
-                if len(out) >= 32:
-                    break
-                if k in PRIORITY_SET:
-                    continue
-                sk = clip(str(k), 120)
-                if sk in PRIORITY_SET or sk in out:
-                    continue
-                out[sk] = sanitize_obj(v, 1)
-            return out
+                    out[k] = v if k in ("connector_id", "dataset", "status") else clip(v, 240) if k == "reason" and isinstance(v, str) else clip(v, 120) if k == "error_code" and isinstance(v, str) else sanitize_obj(v, 1)
         for k, v in obj.items():
             if len(out) >= 32:
                 break
-            sk = clip(str(k), 120)
-            if sk in out:
+            if depth == 0 and k in PRIORITY_SET:
                 continue
-            out[sk] = sanitize_obj(v, depth + 1)
+            sk = clip(str(k), 120)
+            if sk not in out and (depth > 0 or sk not in PRIORITY_SET):
+                out[sk] = sanitize_obj(v, depth + 1)
         return out
     return obj
 
@@ -4640,7 +4632,7 @@ def append_log(text):
     if not log_path or not cleaned:
         return
     try:
-        with open(log_path, "a", encoding="utf-8") as handle:
+        with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(cleaned + "\n")
     except OSError:
         pass
@@ -4669,40 +4661,41 @@ def diag_line(primary, secondary, fallback):
 
 
 def inspect_script(rel):
+    oserr = lambda e: f"{errno.errorcode.get(e.errno, type(e).__name__)}: {e.strerror or e}"
     target = os.path.join(managed_dir, rel)
     try:
         lst = os.lstat(target)
     except FileNotFoundError:
         parent = os.path.dirname(target)
         try:
-            plst = os.lstat(parent)
-            if stat.S_ISLNK(plst.st_mode):
+            if stat.S_ISLNK(os.lstat(parent).st_mode):
                 os.stat(parent)
         except FileNotFoundError:
             if os.path.islink(parent):
                 return ("unusable", f"{rel} (broken parent symlink)")
         except OSError as pexc:
-            return ("unusable", f"{rel} (parent {errno.errorcode.get(pexc.errno, type(pexc).__name__)}: {pexc.strerror or pexc})")
+            return ("unusable", f"{rel} (parent {oserr(pexc)})")
         return ("missing", rel)
     except OSError as exc:
-        return ("unusable", f"{rel} ({errno.errorcode.get(exc.errno, type(exc).__name__)}: {exc.strerror or exc})")
+        return ("unusable", f"{rel} ({oserr(exc)})")
     try:
         st = os.stat(target)
     except FileNotFoundError:
         return ("unusable", f"{rel} (broken symlink)") if stat.S_ISLNK(lst.st_mode) else ("missing", rel)
     except OSError as exc:
-        return ("unusable", f"{rel} ({errno.errorcode.get(exc.errno, type(exc).__name__)}: {exc.strerror or exc})")
+        return ("unusable", f"{rel} ({oserr(exc)})")
     if not stat.S_ISREG(st.st_mode):
         return ("unusable", f"{rel} (not a regular file)")
     try:
         with open(target, "rb"):
             pass
     except OSError as exc:
-        return ("unusable", f"{rel} (not readable: {errno.errorcode.get(exc.errno, type(exc).__name__)}: {exc.strerror or exc})")
+        return ("unusable", f"{rel} (not readable: {oserr(exc)})")
     return ("ok", "")
 
 
 def emit(payload):
+    check_utf8(payload)
     print(json.dumps(payload, sort_keys=True, allow_nan=False))
     raise SystemExit(0)
 
@@ -4864,7 +4857,7 @@ if not why and not is_preflight and st == "skipped":
 if not why:
     parsed = sanitize_obj(parsed)
     try:
-        encoded = json.dumps(parsed, sort_keys=True, allow_nan=False).encode("utf-8")
+        encoded = json.dumps(check_utf8(parsed), sort_keys=True, allow_nan=False).encode("utf-8")
     except ValueError as exc:
         why = f"invalid JSON ({exc})"
     else:
@@ -4918,7 +4911,7 @@ run_finmind_kbar_1m_session() {
     KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}" \
     _finmind_kbar_1m_guarded_exec run "${managed_dir}"
   )" || true
-  if [[ -z "${out}" ]] || ! printf '%s' "${out}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict)' >/dev/null 2>&1; then
+  if [[ -z "${out}" ]] || ! printf '%s' "${out}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict); json.dumps(d, ensure_ascii=False, allow_nan=False).encode("utf-8")' >/dev/null 2>&1; then
     KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
     return 0
   fi
@@ -6328,9 +6321,12 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     local kbar_status="" kbar_reason=""
     run_finmind_kbar_1m_session "${cid}" || true
     [[ -n "${KBAR_1M_JSON:-}" ]] || KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
-    kbar_status="$(printf '%s' "${KBAR_1M_JSON}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print((d.get("status") if isinstance(d, dict) else None) or "failed")' 2>/dev/null || echo failed)"
-    kbar_reason="$(printf '%s' "${KBAR_1M_JSON}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print((d.get("reason") if isinstance(d, dict) else None) or "")' 2>/dev/null || true)"
-    write_bounded_refresh_outcome "${kbar_status}" "${kbar_reason:-${kbar_status}}" "${KBAR_1M_JSON}"
+    if ! { IFS= read -r kbar_status && IFS= read -r kbar_reason; } < <(printf '%s' "${KBAR_1M_JSON}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict); json.dumps(d, ensure_ascii=False, allow_nan=False).encode("utf-8"); s=d.get("status"); r=d.get("reason"); assert isinstance(s,str) and s in ("completed","skipped","failed") and isinstance(r,str) and r.strip(); print(s); print(r.replace("\r"," ").replace("\n"," ").strip())' 2>/dev/null); then
+      kbar_status="failed"
+      kbar_reason="kbar_1m_run_invalid_receipt"
+      KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_invalid_receipt"}'
+    fi
+    write_bounded_refresh_outcome "${kbar_status}" "${kbar_reason}" "${KBAR_1M_JSON}"
     restore_bounded_source_refresh 0
     trap - EXIT INT TERM HUP PIPE
     rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
