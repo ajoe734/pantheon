@@ -24,6 +24,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -1021,6 +1022,39 @@ def reconcile_day(
 
 
 # ---------------------------------------------------------------- recovery paths
+# KBar and quarantine writers serialize aware ISO timestamps at microsecond
+# precision or coarser. fromisoformat alone normalizes offsets like +00:60
+# and truncates sub-microsecond values that could cross the decision boundary.
+_RECOVERY_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6}0*)?)?"
+    r"(?:Z|[+-]\d{2}:?[0-5]\d)"
+)
+
+
+def _recovery_timestamp(value: Any) -> datetime | None:
+    """Require an actual instant, without _parse_ts's daily publish or timezone defaults."""
+    if not isinstance(value, str) or not _RECOVERY_TIMESTAMP.fullmatch(value.strip()):
+        return None
+    try:
+        return datetime.fromisoformat(value.strip()).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _refetch_time(rows: Sequence[Mapping[str, Any]], quarantined_at: datetime | None,
+                  now: datetime) -> datetime | None:
+    """Return the latest fetch only if every minute was fetched in (quarantined_at, now]."""
+    if quarantined_at is None or now.utcoffset() is None:
+        return None
+    latest = None
+    for row in rows:
+        stamp = _recovery_timestamp(row.get("fetched_at"))
+        if stamp is None or not quarantined_at < stamp <= now:
+            return None
+        latest = stamp if latest is None else max(latest, stamp)
+    return latest
+
+
 def readmit_after_refetch(
     store: IntradayStore, official: OfficialDaily, symbol: str, session_date: str,
     rows: Sequence[Mapping[str, Any]], cfg: ReconcileConfig, *,
@@ -1039,18 +1073,15 @@ def readmit_after_refetch(
     if qrec.get("resolved_at"):
         raise ReconcileError(f"{sym} {day} quarantine already resolved")
     now = clock()
-    quarantined_at = _parse_ts(qrec.get("quarantined_at"))
-    fetched = _fetched_at(rows, {})
+    clean = [dict(row) for row in rows]
+    fetched = _refetch_time(clean, _recovery_timestamp(qrec.get("quarantined_at")), now)
     res = ReconciliationResult(sym, day, OUTCOME_NOT_APPLICABLE, tolerances=cfg.tolerances())
-    if fetched is None or (quarantined_at and fetched <= quarantined_at) or fetched > now:
+    if fetched is None:
         res.outcome, res.reason = OUTCOME_FAIL, "refetch_not_after_quarantine"
         return res
-    clean: list[dict[str, Any]] = []
-    for raw in rows:
-        r = dict(raw)
+    for r in clean:
         if str(r.get("symbol", "")).upper() != sym or r.get("session_date") != day:
             raise ReconcileError(f"row outside symbol-day {sym} {day}")
-        clean.append(r)
     off_rows = official.rows_for(sym, day)
     distinct = {r.ohlcv() for r in off_rows}
     if len(distinct) != 1:
