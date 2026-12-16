@@ -4,7 +4,7 @@
   "problem_class": "RC2 case-file query attribution",
   "owner": "Codex",
   "reviewer": "Claude2",
-  "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+  "base_commit": "11e40b0922565f545438180e84e9aa2fcfe2d454",
   "comparison_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
   "baseline_check": "The comparison commit is an ancestor of the base. No changes between them in services/search/evaluation or services/search/tests/test_retrieval*.",
   "hosted_evidence": false,
@@ -22,6 +22,15 @@
     "runtime": "On demand. Existing limits of 5000 log rows and 2000 owner reads per invocation remain. No scheduled job or new persistent storage. No hosted writes or model changes."
   },
   "verification": [
+    {
+      "source_commit": "8de383f01e4dbbbfbc27734e7de51d3ddc4c857b",
+      "command": "timeout 60 \"$PY\" -m pytest -q -rs --tb=short -p no:cacheprovider scripts/test_migrate_ingest_receipts.py services/search/tests/test_retrieval_label_provenance.py",
+      "coverage": "Synced dev after #9027 merged at 11e40b0922. Its only changes were the migration test and its own evidence. All 17 migration and 25 provenance tests passed together. git diff --exit-code d3588b90a8 HEAD -- services/search confirmed the same Search sources and tests as the 171-test run. Test inventory and wall-clock guards passed again.",
+      "passed": 42,
+      "skipped": 0,
+      "exit": 0,
+      "seconds": 7.76
+    },
     {
       "source_commit": "d3588b90a85e17bceb9e1d420a9b368dce831442",
       "command": "timeout 520 \"$PY\" -m pytest -q -rs -p no:cacheprovider --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
@@ -96,7 +105,7 @@
       "run": "https://github.com/ajoe734/pantheon/actions/runs/49917832541/job/153850003736",
       "head": "93d83788600b93461fce2f1b65c7c8c8711b23a0",
       "finding": "Shard 0 passed 499 files and failed only scripts/test_migrate_ingest_receipts.py:196. Service suites aggregated that failure. Search passed 547 tests and 4 subtests with 83 skips. The unchanged migration file reproduced locally with 15 passed and 1 failed.",
-      "follow_up": "DEV-FIX-449ECB9ED73EB315 owns the fixture in PR #9027. With its test file from 9972f6dc39 and this branch's migration and scheduler code, 17 passed and 0 skipped. The first isolated run lacked Git history for the previous-reader test. Setting GIT_DIR and GIT_WORK_TREE to the task checkout provided that history. No ingestion or CI changes belong to the Search diff."
+      "follow_up": "DEV-FIX-449ECB9ED73EB315 merged in PR #9027. With its test file from 9972f6dc39 and this branch's migration and scheduler code, 17 passed and 0 skipped. The first isolated run lacked Git history for the previous-reader test. Setting GIT_DIR and GIT_WORK_TREE to the task checkout provided that history. Shard 0 job 153878520617 passed all 500 files for #9027. PR #9022 requires its own CI on the refreshed head."
     },
     {
       "class": "RC1 WP1.4 required checks, retention window on the required path",
