@@ -4528,11 +4528,11 @@ if is_preflight:
     base["requests_made"] = 0
 
 
-def reject_non_finite(token: str) -> None:
+def reject_non_finite(token):
     raise ValueError(f"non-finite JSON constant {token}")
 
 
-def redact(text: str) -> str:
+def redact(text):
     if not text:
         return ""
     text = text.replace("\x00", "\\x00")
@@ -4544,18 +4544,31 @@ def redact(text: str) -> str:
     return re.sub(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)?", "[REDACTED_JWT]", text)
 
 
-def clip(text: str, limit: int) -> str:
-    cleaned = redact(text)
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[:max(0, limit - 15)] + f"...[len={len(cleaned)}]"
+def jlen(s):
+    return len(json.dumps(s)) - 2
 
 
-def preview(val: object, limit: int = 80) -> str:
+def clip(text, limit):
+    s = redact(text)
+    if len(s) <= limit and jlen(s) <= limit:
+        return s
+    suf = f"...[len={len(s)}]"
+    cap = max(0, limit - len(suf))
+    lo, hi = 0, min(len(s), cap)
+    while lo < hi:
+        m = (lo + hi + 1) // 2
+        if jlen(s[:m]) <= cap:
+            lo = m
+        else:
+            hi = m - 1
+    return s[:lo] + suf
+
+
+def preview(val, limit=80):
     return clip(repr(clip(val, limit)), limit + 20) if isinstance(val, str) else clip(repr(val), limit + 20)
 
 
-def no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def no_dups(pairs):
     out = {}
     for k, v in pairs:
         if k in out:
@@ -4564,11 +4577,11 @@ def no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
-def loads_strict(text: str) -> object:
+def loads_strict(text):
     return json.loads(text, parse_constant=reject_non_finite, object_pairs_hook=no_dups)
 
 
-def is_int(val: object, min_val: int = 0) -> bool:
+def is_int(val, min_val=0):
     return isinstance(val, int) and not isinstance(val, bool) and val >= min_val
 
 
@@ -4580,7 +4593,7 @@ PRIORITY_KEYS = (
 PRIORITY_SET = frozenset(PRIORITY_KEYS)
 
 
-def sanitize_obj(obj: object, depth: int = 0) -> object:
+def sanitize_obj(obj, depth=0):
     if depth >= 4:
         return clip(repr(obj), 240)
     if isinstance(obj, str):
@@ -4622,8 +4635,8 @@ def sanitize_obj(obj: object, depth: int = 0) -> object:
     return obj
 
 
-def append_log(text: str) -> None:
-    cleaned = clip(text, 4096).strip()
+def append_log(text):
+    cleaned = clip(text.strip(), 4095).strip()
     if not log_path or not cleaned:
         return
     try:
@@ -4633,12 +4646,12 @@ def append_log(text: str) -> None:
         pass
 
 
-def log_failure(chunks: list[str], fallback: str) -> None:
-    useful = [clip(c, 2048) for c in chunks if c and c.strip("\ufffd\r\n\t ")]
-    append_log("\n".join(useful) if useful else clip(fallback, 2048))
+def log_failure(chunks, fallback):
+    useful = [clip(c, 2040) for c in chunks if c and c.strip("\ufffd\r\n\t ")]
+    append_log("\n".join(useful) if useful else clip(fallback, 2040))
 
 
-def decode_stream(data: bytes, name: str) -> tuple[str, str]:
+def decode_stream(data, name):
     if not data:
         return ("", "")
     try:
@@ -4647,7 +4660,7 @@ def decode_stream(data: bytes, name: str) -> tuple[str, str]:
         return (data.decode("utf-8", errors="replace"), f"{name} is not valid UTF-8 ({exc.reason} at byte {exc.start})")
 
 
-def diag_line(primary: str, secondary: str, fallback: str) -> str:
+def diag_line(primary, secondary, fallback):
     for chunk in (primary, secondary):
         lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip("\ufffd\r\n\t ")]
         if lines:
@@ -4655,7 +4668,7 @@ def diag_line(primary: str, secondary: str, fallback: str) -> str:
     return clip(fallback, 240)
 
 
-def inspect_script(rel: str) -> tuple[str, str]:
+def inspect_script(rel):
     target = os.path.join(managed_dir, rel)
     try:
         lst = os.lstat(target)
@@ -4689,7 +4702,7 @@ def inspect_script(rel: str) -> tuple[str, str]:
     return ("ok", "")
 
 
-def emit(payload: dict) -> None:
+def emit(payload):
     print(json.dumps(payload, sort_keys=True, allow_nan=False))
     raise SystemExit(0)
 

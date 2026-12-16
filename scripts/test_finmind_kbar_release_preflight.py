@@ -21,6 +21,8 @@ REAL_RUN = ROOT / "scripts" / "finmind_kbar_1m_run.py"
 CONNECTOR_ID = "tw-finmind-kbar-1m"
 DATASET = "tw_price_1m"
 ALLOWED_HOSTS = "api.finmindtrade.com"
+TEST_REFRESH_RUN_ID = "90100001"
+TEST_REFRESH_NOW = "2026-12-09T08:00:00Z"
 
 
 class _StubSourceIngestServer:
@@ -265,6 +267,18 @@ sys.exit(0)
     docker_bin = bin_dir / "docker"
     docker_bin.write_text(docker_py, encoding="utf-8")
     docker_bin.chmod(0o755)
+    for remote_cmd in ("ssh", "gcloud"):
+        stub = bin_dir / remote_cmd
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(events_file)!r}).open('a', encoding='utf-8') as fh:\n"
+            f"    fh.write(json.dumps({{'event': 'unexpected_remote_cmd', 'cmd': {remote_cmd!r}, 'args': sys.argv[1:]}}) + '\\n')\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
     return bin_dir, events_file
 
 
@@ -316,16 +330,35 @@ def _run_refresh_entrypoint(
     out_file.unlink(missing_ok=True)
     state_root = tmp_path / "bounded-runtime-state"
     state_root.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{env['PATH']}"
-    env["PANTHEON_REMOTE_DIR"] = str(managed_dir)
-    env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
-    env["FINMIND_API_TOKEN"] = "finmind-secret-token-9999"
-    env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
-    env["BOUNDED_RUNTIME_STATE_ROOT"] = str(state_root)
-    if bounded_runtime_run:
-        env.setdefault("PANTHEON_REFRESH_RUN_ID", "48529129855")
-        env.setdefault("PANTHEON_REFRESH_NOW", "2026-12-09T08:00:00Z")
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    steady_tmp = tmp_path / "steady-tmp"
+    steady_tmp.mkdir(parents=True, exist_ok=True)
+    run_tmp = tmp_path / "tmp"
+    run_tmp.mkdir(parents=True, exist_ok=True)
+    env = {
+        k: os.environ[k]
+        for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ")
+        if k in os.environ
+    }
+    env.update({
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+        "DEV_DEPLOY_SSH_HOST": "",
+        "PANTHEON_REMOTE_DIR": str(managed_dir),
+        "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{port}",
+        "FINMIND_API_TOKEN": "finmind-secret-token-9999",
+        "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "30",
+        "BOUNDED_RUNTIME_STATE_ROOT": str(state_root),
+        "STEADY_CHECK_PROC_ROOT": str(proc_root),
+        "STEADY_CHECK_TMP_DIR": str(steady_tmp),
+        "TMPDIR": str(run_tmp),
+        "PANTHEON_BOUNDED_REFRESH_RESTORE_LOG": str(tmp_path / "restore.log"),
+        "PANTHEON_REFRESH_RUN_ID": TEST_REFRESH_RUN_ID,
+        "PANTHEON_REFRESH_NOW": TEST_REFRESH_NOW,
+        "PANTHEON_REFRESH_PREFLIGHT_NOW": TEST_REFRESH_NOW,
+    })
     if extra_env:
         env.update(extra_env)
 
@@ -2156,8 +2189,8 @@ def test_run_conflicting_or_invalid_exit_code_fails_closed_and_restores_steady(
         assert len(up_events) == 2
         assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
         assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
-        assert (nb_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
-        assert (blk_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
+        assert (nb_state / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
+        assert (blk_state / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
     else:
         assert len(up_events) == 4
         assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
@@ -2223,8 +2256,8 @@ def test_preflight_absent_or_zero_exit_code_with_real_run_completes(
     up_events = [e for e in events if e["event"] == "compose_up"]
     if bounded_runtime_run:
         assert len(up_events) == 2
-        assert (nb_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
-        assert (blk_state / "pantheon-bounded-runtime-48529129855" / "state.env").is_file()
+        assert (nb_state / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
+        assert (blk_state / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
     else:
         assert len(up_events) == 4
         assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
@@ -2328,3 +2361,220 @@ def test_write_bounded_refresh_outcome_streams_base_json_without_mktemp() -> Non
     assert "mktemp" not in writer
     assert "3< <(printf '%s' \"${base_json}\")" in writer
     assert "os.fdopen(3," in writer
+
+
+@pytest.mark.parametrize("outer_ssh_host", ["offline.invalid", "35.194.154.62"])
+@pytest.mark.parametrize("bounded_runtime_run", [False, True])
+def test_entrypoint_stays_offline_despite_outer_ssh_proc_run_id_and_clock_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outer_ssh_host: str,
+    bounded_runtime_run: bool,
+) -> None:
+    outer_proc = tmp_path / "outer-proc"
+    (outer_proc / "99991").mkdir(parents=True)
+    (outer_proc / "99991" / "environ").write_bytes(
+        f"PANTHEON_REFRESH_RUN_ID={TEST_REFRESH_RUN_ID}\x00PANTHEON_DEPLOY_COMPONENT=refresh-only\x00".encode("utf-8")
+    )
+    (outer_proc / "99992").mkdir(parents=True)
+    (outer_proc / "99992" / "environ").write_bytes(
+        b"PANTHEON_REFRESH_RUN_ID=777777\x00PANTHEON_DEPLOY_COMPONENT=refresh-only\x00"
+    )
+    for k, v in {
+        "DEV_DEPLOY_SSH_HOST": outer_ssh_host,
+        "DEV_DEPLOY_SSH_USER": "outer-user",
+        "DEPLOY_ENV": "dev",
+        "TARGET_ENV": "dev",
+        "GITHUB_RUN_ID": "777777",
+        "PANTHEON_REFRESH_RUN_ID": "777777",
+        "PANTHEON_REFRESH_NOW": "2026-12-09T01:00:00Z",
+        "PANTHEON_REFRESH_PREFLIGHT_NOW": "2026-12-09T01:00:00Z",
+        "STEADY_CHECK_PROC_ROOT": str(outer_proc),
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    missing_dir = tmp_path / "case-missing"
+    missing_dir.mkdir()
+    managed_missing = _prepare_managed_dir(missing_dir, include_preflight=False, include_run=False)
+    bin_missing, events_missing = _install_docker_stub(missing_dir)
+
+    complete_dir = tmp_path / "case-complete"
+    complete_dir.mkdir()
+    managed_complete = _prepare_managed_dir(complete_dir, include_preflight=True, include_run=True)
+    bin_complete, events_complete = _install_docker_stub(complete_dir)
+
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_m, out_m = _run_refresh_entrypoint(
+            missing_dir,
+            managed_missing,
+            srv.port,
+            bin_missing,
+            non_blocking=True,
+            bounded_runtime_run=bounded_runtime_run,
+        )
+        proc_c, out_c = _run_refresh_entrypoint(
+            complete_dir,
+            managed_complete,
+            srv.port,
+            bin_complete,
+            non_blocking=True,
+            bounded_runtime_run=bounded_runtime_run,
+        )
+
+    assert proc_m.returncode == 0, proc_m.stderr
+    assert out_m is not None
+    assert out_m["status"] == "skipped"
+    assert out_m["reason"] == "managed_release_missing_kbar_scripts"
+    assert "previous_profile_process" not in out_m
+    assert [e for e in _events(events_missing) if e["event"] == "unexpected_remote_cmd"] == []
+
+    assert proc_c.returncode == 0, proc_c.stderr
+    assert out_c is not None
+    assert out_c["status"] == "completed"
+    assert out_c["reason"] == "refreshed"
+    assert "previous_profile_process" not in out_c
+    assert [e for e in _events(events_complete) if e["event"] == "unexpected_remote_cmd"] == []
+    if bounded_runtime_run:
+        assert (complete_dir / "bounded-runtime-state" / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
+        assert not (complete_dir / "bounded-runtime-state" / "pantheon-bounded-runtime-777777").exists()
+
+
+def test_multibyte_cjk_preflight_failure_respects_utf8_and_json_byte_bounds(tmp_path: Path) -> None:
+    preflight_body = (
+        "import sys\n"
+        "sys.stderr.write('中' * 2200 + ' finmind-secret-token-9999\\n')\n"
+        "sys.stdout.write('文' * 2200 + '\\n')\n"
+        "raise SystemExit(2)\n"
+    )
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for sub_dir, outcome in ((nb_dir, out_nb), (blk_dir, out_blk)):
+        assert outcome is not None
+        raw_bytes = (sub_dir / "outcome.json").read_bytes()
+        assert len(raw_bytes) <= 21504
+        assert b"finmind-secret-token-9999" not in raw_bytes
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_preflight_execution_failed"
+        assert "KBar preflight execution failed (rc=2):" in outcome["reason"]
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        assert len(json.dumps(outcome["log"])) - 2 <= 4096
+        assert len(json.dumps(outcome["detail"])) - 2 <= 512
+        assert len(json.dumps(outcome["reason"])) - 2 <= 512
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+def test_multibyte_emoji_and_control_run_failure_respects_utf8_and_json_byte_bounds(tmp_path: Path) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = (
+        "import sys\n"
+        "sys.stderr.write('🚀' * 2200 + ' stub-controller-token-xyz\\n')\n"
+        "sys.stdout.write('日' * 1500 + '\\x01' * 1500 + '\\n')\n"
+        "raise SystemExit(2)\n"
+    )
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for sub_dir, outcome in ((nb_dir, out_nb), (blk_dir, out_blk)):
+        assert outcome is not None
+        raw_bytes = (sub_dir / "outcome.json").read_bytes()
+        assert len(raw_bytes) <= 21504
+        assert b"finmind-secret-token-9999" not in raw_bytes
+        assert b"stub-controller-token-xyz" not in raw_bytes
+        assert outcome["status"] == "failed"
+        assert "requests_made" not in outcome
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        assert len(json.dumps(outcome["log"])) - 2 <= 4096
+        assert len(json.dumps(outcome["detail"])) - 2 <= 512
+        assert len(json.dumps(outcome["reason"])) - 2 <= 240
+    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+@pytest.mark.parametrize("target_mode", ["preflight", "run"])
+def test_multibyte_error_json_payload_stays_within_outcome_byte_budget(
+    tmp_path: Path,
+    target_mode: str,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    if target_mode == "preflight":
+        payload = {
+            "connector_id": CONNECTOR_ID,
+            "dataset": DATASET,
+            "status": "error",
+            "error_code": "kbar_preflight_err",
+            "reason": "因" * 1000,
+            "detail": "錯" * 3000,
+            "extra_emoji": "🚀" * 3000,
+        }
+        preflight_body = f"import json\nprint(json.dumps({payload!r}))\n"
+        run_body = None
+    else:
+        payload = {
+            "connector_id": CONNECTOR_ID,
+            "dataset": DATASET,
+            "status": "failed",
+            "reason": "因" * 1000,
+            "detail": "錯" * 3000,
+            "extra_emoji": "🚀" * 3000,
+        }
+        preflight_body = preflight_ok
+        run_body = f"import json\nprint(json.dumps({payload!r}))\n"
+
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=run_body
+    )
+    bin_dir, _ = _install_docker_stub(tmp_path)
+    nb_dir = tmp_path / "nb"
+    blk_dir = tmp_path / "blk"
+    nb_dir.mkdir()
+    blk_dir.mkdir()
+    with _StubSourceIngestServer() as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(nb_dir, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(blk_dir, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode != 0
+    for sub_dir, outcome in ((nb_dir, out_nb), (blk_dir, out_blk)):
+        assert outcome is not None
+        raw_bytes = (sub_dir / "outcome.json").read_bytes()
+        assert len(raw_bytes) <= 21504
+        assert outcome["status"] == "failed"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
+        assert len(json.dumps(outcome["log"])) - 2 <= 4096
+        assert len(json.dumps(outcome["detail"])) - 2 <= 512
+        assert len(json.dumps(outcome["reason"])) - 2 <= (512 if target_mode == "preflight" else 240)
