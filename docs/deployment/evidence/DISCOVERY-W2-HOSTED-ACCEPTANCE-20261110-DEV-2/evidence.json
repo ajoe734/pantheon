@@ -6,10 +6,10 @@
   "evidence_kind": "local_synthetic_regression",
   "hosted_evidence": false,
   "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "tested_source_commit": "e371fcab275cb8f9f43146aeecba40fc9d1ba329",
+  "tested_source_commit": "c452364dc34c699f9ed44798240f92f0257089d0",
   "tested_git_blobs": {
-    "acceptance/discovery_source_citations.py": "954d6175145d3371b938b5352a2266fcd3133c42",
-    "acceptance/test_discovery_source_citations.py": "e4008032860beb834bffc99474c2afa2edd883b2"
+    "acceptance/discovery_source_citations.py": "b01b7a78f9c5768712835d80701d499de107828e",
+    "acceptance/test_discovery_source_citations.py": "03b47ea16287230655178e044cb7cfb68b905d75"
   },
   "reproduction_before": [
     "Set the only hypothesis_card in acceptance.test_discovery_pipeline_day.good_board() to source_family news. stage_hypothesis_cards(board, NOW) passed with verified_last_24h=1. The daily stage has no W2 origin coverage requirement.",
@@ -26,12 +26,12 @@
     "validation": [
       {
         "command": "timeout 45 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py",
-        "passed": 47,
+        "passed": 48,
         "exit": 0
       },
       {
         "command": "timeout 150 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py acceptance/test_discovery_pipeline_day.py services/source_ingestion/tests/test_hypothesis_extraction.py -k 'discovery or collector_weekly_community_theme or citation' --maxfail=2",
-        "passed": 182,
+        "passed": 183,
         "deselected": 170,
         "warnings": 2,
         "exit": 0
@@ -43,16 +43,20 @@
       "community_theme": {"verified_cards": 1, "citations": 5, "original_offsets": 4, "reanchored": 1},
       "snapshot_bytes_unchanged": true
     },
-    "extra_smoke": "Built an offline snapshot pair using #8437 test_hypothesis_extraction._collector_theme_and_raw_records, one synthetic paper and synthetic cards quoting each final 20 characters. CLI exit 0, one verified card and one original-offset citation per origin."
+    "retention_regression": "test_pruned_history_fails_unless_outside_requested_window uses DistillationJobQueue.prune with its default retention. One older payload is pruned. The full scan fails with missing_version even with both origins verified. The inclusive seven-day window retains the boundary card and passes.",
+    "extra_smoke": "Prior offline run on e371fcab27 used #8437 test_hypothesis_extraction._collector_theme_and_raw_records, one synthetic paper and synthetic cards quoting each final 20 characters. CLI exit 0, one verified card and one original-offset citation per origin."
   },
   "hosted": {
     "status": "not_run",
     "owner_task": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
     "reentry": "The original task owns release and snapshot provenance and the real W2 paper/post citation criterion. Retain its existing acceptance/probes/discovery-pipeline results for cap and history depth separately.",
-    "inputs": "Use a matched pair of frozen standalone SQLite backups of the L2 extraction ledger and distillation job queue, with WAL checkpointed and no journal sidecars. Set TENANT_ID to the requested tenant and SINCE_EPOCH to the inclusive outbox enqueue cutoff in Unix seconds (0 for all retained rows).",
+    "inputs": "Use a matched pair of frozen standalone SQLite backups of the L2 extraction ledger and distillation job queue, with WAL checkpointed and no journal sidecars. Set TENANT_ID to the requested tenant and SINCE_EPOCH to the inclusive outbox enqueue cutoff in Unix seconds.",
+    "retention": "The queue can replace terminal payloads with a marker after seven days from processed_at by default. Ledger cards and outbox keys remain. For a recent sample, use an enqueue cutoff within the configured retention window before the snapshot. A cutoff of 0 scans all history and any pruned target in scope fails with missing_version. If the required interval extends further back, use matching snapshots that still contain the originals or report the gap. Do not shorten the required interval to obtain a pass.",
     "command": "python3 -m acceptance.discovery_source_citations --ledger \"$LEDGER_SNAPSHOT\" --queue \"$QUEUE_SNAPSHOT\" --tenant-id \"$TENANT_ID\" --since \"$SINCE_EPOCH\"",
     "interpretation": "Exit 0 requires both origins and no verification errors. Preserve aggregate JSON with the actual release identity, tenant, cutoff and snapshot references in the original task. This check alone cannot establish hosted acceptance."
   },
   "runtime_budget": "Manual read-only invocation. One sequential ledger scan with indexed queue lookups. One aggregate JSON report on stdout. No recurring jobs, persistent writes, new storage or daily growth.",
-  "residual_findings": []
+  "residual_findings": [
+    "Previous head f7c792f91f, https://github.com/ajoe734/pantheon/actions/runs/49897086600. Docker Hub returned toomanyrequests for PostgreSQL in Smoke acceptance and Service suites (postgres), and Redis in Test sweep shard 1. Service suites (misc) failed during signal_pg_dsn setup with docker run postgres:16-alpine exit 125, stderr unavailable. Check the new run independently. No CI or service changes in this task."
+  ]
 }
