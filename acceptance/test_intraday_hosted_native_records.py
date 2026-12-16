@@ -2052,3 +2052,242 @@ def test_repeated_same_reason_backfill_quarantine_readmit_and_write_time_bounds_
                    for b in rb["checks"]["sessions"]["rejected_symbol_days"]), (label, rb["checks"]["sessions"])
         if want_missing is not None:
             assert want_missing in rb["missing"], (label, rb["missing"])
+
+
+# ------------------------------------------------------------------ Review Round 7 CLI Regressions
+def _drop_base_sessions(root, days=("2026-10-13", "2026-10-14")):
+    """Drop non-chain, non-quarantine base days so 19 real sessions remain before adding a 20th."""
+    import shutil
+
+    for day in days:
+        for folder in ("normalized/tw_price_1m", "normalized/tw_price_1m_reconciled", "raw/tw_price_1m"):
+            p = root / "store" / folder / day
+            if p.exists():
+                shutil.rmtree(p)
+
+
+def test_round7_repeated_backfill_missing_first_raw_and_order_rejected_cli(root, tmp_path):
+    import shutil
+
+    _drop_base_sessions(root)
+    day, sym = "2026-11-12", "2603"
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    q1_ts = datetime.fromisoformat(f"{day}T08:15:00+00:00")
+    q2_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+
+    _quarantine_via_backfill_conflict(store, sym, day, fetched=f"{day}T08:00:00Z", q_ts=q1_ts)
+    _quarantine_via_backfill_conflict(store, sym, day, fetched=f"{day}T08:30:00Z", q_ts=q2_ts)
+
+    base_off = official(sym, day)
+    rev_off = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at,
+        {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-r7-revised")},
+    )
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([rev_off], [day]),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass", res
+
+    code_ok, rep_ok = _run_cli(root)
+    assert code_ok == 0 and rep_ok["verdict"] == "passed", rep_ok
+    assert rep_ok["checks"]["sessions"]["session_count"] == 20
+
+    raw_main_rel = f"raw/tw_price_1m/{day}/{sym}.raw.jsonl.gz"
+
+    # Negative 1a (exact Codex repro): drop incoming_raw_refs[0] from qrec + manifest AND unlink raw.jsonl.gz.
+    neg1a = tmp_path / "drop_first_ref_and_raw"
+    shutil.copytree(root, neg1a)
+    (neg1a / "store" / raw_main_rel).unlink()
+    for p in (
+        neg1a / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json",
+        neg1a / "store" / "normalized" / "tw_price_1m" / day / "manifest.json",
+    ):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["symbols"][sym] if "symbols" in data else data
+        target["incoming_raw_refs"] = target["incoming_raw_refs"][1:]
+        write(p, data)
+    c1a, r1a = _run_cli(neg1a)
+    assert c1a == 1 and r1a["verdict"] == "unproven", r1a
+    assert r1a["checks"]["sessions"]["session_count"] == 19
+    assert raw_main_rel in r1a["missing"]
+    assert any(b["date"] == day and b["reason"] == "missing_native_raw_source"
+               for b in r1a["checks"]["sessions"]["rejected_symbol_days"])
+
+    # Negative 1b: keep incoming_raw_refs[0] pointing to raw_main_rel, unlink raw_main_rel from disk.
+    neg1b = tmp_path / "unlink_first_raw_only"
+    shutil.copytree(root, neg1b)
+    (neg1b / "store" / raw_main_rel).unlink()
+    c1b, r1b = _run_cli(neg1b)
+    assert c1b == 1 and r1b["verdict"] == "unproven", r1b
+    assert r1b["checks"]["sessions"]["session_count"] == 19
+    assert raw_main_rel in r1b["missing"]
+    assert any(b["date"] == day and b["reason"] == "missing_native_raw_source"
+               for b in r1b["checks"]["sessions"]["rejected_symbol_days"])
+
+    # Negative 1c: swap incoming_raw_refs order [conflict, raw_main] -> readmit_quarantine_binding_mismatch.
+    neg1c = tmp_path / "swap_refs_order"
+    shutil.copytree(root, neg1c)
+    for p in (
+        neg1c / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json",
+        neg1c / "store" / "normalized" / "tw_price_1m" / day / "manifest.json",
+    ):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["symbols"][sym] if "symbols" in data else data
+        target["incoming_raw_refs"] = list(reversed(target["incoming_raw_refs"]))
+        write(p, data)
+    c1c, r1c = _run_cli(neg1c)
+    assert c1c == 1 and r1c["verdict"] == "unproven", r1c
+    assert r1c["checks"]["sessions"]["session_count"] == 19
+    assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+               for b in r1c["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_round7_unavailable_volume_basis_consistency_cli(root, tmp_path):
+    import shutil
+
+    _drop_base_sessions(root)
+    day, sym = "2026-11-13", "2603"
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    comp_avail = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+
+    # OHLCV matches official(sym, day) cleanly; quarantine is solely due to component_category_missing:block.
+    clean_rows = [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)]
+    init_env = raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=clean_rows)
+    store.clock = lambda: q_ts
+    store.put_symbol_day(sym, day, clean_rows, raw_envelope=init_env)
+
+    base_off = official(sym, day)
+    off_row = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at, base_off.ref, market="TWSE",
+    )
+    comps = [
+        VolumeComponent(
+            sym, day, "TWSE", cat, probe.Decimal("1"), "shares", comp_avail,
+            {"path": "c.jsonl", "line": idx + 1, "line_sha256": _sha256(f"{sym}-{day}-r7-{cat}")},
+        )
+        for idx, cat in enumerate(CFG.volume_component_categories)
+    ]
+    non_block = [c for c in comps if c.category != "block"]
+    assert len(non_block) == 3
+    q_res = reconcile_symbol_day(store, OfficialDaily([off_row], [day], non_block), sym, day, CFG, clock=lambda: q_ts)
+    assert q_res.outcome == "fail"
+    orig_q = json.loads(store.quarantine_path(sym, day).read_text(encoding="utf-8"))
+    assert orig_q["detail"]["source_refs"]["volume_basis"]["status"] == "unavailable"
+    assert orig_q["detail"]["source_refs"]["volume_basis"]["reason"] == "component_category_missing:block"
+
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([off_row], [day], comps),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass", res
+
+    code_ok, rep_ok = _run_cli(root)
+    assert code_ok == 0 and rep_ok["verdict"] == "passed", rep_ok
+    assert rep_ok["checks"]["sessions"]["session_count"] == 20
+
+    def _set_vb_reason(q, new_reason):
+        q["detail"]["source_refs"]["volume_basis"]["reason"] = new_reason
+        q["detail"]["violations"][0]["basis_reason"] = new_reason
+
+    def _clear_components(q):
+        q["detail"]["source_refs"]["volume_basis"]["components"] = []
+
+    def _add_block_component(q):
+        vb_comps = q["detail"]["source_refs"]["volume_basis"]["components"]
+        vb_comps.append({**vb_comps[0], "category": "block"})
+
+    def _drop_second_component(q):
+        vb_comps = q["detail"]["source_refs"]["volume_basis"]["components"]
+        vb_comps.pop()
+
+    def _fabricate_avail_unknown(q):
+        _set_vb_reason(q, "component_availability_unknown")
+
+    def _fabricate_exceed_total(q):
+        _add_block_component(q)
+        _set_vb_reason(q, "components_exceed_official_total")
+
+    negatives = [
+        ("empty_components", _clear_components),
+        ("all_four_categories_with_missing_reason", _add_block_component),
+        ("two_categories_missing_only_one_named", _drop_second_component),
+        ("fake_availability_unknown", _fabricate_avail_unknown),
+        ("fake_exceed_total", _fabricate_exceed_total),
+    ]
+    for label, mutate in negatives:
+        case_dir = tmp_path / label
+        shutil.copytree(root, case_dir)
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        mutate(qrec)
+        write(qpath, qrec)
+        cb, rb = _run_cli(case_dir)
+        assert cb == 1 and rb["verdict"] == "unproven", (label, rb)
+        assert rb["checks"]["sessions"]["session_count"] == 19, (label, rb["checks"]["sessions"])
+        assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+                   for b in rb["checks"]["sessions"]["rejected_symbol_days"]), (label, rb["checks"]["sessions"])
+
+
+def test_round7_release_binding_pcb_only_passes_cli(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root)
+    code, rep = _run_cli(root)
+    assert code == 0 and rep["verdict"] == "passed", rep
+
+
+@pytest.mark.parametrize("bad_val", ["   ", False, [], " bind-2 "])
+def test_round7_release_binding_invalid_binding_id_types_rejected_cli(root, tmp_path, bad_val):
+    import shutil
+
+    case_dir = tmp_path / "bad_binding"
+    shutil.copytree(root, case_dir)
+    make_pcb_only(case_dir)
+    rebind_native_lifecycle(case_dir)
+    chain_edit(case_dir, "settlement.json", lambda v: (
+        v.__setitem__("replacement_binding_id", bad_val),
+        v["release_binding"].__setitem__("binding_id", bad_val),
+    ))
+    code, rep = _run_cli(case_dir)
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["chain:c1"]["reason"] == "release_binding_conflict"
+
+
+@pytest.mark.parametrize("field,want_reason", [
+    ("runtime_id", "release_binding_other_runtime"),
+    ("capital_pool_id", "release_binding_other_capital_pool"),
+])
+@pytest.mark.parametrize("bad_val", ["   ", False, [], " padded-id "])
+def test_round7_release_binding_invalid_runtime_or_pool_types_rejected_cli(root, tmp_path, field, want_reason, bad_val):
+    import shutil
+
+    case_dir = tmp_path / f"bad_{field}"
+    shutil.copytree(root, case_dir)
+    make_pcb_only(case_dir)
+    rebind_native_lifecycle(case_dir)
+    chain_edit(case_dir, "decision.json", lambda v: v["metadata"].__setitem__(field, bad_val))
+    chain_edit(case_dir, "settlement.json", lambda v: v["release_binding"].__setitem__(field, bad_val))
+    code, rep = _run_cli(case_dir)
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["chain:c1"]["reason"] == want_reason

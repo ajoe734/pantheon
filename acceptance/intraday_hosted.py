@@ -750,6 +750,11 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         need(entry.get("row_count") in (0, None), "readmit_quarantine_binding_mismatch")
 
     raw_main_rel = f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz"
+    if orig_raw_hash is None:
+        if not any(isinstance(ref, dict) and ref.get("path") == raw_main_rel for ref in q_in_refs):
+            raise Unproven("missing_native_raw_source", raw_main_rel)
+        need(isinstance(q_in_refs[0], dict) and q_in_refs[0].get("path") == raw_main_rel,
+             "readmit_quarantine_binding_mismatch")
     verified_incoming_raws = {}
     for idx, ref in enumerate(q_in_refs):
         need(isinstance(ref, dict), "readmit_quarantine_binding_mismatch")
@@ -762,7 +767,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             "raw_source_identity",
         )
         need(rel not in verified_incoming_raws, "readmit_quarantine_binding_mismatch")
-        ref_upper = q_at if (rel == raw_main_rel or (idx == 0 and rel != qrec.get("incoming_raw_path"))) else write_at
+        ref_upper = q_at if (idx == 0 or rel == raw_main_rel) else write_at
         verified_incoming_raws[rel] = _verify_quarantine_raw(ref_path, rel, want_h, upper_bound=ref_upper)
         verified_raw = True
 
@@ -776,7 +781,11 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     incoming_count = qrec.get("incoming_row_count")
     need(isinstance(incoming_rows, list) and type(incoming_count) is int and incoming_count == len(incoming_rows),
          "readmit_quarantine_binding_mismatch")
-    incoming_upper = q_at if qrec.get("incoming_raw_path") == raw_main_rel else write_at
+    incoming_upper = q_at if (
+        qrec.get("incoming_raw_path") == raw_main_rel
+        or (len(q_in_refs) == 1 and isinstance(q_in_refs[0], dict)
+            and qrec.get("incoming_raw_path") == q_in_refs[0].get("path"))
+    ) else write_at
     for row in incoming_rows:
         need(isinstance(row, dict) and not row.get("waived") and row.get("replication_eligible") is not False,
              "waived_not_evidence")
@@ -941,10 +950,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 comp_vol = check_volume_basis(detail, checked_at, f"{q_label}:detail")
                 basis_eval = {"status": "ok", "volume": comp_vol, "basis": vb["basis"]}
             else:
-                need(isinstance(vb.get("reason"), str) and bool(vb["reason"].strip())
-                     and isinstance(vb.get("components"), list)
-                     and vb.get("basis") == "official_total",
-                     "readmit_quarantine_binding_mismatch")
+                check_unavailable_volume_basis(vb, off_row, cfg, checked_at)
                 basis_eval = {"status": "unavailable", "reason": vb["reason"], "volume": None,
                               "basis": vb["basis"]}
             expected_violations = json.loads(_canonical(evaluate_aggregate(expected_agg, off_row, cfg, basis_eval)))
@@ -1221,6 +1227,93 @@ def official_values(rec, label):
     return {k: dec(official[k], "official_value_invalid") for k in keys}
 
 
+def check_unavailable_volume_basis(vb, off_row, cfg, checked_at):
+    """Verify native ``intraday_reconcile.volume_basis`` ``status='unavailable'`` structure and reason."""
+    need(isinstance(vb, dict)
+         and set(vb.keys()) == {"official_total_volume", "components", "basis", "status", "reason"},
+         "readmit_quarantine_binding_mismatch")
+    need(vb.get("status") == "unavailable" and vb.get("basis") == "official_total",
+         "readmit_quarantine_binding_mismatch")
+    need(dec(vb.get("official_total_volume"), "readmit_quarantine_binding_mismatch") == off_row.volume,
+         "readmit_quarantine_binding_mismatch")
+    need_cats = set(cfg.volume_component_categories)
+    allowed_reasons = {
+        "component_stock_or_date_mismatch",
+        "component_market_unbound_or_mismatch",
+        "component_unit_or_amount_unsupported",
+        "component_negative",
+        "component_category_unsupported",
+        "component_category_duplicate",
+        "component_availability_unknown",
+        "components_exceed_official_total",
+        *(f"component_category_missing:{k}" for k in need_cats),
+    }
+    raw_reason = text(vb.get("reason"), "readmit_quarantine_binding_mismatch")
+    reason_tokens = raw_reason.split(",")
+    need(all(tok and tok == tok.strip() and tok in allowed_reasons for tok in reason_tokens)
+         and reason_tokens == sorted(set(reason_tokens)),
+         "readmit_quarantine_binding_mismatch")
+    reason_set = set(reason_tokens)
+    comps = vb.get("components")
+    need(isinstance(comps, list) and len(comps) > 0, "readmit_quarantine_binding_mismatch")
+
+    observed_problems = set()
+    seen_cats = set()
+    markets = set()
+    shares_list = []
+    avail_times = []
+    for c in comps:
+        need(isinstance(c, dict)
+             and set(c.keys()) == {"category", "shares", "unit", "market", "ref", "available_at"},
+             "readmit_quarantine_binding_mismatch")
+        need(isinstance(c["ref"], dict) and isinstance(c["category"], str) and isinstance(c["unit"], str)
+             and (c["market"] is None or isinstance(c["market"], str)),
+             "readmit_quarantine_binding_mismatch")
+        markets.add(c["market"])
+        if c["shares"] is None:
+            observed_problems.add("component_unit_or_amount_unsupported")
+        else:
+            need(c["unit"] in ("shares", "lots"), "readmit_quarantine_binding_mismatch")
+            sh = dec(c["shares"], "readmit_quarantine_binding_mismatch")
+            shares_list.append(sh)
+            if sh < 0:
+                observed_problems.add("component_negative")
+        cat = c["category"]
+        if cat not in need_cats:
+            observed_problems.add("component_category_unsupported")
+        elif cat in seen_cats:
+            observed_problems.add("component_category_duplicate")
+        seen_cats.add(cat)
+        avail = c["available_at"]
+        if avail is None:
+            avail_times.append(None)
+        else:
+            text(avail, "readmit_quarantine_binding_mismatch")
+            avail_times.append(ts(avail))
+
+    for missing_cat in sorted(need_cats - seen_cats):
+        observed_problems.add(f"component_category_missing:{missing_cat}")
+    if None in markets or len(markets) > 1 or any(m not in ("TWSE", "TPEX") for m in markets):
+        observed_problems.add("component_market_unbound_or_mismatch")
+
+    if "components_exceed_official_total" in reason_set:
+        need(reason_set == {"components_exceed_official_total"} and not observed_problems
+             and all(t is not None and t <= checked_at for t in avail_times)
+             and sum(shares_list, Decimal(0)) > off_row.volume,
+             "readmit_quarantine_binding_mismatch")
+    elif "component_availability_unknown" in reason_set:
+        need(reason_set == {"component_availability_unknown"} and not observed_problems
+             and any(t is None for t in avail_times),
+             "readmit_quarantine_binding_mismatch")
+    else:
+        need(observed_problems <= reason_set
+             and (reason_set - observed_problems) <= {
+                 "component_market_unbound_or_mismatch",
+                 "component_stock_or_date_mismatch",
+             },
+             "readmit_quarantine_binding_mismatch")
+
+
 def check_volume_basis(rec, reconciled, label):
     """Mirror intraday_reconcile.volume_basis: every configured category once, a bound market and unit,
     a non-negative amount, a known availability, and the comparable volume equal to total minus components."""
@@ -1495,9 +1588,12 @@ def meta_of(record):
 
 def ids(key, *records):
     """Every value a layer carries for one identity field; two different values conflict."""
-    found = {r.get(key) for rec in records for r in (rec, meta_of(rec)) if r.get(key) is not None}
-    need(len(found) <= 1, "identity_conflict")
-    return found.pop() if found else None
+    values = [r.get(key) for rec in records for r in (rec, meta_of(rec)) if r.get(key) is not None]
+    if not values:
+        return None
+    first = values[0]
+    need(all(type(v) is type(first) and v == first for v in values[1:]), "identity_conflict")
+    return first
 
 
 def person(decision, label="decision.json"):
@@ -1554,8 +1650,16 @@ def check_release_binding(settled, binding, tenant, decision, pending, chain, pl
     # paper_signal_producer: a binding retired at or before the target open supersedes; only an earlier open may fill
     need(settled["target_open_before_retirement"] is True
          and ts(plan["execution_target_bar_start"]) < ts(settled["retired_at"]), "retired_before_target_open")
-    need(isinstance(release, dict) and settled["retired_binding_id"] == binding
-         and settled["replacement_binding_id"] == release.get("binding_id") != binding, "release_binding_conflict")
+    need(isinstance(release, dict), "release_binding_conflict")
+    retired_binding = text(settled["retired_binding_id"], "release_binding_conflict")
+    current_binding = text(binding, "release_binding_conflict")
+    replacement_binding = text(settled["replacement_binding_id"], "release_binding_conflict")
+    release_binding_id = text(release.get("binding_id"), "release_binding_conflict")
+    rel_meta_binding = meta_of(release).get("binding_id")
+    if rel_meta_binding is not None:
+        need(text(rel_meta_binding, "release_binding_conflict") == release_binding_id, "release_binding_conflict")
+    need(retired_binding == current_binding and replacement_binding == release_binding_id != current_binding,
+         "release_binding_conflict")
     carried = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("tenant_id", "persona_capital_binding_id")
                if release.get(k) in (None, "")]
     for label, rec in (("decision.json", decision),
@@ -1587,19 +1691,30 @@ def check_release_binding(settled, binding, tenant, decision, pending, chain, pl
     absent = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("runtime_id", "capital_pool_id", "deployment_mode")
               if release.get(k) in (None, "")]
     wanted = {k: ids(k, decision, settled["decision_out"]) for k in ("runtime_id", "capital_pool_id")}
-    absent += [f"{chain.name}/decision.json:{k}" for k, v in wanted.items() if v is None]
+    absent += [f"{chain.name}/decision.json:{k}" for k, v in wanted.items() if v in (None, "")]
     if absent:
         raise Unproven("missing_native_fields", absent)
     need(release["deployment_mode"] == "paper", "release_binding_not_paper")
-    need(release["runtime_id"] == wanted["runtime_id"], "release_binding_other_runtime")
-    need(release["capital_pool_id"] == wanted["capital_pool_id"], "release_binding_other_capital_pool")
+    rel_rt = text(release["runtime_id"], "release_binding_other_runtime")
+    want_rt = text(wanted["runtime_id"], "release_binding_other_runtime")
+    if meta_of(release).get("runtime_id") is not None:
+        need(text(meta_of(release)["runtime_id"], "release_binding_other_runtime") == rel_rt,
+             "release_binding_other_runtime")
+    need(rel_rt == want_rt, "release_binding_other_runtime")
+    rel_pool = text(release["capital_pool_id"], "release_binding_other_capital_pool")
+    want_pool = text(wanted["capital_pool_id"], "release_binding_other_capital_pool")
+    if meta_of(release).get("capital_pool_id") is not None:
+        need(text(meta_of(release)["capital_pool_id"], "release_binding_other_capital_pool") == rel_pool,
+             "release_binding_other_capital_pool")
+    need(rel_pool == want_pool, "release_binding_other_capital_pool")
     need(ts(settled["retired_at"]) <= graded_at, "retired_after_grading")  # a retirement cannot post-date the grade citing it
     return have_persona[0] if have_persona else None
 
 
 def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     """Native producer record: decision.json, both decision_out copies and the plan agree; nothing is filled in."""
-    need(pending["binding_id"] == settled["binding_id"] and isinstance(pending["binding_id"], str), "binding_id_mismatch")
+    need(pending["binding_id"] == settled["binding_id"], "binding_id_mismatch")
+    text(pending["binding_id"], "binding_id_mismatch")
     need(pending["settlement_mode"] == SETTLEMENT_MODE == settled["settlement_mode"], "not_delayed_simulated")
     need(pending["decision_out"] == settled["decision_out"], "decision_out_mismatch")
     need(pending["direction"] == settled["direction"], "direction_mismatch")
@@ -1627,8 +1742,10 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     ids("market_input_snapshot_id", decision, out)  # the producer's one snapshot id: any two layers differing conflict
     keys = ("persona_id", "persona_capital_binding_id")
     for key in keys:
-        need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
-             "decision_out_persona")
+        vals = [v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None]
+        for v in vals:
+            text(v, "decision_out_persona")
+        need(len(set(vals)) <= 1, "decision_out_persona")
         if ids(key, out) is not None:
             text(ids(key, out), "decision_out_persona")
     for key in ("runtime_id", "signal_id", "capital_pool_id"):  # one native decision: no layer may carry another identity

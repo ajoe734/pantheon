@@ -73,6 +73,11 @@
     "1_detail_volume_basis_per_component_verification": "check_quarantine_originals now delegates status=='ok' detail.source_refs.volume_basis verification directly to check_volume_basis(detail, checked_at, ...), verifying every configured component category, single valid market, supported unit, non-negative shares, recomputed non_regular_total/comparable_volume, component_available_at == max(components[*].available_at) <= checked_at, while preserving empty-component official_total and legitimate status=='unavailable' quarantines without changing official volume basis policy.",
     "2_repeated_same_reason_write_time_bounds": "check_readmitted_origin requires and validates manifest entry stored_at (q_at <= q_stored_at <= res_at and <= now) and passes q_stored_at to check_quarantine_originals; original accepted raw/add/shard sources and initial raw.jsonl.gz remain bounded by q_at, while subsequent same-reason conflict raw envelopes and incoming_rows are bounded by the verified manifest write time q_stored_at, preserving original source and readmission timing checks."
   },
+  "review_round_7_hardening": {
+    "1_shardless_first_quarantine_raw_source": "check_quarantine_originals now requires raw/tw_price_1m/{day}/{code}.raw.jsonl.gz as incoming_raw_refs[0] when orig_raw_hash is None (raising missing_native_raw_source naming that path when absent), bounds idx==0 unconditionally by q_at, and preserves write_at bounds for subsequent same-reason conflict refs.",
+    "2_unavailable_volume_basis_consistency": "Added check_unavailable_volume_basis mirroring intraday_reconcile.volume_basis: rejects empty components on status=='unavailable', validates exact keys/types/units/availability, and verifies sorted canonical reason tokens match observed component defects, component_availability_unknown, or components_exceed_official_total.",
+    "3_release_binding_nonempty_trimmed_identities": "Updated ids() to perform exact-type list comparison without TypeError on unhashable values, and tightened check_release_binding and check_origin to enforce text() (non-empty trimmed strings) on binding_id, retired_binding_id, replacement_binding_id, runtime_id, and capital_pool_id across decision, decision_out, and release_binding."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -81,25 +86,29 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 63,
+      "total_collected": 78,
       "batches": [
-        "Slice 0:20: 20 passed in 6.63s (exit 0)",
-        "Slice 20:40: 20 passed in 28.63s (exit 0)",
-        "Slice 40:52: 12 passed in 45.19s (exit 0)",
-        "Slice 52:63 (includes Round 5 & Round 6 CLI regressions): 11 passed in 141.93s (exit 0)"
+        "Slice 0:20: 20 passed in 6.62s (exit 0)",
+        "Slice 20:28: 8 passed in 12.37s (exit 0)",
+        "Slice 28:36: 8 passed in 15.79s (exit 0)",
+        "Slice 36:44: 8 passed in 18.64s (exit 0)",
+        "Slice 44:52: 8 passed in 45.00s (exit 0)",
+        "Slice 52:58: 6 passed in 68.61s (exit 0)",
+        "Slice 58:63: 5 passed in 94.86s (exit 0)",
+        "Slice 63:78 (-k round7): 15 passed in 49.32s (exit 0)"
       ],
-      "summary": "63 passed / 63 collected (0 failed, 0 skipped)"
+      "summary": "78 passed / 78 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:58: 58 passed in 31.53s (exit 0)",
-        "Slice 58:116: 58 passed in 32.39s (exit 0)",
-        "Slice 116:174: 58 passed in 25.42s (exit 0)",
-        "Slice 174:232: 58 passed in 60.02s (exit 0)",
-        "Slice 232:290: 58 passed in 46.06s (exit 0)",
-        "Slice 290:348: 58 passed in 30.84s (exit 0)"
+        "Slice 0:58: 58 passed in 42.45s (exit 0)",
+        "Slice 58:116: 58 passed in 40.94s (exit 0)",
+        "Slice 116:174: 58 passed in 34.72s (exit 0)",
+        "Slice 174:232: 58 passed in 56.32s (exit 0)",
+        "Slice 232:290: 58 passed in 37.62s (exit 0)",
+        "Slice 290:348: 58 passed in 24.98s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 6 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
@@ -109,7 +118,10 @@
       "positive_official_revision_different_hash": "exit 0, verdict=passed on revised OfficialRow line_sha256",
       "positive_shape_b_reconcile_rewrite": "exit 0, verdict=passed with 9 observed keys and source_refs.minute.readmitted_rows_sha256",
       "positive_volume_basis_4_components_and_unavailable_quarantine": "exit 0, verdict=passed for 4-component TWSE status=ok quarantine->readmit and 3-component status=unavailable quarantine->readmit",
-      "positive_repeated_same_reason_backfill_quarantine": "exit 0, verdict=passed when 2nd same-reason backfill quarantine at 09:00Z preserves quarantined_at=08:15Z, stored_at=09:00Z, 2 incoming_raw_refs, and 271 readmitted rows",
+      "positive_repeated_same_reason_backfill_quarantine": "exit 0, verdict=passed when 2nd same-reason backfill quarantine at 09:00Z preserves quarantined_at=08:15Z, stored_at=09:00Z, 2 incoming_raw_refs, and 271 readmitted rows; 19+1->20 sessions",
+      "negative_round7_missing_first_quarantine_raw_and_ref_order": "exit 1, verdict=unproven, sessions=19; removing qrec/manifest incoming_raw_refs[0] + 2603.raw.jsonl.gz -> missing_native_raw_source naming raw/tw_price_1m/2026-11-12/2603.raw.jsonl.gz; reversed refs -> readmit_quarantine_binding_mismatch",
+      "negative_round7_unavailable_volume_basis_tampering": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when components=[], all 4 categories present with missing reason, 2 missing with 1 named, or fabricated component_availability_unknown / components_exceed_official_total",
+      "negative_round7_release_binding_invalid_identity_types": "exit 1, verdict=unproven for blank/padded/False/[] replacement_binding_id+binding_id (-> release_binding_conflict), runtime_id (-> release_binding_other_runtime), and capital_pool_id (-> release_binding_other_capital_pool), while valid make_pcb_only+rebind_native_lifecycle baseline passes exit 0",
       "negative_volume_basis_component_tampering": "exit 1, verdict=unproven (components[0].available_at=2099 -> component_after_reconciled; 08:30Z -> component_available_at_mismatch; shares=100000000 -> components_exceed_official_total; shares=2 -> volume_basis_invalid)",
       "negative_repeated_quarantine_write_time_tampering": "exit 1, verdict=unproven (1st raw fetched_at 08:20Z -> raw_source_fetched_at_mismatch; 2nd conflict raw+incoming_rows 09:05Z -> raw_source_fetched_at_mismatch; manifest stored_at 08:10Z/10:05Z -> readmit_time_order; 2099 -> quarantine_not_yet_recorded; missing stored_at -> invalid_or_missing_time)",
       "negative_batch_and_existing_key_quarantine_tampering": "exit 1, verdict=unproven (incoming_rows.close=9999 -> readmit_quarantine_binding_mismatch; incoming_rows.fetched_at -> raw_source_fetched_at_mismatch; missing incoming_raw_path / raw_envelope=None -> missing_native_raw_source)",
