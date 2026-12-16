@@ -31,7 +31,9 @@ the one derived from the caller and event, and any search request ID recorded
 in the case file must agree.
 
 Persona outcome receipts and Memory usefulness marks must each carry a
-nonempty `decision_id` that exactly matches their map key.
+nonempty `decision_id` that exactly matches their map key. The evaluator
+also checks that Persona could have generated that ID from the query's
+tenant, persona, deciding packet and a decision index.
 For a Memory usefulness mark, only the first entry in `evidence_refs`
 identifies the deciding packet. Later snapshots cannot fill a missing
 or blank first entry.

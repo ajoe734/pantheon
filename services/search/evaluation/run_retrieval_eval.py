@@ -157,7 +157,7 @@ def _case_decision_id(tenant_id: str, persona_id: str, packet_id: str, index: in
 
 
 def _decision_id_matches_event(decision_id: str, tenant_id: str, persona_id: str, packet_id: str) -> bool:
-    if not (decision_id and tenant_id and persona_id and packet_id):
+    if not isinstance(decision_id, str) or not (tenant_id and persona_id and packet_id):
         return False
     if not decision_id.startswith("case-decision-"):
         return False
@@ -1077,7 +1077,6 @@ def _recover_for_persona_cycle(
                         saw_binding_error = True
 
     # 2. Read Persona owner metadata.case_file_outcomes (existing GET /api/personas/{persona_id}).
-    verified_outcome_decisions: dict[str, Mapping[str, Any]] = {}
     if persona_id:
         persona_doc, p_err = reader.get_persona(persona_id)
         if p_err:
@@ -1106,13 +1105,12 @@ def _recover_for_persona_cycle(
                         continue
                     checks = list(dec_row.get("checks") or [])
                     if (
-                        not dec_id
-                        or dec_row.get("decision_id") != dec_id
+                        dec_row.get("decision_id") != dec_id
+                        or not _decision_id_matches_event(dec_id, tenant_id, persona_id, packet_id)
                         or "case_file_binding_invalid" in checks
                     ):
                         saw_binding_error = True
                         continue
-                    verified_outcome_decisions[str(dec_id)] = dec_row
                     for item_id in dec_row.get("cited_item_ids") or []:
                         sid = _extract_source_id_from_item_id(str(item_id))
                         if sid:
@@ -1188,11 +1186,7 @@ def _recover_for_persona_cycle(
                 saw_binding_error = True
                 continue
             # Prove exact tenant + persona + packet binding for the decision_id.
-            persona_bound = bool(
-                mark_dec_id in verified_outcome_decisions
-                or (persona_id and _decision_id_matches_event(mark_dec_id, tenant_id, persona_id, packet_id))
-            )
-            if not persona_bound:
+            if not _decision_id_matches_event(mark_dec_id, tenant_id, persona_id, packet_id):
                 saw_scope_error = True
                 continue
             if mark.get("outcome") != "helped":

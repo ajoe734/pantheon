@@ -161,9 +161,9 @@ def test_conflicting_case_file_request_rejects_even_a_cited_returned_item(monkey
     assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}
 
 
-def _recover_helped_mark(monkeypatch, **overrides):
+def _recover_helped_mark(monkeypatch, *, decision_key=None, **overrides):
     packet = HELPED_PACKET
-    decision = runner._case_decision_id("default", "owner", packet, 0)
+    decision = decision_key or runner._case_decision_id("default", "owner", packet, 0)
     row = _row(0, caller_decision_type="weight_change", source_event_id=packet,
                request_id=f"case-file-{packet}")
     mark = {
@@ -226,3 +226,30 @@ def test_persona_decision_key_must_match_citation_receipt(monkeypatch):
     )
     assert labels == {}
     assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}
+
+
+@pytest.mark.parametrize(("tenant", "persona_id", "packet", "expected"), [
+    ("other", "owner", HELPED_PACKET, {}),
+    ("default", "other", HELPED_PACKET, {}),
+    ("default", "owner", "ooda-persona-" + "c" * 64, {}),
+    ("default", "owner", HELPED_PACKET, {"q0": {"evi-long"}}),
+])
+def test_persona_decision_id_binds_tenant_persona_and_packet(
+    monkeypatch, tenant, persona_id, packet, expected,
+):
+    # The key and receipt agree, but the ID may belong to a different decision.
+    decision = runner._case_decision_id(tenant, persona_id, packet, 19)
+    receipt = {
+        "decision_id": decision, "tenant_id": "default", "persona_id": "owner",
+        "packet_id": HELPED_PACKET, "case_file_id": "casefile-memory",
+        "cited_item_ids": ["evidence:search_excerpt:ko-long"],
+    }
+    persona = {
+        "tenant_id": "default", "persona_id": "owner",
+        "metadata": {"case_file_outcomes": {"decisions": {decision: receipt}}},
+    }
+    monkeypatch.setattr(runner.OwnerReceiptReader, "get_persona", lambda self, key: (persona, None))
+    labels, report = _recover_helped_mark(monkeypatch, decision_key=decision)
+    assert labels == expected
+    assert report["totals"]["labelled_from_owner_citation"] == len(expected)
+    assert report["totals"]["labelled_from_memory_helped"] == len(expected)
