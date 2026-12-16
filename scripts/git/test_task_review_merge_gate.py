@@ -3448,6 +3448,39 @@ class IntegratorGateTests(unittest.TestCase):
         self.assertFalse(any(command[:3] == ["gh", "pr", "merge"] for command in runner.commands))
         self.assertIn(["git", "merge", "--abort"], runner.commands)
 
+    def test_restored_original_pair_merges_through_the_unchanged_gate_but_red_ci_blocks(self) -> None:
+        """RC4 WP4.3: a restored pair passes the same gate; CI stays authoritative."""
+
+        mismatched = task_row(owner="Claude2", reviewer="Copilot", generation=2)
+        restored = task_row(owner="Codex", reviewer="Claude", generation=3)
+        events = [approval_event()]
+        # Before restoration: reviewer drift keeps the formal gate closed.
+        for _round in range(3):  # consecutive integration rounds stay blocked
+            runner = self._runner(open_pr())
+            result = auto_integrator.integrate_candidate(
+                self.candidate, self.settings, runner, execute=True,
+                gate=self._gate(tasks=[mismatched], events=events),
+            )
+            self.assertEqual(result.action, "blocked")
+            self.assertIn("approval_reviewer_mismatch", result.detail)
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner.commands))
+        # After restoration the exact original approval merges...
+        runner = self._runner(open_pr())
+        result = auto_integrator.integrate_candidate(
+            self.candidate, self.settings, runner, execute=True,
+            gate=self._gate(tasks=[restored], events=events),
+        )
+        self.assertEqual(result.action, "merged", result.detail)
+        # ...and a red required check still prevents any merge.
+        red = open_pr(statusCheckRollup=[{"name": "Service suites", "conclusion": "FAILURE"}])
+        runner = self._runner(red)
+        result = auto_integrator.integrate_candidate(
+            self.candidate, self.settings, runner, execute=True,
+            gate=self._gate(tasks=[restored], events=events),
+        )
+        self.assertNotEqual(result.action, "merged")
+        self.assertNotIn(exact_head_rest_merge(), runner.commands)
+
     def test_approved_gated_pr_merges_the_exact_head_without_auto(self) -> None:
         runner = self._runner(open_pr())
 
