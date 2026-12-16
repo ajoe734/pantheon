@@ -1,0 +1,733 @@
+"""Focused native-record tests for INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2.
+
+Reproduces and verifies the four RC2 false refusals of unmodified native
+records (plus thorough negative counterexamples) using isolated offline
+fixtures built from the real IntradayStore, intraday_reconcile,
+intraday_snapshot_projection, and LatestMarketSnapshotStore modules.
+Nothing here is hosted evidence.
+"""
+import copy
+import gzip
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from acceptance import intraday_hosted as probe
+from acceptance.test_intraday_hosted import (
+    CFG,
+    CHAIN,
+    D,
+    HOST,
+    LIVE_OBS,
+    NOW_TS,
+    RECDIR,
+    RECDIR_REL,
+    SNAP,
+    STORE_CLOCK,
+    STORE_PATH,
+    SYMBOL,
+    T,
+    add_day,
+    bars,
+    both,
+    both_lineage,
+    chain_edit,
+    edit,
+    official,
+    passed,
+    reason,
+    rebind,
+    run,
+    write,
+)
+from services.source_ingestion.connectors.finmind_taiwan import _stable_hash
+from services.source_ingestion.intraday_reconcile import (
+    OfficialDaily,
+    OfficialRow,
+    read_record,
+    readmit_after_refetch,
+    reconcile_day,
+    reconcile_symbol_day,
+    record_waiver,
+)
+from services.source_ingestion.intraday_store import IntradayStore, _canonical, _sha256
+from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+
+
+# ------------------------------------------------------------------ shared helpers
+def make_pcb_only(root):
+    """Strip optional persona_id from decision and both decision_out copies, matching paper_signal_producer."""
+    chain_edit(root, "decision.json", lambda v: v["metadata"].pop("persona_id", None))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].pop("persona_id", None))
+
+
+def make_persona_only(root):
+    """Strip persona_capital_binding_id while keeping persona_id (used to reject arbitrary PCB)."""
+    chain_edit(root, "decision.json", lambda v: v["metadata"].pop("persona_capital_binding_id", None))
+    for name in ("pending.json", "settlement.json"):
+        chain_edit(root, name, lambda v: v["decision_out"]["metadata"].pop("persona_capital_binding_id", None))
+
+
+def rebind_native_lifecycle(root, *, release_persona_top=None, release_persona_meta="persona-A", **release):
+    """Attach a settlement.json release_binding shaped like PaperSignalProducer._lifecycle_binding."""
+    chain_edit(root, "decision.json", lambda v: v["metadata"].update(runtime_id="rt-A", capital_pool_id="pool-A"))
+    rel = {
+        "binding_id": "bind-2",
+        "tenant_id": "tenant-A",
+        "persona_capital_binding_id": "pcb-A",
+        "runtime_id": "rt-A",
+        "capital_pool_id": "pool-A",
+        "deployment_mode": "paper",
+        "metadata": {},
+        **release,
+    }
+    if release_persona_top is not None:
+        rel["persona_id"] = release_persona_top
+    if release_persona_meta is not None:
+        rel["metadata"]["persona_id"] = release_persona_meta
+
+    def put(v):
+        v.update(
+            retired_binding_id="bind-1",
+            replacement_binding_id="bind-2",
+            retired_at="2026-11-11T09:30:00+08:00",
+            target_open_before_retirement=True,
+            release_binding=rel,
+        )
+
+    chain_edit(root, "settlement.json", put)
+
+
+def raw_kbar_envelope(symbol, day, *, fetched, rows=None):
+    rows = rows if rows is not None else bars(symbol, day)
+    raw_rows = [
+        {
+            "stock_id": symbol,
+            "date": day,
+            "minute": b["bar_start"][11:19],
+            "open": b["open"],
+            "high": b["high"],
+            "low": b["low"],
+            "close": b["close"],
+            "volume": b["volume"],
+        }
+        for b in rows
+    ]
+    return {
+        "dataset": "TaiwanStockKBar",
+        "symbol": symbol,
+        "session_date": day,
+        "fetched_at": fetched,
+        "response_content_hash": _stable_hash({"rows": raw_rows}),
+        "raw_row_count": len(raw_rows),
+        "raw_rows": raw_rows,
+    }
+
+
+def add_readmitted_day(
+    store,
+    symbol,
+    day,
+    *,
+    quarantine_time=None,
+    refetch_time=None,
+    resolve_time=None,
+):
+    """Quarantine a bad initial fetch and recover it via real readmit_after_refetch."""
+    q_ts = datetime.fromisoformat(quarantine_time or f"{day}T09:00:00+00:00")
+    rf_ts = refetch_time or f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(resolve_time or f"{day}T10:00:00+00:00")
+    bad_rows = bars(symbol, day)
+    bad_rows[-1]["close"] = 120.0
+    init_env = raw_kbar_envelope(symbol, day, fetched=f"{day}T08:00:00Z", rows=bad_rows)
+    orig_clock = store.clock
+    store.clock = lambda: q_ts
+    try:
+        store.put_symbol_day(symbol, day, [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bad_rows], raw_envelope=init_env)
+        off_row = official(symbol, day)
+        off = OfficialDaily([off_row], [day])
+        q_res = reconcile_symbol_day(store, off, symbol, day, CFG, clock=lambda: q_ts)
+        assert q_res.outcome == "fail"
+
+        good_rows = [{**b, "fetched_at": rf_ts} for b in bars(symbol, day)]
+        refetch_env = raw_kbar_envelope(symbol, day, fetched=rf_ts)
+        store.clock = lambda: res_ts
+        res = readmit_after_refetch(
+            store,
+            off,
+            symbol,
+            day,
+            good_rows,
+            CFG,
+            raw_envelope=refetch_env,
+            clock=lambda: res_ts,
+        )
+    finally:
+        store.clock = orig_clock
+    assert res.outcome == "pass", res
+    return off, res, res_ts
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory):
+    from acceptance.test_intraday_hosted import build
+
+    return build(tmp_path_factory.mktemp("native_receipts"))
+
+
+@pytest.fixture
+def root(base, tmp_path):
+    import shutil
+
+    target = tmp_path / "r"
+    shutil.copytree(base, target)
+    return target
+
+
+# ------------------------------------------------------------------ Case 1: PCB-only decision + binding replacement
+def test_rc2_case1_pcb_only_decision_with_lifecycle_release_binding_passes(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, release_persona_top=None, release_persona_meta="persona-A")
+    report = run(root)
+    assert report["verdict"] == "passed" and report["exit_code"] == 0, report
+
+
+@pytest.mark.parametrize("top,meta", [("persona-A", None), ("persona-A", "persona-A")])
+def test_pcb_only_decision_with_top_or_matching_release_persona_passes(root, top, meta):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, release_persona_top=top, release_persona_meta=meta)
+    assert passed(run(root))
+
+
+def test_release_binding_conflicting_top_and_meta_persona_is_rejected(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, release_persona_top="persona-A", release_persona_meta="persona-B")
+    assert reason(run(root))["reason"] == "release_binding_other_persona"
+
+
+@pytest.mark.parametrize("bad_persona", ["", "   ", " persona-A "])
+def test_release_binding_blank_or_padded_persona_is_rejected(root, bad_persona):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, release_persona_top=None, release_persona_meta=bad_persona)
+    assert reason(run(root))["reason"] == "release_binding_other_persona"
+
+
+def test_pcb_only_decision_release_binding_pcb_or_tenant_conflict_is_rejected(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, persona_capital_binding_id="pcb-B")
+    assert reason(run(root))["reason"] == "release_binding_other_persona"
+    rebind_native_lifecycle(root, tenant_id="tenant-B")
+    assert reason(run(root))["reason"] == "release_binding_other_tenant"
+    rebind_native_lifecycle(root, metadata={"persona_id": "persona-A", "tenant_id": "tenant-B"})
+    assert reason(run(root))["reason"] == "release_binding_other_tenant"
+
+
+def test_decision_without_pcb_cannot_accept_arbitrary_release_binding_pcb(root):
+    make_persona_only(root)
+    rebind_native_lifecycle(root, persona_capital_binding_id="pcb-arbitrary")
+    assert not passed(run(root))
+
+
+def test_release_binding_missing_pcb_is_unproven_and_named(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root)
+    chain_edit(root, "settlement.json", lambda v: v["release_binding"].pop("persona_capital_binding_id"))
+    report = run(root)
+    assert reason(report)["reason"] == "missing_native_fields"
+    assert "c1/settlement.json:release_binding.persona_capital_binding_id" in report["missing"]
+
+
+def test_decision_with_persona_id_still_rejects_mismatching_release_persona(root):
+    rebind_native_lifecycle(root, release_persona_top=None, release_persona_meta="persona-B")
+    assert reason(run(root))["reason"] == "release_binding_other_persona"
+
+
+def test_release_binding_replay_mark_is_still_rejected(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, evidence_mode="replay")
+    assert reason(run(root))["reason"] == "replay_not_evidence"
+
+
+# ------------------------------------------------------------------ Case 2: PCB-only decision + live observation
+def test_rc2_case2_pcb_only_decision_with_persona_live_observation_passes(root):
+    make_pcb_only(root)
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"},
+    )
+    report = run(root)
+    assert report["verdict"] == "passed" and report["checks"]["live_intraday"]["status"] == "passed", report
+
+
+def test_pcb_only_decision_with_persona_only_live_observation_passes(root):
+    make_pcb_only(root)
+    edit(root / "live_intraday.json", observation={**LIVE_OBS, "persona_id": "persona-A"})
+    assert run(root)["checks"]["live_intraday"]["status"] == "passed"
+
+
+def test_pcb_only_decision_with_release_binding_persona_propagates_to_live_check(root):
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, release_persona_top=None, release_persona_meta="persona-A")
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"},
+    )
+    assert run(root)["verdict"] == "passed"
+
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-B", "persona_capital_binding_id": "pcb-A"},
+    )
+    assert run(root)["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
+
+
+def test_pcb_only_decision_live_observation_pcb_or_tenant_mismatch_is_rejected(root):
+    make_pcb_only(root)
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-B"},
+    )
+    assert run(root)["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
+
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "tenant_id": "tenant-B", "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"},
+    )
+    assert run(root)["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
+
+
+def test_live_observation_internal_persona_conflict_or_empty_is_rejected(root):
+    make_pcb_only(root)
+    edit(
+        root / "live_intraday.json",
+        persona_id="persona-A",
+        observation={**LIVE_OBS, "persona_id": "persona-B"},
+    )
+    assert run(root)["checks"]["live_intraday"]["reason"] == "identity_conflict"
+
+    edit(root / "live_intraday.json", persona_id=None, observation={**LIVE_OBS, "persona_id": ""})
+    assert run(root)["checks"]["live_intraday"]["reason"] == "identity_conflict"
+
+
+def test_decision_without_pcb_rejects_arbitrary_live_observation_pcb(root):
+    make_persona_only(root)
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-arbitrary"},
+    )
+    assert run(root)["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
+
+
+def test_live_observation_replay_or_future_time_still_rejected_on_pcb_only_chain(root):
+    make_pcb_only(root)
+    edit(root / "live_intraday.json", observation={**LIVE_OBS, "persona_id": "persona-A", "replay": True})
+    assert run(root)["checks"]["live_intraday"]["reason"] == "replay_not_evidence"
+
+    edit(
+        root / "live_intraday.json",
+        observation={
+            **LIVE_OBS,
+            "persona_id": "persona-A",
+            "observed_at": "2026-12-02T10:00:00+08:00",
+            "decision_time": "2026-12-02T10:00:00+08:00",
+        },
+    )
+    assert run(root)["checks"]["live_intraday"]["reason"] == "future_time"
+
+
+# ------------------------------------------------------------------ Case 3: native refetch_reconciled_pass
+def test_rc2_case3_readmitted_day_shape_a_counts_and_is_not_waiver_or_quarantined(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    report = run(root)
+    sessions = report["checks"]["sessions"]
+    assert report["verdict"] == "passed" and report["exit_code"] == 0, report
+    assert r_day in sessions["sessions"]
+    assert sessions["waived_symbol_days"] == 0
+    assert all(q["date"] != r_day for q in sessions["quarantined"])
+    assert {"date": r_day, "symbol": "2317", "resolution": "refetch_reconciled_pass"} in sessions["readmitted"]
+    assert any(q["symbol"] == "2317" and q["date"] == "2026-10-12" for q in sessions["quarantined"])
+
+
+def test_rc2_case3_readmitted_day_shape_b_after_reconcile_rewrite_passes(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    off, _, res_ts = add_readmitted_day(store, "2317", r_day)
+    # Trigger reconcile_symbol_day to rewrite the sidecar into Shape B (minute.readmitted_rows_sha256 + 9 observed keys).
+    rec_path = root / RECDIR / r_day / "2317.json"
+    rec = json.loads(rec_path.read_text())
+    rec["config_hash"] = "stale-config-hash"
+    write(rec_path, rec)
+    res2 = reconcile_symbol_day(store, off, "2317", r_day, CFG, clock=lambda: res_ts + timedelta(minutes=10))
+    assert res2.outcome == "pass" and not res2.unchanged
+    sidecar = read_record(store, "2317", r_day)
+    assert "readmitted_rows_sha256" in sidecar["source_refs"]["minute"]
+
+    report = run(root)
+    assert report["verdict"] == "passed" and r_day in report["checks"]["sessions"]["sessions"]
+    assert report["checks"]["sessions"]["waived_symbol_days"] == 0
+
+
+def test_readmitted_day_alone_does_not_satisfy_unresolved_quarantine_requirement(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    # Repair the ONLY quarantine record in the store (2317 on 2026-10-12, quarantined at STORE_CLOCK=2026-11-30T00:00:00Z).
+    day = "2026-10-12"
+    rf_ts = "2026-11-30T01:00:00Z"
+    res_ts = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)
+    good_rows = [{**b, "fetched_at": rf_ts} for b in bars("2317", day)]
+    refetch_env = raw_kbar_envelope("2317", day, fetched=rf_ts)
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([official("2317", day)], [day]),
+        "2317",
+        day,
+        good_rows,
+        CFG,
+        raw_envelope=refetch_env,
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass", res
+    report = run(root)
+    sessions = report["checks"]["sessions"]
+    assert report["verdict"] == "unproven"
+    assert sessions["status"] == "unproven" and sessions["reason"] == "no_quarantine_with_reason"
+    assert sessions["quarantined"] == []
+    assert len(sessions["readmitted"]) == 1
+
+
+def test_readmitted_day_missing_or_tampered_readmitted_rows_is_rejected(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    rpath = root / RECDIR / r_day / "2317.readmitted.jsonl.gz"
+
+    # Tampered bytes -> hash mismatch
+    orig_bytes = rpath.read_bytes()
+    rpath.write_bytes(orig_bytes + b"tamper")
+    rep_bad = run(root)
+    assert rep_bad["verdict"] == "unproven"
+    assert r_day not in rep_bad["checks"]["sessions"]["sessions"]
+
+    # Missing file -> missing_original named
+    rpath.unlink()
+    rep_miss = run(root)
+    assert rep_miss["verdict"] == "unproven"
+    assert any("2317.readmitted.jsonl.gz" in m for m in rep_miss["missing"])
+
+
+def test_readmitted_day_missing_or_mismatched_refetch_raw_is_rejected(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    refetch_raw = next((root / "store" / "raw" / "tw_price_1m" / r_day).glob("2317.raw.refetch-*.jsonl.gz"))
+
+    # Altered refetch raw bar with synchronized hashes -> raw_source_shard_mismatch
+    with gzip.open(refetch_raw, "rt", encoding="utf-8") as fh:
+        lines = [json.loads(line) for line in fh if line.strip()]
+    rows = lines[1:]
+    rows[0]["open"] = 101.0
+    lines[0]["_envelope"]["response_content_hash"] = _stable_hash({"rows": rows})
+    with gzip.open(refetch_raw, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(x) for x in [lines[0], *rows]) + "\n")
+    # Rename to match the new hash prefix so filename check passes and content mismatch is caught
+    new_raw = refetch_raw.with_name(f"2317.raw.refetch-{lines[0]['_envelope']['response_content_hash'][:16]}.jsonl.gz")
+    refetch_raw.rename(new_raw)
+    rep_alter = run(root)
+    assert rep_alter["verdict"] == "unproven"
+    assert any(b["date"] == r_day and b["reason"] == "raw_source_shard_mismatch" for b in rep_alter["checks"]["sessions"]["rejected_symbol_days"])
+
+    # Missing refetch raw -> missing_native_raw_source
+    new_raw.unlink()
+    rep_miss = run(root)
+    assert rep_miss["verdict"] == "unproven"
+    assert any(f"raw/tw_price_1m/{r_day}/2317.raw.refetch-" in m for m in rep_miss["missing"])
+
+
+def test_readmitted_day_refetch_not_after_quarantine_is_rejected(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    # Move quarantined_at to after fetched_at while keeping binding synchronized.
+    qpath = store.quarantine_path("2317", r_day)
+    rec_path = root / RECDIR / r_day / "2317.json"
+    late_q = f"{r_day}T09:45:00Z"
+    edit(qpath, quarantined_at=late_q)
+    edit(rec_path, quarantine_quarantined_at=late_q)
+    rep = run(root)
+    assert rep["verdict"] == "unproven"
+    assert any(b["date"] == r_day and b["reason"] == "refetch_not_after_quarantine" for b in rep["checks"]["sessions"]["rejected_symbol_days"])
+
+
+def test_readmitted_quarantine_without_sidecar_or_with_mismatched_binding_is_rejected(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    rec_path = root / RECDIR / r_day / "2317.json"
+    orig = rec_path.read_text(encoding="utf-8")
+
+    edit(rec_path, quarantine_resolved_at="2026-11-12T10:05:00Z")
+    rep_bind = run(root)
+    assert rep_bind["verdict"] == "unproven"
+    assert any(b["date"] == r_day and b["reason"] == "readmit_quarantine_binding_mismatch" for b in rep_bind["checks"]["sessions"]["rejected_symbol_days"])
+
+    rec_path.unlink()
+    rep_nosidecar = run(root)
+    assert rep_nosidecar["verdict"] == "unproven"
+    assert any(b["date"] == r_day and b.get("quarantine") for b in rep_nosidecar["checks"]["sessions"]["rejected_symbol_days"])
+    rec_path.write_text(orig, encoding="utf-8")
+
+
+@pytest.mark.parametrize("mut", [
+    lambda q: q.update(waived=True),
+    lambda q: q.update(resolution="manual_override"),
+    lambda q: q.update(evidence_mode="replay"),
+    lambda q: q.update(resolved_at="2026-12-05T00:00:00Z"),
+])
+def test_readmitted_quarantine_waived_unknown_resolution_replay_or_future_is_rejected(root, mut):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    qpath = store.quarantine_path("2317", r_day)
+    qrec = json.loads(qpath.read_text(encoding="utf-8"))
+    mut(qrec)
+    write(qpath, qrec)
+    rep = run(root)
+    assert rep["verdict"] == "unproven"
+    assert r_day not in rep["checks"]["sessions"]["sessions"]
+
+
+def test_readmitted_withheld_or_future_availability_or_waiver_still_rejected(root):
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    r_day = "2026-11-12"
+    add_readmitted_day(store, "2317", r_day)
+    rec_path = root / RECDIR / r_day / "2317.json"
+    orig = rec_path.read_text(encoding="utf-8")
+
+    edit(rec_path, withheld=True)
+    assert run(root)["verdict"] == "unproven"
+    rec_path.write_text(orig, encoding="utf-8")
+
+    edit(rec_path, bar_availability_ts="2026-12-05T00:00:00Z")
+    assert r_day not in run(root)["checks"]["sessions"]["sessions"]
+    rec_path.write_text(orig, encoding="utf-8")
+
+    # Formal waiver on another day stays counted under waived_symbol_days and never counted as a session.
+    add_day(store, "2603", "2026-11-13", quarantine=True)
+    record_waiver(store, "2603", "2026-11-13", operator="op", reason="vendor gap", clock=STORE_CLOCK)
+    sessions = run(root)["checks"]["sessions"]
+    assert sessions["waived_symbol_days"] == 1
+    assert "2026-11-13" not in sessions["sessions"]
+
+
+# ------------------------------------------------------------------ Case 4: readmitted D day snapshot lineage + CLI entry
+def _setup_readmitted_d_day(root):
+    """Replace D (2026-11-10) for 2330 with a genuine readmitted day and real K4 LatestMarketSnapshotStore lineage."""
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    # Remove clean D artifacts first so D is genuinely created via quarantine -> readmit_after_refetch.
+    for rel in (
+        root / "store" / "normalized" / "tw_price_1m" / D,
+        root / "store" / "normalized" / "tw_price_1m_reconciled" / D,
+        root / "store" / "normalized" / "tw_price_1m_quarantine" / D,
+        root / "store" / "raw" / "tw_price_1m" / D,
+    ):
+        if rel.exists():
+            import shutil
+
+            shutil.rmtree(rel)
+
+    off, _, res_ts = add_readmitted_day(store, SYMBOL, D)
+    snap_store = LatestMarketSnapshotStore(root / "_tmp_snap.jsonl")
+    proj_report = {}
+    results = reconcile_day(
+        store,
+        off,
+        D,
+        CFG,
+        symbols=[SYMBOL],
+        clock=lambda: res_ts + timedelta(minutes=5),
+        snapshot_store=snap_store,
+        projection_report=proj_report,
+    )
+    assert [r.outcome for r in results] == ["pass"] and proj_report["projected_symbol_days"] == 1
+    snap_view = snap_store.get(SYMBOL, "tw_price_1m")
+    assert snap_view is not None
+    (root / "_tmp_snap.jsonl").unlink()
+
+    # Rebuild D+1 chain against the readmitted D bars & real K4 snapshot lineage.
+    from acceptance.test_intraday_hosted import DMETA, ART
+    from services.execution.lean_runtime import intraday_settlement as st
+    from services.source_ingestion.intraday_reconcile import read_reconciled_rows
+
+    d_rows = read_reconciled_rows(store, SYMBOL, D)
+    last = d_rows[-1]
+    plan = st.plan_next_session_decision(
+        event_time=last["bar_end"],
+        bar_availability_ts=last["bar_availability_ts"],
+        decision_time="2026-11-10T19:00:00+08:00",
+        bar_frequency="1m",
+        horizon_bars=5,
+    )
+    pending = st.pending_record(plan, decision_id="dec-1", symbol=SYMBOL, direction="LONG")
+    dbar = {
+        "market_input_event_time": plan.bar_event_time,
+        "market_input_bar": plan.bar_event_time,
+        "market_input_snapshot_id": "mss-" + "a" * 24,
+        "market_input_ref": "source-ingest://snapshots/mss-" + "a" * 24,
+        "market_input_lineage": copy.deepcopy(snap_view.lineage),
+        "market_data": {"close": 104.0, "open": 100.0, "event_time": plan.bar_event_time, "source_ref": "source-ingest://snapshots/mss-" + "a" * 24},
+    }
+    out = {
+        "decision_id": "dec-1",
+        "symbol": SYMBOL,
+        "tenant_id": "tenant-A",
+        "timestamp": plan.decision_time,
+        "direction": "LONG",
+        "binding_id": "bind-1",
+        "source_worker": "paper-signal-producer",
+        "environment": "paper",
+        "action": "BUY",
+        "strategy_id": "strategy-A",
+        "metadata": {
+            **ART,
+            "is_real_order": False,
+            "is_real_capital": False,
+            "tenant_id": "tenant-A",
+            "persona_id": "persona-A",
+            "persona_capital_binding_id": "pcb-A",
+            "bar_availability_ts": plan.bar_availability_ts,
+            "market_input_bar_frequency": "1m",
+            "decision_time": plan.decision_time,
+            "market_input_observed_at": plan.bar_availability_ts,
+            "execution_target_bar_start": plan.execution_target_bar_start,
+            **dbar,
+        },
+    }
+    pending = {**pending, "binding_id": "bind-1", "decision_out": out}
+    t_rows = read_reconciled_rows(store, SYMBOL, T)
+    settled = st.settle(pending, t_rows, now="2026-11-11T18:00:00+08:00")
+    graded = st.grade(settled, t_rows, now="2026-11-11T18:00:00+08:00")
+    chain = root / CHAIN
+    dmeta = DMETA(plan, "1m")
+    dmeta.update(dbar)
+    write(
+        chain / "decision.json",
+        {
+            "decision_id": "dec-1",
+            "symbol": SYMBOL,
+            "tenant_id": "tenant-A",
+            "timestamp": plan.decision_time,
+            "direction": "LONG",
+            "binding_id": "bind-1",
+            "action": "BUY",
+            "strategy_id": "strategy-A",
+            "source_worker": "paper-signal-producer",
+            "environment": "paper",
+            "metadata": dmeta,
+        },
+    )
+    write(chain / "pending.json", pending)
+    write(chain / "settlement.json", settled)
+    write(chain / "grade.json", graded)
+    return snap_view.lineage
+
+
+def test_rc2_case4_readmitted_d_day_real_k4_snapshot_lineage_passes(root):
+    lin = _setup_readmitted_d_day(root)
+    readmitted_sha = _sha256((root / RECDIR / D / f"{SYMBOL}.readmitted.jsonl.gz").read_bytes())
+    assert lin["content_refs"] == [f"intraday-store://tw_price_1m/{D}/{SYMBOL}?sha256={readmitted_sha}"]
+    report = run(root)
+    assert report["verdict"] == "passed" and report["exit_code"] == 0, report
+    assert D in report["checks"]["sessions"]["sessions"]
+
+
+def test_readmitted_d_day_shape_b_and_two_day_mixed_lineage_passes(root):
+    lin_d = _setup_readmitted_d_day(root)
+    # Force a Shape B rewrite on D so source_refs.minute.readmitted_rows_sha256 is exercised in snapshot lineage.
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    d_rec_path = root / RECDIR / D / f"{SYMBOL}.json"
+    d_rec = json.loads(d_rec_path.read_text())
+    d_rec["config_hash"] = "stale-config-hash"
+    write(d_rec_path, d_rec)
+    res2 = reconcile_symbol_day(store, OfficialDaily([official(SYMBOL, D)], [D]), SYMBOL, D, CFG,
+                                clock=lambda: datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc))
+    assert res2.outcome == "pass" and not res2.unchanged
+    assert "readmitted_rows_sha256" in read_record(store, SYMBOL, D)["source_refs"]["minute"]
+
+    prev = "2026-11-09"
+    prev_sha = json.loads((root / RECDIR_REL / prev / f"{SYMBOL}.json").read_text())["source_refs"]["minute"]["shard_sha256"]
+    mixed = {
+        "source_ids": ["finmind:TaiwanStockKBar"],
+        "connector_ids": ["tw-finmind-kbar-1m"],
+        "content_refs": [
+            f"intraday-store://tw_price_1m/{prev}/{SYMBOL}?sha256={prev_sha}",
+            lin_d["content_refs"][0],
+        ],
+        "ingest_run_ids": [f"intraday-reconcile-{prev}", f"intraday-reconcile-{D}"],
+    }
+    both_lineage(root, lambda m: m.update(market_input_lineage=copy.deepcopy(mixed)))
+    assert run(root)["verdict"] == "passed"
+
+
+def test_readmitted_d_day_lineage_with_quarantined_shard_sha_or_wrong_sha_is_rejected(root):
+    _setup_readmitted_d_day(root)
+    manifest = json.loads((root / "store" / "normalized" / "tw_price_1m" / D / "manifest.json").read_text())
+    bad_shard_path = root / "store" / "normalized" / "tw_price_1m" / D / manifest["symbols"][SYMBOL]["shard"]
+    old_quarantined_sha = _sha256(bad_shard_path.read_bytes())
+
+    def set_sha(sha):
+        both_lineage(
+            root,
+            lambda m: m["market_input_lineage"].update(
+                content_refs=[f"intraday-store://tw_price_1m/{D}/{SYMBOL}?sha256={sha}"]
+            ),
+        )
+
+    set_sha(old_quarantined_sha)
+    assert reason(run(root))["reason"] == "snapshot_lineage_shard_mismatch"
+
+    set_sha("c" * 64)
+    assert reason(run(root))["reason"] == "snapshot_lineage_shard_mismatch"
+
+
+def test_normal_reconciled_day_lineage_still_requires_shard_sha256(root):
+    # Normal reconciled D day still enforces shard_sha256 and rejects any other 64-hex hash.
+    both_lineage(
+        root,
+        lambda m: m["market_input_lineage"].update(
+            content_refs=[f"intraday-store://tw_price_1m/{D}/{SYMBOL}?sha256={'d' * 64}"]
+        ),
+    )
+    assert reason(run(root))["reason"] == "snapshot_lineage_shard_mismatch"
+
+
+def test_readmitted_d_day_resolved_after_decision_time_is_rejected(root):
+    _setup_readmitted_d_day(root)
+    late_res = "2026-11-10T11:30:00Z"  # 19:30 Taipei, after decision_time 19:00+08:00
+    edit(root / "store" / "normalized" / "tw_price_1m_quarantine" / D / f"{SYMBOL}.json", resolved_at=late_res)
+    edit(root / RECDIR / D / f"{SYMBOL}.json", quarantine_resolved_at=late_res)
+    assert not passed(run(root))
+
+
+def test_combined_native_patterns_pass_through_formal_cli_entrypoint(root, capsys):
+    """Exercise all four RC2 native fixes together through acceptance.intraday_hosted.main()."""
+    _setup_readmitted_d_day(root)
+    make_pcb_only(root)
+    rebind_native_lifecycle(root, release_persona_top=None, release_persona_meta="persona-A")
+    edit(
+        root / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"},
+    )
+    # Also ensure another readmitted day (distinct from D and from the unresolved 2026-10-12 quarantine) passes.
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    add_readmitted_day(store, "2317", "2026-11-12")
+
+    code = probe.main([str(root), "--host", HOST, "--store-path", STORE_PATH])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["verdict"] == "passed" and out["exit_code"] == 0, out
+    assert len(out["checks"]["sessions"]["readmitted"]) == 2
+    assert out["checks"]["sessions"]["waived_symbol_days"] == 0
