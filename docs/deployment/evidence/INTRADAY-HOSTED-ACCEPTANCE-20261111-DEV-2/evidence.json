@@ -88,6 +88,9 @@
   "review_round_10_hardening": {
     "1_shard_backed_incoming_raw_refs_trigger_and_early_reason_verification": "Replaced _triggers_shardless_quarantine with _has_existing_key_conflict and _triggers_incoming_quarantine, and removed the orig_raw_hash is None gate in check_quarantine_originals so every verified incoming_raw_refs envelope is normalized via FinMindTaiwanKBarAdapter().normalize_kbar_payload and required to trigger a genuine incoming-raw quarantine regardless of whether an accepted shard exists; when incoming_raw_path fetched_at > q_at across all four incoming-raw quarantine reasons (conflicting_duplicate_minute_bars, unsupported_session_shape, conflicting_duplicate_in_batch, conflicting_content_for_existing_key), requires a distinct earlier ref (<= q_at) matching that exact reason while preserving legitimate existing-key conflicts, shard-backed mixed-reason transitions, and advancing store.clock."
   },
+  "review_round_11_hardening": {
+    "1_independent_original_raw_add_normalization_and_shard_consistency": "In check_quarantine_originals, tagged original raw/add envelopes ('main' vs 'add') and normalized all source_raws via FinMindTaiwanKBarAdapter().normalize_kbar_payload before checking manifest.shard/content_hash: main raw may hold 0 bars for legitimate provider_empty origins while any raw.add-*.jsonl.gz with 0 kept_bars fails closed with raw_source_without_bars. Whenever expected_orig is non-empty or manifest claims a shard, check_quarantine_originals now checks on-disk shard existence before manifest.shard/content_hash (failing closed with missing_original naming normalized/tw_price_1m/<day>/<sym>.jsonl.gz even when manifest shard/content_hash/row_count are nulled), enforces manifest/shard/raw consistency, rejects orphaned on-disk shards when expected_orig is empty, and branches downstream reconciliation_* / conflicting_content_for_existing_key checks on expected_orig while preserving legitimate provider_empty->conflict and provider_empty->raw.add->quarantine paths."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -96,22 +99,22 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 82,
+      "total_collected": 83,
       "batches": [
-        "Slice 0:28: 28 passed in 30.81s (exit 0)",
-        "Slice 28:52: 24 passed in 140.32s (exit 0)",
-        "Slice 52:68: 16 passed in 293.96s (exit 0)",
-        "Slice 68:82: 14 passed in 213.09s (exit 0)"
+        "Slice 0:28: 28 passed in 16.46s (exit 0)",
+        "Slice 28:52: 24 passed in 80.04s (exit 0)",
+        "Slice 52:68: 16 passed in 234.65s (exit 0)",
+        "Slice 68:83: 15 passed in 184.68s (exit 0)"
       ],
-      "summary": "82 passed / 82 collected (0 failed, 0 skipped)"
+      "summary": "83 passed / 83 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 137.94s (exit 0)",
-        "Slice 116:232: 116 passed in 163.83s (exit 0)",
-        "Slice 232:348: 116 passed in 130.22s (exit 0)"
+        "Slice 0:116: 116 passed in 86.94s (exit 0)",
+        "Slice 116:232: 116 passed in 115.03s (exit 0)",
+        "Slice 232:348: 116 passed in 99.86s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
@@ -125,6 +128,8 @@
       "positive_round8_component_revision_mixed_reason_and_backfill_requarantine": "exit 0, verdict=passed, sessions=20, rejected=[] for OfficialDaily._load_components 4-component revision (5000000->1), 3-component unavailable->readmit, mixed-reason unsupported_session_shape->conflicting_duplicate_minute_bars, and backfill->readmit->backfill re-quarantine->readmit",
       "positive_round9_advancing_clock_mixed_same_and_requarantine": "exit 0, verdict=passed, sessions=20, rejected=[] with monotonically advancing store.clock (+1ms/read where q_at < stored_at) across mixed-reason (unsupported_session_shape -> conflicting_duplicate_minute_bars), same-reason repeated quarantine, and backfill -> readmit -> conflicting backfill re-quarantine -> readmit",
       "positive_round10_shard_backed_repeated_existing_key_mixed_adv_clock": "exit 0, verdict=passed, sessions=20, rejected=[] with existing accepted shard + advancing store.clock across repeated same-reason conflicting_duplicate_minute_bars, mixed conflicting_content_for_existing_key -> conflicting_duplicate_minute_bars, and mixed unsupported_session_shape -> conflicting_duplicate_minute_bars",
+      "positive_round11_provider_empty_conflict_and_raw_add_paths": "exit 0, verdict=passed, sessions=20, rejected=[] for original 271-bar shard -> conflict -> readmit, provider_empty -> conflict -> readmit (+ no_official_row re-quarantine -> readmit), and provider_empty -> raw.add 271 bars -> no_official_row -> readmit",
+      "negative_round11_deleted_or_nulled_shard_and_raw_add_tampering": "exit 1, verdict=unproven, sessions=19; deleting original shard (with or without nulling manifest shard/content_hash/row_count=0, including under raw.add) -> missing_original naming normalized/tw_price_1m/2026-11-13/2603.jsonl.gz; nulling manifest with shard present or placing orphan shard under provider_empty -> readmit_quarantine_binding_mismatch; deleting raw.add or adding empty raw.add -> raw_source_without_bars",
       "negative_round10_shard_backed_early_raw_tampering": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when first conflict file deleted and incoming_raw_refs[0] pointed to normal 2603.raw.jsonl.gz, empty [], unsupported_session_shape, or conflicting_content_for_existing_key under shard-backed repeated quarantine, or to normal raw / empty [] under shard-backed mixed existing-key quarantine",
       "negative_round9_advancing_clock_early_raw_tampering": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when raw_0 + incoming_raw_refs[0].response_hash replaced by clean 271 rows or empty [] under mixed-reason advancing clock, or by unsupported_session_shape / clean 271 / empty [] under same-reason advancing clock",
       "negative_round8_component_ref_hash_and_unavailable_tampering": "exit 1, verdict=unproven, sessions=19 (reverting readmitted ref.line_sha256 to quarantine hash -> readmit_quarantine_binding_mismatch; empty line_sha256 / deleted ref / deleted ref.path on sidecar or quarantine detail -> missing_native_source_refs; unavailable shares=2 same hash / available_at=2099 / ref={} -> readmit_quarantine_binding_mismatch)",

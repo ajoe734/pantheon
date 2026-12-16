@@ -677,7 +677,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     if orig_raw_hash is not None:
         need(isinstance(orig_raw_hash, str) and bool(orig_raw_hash.strip()), "raw_source_hash_mismatch")
         orig_raw_rel = f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz"
-        source_raws.append(_verify_quarantine_raw(store.raw_path(code, day), orig_raw_rel, orig_raw_hash))
+        source_raws.append(("main", *_verify_quarantine_raw(store.raw_path(code, day), orig_raw_rel, orig_raw_hash)))
         if raw_dir.is_dir():
             for add_raw in sorted(raw_dir.glob(f"{code}.raw.add-*.jsonl.gz")):
                 add_rel = add_raw.resolve().relative_to(store_root).as_posix()
@@ -685,21 +685,39 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 want_add_hash = add_hdr.get("response_content_hash")
                 need(isinstance(want_add_hash, str) and bool(want_add_hash.strip()), "raw_source_hash_mismatch")
                 need(add_raw.name == f"{code}.raw.add-{want_add_hash[:16]}.jsonl.gz", "raw_source_identity")
-                source_raws.append(_verify_quarantine_raw(add_raw, add_rel, want_add_hash))
+                source_raws.append(("add", *_verify_quarantine_raw(add_raw, add_rel, want_add_hash)))
         verified_raw = True
+
+    expected_orig, supplied_orig = {}, {}
+    for raw_kind, header, raw_rows, got in source_raws:
+        norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+            raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"],
+            provider_published_at=header.get("provider_published_at"),
+        )
+        need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes,
+             "raw_source_not_normalizable")
+        if raw_kind == "add":
+            need(norm.kept_bars > 0, "raw_source_without_bars")
+        for record in norm.records:
+            parsed = record.metadata["normalized_row"]
+            core = tuple(parsed.get(k) for k in BAR_CORE)
+            need(expected_orig.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
+            supplied_orig.setdefault(parsed["bar_start"], set()).add(got)
 
     shard_bytes_sha = shard_content = shard_row_count = None
     ordered_q = shard_fetched_max = orig_by_start = None
-    if entry.get("shard") is not None or entry.get("content_hash") is not None:
+    has_manifest_shard = entry.get("shard") is not None or entry.get("content_hash") is not None
+    if expected_orig or has_manifest_shard:
         if orig_raw_hash is None:
             raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
-        need(entry.get("shard") == f"{code}.jsonl.gz" and isinstance(entry.get("content_hash"), str)
-             and HEX64.fullmatch(entry["content_hash"]) and entry["content_hash"].strip("0"),
-             "readmit_quarantine_binding_mismatch")
+        need(bool(expected_orig), "raw_source_without_bars")
         shard_rel = f"normalized/tw_price_1m/{day}/{code}.jsonl.gz"
         shard_path = store.shard_path(code, day)
         if not shard_path.is_file():
             raise Unproven("missing_original", shard_rel)
+        need(entry.get("shard") == f"{code}.jsonl.gz" and isinstance(entry.get("content_hash"), str)
+             and HEX64.fullmatch(entry["content_hash"]) and entry["content_hash"].strip("0"),
+             "readmit_quarantine_binding_mismatch")
         try:
             q_shard_rows = read_gz_strict(shard_path)
         except Unproven as exc:
@@ -730,24 +748,13 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         shard_row_count = len(q_shard_rows)
         need(entry.get("row_count") == shard_row_count and entry.get("content_hash") == shard_content,
              "content_hash_not_original")
-        expected, supplied = {}, {}
-        for header, raw_rows, got in source_raws:
-            norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
-                raw_rows, symbol=code, session_date=day, fetched_at=header["fetched_at"])
-            need(not norm.conflicting_duplicates and not norm.unsupported_session_minutes,
-                 "raw_source_not_normalizable")
-            need(norm.kept_bars > 0, "raw_source_without_bars")
-            for record in norm.records:
-                parsed = record.metadata["normalized_row"]
-                core = tuple(parsed.get(k) for k in BAR_CORE)
-                need(expected.setdefault(parsed["bar_start"], core) == core, "raw_source_conflict")
-                supplied.setdefault(parsed["bar_start"], set()).add(got)
         shard = {r["bar_start"]: tuple(r.get(k) for k in BAR_CORE) for r in q_shard_rows}
-        need(len(shard) == len(q_shard_rows) and shard == expected, "raw_source_shard_mismatch")
+        need(len(shard) == len(q_shard_rows) and shard == expected_orig, "raw_source_shard_mismatch")
         for row in q_shard_rows:
-            need(ts(row["fetched_at"]) in supplied[row["bar_start"]], "row_fetched_at_not_from_source")
+            need(ts(row["fetched_at"]) in supplied_orig[row["bar_start"]], "row_fetched_at_not_from_source")
     else:
         need(entry.get("row_count") in (0, None), "readmit_quarantine_binding_mismatch")
+        need(not store.shard_path(code, day).exists(), "readmit_quarantine_binding_mismatch")
 
     raw_main_rel = f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz"
     if orig_raw_hash is None:
@@ -912,12 +919,14 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  "readmit_quarantine_binding_mismatch")
 
             if "readmitted_rows_sha256" in detail_minute:
-                if orig_raw_hash is not None:
+                if expected_orig:
                     if shard_bytes_sha is None:
                         raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 else:
                     if not q_in_refs:
-                        raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                        if orig_raw_hash is None:
+                            raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                        raise Unproven("raw_source_without_bars")
                     need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
                 need(set(detail_minute.keys()) <= {"readmitted_rows_sha256", "row_count"},
                      "readmit_quarantine_binding_mismatch")
@@ -937,6 +946,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             else:
                 if not orig_raw_hash:
                     raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                if not expected_orig:
+                    raise Unproven("raw_source_without_bars")
                 if shard_bytes_sha is None:
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(set(detail_minute.keys()) <= {"raw_response_hash", "shard_sha256", "content_hash", "row_count"},
@@ -987,13 +998,15 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  "readmit_quarantine_binding_mismatch")
 
         elif reason == "reconciliation_no_official_row":
-            if orig_raw_hash is not None:
+            if expected_orig:
                 if shard_bytes_sha is None:
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(checked_at >= shard_fetched_max, "readmit_quarantine_binding_mismatch")
             else:
                 if not q_in_refs:
-                    raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                    if orig_raw_hash is None:
+                        raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                    raise Unproven("raw_source_without_bars")
                 need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
                 need(any(got <= checked_at for _, _, got in _prior_refetches()),
                      "readmit_quarantine_binding_mismatch")
@@ -1006,13 +1019,15 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  "readmit_quarantine_binding_mismatch")
 
         else:  # reconciliation_official_row_conflict
-            if orig_raw_hash is not None:
+            if expected_orig:
                 if shard_bytes_sha is None:
                     raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
                 need(checked_at >= shard_fetched_max, "readmit_quarantine_binding_mismatch")
             else:
                 if not q_in_refs:
-                    raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                    if orig_raw_hash is None:
+                        raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+                    raise Unproven("raw_source_without_bars")
                 need(shard_bytes_sha is None, "readmit_quarantine_binding_mismatch")
                 need(any(got <= checked_at for _, _, got in _prior_refetches()),
                      "readmit_quarantine_binding_mismatch")
@@ -1128,6 +1143,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         else:
             if not orig_raw_hash:
                 raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+            if not expected_orig:
+                raise Unproven("raw_source_without_bars")
             if shard_bytes_sha is None:
                 raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
             need(set(detail.keys()) == {"bar_starts", "conflict_count"}, "readmit_quarantine_binding_mismatch")

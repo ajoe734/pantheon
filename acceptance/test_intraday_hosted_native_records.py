@@ -3073,3 +3073,275 @@ def test_round10_shard_backed_repeated_and_mixed_quarantine_early_raw_cli(root, 
     assert cuc_ok == 0 and ruc_ok["verdict"] == "passed", ruc_ok
     assert ruc_ok["checks"]["sessions"]["session_count"] == 20
     assert ruc_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+
+# ------------------------------------------------------------------ Review Round 11 CLI Regressions
+def test_round11_original_raw_add_shard_consistency_and_provider_empty_cli(root, tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    day, sym = "2026-11-13", "2603"
+    base_off = official(sym, day)
+    rev_off = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at,
+        {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-r11-revised")},
+    )
+    clean_bars = bars(sym, day)
+    clean_raw_rows = raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=clean_bars)["raw_rows"]
+    c4 = 101.5 if clean_raw_rows[4]["close"] != 101.5 else 102.5
+    conflict_raw_rows = [*clean_raw_rows, dict(clean_raw_rows[4], close=c4)]
+
+    init_ts = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+    add_ts = datetime.fromisoformat(f"{day}T08:05:00+00:00")
+    q_ts = datetime.fromisoformat(f"{day}T08:15:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+
+    shard_rel = f"normalized/tw_price_1m/{day}/{sym}.jsonl.gz"
+    shard_rel_in_root = f"store/{shard_rel}"
+    manifest_rel = f"store/normalized/tw_price_1m/{day}/manifest.json"
+    raw_dir_rel = f"store/raw/tw_price_1m/{day}"
+
+    # 1. Exact Codex repro: original 271 bars -> conflict quarantine -> readmit.
+    _drop_base_sessions(root)
+    store1 = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    rep0 = BackfillReport()
+    store1.clock = _make_step_clock(init_ts)
+    _store_result(
+        store1, FinMindTaiwanKBarAdapter(), rep0, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": clean_raw_rows}, quota_meta={"fetched_at": f"{day}T08:00:00Z"}),
+        lambda _d: True, clock=store1.clock,
+    )
+    assert rep0.written == 1
+
+    rep1 = BackfillReport()
+    store1.clock = _make_step_clock(q_ts)
+    _store_result(
+        store1, FinMindTaiwanKBarAdapter(), rep1, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": conflict_raw_rows}, quota_meta={"fetched_at": f"{day}T08:15:00Z"}),
+        lambda _d: True, clock=store1.clock,
+    )
+    assert rep1.quarantined == 1
+
+    res_clock1 = _make_step_clock(res_ts)
+    store1.clock = res_clock1
+    res1 = readmit_after_refetch(
+        store1, OfficialDaily([rev_off], [day]), sym, day,
+        [{**b, "fetched_at": rf_ts} for b in clean_bars],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=res_clock1,
+    )
+    assert res1.outcome == "pass", res1
+    c1_ok, r1_ok = _run_cli(root)
+    assert c1_ok == 0 and r1_ok["verdict"] == "passed", r1_ok
+    assert r1_ok["checks"]["sessions"]["session_count"] == 20
+    assert r1_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Neg 1a: delete original shard only -> unproven/19 missing_original naming shard_rel.
+    neg1a = tmp_path / "r11_neg1a_delete_shard"
+    shutil.copytree(root, neg1a)
+    (neg1a / shard_rel_in_root).unlink()
+    c1a, r1a = _run_cli(neg1a)
+    assert c1a == 1 and r1a["verdict"] == "unproven", r1a
+    assert r1a["checks"]["sessions"]["session_count"] == 19
+    assert shard_rel in r1a["missing"]
+    assert any(b["date"] == day and b["reason"] == "missing_original"
+               for b in r1a["checks"]["sessions"]["rejected_symbol_days"]), r1a["checks"]["sessions"]
+
+    # Neg 1b (exact Codex bypass attack): delete shard AND null manifest shard/content_hash/row_count=0 via _write_manifest.
+    neg1b = tmp_path / "r11_neg1b_delete_shard_and_null_manifest"
+    shutil.copytree(root, neg1b)
+    (neg1b / shard_rel_in_root).unlink()
+    neg1b_store = IntradayStore(neg1b / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                clock=_make_step_clock(res_ts))
+    man1b = neg1b_store.read_manifest(day)
+    man1b["symbols"][sym].update(shard=None, content_hash=None, row_count=0)
+    neg1b_store._write_manifest(day, man1b)
+    c1b, r1b = _run_cli(neg1b)
+    assert c1b == 1 and r1b["verdict"] == "unproven", r1b
+    assert r1b["checks"]["sessions"]["session_count"] == 19
+    assert shard_rel in r1b["missing"]
+    assert any(b["date"] == day and b["reason"] == "missing_original"
+               for b in r1b["checks"]["sessions"]["rejected_symbol_days"]), r1b["checks"]["sessions"]
+
+    # Neg 1c: keep shard on disk, null manifest shard/content_hash/row_count=0 -> readmit_quarantine_binding_mismatch.
+    neg1c = tmp_path / "r11_neg1c_null_manifest_only"
+    shutil.copytree(root, neg1c)
+    neg1c_store = IntradayStore(neg1c / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                clock=_make_step_clock(res_ts))
+    man1c = neg1c_store.read_manifest(day)
+    man1c["symbols"][sym].update(shard=None, content_hash=None, row_count=0)
+    neg1c_store._write_manifest(day, man1c)
+    c1c, r1c = _run_cli(neg1c)
+    assert c1c == 1 and r1c["verdict"] == "unproven", r1c
+    assert r1c["checks"]["sessions"]["session_count"] == 19
+    assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+               for b in r1c["checks"]["sessions"]["rejected_symbol_days"]), r1c["checks"]["sessions"]
+
+    # 2. Control Case 1: provider_empty first -> conflict quarantine (shard=None, non-null raw_response_hash) -> readmit.
+    pe_dir = tmp_path / "r11_ctrl1_provider_empty_conflict"
+    build(pe_dir)
+    _drop_base_sessions(pe_dir)
+    pe_store = IntradayStore(pe_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    pe_rep0 = BackfillReport()
+    pe_store.clock = _make_step_clock(init_ts)
+    _store_result(
+        pe_store, FinMindTaiwanKBarAdapter(), pe_rep0, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": []}, quota_meta={"fetched_at": f"{day}T08:00:00Z"}),
+        lambda _d: True, clock=pe_store.clock,
+    )
+    assert pe_rep0.provider_empty == 1
+    assert pe_store.read_manifest(day)["symbols"][sym]["raw_response_hash"] is not None
+    assert pe_store.read_manifest(day)["symbols"][sym].get("shard") is None
+
+    pe_rep1 = BackfillReport()
+    pe_store.clock = _make_step_clock(q_ts)
+    _store_result(
+        pe_store, FinMindTaiwanKBarAdapter(), pe_rep1, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": conflict_raw_rows}, quota_meta={"fetched_at": f"{day}T08:15:00Z"}),
+        lambda _d: True, clock=pe_store.clock,
+    )
+    assert pe_rep1.quarantined == 1
+    assert pe_store.read_manifest(day)["symbols"][sym]["shard"] is None
+
+    pe_res_clock = _make_step_clock(res_ts)
+    pe_store.clock = pe_res_clock
+    assert readmit_after_refetch(
+        pe_store, OfficialDaily([rev_off], [day]), sym, day,
+        [{**b, "fetched_at": rf_ts} for b in clean_bars],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=pe_res_clock,
+    ).outcome == "pass"
+    cpe_ok, rpe_ok = _run_cli(pe_dir)
+    assert cpe_ok == 0 and rpe_ok["verdict"] == "passed", rpe_ok
+    assert rpe_ok["checks"]["sessions"]["session_count"] == 20
+    assert rpe_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Neg 2 (Control Case 1): orphaned shard on disk while manifest has shard=None -> readmit_quarantine_binding_mismatch.
+    pe_orphan = tmp_path / "r11_ctrl1_orphan_shard"
+    shutil.copytree(pe_dir, pe_orphan)
+    orphan_target = pe_orphan / shard_rel_in_root
+    orphan_target.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(orphan_target, "wt", encoding="utf-8") as handle:
+        for row in clean_bars:
+            handle.write(_canonical({**row, "fetched_at": f"{day}T08:00:00Z"}) + "\n")
+    cpe_bad, rpe_bad = _run_cli(pe_orphan)
+    assert cpe_bad == 1 and rpe_bad["verdict"] == "unproven", rpe_bad
+    assert rpe_bad["checks"]["sessions"]["session_count"] == 19
+    assert any(b["date"] == day and b["reason"] == "readmit_quarantine_binding_mismatch"
+               for b in rpe_bad["checks"]["sessions"]["rejected_symbol_days"]), rpe_bad["checks"]["sessions"]
+
+    # Control Case 1 follow-up: provider_empty -> conflict -> readmit -> reconcile_symbol_day (no_official_row) -> readmit.
+    pe_requar_dir = tmp_path / "r11_ctrl1_requar_no_official"
+    shutil.copytree(pe_dir, pe_requar_dir)
+    pe_rq_store = IntradayStore(pe_requar_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                clock=STORE_CLOCK)
+    rq_ts = datetime.fromisoformat(f"{day}T10:15:00+00:00")
+    rf2_ts = f"{day}T10:30:00+00:00"
+    res2_ts = datetime.fromisoformat(f"{day}T11:00:00+00:00")
+    pe_rq_store.clock = _make_step_clock(rq_ts)
+    rq_res = reconcile_symbol_day(pe_rq_store, OfficialDaily([], [day]), sym, day, CFG, clock=_make_step_clock(rq_ts))
+    assert rq_res.outcome == "no_official_row"
+    good_rows2 = bars(sym, day)
+    good_rows2[-1]["close"] = 108.0
+    rev_off2 = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low,
+        probe.Decimal("108.0"), base_off.volume, base_off.available_at,
+        {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-r11-revised-2")},
+    )
+    pe_rq_store.clock = _make_step_clock(res2_ts)
+    assert readmit_after_refetch(
+        pe_rq_store, OfficialDaily([rev_off2], [day]), sym, day,
+        [{**b, "fetched_at": rf2_ts} for b in good_rows2],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf2_ts, rows=good_rows2), clock=_make_step_clock(res2_ts),
+    ).outcome == "pass"
+    assert len(read_reconciled_rows(pe_rq_store, sym, day)) == 271
+    crq_ok, rrq_ok = _run_cli(pe_requar_dir)
+    assert crq_ok == 0 and rrq_ok["verdict"] == "passed", rrq_ok
+    assert rrq_ok["checks"]["sessions"]["session_count"] == 20
+    assert rrq_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # 3. Control Case 2: provider_empty -> raw.add 271 bars -> no_official_row quarantine -> readmit.
+    add_dir = tmp_path / "r11_ctrl2_provider_empty_then_raw_add"
+    build(add_dir)
+    _drop_base_sessions(add_dir)
+    add_store = IntradayStore(add_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    a_rep0 = BackfillReport()
+    add_store.clock = _make_step_clock(init_ts)
+    _store_result(
+        add_store, FinMindTaiwanKBarAdapter(), a_rep0, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": []}, quota_meta={"fetched_at": f"{day}T08:00:00Z"}),
+        lambda _d: True, clock=add_store.clock,
+    )
+    assert a_rep0.provider_empty == 1
+
+    a_rep1 = BackfillReport()
+    add_store.clock = _make_step_clock(add_ts)
+    _store_result(
+        add_store, FinMindTaiwanKBarAdapter(), a_rep1, sym, date.fromisoformat(day), day,
+        SimpleNamespace(payload={"data": clean_raw_rows}, quota_meta={"fetched_at": f"{day}T08:05:00Z"}),
+        lambda _d: True, clock=add_store.clock,
+    )
+    assert a_rep1.written == 1
+    add_files = sorted((add_dir / raw_dir_rel).glob(f"{sym}.raw.add-*.jsonl.gz"))
+    assert len(add_files) == 1
+    assert add_store.read_manifest(day)["symbols"][sym]["shard"] == f"{sym}.jsonl.gz"
+
+    add_store.clock = _make_step_clock(q_ts)
+    a_q = reconcile_symbol_day(add_store, OfficialDaily([], [day]), sym, day, CFG, clock=_make_step_clock(q_ts))
+    assert a_q.outcome == "no_official_row"
+
+    a_res_clock = _make_step_clock(res_ts)
+    add_store.clock = a_res_clock
+    assert readmit_after_refetch(
+        add_store, OfficialDaily([rev_off], [day]), sym, day,
+        [{**b, "fetched_at": rf_ts} for b in clean_bars],
+        CFG, raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts), clock=a_res_clock,
+    ).outcome == "pass"
+    assert len(read_reconciled_rows(add_store, sym, day)) == 271
+    ca_ok, ra_ok = _run_cli(add_dir)
+    assert ca_ok == 0 and ra_ok["verdict"] == "passed", ra_ok
+    assert ra_ok["checks"]["sessions"]["session_count"] == 20
+    assert ra_ok["checks"]["sessions"]["rejected_symbol_days"] == []
+
+    # Neg 3a (Control Case 2): delete raw.add-* leaving empty raw.jsonl.gz + shard -> raw_source_without_bars.
+    neg3a = tmp_path / "r11_ctrl2_neg3a_delete_raw_add"
+    shutil.copytree(add_dir, neg3a)
+    for p in (neg3a / raw_dir_rel).glob(f"{sym}.raw.add-*.jsonl.gz"):
+        p.unlink()
+    c3a, r3a = _run_cli(neg3a)
+    assert c3a == 1 and r3a["verdict"] == "unproven", r3a
+    assert r3a["checks"]["sessions"]["session_count"] == 19
+    assert any(b["date"] == day and b["reason"] == "raw_source_without_bars"
+               for b in r3a["checks"]["sessions"]["rejected_symbol_days"]), r3a["checks"]["sessions"]
+
+    # Neg 3b (Control Case 2): delete shard AND null manifest shard/content_hash/row_count=0 with raw.add-* intact -> missing_original.
+    neg3b = tmp_path / "r11_ctrl2_neg3b_delete_shard_and_null_manifest"
+    shutil.copytree(add_dir, neg3b)
+    (neg3b / shard_rel_in_root).unlink()
+    neg3b_store = IntradayStore(neg3b / "store", usage_fn=lambda p: SimpleNamespace(free=10**13),
+                                clock=_make_step_clock(res_ts))
+    man3b = neg3b_store.read_manifest(day)
+    man3b["symbols"][sym].update(shard=None, content_hash=None, row_count=0)
+    neg3b_store._write_manifest(day, man3b)
+    c3b, r3b = _run_cli(neg3b)
+    assert c3b == 1 and r3b["verdict"] == "unproven", r3b
+    assert r3b["checks"]["sessions"]["session_count"] == 19
+    assert shard_rel in r3b["missing"]
+    assert any(b["date"] == day and b["reason"] == "missing_original"
+               for b in r3b["checks"]["sessions"]["rejected_symbol_days"]), r3b["checks"]["sessions"]
+
+    # Neg 3c (Control Case 2): add an empty raw.add-*.jsonl.gz alongside valid raw.add-* -> raw_source_without_bars.
+    neg3c = tmp_path / "r11_ctrl2_neg3c_empty_raw_add"
+    shutil.copytree(add_dir, neg3c)
+    empty_add_hash = _stable_hash({"rows": []})
+    empty_add_path = neg3c / raw_dir_rel / f"{sym}.raw.add-{empty_add_hash[:16]}.jsonl.gz"
+    _write_raw_gz(empty_add_path, {
+        "dataset": "TaiwanStockKBar", "symbol": sym, "session_date": day,
+        "fetched_at": f"{day}T08:06:00Z", "response_content_hash": empty_add_hash,
+        "raw_row_count": 0, "raw_rows": [],
+    })
+    c3c, r3c = _run_cli(neg3c)
+    assert c3c == 1 and r3c["verdict"] == "unproven", r3c
+    assert r3c["checks"]["sessions"]["session_count"] == 19
+    assert any(b["date"] == day and b["reason"] == "raw_source_without_bars"
+               for b in r3c["checks"]["sessions"]["rejected_symbol_days"]), r3c["checks"]["sessions"]
