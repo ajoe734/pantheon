@@ -1,0 +1,74 @@
+{
+  "task": "ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "d6f09a3bcf64d7f384f67268f69e7c788af4f86b (origin/dev)",
+  "tested_code_head": "16613a60567fb24864522e51d716158e3e09da85",
+  "note_on_head": "the evidence file is the only change after the tested head; no code changed after it",
+  "change": {
+    "limit": "docker-compose.yml: DEV_MEM_LIMIT_ALPHA_REPLICATION_WORKER default 768m -> 1024m; no other service, flag or compose file; ALPHA_REPLICATION_CARD_ADMISSION_ENABLED stays 0",
+    "reserve": "revalidation_worker._memory_refusal_now default increment: tds.EVALUATION_MEMORY_INCREMENT_BYTES (448 MiB) -> tds.SEARCH_COLD_BYTES (640 MiB); no second constant. All four checks of the worker (readiness, evaluation, template step after a card read, refused-read bookkeeping) go through memory_refusal and take this default. 90% rule, reason format market_evaluation_over_memory:<rss>+<increment>:<limit> and process replacement unchanged. EVALUATION_MEMORY_INCREMENT_BYTES and template search code unchanged.",
+    "start_line": "RSS at most 281.6 MiB is admitted at the 1024 MiB limit (before: 243.2 MiB at 768 MiB)",
+    "comments_corrected": ["revalidation_worker.py (container limit, memory_refusal docstring, check_market_memory_or_in_flight, _process_entry docstring)", "replication_controller.py (start_template_evaluation, card_blocked_by_retained_memory)", "card_production_wiring.py (768 MiB worker)", "template_demand_search.py comment only (448 MiB export for the revalidation worker)", "tests: comments naming 243/448/768 MiB"]
+  },
+  "tests_changed_to_new_contract": {
+    "rule": "768 MiB -> 1024 MiB, 448 MiB -> 640 MiB, 244/243 MiB -> 282/281 MiB, 243.2 -> 281.6 MiB, 805306368 -> 1073741824 in reason strings. No assertion weakened: the same refuse-above/pass-at-the-line pairs, the same reasons, the same counts.",
+    "files": {
+      "services/research/alpha_replication/test_replication_controller.py": "probe limits 768->1024 MiB (30 lines); _OVER_MEMORY reason string; 350 MiB retention reasons now +640:1024; start-line comments",
+      "services/research/alpha_replication/test_revalidation_worker.py": "_default_memory_probe limit 768->1024 MiB",
+      "services/research/tests/test_card_gate_evaluation_ready.py": "probe limits 768->1024 MiB; line pairs memory_refusal(244)/(243) -> (282)/(281) at 7 places; reason strings 448/768 -> 640/1024 at 7 places; docstrings",
+      "services/research/tests/test_card_admission_production_integration.py": "World container_memory_limit_bytes 768 -> 1024 MiB",
+      "services/research/tests/test_gate_market_fundamentals.py": "memory_probe limits 768 -> 1024 MiB (not in the scoped list; it fails at 768 MiB with the 640 MiB reserve, 100+640 > 90% of 768)",
+      "services/research/tests/test_card_admission_unserved_inputs.py": "memory_probe limits 768 -> 1024 MiB (same reason)",
+      "services/research/tests/test_hypothesis_card_gate_candidate.py": "memory_probe limit 768 -> 1024 MiB (same reason)",
+      "services/research/tests/test_template_pass_governance_wiring.py": "comment only",
+      "scripts/test_compose_memory_limits.py": "floor for alpha-replication-worker 512 -> 1024"
+    },
+    "new_tests": [
+      "test_the_reserve_is_template_searchs_cold_reserve_under_the_1024_mib_limit: passes at 61 MiB (idle) and 281 MiB, refuses at 282 MiB with market_evaluation_over_memory:<282 MiB>+<640 MiB>:<1024 MiB>; asserts SEARCH_COLD_BYTES == 640 MiB",
+      "test_a_complete_template_cycle_is_not_stopped_by_the_larger_reserve: 18 batches then cycle_completed through the wrapped scheduler with 500 MiB retained by the batches, no card read, nothing refused",
+      "existing: test_a_card_deferred_for_retained_memory_is_evaluated_once_the_process_image_is_replaced (next card refused, image replaced, card evaluated), test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement, test_memory_the_template_itself_retains_does_not_stop_its_due_cycle"
+    ]
+  },
+  "budget_records": {
+    "evidence_json": "docs/deployment/evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json: alpha-replication-worker limit 1024m / 1024, floor exception text, sum_limits_mib 86656 -> 86912",
+    "budget_doc": "docs/deployment/dev-container-memory-budget.md: exception paragraph, table row (1024m, 4.0x), sum of all limits 87808 -> 88064 MiB (86.0 GiB) = 2.74x host RAM (ratio unchanged at two decimals: 88064/32086 = 2.745)",
+    "exception_reason": "still an exception to the 1.5x rule: the check bounds the evaluation below 90% of the limit (921.6 MiB) and the highest measured peak is 919 MiB",
+    "test": "scripts/test_compose_memory_limits.py: 8 passed; floor for this worker is 1024"
+  },
+  "measurement_local_only": {
+    "harness": "~/claude-evidence/inventory/rc3-card-memory-20261215/limit_1024/h2 (mixed.py, observe.py, sum.py) from the source document, unchanged except template_cycle wait 300 s -> 1200 s because 18 batches under four concurrent containers took more than 300 s (first attempt failed on that wait, no OOM)",
+    "setup": "docker, image rc3-ac1-repro:local (python 3.11, pinned lock), code = git archive of the task head, --memory 1024m --memory-swap 1024m, copy of the hosted store (large) and a synthetic 540-day store (small); real controller tick, backtest protocol and gate; hosted not read or written",
+    "runs": [
+      {"scenario": "highest admitted start RSS (ballast 280 MiB, RSS 281 MiB at the check; 282 is refused, see next)", "runs": [
+        {"run": 1, "peak_cgroup_mib": 1023, "peak_anon_mib": 913, "oom_killed": false, "result": "card evaluated; run 1 was one of four containers started together and was charged about 110 MiB of reclaimable page cache of the shared store"},
+        {"run": 2, "peak_cgroup_mib": 925, "peak_anon_mib": 909, "oom_killed": false, "result": "card evaluated"},
+        {"run": 3, "peak_cgroup_mib": 922, "peak_anon_mib": 908, "oom_killed": false, "result": "card evaluated"},
+        {"run": 4, "peak_cgroup_mib": 925, "peak_anon_mib": 909, "oom_killed": false, "result": "card evaluated"}
+      ]},
+      {"scenario": "start RSS 282 MiB (ballast 281)", "peak_cgroup_mib": 271, "oom_killed": false, "result": "refused market_evaluation_over_memory:295362560+671088640:1073741824 on every tick, nothing evaluated, as intended"},
+      {"scenario": "two large cards", "peak_cgroup_mib": 900, "peak_anon_mib": 739, "oom_killed": false, "result": "card 1 evaluated; card 2 refused at 655532032+671088640:1073741824; image replaced; card 2 evaluated"},
+      {"scenario": "full template cycle (18 batches, RSS 489 MiB after the cycle) then a card", "peak_cgroup_mib": 777, "oom_killed": false, "result": "18 batches finished; card refused at 307306496+671088640:1073741824; image replaced; card evaluated"}
+    ],
+    "pass_criteria": {
+      "no_oom_kill": "met in every run",
+      "every_card_evaluated_or_refused_with_the_named_reason_and_evaluated_after_replacement": "met",
+      "peak_cgroup_at_most_922_mib": "NOT MET at the exact admitted maximum: 925 MiB in two of four runs (3 MiB over, 99 MiB under the 1024 MiB limit), 922 in one, 1023 in the first concurrent run (page cache charge); anon peak 908-913 MiB stays under 922 in all. Two large cards (900) and the template cycle (777) are under 922."
+    },
+    "interpretation": "The 640 MiB reserve bounds RSS + 640 at 921.6 MiB, but the measured increase of an evaluation from an RSS-281 start is about 645 MiB cgroup (the source document measured 919 from RSS 278). The reserve and the limit are fixed by the task; this is reported to the reviewer and coordinator as a residual finding, not changed here. A reserve of about 650 MiB would meet the 922 line exactly; the margin to an OOM kill is still 99 MiB."
+  },
+  "validation": {
+    "branch_ci_command": "python -m pytest -q -n 4 --dist=loadfile services/research (CI venv recipe of branch-ci.yml research-suite: python 3.12, requirements.txt, quantlib, mlflow, vectorbt, statsmodels 0.15.0, ruptures 1.1.10, pytest-xdist 3.6.1; pip check clean)",
+    "run_as": "two bounded foreground batches with -n 10 (not -n 4) to fit the tool time limit: services/research/tests = 774 passed, 116 skipped; the rest of services/research = 952 passed, 1 skipped; total 1726 passed, 117 skipped, 0 failed (1843 collected)",
+    "first_run_failure": "the first run of services/research/tests failed test_gate_market_fundamentals.py::test_two_of_60_coverage_hold... because it states a 768 MiB probe; fixed by moving it (and three more files) to 1024 MiB, then the whole suite passed",
+    "compose": "pytest scripts/test_compose_memory_limits.py: 8 passed",
+    "focused": "alpha worker files + compose test: 186 passed (before the extra test files)"
+  },
+  "runtime_budget": "256 MiB more ceiling for one container (alpha-replication-worker 768 -> 1024 MiB; sum of dev limits +256 MiB); no new store, file, table, queue, cache, image or scheduled job",
+  "not_touched": ["card admission flag (stays 0)", "gate thresholds", "deploy path", "staging and production files", "docs/operations/problem-register.md", "hosted"],
+  "hosted_acceptance_for_coordinator": "read-only after deploy: container limit 1,073,741,824 bytes, deployed check reserves 640 MiB, ALPHA_REPLICATION_CARD_ADMISSION_ENABLED still 0, 600 one-second samples with no restart and no OOM kill; no card evaluation on hosted in this task",
+  "residual_findings": [
+    "Peak cgroup 925 MiB at the exact admitted maximum is 3 MiB over the 922 MiB pass line of acceptance 5 (anon 909 is under it); decision needed: accept, or a reserve of about 650 MiB.",
+    "Cards using fundamentals, index or flow inputs (general replay path) are not measured, as stated in the source document."
+  ]
+}
