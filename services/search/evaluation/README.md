@@ -26,6 +26,41 @@ usefulness outcome marked helpful, or that already exists in
 `retrieval_query_labels`. A source that was never returned cannot be labelled.
 Persona-private rows are read only under an explicit `--persona` scope with RLS.
 
+## Read-only cohort inventory
+
+For `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`, run this in the authorized
+environment before scheduling a five-mode comparison. Use the same tenant,
+persona scopes, owner sources and read limits as the intended evaluation.
+
+```bash
+python -m services.search.evaluation.run_retrieval_eval --inventory-only \
+  --tenant <tenant> --persona <authorized-persona> [--persona ...]
+```
+
+The inventory uses the normal RLS read, label recovery, eligibility filters,
+query grouping and minimum/diversity gate. It stops before replay and scoring.
+It ignores `--replay-contexts` and `--evidence-store` and requires no signing
+key. Standard output and an optional `--report` file contain the same aggregate
+JSON. Omit `--report` for stdout only.
+
+| Status | Exit | How to interpret the counts |
+| --- | --- | --- |
+| `inventory` | 0 | The read finished. Zero is a valid result. Check `reasons` even on exit 0. |
+| `inventory_partial` | 2 | Only observed counts are shown. The query or owner read was truncated, or an owner source was unavailable. |
+| `unavailable` | 2 | The inventory or report write failed. There are no counts to interpret. |
+
+`queries_scanned` counts requests. `qualified_queries` counts distinct eligible
+labelled identities, the same denominator as `comparison.batch_queries`.
+`required_queries` is currently 150. The reasons include `batch_below_threshold`,
+`templated_queries` or `label_mismatch` when applicable.
+
+`recorded_context_queries` counts identities where **every** request in the
+group has a nonempty persisted context object. `missing_context_queries` counts
+the rest, including mixed groups. Presence alone says nothing about signature
+validity, compatible scopes or replayability. The inventory makes no acceptance
+or model selection decision. Run the formal command without `--inventory-only`
+for signature checks, replay and scoring. Its `keyword_terms` refusals still apply.
+
 ## Report
 
 | Field | Meaning |
