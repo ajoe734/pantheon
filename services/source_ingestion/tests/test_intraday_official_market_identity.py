@@ -20,6 +20,7 @@ from services.source_ingestion.intraday_reconcile import (
     OfficialDaily,
     OfficialRow,
     read_reconciled_rows,
+    read_record,
     readmit_after_refetch,
     reconcile_symbol_day,
 )
@@ -506,3 +507,248 @@ def test_daily_bars_publish_time_limit_and_refetch_timestamp_gate(tmp_path: Path
     )
     assert ok.outcome == "pass"
     assert len(read_reconciled_rows(q_store, "2330", DAY)) == 271
+
+
+@pytest.mark.parametrize("mode,expected_line", [("prepend", 2), ("append", 1)])
+def test_passed_day_refreshes_when_later_alias_is_prepended_or_appended(
+    tmp_path: Path, mode: str, expected_line: int
+) -> None:
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars())
+    off_root = _write_run_files(
+        tmp_path / "off",
+        [_line(_quote("2330.TWSE", available_time=f"{DAY}T06:30:00Z"))],
+    )
+    res1 = _run(store, OfficialDaily.from_snapshot(off_root, reader="run_files"))
+    assert res1.outcome == "pass" and not res1.unchanged
+    assert res1.reconciled_at == f"{DAY}T09:00:00Z"
+    assert res1.bar_availability_ts == f"{DAY}T09:00:00Z"
+    assert res1.official_available_at == f"{DAY}T06:30:00Z"
+    rec1 = read_record(store, "2330", DAY)
+    assert rec1 is not None
+    assert rec1["source_refs"]["official"]["line"] == 1
+    assert "official_rows" not in rec1["source_refs"]
+
+    twse_line = _line(_quote("2330.TWSE", available_time=f"{DAY}T06:30:00Z"))
+    bare_late_line = _line(_quote("2330", available_time=f"{DAY}T10:00:00Z"))
+    lines = [bare_late_line, twse_line] if mode == "prepend" else [twse_line, bare_late_line]
+    _write_run_files(tmp_path / "off", lines)
+    off2 = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    t11 = NOW + timedelta(hours=2)
+
+    ro = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t11, write=False)
+    assert ro.outcome == "pass" and not ro.unchanged
+    assert ro.official_available_at == f"{DAY}T10:00:00Z"
+    assert ro.reconciled_at == f"{DAY}T11:00:00Z"
+    assert ro.bar_availability_ts == f"{DAY}T11:00:00Z"
+    assert ro.source_refs["official"]["line"] == expected_line
+    assert len(ro.source_refs["official_rows"]) == 2
+    assert read_record(store, "2330", DAY)["reconciled_at"] == f"{DAY}T09:00:00Z"
+
+    res2 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t11)
+    assert res2.outcome == "pass" and not res2.unchanged
+    assert res2.official_available_at == f"{DAY}T10:00:00Z"
+    assert res2.reconciled_at == f"{DAY}T11:00:00Z"
+    assert res2.bar_availability_ts == f"{DAY}T11:00:00Z"
+    rec2 = read_record(store, "2330", DAY)
+    assert rec2 is not None
+    assert rec2["official_available_at"] == f"{DAY}T10:00:00Z"
+    assert rec2["reconciled_at"] == f"{DAY}T11:00:00Z"
+    assert rec2["bar_availability_ts"] == f"{DAY}T11:00:00Z"
+    assert rec2["source_refs"]["official"] == res2.source_refs["official"]
+    assert rec2["source_refs"]["official"]["line"] == expected_line
+    assert rec2["official_row_hash"] == rec2["source_refs"]["official"]["line_sha256"]
+    assert rec2["source_refs"]["official_rows"] == res2.source_refs["official_rows"]
+    assert [r["line"] for r in rec2["source_refs"]["official_rows"]] == [1, 2]
+    assert len({r["line_sha256"] for r in rec2["source_refs"]["official_rows"]}) == 2
+    rows2 = read_reconciled_rows(store, "2330", DAY)
+    assert len(rows2) == 271
+    assert all(r["reconciled_at"] == f"{DAY}T11:00:00Z" for r in rows2)
+    assert all(r["bar_availability_ts"] == f"{DAY}T11:00:00Z" for r in rows2)
+
+    t12 = NOW + timedelta(hours=3)
+    res3 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t12)
+    assert res3.outcome == "pass" and res3.unchanged
+    assert res3.reconciled_at == f"{DAY}T11:00:00Z"
+    assert res3.bar_availability_ts == f"{DAY}T11:00:00Z"
+    assert res3.official_available_at == f"{DAY}T10:00:00Z"
+    assert res3.source_refs["official"] == rec2["source_refs"]["official"]
+    assert res3.source_refs["official_rows"] == rec2["source_refs"]["official_rows"]
+
+
+def test_passed_day_refreshes_when_same_time_aliases_swap_order_and_keeps_unchanged(tmp_path: Path) -> None:
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars())
+    twse_line = _line(_quote("2330.TWSE", available_time=f"{DAY}T06:30:00Z"))
+    bare_line = _line(_quote("2330", available_time=f"{DAY}T06:30:00Z"))
+    off_root = _write_run_files(tmp_path / "off", [twse_line, bare_line])
+    off1 = OfficialDaily.from_snapshot(off_root, reader="run_files")
+
+    res1 = _run(store, off1)
+    assert res1.outcome == "pass" and not res1.unchanged
+    assert res1.reconciled_at == f"{DAY}T09:00:00Z"
+    rec1 = read_record(store, "2330", DAY)
+    assert rec1 is not None
+    assert rec1["source_refs"]["official"]["line"] == 1
+    assert [r["line"] for r in rec1["source_refs"]["official_rows"]] == [1, 2]
+
+    t10 = NOW + timedelta(hours=1)
+    res2 = reconcile_symbol_day(store, off1, "2330", DAY, CFG, clock=lambda: t10)
+    assert res2.outcome == "pass" and res2.unchanged
+    assert res2.reconciled_at == f"{DAY}T09:00:00Z"
+
+    _write_run_files(tmp_path / "off", [bare_line, twse_line])
+    off_swapped = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    t11 = NOW + timedelta(hours=2)
+    res3 = reconcile_symbol_day(store, off_swapped, "2330", DAY, CFG, clock=lambda: t11)
+    assert res3.outcome == "pass" and not res3.unchanged
+    assert res3.reconciled_at == f"{DAY}T11:00:00Z"
+    assert res3.bar_availability_ts == f"{DAY}T11:00:00Z"
+    rec3 = read_record(store, "2330", DAY)
+    assert rec3 is not None
+    assert rec3["source_refs"]["official"] == res3.source_refs["official"]
+    assert rec3["source_refs"]["official"]["line"] == 2
+    assert rec3["official_row_hash"] == rec3["source_refs"]["official"]["line_sha256"]
+    assert rec3["source_refs"]["official_rows"][0]["line_sha256"] == rec1["source_refs"]["official_rows"][1]["line_sha256"]
+    assert rec3["source_refs"]["official_rows"][1]["line_sha256"] == rec1["source_refs"]["official_rows"][0]["line_sha256"]
+    rows3 = read_reconciled_rows(store, "2330", DAY)
+    assert len(rows3) == 271 and all(r["bar_availability_ts"] == f"{DAY}T11:00:00Z" for r in rows3)
+
+    t12 = NOW + timedelta(hours=3)
+    res4 = reconcile_symbol_day(store, off_swapped, "2330", DAY, CFG, clock=lambda: t12)
+    assert res4.outcome == "pass" and res4.unchanged
+    assert res4.reconciled_at == f"{DAY}T11:00:00Z"
+
+
+@pytest.mark.parametrize("mode,expected_line", [("prepend", 2), ("append", 1)])
+def test_readmitted_day_refreshes_on_later_alias_and_preserves_unchanged_reruns(
+    tmp_path: Path, mode: str, expected_line: int
+) -> None:
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    twse_line = _line(_quote("2330.TWSE", available_time=f"{DAY}T06:30:00Z"))
+    off_root = _write_run_files(tmp_path / "off", [twse_line])
+    off1 = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    assert _run(store, off1).outcome == "fail"
+
+    t_readmit = NOW + timedelta(minutes=45)
+    readmit = readmit_after_refetch(
+        store, off1, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: t_readmit
+    )
+    assert readmit.outcome == "pass" and readmit.reconciled_at == f"{DAY}T09:45:00Z"
+    rec1 = read_record(store, "2330", DAY)
+    assert rec1 is not None and rec1["kind"] == "readmitted"
+    q_resolved, q_quarantined = rec1["quarantine_resolved_at"], rec1["quarantine_quarantined_at"]
+
+    t10 = NOW + timedelta(hours=1)
+    rerun_same = reconcile_symbol_day(store, off1, "2330", DAY, CFG, clock=lambda: t10)
+    assert rerun_same.outcome == "pass" and rerun_same.unchanged
+    assert rerun_same.reconciled_at == f"{DAY}T09:45:00Z"
+
+    bare_late = _line(_quote("2330", available_time=f"{DAY}T10:00:00Z"))
+    _write_run_files(tmp_path / "off", [bare_late, twse_line] if mode == "prepend" else [twse_line, bare_late])
+    off2 = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    t11 = NOW + timedelta(hours=2)
+    res2 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t11)
+    assert res2.outcome == "pass" and not res2.unchanged
+    assert res2.official_available_at == f"{DAY}T10:00:00Z"
+    assert res2.reconciled_at == f"{DAY}T11:00:00Z"
+    assert res2.bar_availability_ts == f"{DAY}T11:00:00Z"
+
+    rec2 = read_record(store, "2330", DAY)
+    assert rec2 is not None
+    assert rec2["kind"] == "readmitted"
+    assert rec2["quarantine_resolved_at"] == q_resolved
+    assert rec2["quarantine_quarantined_at"] == q_quarantined
+    assert rec2["official_available_at"] == f"{DAY}T10:00:00Z"
+    assert rec2["reconciled_at"] == f"{DAY}T11:00:00Z"
+    assert rec2["source_refs"]["official"] == res2.source_refs["official"]
+    assert rec2["source_refs"]["official"]["line"] == expected_line
+    assert len(rec2["source_refs"]["official_rows"]) == 2
+    rows2 = read_reconciled_rows(store, "2330", DAY)
+    assert len(rows2) == 271 and all(r["bar_availability_ts"] == f"{DAY}T11:00:00Z" for r in rows2)
+
+    t12 = NOW + timedelta(hours=3)
+    res3 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t12)
+    assert res3.outcome == "pass" and res3.unchanged
+    assert res3.reconciled_at == f"{DAY}T11:00:00Z"
+
+
+def test_readmitted_day_refreshes_on_same_time_alias_order_swap(tmp_path: Path) -> None:
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    twse_line = _line(_quote("2330.TWSE", available_time=f"{DAY}T06:30:00Z"))
+    bare_line = _line(_quote("2330", available_time=f"{DAY}T06:30:00Z"))
+    off_root = _write_run_files(tmp_path / "off", [twse_line, bare_line])
+    off1 = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    assert _run(store, off1).outcome == "fail"
+
+    t_readmit = NOW + timedelta(minutes=45)
+    readmit = readmit_after_refetch(
+        store, off1, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: t_readmit
+    )
+    assert readmit.outcome == "pass"
+    rec1 = read_record(store, "2330", DAY)
+    assert rec1 is not None and rec1["kind"] == "readmitted"
+    assert rec1["source_refs"]["official"]["line"] == 1
+    assert len(rec1["source_refs"]["official_rows"]) == 2
+
+    t10 = NOW + timedelta(hours=1)
+    res_same = reconcile_symbol_day(store, off1, "2330", DAY, CFG, clock=lambda: t10)
+    assert res_same.outcome == "pass" and res_same.unchanged
+    assert res_same.reconciled_at == f"{DAY}T09:45:00Z"
+
+    _write_run_files(tmp_path / "off", [bare_line, twse_line])
+    off_swapped = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    t11 = NOW + timedelta(hours=2)
+    res_swap = reconcile_symbol_day(store, off_swapped, "2330", DAY, CFG, clock=lambda: t11)
+    assert res_swap.outcome == "pass" and not res_swap.unchanged
+    assert res_swap.reconciled_at == f"{DAY}T11:00:00Z"
+    rec2 = read_record(store, "2330", DAY)
+    assert rec2 is not None and rec2["kind"] == "readmitted"
+    assert rec2["source_refs"]["official"]["line"] == 2
+    assert rec2["source_refs"]["official_rows"][0]["line_sha256"] == rec1["source_refs"]["official_rows"][1]["line_sha256"]
+    assert rec2["source_refs"]["official_rows"][1]["line_sha256"] == rec1["source_refs"]["official_rows"][0]["line_sha256"]
+    rows2 = read_reconciled_rows(store, "2330", DAY)
+    assert len(rows2) == 271 and all(r["bar_availability_ts"] == f"{DAY}T11:00:00Z" for r in rows2)
+
+    t12 = NOW + timedelta(hours=3)
+    res_unchanged = reconcile_symbol_day(store, off_swapped, "2330", DAY, CFG, clock=lambda: t12)
+    assert res_unchanged.outcome == "pass" and res_unchanged.unchanged
+    assert res_unchanged.reconciled_at == f"{DAY}T11:00:00Z"
+
+
+def test_daily_bars_alias_addition_refreshes_and_unchanged_rerun_keeps_timestamp(tmp_path: Path) -> None:
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars())
+    off_root1 = _write_daily_bars(tmp_path / "off1", [_quote("2330.TWSE")])
+    off1 = OfficialDaily.from_snapshot(off_root1, reader="daily_bars")
+
+    res1 = _run(store, off1)
+    assert res1.outcome == "pass" and not res1.unchanged
+    assert res1.reconciled_at == f"{DAY}T09:00:00Z"
+
+    t10 = NOW + timedelta(hours=1)
+    res2 = reconcile_symbol_day(store, off1, "2330", DAY, CFG, clock=lambda: t10)
+    assert res2.outcome == "pass" and res2.unchanged
+    assert res2.reconciled_at == f"{DAY}T09:00:00Z"
+
+    off_root2 = _write_daily_bars(tmp_path / "off2", [_quote("2330.TWSE"), _quote("2330")])
+    off2 = OfficialDaily.from_snapshot(off_root2, reader="daily_bars")
+    t11 = NOW + timedelta(hours=2)
+    res3 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t11)
+    assert res3.outcome == "pass" and not res3.unchanged
+    assert res3.reconciled_at == f"{DAY}T11:00:00Z"
+    assert res3.bar_availability_ts == f"{DAY}T11:00:00Z"
+    rec3 = read_record(store, "2330", DAY)
+    assert rec3 is not None
+    assert rec3["source_refs"]["official"]["reader"] == "daily_bars"
+    assert len(rec3["source_refs"]["official_rows"]) == 2
+    assert rec3["official_row_hash"] == rec3["source_refs"]["official"]["line_sha256"]
+    rows3 = read_reconciled_rows(store, "2330", DAY)
+    assert len(rows3) == 271 and all(r["bar_availability_ts"] == f"{DAY}T11:00:00Z" for r in rows3)
+
+    t12 = NOW + timedelta(hours=3)
+    res4 = reconcile_symbol_day(store, off2, "2330", DAY, CFG, clock=lambda: t12)
+    assert res4.outcome == "pass" and res4.unchanged
+    assert res4.reconciled_at == f"{DAY}T11:00:00Z"

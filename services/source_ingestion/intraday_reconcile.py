@@ -1062,7 +1062,10 @@ def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _Officia
     chosen = off_rows[0] if len(off_rows) == 1 else min(off_rows, key=_order_key)
     if chosen.market != resolved_market or chosen.available_at != effective_available_at:
         chosen = replace(chosen, market=resolved_market, available_at=effective_available_at)
-    return _OfficialResolution(row=chosen)
+    refs: dict[str, Any] = {"official": dict(chosen.ref)}
+    if len(off_rows) > 1:
+        refs["official_rows"] = [dict(o.ref) for o in off_rows]
+    return _OfficialResolution(row=chosen, source_refs=refs)
 
 
 def reconcile_symbol_day(
@@ -1136,7 +1139,7 @@ def reconcile_symbol_day(
     agg = aggregate_minutes(rows, cfg)
     res.observed = {k: _fmt(agg.get(k)) for k in (*PRICE_FIELDS, "volume", "raw_volume", "bar_count",
                                                   "coverage", "longest_missing_run")}
-    res.source_refs = {"official": dict(row.ref), "minute": minute_ref, "volume_basis": _basis_ref(basis)}
+    res.source_refs = {**resolved.source_refs, "minute": minute_ref, "volume_basis": _basis_ref(basis)}
     res.violations = evaluate_aggregate(agg, row, cfg, basis)
     if res.violations:
         res.outcome, res.reason = OUTCOME_FAIL, ",".join(sorted({v["reason"] for v in res.violations}))
@@ -1145,9 +1148,15 @@ def reconcile_symbol_day(
     if fetched is None:
         return _pending(store, res, write, "fetched_at_unknown", drop_record=True)
     prior = read_record(store, sym, day)
+    prior_refs = (prior.get("source_refs") or {}) if isinstance(prior, Mapping) else {}
+    prior_reconciled = _parse_ts(prior.get("reconciled_at")) if isinstance(prior, Mapping) else None
     if (prior and not prior.get("withheld") and prior.get("kind") == kind and prior.get("shard_sha256") == shard_hash
             and prior.get("official_row_hash") == row.ref.get("line_sha256")
-            and (prior.get("source_refs") or {}).get("volume_basis") == json.loads(_canonical(_basis_ref(basis)))
+            and prior.get("official_available_at") == res.official_available_at
+            and prior_reconciled is not None and prior_reconciled >= row.available_at
+            and prior_refs.get("official") == json.loads(_canonical(res.source_refs["official"]))
+            and prior_refs.get("official_rows") == json.loads(_canonical(res.source_refs.get("official_rows")))
+            and prior_refs.get("volume_basis") == json.loads(_canonical(_basis_ref(basis)))
             and prior.get("config_hash") == cfg.config_hash):
         res.outcome, res.unchanged = OUTCOME_PASS, True
         res.reconciled_at, res.bar_availability_ts = prior["reconciled_at"], prior["bar_availability_ts"]
@@ -1323,8 +1332,8 @@ def readmit_after_refetch(
     res.outcome, res.reconciled_at = OUTCOME_PASS, _iso(reconciled)
     res.bar_availability_ts = _availability(ordered, fetched, reconciled)
     res.official_available_at = _iso(off.available_at)
-    res.source_refs = {"official": dict(off.ref), "volume_basis": _basis_ref(basis), "readmitted_rows_sha256": _sha256(payload),
-                       "quarantine_reason": qrec.get("reason")}
+    res.source_refs = {**resolved.source_refs, "volume_basis": _basis_ref(basis),
+                       "readmitted_rows_sha256": _sha256(payload), "quarantine_reason": qrec.get("reason")}
     _write_record(store, res, kind="readmitted", shard_sha256=_sha256(payload), content_hash=_sha256(_canonical(
         [[r["bar_start"], r["open"], r["high"], r["low"], r["close"], r["volume"]] for r in ordered])),
         row_count=len(ordered), official_row_hash=off.ref.get("line_sha256"), cfg=cfg, fetched=fetched)
