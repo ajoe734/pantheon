@@ -1,0 +1,155 @@
+{
+  "task_id": "TEST-PANEL-LEASE-HANG-DETERMINISTIC-20261215",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC1 required-check timing, TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261119",
+  "scope": "Functional evidence only. The first dev push Branch CI run containing the change that completes Service suites (postgres) must still pass this test.",
+  "cause": "The old background clock could advance between the executor budget check and the progress stamp, in addition to the 40 s advance by each renewal.",
+  "assertions": [
+    "The real SQLite WorkflowStateStore claims req-1 and renews it through _renew. Only a successful renewal moves the shared clock. Clearing pre-claim progress and requiring a stamp in (0, 360] prevents a tick with zero renewals from passing.",
+    "After checking elapsed time at or below 360 s, the executor may renew once for 120 / 3 = 40 s. The last stamp must be at most 400 s. Removing the two extra 5 s ticks tightens the old 410 s limit.",
+    "The untimed join releases Event.wait. After 27 timed polls the next poll forces release and fails the test even if the clock has stopped. A 5 s wait timeout protects pool shutdown on an early exception. A successful tick must have exhausted the virtual budget.",
+    "The other three tests retain their original assertions and fast polling behavior."
+  ],
+  "environment": {
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "setup": [
+      "D=$(mktemp -d)",
+      "timeout 90 python3 scripts/dev/provision_python_distribution.py --venv-dir \"$D/venv\" --print-python",
+      "PY=\"$D/venv/bin/python3\"",
+      "TEST=services/consultation/tests/test_panel_lease_renewal.py",
+      "NODE=services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing"
+    ]
+  },
+  "cpu_load": {
+    "head_for_both_runs": "bcde4fc96bccd6f7656aff5217dd5b5ea1bba41f",
+    "method": "Run before and after applying only the test diff at the same HEAD. Each invocation starts two CPU burners and up to five concurrent pytest subprocesses sharing CPUs 10 and 11. Both burners exited 0 in each batch. Each pytest subprocess has its own 35 s limit.",
+    "before": {
+      "test_blob": "c2324d888dfc2c2ad3c13d88274c6689d9d0551d",
+      "command": "timeout 180 taskset -c 10,11 \"$PY\" \"$D/load.py\" 25 \"$NODE\"",
+      "exit_code": 1,
+      "passed": 21,
+      "failed": 4,
+      "failure": "AssertionError: refreshing stopped after the budget",
+      "failed_run_last_refresh_seconds": {
+        "5": 425,
+        "6": 425,
+        "11": 420,
+        "12": 425
+      }
+    },
+    "after": {
+      "test_blob": "9ba30b071ff60b5ec574fbbbaf668bb928d9b361",
+      "command": "timeout 180 taskset -c 10,11 \"$PY\" \"$D/load.py\" 60 \"$NODE\"",
+      "exit_code": 0,
+      "passed": 60,
+      "failed": 0
+    }
+  },
+  "mutations": {
+    "method": "Separate processes replaced only _await_with_lease in memory. All exited on assertions before the process limit.",
+    "runs": [
+      {
+        "change": "no_check",
+        "command": "timeout 15 \"$PY\" \"$D/mutate.py\" no_check \"$NODE\"",
+        "exit_code": 1,
+        "assertion": [
+          "E   AssertionError: refreshing stopped after the budget",
+          "E   assert 1080.0 <= (360.0 + 40.0)"
+        ],
+        "pytest_summary": "1 failed in 0.71s"
+      },
+      {
+        "change": "double_budget",
+        "command": "timeout 15 \"$PY\" \"$D/mutate.py\" double_budget \"$NODE\"",
+        "exit_code": 1,
+        "assertion": [
+          "E   AssertionError: refreshing stopped after the budget",
+          "E   assert 760.0 <= (360.0 + 40.0)"
+        ],
+        "pytest_summary": "1 failed in 0.55s"
+      },
+      {
+        "change": "no_renewal",
+        "command": "timeout 15 \"$PY\" \"$D/mutate.py\" no_renewal \"$NODE\"",
+        "exit_code": 1,
+        "assertion": [
+          "E   AssertionError: healthy part of the wait refreshes",
+          "E   assert False"
+        ],
+        "pytest_summary": "1 failed in 0.59s"
+      }
+    ]
+  },
+  "verification": {
+    "rechecked_on_dev_base": "f2d52f585087d7e49ed2e7c2a913c03ae5cd267d",
+    "file": {
+      "command": "timeout 20 \"$PY\" -m pytest -q \"$TEST\"",
+      "exit_code": 0,
+      "result": "4 passed"
+    },
+    "guard": {
+      "command": "timeout 90 \"$PY\" scripts/check_test_wall_clock.py check",
+      "exit_code": 0,
+      "result": "test wall-clock check: ok"
+    },
+    "unchanged": {
+      "command": "git diff --exit-code bcde4fc96bccd6f7656aff5217dd5b5ea1bba41f HEAD -- services/consultation/workflow_executor.py docs/operations/test-wall-clock-baseline/ scripts/check_test_wall_clock.py",
+      "exit_code": 0,
+      "executor_blob": "ed07b83fe1866b290e5b0e279561b04fdce194e2",
+      "baseline_tree": "c6850ce6dd490d7ed2bfb9bd13fd35795e18b15a"
+    }
+  },
+  "runtime_budget": "Test and evidence only. No new hosted job, emitter, writer or storage growth. Temporary validation files use the worker scratch directory.",
+  "reproduction": "For each script, join its lines with newlines and write it under $D before running the recorded commands.",
+  "scripts": {
+    "load.py": [
+      "import concurrent.futures as cf",
+      "import os, subprocess, sys, time",
+      "from pathlib import Path",
+      "",
+      "def burn():",
+      "    while not stop.is_set():",
+      "        sum(range(10000))",
+      "",
+      "def run(i):",
+      "    p=subprocess.run([sys.executable,\"-m\",\"pytest\",\"-q\",\"-p\",\"no:cacheprovider\",\"--tb=short\",sys.argv[2]],",
+      "                     timeout=35,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)",
+      "    print(i,p.returncode,p.stdout.strip(),flush=True)",
+      "    return p.returncode, \"refreshing stopped after the budget\" in p.stdout",
+      "",
+      "if __name__==\"__main__\":",
+      "    import multiprocessing as mp",
+      "    stop=mp.Event()",
+      "    print(\"cpus\",os.sched_getaffinity(0),flush=True)",
+      "    load = [mp.Process(target=burn) for _ in range(2)]",
+      "    for p in load: p.start()",
+      "    try:",
+      "        with cf.ThreadPoolExecutor(max_workers=5) as pool:",
+      "            results=list(pool.map(run,range(1,int(sys.argv[1])+1)))",
+      "    finally:",
+      "        stop.set()",
+      "        for p in load: p.join()",
+      "        print(\"load exits\", [p.exitcode for p in load])",
+      "    print(\"codes\", [r[0] for r in results])",
+      "    print(\"passed\", results.count((0,False)), \"bound failures\", results.count((1,True)))",
+      "    sys.exit(int(any(r[0] for r in results)))"
+    ],
+    "mutate.py": [
+      "import inspect, sys, pytest",
+      "from services.consultation import workflow_executor as wf",
+      "",
+      "edits = {",
+      "    \"no_check\": (\"                if budget is not None and _monotonic() - started > budget:\\n                    return future.result()  # stuck: join without keeping anything alive\\n\", \"\"),",
+      "    \"double_budget\": (\"budget = 2 * config.timeout_seconds\", \"budget = 4 * config.timeout_seconds\"),",
+      "    \"no_renewal\": (\"                    renew()\", \"                    pass\"),",
+      "}",
+      "source = inspect.getsource(wf._await_with_lease)",
+      "before, after = edits[sys.argv[1]]",
+      "assert source.count(before) == 1",
+      "exec(\"from __future__ import annotations\\n\" + source.replace(before, after), vars(wf))",
+      "sys.exit(pytest.main([\"-q\", \"--tb=short\", sys.argv[2]]))"
+    ]
+  }
+}

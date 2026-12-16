@@ -1,0 +1,294 @@
+{
+  "task_id": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215-DEV",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "development_for": "TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215",
+  "scope": "RC4 WP4.4. The parent task can reuse criterion 12 at extract_binding_ledger_performance after independent review and merge. Parent prerequisites, telemetry state migration, binding and counter rules, marks, retention, and hosted acceptance stay with the parent.",
+  "baseline": "970e5b784bf09539f92273697ebd327636cb7efa",
+  "includes": [
+    "#8840 9d37dcf7db",
+    "#8876 ae0e9b9dd5",
+    "#8959 558510ebb27c98d85a4211963bc315310f1199c8",
+    "#8955 cb1fb5c4e3413f7ad0b45b19c777c5d34fae91ba",
+    "#8965 a871709522e552fb09348cbdb15e8c00e52659e7"
+  ],
+  "validation_base": "a871709522e552fb09348cbdb15e8c00e52659e7",
+  "source_commit": "9a7747d18eab718f9addea8086d3c73a156722ef",
+  "contract": {
+    "source": "Only positions_source=ledger_book selects ledger_book.account_facts. A retained book alone cannot authorize use. Round gross realized_pnl minus total_costs to six decimals and normalize negative zero.",
+    "reasons": "Other or absent source gives ledger_book_unavailable. A selected book with missing data, invalid totals or a nonfinite net gives ledger_book_realized_pnl_unavailable. Early exits also report telemetry_unavailable or binding_mismatch for realized_pnl. Explicit unrealized_pnl remains independently available.",
+    "caller_search": [
+      {
+        "command": "git grep -nE '(_extract_fill_ledger_realized_pnl|extract_binding_ledger_performance)\\(' -- '*.py' ':!*test*.py'",
+        "result": "Only extract_binding_ledger_performance calls the reader. The callers in management_read_models/service.py, personas/service.py and pm12/service.py consume the projection. compute_trading_portfolio_totals copies realized_pnl and the reasons into persona_breakdown."
+      },
+      {
+        "command": "git grep -nE 'recompute|_cost_by_symbol|_cost_withheld|raw.get\\(\"realized_pnl\"\\)|pos.get\\(\"realized_pnl\"\\)' -- services/control-plane/bff/management_read_models/trading_performance.py",
+        "result": "Exit 1, no matches. The empty-position check in _extract_ledger_cash belongs to cash. PM12 per-holding fields and Agora readers are separate from account performance."
+      }
+    ]
+  },
+  "four_accounts": {
+    "basis": "Existing 2026-12-12 net values. The gross and cost splits, pool grouping and mark are synthetic. Each run uses RuntimeSummaryProjectionStore, with and without legacy data.",
+    "absolute_tolerance": 1e-06,
+    "realized_pnl": {
+      "rt-3252fa75": -588.754688,
+      "rt-3b65a843": 16455.284196,
+      "rt-ad81501b": 1905.277125,
+      "rt-persona-paper-9a93b9d77c9fb6cbafb8": -30.495
+    },
+    "open_position": "2330.TW quantity 10, unrealized 100",
+    "pool_net": {
+      "pool-a": 1316.522437,
+      "pool-b": 16424.789196
+    },
+    "total_pnl": 17841.311633,
+    "max_absolute_error": {
+      "accounts": 0.0,
+      "pools": 0.0
+    }
+  },
+  "changed_existing_assertions": [
+    {
+      "test": "test_four_hosted_accounts_and_their_sums_are_the_same_before_and_after",
+      "basis": "Criteria 1, 2, 4 and 5 replace #8840's missing-source compatibility. Keep every account, pool and portfolio amount for selected books, with conflicting and absent legacy data. For missing markers keep total PnL but require null splits and reasons in the breakdown."
+    },
+    {
+      "test": "test_recompute_or_a_missing_key_keeps_todays_order",
+      "basis": "Criteria 1–3 retire #8840's fallback order. The same direct 12.5, symbol net 1905.277125 and position 3.0 must all be rejected. Added flat zero-count, superseded and unknown inputs. The telemetry supersession case uses #8876's current recompute marker."
+    },
+    {
+      "test": "test_a_used_book_without_totals_gives_no_value_instead_of_the_recompute",
+      "basis": "Criteria 1 and 5 retain null and the same missing-total reason. Expanded to both totals, absent keys, invalid values, missing book and missing facts with conflicting legacy values. Existing refusal and conflict tests remain."
+    }
+  ],
+  "runtime_budget": "No additional I/O, recurring work, emitters, persistent writers or storage. Zero incremental records and bytes per day. Existing retention and cleanup are unchanged.",
+  "hosted_acceptance": "No hosted operations. The parent coordinator owns acceptance/probes/paper-ledger-published-positions and the first pool publish.",
+  "prior_candidate": {
+    "head": "a15aa461e3f9e4ceadc1c674c6040af3a5ea3191",
+    "reproduction": {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_trading_performance_ledger_book.py -k test_recompute_or_a_missing_key_keeps_todays_order",
+      "passed": 2,
+      "deselected": 11,
+      "skipped": 0,
+      "exit": 0,
+      "failed": 0
+    },
+    "before_reader_edit": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings --tb=line services/control-plane/bff/tests/test_trading_performance_ledger_book.py",
+      "passed": 30,
+      "failed": 4,
+      "skipped": 0,
+      "exit": 1,
+      "observed": "The new rejection checks exposed -588.754688 with no marker and 12.5 with recompute, no marker or an older superseded book."
+    },
+    "consumer_regression": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_{portfolio_book_flat_exposure,cockpit_trading_overview,cockpit_tenant_read_model}.py",
+      "first_attempt": "Timeout at 180 seconds, exit 124. No pass credited.",
+      "retry_timeout_seconds": 420,
+      "passed": 60,
+      "failed": 2,
+      "skipped": 0,
+      "exit": 1
+    },
+    "cancelled_checks_excluded": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Classify docs-only change",
+      "Publish canonical review status"
+    ],
+    "resolution": "DEV-FIX-946D1A00947B7378 supplied both missing published books in #8959. The merge preserved the original candidate reader and ledger tests byte for byte. The two fixture files match #8959 and are outside the PR diff."
+  },
+  "fixture_verification": {
+    "method": "Verified the imported trading_performance.py resolves inside the task worktree. Ran the two unchanged tests directly with pytest. Separately observed function returns and test locals via Python profiling, including the HTTP test's worker threads, without replacing the reader or editing inputs.",
+    "flat": {
+      "reader_input": [
+        "ledger_book",
+        -1e-09,
+        0.0
+      ],
+      "serialized_row_and_breakdown": "[0.0, 0.0]"
+    },
+    "cockpit": {
+      "reader_input": "Three selected zero-gross, zero-cost books per request, six reads across both sessions.",
+      "unrealizedPnl": 1403.22,
+      "total_pnl": 1403.22,
+      "pnlToday": null,
+      "reason": "no_current_session_valuation",
+      "activeCapitalPools": 3,
+      "runtime_count": 3,
+      "paper_runtime_count": 3,
+      "all_population_active_capital_pools": 5,
+      "all_population_runtime_count": 174,
+      "with_session_pnlToday": 150.0
+    }
+  },
+  "additional_checks": [
+    "The production reader rejected direct summary, symbol cost, position and both flat-count variants for each of recompute, refused, superseded, unknown, null and missing markers (30 combinations).",
+    "Missing book, non-mapping facts and a nonfinite net (1e308 minus -1e308) all gave ledger_book_realized_pnl_unavailable while preserving explicit unrealized_pnl of 21.0."
+  ],
+  "validation": {
+    "setup": "python3 scripts/dev/provision_python_distribution.py",
+    "two_cases": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py::test_realized_pnl_negative_residue_is_served_as_positive_zero services/control-plane/bff/tests/test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons",
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0
+    },
+    "two_files": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "passed": 20,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0
+    },
+    "focused": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_trading_performance_{ledger_book,account_lineage}.py services/telemetry/test_runtime_summary_{ledger_book,positions_from_ledger}.py acceptance/test_paper_ledger_published_positions.py",
+      "passed": 116,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0,
+      "subtests_passed": 16
+    },
+    "pm12": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/test_bff_pm12_*.py services/control-plane/bff/tests/test_*pm12_*.py services/control-plane/bff/pm12/test_*.py",
+      "passed": 206,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0
+    },
+    "consumer_regression": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_cockpit_tenant_read_model.py",
+      "passed": 62,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0
+    },
+    "wall_clock_guard": {
+      "command": ".venv-pantheon/bin/python scripts/check_test_wall_clock.py check",
+      "exit": 0
+    },
+    "inventory": {
+      "command": ".venv-pantheon/bin/python scripts/ci_test_inventory.py check",
+      "exit": 0
+    },
+    "published_facts": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/telemetry/test_runtime_summary_facts_without_recompute.py",
+      "passed": 65,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0,
+      "subtests_passed": 63
+    },
+    "final_focused_and_two_files": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short services/control-plane/bff/tests/test_trading_performance_{ledger_book,account_lineage}.py services/telemetry/test_runtime_summary_{ledger_book,positions_from_ledger}.py acceptance/test_paper_ledger_published_positions.py services/control-plane/bff/tests/test_portfolio_book_flat_exposure.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "passed": 136,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0,
+      "subtests_passed": 16
+    },
+    "final_workflow_tests": {
+      "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short scripts/test_acceptance_workflows_truthful.py",
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "exit": 0
+    },
+    "sweep_method": [
+      "Both initial 1500s local runs at 10c810a447 timed out (exit 124). Only terminal per-file summaries count. No interrupted batch, timeout or cancelled GitHub check is a pass.",
+      "For each shard, subtract paths with terminal ok or FAIL lines from scripts.ci_test_inventory.sweep_files filtered by shard_of(path, 2). Run the sorted remainder with --files-from at e46a489d50. The inventory was unchanged. Rerun the two individual file timeouts separately.",
+      "Counts below sum the per-file pytest summaries and isolated retries once per path across these runs. Subtests are separate. Zero-collected files contribute no passes. Updated tests from later dev merges are shown separately above. Neither shard has a green uninterrupted local run.",
+      "Shard 1 isolated three batches. The scripts batches exposed the cleanup failures and the acceptance-stage timeout. The BFF batch beginning with test_command_audit_scope.py passed all ten files in isolation after a combined failure."
+    ],
+    "sweep_0": {
+      "initial": {
+        "command": ".venv-pantheon/bin/python scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 600",
+        "files_reported": 254,
+        "passed": 5765,
+        "failed": 0,
+        "skipped": 31,
+        "file_timeout": "scripts/test_dev_tw_market_refresh.py",
+        "exit": 124
+      },
+      "continuation": {
+        "command": ".venv-pantheon/bin/python scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 1200 --files-from \"$D/resume0.txt\"",
+        "files": 241,
+        "passed": 4056,
+        "failed": 0,
+        "skipped": 100,
+        "exit": 0
+      },
+      "isolated_retry": {
+        "command": ".venv-pantheon/bin/python -m pytest -q -rsf --tb=short scripts/test_dev_tw_market_refresh.py",
+        "passed": 244,
+        "failed": 0,
+        "skipped": 0,
+        "exit": 0
+      },
+      "combined": {
+        "files": 495,
+        "no_tests": 3,
+        "passed": 10065,
+        "failed": 0,
+        "skipped": 131
+      }
+    },
+    "sweep_1": {
+      "initial": {
+        "command": ".venv-pantheon/bin/python scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600",
+        "files_reported": 334,
+        "passed": 5476,
+        "failed": 5,
+        "skipped": 46,
+        "file_timeout": "scripts/test_dev_acceptance_stage.py",
+        "exit": 124
+      },
+      "continuation": {
+        "command": ".venv-pantheon/bin/python scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 3 --batch-size 10 --timeout 1200 --files-from \"$D/resume1.txt\"",
+        "files": 128,
+        "passed": 2347,
+        "failed": 0,
+        "skipped": 48,
+        "exit": 0
+      },
+      "isolated_retry": {
+        "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short scripts/test_dev_acceptance_stage.py",
+        "passed": 429,
+        "failed": 0,
+        "skipped": 0,
+        "exit": 0
+      },
+      "combined": {
+        "files": 462,
+        "no_tests": 2,
+        "passed": 8252,
+        "failed": 5,
+        "skipped": 94,
+        "subtests_passed": 105
+      }
+    }
+  },
+  "residual_findings": [
+    {
+      "file": "scripts/test_cleanup_market_run_files.py",
+      "impact": "Five local shard 1 failures with pyarrow installed. The reader marker for candidate_pool_market_feed.py is stale, the scan finds four unlisted files, and the dual-write check finds no run files for tw_market_status_capture, tw_trading_holidays and tw_trading_suspension.",
+      "verification": "Identical five failing node IDs on an isolated git archive of dev b0a29cd804 and on e46a489d50. The base used -q -rsf --tb=short and also had 53 passes, 5 failures, 0 skips and exit 1. Both used the provisioned worker dependencies. No change to ingestion, market cleanup or research files in this PR.",
+      "candidate_rerun": {
+        "command": ".venv-pantheon/bin/python -m pytest -q --disable-warnings -rsf --tb=short scripts/test_cleanup_market_run_files.py",
+        "passed": 53,
+        "failed": 5,
+        "skipped": 0,
+        "exit": 1
+      },
+      "routing": "Coordinator to route the market cleanup contract to its owner. Claude must check fresh required CI on PR #8958."
+    }
+  ],
+  "handoff": "Claude reviews PR #8958 on its refreshed head. After the supervisor merges the approved head, return the dev merge SHA and this evidence to the parent at AC12. The parent retains its prerequisites and hosted obligations.",
+  "validation_history": [
+    "10c810a4474a57b2b573c7502563a9c361505593 merged dev b0a29cd804 including #8959. Pytest passed both cases, both files (20), focused (110 plus 4 subtests), PM12 (206) and consumer regression (62). All exited 0 without skips. Fixture observations and additional checks used this checkout.",
+    "e46a489d50aee289df438822429f0b4adf3e8309 included #8955. Reran all five suites with the updated telemetry store. The validation section includes its new cases.",
+    "The final dev refresh brought #8965. git diff --exit-code verified unchanged services and ledger probe tests relative to e46a489d50. Reran focused with both fixture files and checked the changed workflow tests separately."
+  ]
+}

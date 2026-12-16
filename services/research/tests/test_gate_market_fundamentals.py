@@ -43,6 +43,7 @@ from services.research.vectorbt.adapter.vectorbt_adapter import (
     run_replication_backtest_protocol,
 )
 from services.source_ingestion import candidate_pool_market_feed as feed
+from services.source_ingestion import security_listing as listing
 
 
 MONTHLY = "tw_monthly_revenue"
@@ -443,15 +444,26 @@ def _attested_owner(sessions: list[str]) -> dict[str, Any]:
     }
 
 
+def _write_listing(parent, symbols, *, cfi=None, day=None):
+    day = day or listing._taipei_today()
+    rows = tuple(listing.ListingRow(code, "TWSE", "fixture", (cfi or {}).get(code, "ESVUFR"), False)
+                 for code in map(listing.bare_symbol, symbols))
+    state = listing.ListingState()
+    state.apply_listing([listing.ParsedListing("TWSE", day, rows), listing.ParsedListing("TPEX", day, ())],
+                        listing_date=day)
+    state.save(parent / listing.HOSTED_STATE_FILENAME)
+
+
 def test_market_from_dataset_attaches_fundamentals_dedup_metadata_and_source_refs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     days = _trading_days(10, "2026-06-12")
     symbols = ["2330.TW", "2317.TW", "2454.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
     # Duplicate run-day rows for 2330; 2317 covered after first session; 2454 uncovered; 9999 outside boundary.
     _write(
-        tmp_path, MONTHLY, "2026-06-02",
+        tmp_path / "store", MONTHLY, "2026-06-02",
         _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
                 ingest_time="2026-06-02T01:00:00Z", revenue=100, mom=1.0, yoy=10.0),
         _filing(MONTHLY, symbol="2317.TWSE", event="2026-05-31", available_time="2026-06-10T10:00:00Z",
@@ -460,22 +472,22 @@ def test_market_from_dataset_attaches_fundamentals_dedup_metadata_and_source_ref
                 ingest_time="2026-06-02T01:00:00Z", revenue=77, mom=0.7, yoy=7.0),
     )
     _write(
-        tmp_path, MONTHLY, "2026-06-03",
+        tmp_path / "store", MONTHLY, "2026-06-03",
         _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
                 ingest_time="2026-06-03T01:00:00Z", revenue=120, mom=2.0, yoy=20.0),
     )
     _write(
-        tmp_path, STATEMENTS, "2026-05-20",
+        tmp_path / "store", STATEMENTS, "2026-05-20",
         _filing(STATEMENTS, symbol="2330.TWSE", event="2026-03-31", available_time="2026-05-15T10:00:00Z",
                 ingest_time="2026-05-20T01:00:00Z", eps=5.0, gross_margin=0.5, operating_margin=0.4, roe=0.2),
     )
     _write(
-        tmp_path, STATEMENTS, "2026-05-21",
+        tmp_path / "store", STATEMENTS, "2026-05-21",
         _filing(STATEMENTS, symbol="2330.TWSE", event="2026-03-31", available_time="2026-05-15T10:00:00Z",
                 ingest_time="2026-05-21T01:00:00Z", eps=6.5, gross_margin=0.55, operating_margin=0.42, roe=0.22),
     )
 
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     assert f"normalized/{MONTHLY}" in market["source_refs"]
     assert f"normalized/{STATEMENTS}" in market["source_refs"]
 
@@ -518,12 +530,13 @@ def test_fundamentals_point_in_time_visibility_before_at_and_after_available_tim
 ) -> None:
     days = _trading_days(12, "2026-05-20")
     symbols = ["2330.TW", "2317.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
     # event_time is 2026-03-31, available_time is 2026-05-16T10:00:00Z, ingest_time is 2026-05-20T08:30:00Z.
     _write(
-        tmp_path, STATEMENTS, "2026-05-20",
+        tmp_path / "store", STATEMENTS, "2026-05-20",
         *[
             _filing(STATEMENTS, symbol=sym, event="2026-03-31",
                     available_time="2026-05-16T10:00:00Z", ingest_time="2026-05-20T08:30:00Z",
@@ -531,7 +544,7 @@ def test_fundamentals_point_in_time_visibility_before_at_and_after_available_tim
             for sym in ("2330.TWSE", "2317.TWSE")
         ],
     )
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     daily_screen_stmt_art = _screened_card_artifact(
         "strat-pit-stmt",
         symbols=symbols,
@@ -579,11 +592,12 @@ def test_two_of_60_coverage_hold_before_proposal_and_trial_and_daily_card_unaffe
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
     _write(
-        tmp_path, MONTHLY, "2026-06-01",
+        tmp_path / "store", MONTHLY, "2026-06-01",
         *[
             _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
                     revenue=100, mom=1.0, yoy=15.0)
@@ -591,14 +605,14 @@ def test_two_of_60_coverage_hold_before_proposal_and_trial_and_daily_card_unaffe
         ],
     )
     _write(
-        tmp_path, STATEMENTS, "2026-06-01",
+        tmp_path / "store", STATEMENTS, "2026-06-01",
         *[
             _filing(STATEMENTS, symbol=sym, event="2026-03-31", available_time="2026-05-15T10:00:00Z",
                     eps=2.5, gross_margin=0.4, operating_margin=0.3, roe=0.15)
             for sym in ("2330.TWSE", "2317.TWSE")
         ],
     )
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     resolved_payload = {
         **dataset,
         "snapshot_id": dataset["dataset_id"],
@@ -660,17 +674,18 @@ def test_already_admitted_2_of_60_fundamentals_card_deferred_before_gate_and_tri
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
     _write(
-        tmp_path, MONTHLY, "2026-06-01",
+        tmp_path / "store", MONTHLY, "2026-06-01",
         *[
             _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
                     revenue=100, mom=1.0, yoy=15.0)
             for sym in ("2330.TWSE", "2317.TWSE")
         ],
     )
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     resolved_payload = {
         **dataset,
         "snapshot_id": dataset["dataset_id"],
@@ -722,18 +737,19 @@ def test_coverage_hold_when_observation_only_available_after_in_sample_start(
 ) -> None:
     days = _trading_days(8, "2026-06-12")
     symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
     # First trading session is days[0]; cutoff is midnight Taipei - 1us before days[0].
     # 2330 is available before days[0]; 2317 is only available on days[0] morning (after cutoff).
     _write(
-        tmp_path, MONTHLY, "2026-06-05",
+        tmp_path / "store", MONTHLY, "2026-06-05",
         _filing(MONTHLY, symbol="2330.TWSE", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
                 revenue=100, mom=1.0, yoy=10.0),
         _filing(MONTHLY, symbol="2317.TWSE", event="2026-05-31", available_time=f"{days[0]}T01:00:00Z",
                 revenue=80, mom=0.5, yoy=5.0),
     )
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     draft = _draft_card_entry("reg-late-avail", _revenue_card_artifact("strat-late-avail", symbols=symbols))
     reason = card_fundamental_coverage_reason(draft, market)
     assert reason == f"needs_data:{MONTHLY}.yoy:coverage=1/2:uncovered=2317.TW"
@@ -745,35 +761,37 @@ def test_fully_covered_fundamentals_card_admitted_and_evaluated_through_vectorbt
     # 530 weekday sessions span >=735 calendar days so the 2-year / 480-bar PIT floor passes.
     days = _trading_days(530, "2026-11-06")
     symbols = ["0050.TW", "2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols, cfi={"0050": "CEOGEU"})
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
-    # Write monthly revenue observations covering all 3 symbols before days[0] and across the 2-year window.
+    # Write monthly revenue observations covering both filers before days[0] and across the 2-year window.
     rev_rows = []
     for yr, mo in [(2024, m) for m in range(6, 13)] + [(2025, m) for m in range(1, 13)] + [(2026, m) for m in range(1, 11)]:
         ev = f"{yr}-{mo:02d}-28"
         ny, nm = (yr + 1, 1) if mo == 12 else (yr, mo + 1)
         av = f"{ny}-{nm:02d}-10T10:00:00Z"
-        for sym in symbols:
+        for sym in symbols[1:]:
             rev_rows.append(_filing(MONTHLY, symbol=sym, event=ev, available_time=av, revenue=100 + mo, mom=1.0, yoy=10.0 + mo))
-    _write(tmp_path, MONTHLY, "2026-11-05", *rev_rows)
+    _write(tmp_path / "store", MONTHLY, "2026-11-05", *rev_rows)
 
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     art = _revenue_card_artifact("strat-full-rev", symbols=symbols)
+    dataset["strategy_id"] = art["strategy_id"]
     draft = _draft_card_entry("reg-full-rev", art)
     assert card_fundamental_coverage_reason(draft, market) is None
 
-    # Direct build_gate_dataset_resolver check: 1/3 fails closed with needs_data, full coverage succeeds.
+    # Direct build_gate_dataset_resolver check: 1/2 fails closed with needs_data, full coverage succeeds.
     from services.research import governed_market_dataset as gmd
 
     with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
-        resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)})
+        resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path / "store")})
         resolved = resolver({
             "dataset_id": GOVERNED_MARKET_DATASET_ID,
             "scope": "all_governed_tw",
             "strategy_inputs": art["strategy_logic"]["inputs"],
         })
-        assert resolved["candidate_pool_market"]["fundamentals"][MONTHLY]["coverage"] == "3/3"
+        assert resolved["candidate_pool_market"]["fundamentals"][MONTHLY]["coverage"] == "2/2"
 
         partial_root = tmp_path / "partial"
         _write(
@@ -789,7 +807,7 @@ def test_fully_covered_fundamentals_card_admitted_and_evaluated_through_vectorbt
                 "strategy_inputs": art["strategy_logic"]["inputs"],
             })
         assert raised.value.code == "needs_data"
-        assert str(raised.value) == f"needs_data: needs_data:{MONTHLY}.yoy:coverage=1/3:uncovered=0050.TW,2317.TW"
+        assert str(raised.value) == f"needs_data: needs_data:{MONTHLY}.yoy:coverage=1/2:uncovered=2317.TW"
 
     resolved_payload = {
         **dataset,
@@ -812,7 +830,16 @@ def test_fully_covered_fundamentals_card_admitted_and_evaluated_through_vectorbt
     pit_days, pit_bars, details = _measure_pit_history(resolved_payload, art)
     assert pit_days >= 700 and pit_bars >= 480, (pit_days, pit_bars, details)
 
-    bt = run_replication_backtest_protocol(resolved_payload, art, run_id="bt-full-rev")
+    assert set(details["per_symbol"]) == {"0050", "2317", "2330"}
+    assert set(details["features"]["rev_yoy"]["per_instrument"]) == {"2317", "2330"}
+    no_etf_price = [r for r in dataset["records"] if r["instrument"] != "0050.TW"]
+    assert _measure_pit_history({**resolved_payload, "records": no_etf_price}, art)[:2] == (0, 0)
+    assert _measure_pit_history({**resolved_payload, "candidate_pool_market": tds.market_from_dataset(
+        dataset, root=partial_root)}, art)[:2] == (0, 0)
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        bt, verdict = _run_card_gate(tmp_path / "gate", art, resolver)
+    assert verdict.results and any(r.criterion_id == "real_backtest_validation" for r in verdict.results)
+    assert bt["benchmarks"]["benchmark_0050"]["instruments"] == ["0050.TW"]
     assert bt["status"] == "completed", bt
     assert bt["history_check"]["sufficient"] is True
 
@@ -860,6 +887,7 @@ def test_daily_price_only_card_unchanged_when_fundamentals_present(
 ) -> None:
     days = _trading_days(10, "2026-06-12")
     symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -899,6 +927,8 @@ def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    symbols[-1] = "0050.TW"
+    _write_listing(tmp_path, symbols, cfi={"0050": "CEOGEU"})
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -924,14 +954,21 @@ def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
     after_files = sorted(p.relative_to(store_dir).as_posix() for p in store_dir.rglob("*"))
     assert before_files == after_files  # strictly read-only
     assert rc_held == 0
-    assert report_held["datasets"][MONTHLY]["coverage"] == "2/60"
+    assert report_held["boundary_symbols"] == len(symbols)
+    universe = report_held["fundamental_universe"]
+    assert universe["listing_date"] == listing._taipei_today()
+    assert universe["non_filers"] == ["0050.TW"]
+    assert universe["filers"] == sorted(symbols[:-1])
+    assert "0050.TW" not in report_held["cards"][0]["reason"]
+    n_filers = len(symbols) - 1
+    assert report_held["datasets"][MONTHLY]["coverage"] == f"2/{n_filers}"
     assert report_held["datasets"][MONTHLY]["first_available_time"] == "2026-05-10T10:00:00Z"
     assert report_held["datasets"][MONTHLY]["value_revision"] == REVISION
     assert len(report_held["cards"]) == 1  # daily-price-only card excluded from fundamentals list
     assert report_held["cards"][0]["verdict"] == "held"
-    assert report_held["cards"][0]["reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered=")
+    assert report_held["cards"][0]["reason"].startswith(f"needs_data:{MONTHLY}.yoy:coverage=2/{n_filers}:uncovered=")
 
-    # Now cover all 60 symbols -> same probe reports served and exits 0.
+    # Even a spurious ETF observation cannot increase the coverage count -> same probe reports served and exits 0.
     _write(
         store_dir, MONTHLY, "2026-06-01",
         *[
@@ -943,7 +980,7 @@ def test_probe_gate_market_fundamentals_read_only_verdicts_and_exit_codes(
     with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
         rc_served, report_served = probe.run_probe(store_root=store_dir, cards_file=cards_file)
     assert rc_served == 0
-    assert report_served["datasets"][MONTHLY]["coverage"] == "60/60"
+    assert report_served["datasets"][MONTHLY]["coverage"] == f"{n_filers}/{n_filers}"
     assert report_served["cards"][0] == {
         "registry_id": "reg-rev",
         "strategy_id": "strat-rev",
@@ -968,6 +1005,7 @@ def test_missing_or_unusable_stored_available_time_rejected_and_card_held_withou
     days = _trading_days(10, "2026-06-12")
     assert days[0] == "2026-06-01"
     symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -984,10 +1022,10 @@ def test_missing_or_unusable_stored_available_time_rejected_and_card_held_withou
         elif bad_kind == "naive":
             nrow["available_time"] = "2026-05-10T10:00:00"
         rows.append(row)
-    paths = [_write(tmp_path, MONTHLY, "2026-06-01", *rows)]
+    paths = [_write(tmp_path / "store", MONTHLY, "2026-06-01", *rows)]
 
     assert feed._read_observations(paths, MONTHLY) == {}
-    market = tds.market_from_dataset(dataset, root=tmp_path)
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
     for sym in symbols:
         assert "features" not in market["symbols"][sym]
     assert market["fundamentals"][MONTHLY]["covered_symbols"] == 0
@@ -1040,6 +1078,7 @@ def test_late_stored_available_time_held_and_subsecond_precision_with_catalogue_
     days = _trading_days(10, "2026-06-12")
     assert days[0] == "2026-06-01"
     symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -1167,6 +1206,7 @@ def test_corrupt_fundamental_partition_isolated_from_price_only_and_sibling_data
 
     days = _trading_days(10, "2026-06-12")
     symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -1264,6 +1304,7 @@ def test_probe_rejects_held_fundamental_card_without_genuine_coverage_gap(
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -1370,6 +1411,7 @@ def test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -1397,7 +1439,7 @@ def test_worker_holds_fundamental_card_for_inline_missing_market_and_no_resolver
 
     cases = [
         ("inline_partial", inline_partial, None, f"needs_data:{MONTHLY}.yoy:coverage=2/60:uncovered="),
-        ("inline_no_market", inline_no_market, None, f"needs_data:{MONTHLY}.yoy:coverage=0/60:uncovered={','.join(sorted(symbols))}"),
+        ("inline_no_market", inline_no_market, None, "needs_data:instrument_type:listing_unavailable"),
         ("ref_no_resolver", "DEFAULT", None, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
         ("missing_dataset", None, lambda b: inline_partial, f"needs_data:{MONTHLY}.yoy:coverage=0/0"),
     ]
@@ -1460,6 +1502,7 @@ def test_needs_data_deferred_card_demotes_allows_price_only_admission_and_recove
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -1646,9 +1689,9 @@ def test_governed_records_boundary_overrides_subset_market_on_admission_and_work
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     uncovered_58 = sorted(s for s in symbols if s not in {"2317.TW", "2330.TW"})
     dataset_60 = _daily_dataset(symbols, days)
-    subset_dataset = _daily_dataset(["2317.TW", "2330.TW"], days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
     store_dir = tmp_path / "store"
@@ -1660,7 +1703,8 @@ def test_governed_records_boundary_overrides_subset_market_on_admission_and_work
             for sym in ("2330.TWSE", "2317.TWSE")
         ],
     )
-    subset_market = tds.market_from_dataset(subset_dataset, root=store_dir)
+    subset_market = tds.market_from_dataset(dataset_60, root=store_dir)
+    subset_market["symbols"] = {s: subset_market["symbols"][s] for s in ("2317.TW", "2330.TW")}
     mismatched_dataset = {
         **dataset_60,
         "dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa",
@@ -1788,6 +1832,7 @@ def test_governed_records_earlier_is_start_overrides_later_market_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
     early_days = _trading_days(10, "2026-06-12")  # starts 2026-06-01
     late_days = _trading_days(10, "2026-06-26")   # starts 2026-06-15
     assert early_days[0] == "2026-06-01" and late_days[0] == "2026-06-15"
@@ -1948,6 +1993,7 @@ def test_probe_registry_discovery_candidates_includes_draft_and_approved_and_fai
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -2285,6 +2331,7 @@ def test_multi_dataset_coverage_hold_tallies_each_dataset_once_in_both_paths(
     days = _trading_days(10, "2026-06-12")
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -2531,7 +2578,7 @@ def test_non_card_factor_rule_inline_features_by_instrument_and_resolver_preserv
         resolver_worker._lift_card_inputs(card_ref_spec)
     assert len(seen_bindings) == 2
     assert seen_bindings[1]["strategy_inputs"] == art["strategy_logic"]["inputs"]
-    assert card_exc.value.reason.startswith(f"needs_data:{MONTHLY}.yoy:coverage=0/2:")
+    assert card_exc.value.reason == "needs_data:instrument_type:listing_unavailable"
 
 
 def test_card_availability_lag_days_enforced_across_probe_admission_resolver_and_worker(
@@ -2547,6 +2594,7 @@ def test_card_availability_lag_days_enforced_across_probe_admission_resolver_and
     assert days[0] == "2026-06-01"
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -2793,6 +2841,7 @@ def test_malformed_inline_fundamental_series_held_before_evaluation(
     assert days[0] == "2026-06-01"
     symbols = sorted(f"{1100 + i}.TW" for i in range(60))
     symbols[0], symbols[1] = "2317.TW", "2330.TW"
+    _write_listing(tmp_path, symbols)
     dataset = _daily_dataset(symbols, days)
     monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
 
@@ -2925,3 +2974,86 @@ def test_malformed_inline_fundamental_series_held_before_evaluation(
             assert pr.gate_requests == []
             stored = queue.get_entry("tenant-a", payload["strategy_spec_id"])
             assert stored is not None and stored["attempt_count"] == 0 and stored["status"] == "pending"
+
+
+def _run_card_gate(directory, artifact, resolver):
+    """Exercise the worker, its run store, vectorbt and the real gate, observing the verdict."""
+    from services.research.replication.gate import ReplicationGate
+
+    directory.mkdir()
+    queue = AlphaReplicationQueue(directory)
+    worker = AlphaRevalidationWorker(
+        queue, directory, authority=FakeAuthority(), registry_url="http://registry.test",
+        lease_seconds=300, dataset_resolver=resolver, memory_probe=lambda: (100 << 20, 768 << 20),
+    )
+    payload, entry = _approved_card_pair_local("reg-gate-filers-1.0.0", artifact)
+    queue.enqueue(payload)
+    evaluate = ReplicationGate.evaluate_candidate
+    evaluations = []
+
+    def capture(gate, request):
+        response = evaluate(gate, request)
+        evaluations.append((request.backtest_evaluation, response))
+        return response
+
+    with mock.patch.object(worker, "_fetch_strategy_spec_entry", return_value=entry), \
+         mock.patch.object(ReplicationGate, "evaluate_candidate", capture):
+        result = worker.run_once(tenant_id="tenant-a")
+    assert not result["errors"] and result["card_evaluations"] == 1, result
+    assert len(evaluations) == 1
+    return evaluations[0]
+
+
+def test_price_only_etf_screen_same_pool_trades_metrics_and_verdict(tmp_path):
+    from services.research.replication.tests import test_gate_screen_contribution as recorded
+
+    market = recorded.recorded_market(attest_coverage=True)
+    _write_listing(tmp_path, market["symbols"], cfi={"0050": "CEOGEU"})
+    results = []
+    for classify in (False, True):
+        if classify:
+            market["fundamental_universe"] = tds._fundamental_universe(market["symbols"], tmp_path / "store")
+            assert market["fundamental_universe"]["non_filers"] == ["0050.TW"]
+        request = recorded.build_request(recorded.artifact("top", pool_count=2), recorded.dataset(market))
+        gate = recorded.ReplicationGate(config=recorded.GateConfig(**recorded.SHORT_HISTORY))
+        verdict = gate.evaluate_candidate(request)
+        bt = request.backtest_evaluation
+        bundle = bt["artifact_bundle"]
+        assert bundle["per_instrument_metrics"]["0050.TW"]["trade_count"] == 21
+        # Window run identifiers are minted independently on every execution.
+        windows = [{k: v for k, v in window.items() if k != "run_id"}
+                   for window in (bt["in_sample"], bt["out_of_sample"], *bt["walk_forward_folds"])]
+        # Compare the same undefined Sharpe (NaN) as equal on no-trade folds.
+        results.append((bundle["candidate_pool_snapshots"], bundle["per_instrument_metrics"],
+                        bundle["aggregate_metrics"], json.dumps(windows, sort_keys=True),
+                        bt["benchmarks"], verdict.admission_status,
+                        [(r.criterion_id, r.passed) for r in verdict.results]))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("case", ["missing", "unreadable", "stale", "unknown", "all_etfs", "preferred"])
+def test_instrument_type_holds_before_evaluation(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(listing, "_taipei_today", lambda: "2026-12-15")
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    symbols = ["0050.TW", "00631L.TW"] if case == "all_etfs" else ["2330.TW", "2330A.TW"]
+    root = tmp_path / "market_data_store"
+    if case == "unreadable":
+        (tmp_path / listing.HOSTED_STATE_FILENAME).write_text("{")
+    elif case != "missing":
+        _write_listing(tmp_path, symbols[:1] if case == "unknown" else symbols,
+                       cfi={"2330A": "EPNNFR", "0050": "CEOGEU", "00631L": "CEOGEU"},
+                       day="2026-12-11" if case == "stale" else "2026-12-15")
+    _write(root, MONTHLY, "2026-06-01",
+           _filing(MONTHLY, symbol="2330.TW", event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                   revenue=100, mom=1.0, yoy=15.0))
+    dataset = _daily_dataset(symbols, _trading_days(10, "2026-06-12"))
+    market = tds.market_from_dataset(dataset, root=root)
+    art = _revenue_card_artifact("strat-types", symbols=symbols)
+    expected = {
+        "unknown": "needs_data:instrument_type:2330A.TW",
+        "all_etfs": f"needs_data:{MONTHLY}.yoy:coverage=0/0",
+        "preferred": f"needs_data:{MONTHLY}.yoy:coverage=1/2:uncovered=2330A.TW",
+    }.get(case, "needs_data:instrument_type:listing_unavailable")
+    assert card_fundamental_coverage_reason(_draft_card_entry("reg-types", art), market, dataset=dataset) == expected
+    assert card_fundamental_coverage_reason(
+        _draft_card_entry("reg-price", _price_card_artifact("strat-price", symbols=symbols)), market) is None

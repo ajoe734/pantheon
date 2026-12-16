@@ -1,0 +1,133 @@
+{
+  "task_id": "DEV-ROOT-DEPLOY-FROM-PUSH-CANDIDATE-20261215",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_row": "RC1 WP1.6 step 4c",
+  "review_base": "53435be0a8544020a7a10b60880d8c9a5f82e298",
+  "scope": [
+    "scripts/cross_repo_release_controller.py",
+    "scripts/test_cross_repo_release_controller.py",
+    "docs/deployment/nonprod-ci-cd.md",
+    "docs/deployment/evidence/DEV-ROOT-DEPLOY-FROM-PUSH-CANDIDATE-20261215/evidence.json"
+  ],
+  "callers": [
+    {
+      "path": ".github/workflows/nonprod-deploy.yml:2418-2455",
+      "route": "The sole release invocation is coordinate-dev-release, for manual or automated dev Roots. It executes the backend payload's .target/scripts/cross_repo_release_controller.py after the backend switch. Only a Pantheon nonprod-deploy.yml dev workflow_dispatch named Dev release <backend SHA> + <frontend SHA> with read-only or operator-live can use a push. The controller checks the actual run by ID. The frontend deploy still authenticates controller ancestry."
+    },
+    {
+      "path": "scripts/auto_deploy_dev_pair.py",
+      "route": "Dispatches the Root, never calls coordinate_release. Its push check in newest_green_candidate and gate_skip stays independent. inspect_pair and scripts/dev_acceptance_stage.py require the manifest backend to match the served backend. Every usable gate therefore leads to a frontend deploy even for a backend-only change."
+    },
+    {
+      "path": "scripts/cross_repo_release_controller.py:main and coordinate_release",
+      "route": "Other valid CLI or Python invocations, including a Dev compensation drill title, staging, production and write-proof, retain dispatch. The former drill job is absent from this base. Unknown profiles remain rejected as before."
+    },
+    {
+      "path": "scripts/compensate_cross_repo_release.sh:295-342",
+      "route": "Imports GitHubClient only. It authenticates frontend_deploy.run_id as workflow_dispatch. That switch is always dispatched, independently of the gate source."
+    },
+    {
+      "path": "scripts/test_cross_repo_release_controller.py",
+      "route": "Tests call the CLI and coordinate_release with fakes for both sources. No real workflow is dispatched."
+    }
+  ],
+  "readers": [
+    {
+      "path": "scripts/cross_repo_release_controller.py:coordinate_release",
+      "use": "Passes the validated ID as a string to the same deploy inputs, integration_gate.run_id and, on tolerated failure, acceptance.gate_run_id. The latter stays the gate ID even when frontend_deploy_run_id names a failed deploy. Dispatched runs retain the original list_runs and validate_run event, branch, head and title requirements."
+    },
+    {
+      "path": "ajoe734/execute-plans@ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b:.github/workflows/pantheon-dev-fe-deploy.yml:310-469,667-705",
+      "use": "Consumes gate_run_id. Push admission checks exact dev SHA, successful producer attempt, artifact identity, digest and controller pair. Proof window, write-proof and drill are excluded. Reuse checks the latest attempt containing an integration-gate job, including after a downstream-only rerun."
+    },
+    {
+      "path": ".github/workflows/nonprod-deploy.yml:2367,2506,2854,2918,3047,3054",
+      "use": "Reads acceptance.gate_run_id for tolerated failures, forwards an opaque output to the summary and verdict, with no dispatch-only validation. Successful releases have no acceptance subrecord. The drift check at 703-752 reads the controller receipt but does not inspect integration_gate or gate_run_id."
+    },
+    {
+      "path": "scripts/auto_deploy_dev_pair.py:gate_skip and summary",
+      "use": "A separate gate_run_id refers to a skipped frontend's push gate already. Only presence, ID and status are displayed."
+    },
+    {
+      "path": "scripts/test_cross_repo_release_controller.py, scripts/test_nonprod_dev_artifact_workflow.py, scripts/test_auto_deploy_dev_pair.py",
+      "use": "Assertions on controller receipts, verdict output and skip fixtures respectively. Existing dispatch expectations remain covered and the controller suite now verifies push receipts and failure IDs."
+    },
+    {
+      "path": "Repository search for integration_gate, gate_run_id and GATE_RUN_ID",
+      "use": "No other production reader of integration_gate in Pantheon. docs/04/pantheon_full_product_operation_audit_2026-08-29/{validate_catalog,test_mutations}.py target a fixed historical ledger. services/research replication, revalidation and template search plus scripts/probe_template_search_same_day_reuse.py use separate research identifiers."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Once per controller invocation after predecessor verification. No new workflow input, recurring job, storage location or writer.",
+    "api_reads": "Zero for non-dev or ineligible profile. One controller run GET, one exact-SHA dev push list, one jobs GET per attempt inspected and one named artifact GET. Normally four, at most 3 + run_attempt logical GETs. Stop at the first rejection. Existing GET retries and rate-limit waits still apply. A hit avoids the dispatch gate POST, discovery and polling. The deploy dispatch remains unchanged.",
+    "storage": "Only small fields in the existing controller receipt and log per Root. No new files, daily file growth or separate cleanup. The existing execute-plans push candidate expires after 14 days. Dispatch receipts use null for the two push artifact fields and record the reason."
+  },
+  "before": {
+    "root_run_id": 49456301644,
+    "github_artifact_id": 16847995546,
+    "receipt": "release-controller-accepted.json",
+    "backend": "7d28c554c789f58a5c3ae0c5f5a6697f80d3c837",
+    "frontend": "ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b",
+    "release_candidate_id": "c47fb37818a19452fb234d9fb20f16089268ee9bd935a454b057d4ea8a14a7d3",
+    "dispatched_gate_run_id": 49468101397,
+    "frontend_deploy_run_id": 49470774024,
+    "admit_job": "Admit and switch exact FE/BFF release",
+    "started_at": "2026-12-15T05:04:22Z",
+    "completed_at": "2026-12-15T05:33:15Z",
+    "duration_seconds": 1733,
+    "source": "GitHub Actions jobs API and controller receipt"
+  },
+  "readonly_check": {
+    "method": "Ran lookup_push_candidate with gh api GET only for the above Root and pair with a 5400 second timeout. No switch or dispatch. This checks lookup against real responses, not hosted delivery.",
+    "date": "2026-12-15",
+    "reads": 4,
+    "push_run_id": 49071965500,
+    "producer_attempt": 1,
+    "artifact_id": 16659400131,
+    "artifact_name": "pantheon-fe-frontend-candidate-ec0eef45c033d7c2f9e5f6a740f1bd884bd3000b-attempt-1",
+    "expires_at": "2026-12-27T05:44:02Z"
+  },
+  "validation": [
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q scripts/test_cross_repo_release_controller.py --tb=short",
+      "result": "134 passed",
+      "exit": 0,
+      "coverage": "Both eligible profiles, backend-only rebinding and stale manifest rejection, candidate behind dev tip, missing gate, red newest run, wrong run identity, incomplete listings, rerun producer selection, artifact identity and expiry including 5400s equality, lookup errors at all four stages, drill, non-dev, write-proof, tolerated and rejected deploy failures, strict dispatched validation."
+    },
+    {
+      "command": "timeout 100 .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+      "result": "ok",
+      "exit": 0
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit": 0
+    },
+    {
+      "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py scripts/test_dev_acceptance_stage.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_nonprod_deploy_pair_contract_precheck.py -k 'not paper_ledger_replacement_continuity' --tb=short --durations=5",
+      "exit": 0,
+      "result": "587 passed, 294 deselected, 1 Starlette deprecation warning. Includes repository reader inventory, pair selection, served identity, artifact workflow, compensation and contract precheck."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py scripts/test_dev_acceptance_stage.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_nonprod_deploy_pair_contract_precheck.py --tb=short",
+      "exit": 124,
+      "result": "Timed out. No pass claimed."
+    },
+    {
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py scripts/test_dev_acceptance_stage.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_nonprod_deploy_pair_contract_precheck.py --tb=short --durations=5",
+      "exit": 124,
+      "result": "Timed out during unrelated paper ledger continuity cases. No pass claimed for the unfiltered suite."
+    }
+  ],
+  "after": {
+    "root_run_id": null,
+    "frontend_deploy_run_id": null,
+    "admit_duration_seconds": null,
+    "required_follow_up": "Pending independent review, Branch CI on PR and merge, and a Root whose backend payload contains the merge. Record both run IDs and Admit duration from the jobs API. Confirm source=push in the actual receipt and no Release candidate dispatch for the pair. Verify deployment.json frontendSha and bffCommit, hosted backend identity, stack health and acceptance verdict. Report hosted evidence separately after merge without changing the review binding."
+  },
+  "residual_findings_outside_scope": [
+    "RC1 WP1.6: nonprod-deploy.yml:2853-2855,3047 labels a tolerated deploy failure as an integration gate failure even when the gate succeeded. Use the receipt's frontend_deploy_run_id and failed_frontend_deploy_jobs to distinguish it. Existing behavior applies to both sources.",
+    "RC1 WP1.6: the existing drift recovery at nonprod-deploy.yml:738-739 requires a null frontend deploy ID and conclusion. A tolerated pre-switch deploy failure records both, so that recovery check cannot admit the resulting BFF drift. No workflow or tolerance changes in 4c."
+  ]
+}

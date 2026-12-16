@@ -1,0 +1,61 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-3",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base_commit": "f2d52f585087d7e49ed2e7c2a913c03ae5cd267d",
+  "previous_delivery": {
+    "pr": 8942,
+    "merge_commit": "143e997f35242a2094612e481e412a44136b7bb2",
+    "ancestor_verified": true
+  },
+  "implementation_commit": "2d5ea0a504271fe32570a0fe480e6015fd8ab098",
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "reproduction": "On the base, SearchRequest normalized source types, time_window, purpose and keyword terms. The first round-trip test failed at import with ModuleNotFoundError for services.search.evaluation.replay_context (1 failed).",
+  "scope": {
+    "conversion": "build_replay_context takes the resolved SearchRequest and SearchAccessContext plus a caller-supplied test key. It signs JSON-safe effective conditions, with the exact logged query text when body.query retains outer whitespace.",
+    "admission": "prepare verifies all signed entries before document reads. It preserves effective filters, keyword terms, roles, scopes, entitlements, purpose and citations and caps as_of at recorded_at. It rejects conflicts, invalid conditions and edits. Structured alpha cannot be encoded. keyword_fallback still refuses nonempty keyword_terms.",
+    "compatibility": "A fixed test vector from the #8942 signer is accepted. A separate comparison against the base replay_rankings.py confirmed the new entry had the same signature and produced identical prepare results except for the generated trace_id. Importing replay_context did not load main, pg_retrieval, replay_rankings or ranx.",
+    "limits": "The existing wire format checks actor consistency at capture and carries the resolved permissions. It excludes actor and trace metadata. The comparison sets retrieval mode and depth.",
+    "runtime_budget": "In-memory conversion only. No new production writes, table, schedule or storage manifest change. Incremental persisted bytes and records per day are zero."
+  },
+  "verification": {
+    "environment": "Temporary checkout-specific Python 3.12.3 environment, ranx 0.3.21, jieba 0.42.1 and qdrant-client 1.19.0. Offline fixtures and disposable local PostgreSQL 16 with the repository-pinned pgvector 0.8.0 image. Tests use isolated signing keys and fixed vectors.",
+    "setup": "The replay suite uses its labelled pgvector fixture. For query log tests, scripts/disposable_container.py replay-dev3-query-log 1 launched a separate --rm container on a random loopback port. PANTHEON_RETRIEVAL_INTEGRATION_DSN pointed only to that container. SEARCH_JIEBA_DICTIONARY used jieba's bundled dict.txt. IR_DATASETS_HOME and caches were temporary.",
+    "earlier_attempt": "The initial replay and query log batch hit its 300 second timeout (exit 124). No passes counted from this attempt.",
+    "command": "timeout 600 python -m pytest -q -rs --tb=short --durations=8 --junitxml=<temporary-results.xml> services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_query_log.py",
+    "exit_code": 0,
+    "passed": 129,
+    "skipped": 0,
+    "failed": 0,
+    "warnings": 17,
+    "seconds": 167.66,
+    "by_suite": [
+      {
+        "file": "test_retrieval_replay_context.py",
+        "passed": 35,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "file": "test_retrieval_eval_replay.py",
+        "passed": 35,
+        "skipped": 0,
+        "failed": 0
+      },
+      {
+        "file": "test_retrieval_query_log.py",
+        "passed": 59,
+        "skipped": 0,
+        "failed": 0
+      }
+    ],
+    "cleanup": "Query log container removed by the exit trap. Replay fixture removed its own container."
+  },
+  "handback": [
+    "Pass the resolved request and exact body.query from main._record_served_query and bind the signed receipt to query_log_id inside the existing PostgresRetrievalBackend.record_query transaction. The current HMAC does not establish that database association on its own.",
+    "Before enabling persistence, verify hosted cadence, record size and count, daily growth, cap, cleanup and storage manifest registration.",
+    "The parent task retains actual request-time receipts, natural-sample thresholds, hosted evaluation and the model decision. Do not infer contexts for historical rows. No hosted queries, real keys or quality measurements were used here."
+  ]
+}

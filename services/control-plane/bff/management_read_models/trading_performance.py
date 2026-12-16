@@ -442,18 +442,9 @@ def taiwan_session_state(snapshot_at: Optional[Any] = None) -> Dict[str, Any]:
             "reason": "weekend",
         }
 
-    is_holiday = False
-    try:
-        from services.execution.market_snapshot_admission import lookup_official_tw_holiday
+    from services.execution.lean_runtime.instrument_candidates import is_trading_day
 
-        holiday_info = lookup_official_tw_holiday(local_date)
-        if holiday_info is not None and holiday_info is not False:
-            if isinstance(holiday_info, Mapping):
-                is_holiday = bool(holiday_info.get("is_holiday", True))
-            else:
-                is_holiday = bool(holiday_info)
-    except Exception:
-        is_holiday = False
+    is_holiday = not is_trading_day(local_date)
 
     if is_holiday:
         return {
@@ -563,68 +554,17 @@ def _extract_known_ledger_observations(
 
 
 def _extract_fill_ledger_realized_pnl(raw: Mapping[str, Any]) -> Tuple[Optional[float], Optional[str]]:
-    """Read net realized PnL from the fill ledger projection without inventing 0.
-
-    ``positions_source`` is telemetry's decision whether the summary uses the
-    stored runtime ledger book; only the net of the book totals is exact.
-    """
-    source = raw.get("positions_source")
-    if "positions_source" in raw and source not in ("ledger_book", "recompute"):
-        # Only an absent key or the explicit recompute marker may use the legacy order;
-        # unavailable, null or any unknown marker never falls back to the recompute.
+    """Trust telemetry's source decision even when an older book is still stored."""
+    if raw.get("positions_source") != "ledger_book":
         return None, "ledger_book_unavailable"
-    if source == "ledger_book":
-        book = raw.get("ledger_book")
-        facts = book.get("account_facts") if isinstance(book, Mapping) else None
-        gross = finite_number(facts.get("realized_pnl")) if isinstance(facts, Mapping) else None
-        costs = finite_number(facts.get("total_costs")) if isinstance(facts, Mapping) else None
-        if gross is None or costs is None:
-            return None, "ledger_book_realized_pnl_unavailable"
-        return round(gross - costs, 6), None
 
-    direct = finite_number(raw.get("realized_pnl"))
-    if direct is not None:
-        return round(direct, 6), None
-
-    cost_by_symbol = raw.get("_cost_by_symbol")
-    if isinstance(cost_by_symbol, Mapping) and cost_by_symbol and not raw.get("_cost_withheld"):
-        total = 0.0
-        for entry in cost_by_symbol.values():
-            if not isinstance(entry, Mapping):
-                return None, "malformed_cost_ledger"
-            if entry.get("costs_known") is False:
-                return None, "unknown_fill_costs"
-            gross_realized = finite_number(entry.get("realized_pnl"))
-            costs = finite_number(entry.get("costs"))
-            if gross_realized is None:
-                gross_realized = 0.0
-            total += gross_realized - (costs or 0.0)
-        return round(total, 6), None
-
-    if raw.get("positions_status") == "unavailable":
-        return None, "positions_unavailable"
-
-    positions = raw.get("positions")
-    if isinstance(positions, list):
-        if positions:
-            values: List[float] = []
-            for pos in positions:
-                if not isinstance(pos, Mapping):
-                    return None, "realized_pnl_unavailable"
-                val = finite_number(pos.get("realized_pnl"))
-                if val is None:
-                    return None, "realized_pnl_unavailable"
-                values.append(val)
-            return round(sum(values), 6), None
-        pos_count = raw.get("position_count")
-        fill_count = finite_number(raw.get("ledger_fill_count"))
-        if fill_count is None:
-            fill_count = finite_number(raw.get("executed_trade_count"))
-        if pos_count == 0 and fill_count == 0:
-            return 0.0, None
-        return None, "realized_pnl_unavailable"
-
-    return None, "realized_pnl_unavailable"
+    book = raw.get("ledger_book")
+    facts = book.get("account_facts") if isinstance(book, Mapping) else None
+    gross = finite_number(facts.get("realized_pnl")) if isinstance(facts, Mapping) else None
+    costs = finite_number(facts.get("total_costs")) if isinstance(facts, Mapping) else None
+    if gross is None or costs is None or not math.isfinite(gross - costs):
+        return None, "ledger_book_realized_pnl_unavailable"
+    return round(gross - costs, 6), None
 
 
 def _extract_ledger_cash(
@@ -685,6 +625,57 @@ def raw_last_fill_at(raw: Mapping[str, Any]) -> Optional[str]:
     return last_fill.get("at") or last_fill.get("occurred_at") or last_fill.get("filled_at") or last_fill.get("created_at")
 
 
+def _expected_session_gap(session: Mapping[str, Any]) -> Optional[str]:
+    """Reason code when no valuation can exist yet: a closed day or a trading day before the open."""
+    if not session.get("is_trading_day"):
+        return "not_a_trading_day"
+    if session.get("reason") == "before_open":
+        return "session_not_open"
+    return None
+
+
+_FLAT_BOOK_MAX_EVENT_AGE = timedelta(minutes=30)
+
+
+def _flat_book_has_no_session_activity(
+    raw: Mapping[str, Any],
+    latest_obs: Mapping[str, Any],
+    *,
+    session_open_dt: datetime,
+    snapshot_dt: datetime,
+    explicit_stale: bool,
+) -> bool:
+    """True only when a confirmed-current, empty ledger book proves nothing changed since the last valuation.
+
+    An all-cash book is valued only when it trades, so its latest sample stays at the last fill.
+    Every condition must hold; any doubt keeps today's PnL unknown rather than guessed as 0.
+    """
+    if explicit_stale or raw.get("positions_source") != "ledger_book":
+        return False
+    book = raw.get("ledger_book")
+    if not isinstance(book, Mapping) or book.get("refusal") is not None:
+        return False
+    facts = book.get("account_facts")
+    if not isinstance(facts, Mapping) or facts.get("unavailable_reason") is not None:
+        return False
+    book_positions = facts.get("positions", book.get("positions"))
+    if not isinstance(book_positions, list) or book_positions:
+        return False
+    raw_positions = raw.get("positions")
+    if raw_positions is not None and (not isinstance(raw_positions, list) or raw_positions):
+        return False
+    event_dt = parse_rfc3339(book.get("event_time"))
+    if event_dt is None or not (event_dt >= session_open_dt or snapshot_dt - event_dt <= _FLAT_BOOK_MAX_EVENT_AGE):
+        return False
+    book_fills = facts.get("fill_count", book.get("fill_count"))
+    sample_fills = latest_obs.get("fill_count")
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in (book_fills, sample_fills)) or book_fills != sample_fills:
+        return False
+    book_cash = finite_number(facts.get("cash"))
+    sample_equity = finite_number(latest_obs.get("equity"))
+    return book_cash is not None and sample_equity is not None and abs(book_cash - sample_equity) <= 1e-5
+
+
 def extract_binding_ledger_performance(
     binding: Mapping[str, Any],
     raw: Optional[Mapping[str, Any]],
@@ -737,21 +728,21 @@ def extract_binding_ledger_performance(
     }
 
     if not isinstance(raw, Mapping) or not raw:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "unrealized_pnl", "pnl_today", "currency"):
+        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today", "currency"):
             reasons[field] = "telemetry_unavailable"
         return base
 
     # Check binding ownership on the telemetry summary
     raw_bid = str(raw.get("runtime_binding_id") or raw.get("binding_id") or "").strip()
     if bid and raw_bid and raw_bid != bid:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "unrealized_pnl", "pnl_today"):
+        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today"):
             reasons[field] = "binding_mismatch"
         base["valuation_status"] = "binding_mismatch"
         return base
 
     pnl_binding = str(raw.get("pnl_binding_id") or "").strip()
     if bid and pnl_binding and pnl_binding != bid:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "unrealized_pnl", "pnl_today"):
+        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today"):
             reasons[field] = "binding_mismatch"
         base["valuation_status"] = "binding_mismatch"
         return base
@@ -838,7 +829,7 @@ def extract_binding_ledger_performance(
         reasons["return"] = "missing_initial_cash" if pnl is not None else "missing_pnl"
 
     realized_pnl, realized_reason = _extract_fill_ledger_realized_pnl(raw)
-    if realized_reason and realized_reason.startswith("ledger_book"):
+    if realized_reason:
         reasons["realized_pnl"] = realized_reason
     unrealized_pnl: Optional[float] = None
     if pnl is not None and realized_pnl is not None:
@@ -854,9 +845,17 @@ def extract_binding_ledger_performance(
     pnl_today: Optional[float] = None
     session = taiwan_session_state(snapshot_dt)
     session_open_dt = parse_rfc3339(session["session_open_utc"])
+    expected_gap = _expected_session_gap(session)
     if known_obs and latest_at is not None and latest_obs is not None and session_open_dt is not None:
-        if not session["is_trading_day"] or latest_at < session_open_dt:
-            reasons["pnl_today"] = "no_current_session_valuation"
+        if expected_gap:
+            reasons["pnl_today"] = expected_gap
+        elif latest_at < session_open_dt:
+            if _flat_book_has_no_session_activity(
+                raw, latest_obs, session_open_dt=session_open_dt, snapshot_dt=snapshot_dt, explicit_stale=explicit_stale,
+            ):
+                pnl_today = 0.0
+            else:
+                reasons["pnl_today"] = "no_current_session_valuation"
         else:
             prior_samples = [(at, obs) for at, obs in known_obs if at < session_open_dt]
             if prior_samples:
@@ -872,6 +871,8 @@ def extract_binding_ledger_performance(
         explicit_daily = finite_number(raw.get("pnl_today") if raw.get("pnl_today") is not None else raw.get("daily_pnl"))
         if explicit_daily is not None:
             pnl_today = normalize_zero(round(explicit_daily, 6))
+        elif expected_gap:
+            reasons["pnl_today"] = expected_gap
         else:
             reasons["pnl_today"] = "missing_session_valuation_series"
 

@@ -1,0 +1,47 @@
+{
+  "task_id": "GATE-FUNDAMENTALS-FILER-COVERAGE-20261215-DEV",
+  "development_for": "GATE-FUNDAMENTALS-FILER-COVERAGE-20261215",
+  "scope": "Local regression only. Rerun this case after wiring the filer classification. The parent retains its prerequisites, Research, Registry, memory and hosted acceptance.",
+  "requested_dev": "5edf2a9953dae734fb49f9f3f5b4fdce903d0b17",
+  "original_run": "4d39348c808a6aa17ac71ede7eb043e5ab6d6d44",
+  "original_suite_base": "b0a29cd80425c6b79b6fb8a7c02dd61fa9c7db0a",
+  "identical_services_tree_before_change": "a3626c83790c2c961b30f1cea2b1ee7915946fde",
+  "tested_candidate": "5e3f9621d3b084bab7df5b61952aaa5ef68c75e9",
+  "test_blob": "f9fb976a166928fd04ce133e7134f5ba63397421",
+  "case": "services/research/replication/tests/test_gate_screen_contribution.py::test_recorded_price_screen_selects_and_trades_0050",
+  "fixture": "services/research/replication/fixtures/recorded_screen_contribution_tw.json",
+  "fixture_sha256": "6bde0994f6d21ec48c6e086a871e30c6f9ed67b8d7f9268a8d067c438dc4031d",
+  "protocol": {
+    "call": "evaluate(artifact('top', pool_count=2))",
+    "path": "recorded_market(attest_coverage=True) -> dataset -> build_request -> ReplicationGate.evaluate_candidate",
+    "inputs": "tw_price_daily close filter and daily volume rank. Existing test-only coverage attestation and SHORT_HISTORY. Unchanged bars, costs and gate configuration.",
+    "backend": "vectorbt_portfolio",
+    "versions": {"vectorbt": "1.1.1", "numpy": "2.4.6", "pandas": "3.0.6"}
+  },
+  "observed_before_change": {
+    "sessions": 39,
+    "empty": ["2026-09-01"],
+    "members_0050_2330": ["2026-09-17", "2026-10-01", "2026-10-16", "2026-10-27"],
+    "remaining_sessions_0050_2317": 34,
+    "full_period_trades": 52,
+    "0050.TW": {"buy_fills": 12, "sell_fills": 9, "trade_count": 21, "fees": 3957.70728, "total_return": -0.032734},
+    "out_of_sample": {
+      "trade_count": 15, "round_trips": 11, "0050_trades": 5,
+      "sharpe_ratio": -3.643227, "total_return": -0.018054, "max_drawdown": 0.190173,
+      "control_sharpe": -6.390457, "improvement": 2.74723
+    },
+    "screen_contribution": "contributes",
+    "real_backtest_validation": "failed",
+    "failed_checks": ["oos_sharpe_positive_after_costs", "oos_sharpe_exceeds_deflated_threshold", "walk_forward_consistent_across_folds"],
+    "admission": "rejected"
+  },
+  "validation": [
+    {"stage": "original", "command": ".venv-pantheon/bin/python3 -m pytest -q -ra services/research/replication/tests/test_gate_screen_contribution.py", "passed": 18, "skipped": 0, "exit": 0},
+    {"stage": "focused", "command": ".venv-pantheon/bin/python3 -m pytest -q -ra --disable-warnings services/research/replication/tests/test_gate_screen_contribution.py::test_recorded_price_screen_selects_and_trades_0050", "passed": 1, "skipped": 0, "exit": 0},
+    {"stage": "candidate", "command": ".venv-pantheon/bin/python3 -m pytest -q -ra --disable-warnings services/research/replication/tests/test_gate_screen_contribution.py", "passed": 19, "skipped": 0, "exit": 0}
+  ],
+  "runtime_budget": "No new job, emitter or persistent writer. Zero hosted executions and bytes per day.",
+  "residual_findings": [
+    "The original screened full run reported 2330.TW net_position -989.061289 (rounded) and max_drawdown 1.081166 with short_when unset. Review fill and position semantics separately. No cause established here."
+  ]
+}

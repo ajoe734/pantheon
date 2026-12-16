@@ -165,8 +165,11 @@ def _build_spawn_correlation_label(raw_label: Any, token: str) -> str:
     max_base = max(0, 200 - len(tag) - 1)
     trimmed = base[:max_base].strip()
     return f"{trimmed} {tag}" if trimmed else tag
+
+
+# tool_call authorizes discovery/dispatch only. The plugin still needs its own
+# hook authorization and /call for a proposal to be validated and recorded.
 _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
-    PERSONA_PROPOSAL_TOOL,
     *NATIVE_SUBAGENT_TOOLS,
     *NATIVE_TOOL_SEARCH_TOOLS,
     "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",

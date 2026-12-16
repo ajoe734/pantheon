@@ -114,6 +114,50 @@ def test_screen_that_beats_whole_boundary_control_is_measured_and_both_variants_
         result.details["checks"])
 
 
+def test_recorded_price_screen_selects_and_trades_0050():
+    """Keep the price-only baseline independent of fundamentals coverage."""
+    _, request, response, result = evaluate(artifact("top", pool_count=2))
+    evaluation = request.backtest_evaluation
+    assert evaluation["status"] == "completed"
+    assert evaluation["backend"] == "vectorbt_portfolio"
+    bundle = evaluation["artifact_bundle"]
+
+    # Use the actual screened run, since 0050 also appears in the benchmark and control.
+    sessions = request.research_handoff["backtest_dataset"]["candidate_pool_market"]["trading_sessions"]
+    snapshots = bundle["candidate_pool_snapshots"]
+    assert len(snapshots) == len(sessions) == 39
+    expected = {day: ["0050.TW", "2317.TW"] for day in sessions}
+    expected["2026-09-01"] = []  # no prior session in the recording
+    for day in ("2026-09-17", "2026-10-01", "2026-10-16", "2026-10-27"):
+        expected[day] = ["0050.TW", "2330.TW"]
+    assert {s["as_of"]: s["members"] for s in snapshots} == expected
+
+    etf = bundle["per_instrument_metrics"]["0050.TW"]
+    assert (etf["buy_fill_count"], etf["sell_fill_count"], etf["trade_count"]) == (12, 9, 21)
+    assert etf["total_fees_paid"] == pytest.approx(3957.70728, abs=1e-6)
+    assert etf["total_return"] == pytest.approx(-0.032734, abs=1e-6)
+    assert bundle["aggregate_metrics"]["total_trades"] == 52
+    oos = evaluation["out_of_sample"]
+    assert (oos["trade_count"], oos["round_trips"]) == (15, 11)
+    assert oos["per_instrument_metrics"]["0050.TW"]["trade_count"] == 5
+    assert oos["sharpe_ratio"] == pytest.approx(-3.643227, abs=1e-6)
+    assert oos["total_return"] == pytest.approx(-0.018054, abs=1e-6)
+    assert oos["max_drawdown"] == pytest.approx(0.190173, abs=1e-6)
+
+    # Beating the whole boundary still leaves a negative after-cost Sharpe.
+    contribution = result.details["screen_contribution"]
+    assert contribution["status"] == "contributes"
+    assert contribution["control_oos_sharpe"] == pytest.approx(-6.390457, abs=1e-6)
+    assert contribution["oos_improvement"] == pytest.approx(2.74723, abs=1e-6)
+    assert not result.passed and result.details["status"] == "failed"
+    assert set(result.details["failed_checks"]) == {
+        "oos_sharpe_positive_after_costs",
+        "oos_sharpe_exceeds_deflated_threshold",
+        "walk_forward_consistent_across_folds",
+    }
+    assert response.admission_status.value == "rejected"
+
+
 def test_screen_that_adds_nothing_is_dropped_and_reregistered_entry_only():
     # A screen that keeps the whole boundary cannot beat the same rules over the whole boundary.
     gate, request, response, result = evaluate(adds_nothing_artifact())

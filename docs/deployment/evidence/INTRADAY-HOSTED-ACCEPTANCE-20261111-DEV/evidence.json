@@ -1,0 +1,176 @@
+{
+  "task": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "original_task": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
+  "plan_ref": "DEV_PLAN_STRATEGY_DISCOVERY_2026-11-10 §4 W5; SD_INTRADAY_MINUTE_BARS_2026-11-11 §6.3, §6.4, §9 W5",
+  "base_commit": "1a8674948712c1263ad7f3157cde3fd7383a6e8e",
+  "artifacts": [
+    "acceptance/intraday_hosted.py",
+    "acceptance/test_intraday_hosted.py"
+  ],
+  "hand_back": "The original W5 receipt collector runs: python -m acceptance.intraday_hosted <receipt-dir> --host HOSTNAME --store-path INTRADAY_STORE_ROOT [--backend-sha SHA --frontend-sha SHA]; exit 0 only for verdict passed. The original task keeps its delivery and the external hosted run; this card changes neither.",
+  "receipt_layout": {
+    "identity/deployment.json": "frontend /deployment.json readback",
+    "identity/version.json": "BFF /bff/version readback",
+    "mount.json": "intraday_store.measure_mount output run on pantheon-dev-deploy",
+    "store/": "INTRADAY_STORE_ROOT tree (minute shards, manifests, reconciliation sidecars, quarantine records)",
+    "chains/<name>/": "decision.json, pending.json (#intraday-pending), settlement.json (#intraday-settlement), grade.json (#intraday-grade)",
+    "live_intraday.json": "the no_live_intraday_feed unavailable readback"
+  },
+  "reused": [
+    "intraday_reconcile.read_reconciled_rows",
+    "intraday_settlement.parse_ts/bars_per_session/frequency_minutes",
+    "instrument_candidates calendar helpers",
+    "discovery_evolution offline strict-JSON receipt pattern"
+  ],
+  "reproduced_and_rejected": [
+    "25 symbols on one date count as 1 session, not 20 (test_multiple_symbols_on_one_day_are_one_session)",
+    "fill stamped before the D+1 first bar was reconciled (fill_before_target_reconciled) and D+1 with no reconciliation (no_reconciled_rows)",
+    "final settlement/grade without the pending original: unproven, missing names chains/<name>/pending.json"
+  ],
+  "also_rejected": [
+    "empty sample",
+    "duplicate dates",
+    "cross symbol/decision/persona stitching",
+    "missing fetched_at/reconciled_at/bar_availability_ts",
+    "early fill or grade",
+    "replay label",
+    "daily-only rows",
+    "waived days",
+    "quarantine without reason",
+    "FE/BFF pair mismatch",
+    "invalid mount capacity",
+    "duplicate JSON keys"
+  ],
+  "verification": {
+    "command": "pytest acceptance/test_intraday_hosted.py -n 8 (bounded <=560s)",
+    "result": "348 collected = 348 passed after round 22 (xdist -n 8, exit 0, one fixture-only failure fixed and re-run). Isolated fixtures only, offline, not hosted evidence."
+  },
+  "same_function_entry_check": "grep over acceptance/ scripts/ services/ found no other intraday hosted receipt verifier; the K7 evidence leaves hosted proof to W5.",
+  "unverified": [
+    "No hosted receipt was read; the real pantheon-dev-deploy store, FE/BFF pair, mount df, D/D+1 chain and live-unavailable readback are still external to the original task.",
+    "Native persona/tenant/binding come from the producer's _park_pending_intraday record (binding_id, decision_out); if the hosted originals lack them the check stays unproven and names the field.",
+    "live_intraday.json has no producer-defined native shape; the check requires status unavailable, reason no_live_intraday_feed, no fill, no replay mark, decision_time inside session.",
+    "Holidays use the governed calendar default; no extra holiday list is passed."
+  ],
+  "review_round_2_fixes": [
+    "sessions: dates counted once by canonical directory (alias dirs such as 20261012 rejected); sidecar fetched_at/reconciled_at/bar_availability_ts checked as originals before derived row values, absent ones listed in missing; record session_date/symbol must match path; row availability may not exceed the record's",
+    "chain: pending/settlement must carry the native producer binding_id and decision_out (equal to each other; tenant/persona/decision_id/symbol/timestamp agree with decision.json); market_input_bar_frequency must exist and equal plan frequency; grade bar_frequency/horizon_bars must equal the plan; absent originals stay unproven and are named",
+    "symbols resolved with normalize_underlying_code (2330.TW -> 2330); fill/horizon/decision bars come from aggregate_session of the planned frequency (5m 54th bucket close 104 accepted), partial buckets refused",
+    "identity: manifest must be formal dev (schemaVersion 1, app, repository, sourceBranch dev, bffCommitEvidence true), unique complete 40-hex FE and BFF SHA with all aliases agreeing (same rules as dev_release_artifacts.capture_frontend); mount needs pinned --host and --store-path, df_mount not '/' and containing the path; live readback needs status unavailable and no replay"
+  ],
+  "review_round_3_fixes": [
+    "D and D+1 chain days now go through the same day_rows: sidecar original (fetched_at/reconciled_at/bar_availability_ts present, ordered, symbol/session_date match, outcome pass, not waived, availability after close) and row availability/reconciled_at must equal the sidecar's; derived read_reconciled_rows values no longer substitute for a missing original; sessions with missing originals are not 'passed'",
+    "decision_out: embedded replay marks rejected; native tenant required (missing -> unproven, named); binding_id from decision top-level/metadata/decision_out must equal the native pending binding; decision_out timestamp required and availability, if present, equals the plan's",
+    "store origin: minute manifest dataset must be tw_price_1m with matching session_date, entry accepted, native raw source file and hash present (else unproven, named); quarantine record symbol/session_date must match its path",
+    "reporting: all missing chain originals listed together; unreadable/corrupt manifests surface as structured unproven/failed instead of IntradayStoreError"
+  ],
+  "review_round_4_fixes": [
+    "replay: evidence_mode=replay and live_or_paper_evidence=false (alpha_templates.evaluator marks) rejected in decision, pending.decision_out and settlement.decision_out, top level or metadata",
+    "raw source: every manifest raw ref is opened as a gzip envelope; dataset TaiwanStockKBar, symbol, session_date, response_content_hash (finmind _stable_hash of raw_rows), raw_row_count must match; max envelope fetched_at must equal sidecar fetched_at and max row fetched_at; applied to D and D+1 via the shared day_rows. Non-object/empty manifest reported as unproven with the manifest path; sidecar kind must be reconciled",
+    "producer identity/time: persona_id and persona_capital_binding_id may not conflict between decision.metadata and decision_out.metadata; decision_out.metadata.decision_time must equal plan.decision_time; market_input_observed_at must lie in [D bar bar_availability_ts, decision_time]; market_input_event_time/execution_target_bar_start must match the plan when present; absent stamps are unproven and named",
+    "grade: native truncated=true (horizon beyond session or half bucket, e.g. 1m horizon_bars=272) is accepted when it equals the native rule; truncated=false in that case is rejected; gross_return/signed_return must match exit_close/entry_open and direction; every required decision/pending/settlement/grade field is checked up front and all absent paths (e.g. grade.json:gross_return, settlement.json:fill.price_observed_at) are listed in missing"
+  ],
+  "round5_rejected": [
+    "raw open altered with envelope/manifest hashes resynced while shard and fill stay 100 (raw_source_shard_mismatch); empty or other-symbol raw (raw_source_without_bars); raw rows re-parsed by FinMindTaiwanKBarAdapter, additive refetches unioned",
+    "plan expires_at extended past governed D+2 08:55 (plan_expiry_not_governed); official_available_at after reconciled_at (official_after_reconciled) or absent (named in missing)",
+    "decision.json direction/observed_at vs decision_out and pending/settlement; native required fields incl. symbol and plan.* listed per path, never defaulted",
+    "bare weekend quarantine JSON without schema/manifest (quarantine_not_formal_record/quarantine_not_trading_day/quarantine_not_in_manifest)",
+    "live readback: native code/detail only; traceable observation (source_ref, in-session observed_at/decision_time, tenant/binding/symbol of a passed chain) else unproven"
+  ],
+  "test_data_note": "isolated fixtures only; not hosted evidence",
+  "round6_rejected": [
+    "D or D+1 raw fetched 14:35 and reconciled 14:40 (before kbar_publication_time 15:50) is rejected (fetched_before_publication)",
+    "a stored row whose fetched_at is not that of a raw response which actually supplied its bar_start is rejected (row_fetched_at_not_from_source); additive refetch union semantics kept",
+    "pending.settlement_mode=replay rejected, native delayed_simulated required and compared with settlement (not_delayed_simulated); absent pending.status/settlement_mode, settlement.status and grade.status are listed as <chain>/<file>:<field> in missing",
+    "grade/pending/settlement top-level or metadata tenant_id, persona_id, binding_id conflicting with the decision rejected (identity_conflict); absent identity fields on a native record are not forced",
+    "live observation observed_at/decision_time later than the evaluation now rejected (future_time)"
+  ],
+  "round7_rejected": [
+    "sessions: symbol-days whose fetched/reconciled/availability lie after the evaluation now are rejected (not_yet_available_at_now) and not counted; applied to D and D+1 as well",
+    "native metadata.settlement_mode=replay in decision or either decision_out rejected (replay_not_evidence); any value other than delayed_simulated rejected (settlement_mode_conflict)",
+    "persona_id and persona_capital_binding_id compared field by field across decision top level, metadata, decision_out and grade/pending/settlement (identity_conflict); persona and binding never substituted",
+    "missing originals named: raw _envelope.fetched_at, decision metadata persona fields, decision_out persona fields",
+    "non-object minute manifest on a quarantine day is reported as unproven (unreadable_minute_manifest) instead of raising"
+  ],
+  "round8_rejected": [
+    "decision/decision_out identity: at least one same-named non-empty persona_id or persona_capital_binding_id must match (decision_out_persona); both layers carrying only the native PCB still pass",
+    "environment=replay in decision or either decision_out (top level or metadata) rejected (replay_not_evidence); non-paper environment rejected (environment_not_paper); decision_out settlement_status other than pending rejected (decision_out_already_settled)",
+    "reconciliation record source_refs, official_row_hash, source_refs.official.path/line_sha256 and source_refs.minute raw_response_hash/shard_sha256/content_hash required for D, D+1 and every counted day (missing_native_source_refs lists each path); official hash must be 64-hex, non-zero and equal official_row_hash (official_source_hash_mismatch); minute hashes must equal the manifest entry (minute_source_hash_mismatch)",
+    "quarantine quarantined_at and mount measured_at later than now rejected; mount measured_path must be a non-root ancestor of the store path within df_mount; df_error rejected (mount_df_unavailable); test store clock fixed",
+    "identity: both identity/deployment.json and identity/version.json listed when absent"
+  ],
+  "review_round_9_fixes": [
+    "replay: every nested object of decision/pending/settlement/grade (including fill) is scanned for replay marks and replay modes; top-level settlement_mode must be absent or delayed_simulated",
+    "producer identity: raw_symbol in decision or decision_out metadata must normalize to the decision symbol (2330.TW accepted, 2317.TW rejected); decision_out.metadata.market_input_event_time is a required native field and must equal the plan event time",
+    "quarantine: the day's minute manifest must be dataset tw_price_1m with the same session_date as the record path; any rejected quarantine record keeps sessions unproven (quarantine_record_rejected)",
+    "corruption: truncated shard gzip and rows lacking fetched_at/reconciled_at/bar_availability_ts become structured unproven results naming file, row index and field instead of raising"
+  ],
+  "review_round_10_fixes": [
+    "decision price/bar: decision.json and both decision_out copies must carry the producer's market_input_bar, market_input_event_time, market_data.event_time and market_data.close; all must equal the D reconciled bucket (bar_end and close). A 140 close against a 104 bucket, or a D+1 09:01 bar identity, is rejected; absent stamps are listed as missing paths",
+    "identity: releaseAdmission.backend/frontend.commitSha must exist and equal the served bffCommit/frontendSha (auto_deploy_dev_pair coherent_served); a present nested bff/frontend section must itself carry sourceCommitSha/commitSha (fetch_dev_artifact_evidence)",
+    "replay: day_rows (shared by D, D+1 and the session count) rejects an explicit replay mark / live_or_paper_evidence=false on the sidecar, its manifest entry and stored rows",
+    "release_binding: a settlement carrying retired/replacement/release_binding needs all three, retired==pending binding, replacement==release_binding.binding_id, and release_binding tenant_id/persona_capital_binding_id/persona_id equal to the decision's; a legitimate replacement passes, cross-tenant or cross-persona is rejected (paper_signal_producer retire path)"
+  ],
+  "review_round_11_fixes": [
+    "decision.json.intraday_settlement (producer-native embedded pending) when present must equal the independent pending.json on decision_id, symbol, direction, status pending, delayed_simulated, full plan and empty fill; it never replaces pending.json",
+    "market_input_observed_at must equal bar_availability_ts (producer takes both from observed_at); 17:59 vs 17:00 rejected",
+    "replay marks (evidence_mode, live_or_paper_evidence=false, environment=replay) are rejected in the D/D+1 raw _envelope, the minute manifest top level and the rebind release_binding, shared by the session count and the chain",
+    "live_intraday observation persona_id/persona_capital_binding_id, when carried, must equal the passed chain's; absent optional fields keep the native shape",
+    "round 12: raw _envelope.quota_meta.fetched_at, when present, must equal _envelope.fetched_at (D, D+1 and counted days share check_store_origin); sidecar source_refs.volume_basis.component_available_at must not be later than reconciled_at",
+    "round 12: a quarantine record counts only if not replay-marked (record and manifest entry), quarantined_at after the session opens, and not waived/resolved (record, manifest entry or waived reconciliation sidecar); otherwise sessions stay unproven",
+    "round 12: market_input_snapshot_id must agree across decision and decision_out (top level and metadata); live observation metadata tenant_id/binding_id/symbol must not contradict its top level",
+    "round 12: pending.json and the embedded decision.intraday_settlement must carry fill explicitly as null; an absent fill key is listed in missing (pending.json:fill)"
+  ],
+  "review_round_13_fixes": [
+    "decision/decision_out snapshot stamps (market_input_snapshot_id, market_input_ref, market_data.source_ref, market_input_lineage) are required and named in missing when absent; ref must equal source-ingest://snapshots/<id> in every layer, lineage must be the K4 minute source/connector, and each content_ref intraday-store://tw_price_1m/<date>/<symbol>?sha256=<64hex> must be the D symbol, a date not after D, include D, and its sha must equal the reconciliation record's source_refs.minute.shard_sha256 of that day (other symbol, wrong shard or contradicting snapshots rejected)",
+    "volume_basis (intraday_reconcile.volume_basis): status must be ok; with components every detail available_at is present (null named in missing), not later than reconciled_at, and component_available_at equals their max; without components the legal official_total shape is kept; pending/unavailable rejected",
+    "provider_published_at: when the supplier stamped it on a stored shard row, a reconciled row or the raw envelope/quota_meta it must not be later than fetched_at (published_after_fetched); an absent value is never invented",
+    "round 14: every symbol-day a snapshot's content_refs cites (not only D) now goes through the same day_rows verification as counted sessions (readable, passed, unwaived, non-replay, not withheld, raw/shard/time checks) at the decision time, with availability not later than the snapshot observation; the other 20 sessions cannot cover a bad cited day",
+    "round 14: market_input_snapshot_id must be native mss-<24 lowercase hex>; all four lineage keys (source_ids, connector_ids, content_refs, ingest_run_ids) are required and named in missing when absent; ingest_run_ids must equal intraday-reconcile-<day> of the cited days; decision and decision_out lineage must be identical; 'unknown' values rejected. Two-day positive and negative tests added (227 collected = 227 passed in six bounded parallel batches, offline isolated fixtures)"
+  ],
+  "review_round_15_fixes": [
+    "round 15 (1): stored shard rows' non-empty reconciled_at / bar_availability_ts are checked against the sidecar (reconciled_at equal; availability equal to max(bar_end, fetched_at, reconciled_at)) before read_reconciled_rows overwrites them; a contradicting 19:00 value is rejected for D and D+1; legitimate pre-reconciliation null stays accepted",
+    "round 15 (2): no_replay_marks now applies to deployment.json, version.json, mount.json and every raw source row before normalization (D and D+1)",
+    "round 15 (3): lineage gaps (source_ids, connector_ids, content_refs, ingest_run_ids) are collected per file (decision.json and pending.json:decision_out) before any value comparison; tests assert full file and key names",
+    "verification: 248 collected = 248 passed in four bounded foreground batches, offline isolated fixtures; no hosted evidence"
+  ],
+  "review_round_16_fixes": {
+    "waiver_in_stored_original": "shard rows, manifest entry rejected when waived/replication_eligible=False before read_reconciled_rows overwrites the flags; sidecar row_count/content_hash/shard_sha256 compared to manifest entry and actual stored rows",
+    "duplicate_keys": "minute manifest, raw envelope/rows and shard rows parsed with a duplicate-key-rejecting loader",
+    "lineage_gaps": "native lineage gaps collected per file across decision.json, pending.json and settlement.json decision_out before any comparison",
+    "contradictory_sources": "source_worker must agree across decision and both decision_out; live_intraday.json rejects any fill/price evidence at any depth",
+    "verification": "259/259 acceptance tests passed in 6 bounded parallel batches (offline, no live connection)"
+  },
+  "review_round_17_fixes": [
+    "quarantine branch reads the minute manifest through the same strict parser as the normal path (duplicate key -> duplicate_key, no last-value wins)",
+    "D and D+1 reconciliation originals: content_hash/shard_sha256 verified against the stored minute rows and shard bytes in manifest, sidecar and source_refs.minute (content_hash_not_original); sidecar observed compared to formal aggregate_minutes of the stored rows (observed_not_original_minutes)",
+    "decision.json and both decision_out copies must each carry source_worker=paper-signal-producer, environment=paper and metadata.is_real_order/is_real_capital=false; absent ones are named per file (missing_native_fields), other values fail not_paper_signal_producer_record",
+    "live_intraday.json: any node with status other than unavailable, or a non-empty key containing fill/price/settle/execut, is rejected"
+  ],
+  "review_round_18_fixes": [
+    "every counted day and D/D+1: the sidecar's own official row is checked against the original minutes with the formal evaluate_aggregate tolerance; a contradiction rejects the day (official_minute_contradiction:<reasons>), an absent official value is listed as reconciliation record <day>/<symbol>.json:official.<field>",
+    "volume basis mirrors intraday_reconcile.volume_basis: every configured category (intraday_odd, afterhours_odd, afterhours_fixed, block) exactly once, bound market, supported unit, non-negative amount, comparable volume = official total minus components; a missing category is named per path; official_total without components stays legal",
+    "live_intraday.json: envelope, its metadata, observation and its metadata must carry one value per identity (tenant, binding, symbol, persona, persona binding); a conflicting one is refused, an absent one is accepted; persona carried anywhere must match the passed chain"
+  ],
+  "review_round_19_fixes": [
+    "chains sharing one decision_id whose decision/pending/settlement/grade originals differ are all rejected (conflicting_decision_originals); unrelated decisions are still verified independently",
+    "binding replacement needs retired_at, target_open_before_retirement=true and execution_target_bar_start < retired_at (retired_before_target_open); release_binding.deployment_mode must be paper and capital_pool_id must not differ from the decision's",
+    "settlement.fill carrying a conflicting symbol, tenant, decision_id, persona or binding is rejected; native fills without these optional fields still pass",
+    "minute manifest symbol_count, row_count and content_hash are recomputed as intraday_store._write_manifest does (manifest_summary_mismatch); the sidecar must carry waived=false and replication_eligible=true explicitly (missing_native_fields names the path)",
+    "offline only; 319 verifier tests pass in 10 parallel shards, git diff --check clean"
+  ],
+  "review_round_21_fixes": [
+    "check_origin: artifact_registry_id/artifact_version/artifact_checksum must be present in decision.json and both decision_out copies and agree; action (BUY/SELL) must agree across copies and map to direction (BUY->LONG, SELL->SHORT)",
+    "read_manifest_strict / read_original_record: schema_version must equal intraday_store.MANIFEST_SCHEMA / intraday_reconcile.RECORD_SCHEMA",
+    "check_identity: deploymentProfile must be read-only or operator-live and buildMode VITE_BFF_REAL_WRITES must match the profile with VITE_BFF_ALLOW_DEV_STUB_WRITES false (auto_deploy_dev_pair)"
+  ],
+  "review_round_22_fixes": [
+    "identity: build mode must be VITE_BFF_MODE=live, VITE_BFF_FALLBACK=strict, VITE_BFF_EMBEDDED_BEARER_TOKEN=false and version.config_posture auth_mode=strict, auth_stub=false (auto_deploy_dev_pair.inspect_pair); absent fields listed by original in missing",
+    "chain: top-level strategy_id and metadata.artifact_id are checked across decision.json, pending decision_out and settlement decision_out; artifact_id must equal artifact_registry_id; a missing top-level action/strategy_id is reported at its real path (not metadata.action)"
+  ],
+  "ci_round_23_fix": [
+    "Test sweep (shard 0) timed out at 25 min (not a test failure): governed session_bounds re-read the holiday catalog per row (~12s per evaluate), so acceptance/test_intraday_hosted.py ran >1h. Verifier now memoizes session_bounds; tests memoize the pure session check by store-content digest. 348 passed in ~3 min locally; verdict logic unchanged."
+  ]
+}

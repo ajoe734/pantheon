@@ -1,0 +1,38 @@
+{
+  "task": "BFF-COCKPIT-PNL-TODAY-REASONS-20261215",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "scope": "RC6 WP6.1-6.3: flat-book pnlToday, expected session gap codes, named degraded causes on the cockpit overview",
+  "integration": {
+    "entry": "trading_performance.extract_binding_ledger_performance (pnl_today) feeding compute_trading_portfolio_totals; ManagementService._aggregate_group_surface via contributor_names; compose_management_cockpit_sections(view=overview)",
+    "consumer": "GET /bff/management/cockpit?view=overview (meta.surfaces.*, data.portfolio_book_summary) and GET /bff/management/portfolio-book share one valuation",
+    "built_on": "dev a49d877662, which carries the capital_snapshot degraded_reasons projection from BFF-COCKPIT-PNL-TODAY-REASONS-20261215-DEV"
+  },
+  "changes": [
+    "trading_performance.py: _expected_session_gap gives not_a_trading_day / session_not_open before any other pnl_today reason; _flat_book_has_no_session_activity serves exactly 0.0 only when all eight conditions of acceptance 1 hold; holdings without a valuation today stay null with no_current_session_valuation",
+    "service.py: _aggregate_group_surface takes optional contributor_names and, when degraded, adds degraded_contributors (lowest failing contributor, reason_not_reported when none). Names are passed only while the overview is built (context flag) so every other caller and endpoint is byte-identical. Overview surfaces degraded without an aggregate name themselves",
+    "BFF_API_CONTRACT.md: flat-book rule, two expected codes, degraded_reasons, degraded_contributors, reason_not_reported, and why the capital surface must not carry the key reason",
+    "tests: new test_cockpit_pnl_today_reasons.py (34 tests), one stored-copy test in test_cockpit_tenant_read_model.py, inventory entry"
+  ],
+  "fixture": "Three hosted dev accounts recorded 2026-12-15: cash 116455.28419624998 / 101905.27712500001 / 99411.2453125, fills 8/8/6, book event_time 08:20:35Z / 08:05:54Z / 08:12:29Z, last valuation 2026-12-03T23:36:20Z / 2026-12-07T23:35:59Z x2, snapshot 2026-12-15T08:21:00Z. Values copied into the test.",
+  "reproduction": {
+    "before": "With trading_performance.py restored to dev, 9 of the new tests fail: the three-account case serves pnlToday null, the closed-day and before-open cases serve no_current_session_valuation, and the capital surface is degraded.",
+    "after": "All 34 new tests pass; each flat-book condition (positions_source, refusal, unavailable_reason, book positions, event_time too old, stale telemetry, fill_count, cash, missing book) alone keeps null with no_current_session_valuation"
+  },
+  "changed_assertions": [
+    "test_control_room_slim_views.py::test_overview_keeps_rendered_sections_and_capital_without_unused_reads compared each overview surface to the default view byte for byte. The overview now names degraded_contributors and the default view does not, and management_cockpit contributors differ because the overview never reads human_inbox. The comparison now ignores only that key and additionally asserts a degraded overview surface names at least one contributor and an ok one none. No other field is relaxed."
+  ],
+  "runtime_budget": "No writer, job, emitter, thread, cache or storage added. The lists are built in memory from surfaces already computed; the context flag is set and reset around the existing overview build.",
+  "verification": [
+    "pytest: acceptance/test_cockpit_roster_under_concurrent_reads.py, test_cockpit_pnl_today_reasons, test_cockpit_tenant_read_model, test_cockpit_trading_overview, test_portfolio_book_flat_exposure, test_bff_b3_trading_pulse, test_bff_management_cockpit, test_bff_test_architecture, test_trading_performance_ledger_book, test_trading_performance_account_lineage, test_pkt011, test_pkt014, test_cockpit_directory_timeout_roster: 384 passed",
+    "test_control_room_slim_views.py: 20 passed, 1 opt-in measurement skipped",
+    "No hosted call was made; hosted acceptance (acceptance 12) is the coordinator's read-only check after release",
+    "Review reopen fixes: taiwan_session_state now uses services.execution.lean_runtime.instrument_candidates.governed_twse_holidays (no swallowed ImportError); test_official_holiday_uses_not_a_trading_day runs on real governed holidays 2026-10-09, 2026-10-23, 2026-12-25, 2027-01-01 without monkeypatching",
+    "Table-driven contributor test now covers health groups runtime, telemetry, incident, governance, kill_switch plus trading_pulse_row_health; test_warm_stored_copy_keeps_capital_degraded_reasons asserts the warm stored copy keeps degraded_reasons. pnl_today_reasons 41 passed; tenant_read_model 44 passed; flat_exposure+slim_views+trading_overview 40 passed 1 skipped",
+    "No writer, job or thread added by the review fixes"
+  ],
+  "residual_findings": [
+    "services/control-plane/bff/test_pathreon_market_persona_fleet_contract.py fails 10 tests on unmodified dev (for example test_real_paper_runtime_identity_drives_formal_persona_attribution_and_fleet) and test_fleet_overlaps_strategy_spec_and_source_registry_reads is timing-flaky; not caused by this task.",
+    "Degraded surfaces built from a dataset (runtime_bindings, telemetry_summaries, monitoring, drift) have no reason field of their own, so they are named with reason_not_reported; giving them real codes is a follow-up."
+  ]
+}

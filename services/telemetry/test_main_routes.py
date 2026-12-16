@@ -45,6 +45,15 @@ _AUTH_HEADERS = {
     "Authorization": "Bearer telemetry-test:operator",
     "X-Tenant-Id": _TENANT_ID,
 }
+_AUTH_HEADERS_FOR_VIEWER = {
+    "Authorization": "Bearer telemetry-test:viewer",
+    "X-Tenant-Id": _TENANT_ID,
+}
+# Routes that already admitted viewer before the paper-account history route did.
+_VIEWER_ROUTES_BEFORE_PAPER_HISTORY = {
+    "/api/telemetry/runtime-summaries",
+    "/api/telemetry/runtime-summaries/<runtime_id>",
+}
 _KNOWN_BINDING = types.SimpleNamespace(
     binding_id=_KNOWN_BINDING_ID,
     runtime_id="lean-worker-1",
@@ -337,6 +346,37 @@ class TestMainRoutes(unittest.TestCase):
             self.assertEqual(result.status_code, 503)
             self.assertEqual(result.json, {'complete': False, 'reason': 'paper_account_history_page_limit'})
             self.assertEqual(self.raw_client.get(url).status_code, 401)
+
+    def test_paper_account_history_accepts_viewer_without_widening_other_routes(self):
+        from unittest.mock import Mock
+        binding = dict(vars(_KNOWN_BINDING), tenant_id=_TENANT_ID)
+        owner = Mock()
+        owner.get_binding.return_value = binding
+        owner.list_by_pool.return_value = [binding]
+        reader = Mock()
+        reader.complete_paper_account_history.return_value = {
+            'complete': True, 'initial_cash': 100000, 'events': []}
+        svc = types.SimpleNamespace(_binding_store=owner, _paper_account_history_reader=reader)
+        url = '/api/telemetry/paper-accounts/lean-worker-1/history?binding_id=' + _KNOWN_BINDING_ID
+        viewer = {**_AUTH_HEADERS_FOR_VIEWER}
+        with patch.object(_main, '_get_service', return_value=svc):
+            self.assertEqual(self.raw_client.get(url, headers=viewer).status_code, 200)
+            self.assertEqual(self.raw_client.get(url).status_code, 401)
+            # Tenant, runtime and binding checks are unchanged for a viewer.
+            self.assertEqual(
+                self.raw_client.get(url.replace('lean-worker-1', 'foreign-runtime'), headers=viewer).status_code, 404)
+            owner.get_binding.return_value = dict(binding, tenant_id='foreign-tenant')
+            self.assertEqual(self.raw_client.get(url, headers=viewer).status_code, 404)
+        # Only this route gained viewer: every other route keeps its roles.
+        import re
+        source = open(_main.__file__, encoding='utf-8').read()
+        gated = re.findall(
+            r'@app\.route\("([^"]+)"[^\n]*\n@require_telemetry_authority\(\(([^)]*)\)\)', source)
+        viewer_routes = {path for path, roles in gated if '"viewer"' in roles}
+        self.assertIn('/api/telemetry/paper-accounts/<runtime_id>/history', viewer_routes)
+        self.assertEqual(
+            viewer_routes - {'/api/telemetry/paper-accounts/<runtime_id>/history'},
+            _VIEWER_ROUTES_BEFORE_PAPER_HISTORY)
 
     def test_built_service_exposes_recovered_account_through_summary_gets(self):
         import tempfile
@@ -868,6 +908,28 @@ class TestMainRoutes(unittest.TestCase):
         list_resp = self.client.get("/api/telemetry/runtime-summaries")
         self.assertEqual(list_resp.status_code, 200)
         self.assertGreaterEqual(list_resp.get_json()["count"], 1)
+
+    def test_runtime_summary_include_pool_equity_history_and_unknown_include(self):
+        base = "/api/telemetry/runtime-summaries/lean-worker-1"
+        default = self.client.get(base)
+        self.assertEqual(default.status_code, 200)
+        self.assertNotIn("pool_equity_history", default.get_json())
+        # unknown include value (alone or beside a known one) is a typed 400
+        for query in ("?include=nope", "?include=pool_equity_history,nope"):
+            bad = self.client.get(base + query)
+            self.assertEqual(bad.status_code, 400)
+            self.assertEqual(bad.get_json()["error"]["code"], "UNKNOWN_INCLUDE")
+        # the known include leaves every other field as the default response has it
+        ok = self.client.get(base + "?include=pool_equity_history")
+        self.assertEqual(ok.status_code, 200)
+        body = ok.get_json()
+        history = body.pop("pool_equity_history", None)
+        self.assertEqual(body, default.get_json())
+        self.assertTrue(history is None or isinstance(history, list))
+        # the list response takes no include and is unchanged
+        listed = self.client.get("/api/telemetry/runtime-summaries?include=pool_equity_history")
+        self.assertEqual(listed.status_code, 200)
+        self.assertTrue(all("pool_equity_history" not in item for item in listed.get_json()["summaries"]))
 
     def test_runtime_heartbeat_endpoint_accepts_payload_and_status_query(self):
         heartbeat = {

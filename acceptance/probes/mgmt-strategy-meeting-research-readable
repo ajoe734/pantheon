@@ -13,6 +13,11 @@ token stays in memory and is never printed) and checks, with GET only:
     reports meta.surfaces.research_demands.status == ok (open persona demands readable from the Research
     owner), and lists no row whose persona_ids resolve to a test-scope persona
     (GET /bff/management/persona-fleet?data_scope=test).
+  * GET /bff/strategies/{id}/paper-results (BFF-STRATEGY-PAPER-RESULTS-20261215) for each listed strategy
+    whose runtimeStatus is running: fails when a section is unavailable, costs.matches_ledger is not true,
+    the fill total differs from the strategy's totalTrades, slippage.status is not not_modeled, an equity
+    row is earlier than equity.series_start, or the returned equity rows plus excluded_row_count (and
+    invalid rows) differ from the owner's retained days (TELEMETRY-POOL-EQUITY-HISTORY-READ-20261215).
 Exit 0 passed, 1 failed, 77 skipped (a variable is missing).
 """
 from __future__ import annotations
@@ -21,6 +26,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
@@ -28,6 +34,7 @@ STRATEGIES = "/bff/strategies?exclude_state=draft&page_size=200"
 MEETINGS = "/bff/meetings?status=upcoming&page_size=50"
 RESEARCH = "/bff/research-tasks?view=research&page_size=200"
 TEST_PERSONAS = "/bff/management/persona-fleet?data_scope=test&page_size=200"
+PAPER_RESULTS = "/bff/strategies/{strategy_id}/paper-results"
 MAX_PAGES = 30
 DEAD_LETTER = {"dead_letter", "execution_failed"}
 
@@ -45,8 +52,8 @@ def _meta(body):
     return body.get("meta") if isinstance(body, dict) and isinstance(body.get("meta"), dict) else {}
 
 
-def _strategy_failures(fetch):
-    failures, rows, path, first_meta = [], [], STRATEGIES, None
+def _strategy_rows_and_meta(fetch):
+    rows, path, first_meta = [], STRATEGIES, None
     for _ in range(MAX_PAGES):
         body = fetch(path)
         if first_meta is None:
@@ -56,6 +63,64 @@ def _strategy_failures(fetch):
         if not token:
             break
         path = STRATEGIES + "&page_token=" + str(token)
+    return rows, first_meta or {}
+
+
+def _paper_results_failures(fetch, rows):
+    """One lazy read per running strategy; an unavailable section is a failure, never an empty success."""
+    failures = []
+    for row in rows:
+        if row.get("runtimeStatus") != "running":
+            continue
+        sid = str(row.get("id") or "")
+        try:
+            body = fetch(PAPER_RESULTS.format(strategy_id=urllib.parse.quote(sid, safe="")))
+        except RuntimeError as exc:
+            failures.append(f"paper_results_read_failed:{sid}:{exc}")
+            continue
+        data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+        if data.get("status") == "empty" and data.get("reason") == "not_paper_binding":
+            continue  # a confirmed non-paper binding: nothing to compare
+        if data.get("status") == "empty":
+            # A running strategy with no admitted binding is a discrepancy, never a skip.
+            failures.append(f"paper_results_{data.get('reason') or 'empty'}:{sid}:totalTrades={row.get('totalTrades')}")
+            continue
+        eq_surface = ((body.get("meta") or {}).get("surfaces") or {}).get("paper_equity_series")
+        if isinstance(eq_surface, dict) and eq_surface.get("status") != "ok" and data.get("equity") is not None:
+            failures.append(f"paper_results_equity_surface_unavailable:{sid}:{eq_surface.get('reason')}")
+        for section in ("account", "fills", "costs", "equity"):
+            if data.get(section) is None:
+                failures.append(f"paper_results_section_unavailable:{sid}:{section}")
+        costs = data.get("costs") if isinstance(data.get("costs"), dict) else None
+        if costs is not None and costs.get("matches_ledger") is not True:
+            failures.append(f"paper_results_ledger_mismatch:{sid}")
+        total = data.get("fills_total")
+        if data.get("fills") is not None and total != row.get("totalTrades"):
+            failures.append(f"paper_results_fill_count_differs:{sid}:{total}!={row.get('totalTrades')}")
+        if (data.get("slippage") or {}).get("status") != "not_modeled":
+            failures.append(f"paper_results_slippage_not_not_modeled:{sid}")
+        equity = data.get("equity") if isinstance(data.get("equity"), dict) else None
+        if equity is not None:
+            series = equity.get("series") or []
+            if series and not equity.get("valued_row_count"):
+                # Dated owner rows with no valuation are not a legitimate empty series.
+                failures.append(f"paper_results_equity_unvalued:{sid}:{series[0].get('null_reason')}")
+            start = equity.get("series_start")
+            early = [p.get("session") for p in equity.get("series") or []
+                     if start and str(p.get("session") or "") < str(start)]
+            if early:
+                failures.append(f"paper_results_equity_before_series_start:{sid}:{early[0]}")
+            retained = equity.get("owner_retained_days")
+            # An undated owner row is in neither the series nor the exclusion count: it must fail here.
+            counted = int(equity.get("excluded_row_count") or 0) + len(series)
+            if not isinstance(retained, int) or isinstance(retained, bool) or counted != retained:
+                failures.append(f"paper_results_equity_rows_differ_from_owner_retained_days:{sid}:{counted}!={retained}")
+    return failures
+
+
+def _strategy_failures(fetch):
+    failures = []
+    rows, first_meta = _strategy_rows_and_meta(fetch)
     bad = []
     for r in rows:
         name, sid = str(r.get("name") or ""), str(r.get("id") or "")
@@ -73,6 +138,7 @@ def _strategy_failures(fetch):
         hidden_personas = first_meta.get("hidden_test_persona_strategy_count")
     if not isinstance(hidden_personas, int) or isinstance(hidden_personas, bool):
         failures.append("meta_hidden_persona_strategy_count_missing")
+    failures += _paper_results_failures(fetch, rows)
     return len(rows), failures
 
 

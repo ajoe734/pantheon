@@ -235,6 +235,7 @@ def run_probe(
     report.update({
         "dataset_id": current.get("dataset_id"),
         "boundary_symbols": len(symbols),
+        "fundamental_universe": market["fundamental_universe"],
         "trading_sessions": len(sessions),
         "in_sample_start": sessions[0] if sessions else None,
         "survivorship_attested": attested,

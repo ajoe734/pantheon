@@ -1,0 +1,167 @@
+{
+  "task_id": "PERSONA-DEMAND-EMPTY-POOL-FILTER-20261215",
+  "class": "RC2 persona loop",
+  "scope": "Both the daily pool cycle and hypothesis-card matcher call discover_for_demand. Stored no_live_members demands ignore member-derived dataset gaps. Other demands compare dataset ids. Test and provisioning checks use recorded sources and risk notes only. The scorer ranks the already parsed candidates.",
+  "local_replay": {
+    "export_utc": "2026-12-15T12:51:00Z",
+    "before_commit": "5f9a8019e1a10cff38c071157c0b9eb46e56fe9b",
+    "after_discovery_git_blob": "2244cd5b64766738f16675bfdc8e62fc67268a35",
+    "method": "Read the private export in place using the sim.py loader and HttpPoolCyclePorts._spec_from_view. Use each no_live_members row in export order with its persona, both stored gaps and the default three-match limit. Time discover_for_demand with perf_counter and measure process peak RSS via getrusage. No prefilter outside the function. Independently check every returned id against its original candidate for all connector, provisioning and risk markers.",
+    "input_per_demand": {
+      "seeds": 5000,
+      "specs": 2000,
+      "missing_datasets": [
+        "tw_broker_top",
+        "tw_price_daily"
+      ]
+    },
+    "units": "seconds per call, peak RSS in KiB per process across all three calls, JSON bytes for excluded rows, count of demand-level backfill datasets",
+    "peak_rss_KiB": {
+      "before": 103120,
+      "after": 139588
+    },
+    "flagged_matches": 0,
+    "runs": [
+      {
+        "demand_index": 1,
+        "before": {
+          "seconds": 1.413,
+          "matches": [],
+          "excluded": {
+            "missing_datasets_not_required": 7000
+          },
+          "backfill_count": 2
+        },
+        "after": {
+          "excluded_bytes": 34055,
+          "seconds": 3.39,
+          "matches": [
+            {
+              "object_id": "seed-4d78c97ec4606e4e",
+              "score": 53.5,
+              "action": "create_research_ticket"
+            },
+            {
+              "object_id": "strat-collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911-68fc94100256",
+              "score": 49.0,
+              "action": "create_research_ticket"
+            },
+            {
+              "object_id": "strat-collector:collector-news-rss:news-udn-9902955:ff0275d51627-8687857763ed",
+              "score": 49.0,
+              "action": "create_research_ticket"
+            }
+          ],
+          "excluded": {
+            "test_or_provisioning": 346
+          },
+          "backfill_count": 0
+        }
+      },
+      {
+        "demand_index": 2,
+        "before": {
+          "seconds": 1.528,
+          "matches": [],
+          "excluded": {
+            "missing_datasets_not_required": 7000
+          },
+          "backfill_count": 2
+        },
+        "after": {
+          "excluded_bytes": 34055,
+          "seconds": 3.099,
+          "matches": [
+            {
+              "object_id": "seed-4d78c97ec4606e4e",
+              "score": 53.5,
+              "action": "create_research_ticket"
+            },
+            {
+              "object_id": "strat-collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911-68fc94100256",
+              "score": 49.0,
+              "action": "create_research_ticket"
+            },
+            {
+              "object_id": "strat-collector:collector-news-rss:news-udn-9902955:ff0275d51627-8687857763ed",
+              "score": 49.0,
+              "action": "create_research_ticket"
+            }
+          ],
+          "excluded": {
+            "test_or_provisioning": 346
+          },
+          "backfill_count": 0
+        }
+      },
+      {
+        "demand_index": 3,
+        "before": {
+          "seconds": 1.444,
+          "matches": [],
+          "excluded": {
+            "missing_datasets_not_required": 7000
+          },
+          "backfill_count": 2
+        },
+        "after": {
+          "excluded_bytes": 34055,
+          "seconds": 3.219,
+          "matches": [
+            {
+              "object_id": "seed-4d78c97ec4606e4e",
+              "score": 53.5,
+              "action": "create_research_ticket"
+            },
+            {
+              "object_id": "strat-collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911-68fc94100256",
+              "score": 49.0,
+              "action": "create_research_ticket"
+            },
+            {
+              "object_id": "strat-collector:collector-news-rss:news-udn-9902955:ff0275d51627-8687857763ed",
+              "score": 49.0,
+              "action": "create_research_ticket"
+            }
+          ],
+          "excluded": {
+            "test_or_provisioning": 346
+          },
+          "backfill_count": 0
+        }
+      }
+    ]
+  },
+  "validation": {
+    "test_command_prefix": "timeout 200 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings --tb=short",
+    "batches": {
+      "services/control-plane/persona/test_persona_strategy_discovery.py services/persona/test_persona_demand_discovery.py": 33,
+      "services/persona/test_pool_autonomy_cycle.py": 79,
+      "services/research/alpha_replication/test_card_production_wiring.py": 35,
+      "services/source_ingestion/tests/test_management_strategy_seeds.py": 8
+    },
+    "earlier_attempt": "Combined run timed out at 150 s. Only finished batches count.",
+    "image_imports": {
+      "local_builds": {
+        "persona": "sha256:a88760f631023e4c2126bbf469d9e69a3d2ca913c22acbcd1cdaca68c5a12ba7",
+        "alpha-replication-worker": "sha256:23a350ad02cf35d3aa3e7e716110206e8d91669ad10bdb079659de11eadd8ea9"
+      },
+      "check": "Build both docker-compose.yml service Dockerfiles. In each disposable container with --network none, import E2E_CONNECTOR_ID_PREFIXES from services.search.filters and discover_for_demand from services.control_plane.persona.persona_strategy_discovery. Both passed."
+    }
+  },
+  "runtime_budget": {
+    "cadence": "Existing weekday 10:00Z pool cycle. No new writer, store or job.",
+    "tickets": "At most three per open demand per cycle. Three personas with one open demand each allow up to nine new tickets per weekday. Successful (demand, match, action) receipts suppress repeat actions. Deterministic ticket ids also protect retries.",
+    "in_memory_transport": "Ran execute_match_action twice per match against an in-memory ticket transport. Nine first inserts, zero repeat inserts. Request payloads were 662 to 1082 bytes, 8010 JSON bytes total for these nine, excluding database overhead. No external writes.",
+    "exclusions": "At most one reason for each of the 7000 candidates per demand at current page limits. Each last_run replaces the previous list. Replay retained 346 rows per demand, 34055 JSON bytes each list.",
+    "retention": "Existing research.research_tickets retention applies. No time-based purge of unfinished work. Global retention belongs to RC3 WP3.1 in docs/operations/storage-manifest.json."
+  },
+  "hosted_acceptance": {
+    "owner": "persona-loop coordinator",
+    "status": "pending",
+    "check": "On the first two weekday 10:00Z cycles after a release containing this change, verify each of the three demands has at least one match, zero missing_datasets_not_required exclusions, zero test or provisioning matches and no new backfill ticket."
+  },
+  "residual_findings": [
+    "The same three candidates ranked first for each persona, including two news-derived specs. Quality, research ticket follow-through and actual pool admission remain separate from matching."
+  ]
+}

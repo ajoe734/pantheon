@@ -18,6 +18,7 @@ def test_strategies_router_decomposition_routes():
         ("/bff/strategies", frozenset({"POST"})),
         ("/bff/strategies/{strategy_id}", frozenset({"GET"})),
         ("/bff/strategies/{strategy_id}", frozenset({"PATCH"})),
+        ("/bff/strategies/{strategy_id}/paper-results", frozenset({"GET"})),
         ("/bff/strategies/{strategy_id}/specs", frozenset({"GET"})),
         ("/bff/strategies/{strategy_id}/specs", frozenset({"POST"})),
         ("/bff/strategies/{strategy_id}/experiments", frozenset({"GET"})),
