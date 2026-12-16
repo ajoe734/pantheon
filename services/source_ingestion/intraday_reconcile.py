@@ -25,7 +25,7 @@ import gzip
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -220,13 +220,55 @@ def _component_from_body(body: Mapping[str, Any], ref: Mapping[str, Any], defaul
         str(body.get("category") or ""), shares, unit, _parse_ts(body.get("available_time") or default_avail), ref)
 
 
-def _venue_market(symbol: str) -> str | None:
-    """Market of a stored daily bar: daily bars hold the coarse ``TW``, the volume components carry ``TWSE`` or
-    ``TPEX`` like the run file ``body.market``. The venue suffix of the stored symbol gives the same value
-    (``.TWSE`` -> TWSE, ``.TPEX`` / ``.TWO`` -> TPEX); a suffix that does not name a venue gives None, which the
-    volume basis refuses with a readable reason (never guessed)."""
-    suffix = str(symbol).rpartition(".")[2].upper() if "." in str(symbol) else ""
+def _venue_market(symbol: Any) -> str | None:
+    """Market of a stored daily bar or suffixed symbol: ``.TWSE`` -> TWSE, ``.TPEX`` / ``.TWO`` -> TPEX;
+    a bare code or coarse ``.TW`` gives None (never guessed)."""
+    if not isinstance(symbol, str):
+        return None
+    text = symbol.strip()
+    suffix = text.rpartition(".")[2].upper() if "." in text else ""
     return {"TWSE": "TWSE", "TPEX": "TPEX", "TWO": "TPEX"}.get(suffix)
+
+
+def _normalize_market(value: Any) -> str | None:
+    """Normalize an explicit exchange/venue market token; coarse ``TW`` and blanks give ``None``."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().upper()
+    if not text or text == "TW":
+        return None
+    return {"TWSE": "TWSE", "TPEX": "TPEX", "TWO": "TPEX"}.get(text, text)
+
+
+def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any] = ()) -> tuple[str, ...]:
+    claims: set[str] = set()
+    for sym in symbols:
+        venue = _venue_market(sym)
+        if venue is not None:
+            claims.add(venue)
+    for mkt in markets:
+        norm = _normalize_market(mkt)
+        if norm is not None:
+            claims.add(norm)
+    return tuple(sorted(claims))
+
+
+def _extract_run_file_markets(sym: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
+    """Collect explicit exchange/venue claims from structured fields of a run file record.
+
+    Inspects symbol suffixes and market/venue/exchange fields on ``body``, ``meta``, and
+    ``meta['normalized_row']``; never parses opaque ``source_id`` strings or guesses coarse ``TW``.
+    """
+    symbols: list[Any] = [sym, body.get("symbol_canonical"), meta.get("symbol_canonical")]
+    markets: list[Any] = [
+        body.get("market"), body.get("venue"), body.get("exchange"),
+        meta.get("market"), meta.get("venue"), meta.get("exchange"),
+    ]
+    norm = meta.get("normalized_row")
+    if isinstance(norm, Mapping) and norm is not body:
+        symbols.extend((norm.get("symbol"), norm.get("symbol_canonical")))
+        markets.extend((norm.get("market"), norm.get("venue"), norm.get("exchange")))
+    return _collect_market_claims(symbols=symbols, markets=markets)
 
 
 def _bare(symbol: str) -> str:
@@ -249,9 +291,17 @@ class OfficialRow:
     ref: Mapping[str, Any]
     market: str | None = None
     components: tuple["VolumeComponent", ...] = ()
+    market_claims: tuple[str, ...] = ()
 
     def ohlcv(self) -> tuple[Decimal, ...]:
         return (self.open, self.high, self.low, self.close, self.volume)
+
+
+def _row_markets(row: OfficialRow) -> frozenset[str]:
+    return frozenset(_collect_market_claims(
+        symbols=(row.symbol,),
+        markets=(row.market, *row.market_claims),
+    ))
 
 
 # Why a run file line did not become an official row, most severe first. Fixed set: the diagnostics hold
@@ -541,13 +591,14 @@ class OfficialDaily:
                 if report is not None and (day not in report.rows or _bare(sym) not in report.symbols):
                     continue
                 avail = _parse_ts(body.get("available_time") or meta.get("available_time"))
-                mkt = body.get("market")
+                claims = _extract_run_file_markets(sym, body, meta)
                 bucket = rows if report is None else report.rows[day]
                 bucket.append(OfficialRow(
                     sym, day, *vals, avail,
                     {"path": path.relative_to(base).as_posix(), "line": number,
                      "line_sha256": _sha256(line), "source_id": rec.get("source_id")},
-                    None if mkt is None else str(mkt).upper(),
+                    claims[0] if len(claims) == 1 else None,
+                    market_claims=claims,
                 ))
         if report is not None:
             window = report.window()
@@ -627,11 +678,14 @@ class OfficialDaily:
                             if day not in digests:
                                 digests[day] = store._manifest(day).get("content_digest")
                             ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
+                            claims = _collect_market_claims(symbols=(bar["symbol"],), markets=(bar.get("market"),))
                             rows.append(OfficialRow(
                                 bare_symbol(bar["symbol"]).upper(), day, *vals, _parse_ts(day),
                                 {"reader": "daily_bars", "path": f"daily_bars/_manifest/date={day}.json", "line": None,
                                  "line_sha256": _sha256(ident), "content_digest": digests[day], "source_id": None},
-                                _venue_market(bar["symbol"])))
+                                claims[0] if len(claims) == 1 else None,
+                                market_claims=claims,
+                            ))
             # A concurrent publish can replace the partition between symbol batches.
             # Never attach another generation's day digest to these rows.
             for day, manifest in manifests.items():
@@ -768,9 +822,12 @@ def volume_basis(official: OfficialRow, components: Sequence[VolumeComponent], c
         out["components"].append({"category": c.category, "shares": None if c.shares is None else str(c.shares),
                                   "unit": c.unit, "market": c.market, "ref": dict(c.ref),
                                   "available_at": None if c.available_at is None else _iso(c.available_at)})
-        if c.symbol != official.symbol or c.date != official.date:
+        if _bare(c.symbol) != _bare(official.symbol) or c.date != official.date:
             problems.append("component_stock_or_date_mismatch")
-        if c.market is None or official.market is None or c.market != official.market:
+        comp_venue = _venue_market(c.symbol)
+        comp_market = _normalize_market(c.market)
+        if (comp_market is None or official.market is None or comp_market != official.market
+                or (comp_venue is not None and comp_venue != comp_market)):
             problems.append("component_market_unbound_or_mismatch")
         if c.shares is None:
             problems.append("component_unit_or_amount_unsupported")
@@ -945,6 +1002,69 @@ def _pending(store: IntradayStore, res: ReconciliationResult, write: bool, reaso
 
 
 # ---------------------------------------------------------------- reconcile
+@dataclass(frozen=True)
+class _OfficialResolution:
+    row: OfficialRow | None
+    reason: str = ""
+    official: dict[str, Any] = field(default_factory=dict)
+    source_refs: dict[str, Any] = field(default_factory=dict)
+
+
+def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _OfficialResolution:
+    """Resolve official rows for one symbol-day without picking off_rows[0] across conflicts.
+
+    Rejects OHLCV disagreements and any cross-market/venue identity conflict (across rows,
+    within a single row's fields, or against an explicitly venue-qualified target symbol).
+    Missing/coarse market info stays None (never guessed). Legal same-market duplicates and
+    existing aliases resolve deterministically with order-independent market and availability.
+    """
+    distinct_ohlcv = {r.ohlcv() for r in off_rows}
+    ohlcv_conflict = len(distinct_ohlcv) > 1
+    row_markets: set[str] = set()
+    for r in off_rows:
+        row_markets.update(_row_markets(r))
+    requested_market = _venue_market(sym)
+    claimed_markets = set(row_markets)
+    if requested_market is not None and row_markets:
+        claimed_markets.add(requested_market)
+    market_conflict = len(claimed_markets) > 1
+    if ohlcv_conflict or market_conflict:
+        if ohlcv_conflict and market_conflict:
+            reason = "conflicting_official_rows_and_markets"
+        elif market_conflict:
+            reason = "conflicting_official_markets"
+        else:
+            reason = "conflicting_official_rows"
+        official_detail: dict[str, Any] = {"rows": [[str(v) for v in o.ohlcv()] for o in off_rows]}
+        if market_conflict:
+            official_detail["markets"] = sorted(claimed_markets)
+        return _OfficialResolution(
+            row=None,
+            reason=reason,
+            official=official_detail,
+            source_refs={"official": [dict(o.ref) for o in off_rows]},
+        )
+    resolved_market = next(iter(row_markets)) if len(row_markets) == 1 else None
+    if any(r.available_at is None for r in off_rows):
+        effective_available_at = None
+    else:
+        effective_available_at = max(r.available_at for r in off_rows)  # type: ignore[type-var]
+
+    def _order_key(r: OfficialRow) -> tuple[int, str, str, int, str]:
+        return (
+            0 if _row_markets(r) else 1,
+            str(r.ref.get("line_sha256") or ""),
+            str(r.ref.get("path") or ""),
+            -1 if r.ref.get("line") is None else int(r.ref["line"]),
+            r.symbol,
+        )
+
+    chosen = off_rows[0] if len(off_rows) == 1 else min(off_rows, key=_order_key)
+    if chosen.market != resolved_market or chosen.available_at != effective_available_at:
+        chosen = replace(chosen, market=resolved_market, available_at=effective_available_at)
+    return _OfficialResolution(row=chosen)
+
+
 def reconcile_symbol_day(
     store: IntradayStore,
     official: OfficialDaily,
@@ -962,7 +1082,6 @@ def reconcile_symbol_day(
     entry = (manifest.get("symbols") or {}).get(sym)
     status = None if entry is None else str(entry.get("status"))
     off_rows = official.rows_for(sym, day)
-    distinct = {r.ohlcv() for r in off_rows}
 
     recovered: tuple[dict[str, Any], dict[str, Any]] | None = None
     if status == STATUS_QUARANTINED:
@@ -982,13 +1101,14 @@ def reconcile_symbol_day(
             return _pending(store, res, write, "official_partition_not_available", drop_record=True)
         res.outcome, res.reason = OUTCOME_NO_OFFICIAL, "no_official_row_for_symbol_day"
         return _quarantine(store, res, write, now)
-    if len(distinct) > 1:
-        res.outcome, res.reason = OUTCOME_CONFLICT, "conflicting_official_rows"
-        res.official = {"rows": [[str(v) for v in o.ohlcv()] for o in off_rows]}
-        res.source_refs = {"official": [dict(o.ref) for o in off_rows]}
+    resolved = _resolve_official_row(sym, off_rows)
+    if resolved.row is None:
+        res.outcome, res.reason = OUTCOME_CONFLICT, resolved.reason
+        res.official = resolved.official
+        res.source_refs = resolved.source_refs
         return _quarantine(store, res, write, now)
 
-    row = off_rows[0]
+    row = resolved.row
     res.official_available_at = None if row.available_at is None else _iso(row.available_at)
     res.official = {k: str(getattr(row, k)) for k in (*PRICE_FIELDS, "volume")}
     if row.available_at is None or row.available_at > now:
@@ -1161,12 +1281,20 @@ def readmit_after_refetch(
         if str(r.get("symbol", "")).upper() != sym or r.get("session_date") != day:
             raise ReconcileError(f"row outside symbol-day {sym} {day}")
     off_rows = official.rows_for(sym, day)
-    distinct = {r.ohlcv() for r in off_rows}
-    if len(distinct) != 1:
-        res.outcome = OUTCOME_CONFLICT if distinct else OUTCOME_NO_OFFICIAL
-        res.reason = "official_row_missing_or_conflicting"
+    if not off_rows:
+        if day not in official.dates_present:
+            res.outcome, res.reason = OUTCOME_PENDING, "official_partition_not_available"
+        else:
+            res.outcome, res.reason = OUTCOME_NO_OFFICIAL, "no_official_row_for_symbol_day"
         return res
-    off = off_rows[0]
+    resolved = _resolve_official_row(sym, off_rows)
+    if resolved.row is None:
+        res.outcome, res.reason = OUTCOME_CONFLICT, resolved.reason
+        res.official = resolved.official
+        res.source_refs = resolved.source_refs
+        return res
+    off = resolved.row
+    res.official_available_at = None if off.available_at is None else _iso(off.available_at)
     if off.available_at is None or off.available_at > now:
         res.outcome, res.reason = OUTCOME_PENDING, "official_row_not_yet_available"
         return res
