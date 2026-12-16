@@ -41,9 +41,16 @@ def _labels_from_cmd(cmd: list[str]) -> dict[str, str]:
 
 def test_signal_pg_fixture_image_uses_verified_ecr_public_official_image() -> None:
     assert probe_tests.SIGNAL_PG_FIXTURE_IMAGE == "public.ecr.aws/docker/library/postgres:16-alpine"
+    assert probe_tests.SIGNAL_PG_FIXTURE_IMAGES == (
+        "public.ecr.aws/docker/library/postgres:16-alpine",
+        "mirror.gcr.io/library/postgres:16-alpine",
+    )
+    for image in probe_tests.SIGNAL_PG_FIXTURE_IMAGES:
+        assert image.startswith(("public.ecr.aws/", "mirror.gcr.io/"))
+        assert "docker.io" not in image
     source = inspect.getsource(probe_tests._signal_pg_dsn)
     assert "postgres:16-alpine" not in source
-    assert "SIGNAL_PG_FIXTURE_IMAGE" in source
+    assert "SIGNAL_PG_FIXTURE_IMAGES" in source
 
 
 @pytest.mark.parametrize("env_var", ["PROBE_TEST_POSTGRES_DSN", "PANTHEON_TEST_POSTGRES_DSN"])
@@ -190,21 +197,81 @@ def test_signal_pg_dsn_cleans_up_container_on_readiness_timeout(
     assert calls[2] == ["docker", "rm", "-f", "-v", container_name]
 
 
-def test_signal_pg_dsn_surfaces_docker_stderr_on_start_failure(
+def test_signal_pg_dsn_retries_on_rate_limit_and_falls_back_to_verified_mirror(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _unset_dsn_env(monkeypatch)
     monkeypatch.setattr(probe_tests.shutil, "which", lambda name: "/usr/bin/docker")
-    _fake_asyncpg(monkeypatch, lambda *args, **kwargs: None)
+    sleeps: list[float] = []
+    monkeypatch.setattr(probe_tests.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    calls: list[list[str]] = []
+    start_attempts = 0
 
     def fake_run(cmd, **kwargs):
+        nonlocal start_attempts
+        calls.append(list(cmd))
+        if cmd[:2] == ["docker", "info"] or cmd[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        start_attempts += 1
+        if start_attempts <= 2:
+            return subprocess.CompletedProcess(
+                cmd,
+                125,
+                "",
+                "docker: toomanyrequests: Rate exceeded",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "container-id\n", "")
+
+    monkeypatch.setattr(probe_tests.subprocess, "run", fake_run)
+
+    class FakeConn:
+        async def close(self) -> None:
+            return None
+
+    async def fake_connect(dsn: str, timeout: float = 1) -> FakeConn:
+        return FakeConn()
+
+    _fake_asyncpg(monkeypatch, fake_connect)
+
+    gen = probe_tests._signal_pg_dsn()
+    dsn = next(gen)
+    assert probe_tests._validate_owned_loopback_pg_dsn(dsn) == dsn
+
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    start_cmds = [c for c in calls if len(c) > 2 and c[0] == "docker" and c[1] == "run"]
+    assert [c[-1] for c in start_cmds] == [
+        "public.ecr.aws/docker/library/postgres:16-alpine",
+        "public.ecr.aws/docker/library/postgres:16-alpine",
+        "mirror.gcr.io/library/postgres:16-alpine",
+    ]
+    assert sleeps == [3.0]
+    container_name = _option_value(start_cmds[-1], "--name")
+    assert calls[-1] == ["docker", "rm", "-f", "-v", container_name]
+
+
+def test_signal_pg_dsn_fails_fast_on_non_rate_limit_start_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_dsn_env(monkeypatch)
+    monkeypatch.setattr(probe_tests.shutil, "which", lambda name: "/usr/bin/docker")
+    sleeps: list[float] = []
+    monkeypatch.setattr(probe_tests.time, "sleep", lambda seconds: sleeps.append(seconds))
+    _fake_asyncpg(monkeypatch, lambda *args, **kwargs: None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
         if cmd[:2] == ["docker", "info"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return subprocess.CompletedProcess(
             cmd,
             125,
             "",
-            "docker: Error response from daemon: toomanyrequests",
+            "docker: invalid reference format",
         )
 
     monkeypatch.setattr(probe_tests.subprocess, "run", fake_run)
@@ -215,7 +282,44 @@ def test_signal_pg_dsn_surfaces_docker_stderr_on_start_failure(
     msg = str(exc_info.value)
     assert "125" in msg
     assert probe_tests.SIGNAL_PG_FIXTURE_IMAGE in msg
+    assert "invalid reference format" in msg
+    assert sleeps == []
+    assert len(calls) == 2
+
+
+def test_signal_pg_dsn_surfaces_all_errors_when_rate_limit_retries_exhaust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_dsn_env(monkeypatch)
+    monkeypatch.setattr(probe_tests.shutil, "which", lambda name: "/usr/bin/docker")
+    sleeps: list[float] = []
+    monkeypatch.setattr(probe_tests.time, "sleep", lambda seconds: sleeps.append(seconds))
+    _fake_asyncpg(monkeypatch, lambda *args, **kwargs: None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(
+            cmd,
+            125,
+            "",
+            "docker: toomanyrequests: Rate exceeded",
+        )
+
+    monkeypatch.setattr(probe_tests.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        next(probe_tests._signal_pg_dsn())
+
+    msg = str(exc_info.value)
+    assert "public.ecr.aws/docker/library/postgres:16-alpine" in msg
+    assert "mirror.gcr.io/library/postgres:16-alpine" in msg
     assert "toomanyrequests" in msg
+    assert sleeps == [3.0, 3.0]
+    assert len(calls) == 5
 
 
 def test_retirement_and_query_plan_suites_share_canonical_signal_pg_dsn() -> None:
