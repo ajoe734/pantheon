@@ -472,6 +472,24 @@ class ApprovedAssignmentRestorationPlanTests(unittest.TestCase):
         self.assertEqual(len(plan.hop_event_ids), 2)
         self.assertEqual(repr(events), snapshot)
 
+    def test_assignment_proof_depends_on_effects_not_log_vocabulary(self) -> None:
+        events = self._events()
+        def recorded(kind, **changes):
+            return {"task_id": "T-1", "agent": "Orchestrator", "type": kind, "changes": changes}
+
+        observations = [
+            recorded("worker_completed"),
+            recorded("future_scheduler_observation"),
+            recorded("supervisor_plan_revised", next=["check", "retry"]),
+        ]
+        self.assertEqual(self._plan(events), self._plan(events[:2] + observations + events[2:]))
+        for event in (recorded("reopen"), recorded("start"), recorded("handoff"),
+                      recorded("note", reviewer=["B", "X"]),
+                      recorded("future_action", delivery_binding=[{}, None]),
+                      recorded("supervisor_plan_revised", status=["review_approved", "review"])):
+            with self.subTest(event=event), self.assertRaisesRegex(TransitionError, "post-approval"):
+                self._plan(events + [event])
+
     def test_plan_refuses_and_lists_all_gaps(self) -> None:
         events = self._events()
         with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
