@@ -2193,6 +2193,7 @@ def check_chain(chain, store, now):
     need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
     check_release_binding(settled, pending["binding_id"], tenant, decision, pending, chain, plan, graded_at)
     release_obj = settled.get("release_binding")
+    release_binding_id = release_obj["binding_id"] if isinstance(release_obj, dict) else None
     chain_persona_id = ids(
         "persona_id", decision, pending["decision_out"], pending, settled, graded, settled["fill"],
         *([release_obj] if isinstance(release_obj, dict) else ()),
@@ -2263,6 +2264,7 @@ def check_chain(chain, store, now):
     need(graded["truncated"] is (plan["horizon_bars"] > per_session or horizon.get("half_bucket") is True), "grade_truncated_mismatch")
     need(graded_at <= now, "future_time")
     return {"decision_id": did, "tenant_id": tenant, "persona": persona, "binding_id": pending["binding_id"],
+            "replacement_binding_id": release_binding_id,
             "persona_id": chain_persona_id, "persona_capital_binding_id": ids("persona_capital_binding_id", decision),
             "symbol": symbol, "decision_day": d_day, "target_day": t_day, "fill_price": fill["price"],
             "price_observed_at": fill["price_observed_at"], "graded_at": graded["graded_at"]}
@@ -2309,46 +2311,43 @@ def check_live(root, identities=(), now=None):
         if v is not None:
             text(v, "identity_conflict")
 
-    known_by_binding = {}
-    known_by_pcb = {}
+    known_pcbs_by_binding = {}
+    known_pids_by_binding = {}
+    known_pids_by_pcb = {}
     for ident in identities:
         c_tenant, c_binding, _c_sym, c_pairs = ident
         c_ids = dict(c_pairs)
-        c_pid = c_ids["persona_id"]
-        c_pcb = c_ids["persona_capital_binding_id"]
-        if c_pid is not None:
-            known_by_binding.setdefault((c_tenant, c_binding), set()).add(c_pid)
+        c_pid = c_ids.get("persona_id")
+        c_pcb = c_ids.get("persona_capital_binding_id")
+        c_rep = c_ids.get("replacement_binding_id")
+        bindings = (c_binding, c_rep) if c_rep is not None else (c_binding,)
+        for b_id in bindings:
             if c_pcb is not None:
-                known_by_pcb.setdefault((c_tenant, c_pcb), set()).add(c_pid)
+                known_pcbs_by_binding.setdefault((c_tenant, b_id), set()).add(c_pcb)
+            if c_pid is not None:
+                known_pids_by_binding.setdefault((c_tenant, b_id), set()).add(c_pid)
+        if c_pid is not None and c_pcb is not None:
+            known_pids_by_pcb.setdefault((c_tenant, c_pcb), set()).add(c_pid)
 
-    def _matches(ident):
-        if ident[:3] != key:
-            return False
-        c_tenant, c_binding, _c_sym, c_pairs = ident
-        chain_ids = dict(c_pairs)
-        pcb = carried["persona_capital_binding_id"]
-        pid = carried["persona_id"]
-        c_pcb = chain_ids["persona_capital_binding_id"]
-        c_pid = chain_ids["persona_id"]
-        if pcb is not None and pcb != c_pcb:
-            return False
-        known_pids = set()
-        if c_pid is not None:
-            known_pids.add(c_pid)
-        known_pids |= known_by_binding.get((c_tenant, c_binding), set())
-        if c_pcb is not None:
-            known_pids |= known_by_pcb.get((c_tenant, c_pcb), set())
-        if len(known_pids) > 1:
-            return False
-        if pid is not None:
-            if known_pids:
-                if known_pids != {pid}:
-                    return False
-            elif pcb is None or pcb != c_pcb:
-                return False
-        return True
+    obs_tenant, obs_binding, _obs_sym = key
+    pcb = carried["persona_capital_binding_id"]
+    pid = carried["persona_id"]
+    target_pcbs = set(known_pcbs_by_binding.get((obs_tenant, obs_binding), ()))
+    target_pids = set(known_pids_by_binding.get((obs_tenant, obs_binding), ()))
+    for known_pcb in target_pcbs:
+        target_pids |= known_pids_by_pcb.get((obs_tenant, known_pcb), set())
 
-    if not any(_matches(ident) for ident in identities):
+    traceable = (
+        any(ident[:3] == key for ident in identities)
+        and len(target_pcbs) <= 1
+        and len(target_pids) <= 1
+        and (pcb is None or target_pcbs == {pcb})
+        and (
+            pid is None
+            or (target_pids == {pid} if target_pids else (pcb is not None and target_pcbs == {pcb}))
+        )
+    )
+    if not traceable:
         raise Unproven("live_observation_not_traceable", "live_intraday.json:observation.<passed chain identity>")
     return {"code": NO_LIVE, "source_ref": text(obs["source_ref"], "live_source_invalid")}
 
@@ -2431,7 +2430,9 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
     else:
         report["checks"]["chain"] = {"status": "unproven", "reason": "store_missing"}
     idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"]),
-               (("persona_id", c["persona_id"]), ("persona_capital_binding_id", c["persona_capital_binding_id"])))
+               (("persona_id", c["persona_id"]),
+                ("persona_capital_binding_id", c["persona_capital_binding_id"]),
+                ("replacement_binding_id", c.get("replacement_binding_id"))))
               for k, c in report["checks"].items()
               if k.startswith("chain:") and c["status"] == "passed"}
     section(report, "live_intraday", check_live, root, idents, now)

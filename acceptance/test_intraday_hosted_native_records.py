@@ -4365,6 +4365,7 @@ def _add_native_pcb_only_chain(
     t_day="2026-11-06",
     binding_id="bind-1",
     pcb_id="pcb-A",
+    persona_id=None,
     symbol=SYMBOL,
     tenant_id="tenant-A",
 ):
@@ -4409,6 +4410,7 @@ def _add_native_pcb_only_chain(
             "is_real_capital": False,
             "tenant_id": tenant_id,
             "persona_capital_binding_id": pcb_id,
+            **({"persona_id": persona_id} if persona_id is not None else {}),
             "bar_availability_ts": plan.bar_availability_ts,
             "market_input_bar_frequency": "1m",
             "decision_time": plan.decision_time,
@@ -4435,6 +4437,7 @@ def _add_native_pcb_only_chain(
         "metadata": {
             "tenant_id": tenant_id,
             "persona_capital_binding_id": pcb_id,
+            **({"persona_id": persona_id} if persona_id is not None else {}),
             "is_real_order": False,
             "is_real_capital": False,
             **ART,
@@ -4693,3 +4696,126 @@ def test_round17_raw_envelope_normalization_stats_cli(tmp_path):
         b["date"] == T and b["symbol"] == SYMBOL and b["reason"] == "raw_source_stats_mismatch"
         for b in rep["checks"]["sessions"]["rejected_symbol_days"]
     ), rep["checks"]["sessions"]
+
+
+# ------------------------------------------------------------------ Review Round 18 CLI Regressions
+def test_round18_check_live_binding_pcb_and_replacement_conflicts_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    def _run_with_obs(src_dir, tag, obs, *, want_code, want_live_reason=None, expected_chains=("c1", "c2")):
+        case_dir = tmp_path / f"r18_live_{tag}"
+        shutil.copytree(src_dir, case_dir)
+        edit(case_dir / "live_intraday.json", observation=obs)
+        code, rep = _run_cli(case_dir)
+        assert code == want_code, (tag, rep)
+        for cname in expected_chains:
+            assert rep["checks"][f"chain:{cname}"]["status"] == "passed", (tag, cname, rep["checks"].get(f"chain:{cname}"))
+        if want_code == 0:
+            assert rep["verdict"] == "passed", (tag, rep)
+            assert rep["checks"]["live_intraday"]["status"] == "passed", (tag, rep["checks"]["live_intraday"])
+        else:
+            assert rep["verdict"] == "unproven", (tag, rep)
+            assert rep["checks"]["live_intraday"]["reason"] == want_live_reason, (tag, rep["checks"]["live_intraday"])
+        return rep
+
+    # 1. Same original binding PCB conflict:
+    # c1 = tenant-A/bind-1/pcb-A -> bind-2/pcb-A/persona-A, c2 = tenant-A/bind-1/pcb-B (PCB-only).
+    orig_conflict_dir = tmp_path / "r18_orig_pcb_conflict"
+    build(orig_conflict_dir)
+    make_pcb_only(orig_conflict_dir)
+    rebind_native_lifecycle(orig_conflict_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(orig_conflict_dir, "c2", binding_id="bind-1", pcb_id="pcb-B")
+    for tag, obs in (
+        ("orig_conflict_pcb_b_persona_a", {**LIVE_OBS, "persona_capital_binding_id": "pcb-B", "persona_id": "persona-A"}),
+        ("orig_conflict_pcb_b_no_persona", {**LIVE_OBS, "persona_capital_binding_id": "pcb-B"}),
+        ("orig_conflict_pcb_a_persona_a_no_mask", {**LIVE_OBS, "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"}),
+        ("orig_conflict_no_optional", LIVE_OBS),
+    ):
+        _run_with_obs(orig_conflict_dir, tag, obs, want_code=1, want_live_reason="live_observation_not_traceable")
+
+    # Adding unrelated c3 (bind-9/pcb-B) on the same fixture stays isolated and passes for bind-9.
+    iso_dir = tmp_path / "r18_orig_pcb_conflict_isolated_bind9"
+    shutil.copytree(orig_conflict_dir, iso_dir)
+    _add_native_pcb_only_chain(iso_dir, "c3", decision_id="dec-10", binding_id="bind-9", pcb_id="pcb-B")
+    _run_with_obs(
+        iso_dir, "unrelated_bind9_isolated_passes",
+        {**LIVE_OBS, "binding_id": "bind-9", "persona_capital_binding_id": "pcb-B", "persona_id": "persona-B"},
+        want_code=0, expected_chains=("c1", "c2", "c3"),
+    )
+
+    # 2. Replacement binding PCB conflict:
+    # c1 = bind-1/pcb-A -> bind-2/pcb-A/persona-A, c2 = bind-2/pcb-B (PCB-only).
+    rep_pcb_dir = tmp_path / "r18_rep_pcb_conflict"
+    build(rep_pcb_dir)
+    make_pcb_only(rep_pcb_dir)
+    rebind_native_lifecycle(rep_pcb_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(rep_pcb_dir, "c2", binding_id="bind-2", pcb_id="pcb-B")
+    for tag, obs in (
+        ("rep_pcb_conflict_pcb_b_persona_b", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-B", "persona_id": "persona-B"}),
+        ("rep_pcb_conflict_pcb_b_no_persona", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-B"}),
+        ("rep_pcb_conflict_pcb_a_persona_a", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"}),
+        ("rep_pcb_conflict_no_optional", {**LIVE_OBS, "binding_id": "bind-2"}),
+    ):
+        _run_with_obs(rep_pcb_dir, tag, obs, want_code=1, want_live_reason="live_observation_not_traceable")
+
+    # 3. Replacement binding persona conflict:
+    # c1 = bind-1/pcb-A -> bind-2/pcb-A/persona-A, c2 = bind-2/pcb-A with persona-B.
+    rep_persona_dir = tmp_path / "r18_rep_persona_conflict"
+    build(rep_persona_dir)
+    make_pcb_only(rep_persona_dir)
+    rebind_native_lifecycle(rep_persona_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(rep_persona_dir, "c2", binding_id="bind-2", pcb_id="pcb-A", persona_id="persona-B")
+    for tag, obs in (
+        ("rep_persona_conflict_b", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-B"}),
+        ("rep_persona_conflict_a", {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"}),
+        ("rep_persona_conflict_no_optional", {**LIVE_OBS, "binding_id": "bind-2"}),
+    ):
+        _run_with_obs(rep_persona_dir, tag, obs, want_code=1, want_live_reason="live_observation_not_traceable")
+
+    # 4. Positive controls & same-chain symbol traceability:
+    # 4a. Consistent replacement chain c2 (bind-2/pcb-A, PCB-only, symbol=2330) passes for bind-2/pcb-A/persona-A,
+    # rejects wrong symbol (2317), and c1-only without a bind-2 chain rejects bind-2 observation.
+    pos_rep_dir = tmp_path / "r18_pos_rep_consistent"
+    build(pos_rep_dir)
+    make_pcb_only(pos_rep_dir)
+    rebind_native_lifecycle(pos_rep_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(pos_rep_dir, "c2", binding_id="bind-2", pcb_id="pcb-A")
+    _run_with_obs(
+        pos_rep_dir, "pos_bind2_pcb_a_persona_a",
+        {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=0,
+    )
+    _run_with_obs(
+        pos_rep_dir, "neg_bind2_other_symbol_2317",
+        {**LIVE_OBS, "binding_id": "bind-2", "symbol": "2317", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=1, want_live_reason="live_observation_not_traceable",
+    )
+
+    c1_only_dir = tmp_path / "r18_c1_only_no_bind2_chain"
+    build(c1_only_dir)
+    make_pcb_only(c1_only_dir)
+    rebind_native_lifecycle(c1_only_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _run_with_obs(
+        c1_only_dir, "neg_c1_only_bind2_untraceable",
+        {**LIVE_OBS, "binding_id": "bind-2", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=1, want_live_reason="live_observation_not_traceable", expected_chains=("c1",),
+    )
+
+    # 4b. Independent bind-9/pcb-B/persona-B passes alongside c1 (bind-1/pcb-A -> bind-2/pcb-A/persona-A),
+    # and bind-1/pcb-A/persona-A also passes.
+    indep_dir = tmp_path / "r18_pos_independent_bind9"
+    build(indep_dir)
+    make_pcb_only(indep_dir)
+    rebind_native_lifecycle(indep_dir, release_persona_top=None, release_persona_meta="persona-A")
+    _add_native_pcb_only_chain(indep_dir, "c2", binding_id="bind-9", pcb_id="pcb-B")
+    _run_with_obs(
+        indep_dir, "pos_independent_bind9_pcb_b_persona_b",
+        {**LIVE_OBS, "binding_id": "bind-9", "persona_capital_binding_id": "pcb-B", "persona_id": "persona-B"},
+        want_code=0,
+    )
+    _run_with_obs(
+        indep_dir, "pos_independent_bind1_pcb_a_persona_a",
+        {**LIVE_OBS, "binding_id": "bind-1", "persona_capital_binding_id": "pcb-A", "persona_id": "persona-A"},
+        want_code=0,
+    )
