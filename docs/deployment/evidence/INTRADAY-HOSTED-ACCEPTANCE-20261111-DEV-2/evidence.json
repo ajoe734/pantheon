@@ -119,6 +119,9 @@
   "review_round_19_hardening": {
     "1_check_chain_decision_out_pcb_propagation": "check_chain now computes origin_persona_id and origin_pcb across decision, pending['decision_out'], and settled['decision_out'] for same_identity(...), and exports chain_pcb aggregated across decision, both decision_out copies, pending, settled, graded, settled['fill'], and release_binding (alongside chain_persona_id across the same layers). check_release_binding continues to require persona_capital_binding_id individually on decision.json, both decision_out copies, and release_binding, and check_live retains same-chain (tenant_id, binding_id, symbol) traceability."
   },
+  "review_round_20_hardening": {
+    "1_recovery_timestamp_strictness_parity": "Added recovery_ts(value, missing=None) delegating directly to intraday_reconcile._recovery_timestamp (and optional parser=ts on check_published, check_row_times, and check_volume_basis) without modifying any writer. Enforced recovery_ts across all readmission and quarantine recovery stamps: read_original_record (kind=='readmitted'), readmitted_rows (bar_start, bar_end, fetched_at, provider_published_at), check_readmitted_raw (refetch _envelope.fetched_at, quota_meta.fetched_at, row fetched_at, provider_published_at), check_quarantine_originals (_verify_quarantine_raw, quarantined shard rows, incoming_rows, _prior_refetches, detail.checked_at, detail.source_refs.volume_basis), check_readmitted_origin (official_available_at, quarantined_at, resolved_at, manifest stored_at), check_unavailable_volume_basis (available_at), day_rows (kind=='readmitted' sidecar, original/reconciled row stamps, volume_basis), check_sessions (quarantined_at, resolved_at), and check_chain (D+1 readmitted bar_availability_ts, quarantine_quarantined_at, quarantine_resolved_at), rejecting +00:60 offsets and sub-microsecond stamps while preserving legal +08:00 offsets and microsecond precision."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -127,30 +130,37 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 93,
+      "total_collected": 94,
       "batches": [
-        "Slice 0:28: 28 passed in 16.05s (exit 0)",
-        "Slice 28:43: 15 passed in 26.36s (exit 0)",
-        "Slice 43:52: 9 passed in 38.52s (exit 0)",
-        "Slice 52:64: 12 passed in 132.02s (exit 0)",
-        "Slice 64:80: 16 passed in 83.19s (exit 0)",
-        "Slice 80:86: 6 passed in 224.95s (exit 0)",
-        "Slice 86:90: 4 passed in 115.72s (exit 0)",
-        "Slice 90:93: 3 passed in 115.85s (exit 0)"
+        "Slice 0:28: 28 passed in 16.43s (exit 0)",
+        "Slice 28:43: 15 passed in 27.06s (exit 0)",
+        "Slice 43:52: 9 passed in 40.55s (exit 0)",
+        "Slice 52:64: 12 passed in 133.49s (exit 0)",
+        "Slice 64:80: 16 passed in 83.29s (exit 0)",
+        "Slice 80:86: 6 passed in 227.50s (exit 0)",
+        "Slice 86:90: 4 passed in 114.41s (exit 0)",
+        "Slice 90:94: 4 passed in 157.59s (exit 0)"
       ],
-      "summary": "93 passed / 93 collected (0 failed, 0 skipped)"
+      "summary": "94 passed / 94 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 55.30s (exit 0)",
-        "Slice 116:232: 116 passed in 68.97s (exit 0)",
-        "Slice 232:348: 116 passed in 55.22s (exit 0)"
+        "Slice 0:116: 116 passed in 55.40s (exit 0)",
+        "Slice 116:232: 116 passed in 68.17s (exit 0)",
+        "Slice 232:348: 116 passed in 52.53s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
+    "post_fix_native_recovery_timestamps_suite": {
+      "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
+      "total_collected": 22,
+      "summary": "22 passed in 2.74s (exit 0)"
+    },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round20_recovery_timestamp_equivalent_offsets_and_microseconds": "exit 0, verdict=passed, sessions=20, rejected=[]: 2603/2026-11-13 readmitted day passes when .readmitted.jsonl.gz rows[135].fetched_at uses 18:00:00+08:00 (with synced SHA), on full native add_readmitted_day(refetch_time=18:00:00+08:00), when qrec/sidecar/raw.refetch use equivalent +08:00 offsets (17:00:00+08:00 quarantined_at, 18:00:00+08:00 resolved_at/fetched_at), and on legal microsecond precision (09:30:00.000001Z)",
+      "negative_round20_recovery_timestamp_malformed_offsets_and_sub_microseconds": "exit 1, verdict=unproven, sessions=19 (2603/2026-11-13 rejected with invalid_or_missing_time): rejects 11:00:00+00:60 and 10:00:00.0000001Z (matching native readmit_after_refetch fail/refetch_not_after_quarantine) across .readmitted.jsonl.gz rows[135].fetched_at with synced shard_sha256 & source_refs.readmitted_rows_sha256, raw.refetch _envelope.fetched_at, sidecar.fetched_at, synced qrec.quarantined_at/sidecar.quarantine_quarantined_at, synced qrec.resolved_at/sidecar.quarantine_resolved_at, sidecar.reconciled_at, sidecar.bar_availability_ts, manifest stored_at, and qrec.detail.checked_at",
       "positive_round19_decision_out_pcb_chain_identity": "exit 0, verdict=passed, sessions>=20: when c1 is PCB-only+replacement (bind-1/pcb-A -> bind-2/pcb-A/persona-A) and c2 on bind-2/persona-A matches pcb-A (either on all layers or with c2/decision.json metadata.persona_capital_binding_id removed while pending/settlement decision_out carry pcb-A, and when c2/grade.json matches pcb-A), bind-2/pcb-A/persona-A passes and c2 exports persona_capital_binding_id=pcb-A",
       "negative_round19_decision_out_pcb_conflicts_and_replacement": "exit 1, verdict=unproven: rejects live_observation_not_traceable across bind-2/pcb-A/persona-A, bind-2/pcb-B/persona-A, and minimal bind-2 when c2 omits c2/decision.json PCB while decision_out carries pcb-B (both alongside full c1 and PCB-only c1, plus same-original-binding bind-1 conflict); rejects wrong symbol 2317 on bind-2 with live_observation_not_traceable; rejects c1 replacement missing decision.json PCB with missing_native_fields naming c1/decision.json:metadata.persona_capital_binding_id; rejects c2/grade.json PCB conflict against decision_out pcb-A with identity_conflict",
       "positive_round18_binding_replacement_and_unrelated_isolation": "exit 0, verdict=passed: consistent bind-2/pcb-A PCB-only chain alongside c1 (bind-1/pcb-A -> bind-2/pcb-A/persona-A) passes bind-2/pcb-A/persona-A; independent bind-9/pcb-B/persona-B passes alongside c1 (both bind-9 and bind-1 observations); unrelated c3 (bind-9/pcb-B) stays isolated and passes even when bind-1 has a PCB conflict between c1 and c2",
