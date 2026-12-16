@@ -1,14 +1,15 @@
 {
   "task": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
   "owner": "Antigravity2",
-  "reviewer": "Claude2",
+  "reviewer": "Codex",
   "original_task": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
   "previous_delivery": {
     "task": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV",
     "pr_number": 8941,
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
-  "base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+  "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+  "base_commit": "9299b3d91187b12b58874e8113ace380c97091d8",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -31,59 +32,67 @@
   "fixes_implemented": {
     "1_check_release_binding_pcb_only_decision": {
       "problem": "check_release_binding compared persona_id even when decision carried only persona_capital_binding_id, rejecting legitimate PaperSignalProducer._lifecycle_binding replacements (release_binding.metadata.persona_id populated) with release_binding_other_persona.",
-      "fix": "Require tenant_id (top-level and metadata) and mandatory persona_capital_binding_id to match across decision/decision_out and release_binding; treat persona_id as optional on decision while validating release_binding.persona_id / metadata.persona_id are non-empty trimmed strings, self-consistent, and equal to decision/decision_out when present. Propagate resolved persona_id to check_chain."
+      "fix": "Require tenant_id (top-level and metadata) and non-empty trimmed persona_capital_binding_id individually on decision.json, pending.json:decision_out, settlement.json:decision_out, and release_binding with zero cross-layer backfill; treat persona_id as optional on decision while validating release_binding.persona_id / metadata.persona_id are non-empty trimmed strings, self-consistent, and equal to decision/decision_out when present. Propagate resolved persona_id to check_chain."
     },
     "2_check_live_pcb_only_decision": {
-      "problem": "check_live rejected valid live_intraday.json observations carrying persona_id when the passed chain's decision only carried persona_capital_binding_id (persona_id=None).",
-      "fix": "Validate carried persona_id/persona_capital_binding_id with text(..., 'identity_conflict'); require persona_capital_binding_id match when present on observation (never matching a decision lacking PCB); compare persona_id when both observation and passed chain (including release_binding propagation) carry one."
+      "problem": "check_live rejected valid live_intraday.json observations carrying persona_id when the passed chain's decision only carried persona_capital_binding_id (persona_id=None), while an unconstrained bypass could accept uncorroborated persona_id.",
+      "fix": "Validate carried persona_id/persona_capital_binding_id with text(..., 'identity_conflict'); require persona_capital_binding_id match when present on observation; when observation carries persona_id, require either a matching chain-proven persona_id or a matching persona_capital_binding_id on the observation (while preserving observations with no optional persona fields)."
     },
     "3_refetch_reconciled_pass_readmission": {
       "problem": "check_sessions skipped every quarantine record with resolved_at or resolution (treating refetch_reconciled_pass the same as an operator waiver), and day_rows only accepted kind=='reconciled', rejecting genuine readmitted days.",
-      "fix": "Distinguish operator waivers (waived=True or operator_waiver:* or waived sidecar/manifest entry) from resolution=='refetch_reconciled_pass'. In day_rows/check_readmitted_origin/check_sessions, verify the complete recovery chain for kind=='readmitted': non-withheld sidecar, matching quarantine record (waived=False, resolution='refetch_reconciled_pass', matching quarantined_at/resolved_at/reason, fetched > quarantined_at >= session_open, fetched >= 15:50 Taipei, <= now), quarantined manifest entry with matching reason and non-waived flags, refetch raw envelope(s) (.raw.refetch-*.jsonl.gz) re-normalized via FinMindTaiwanKBarAdapter, actual .readmitted.jsonl.gz rows/hashes/observed values, and official/volume-basis/row-time checks. Count verified readmitted days in sessions and readmitted[] (not waived_symbol_days or quarantined[]), while still requiring another unresolved quarantine day."
+      "fix": "Distinguish operator waivers from resolution=='refetch_reconciled_pass'. In check_readmitted_origin/check_quarantine_originals/check_readmitted_raw/check_sessions, verify non-withheld sidecar, quarantine record (waived=False, resolution='refetch_reconciled_pass', fetched <= resolved_at, Shape A initial reconciled <= resolved_at, Shape B reconciled resolved_at <= reconciled), on-disk original raw envelope, quarantined shard, incoming_raw_refs, detail.source_refs.minute (distinguishing reconciliation_fail vs no_official/backfill quarantines and naming missing paths), refetch raw envelope(s) using resolved store root for both relative and absolute receipt paths, and .readmitted.jsonl.gz."
     },
     "4_check_snapshot_origin_readmitted_lineage": {
       "problem": "check_snapshot_origin checked only source_refs.minute.shard_sha256, failing on K4 LatestMarketSnapshot.lineage content_refs citing readmitted_rows_sha256 (or Shape A top-level source_refs.readmitted_rows_sha256).",
-      "fix": "When a snapshot-cited day has kind=='readmitted', verify readmitted_rows_sha256 (supporting both Shape A source_refs.readmitted_rows_sha256 and Shape B source_refs.minute.readmitted_rows_sha256), sidecar shard_sha256, actual .readmitted.jsonl.gz sha256, and the lineage content_ref sha256 all agree; retain shard_sha256 verification for normal kind=='reconciled' days."
+      "fix": "When a snapshot-cited day has kind=='readmitted', verify readmitted_rows_sha256 (supporting exclusive Shape A source_refs.readmitted_rows_sha256 or Shape B source_refs.minute.readmitted_rows_sha256), sidecar shard_sha256, actual .readmitted.jsonl.gz sha256, and the lineage content_ref sha256 all agree; retain shard_sha256 verification for normal kind=='reconciled' days."
     }
+  },
+  "review_round_2_hardening": {
+    "1_readmitted_resolution_timing": "Enforce fetched <= resolved_at on all readmitted days, reconciled <= resolved_at on Shape A (initial readmission), and resolved_at <= reconciled on Shape B (subsequent re-reconciliation); reject conflicting dual Shape A+B markers.",
+    "2_quarantine_original_evidence": "Added check_quarantine_originals verifying original raw envelope(s), quarantined shard bytes/content_hash, incoming_raw_refs, and detail.source_refs.minute against actual disk originals (naming missing paths) while distinguishing reconciliation_fail from no_official_row/backfill quarantines that lack detail.source_refs.minute.",
+    "3_relative_store_root_cli": "Resolved store.root before relative_to in check_readmitted_raw so relative and absolute receipt paths behave identically.",
+    "4_strict_per_layer_pcb": "Validated non-empty trimmed persona_capital_binding_id across person, same_identity, check_origin, and check_release_binding on decision.json, both decision_out copies, and release_binding without cross-layer backfill.",
+    "5_live_persona_corroboration": "Required live_intraday observations naming a persona_id to be corroborated by a matching chain-proven persona_id or matching persona_capital_binding_id."
   },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
       "exit_code": 1,
-      "summary": "23 failed, 14 passed in 28.03s (37 collected)",
-      "reproduced_rc2_failures": [
-        "test_rc2_case1_pcb_only_decision_with_lifecycle_release_binding_passes -> unproven (release_binding_other_persona)",
-        "test_rc2_case2_pcb_only_decision_with_persona_live_observation_passes -> unproven (live_observation_not_traceable)",
-        "test_rc2_case3_readmitted_day_shape_a_counts_and_is_not_waiver_or_quarantined -> 2026-11-12 excluded from sessions (reconciliation_not_pass; resolved quarantine skipped)",
-        "test_rc2_case3_readmitted_day_shape_b_after_reconcile_rewrite_passes -> 2026-11-12 excluded from sessions (reconciliation_not_pass; resolved quarantine skipped)",
-        "test_rc2_case4_readmitted_d_day_real_k4_snapshot_lineage_passes -> chain unproven (reconciliation_not_pass before snapshot_lineage_shard_mismatch)",
-        "test_readmitted_d_day_shape_b_and_two_day_mixed_lineage_passes -> chain unproven",
-        "test_combined_native_patterns_pass_through_formal_cli_entrypoint -> exit_code 1 (release_binding_other_persona, live_observation_not_traceable)"
-      ]
+      "summary": "23 failed, 14 passed in 28.03s (37 collected at initial base 6946c32ac)"
     },
     "post_fix_native_records_suite": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
-      "exit_code": 0,
-      "summary": "37 passed in 34.16s (37 collected, 0 failed, 0 skipped)"
+      "file": "acceptance/test_intraday_hosted_native_records.py",
+      "total_collected": 47,
+      "batches": [
+        "Slice 0:12: 12 passed in 4.57s (exit 0)",
+        "Slice 12:12: 12 passed in 6.55s (exit 0)",
+        "Slice 24:12: 12 passed in 21.58s (exit 0)",
+        "Slice 36:11: 11 passed in 23.93s (exit 0)"
+      ],
+      "summary": "47 passed / 47 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Batch 1/6 (1..58): 58 passed in 34.08s (exit 0)",
-        "Batch 2/6 (59..116): 58 passed in 34.77s (exit 0)",
-        "Batch 3/6 (117..174): 58 passed in 28.27s (exit 0)",
-        "Batch 4/6 (175..232): 58 passed in 51.62s (exit 0)",
-        "Batch 5/6 (233..290): 58 passed in 36.41s (exit 0)",
-        "Batch 6/6 (291..348): 58 passed in 24.37s (exit 0)"
+        "Slice 0:25: 25 passed in 13.55s (exit 0)",
+        "Slice 25:33: 33 passed in 19.82s (exit 0)",
+        "Slice 58:58: 58 passed in 30.87s (exit 0)",
+        "Slice 116:58: 58 passed in 24.25s (exit 0)",
+        "Slice 174:58: 58 passed in 47.11s (exit 0)",
+        "Slice 232:58: 58 passed in 32.94s (exit 0)",
+        "Slice 290:58: 58 passed in 22.76s (exit 0)"
       ],
-      "summary": "348 passed / 348 collected (exit 0 across all 6 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
+      "summary": "348 passed / 348 collected (exit 0 across all 7 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
-      "positive_command": ".venv-pantheon/bin/python3 -m acceptance.intraday_hosted <tmp-receipt> --host pantheon-dev-deploy --store-path /mnt/intraday/store",
-      "positive_result": "exit 0, verdict=passed, sessions=22, readmitted=[2026-11-10/2330, 2026-11-12/2317], quarantined=1, waived_symbol_days=0",
-      "negative_command": "same receipt with 2026-11-12/2317.readmitted.jsonl.gz removed",
-      "negative_result": "exit 1, verdict=unproven, missing=['normalized/tw_price_1m_reconciled/2026-11-12/2317.readmitted.jsonl.gz']"
+      "positive_abs": "exit 0, verdict=passed, sessions=22, readmitted=2",
+      "positive_rel": "exit 0, equal_to_abs=True (identical report on os.path.relpath receipt)",
+      "negative_early_resolve_0915Z": "exit 1, verdict=unproven, rejected 2026-11-10/2330 reason=readmit_time_order",
+      "negative_missing_original_raw": "exit 1, verdict=unproven, missing includes raw/tw_price_1m/2026-11-10/2330.raw.jsonl.gz",
+      "negative_detail_minute_hash_d64": "exit 1, verdict=unproven, rejected 2026-11-10/2330 reason=readmit_quarantine_binding_mismatch",
+      "negative_whitespace_pcb": "exit 1, verdict=unproven, chain:c1 reason=missing_persona_identity",
+      "negative_uncorroborated_live_persona": "exit 1, verdict=unproven, live_intraday reason=live_observation_not_traceable"
     }
   }
 }

@@ -499,8 +499,8 @@ def readmit_rows_path(store, symbol, day):
     return Path(store.root) / RECONCILED_DIR / day / f"{symbol}.readmitted.jsonl.gz"
 
 
-def readmitted_sha_of(rec, day, symbol):
-    """Return the verified readmitted_rows_sha256 (Shape A top-level or Shape B minute sub-object)."""
+def readmitted_shape_and_sha(rec, day, symbol):
+    """Return ``(readmitted_rows_sha256, shape)`` where shape is ``initial`` (Shape A) or ``reconciled`` (Shape B)."""
     label = f"reconciliation record {day}/{symbol}.json"
     refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
     minute = refs.get("minute") if isinstance(refs.get("minute"), dict) else {}
@@ -508,16 +508,24 @@ def readmitted_sha_of(rec, day, symbol):
     min_sha = minute.get("readmitted_rows_sha256")
     if (top_sha is not None and not isinstance(top_sha, str)) or (min_sha is not None and not isinstance(min_sha, str)):
         raise Unproven("minute_source_hash_mismatch")
-    shas = [v for v in (top_sha, min_sha) if isinstance(v, str) and v.strip()]
-    if not shas:
+    has_top = isinstance(top_sha, str) and bool(top_sha.strip())
+    has_min = isinstance(min_sha, str) and bool(min_sha.strip())
+    if has_top and has_min:
+        raise Unproven("minute_source_hash_mismatch")
+    if not has_top and not has_min:
         raise Unproven("missing_native_source_refs", [f"{label}:source_refs.readmitted_rows_sha256"])
-    need(len(set(shas)) == 1 and HEX64.fullmatch(shas[0]) and shas[0].strip("0")
-         and shas[0] == rec.get("shard_sha256"), "minute_source_hash_mismatch")
+    sha, shape = (top_sha, "initial") if has_top else (min_sha, "reconciled")
+    need(HEX64.fullmatch(sha) and sha.strip("0") and sha == rec.get("shard_sha256"), "minute_source_hash_mismatch")
     if minute.get("shard_sha256") is not None:
         need(minute["shard_sha256"] == rec.get("shard_sha256"), "minute_source_hash_mismatch")
     if minute.get("content_hash") is not None:
         need(minute["content_hash"] == rec.get("content_hash"), "minute_source_hash_mismatch")
-    return shas[0]
+    return sha, shape
+
+
+def readmitted_sha_of(rec, day, symbol):
+    """Return the verified readmitted_rows_sha256 (Shape A top-level or Shape B minute sub-object)."""
+    return readmitted_shape_and_sha(rec, day, symbol)[0]
 
 
 def readmitted_rows(store, symbol, day):
@@ -551,6 +559,7 @@ def readmitted_rows(store, symbol, day):
 
 def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
     """Verify native refetch raw envelope(s) against the stored readmitted rows and quarantine timing."""
+    store_root = Path(store.root).resolve()
     raw_dir = store.raw_path(code, day).parent.resolve()
     candidates = sorted(raw_dir.glob(f"{code}.raw.refetch-*.jsonl.gz")) if raw_dir.is_dir() else []
     if not candidates:
@@ -559,7 +568,9 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
     stored_shard = {r.get("bar_start"): tuple(r.get(k) for k in BAR_CORE) for r in stored}
     matched = False
     for raw in candidates:
-        rel = str(raw.relative_to(store.root))
+        raw_resolved = raw.resolve()
+        need(raw_resolved.parent == raw_dir, "raw_source_identity")
+        rel = raw_resolved.relative_to(store_root).as_posix()
         header, raw_rows = read_raw_envelope(raw, rel)
         no_replay_marks(header, *raw_rows)
         need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == code
@@ -602,7 +613,124 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
     need(matched, "raw_source_shard_mismatch")
 
 
-def check_readmitted_origin(store, code, day, rec, fetched, now):
+def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label):
+    """Verify original quarantine references (raw envelope, shard, incoming refs, and detail.source_refs.minute)."""
+    store_root = Path(store.root).resolve()
+    raw_dir = store.raw_path(code, day).parent.resolve()
+    orig_raw_hash = entry.get("raw_response_hash")
+    need(qrec.get("original_raw_response_hash") == orig_raw_hash, "readmit_quarantine_binding_mismatch")
+    need(qrec.get("incoming_raw_response_hash") == entry.get("incoming_raw_response_hash"),
+         "readmit_quarantine_binding_mismatch")
+    q_in_refs = qrec.get("incoming_raw_refs") if qrec.get("incoming_raw_refs") is not None else []
+    e_in_refs = entry.get("incoming_raw_refs") if entry.get("incoming_raw_refs") is not None else []
+    need(isinstance(q_in_refs, list) and isinstance(e_in_refs, list) and q_in_refs == e_in_refs,
+         "readmit_quarantine_binding_mismatch")
+    if qrec.get("incoming_raw_path") is not None:
+        need({"path": qrec["incoming_raw_path"], "response_hash": qrec.get("incoming_raw_response_hash")} in q_in_refs,
+             "readmit_quarantine_binding_mismatch")
+
+    def _verify_quarantine_raw(raw_path, rel, want_hash):
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise Unproven("raw_source_identity")
+        if not raw_path.is_file():
+            raise Unproven("missing_native_raw_source", rel)
+        need(raw_path.resolve().parent == raw_dir and raw_path.name.startswith(code + ".raw"), "raw_source_identity")
+        header, raw_rows = read_raw_envelope(raw_path, rel)
+        no_replay_marks(header, *raw_rows)
+        need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == code
+             and header.get("session_date") == day, "raw_source_identity")
+        need(header.get("response_content_hash") == want_hash == _stable_hash({"rows": raw_rows}),
+             "raw_source_hash_mismatch")
+        need(header.get("raw_row_count") == len(raw_rows), "raw_source_hash_mismatch")
+        if header.get("fetched_at") in (None, ""):
+            raise Unproven("invalid_or_missing_time", f"{rel}:_envelope.fetched_at")
+        got = ts(header.get("fetched_at"))
+        quota = header.get("quota_meta")
+        if isinstance(quota, dict) and quota.get("fetched_at") not in (None, ""):
+            need(ts(quota["fetched_at"]) == got, "raw_source_fetched_at_mismatch")
+        for holder in (header, quota if isinstance(quota, dict) else {}):
+            check_published(holder, got)
+        need(got <= q_at, "raw_source_fetched_at_mismatch")
+
+    verified_raw = False
+    if orig_raw_hash is not None:
+        need(isinstance(orig_raw_hash, str) and bool(orig_raw_hash.strip()), "raw_source_hash_mismatch")
+        orig_raw_rel = f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz"
+        _verify_quarantine_raw(store.raw_path(code, day), orig_raw_rel, orig_raw_hash)
+        verified_raw = True
+
+    shard_bytes_sha = shard_content = shard_row_count = None
+    if entry.get("shard") is not None or entry.get("content_hash") is not None:
+        need(entry.get("shard") == f"{code}.jsonl.gz" and isinstance(entry.get("content_hash"), str)
+             and HEX64.fullmatch(entry["content_hash"]) and entry["content_hash"].strip("0"),
+             "readmit_quarantine_binding_mismatch")
+        shard_rel = f"normalized/tw_price_1m/{day}/{code}.jsonl.gz"
+        shard_path = store.shard_path(code, day)
+        if not shard_path.is_file():
+            raise Unproven("missing_original", shard_rel)
+        try:
+            q_shard_rows = read_gz_strict(shard_path)
+        except Unproven as exc:
+            if exc.code == "duplicate_key":
+                raise
+            raise Unproven("unreadable_minute_shard", shard_rel) from exc
+        except (OSError, EOFError, ValueError, IntradayStoreError) as exc:
+            raise Unproven("unreadable_minute_shard", shard_rel) from exc
+        no_replay_marks(*q_shard_rows)
+        for r in q_shard_rows:
+            need(isinstance(r, dict) and r.get("bar_start") not in (None, ""), "invalid_or_missing_time")
+        ordered_q = sorted(q_shard_rows, key=lambda r: r["bar_start"])
+        shard_content = _sha256(_canonical([[r["bar_start"], *(r.get(k) for k in CONTENT_FIELDS)] for r in ordered_q]))
+        shard_bytes_sha = _sha256(shard_path.read_bytes())
+        shard_row_count = len(q_shard_rows)
+        need(entry.get("row_count") == shard_row_count and entry.get("content_hash") == shard_content,
+             "content_hash_not_original")
+
+    for ref in q_in_refs:
+        need(isinstance(ref, dict), "readmit_quarantine_binding_mismatch")
+        rel = text(ref.get("path"), "raw_source_identity")
+        want_h = ref.get("response_hash")
+        need(isinstance(want_h, str) and bool(want_h.strip()), "raw_source_hash_mismatch")
+        _verify_quarantine_raw(store_root / rel, rel, want_h)
+        verified_raw = True
+
+    if not verified_raw:
+        raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+
+    reason = qrec["reason"]
+    detail = qrec.get("detail")
+    detail_refs = detail.get("source_refs") if isinstance(detail, dict) and isinstance(detail.get("source_refs"), dict) else None
+    detail_minute = detail_refs.get("minute") if isinstance(detail_refs, dict) and isinstance(detail_refs.get("minute"), dict) else None
+    if reason in ("reconciliation_fail", "reconciliation_no_official_row", "reconciliation_official_row_conflict"):
+        if not orig_raw_hash:
+            raise Unproven("missing_native_raw_source", f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz")
+        if shard_bytes_sha is None:
+            raise Unproven("missing_original", f"normalized/tw_price_1m/{day}/{code}.jsonl.gz")
+    if reason == "reconciliation_fail":
+        if detail_minute is None:
+            raise Unproven("missing_native_source_refs", [f"{q_label}:detail.source_refs.minute"])
+        if "readmitted_rows_sha256" not in detail_minute:
+            gaps = [f"{q_label}:detail.source_refs.minute.{k}"
+                    for k in ("raw_response_hash", "shard_sha256", "content_hash", "row_count")
+                    if detail_minute.get(k) in (None, "")]
+            if gaps:
+                raise Unproven("missing_native_source_refs", gaps)
+    if detail_minute is not None:
+        if detail_minute.get("raw_response_hash") is not None:
+            need(orig_raw_hash is not None and detail_minute["raw_response_hash"] == orig_raw_hash,
+                 "readmit_quarantine_binding_mismatch")
+        if detail_minute.get("shard_sha256") is not None:
+            need(shard_bytes_sha is not None and detail_minute["shard_sha256"] == shard_bytes_sha,
+                 "readmit_quarantine_binding_mismatch")
+        if detail_minute.get("content_hash") is not None:
+            need(shard_content is not None and detail_minute["content_hash"] == shard_content,
+                 "readmit_quarantine_binding_mismatch")
+        if detail_minute.get("row_count") is not None:
+            need(shard_row_count is not None and detail_minute["row_count"] == shard_row_count,
+                 "readmit_quarantine_binding_mismatch")
+
+
+def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
     """Verify full recovery chain for a native refetch_reconciled_pass symbol-day."""
     label = f"reconciliation record {day}/{code}.json"
     need(not rec.get("withheld"), "reconciliation_withheld")
@@ -623,11 +751,16 @@ def check_readmitted_origin(store, code, day, rec, fetched, now):
     refs = check_official_source_ref(rec, day, code)
     if refs.get("quarantine_reason") is not None:
         need(refs.get("quarantine_reason") == qrec["reason"], "readmit_quarantine_binding_mismatch")
+    readmitted_sha, readmit_shape = readmitted_shape_and_sha(rec, day, code)
     q_at, res_at = ts(qrec["quarantined_at"]), ts(qrec["resolved_at"])
     need(q_at > session_bounds(date.fromisoformat(day))[0], "quarantine_before_session")
     need(fetched > q_at, "refetch_not_after_quarantine")
     need(fetched >= kbar_publication_time(date.fromisoformat(day)), "fetched_before_publication")
-    need(q_at <= res_at, "readmit_time_order")
+    need(q_at <= res_at and fetched <= res_at, "readmit_time_order")
+    if readmit_shape == "initial":
+        need(reconciled <= res_at, "readmit_time_order")
+    else:
+        need(res_at <= reconciled, "readmit_time_order")
     need(now is None or (q_at <= now and res_at <= now), "quarantine_not_yet_recorded")
 
     m_label = f"normalized/tw_price_1m/{day}"
@@ -640,10 +773,8 @@ def check_readmitted_origin(store, code, day, rec, fetched, now):
     no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
     need(entry.get("status") == STATUS_QUARANTINED and entry.get("reason") == qrec["reason"], "quarantine_not_in_manifest")
     need(not entry.get("waived") and entry.get("replication_eligible") is not False, "waived_not_evidence")
-    if qrec.get("original_raw_response_hash") is not None:
-        need(qrec.get("original_raw_response_hash") == entry.get("raw_response_hash"), "readmit_quarantine_binding_mismatch")
+    check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label)
 
-    readmitted_sha = readmitted_sha_of(rec, day, code)
     stored = readmitted_rows(store, code, day)
     check_readmitted_raw(store, code, day, stored, fetched, q_at, now)
     minute_ref = refs.get("minute") if isinstance(refs.get("minute"), dict) else {}
@@ -788,7 +919,7 @@ def day_rows(store, symbol, day, now=None):
     need(not rec.get("withheld"), "reconciliation_withheld")
     fetched, reconciled, available = (ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
     if kind == "readmitted":
-        stored, readmitted_sha = check_readmitted_origin(store, code, day, rec, fetched, now)
+        stored, readmitted_sha = check_readmitted_origin(store, code, day, rec, fetched, reconciled, now)
         agg = check_original_minutes(store, code, day, rec, readmitted_sha=readmitted_sha, stored=stored)
     else:
         entry = check_store_origin(store, code, day, fetched)
@@ -937,7 +1068,11 @@ def person(decision, label="decision.json"):
               if v is None]
     if len(absent) == 2:
         raise Unproven("missing_persona_identity", absent)
-    return tenant, text(persona or binding, "missing_persona_identity")
+    if persona is not None:
+        text(persona, "missing_persona_identity")
+    if binding is not None:
+        text(binding, "missing_persona_identity")
+    return tenant, persona or binding
 
 
 def native_bar(bars, start):
@@ -961,11 +1096,13 @@ def same_identity(record, tenant, persona_id, pcb, binding):
             text(src.get("persona_id"), "identity_conflict")
             if persona_id is not None:
                 need(src.get("persona_id") == persona_id, "identity_conflict")
-        need(src.get("persona_capital_binding_id") in (None, pcb), "identity_conflict")
+        if src.get("persona_capital_binding_id") is not None:
+            text(src.get("persona_capital_binding_id"), "identity_conflict")
+            need(src.get("persona_capital_binding_id") == pcb, "identity_conflict")
         need(src.get("binding_id") in (None, binding), "identity_conflict")
 
 
-def check_release_binding(settled, binding, tenant, decision, chain, plan, graded_at):
+def check_release_binding(settled, binding, tenant, decision, pending, chain, plan, graded_at):
     """A native binding replacement (paper_signal_producer retire path) must keep tenant and persona."""
     keys = ("retired_binding_id", "replacement_binding_id", "release_binding", "retired_at", "target_open_before_retirement")
     if not any(k in settled for k in keys):
@@ -981,15 +1118,24 @@ def check_release_binding(settled, binding, tenant, decision, chain, plan, grade
          and settled["replacement_binding_id"] == release.get("binding_id") != binding, "release_binding_conflict")
     carried = [f"{chain.name}/settlement.json:release_binding.{k}" for k in ("tenant_id", "persona_capital_binding_id")
                if release.get(k) in (None, "")]
+    for label, rec in (("decision.json", decision),
+                       ("pending.json:decision_out", pending["decision_out"]),
+                       ("settlement.json:decision_out", settled["decision_out"])):
+        if ids("persona_capital_binding_id", rec) in (None, ""):
+            carried.append(f"{chain.name}/{label}:metadata.persona_capital_binding_id")
     if carried:
         raise Unproven("missing_native_fields", carried)
     not_replay(release)
     need(all(v == tenant for v in (release.get("tenant_id"), meta_of(release).get("tenant_id")) if v is not None),
          "release_binding_other_tenant")
-    want_pcb = ids("persona_capital_binding_id", decision, settled["decision_out"])
-    have_pcb = [v for v in (release.get("persona_capital_binding_id"), meta_of(release).get("persona_capital_binding_id"))
-                if v is not None]
-    need(want_pcb is not None and bool(have_pcb) and all(v == want_pcb for v in have_pcb), "release_binding_other_persona")
+    d_pcb = text(ids("persona_capital_binding_id", decision), "release_binding_other_persona")
+    p_out_pcb = text(ids("persona_capital_binding_id", pending["decision_out"]), "release_binding_other_persona")
+    s_out_pcb = text(ids("persona_capital_binding_id", settled["decision_out"]), "release_binding_other_persona")
+    rel_top_pcb = text(release.get("persona_capital_binding_id"), "release_binding_other_persona")
+    rel_meta_pcb = meta_of(release).get("persona_capital_binding_id")
+    if rel_meta_pcb is not None:
+        need(text(rel_meta_pcb, "release_binding_other_persona") == rel_top_pcb, "release_binding_other_persona")
+    need(d_pcb == p_out_pcb == s_out_pcb == rel_top_pcb, "release_binding_other_persona")
     want_persona = ids("persona_id", decision, settled["decision_out"])
     have_persona = [v for v in (release.get("persona_id"), meta_of(release).get("persona_id")) if v is not None]
     for v in have_persona:
@@ -1043,6 +1189,8 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     for key in keys:
         need(len({v for rec in (decision, out) for v in (rec.get(key), meta_of(rec).get(key)) if v is not None}) <= 1,
              "decision_out_persona")
+        if ids(key, out) is not None:
+            text(ids(key, out), "decision_out_persona")
     for key in ("runtime_id", "signal_id", "capital_pool_id"):  # one native decision: no layer may carry another identity
         ids(key, decision, out, settled["decision_out"])
     if all(ids(k, out) is None for k in keys):
@@ -1249,7 +1397,7 @@ def check_chain(chain, store, now):
                       pending["binding_id"])
     need(settled["fill"].get("decision_id") in (None, did), "decision_id_mismatch")
     need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
-    check_release_binding(settled, pending["binding_id"], tenant, decision, chain, plan, graded_at)
+    check_release_binding(settled, pending["binding_id"], tenant, decision, pending, chain, plan, graded_at)
     release_obj = settled.get("release_binding")
     chain_persona_id = ids(
         "persona_id", decision, pending["decision_out"], pending, settled, graded, settled["fill"],
@@ -1367,11 +1515,15 @@ def check_live(root, identities=(), now=None):
             return False
         chain_ids = dict(ident[3])
         pcb = carried["persona_capital_binding_id"]
+        pid = carried["persona_id"]
         if pcb is not None and pcb != chain_ids["persona_capital_binding_id"]:
             return False
-        pid = carried["persona_id"]
-        if pid is not None and chain_ids["persona_id"] is not None and pid != chain_ids["persona_id"]:
-            return False
+        if pid is not None:
+            if chain_ids["persona_id"] is not None:
+                if pid != chain_ids["persona_id"]:
+                    return False
+            elif pcb is None or pcb != chain_ids["persona_capital_binding_id"]:
+                return False
         return True
 
     if not any(_matches(ident) for ident in identities):
