@@ -328,6 +328,7 @@ def world(tmp_path_factory):
     # Research orchestrator (real module, own data dir, executor runs in its thread).
     service_dir = ROOT / "services" / "research"
     mp.setenv("RESEARCH_ORCHESTRATOR_DATA_DIR", tempfile.mkdtemp())
+    mp.setenv("ALPHA_REPLICATION_DATA_DIR", str(root / "alpha"))
     sys.path.insert(0, str(service_dir))
     try:
         spec = importlib.util.spec_from_file_location("research_orchestrator_retrain_real_auth", service_dir / "main.py")
@@ -352,7 +353,11 @@ def world(tmp_path_factory):
     w.oos_passes = True
     w.oos_judged = []
 
-    def oos_context(*, family_id, **_kw):
+    def oos_context(*, family_id, tenant_id, decision_id, **_kw):
+        from types import SimpleNamespace
+        from services.registry.strategy_artifact import strategy_artifact_checksum
+        from services.research.alpha_replication.shared_stores import SharedBacktestRunStore
+
         class Gate:
             counts: dict = {}
 
@@ -365,12 +370,19 @@ def world(tmp_path_factory):
 
                 class R:
                     passed = ok
-                    results = []
+                    results = [SimpleNamespace(criterion_id="real_backtest_validation",
+                                               details={"backtest_run_id": request["backtest_run_id"]})]
                 return R
 
         def factory(child):
             w.oos_judged.append(copy.deepcopy(child))
-            return {"family": family_id}
+            backtest_id = f"bt-{decision_id}-{child['artifact_id']}"[:120]
+            SharedBacktestRunStore(root / "alpha/backtest_runs.json").record({
+                "backtest_run_id": backtest_id, "status": "completed",
+                "strategy_artifact": {"checksum": strategy_artifact_checksum(child)},
+            })
+            research._bind_backtest_run_owner(root / "alpha", backtest_id, tenant_id=tenant_id, decision_id=decision_id)
+            return {"family": family_id, "backtest_run_id": backtest_id}
 
         return Gate(), factory
 

@@ -380,6 +380,56 @@ def build_child_artifact(
     return child, {"kind": "mutate", **result["mutation"]}
 
 
+def verify_retrain_candidate(
+    entry: Mapping[str, Any], *, judged: Mapping[str, Any], registry_id: str, tenant_id: str,
+    verdict: Mapping[str, Any], child_context: Mapping[str, Any], persona_id: str,
+) -> None:
+    """Check the Registry envelope against the independently built, OOS-verified revision.
+
+    Non-pool /mutate uses the decision-only ID. Recompute its checksum with exactly
+    that substitution, retaining every nested field and JSON numeric type.
+    """
+    from services.registry.strategy_artifact import strategy_artifact_checksum
+
+    metadata = entry.get("metadata")
+    artifact = metadata.get("strategy_artifact") if isinstance(metadata, dict) else None
+    lineage = entry.get("lineage")
+    expected = {**judged, "artifact_id": registry_id}
+    checksum = strategy_artifact_checksum(expected)
+    if (
+        entry.get("registry_id") != registry_id or entry.get("artifact_state") != "candidate"
+        or entry.get("owner_tenant") != tenant_id or entry.get("strategy_id") != judged["strategy_id"]
+        or entry.get("version") != judged["version"] or entry.get("checksum") != checksum
+        or not isinstance(artifact, dict) or strategy_artifact_checksum(artifact) != checksum
+        or not isinstance(lineage, dict)
+        # Registry HTTP serializes absent optional lineage fields as null.
+        or {k: v for k, v in lineage.items() if v is not None} != judged["lineage"]
+    ):
+        raise EvolutionSearchError("candidate_registry_mismatch")
+
+    if not child_context:
+        if entry.get("producer_run_id") != judged["lineage"]["source_run_ids"][-1]:
+            raise EvolutionSearchError("candidate_training_proof_mismatch")
+        return
+
+    # Pool registration carries the actual Registry-verified producer proof.
+    summary = entry.get("evaluation_summary")
+    proof = entry.get("replication_proof")
+    binding = proof.get("owner_verified_binding") if isinstance(proof, dict) else None
+    if (
+        metadata.get("persona_id") != persona_id
+        or any(metadata.get(k) != v for k, v in child_context.items())
+        or not isinstance(summary, dict) or summary.get("out_of_sample_gate") != verdict
+        or summary.get("decision_id") != judged["lineage"]["source_run_ids"][0]
+        or entry.get("producer_run_id") != verdict["backtest_run_id"]
+        or entry.get("replication_success") is not True
+        or not isinstance(binding, dict) or binding.get("producer_verified") is not True
+        or binding.get("artifact_checksum") != checksum
+        or binding.get("backtest_run_id") != verdict["backtest_run_id"]
+    ):
+        raise EvolutionSearchError("candidate_pool_proof_mismatch")
+
+
 def judge_child_out_of_sample(
     child: Mapping[str, Any],
     *,
