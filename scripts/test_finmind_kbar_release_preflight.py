@@ -1506,3 +1506,330 @@ def test_run_failed_exit_preserves_verified_requests_made_and_omits_unknown(
     assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
     assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
     assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("preflight_raw", "bounded_runtime_run"),
+    [
+        (
+            "\x1e" + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "proceed", "session_date": "2026-12-09"}) + "\n",
+            False,
+        ),
+        (
+            json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "proceed", "session_date": "2026-12-09"}) + "\x0c\n",
+            True,
+        ),
+        (
+            "\ufeff" + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "skipped", "reason": "holiday", "secret": "Bearer tok finmind-secret-token-9999"}) + "\n",
+            False,
+        ),
+        (
+            "\x1e",
+            False,
+        ),
+    ],
+)
+def test_preflight_illegal_json_control_whitespace_fails_closed_without_run_or_mutation(
+    tmp_path: Path,
+    preflight_raw: str,
+    bounded_runtime_run: bool,
+) -> None:
+    preflight_body = f"import sys\nsys.stdout.write({preflight_raw!r})\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_body, run_body=None
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir, non_blocking=True, bounded_runtime_run=bounded_runtime_run
+        )
+        proc_blk, out_blk = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir, non_blocking=False, bounded_runtime_run=bounded_runtime_run
+        )
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["error_code"] == "kbar_preflight_invalid_output"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert outcome["requests_made"] == 0
+        assert "invalid JSON" in outcome["detail"]
+        assert "invalid JSON" in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "Bearer tok" not in dumped
+    assert [r["path"] for r in srv.requests] == ["/readyz", "/readyz"]
+    assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    "run_raw",
+    [
+        json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "completed", "reason": "refreshed", "session_date": "2026-12-09", "symbols": 2, "enqueued": 1, "ran": 1}) + "\x0c\n",
+        "\x1e" + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "completed", "reason": "refreshed", "session_date": "2026-12-09", "symbols": 2, "enqueued": 1, "ran": 1, "secret": "Bearer tok finmind-secret-token-9999 stub-controller-token-xyz"}) + "\n",
+        "\x0b" + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "skipped", "reason": "kbar_not_run", "ran": 0}) + "\n",
+    ],
+)
+def test_run_illegal_json_control_whitespace_fails_closed_and_restores_steady(
+    tmp_path: Path,
+    run_raw: str,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = f"import sys\nsys.stdout.write({run_raw!r})\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_invalid_receipt"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert "requests_made" not in outcome
+        assert "invalid JSON" in outcome["detail"]
+        assert "invalid JSON" in outcome["log"]
+        assert outcome["log"].strip() != ""
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "stub-controller-token-xyz" not in dumped
+        assert "Bearer tok" not in dumped
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+@pytest.mark.parametrize(
+    "run_raw",
+    [
+        "\x1e" + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "failed", "reason": "provider_402_quota_stop", "requests_made": 2}) + "\n",
+        json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "failed", "reason": "provider_402_quota_stop", "requests_made": 2}) + "\x0c\n",
+    ],
+)
+def test_run_nonzero_exit_illegal_control_whitespace_omits_requests_made(
+    tmp_path: Path,
+    run_raw: str,
+) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    run_body = f"import sys\nsys.stdout.write({run_raw!r})\nraise SystemExit(1)\n"
+    managed = _prepare_managed_dir(
+        tmp_path, include_preflight=True, include_run=True, preflight_body=preflight_ok, run_body=run_body
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 1
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["reason"] == "kbar_1m_run_failed_rc_1"
+        assert outcome["exit_code"] == 1
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert "requests_made" not in outcome
+        assert outcome["log"].strip() != ""
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+def test_valid_rfc8259_whitespace_around_preflight_and_run_json_succeeds(tmp_path: Path) -> None:
+    preflight_raw = " \t\r\n" + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "proceed", "session_date": "2026-12-09"}) + "\r\n\t "
+    run_raw = "\n\t " + json.dumps({"connector_id": CONNECTOR_ID, "dataset": DATASET, "status": "completed", "reason": "refreshed", "session_date": "2026-12-09", "symbols": 2, "enqueued": 1, "ran": 1}) + " \r\n"
+    managed = _prepare_managed_dir(
+        tmp_path,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=f"import sys\nsys.stdout.write({preflight_raw!r})\n",
+        run_body=f"import sys\nsys.stdout.write({run_raw!r})\n",
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["session_date"] == "2026-12-09"
+        assert outcome["symbols"] == 2
+        assert outcome["enqueued"] == 1
+        assert outcome["ran"] == 1
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+def test_run_completed_preserves_validated_fields_and_requests_made_after_28_meta_keys(tmp_path: Path) -> None:
+    preflight_ok = (
+        "import json\n"
+        f"print(json.dumps({{'status': 'proceed', 'session_date': '2026-12-09', "
+        f"'connector_id': {CONNECTOR_ID!r}, 'dataset': {DATASET!r}}}))\n"
+    )
+    payload: dict[str, object] = {
+        "status": "completed",
+        "reason": "refreshed",
+        "connector_id": CONNECTOR_ID,
+        "dataset": DATASET,
+    }
+    for i in range(1, 29):
+        payload[f"m{i:02d}"] = "Bearer tok finmind-secret-token-9999" if i == 1 else f"v{i:02d}"
+    payload["session_date"] = "2026-12-09"
+    payload["symbols"] = 2
+    payload["enqueued"] = 1
+    payload["ran"] = 1
+    payload["intraday_status"] = "completed"
+    payload["requests_made"] = 3
+    run_raw = json.dumps(payload, sort_keys=False)
+    managed = _prepare_managed_dir(
+        tmp_path,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=preflight_ok,
+        run_body=f"import sys\nsys.stdout.write({run_raw!r} + '\\n')\n",
+    )
+    bin_dir, events_file = _install_docker_stub(tmp_path)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc_nb, out_nb = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=True)
+        proc_blk, out_blk = _run_refresh_entrypoint(tmp_path, managed, srv.port, bin_dir, non_blocking=False)
+
+    assert proc_nb.returncode == 0
+    assert proc_blk.returncode == 0
+    for outcome in (out_nb, out_blk):
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["reason"] == "refreshed"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert outcome["session_date"] == "2026-12-09"
+        assert outcome["symbols"] == 2
+        assert outcome["enqueued"] == 1
+        assert outcome["ran"] == 1
+        assert outcome["intraday_status"] == "completed"
+        assert outcome["requests_made"] == 3
+        assert sum(1 for k in outcome if k.startswith("m")) <= 22
+        assert len([k for k in outcome if k != "log"]) <= 32
+        dumped = json.dumps(outcome)
+        assert "finmind-secret-token-9999" not in dumped
+        assert "Bearer tok" not in dumped
+    events = _events(events_file)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2
+
+
+def test_preflight_and_run_preserve_priority_fields_preceded_by_35_meta_keys(tmp_path: Path) -> None:
+    preflight_payload: dict[str, object] = {f"m{i:02d}": f"v{i:02d}" for i in range(1, 36)}
+    preflight_payload.update({
+        "connector_id": CONNECTOR_ID,
+        "dataset": DATASET,
+        "status": "proceed",
+        "session_date": "2026-12-09",
+        "requests_made": 0,
+    })
+    preflight_raw = json.dumps(preflight_payload, sort_keys=False)
+
+    dir_a = tmp_path / "case_a"
+    dir_a.mkdir()
+    managed_a = _prepare_managed_dir(
+        dir_a,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=f"import sys\nsys.stdout.write({preflight_raw!r} + '\\n')\n",
+        run_body=None,
+    )
+    bin_a, events_a = _install_docker_stub(dir_a)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv_a:
+        proc_a_nb, out_a_nb = _run_refresh_entrypoint(dir_a, managed_a, srv_a.port, bin_a, non_blocking=True)
+        proc_a_blk, out_a_blk = _run_refresh_entrypoint(dir_a, managed_a, srv_a.port, bin_a, non_blocking=False)
+
+    assert proc_a_nb.returncode == 0
+    assert proc_a_blk.returncode == 0
+    for outcome in (out_a_nb, out_a_blk):
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["session_date"] == "2026-12-09"
+    assert any(r["path"] == "/api/source-ingest/run-scheduled" for r in srv_a.requests)
+    assert len([e for e in _events(events_a) if e["event"] == "compose_up"]) == 4
+
+    run_failed_payload: dict[str, object] = {f"m{i:02d}": f"v{i:02d}" for i in range(1, 36)}
+    run_failed_payload.update({
+        "connector_id": CONNECTOR_ID,
+        "dataset": DATASET,
+        "status": "failed",
+        "reason": "provider_402_quota_stop",
+        "detail": "HTTP 402",
+        "error_code": "quota_stop",
+        "requests_made": 4,
+        "symbols": 2,
+    })
+    run_failed_raw = json.dumps(run_failed_payload, sort_keys=False)
+
+    dir_b = tmp_path / "case_b"
+    dir_b.mkdir()
+    managed_b = _prepare_managed_dir(
+        dir_b,
+        include_preflight=True,
+        include_run=True,
+        preflight_body=f"import sys\nsys.stdout.write({preflight_raw!r} + '\\n')\n",
+        run_body=f"import sys\nsys.stdout.write({run_failed_raw!r} + '\\n')\n",
+    )
+    bin_b, events_b = _install_docker_stub(dir_b)
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv_b:
+        proc_b_nb, out_b_nb = _run_refresh_entrypoint(dir_b, managed_b, srv_b.port, bin_b, non_blocking=True)
+        proc_b_blk, out_b_blk = _run_refresh_entrypoint(dir_b, managed_b, srv_b.port, bin_b, non_blocking=False)
+
+    assert proc_b_nb.returncode == 0
+    assert proc_b_blk.returncode == 1
+    for outcome in (out_b_nb, out_b_blk):
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert outcome["connector_id"] == CONNECTOR_ID
+        assert outcome["dataset"] == DATASET
+        assert outcome["reason"] == "provider_402_quota_stop"
+        assert outcome["detail"] == "HTTP 402"
+        assert outcome["error_code"] == "quota_stop"
+        assert outcome["requests_made"] == 4
+        assert outcome["symbols"] == 2
+        assert sum(1 for k in outcome if k.startswith("m")) <= 24
+        assert len([k for k in outcome if k != "log"]) <= 32
+    events = _events(events_b)
+    up_events = [e for e in events if e["event"] == "compose_up"]
+    assert len(up_events) == 4
+    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert len([e for e in events if e["event"] == "docker_start"]) == 2

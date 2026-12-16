@@ -4572,6 +4572,14 @@ def is_int(val: object, min_val: int = 0) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= min_val
 
 
+PRIORITY_KEYS = (
+    "connector_id", "dataset", "managed_dir", "status", "reason", "detail", "error", "error_code",
+    "exit_code", "session_date", "taipei_date", "checked_at", "symbols", "enqueued", "ran",
+    "intraday_status", "requests_made", "missing_scripts",
+)
+PRIORITY_SET = frozenset(PRIORITY_KEYS)
+
+
 def sanitize_obj(obj: object, depth: int = 0) -> object:
     if depth >= 4:
         return clip(repr(obj), 240)
@@ -4581,16 +4589,35 @@ def sanitize_obj(obj: object, depth: int = 0) -> object:
         return [sanitize_obj(item, depth + 1) for item in obj[:32]]
     if isinstance(obj, dict):
         out = {}
-        for idx, (k, v) in enumerate(obj.items()):
-            if idx >= 32:
+        if depth == 0:
+            for k in PRIORITY_KEYS:
+                if k in obj:
+                    v = obj[k]
+                    if k in ("connector_id", "dataset", "status"):
+                        out[k] = v
+                    elif k == "reason" and isinstance(v, str):
+                        out[k] = clip(v, 240)
+                    elif k == "error_code" and isinstance(v, str):
+                        out[k] = clip(v, 120)
+                    else:
+                        out[k] = sanitize_obj(v, 1)
+            for k, v in obj.items():
+                if len(out) >= 32:
+                    break
+                if k in PRIORITY_SET:
+                    continue
+                sk = clip(str(k), 120)
+                if sk in PRIORITY_SET or sk in out:
+                    continue
+                out[sk] = sanitize_obj(v, 1)
+            return out
+        for k, v in obj.items():
+            if len(out) >= 32:
                 break
             sk = clip(str(k), 120)
-            if depth == 0 and sk == "reason" and isinstance(v, str):
-                out[sk] = clip(v, 240)
-            elif depth == 0 and sk == "error_code" and isinstance(v, str):
-                out[sk] = clip(v, 120)
-            else:
-                out[sk] = sanitize_obj(v, depth + 1)
+            if sk in out:
+                continue
+            out[sk] = sanitize_obj(v, depth + 1)
         return out
     return obj
 
@@ -4714,9 +4741,9 @@ if proc.returncode != 0:
               "detail": clip(f"KBar preflight execution failed (rc={proc.returncode}): {diag}", 512)})
     reason = f"kbar_1m_run_failed_rc_{proc.returncode}"
     extra = {}
-    if not out_dec_err and "\x00" not in raw and raw.strip():
-        lines = raw.strip().splitlines()
-        for cand in ((raw.strip(), lines[-1]) if len(lines) > 1 else (raw.strip(),)):
+    if not out_dec_err and "\x00" not in raw and raw.strip(" \t\r\n"):
+        lines = [ln for ln in raw.replace("\r\n", "\n").split("\n") if ln.strip(" \t\r\n")]
+        for cand in ((raw, lines[-1]) if len(lines) > 1 else (raw,)):
             try:
                 maybe = loads_strict(cand)
             except ValueError:
@@ -4741,11 +4768,11 @@ if out_dec_err:
     why = out_dec_err
 elif "\x00" in raw:
     why = "stdout contains NUL byte"
-elif not raw.strip():
+elif not raw.strip(" \t\r\n"):
     why = "empty stdout"
 else:
     try:
-        parsed = loads_strict(raw.strip())
+        parsed = loads_strict(raw)
     except ValueError as exc:
         why = f"invalid JSON ({exc})"
 if not why and not isinstance(parsed, dict):
@@ -4824,8 +4851,10 @@ if not why:
     else:
         if len(encoded) > 16384:
             if parsed.get("status") == ("error" if is_preflight else "failed"):
-                keep = ("connector_id", "dataset", "managed_dir", "status", "error_code", "reason", "detail", "exit_code", "requests_made", "symbols", "intraday_status")
-                parsed = {k: parsed[k] for k in keep if k in parsed}
+                parsed = {
+                    k: (parsed[k] if isinstance(parsed[k], (str, int, float, bool, type(None))) else clip(repr(parsed[k]), 240))
+                    for k in PRIORITY_KEYS if k in parsed
+                }
             else:
                 why = "preflight output exceeds size limit" if is_preflight else "receipt exceeds size limit"
 if why:
