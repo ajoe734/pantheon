@@ -54,12 +54,26 @@ def source_record(source_id="src-1", tenant=TENANT):
                         content_ref="ref", metadata={"tenant_id": tenant}).to_dict()
 
 
+def approval(entry):
+    """The decided decision Registry stores on an entry it advanced to approved."""
+    decision_id = entry["approval_decision_id"]
+    return dict(approved_at="2026-01-01T00:00:00Z", approval_evidence=dict(
+        decision_id=decision_id, tenant_id=entry["owner_tenant"], target_type="registry_entry",
+        target_id=entry["registry_id"], target_version=entry["version"], candidate_digest=entry["checksum"],
+        decision_state="decided", decision="approved", actor_id="automated-replication-gate",
+        actor_role="automated_gate", risk_level="low", decided_at="2026-01-01T00:00:00Z",
+        recorded_at="2026-01-01T00:00:00Z", expires_at="2026-01-02T00:00:00Z", conditions=[],
+        controller_record_ref="governance-controller://" + decision_id, authority_status="authoritative",
+        version=3, event_id="evt-" + decision_id))
+
+
 def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
           stage="active", member_weight=1.0, weight=1.0):
     """The six readbacks of one strategy, admitted, published and bound to the persona paper pool."""
     admitted = dict(demand_ref=demand, template_id=template_id, family_id="family")
     entry = registry(artifact, backtest, persona_id=PERSONA, **admitted)
-    entry["metadata"].update(admitted, execution_context="paper")
+    entry["metadata"].update(admitted, execution_context="paper", capital_scale_pct=0.0)
+    entry.update(approval(entry))
     ref = entry["registry_id"]
     # The envelope fields the registry owner derives for a StrategyArtifact registration.
     entry.update(artifact_type="execution_bundle", strategy_id=artifact["strategy_id"],
@@ -76,7 +90,11 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     sharpe = summary["out_of_sample_sharpe_ratio"]
     details.update(out_of_sample_round_trips=30, in_sample_sharpe_ratio=sharpe, buy_and_hold_sharpe_ratio=0.1,
                    tw_0050_sharpe_ratio=0.1, walk_forward_fold_sharpes=[0.5, 0.6, 0.7],
-                   walk_forward_fold_returns=[0.01, 0.02, 0.03], checks=dict.fromkeys(GATE_CHECKS, True),
+                   walk_forward_fold_returns=[0.01, 0.02, 0.03], max_fold_profit_share=0.03 / sum([0.01, 0.02, 0.03]),
+                   transaction_costs=dict(commission_rate=0.001425, equity_transaction_tax_rate=0.003,
+                                          etf_transaction_tax_rate=0.001, applied_on_every_fill=True,
+                                          citations=dict(broker_commission="statute")),
+                   checks=dict.fromkeys(GATE_CHECKS, True),
                    history_check=dict(sufficient=True, calendar_days=900, trading_days=600))
     policy = dict(family_id="family", trial_count=1, mandate_max_drawdown=0.25)
     details.update(policy, fill_convention=entry["evaluation_summary"]["fill_convention"])
@@ -86,43 +104,61 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     gate = GateConfig()
     proof["replication_results"] += [dict(criterion_id=c.criterion_id, passed=True) for c in gate.get_all_criteria()
                                      if c.criterion_id != "real_backtest_validation"]
-    member = dict(artifact_ref=ref, checksum=entry["checksum"], joined_at="2026-01-01T00:00:00Z",
-                  stage=stage, baseline_ref="baseline", demand_ref=demand, risk_weight=member_weight)
     proof["metadata"] = dict(backtest_summary=deepcopy(details))
+    return publication_of(entry, artifact, origin, stage=stage, member_weight=member_weight, weight=weight)
+
+
+def with_approval(entry):
+    return entry | approval(entry)
+
+
+def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0, weight=1.0):
+    """The pool, envelope and running binding of an admitted member entry, in its tenant and persona."""
+    ref, tenant, persona = entry["registry_id"], entry["owner_tenant"], entry["metadata"]["persona_id"]
+    ids = deterministic_provisioning_ids(ProvisioningRecord(
+        tenant_id=tenant, idempotency_key="pool-publish", request_hash="", normalized_name="",
+        persona_id=persona, request_payload={}))
+    envelope_id = f"artifact-persona-pool-{ids.token}-v1"
+    member = dict(artifact_ref=ref, checksum=entry["checksum"], joined_at="2026-01-01T00:00:00Z",
+                  stage=stage, baseline_ref=entry["approval_decision_id"],
+                  demand_ref=entry["metadata"]["demand_ref"], risk_weight=member_weight)
     pool, published = pool_and_publication(member, 1)
+    pool.update(tenant_id=tenant, persona_id=persona)
+    pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
+    published["pool_digest"] = canonical_digest(pool)
     published["members"][0].update(version=entry["version"], risk_weight=weight)
     # The publisher's own plan and approval for this pool version, not the bootstrap ones.
-    plan_id, approval_id = (f"{kind}-persona-pool-{IDS.token}-v1" for kind in ("plan", "apv"))
+    plan_id, approval_id = (f"{kind}-persona-pool-{ids.token}-v1" for kind in ("plan", "apv"))
     published.update(deployment_plan_id=plan_id, approval_decision_id=approval_id,
-                     envelope_artifact_id=ENVELOPE_ID, previous=dict(artifact_id="env-0", version="1.0.0"))
+                     envelope_artifact_id=envelope_id, previous=dict(artifact_id="env-0", version="1.0.0"))
     envelope = build_portfolio_envelope(
-        artifact_id=ENVELOPE_ID, strategy_id=IDS.strategy_id, version="1.1.0", parent_envelope_id="env-0",
+        artifact_id=envelope_id, strategy_id=ids.strategy_id, version="1.1.0", parent_envelope_id="env-0",
         pool_snapshot=dict(pool_version=1, pool_digest=published["pool_digest"]),
         members=[dict(member_id=ref, artifact=deepcopy(artifact), risk_weight=weight, virtual_only=False)])
     binding = RuntimeBinding(
-        binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id=ENVELOPE_ID, artifact_version="1.1.0",
-        capital_pool_id=IDS.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
-        plan_id=plan_id, persona_capital_binding_id=IDS.persona_capital_binding_id,
-        metadata={"tenant_id": TENANT, "persona_id": PERSONA, "strategy_id": IDS.strategy_id}).to_dict()
+        binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id=envelope_id, artifact_version="1.1.0",
+        capital_pool_id=ids.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
+        plan_id=plan_id, persona_capital_binding_id=ids.persona_capital_binding_id,
+        metadata={"tenant_id": tenant, "persona_id": persona, "strategy_id": ids.strategy_id}).to_dict()
     return deepcopy({
         "member.json": {"entry": entry},
         "origin.json": origin,
         "pool.json": pool,
         "history.json": {"data": dict(
-            tenant_id=TENANT, persona_id=PERSONA, published={"1": published},
-            current_envelope=dict(pool_version=1, artifact_id=ENVELOPE_ID, version="1.1.0", plan_id=plan_id))},
-        "envelope.json": {"entry": dict(
-            registry_id=ENVELOPE_ID, owner_tenant=TENANT, artifact_state="approved", version="1.1.0",
-            strategy_id=IDS.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
+            tenant_id=tenant, persona_id=persona, published={"1": published},
+            current_envelope=dict(pool_version=1, artifact_id=envelope_id, version="1.1.0", plan_id=plan_id))},
+        "envelope.json": {"entry": with_approval(dict(
+            registry_id=envelope_id, owner_tenant=tenant, artifact_state="approved", version="1.1.0",
+            strategy_id=ids.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
             checksum=strategy_artifact_checksum(envelope),
             evaluation_summary=dict(admission="persona_pool_envelope", risk_level="low", execution_context="paper",
                                     capital_scale_pct=0.0, pool_version=1),
             metadata=dict(
-                strategy_artifact=envelope, tenant_id=TENANT, persona_id=PERSONA, execution_context="paper",
-                capital_scale_pct=0.0, capital_pool_id=IDS.capital_pool_id,
-                persona_capital_binding_id=IDS.persona_capital_binding_id, pool_version=1,
+                strategy_artifact=envelope, tenant_id=tenant, persona_id=persona, execution_context="paper",
+                capital_scale_pct=0.0, capital_pool_id=ids.capital_pool_id,
+                persona_capital_binding_id=ids.persona_capital_binding_id, pool_version=1,
                 pool_digest=published["pool_digest"], previous_envelope_id="env-0",
-                previous_envelope_version="1.0.0", rollback_target_registry_id="env-0"))},
+                previous_envelope_version="1.0.0", rollback_target_registry_id="env-0")))},
         "bindings.json": {"data": [binding],
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     })
@@ -369,6 +405,7 @@ def publisher_files(world):
     member["owner_tenant"] = meta["tenant_id"] = publish_route.TENANT
     meta["persona_id"] = member["evaluation_summary"]["persona_id"] = publish_route.PERSONA
     ref = member["registry_id"]
+    member.update(approval(member))
     world.entries[ref] = member
     world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{ref}")] = {
         "entry": deepcopy(member), "deployment_stage": "none"}
@@ -580,6 +617,79 @@ def test_envelope_must_be_registered_for_this_paper_publication(tmp_path, key, v
     assert run(tmp_path, files)["segments"]["pool_publication"]["reason"] == "mismatch_" + key
 
 
+def member_entry(files):
+    return files["member.json"]["entry"]
+
+
+def envelope_entry(files):
+    return files["envelope.json"]["entry"]
+
+
+def decision(entry_of, **change):
+    return lambda files: entry_of(files)["approval_evidence"].update(change)
+
+
+def recorded(change):
+    """Edit the judged details, then re-summarise and re-digest so only the edit is contradictory."""
+    def apply(files):
+        proof = member_entry(files)["replication_proof"]
+        details = next(r for r in proof["replication_results"]
+                       if r["criterion_id"] == "real_backtest_validation")["details"]
+        change(details)
+        proof["metadata"]["backtest_summary"] = deepcopy(details)
+        proof["owner_verified_binding"]["gate_verdict"]["verdict_digest"] = real_backtest_verdict_digest(details)
+    return apply
+
+
+def binding(**change):
+    return lambda files: files["bindings.json"]["data"][0].update(change)
+
+
+def borrowed_approval(files):
+    envelope_entry(files)["approval_evidence"] = deepcopy(member_entry(files)["approval_evidence"])
+
+
+FOLDS = "gate_threshold_not_met:walk_forward_consistent_across_folds"
+CONTRADICTIONS = [
+    *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
+      for key in ("decision_id", "tenant_id", "target_id", "target_version", "candidate_digest")],
+    *[("pool_publication", "mismatch_" + key, decision(envelope_entry, **{key: "other"}))
+      for key in ("decision_id", "tenant_id", "target_id", "target_version", "candidate_digest")],
+    ("oos_admission", "approval_not_valid", decision(member_entry, decision="rejected")),
+    ("pool_publication", "approval_not_valid", decision(envelope_entry, decision="rejected")),
+    ("oos_admission", "approval_not_valid", decision(member_entry, expires_at="2000-01-01T00:00:00Z")),
+    ("pool_publication", "mismatch_decision_id", borrowed_approval),
+    ("member", "mismatch_capital_scale_pct",
+     lambda f: member_entry(f)["metadata"].update(capital_scale_pct=10)),
+    ("oos_admission", "transaction_costs_not_applied",
+     recorded(lambda d: d["transaction_costs"].update(applied_on_every_fill=False))),
+    ("oos_admission", "transaction_costs_not_applied",
+     recorded(lambda d: d["transaction_costs"].update(commission_rate=0.0))),
+    ("oos_admission", "fold_count_mismatch",
+     recorded(lambda d: d.update(walk_forward_fold_returns=d["walk_forward_fold_returns"][:2]))),
+    ("oos_admission", "mismatch_max_fold_profit_share",
+     recorded(lambda d: d.update(max_fold_profit_share=0.1))),
+    ("oos_admission", FOLDS, recorded(lambda d: d.update(walk_forward_fold_returns=[1, 1e-20, 0]))),
+    ("oos_admission", FOLDS, recorded(lambda d: d.update(
+        walk_forward_fold_returns=[1, 1e-20, 0], max_fold_profit_share=1.0))),
+    ("paper_runtime", "invalid_time", binding(effective_at="2999-01-01T00:00:00Z")),
+    ("paper_runtime", "invalid_time", binding(effective_at="2026-01-01T00:00:00")),
+    ("paper_runtime", "unreadable:ValueError", binding(effective_at="soon")),
+    ("paper_runtime", "binding_retired", binding(retired_at="2026-01-02T00:00:00Z")),
+    ("paper_runtime", "binding_retired", binding(retired_at="soon")),
+]
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+@pytest.mark.parametrize("segment,reason,change", CONTRADICTIONS)
+def test_contradictory_approval_cost_fold_or_runtime_record_is_rejected(tmp_path, build, segment, reason, change):
+    files = build()
+    change(files)
+    report = run(tmp_path, files)
+    found = report["member"] if segment == "member" else report["segments"][segment]
+    assert not report["passed"] and found["reason"] == reason
+
+
 def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
     """The real gate, registrar and Registry service; the member file is the GET response as returned."""
     environments = []
@@ -604,6 +714,21 @@ def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
     report = probe.evaluate(root, registration.TENANT, "persona-alpha")
     assert statuses(report) == dict(factor_rule="passed", origin="passed", oos_admission="passed",
                                     pool_publication="missing", paper_runtime="missing"), report
+    member = response.json()["entry"]
+    files = publication_of(member, member["metadata"]["strategy_artifact"], template)
+
+    def evaluate_copy(name, change):
+        edited = deepcopy(files)
+        change(edited)
+        return probe.evaluate(export(tmp_path / name, edited), registration.TENANT, "persona-alpha")
+
+    report = evaluate_copy("complete", lambda f: None)
+    assert report["passed"], report
+    for index, (segment, reason, change) in enumerate(CONTRADICTIONS):
+        report = evaluate_copy(f"contradiction-{index}", change)
+        assert not report["passed"], (index, report)
+        found = report["member"] if segment == "member" else report["segments"][segment]
+        assert found["reason"] == reason, (index, report)
     changed = response.json()
     changed["entry"]["lineage"]["parent_registry_ids"] = ["other"]
     report = probe.evaluate(export(tmp_path / "other", {"member.json": changed}),

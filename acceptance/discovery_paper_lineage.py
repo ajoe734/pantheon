@@ -24,18 +24,23 @@ import argparse
 import json
 from pathlib import Path
 
-from acceptance.discovery_evolution import Pending, baseline, identifier, match, number, publication, read, require
+from acceptance.discovery_evolution import (
+    Pending, baseline, identifier, instant, match, number, publication, read, require)
 from acceptance.persona_pool_refill_day import RUNNING_STATUS, _rows, _surface_problem
 from services.control_plane.bff.persona_provisioning_coordinator import (
     TERMINAL_RUNTIME_BINDING_STATUSES, deterministic_provisioning_ids)
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
 from services.control_plane.persona.pool_policy import trial_publication
+from services.governance.approval_authority import ApprovalEvidence, ApprovalInvalid
+from services.governance.paper_approval_scope import DEV_PAPER_ENVIRONMENT, ApprovalUsageContext
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.models import BUILTIN_TENANT, ArtifactType, Lineage, StorageBackend
 from services.registry.portfolio_envelope import is_portfolio
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
 from services.research.replication.gate_config import GateConfig
+from services.research.vectorbt.adapter.vectorbt_adapter import (
+    TAIWAN_BROKER_COMMISSION_RATE, TAIWAN_EQUITY_TRANSACTION_TAX_RATE, TAIWAN_ETF_TRANSACTION_TAX_RATE)
 from services.runtime_manager.runtime_binding import RuntimeBinding, validate_binding
 from services.source_ingestion.connectors.base import SourceRecord
 
@@ -54,6 +59,21 @@ def resolved(node, params):
     return {key: resolved(value, params) for key, value in node.items()}
 
 
+def approved(entry):
+    """The Governance decision Registry recorded on this entry, judged as of the approval it admitted."""
+    recorded = entry["approval_evidence"]
+    match(recorded, decision_id=identifier(entry["approval_decision_id"]), tenant_id=entry["owner_tenant"],
+          target_type="registry_entry", target_id=entry["registry_id"], target_version=entry["version"],
+          candidate_digest=entry["checksum"])
+    try:
+        # A scoped approval admits only dev paper at zero capital; an unscoped one ignores the context.
+        ApprovalEvidence.model_validate(recorded).require_valid(
+            now=instant(entry["approved_at"]),
+            usage_context=ApprovalUsageContext(DEV_PAPER_ENVIRONMENT, "paper", 0.0))
+    except ApprovalInvalid:
+        raise Pending("approval_not_valid")
+
+
 class Member:
     def __init__(self, root, tenant, persona):
         self.root, self.tenant, self.persona = root, tenant, persona
@@ -61,7 +81,7 @@ class Member:
         self.ref = identifier(self.entry["registry_id"])
         self.meta = self.entry["metadata"]
         match(self.entry, owner_tenant=tenant)
-        match(self.meta, tenant_id=tenant, persona_id=persona, execution_context="paper")
+        match(self.meta, tenant_id=tenant, persona_id=persona, execution_context="paper", capital_scale_pct=0.0)
         self.artifact = self.meta["strategy_artifact"]
         self.checksum = strategy_artifact_checksum(self.artifact)
         match(self.entry, checksum=self.checksum)
@@ -117,6 +137,7 @@ class Member:
 
     def oos_admission(self):
         proof = baseline(self.entry, self.tenant, self.persona, self.ref, self.checksum)
+        approved(self.entry)
         # The registry gate derives these from one evaluation; the shared resolver does not recheck them.
         recorded = self.entry["replication_proof"]
         # A template run's gate names the artifact and the demand. Card registration (the artifact
@@ -160,10 +181,18 @@ class Member:
     def gate_checks(self, details):
         """The gate's checks, recomputed from the figures it recorded (PromotionGate, ReplicationGate).
 
-        The full backtest evaluation is not an owner readback, so its protocol, cost and
-        benchmark prerequisites rest on the registry's verification at registration.
+        The full backtest evaluation is not an owner readback, so its protocol and benchmark
+        prerequisites rest on the registry's verification at registration.
         """
         config = GateConfig()
+        costs = details["transaction_costs"]
+        require(all(abs(number(costs[key]) - rate) <= 1e-9 for key, rate in (
+                    ("commission_rate", TAIWAN_BROKER_COMMISSION_RATE),
+                    ("equity_transaction_tax_rate", TAIWAN_EQUITY_TRANSACTION_TAX_RATE),
+                    ("etf_transaction_tax_rate", TAIWAN_ETF_TRANSACTION_TAX_RATE)))
+                and costs["applied_on_every_fill"] is True
+                and isinstance(costs["citations"], dict) and bool(costs["citations"]),
+                "transaction_costs_not_applied")
         history = details["history_check"]
         require(history["sufficient"] is True
                 and number(history["calendar_days"]) >= config.min_history_calendar_days
@@ -178,6 +207,7 @@ class Member:
         folds = [number(v) for v in details["walk_forward_fold_sharpes"]]
         returns = [number(v) for v in details["walk_forward_fold_returns"]]
         positive = [v for v in returns if v > 0]
+        share = max(positive) / sum(positive) if positive else 1.0
         expected = dict(
             sharpe_values_finite=True,
             oos_sharpe_positive_after_costs=sharpe > 0,
@@ -188,11 +218,14 @@ class Member:
             oos_minimum_round_trips_met=number(details["out_of_sample_round_trips"]) >= config.min_oos_round_trips,
             walk_forward_consistent_across_folds=(
                 len(folds) >= config.walk_forward_folds and all(v > 0 for v in folds)
-                # At least two profitable folds, so no single fold holds all the profit.
-                and len(positive) >= 2))
+                # At least two profitable folds, and no single fold holds all the profit.
+                and len(positive) >= 2 and share < 1.0))
         failed = [name for name, ok in expected.items() if not ok]
         require(not failed, "gate_threshold_not_met:" + ",".join(failed))
         require(details["checks"] == expected, "gate_checks_incomplete")
+        # The gate takes both lists from the same folds.
+        require(len(returns) == len(folds), "fold_count_mismatch")
+        match(details, max_fold_profit_share=share)
 
     def published(self):
         pool = read(self.root, "pool.json")
@@ -227,6 +260,7 @@ class Member:
               version=published["envelope_version"], artifact_state="approved",
               strategy_id=self.ids.strategy_id, artifact_type="execution_bundle",
               approval_decision_id=published["approval_decision_id"])
+        approved(envelope_entry)
         # What the coordinator registers for a pool envelope: paper only, this pool version.
         match(envelope_entry["evaluation_summary"], admission="persona_pool_envelope", execution_context="paper",
               capital_scale_pct=0.0, pool_version=pool["pool_version"])
@@ -272,6 +306,9 @@ class Member:
               artifact_version=published["envelope_version"], deployment_mode="paper",
               persona_capital_binding_id=ids.persona_capital_binding_id,
               plan_id=published["deployment_plan_id"])
+        # Running now: already in effect, and never retired.
+        instant(binding["effective_at"])
+        require(binding.get("retired_at") is None, "binding_retired")
         match(binding["metadata"], strategy_id=ids.strategy_id)
         require(binding.get("execution_mode") in (None, "paper"), "not_paper_execution")
         for stated in (binding, binding.get("metadata") or {}):
