@@ -1,0 +1,15 @@
+{
+  "task_id": "DEV-FIX-2201222C510FFC2C",
+  "origin_task": "ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216",
+  "base": "d6f09a3bcf64d7f384f67268f69e7c788af4f86b",
+  "change": {
+    "scripts/ai_status.py": "resume_dispatch_dependency stamps resumed_generation/resumed_by on the blocker it resolves, in the same native transaction",
+    "worker_workspace.py": "_same_owner_reopen_wip_may_resume accepts a verified native dependency-resume (resolved task_dependency blocker, generation-1 match, owner match, dependency in depends_on, lease held by the same writer) when no review_requeue_intent exists; refusal kept otherwise"
+  },
+  "verification": {
+    "rewrite.test_worker_workspace": "91 OK (2 new)",
+    "test_supervisor": "499 run; 3 failures identical on unmodified base (environmental)",
+    "test_dispatch_wait": "assertion added; pytest not installed in worker env, not run"
+  },
+  "not_done": "external review, CI, post-merge native load and origin-card lease follow-up"
+}

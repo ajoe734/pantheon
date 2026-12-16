@@ -1084,6 +1084,39 @@ def _task_artifact_covers(artifacts: list[str], path: str) -> bool:
     return False
 
 
+def _native_engineering_resume_proved(
+    status: Mapping[str, Any], task: Mapping[str, Any], generation: int
+) -> bool:
+    """Verify the native dispatch-dependency resume transaction for this task.
+
+    `resume_dispatch_dependency` resolves exactly the blocker the owner opened
+    with ``task_dependency`` and stamps ``resumed_generation`` in the same
+    commit that bumps the task generation. All of it must still agree with the
+    live task row; nothing is inferred from status, names or ``next`` text.
+    """
+    if task.get("waiting_for") or generation < 2:
+        return False
+    matches = [
+        b for b in status.get("blockers", []) or []
+        if isinstance(b, Mapping) and b.get("task_id") == task.get("id")
+        and b.get("resumed_generation") == generation
+    ]
+    if len(matches) != 1:
+        return False
+    blocker = matches[0]
+    deps = task.get("depends_on")
+    return bool(
+        blocker.get("status") == "resolved"
+        and blocker.get("resolved_at")
+        and blocker.get("resumed_by") == "Orchestrator"
+        and blocker.get("blocker_kind") == "task_dependency"
+        and isinstance(deps, list) and blocker.get("dependency_id") in deps
+        and type(blocker.get("task_generation")) is int
+        and blocker["task_generation"] == generation - 1
+        and blocker.get("owner") == task.get("owner")
+    )
+
+
 def _same_owner_reopen_wip_may_resume(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -1126,20 +1159,28 @@ def _same_owner_reopen_wip_may_resume(
     ):
         return False
     record = supervisor.task_review_requeue_record(task)
-    if record is None:
-        return False
     generation = task_generation(task)
     try:
         if int(request.metadata.get("task_generation") or -1) != generation:
             return False
     except (TypeError, ValueError):
         return False
-    embedded = (request.metadata.get("task") or {}).get(
-        supervisor.REVIEW_REQUEUE_INTENT_KEY
-    )
-    if isinstance(embedded, Mapping) and str(embedded.get("intent_id") or "") != str(
-        record.get("intent_id") or ""
-    ):
+    resume_basis = False
+    if record is not None:
+        embedded = (request.metadata.get("task") or {}).get(
+            supervisor.REVIEW_REQUEUE_INTENT_KEY
+        )
+        if isinstance(embedded, Mapping) and str(
+            embedded.get("intent_id") or ""
+        ) != str(record.get("intent_id") or ""):
+            return False
+    elif task.get(supervisor.REVIEW_REQUEUE_INTENT_KEY) is None:
+        # No review requeue: only the native engineering-resume transaction
+        # may vouch for continuation, never in_progress/name/next text.
+        if not _native_engineering_resume_proved(status, task, generation):
+            return False
+        resume_basis = True
+    else:
         return False
     actor = supervisor.canonical_agent_name(config, str(target_agent or ""))
     owner = supervisor.canonical_agent_name(config, str(task.get("owner") or ""))
@@ -1163,6 +1204,12 @@ def _same_owner_reopen_wip_may_resume(
         prior = str(lease.get("last_target_agent") or "")
         if prior and supervisor.canonical_agent_name(config, prior) != actor:
             return False
+        if resume_basis and not prior:
+            return False
+    elif resume_basis:
+        # Without a requeue record the lease is the only worktree-ownership
+        # evidence: the original writer must already hold this very path.
+        return False
     if any(
         _paths_overlap(worktree_path, active)
         for active in active_worker_workspace_roots(config, state)
