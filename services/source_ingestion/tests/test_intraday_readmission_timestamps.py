@@ -36,11 +36,11 @@ def _snapshot(store):
     return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in store.root.rglob("*") if p.is_file()}
 
 
-def _assert_rejected(quarantined, rows):
+def _assert_rejected(quarantined, rows, decision=DECISION):
     store, official = quarantined
     before = _snapshot(store)
     result = readmit_after_refetch(
-        store, official, SYMBOL, DAY, rows, CFG, clock=lambda: DECISION,
+        store, official, SYMBOL, DAY, rows, CFG, clock=lambda: decision,
         raw_envelope={"fetched_at": FRESH, "raw_rows": [{"a": 1}], "response_content_hash": "retry"},
     )
     assert (result.outcome, result.reason) == ("fail", "refetch_not_after_quarantine")
@@ -60,6 +60,7 @@ def test_one_fresh_row_cannot_readmit_270_old_rows(quarantined, reverse):
 @pytest.mark.parametrize("stamp", [
     None, "", "bad", DAY, f"{DAY}T17:30:00", FETCHED, f"{DAY}T17:00:00+08:00",
     f"{DAY}T10:00:00.000001Z", "0001-01-01T00:00:00+08:00",
+    f"{DAY}T10:30:00+00:60", f"{DAY}T10:00:00.0000001Z",
 ])
 def test_one_unproven_row_rejects_batch(quarantined, stamp):
     rows = _bars(fetched=FRESH)
@@ -68,6 +69,14 @@ def test_one_unproven_row_rejects_batch(quarantined, stamp):
     else:
         rows[135]["fetched_at"] = stamp
     _assert_rejected(quarantined, rows)
+
+
+def test_empty_refetch_cannot_use_envelope_time(quarantined):
+    _assert_rejected(quarantined, [])
+
+
+def test_decision_needs_a_timezone(quarantined):
+    _assert_rejected(quarantined, _bars(fetched=FRESH), DECISION.replace(tzinfo=None))
 
 
 @pytest.mark.parametrize("stamp", [None, "bad", DAY, f"{DAY}T17:00:00"])
@@ -85,6 +94,7 @@ def test_unverifiable_quarantine_keeps_day_closed(quarantined, stamp):
 
 @pytest.mark.parametrize("latest,expected", [
     (FRESH, FRESH),
+    (f"{DAY}T09:30:00.000001Z", f"{DAY}T09:30:00.000001Z"),
     (f"{DAY}T18:00:00+08:00", f"{DAY}T10:00:00Z"),
 ])
 def test_valid_refetch_keeps_latest_fetch_and_real_availability(quarantined, latest, expected):
