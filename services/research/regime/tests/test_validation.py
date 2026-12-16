@@ -195,3 +195,24 @@ def test_invalid_cadence_is_an_error_report():
     inputs.cadence_sessions = 0
     report = V.walk_forward_validate(inputs, V.make_fit_fn("volatility", "short", CONFIG), CONFIG)
     assert report.status == "error" and not report.passed and report.reason.startswith("cadence_invalid:")
+
+
+def test_fit_and_validate_passes_cadence_to_fit_volatility_and_folds():
+    config = F.RegimeConfig()
+    obs, _, _ = synthetic_observations(3641, seed=0, with_breadth=False, with_chip=False, with_macro=False)
+    med_inputs = F.build_volatility_inputs(obs, decision_time=HOSTED_DECISION_TIME, horizon="medium", config=config)
+    assert med_inputs.cadence_sessions == 5 and len(med_inputs.frame) == 728
+
+    fold_fit = V.make_fit_fn("volatility", "medium", config, cadence_sessions=med_inputs.cadence_sessions)
+    fold_model = fold_fit(med_inputs.frame.iloc[:490], med_inputs.returns.reindex(med_inputs.frame.index[:490]))
+    assert fold_model.train_sessions == 2450
+
+    med_model, med_report = V.fit_and_validate(med_inputs, config)
+    assert med_model is not None
+    assert med_report.passed and med_report.gates["history"] == {"value": 3640.0, "threshold": 2450.0, "passed": True}
+    assert med_model.train_sessions == 3640
+
+    short_inputs = F.build_volatility_inputs(obs, decision_time=HOSTED_DECISION_TIME, horizon="short", config=config)
+    assert short_inputs.cadence_sessions == 1 and len(short_inputs.frame) == 3640
+    short_model, _ = V.fit_and_validate(short_inputs, config)
+    assert short_model is not None and short_model.train_sessions == 3640
