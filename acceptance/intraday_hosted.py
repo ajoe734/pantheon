@@ -784,16 +784,18 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 provider_published_at=r_hdr.get("provider_published_at"))
             need(_triggers_shardless_quarantine(r_norm), "readmit_quarantine_binding_mismatch")
             shardless_norms[rel] = r_norm
-        if reason in ("conflicting_duplicate_minute_bars", "unsupported_session_shape", "conflicting_duplicate_in_batch") and q_at < write_at:
-            need(
-                any(
-                    verified_incoming_raws[rel][2] <= q_at
-                    and (len(q_in_refs) == 1 or rel != qrec.get("incoming_raw_path"))
-                    and _triggers_shardless_quarantine(r_norm, reason)
-                    for rel, r_norm in shardless_norms.items()
-                ),
-                "readmit_quarantine_binding_mismatch",
-            )
+        if reason in ("conflicting_duplicate_minute_bars", "unsupported_session_shape", "conflicting_duplicate_in_batch"):
+            in_path = qrec.get("incoming_raw_path")
+            if isinstance(in_path, str) and in_path in verified_incoming_raws and verified_incoming_raws[in_path][2] > q_at:
+                need(
+                    any(
+                        rel != in_path
+                        and verified_incoming_raws[rel][2] <= q_at
+                        and _triggers_shardless_quarantine(r_norm, reason)
+                        for rel, r_norm in shardless_norms.items()
+                    ),
+                    "readmit_quarantine_binding_mismatch",
+                )
     detail = qrec.get("detail")
     need(isinstance(detail, dict), "readmit_quarantine_binding_mismatch")
     incoming_rows = qrec.get("incoming_rows")
