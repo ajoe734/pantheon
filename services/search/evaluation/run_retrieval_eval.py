@@ -19,7 +19,8 @@ complete only when all five modes ranked every batch query; otherwise it lists
 what is missing. A query is replayed only with the signed access context receipt
 persisted in retrieval_query_log.replay_context or explicitly supplied via
 --replay-contexts. Exit code 0 = complete comparison, 2 = unavailable or
-comparison_incomplete.
+comparison_incomplete. With --inventory-only, exit 0 means the bounded read
+finished (even for zero queries), 2 means a partial or unavailable inventory.
 Scoring is evidence only, never authority to switch a model.
 """
 from __future__ import annotations
@@ -117,11 +118,21 @@ def _shape(query: str) -> str:
     return re.sub(r"\d+", "#", re.sub(r"[A-Za-z]+", "a", query.strip().lower()))
 
 
+class _CohortRefusal(ValueError):
+    """Keep the formal diagnostic and a stable, aggregate-only inventory reason."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 def refuse_templated(queries: list[str]) -> None:
     shapes = {_shape(q) for q in queries}
     texts = set(queries)
     if len(texts) < len(queries) * MAX_TEMPLATE_SHARE or len(shapes) < len(queries) * 0.2:
-        raise ValueError("Recorded queries look templated or synthetic (too few distinct queries/shapes)")
+        raise _CohortRefusal(
+            "templated_queries", "Recorded queries look templated or synthetic (too few distinct queries/shapes)"
+        )
 
 
 def _clamp_bound(value: int, *, default: int, ceiling: int) -> int:
@@ -1857,9 +1868,54 @@ def validate_qualified_cohort(
     texts = [identity[3] for identity in repeats.elements()]
     qualified_queries = len(repeats)
     if qualified_queries < MIN_QUERIES:
-        raise ValueError(f"Only {qualified_queries} real labelled queries recorded; need at least {MIN_QUERIES}")
+        raise _CohortRefusal(
+            "batch_below_threshold", f"Only {qualified_queries} real labelled queries recorded; need at least {MIN_QUERIES}"
+        )
     refuse_templated(texts)
     return labelled, qualified_queries
+
+
+def _cohort_inventory(
+    rows: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, set[str]],
+    budget: ReadBudget,
+    recovery: Mapping[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """Only project aggregate counts from the same groups and gate used by replay."""
+    batch, mismatched = query_batch(rows, labels)
+    reasons = []
+    if budget.queries_truncated:
+        reasons.append("cohort_truncated")
+    if budget.owner_reads_truncated or budget.owner_reads_skipped_budget:
+        reasons.append("owner_reads_truncated")
+    if budget.owner_reads_failed or any(
+        source["reason"] not in {"owner_read_budget_exceeded", "owner_store_truncated", "owner_pagination_truncated"}
+        for source in recovery["unavailable_sources"]
+    ):
+        reasons.append("owner_read_unavailable")
+    partial = bool(reasons)
+    try:
+        validate_qualified_cohort(rows, labels)
+    except _CohortRefusal as exc:
+        reasons.append(exc.reason)
+    if mismatched:
+        reasons.append("label_mismatch")
+
+    # Replay needs a receipt on every logged request of an identity. Count
+    # presence only, without reading a key or trusting any receipt field.
+    recorded = sum(
+        all(isinstance(r.get("replay_context"), Mapping) and r["replay_context"] for r in group)
+        for group in batch.values()
+    )
+    return {
+        "status": "inventory_partial" if partial else "inventory",
+        "queries_scanned": budget.queries_scanned,
+        "qualified_queries": len(batch),
+        "required_queries": MIN_QUERIES,
+        "recorded_context_queries": recorded,
+        "missing_context_queries": len(batch) - recorded,
+        "reasons": reasons,
+    }, 2 if partial else 0
 
 
 def score(
@@ -1952,7 +2008,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--evidence-store", type=Path, default=None,
                         help="evidence JSONL behind the index (unused when SEARCH_EVIDENCE_BACKEND=postgres)")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--inventory-only", action="store_true",
+                        help="count labelled queries and persisted context coverage without replay or scoring")
     args = parser.parse_args(argv)
+    report, code = _run(args)
+    raw = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if args.report:
+        try:
+            args.report.write_text(raw, encoding="utf-8")
+        except OSError:
+            if not args.inventory_only:
+                raise
+            print(json.dumps({"status": "unavailable", "reasons": ["report_write_failed"]}))
+            return 2
+    print(raw, end="")
+    return code
+
+
+def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     report: dict[str, Any] = {"task_id": "RETRIEVAL-BACKEND-ACTIVATION-R2-20261113", "accepted": False}
     try:
         if not args.dsn:
@@ -1985,6 +2058,8 @@ def main(argv: list[str] | None = None) -> int:
         # An excluded request is not coverage; an eligible unlabelled one still shows as a mismatch.
         personas = set(recovery["authorized_personas"])
         rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
+        if args.inventory_only:
+            return _cohort_inventory(rows, labels, budget, recovery)
         # Listed even when the replay or the scoring is refused.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
         report["replay"] = []
@@ -2009,16 +2084,15 @@ def main(argv: list[str] | None = None) -> int:
                           reason="Five-mode comparison is incomplete; see comparison.missing")
             code = 2
     except Exception as exc:  # unavailable is a recorded reason, never a silent pass
+        if args.inventory_only:
+            # Database/owner exceptions may contain DSNs, paths or request data.
+            return {"status": "unavailable", "reasons": ["inventory_unavailable"]}, 2
         report.update(status="unavailable", reason=str(exc))
         if "comparison" in report:  # coverage alone is not a comparison without scores
             report["comparison"]["status"] = "incomplete"
             report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": str(exc)})
         code = 2
-    raw = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-    if args.report:
-        args.report.write_text(raw, encoding="utf-8")
-    print(raw, end="")
-    return code
+    return report, code
 
 
 if __name__ == "__main__":
