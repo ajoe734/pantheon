@@ -564,7 +564,7 @@ def verify_official_ref(
         need(HEX64.fullmatch(digest) and digest.strip("0"), invalid_code)
         if official_available_at is not None:
             need(stamp_ts(official_available_at) == datetime.fromisoformat(f"{day}T14:30:00+08:00"), invalid_code)
-        return "daily_bars", line_sha, digest
+        return "daily_bars", line_sha, digest, None
 
     # run_files reader (intraday_reconcile.py:548-549): write-date partition paths remain valid.
     need(set(official.keys()) <= {"path", "line", "line_sha256", "source_id"}, invalid_code)
@@ -576,19 +576,19 @@ def verify_official_ref(
     )
     line_no = official.get("line")
     need(type(line_no) is int and line_no >= 1, invalid_code)
-    if "source_id" in official and official["source_id"] is not None:
-        sid = official["source_id"]
+    sid = official.get("source_id")
+    if sid is not None:
         need(isinstance(sid, str) and bool(sid.strip()) and sid == sid.strip(), invalid_code)
-    return "run_files", line_sha, None
+    return "run_files", line_sha, None, sid
 
 
-def check_official_source_ref(rec, day, symbol):
+def check_official_source_ref(rec, day, symbol, *, out_official_refs=None):
     """Verify the sidecar's official source ref (run_files or daily_bars) against official_row_hash and day."""
     label = f"reconciliation record {day}/{symbol}.json"
     refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
     official = refs.get("official") if isinstance(refs.get("official"), dict) else None
     stamp_ts = recovery_ts if rec.get("kind") == "readmitted" else ts
-    verify_official_ref(
+    reader, line_sha, _digest, sid = verify_official_ref(
         official,
         day,
         label,
@@ -596,13 +596,15 @@ def check_official_source_ref(rec, day, symbol):
         official_available_at=rec.get("official_available_at"),
         stamp_ts=stamp_ts,
     )
+    if out_official_refs is not None:
+        out_official_refs.append((reader, line_sha, sid))
     return refs
 
 
-def check_source_refs(rec, entry, day, symbol):
+def check_source_refs(rec, entry, day, symbol, *, out_official_refs=None):
     """The reconciliation record's own official and minute source refs, each hash tied to its original."""
     label = f"reconciliation record {day}/{symbol}.json"
-    refs = check_official_source_ref(rec, day, symbol)
+    refs = check_official_source_ref(rec, day, symbol, out_official_refs=out_official_refs)
     minute = refs.get("minute") if isinstance(refs.get("minute"), dict) else {}
     need("readmitted_rows_sha256" not in refs and "readmitted_rows_sha256" not in minute, "minute_source_hash_mismatch")
     need(set(minute.keys()) <= {"raw_response_hash", "shard_sha256", "content_hash", "row_count"},
@@ -775,7 +777,8 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
 
 def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=None, *,
                                q_stored_at=None, rec_official_sha=None, rec_official_vals=None,
-                               rec_official_available_at=None, rec_official_reader=None):
+                               rec_official_available_at=None, rec_official_reader=None,
+                               rec_official_source_id=_UNSET, out_official_refs=None):
     """Verify original quarantine references (raw envelope, shard, incoming refs, and detail content)."""
     store_root = Path(store.root).resolve()
     raw_dir = store.raw_path(code, day).parent.resolve()
@@ -1113,7 +1116,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             if detail_minute is None:
                 raise Unproven("missing_native_source_refs", [f"{q_label}:detail.source_refs.minute"])
             ref_official = detail_refs.get("official")
-            ref_reader, ref_off_sha, _ref_digest = verify_official_ref(
+            ref_reader, ref_off_sha, _ref_digest, ref_off_sid = verify_official_ref(
                 ref_official,
                 day,
                 f"{q_label}:detail",
@@ -1121,6 +1124,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 hash_code="readmit_quarantine_binding_mismatch",
                 invalid_code="readmit_quarantine_binding_mismatch",
             )
+            if out_official_refs is not None:
+                out_official_refs.append((ref_reader, ref_off_sha, ref_off_sid))
             if ref_reader == "daily_bars":
                 need(checked_at >= datetime.fromisoformat(f"{day}T14:30:00+08:00"), "readmit_quarantine_binding_mismatch")
             vb = detail_refs.get("volume_basis")
@@ -1196,6 +1201,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 )
                 if rec_official_reader is not None:
                     need(ref_reader == rec_official_reader, "readmit_quarantine_binding_mismatch")
+                if rec_official_source_id is not _UNSET:
+                    need(ref_off_sid == rec_official_source_id, "readmit_quarantine_binding_mismatch")
             off_row = OfficialRow(code, day, *(off_vals[k] for k in (*PRICE_FIELDS, "volume")), None, {})
             need(vb.get("official_total_volume") in (None, "")
                  or dec(vb["official_total_volume"], "readmit_quarantine_binding_mismatch") == off_row.volume,
@@ -1262,7 +1269,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 conflict_readers = set()
                 conflict_digests = set()
                 for ref_item, parsed_row in zip(detail_refs["official"], parsed_rows):
-                    item_reader, item_sha, item_digest = verify_official_ref(
+                    item_reader, item_sha, item_digest, item_sid = verify_official_ref(
                         ref_item,
                         day,
                         f"{q_label}:detail",
@@ -1270,16 +1277,20 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                         hash_code="readmit_quarantine_binding_mismatch",
                         invalid_code="readmit_quarantine_binding_mismatch",
                     )
+                    if out_official_refs is not None:
+                        out_official_refs.append((item_reader, item_sha, item_sid))
                     conflict_readers.add(item_reader)
                     if item_reader == "daily_bars":
                         conflict_digests.add(item_digest)
-                    prev_row = seen_off_by_sha.setdefault(item_sha, parsed_row)
-                    need(prev_row == parsed_row, "readmit_quarantine_binding_mismatch")
+                    prev_sig = seen_off_by_sha.setdefault(item_sha, (parsed_row, item_sid))
+                    need(prev_sig == (parsed_row, item_sid), "readmit_quarantine_binding_mismatch")
                     if rec_official_sha is not None and item_sha == rec_official_sha:
                         need(parsed_row == tuple(rec_official_vals[k] for k in (*PRICE_FIELDS, "volume")),
                              "readmit_quarantine_binding_mismatch")
                         if rec_official_reader is not None:
                             need(item_reader == rec_official_reader, "readmit_quarantine_binding_mismatch")
+                        if rec_official_source_id is not _UNSET:
+                            need(item_sid == rec_official_source_id, "readmit_quarantine_binding_mismatch")
                 need(len(conflict_readers) == 1, "readmit_quarantine_binding_mismatch")
                 if conflict_readers == {"daily_bars"}:
                     need(len(conflict_digests) == 1, "readmit_quarantine_binding_mismatch")
@@ -1417,7 +1428,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     return q_comp_by_sha, orig_fetched_floor
 
 
-def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
+def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now, *, out_official_refs=None):
     """Verify full recovery chain for a native refetch_reconciled_pass symbol-day."""
     label = f"reconciliation record {day}/{code}.json"
     need(not rec.get("withheld"), "reconciliation_withheld")
@@ -1436,10 +1447,11 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
          and qrec.get("resolved_at") == rec["quarantine_resolved_at"], "readmit_quarantine_binding_mismatch")
     need(qrec.get("resolution") == READMIT_RESOLUTION, "readmit_resolution_mismatch")
     need(qrec.get("waived") is False, "waived_not_evidence")
-    refs = check_official_source_ref(rec, day, code)
+    refs = check_official_source_ref(rec, day, code, out_official_refs=out_official_refs)
     rec_off_vals = official_values(rec, label)
     rec_off_sha = refs["official"]["line_sha256"]
     rec_off_reader = "daily_bars" if refs["official"].get("reader") == "daily_bars" else "run_files"
+    rec_off_sid = refs["official"].get("source_id")
     rec_off_avail = recovery_ts(rec["official_available_at"])
     readmitted_sha, readmit_shape = readmitted_shape_and_sha(rec, day, code)
     if readmit_shape == "initial":
@@ -1479,6 +1491,7 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
         store, code, day, qrec, entry, q_at, q_label, now=now,
         q_stored_at=q_stored_at, rec_official_sha=rec_off_sha, rec_official_vals=rec_off_vals,
         rec_official_available_at=rec_off_avail, rec_official_reader=rec_off_reader,
+        rec_official_source_id=rec_off_sid, out_official_refs=out_official_refs,
     )
 
     stored = readmitted_rows(store, code, day)
@@ -1793,7 +1806,7 @@ def check_original_minutes(store, code, day, rec, entry=None, *, readmitted_sha=
     return agg
 
 
-def day_rows(store, symbol, day, now=None):
+def day_rows(store, symbol, day, now=None, *, out_official_refs=None, official_conflicts=None):
     """Reconciled rows of one symbol-day, only with the sidecar original, its pass and times verified."""
     code = native(symbol)
     rec = read_original_record(store.root, day, code)
@@ -1817,12 +1830,12 @@ def day_rows(store, symbol, day, now=None):
     q_comp_by_sha = None
     if kind == "readmitted":
         stored, readmitted_sha, readmit_shape, q_comp_by_sha = check_readmitted_origin(
-            store, code, day, rec, fetched, reconciled, now)
+            store, code, day, rec, fetched, reconciled, now, out_official_refs=out_official_refs)
         agg = check_original_minutes(store, code, day, rec, readmitted_sha=readmitted_sha,
                                      readmit_shape=readmit_shape, stored=stored)
     else:
         entry = check_store_origin(store, code, day, fetched)
-        check_source_refs(rec, entry, day, code)
+        check_source_refs(rec, entry, day, code, out_official_refs=out_official_refs)
         # sidecar's own count and hashes must be the original's: manifest entry and the rows actually stored
         stored = shard_rows(store, code, day)
         stored_count = len(stored)
@@ -1833,6 +1846,7 @@ def day_rows(store, symbol, day, now=None):
              and rec["content_hash"] == entry.get("content_hash") and rec.get("shard_sha256") == entry.get("shard_sha256"),
              "minute_source_hash_mismatch")
         agg = check_original_minutes(store, code, day, rec, entry, stored=stored)
+    need(not official_conflicts or (day, code) not in official_conflicts, "official_source_ref_conflict")
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(stamp_ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
@@ -1868,6 +1882,8 @@ def check_sessions(store_root, now=None):
     store = IntradayStore(store_root)
     records = Path(store_root) / RECONCILED_DIR
     good, bad, missing, waived, seen, sidecars = {}, [], [], 0, set(), {}
+    sidecar_official_claims = {}
+    quarantine_official_claims = {}
     for path in sorted(records.glob("*/*.json")) if records.is_dir() else []:
         day, symbol = path.parent.name, path.stem
         try:
@@ -1881,7 +1897,9 @@ def check_sessions(store_root, now=None):
             if rec.get("waived"):
                 waived += 1
                 continue
-            day_rows(store, symbol, day, now)
+            day_off_refs = []
+            day_rows(store, symbol, day, now, out_official_refs=day_off_refs)
+            sidecar_official_claims[key] = (symbol, day_off_refs)
             good.setdefault(day, set()).add(key[1])
         except (Unproven, ValueError, OSError, EOFError, AttributeError, TypeError, IntradayStoreError) as exc:
             bad.append({"date": day, "symbol": symbol, "reason": getattr(exc, "code", type(exc).__name__)})
@@ -1951,11 +1969,77 @@ def check_sessions(store_root, now=None):
                     and paired_sidecar.get("quarantine_quarantined_at") is None,
                     "readmit_quarantine_binding_mismatch",
                 )
+            if rec["reason"] in ("reconciliation_fail", "reconciliation_official_row_conflict"):
+                q_detail = rec.get("detail")
+                q_detail_refs = q_detail.get("source_refs") if isinstance(q_detail, dict) else None
+                if isinstance(q_detail_refs, dict) and "official" in q_detail_refs:
+                    q_lbl = f"normalized/tw_price_1m_quarantine/{day}/{code}.json:detail"
+                    if rec["reason"] == "reconciliation_fail":
+                        q_reader, q_sha, _q_digest, q_sid = verify_official_ref(
+                            q_detail_refs["official"],
+                            day,
+                            q_lbl,
+                            missing_code="official_source_ref_invalid",
+                            hash_code="official_source_hash_mismatch",
+                            invalid_code="official_source_ref_invalid",
+                        )
+                        quarantine_official_claims[(day, code)] = (path.stem, [(q_reader, q_sha, q_sid)])
+                    else:
+                        off_list = q_detail_refs["official"]
+                        need(isinstance(off_list, list) and len(off_list) >= 2, "official_source_ref_invalid")
+                        q_claims = []
+                        seen_q_by_sha = {}
+                        for item in off_list:
+                            item_reader, item_sha, _item_digest, item_sid = verify_official_ref(
+                                item,
+                                day,
+                                q_lbl,
+                                missing_code="official_source_ref_invalid",
+                                hash_code="official_source_hash_mismatch",
+                                invalid_code="official_source_ref_invalid",
+                            )
+                            prev_q_sig = seen_q_by_sha.setdefault(item_sha, (item_reader, item_sid))
+                            need(prev_q_sig == (item_reader, item_sid), "official_source_ref_conflict")
+                            q_claims.append((item_reader, item_sha, item_sid))
+                        quarantine_official_claims[(day, code)] = (path.stem, q_claims)
             quarantined.append({"date": day, "symbol": path.stem, "reason": rec["reason"]})
         except (Unproven, OSError, ValueError, IntradayStoreError) as exc:
             bad.append({"date": day, "symbol": path.stem, "reason": getattr(exc, "code", "unreadable"),
                         "quarantine": True})
             missing.extend(as_list(getattr(exc, "missing", None)))
+    by_sha = {}
+    for (day, code), (sym_stem, refs_list) in sidecar_official_claims.items():
+        for reader, line_sha, sid in refs_list:
+            by_sha.setdefault(line_sha, []).append((day, code, sym_stem, "sidecar", reader, sid))
+    for (day, code), (q_stem, refs_list) in quarantine_official_claims.items():
+        for reader, line_sha, sid in refs_list:
+            by_sha.setdefault(line_sha, []).append((day, code, q_stem, "quarantine", reader, sid))
+    conflict_sidecars = {}
+    conflict_quarantines = {}
+    for entries in by_sha.values():
+        sigs = {(code, day, reader, sid) for day, code, _stem, _kind, reader, sid in entries}
+        if len(sigs) > 1:
+            for day, code, sym_stem, kind, _reader, _sid in entries:
+                if kind == "sidecar":
+                    conflict_sidecars[(day, code)] = sym_stem
+                else:
+                    conflict_quarantines[(day, code)] = sym_stem
+    for (day, code), sym_stem in sorted(conflict_sidecars.items()):
+        if day in good:
+            good[day].discard(code)
+            if not good[day]:
+                del good[day]
+        bad.append({"date": day, "symbol": sym_stem, "reason": "official_source_ref_conflict"})
+        remaining_readmitted = []
+        for r in readmitted:
+            if r["date"] == day and native(r["symbol"]) == code:
+                bad.append({"date": day, "symbol": r["symbol"], "reason": "readmit_evidence_invalid", "quarantine": True})
+            else:
+                remaining_readmitted.append(r)
+        readmitted = remaining_readmitted
+    for (day, code), q_stem in sorted(conflict_quarantines.items()):
+        quarantined = [q for q in quarantined if not (q["date"] == day and native(q["symbol"]) == code)]
+        bad.append({"date": day, "symbol": q_stem, "reason": "official_source_ref_conflict", "quarantine": True})
     return {"sessions": sorted(good), "session_count": len(good), "symbol_days": sum(map(len, good.values())),
             "rejected_symbol_days": bad, "waived_symbol_days": waived, "quarantined": quarantined,
             "readmitted": readmitted, "missing_originals": missing}
@@ -2186,7 +2270,8 @@ def lineage_gaps(chain, decision, pending, settled):
         raise Unproven("missing_native_fields", gaps)
 
 
-def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, decided, available):
+def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, decided, available,
+                          *, official_conflicts=None):
     """The producer's K4 snapshot stamps, each layer cross-checked against every symbol-day the snapshot cites."""
     gaps, sources = [], {}
     for label, rec in (("decision.json", decision), ("pending.json:decision_out", out)):
@@ -2230,7 +2315,7 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, deci
         need(is_trading_day(day), "snapshot_lineage_not_trading_day")
         # every cited day must itself be a real, passed, unwaived, non-replay reconciled day that was readable
         # at the decision time; the other 20 sessions can never stand in for it.
-        rows = day_rows(store, symbol, day, decided)
+        rows = day_rows(store, symbol, day, decided, official_conflicts=official_conflicts)
         need(max(ts(r["bar_availability_ts"]) for r in rows) <= available, "snapshot_day_after_observation")
         rec = read_original_record(store.root, day, code)
         if rec.get("kind") == "readmitted":
@@ -2274,7 +2359,7 @@ def number(value):
     return float(value)
 
 
-def check_chain(chain, store, now):
+def check_chain(chain, store, now, official_conflicts=None):
     names = ("decision", "pending", "settlement", "grade")
     docs, absent = {}, []
     for name in names:
@@ -2362,7 +2447,7 @@ def check_chain(chain, store, now):
     need(available <= decided < submission_cutoff(date.fromisoformat(t_day)), "decision_window")
     need(ts(plan["execution_target_bar_start"]) == session_bounds(date.fromisoformat(t_day))[0], "target_bar_start")
     # D data: the decided bucket's own recorded availability, never earlier than its row stamps.
-    d_bars = session_bars(day_rows(store, symbol, d_day, now), freq, code, d_day)
+    d_bars = session_bars(day_rows(store, symbol, d_day, now, official_conflicts=official_conflicts), freq, code, d_day)
     end = ts(plan["bar_event_time"])
     d_bar = [b for b in d_bars if ts(b["bar_end"]) == end and b.get("partial") is not True]
     need(len(d_bar) == 1 and ts(d_bar[0]["bar_availability_ts"]) == available, "decision_bar_availability_mismatch")
@@ -2373,9 +2458,10 @@ def check_chain(chain, store, now):
         need(ts(meta["market_input_bar"]) == end and ts(data["event_time"]) == end
              and ts(meta["market_input_event_time"]) == end, "decision_bar_identity_mismatch")
         need(number(data["close"]) == number(d_bar[0]["close"]), "decision_price_not_d_bucket_close")
-    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day, symbol, decided, available)
+    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day, symbol, decided, available,
+                          official_conflicts=official_conflicts)
     # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
-    t_rows = day_rows(store, symbol, t_day, now)
+    t_rows = day_rows(store, symbol, t_day, now, official_conflicts=official_conflicts)
     t_bars = session_bars(t_rows, freq, code, t_day)
     first = native_bar(t_bars, session_bounds(date.fromisoformat(t_day))[0])
     need(settled.get("status") == STATUS_SETTLED and settled.get("settlement_mode") == SETTLEMENT_MODE, "not_delayed_simulated")
@@ -2546,11 +2632,17 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
     section(report, "identity", check_identity, root, expected_backend, expected_frontend)
     section(report, "mount", check_mount, root, expected_host, expected_store_path, now)
     store_root = root / "store"
+    official_conflicts = set()
     if not store_root.is_dir():
         report["checks"]["sessions"] = {"status": "unproven", "reason": "missing_original"}
         report["missing"].append("store/")
     else:
         sessions = check_sessions(store_root, now)
+        official_conflicts = {
+            (b["date"], native(b["symbol"]))
+            for b in sessions["rejected_symbol_days"]
+            if b.get("reason") == "official_source_ref_conflict"
+        }
         enough = (sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
                   and not sessions["missing_originals"]
                   and not any(b.get("quarantine") for b in sessions["rejected_symbol_days"]))
@@ -2574,7 +2666,7 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
                 report["checks"]["chain:" + chain.name] = {"status": "unproven", "reason": "conflicting_decision_originals"}
                 report["missing"].append(f"chains/{chain.name}: one decision_id with differing originals")
                 continue
-            section(report, "chain:" + chain.name, check_chain, chain, IntradayStore(store_root), now)
+            section(report, "chain:" + chain.name, check_chain, chain, IntradayStore(store_root), now, official_conflicts)
         report["checks"]["chain"] = {"status": "passed" if any(
             report["checks"]["chain:" + c.name]["status"] == "passed" for c in chains) else "unproven",
             "reason": None}

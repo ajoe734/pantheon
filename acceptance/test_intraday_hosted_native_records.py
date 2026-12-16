@@ -6031,3 +6031,407 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
         clock=lambda: res_ts,
     ).outcome == "pass"
     _assert_passed_20(base_vb, "pos_db_volume_basis")
+
+
+# ------------------------------------------------------------------ Review Round 24 CLI Regressions
+def test_round24_run_files_line_sha256_identity_consistency_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    sym = "2603"
+    day12 = "2026-11-12"
+    day13 = "2026-11-13"
+    vol = int(271 * 100 * 1000)
+
+    def _rf_line(trade_date, *, sym_str=f"{sym}.TWSE", close=104.0, source_id="src-rf-1", include_sid=True):
+        body = {
+            "symbol": sym_str,
+            "date": trade_date,
+            "open": 100.0,
+            "high": 110.0,
+            "low": 95.0,
+            "close": close,
+            "volume": vol,
+            "available_time": f"{trade_date}T14:30:00+08:00",
+        }
+        rec = {"metadata": {"body": body}}
+        if include_sid:
+            rec["source_id"] = source_id
+        return json.dumps(rec)
+
+    def _setup_rf_baseline(name, *, include_sid=True):
+        snap = tmp_path / f"r24_snap_{name}"
+        rf_p1 = snap / "normalized" / "tw_price_daily" / "2026-11-16" / "run-01.jsonl"
+        rf_p1.parent.mkdir(parents=True, exist_ok=True)
+        # Write 2603.TWSE lines for 11/12 (line 1) and 11/13 (line 2), identical OHLCV (close=104.0)
+        line12 = _rf_line(day12, close=104.0, source_id="src-rf-1", include_sid=include_sid)
+        line13 = _rf_line(day13, close=104.0, source_id="src-rf-1", include_sid=include_sid)
+        rf_p1.write_text(line12 + "\n" + line13 + "\n", encoding="utf-8")
+
+        base_dir = tmp_path / f"r24_base_{name}"
+        build(base_dir)
+        _drop_base_sessions(base_dir, days=("2026-10-13", "2026-10-14", "2026-10-15"))
+
+        d12_ts = datetime.fromisoformat(f"{day12}T09:00:00+00:00")
+        store = IntradayStore(base_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: d12_ts)
+        store.put_symbol_day(
+            sym,
+            day12,
+            [{**b, "fetched_at": f"{day12}T08:00:00Z"} for b in bars(sym, day12)],
+            raw_envelope=raw_kbar_envelope(sym, day12, fetched=f"{day12}T08:00:00Z"),
+        )
+        assert reconcile_symbol_day(
+            store,
+            OfficialDaily.from_snapshot(snap, session_date=day12, symbols=[sym], reader="run_files"),
+            sym,
+            day12,
+            CFG,
+            clock=lambda: d12_ts,
+        ).outcome == "pass"
+
+        q13_ts = datetime.fromisoformat(f"{day13}T09:00:00+00:00")
+        rf13_ts = f"{day13}T09:30:00+00:00"
+        res13_ts = datetime.fromisoformat(f"{day13}T10:00:00+00:00")
+        store.clock = lambda: q13_ts
+        bad_minute_bars = [{**b, "fetched_at": f"{day13}T08:00:00Z"} for b in bars(sym, day13)]
+        bad_minute_bars[-1]["close"] = 120.0
+        bad_minute_bars[-1]["high"] = 120.0
+        store.put_symbol_day(
+            sym,
+            day13,
+            bad_minute_bars,
+            raw_envelope=raw_kbar_envelope(sym, day13, fetched=f"{day13}T08:00:00Z", rows=bad_minute_bars),
+        )
+        assert reconcile_symbol_day(
+            store,
+            OfficialDaily.from_snapshot(snap, session_date=day13, symbols=[sym], reader="run_files"),
+            sym,
+            day13,
+            CFG,
+            clock=lambda: q13_ts,
+        ).outcome == "fail"
+
+        store.clock = lambda: res13_ts
+        assert readmit_after_refetch(
+            store,
+            OfficialDaily.from_snapshot(snap, session_date=day13, symbols=[sym], reader="run_files"),
+            sym,
+            day13,
+            [{**b, "fetched_at": rf13_ts} for b in bars(sym, day13)],
+            CFG,
+            raw_envelope=raw_kbar_envelope(sym, day13, fetched=rf13_ts),
+            clock=lambda: res13_ts,
+        ).outcome == "pass"
+        return base_dir, snap
+
+    def _mutate_sidecar(case_dir, target_day, target_sym, fn):
+        spath = case_dir / RECDIR / target_day / f"{target_sym}.json"
+        rec = json.loads(spath.read_text(encoding="utf-8"))
+        fn(rec)
+        write(spath, rec)
+
+    def _mutate_qrec(case_dir, target_day, target_sym, fn):
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / target_day / f"{target_sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        fn(qrec)
+        write(qpath, qrec)
+
+    # 1. Baseline (Positive): 11/12 normal pass + 11/13 readmitted pass, both from 2026-11-16/run-01.jsonl
+    base_rf, snap_rf = _setup_rf_baseline("main", include_sid=True)
+    code, rep = _run_cli(base_rf)
+    assert code == 0 and rep["verdict"] == "passed", rep
+    assert rep["checks"]["sessions"]["session_count"] == 20, rep["checks"]["sessions"]
+    assert rep["checks"]["sessions"]["rejected_symbol_days"] == [], rep["checks"]["sessions"]
+    assert {"date": day13, "symbol": sym, "resolution": "refetch_reconciled_pass"} in rep["checks"]["sessions"]["readmitted"]
+
+    rec12 = json.loads((base_rf / RECDIR / day12 / f"{sym}.json").read_text(encoding="utf-8"))
+    ref12 = dict(rec12["source_refs"]["official"])
+    h12 = rec12["official_row_hash"]
+
+    # 2. Negative 1 (Codex exact repro): replace 11/13 sidecar official ref & hash with 11/12 line 1 (H12)
+    neg1 = tmp_path / "r24_neg1_cross_day_sidecar"
+    shutil.copytree(base_rf, neg1)
+    _mutate_sidecar(
+        neg1,
+        day13,
+        sym,
+        lambda r: (
+            r["source_refs"].__setitem__("official", dict(ref12)),
+            r.__setitem__("official_row_hash", h12),
+        ),
+    )
+    c1, r1 = _run_cli(neg1)
+    assert c1 == 1 and r1["verdict"] == "unproven", r1
+    s1 = r1["checks"]["sessions"]
+    assert s1["session_count"] == 18, s1
+    assert day12 not in s1["sessions"] and day13 not in s1["sessions"], s1["sessions"]
+    assert not any(x.get("date") == day13 and x.get("symbol") == sym for x in s1["readmitted"]), s1["readmitted"]
+    assert any(b.get("date") == day12 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+               for b in s1["rejected_symbol_days"]), s1["rejected_symbol_days"]
+    assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+               for b in s1["rejected_symbol_days"]), s1["rejected_symbol_days"]
+    assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("quarantine") is True
+               for b in s1["rejected_symbol_days"]), s1["rejected_symbol_days"]
+
+    # 3. Negative 2 (Codex exact repro): mutate 11/13 sidecar source_refs.official.source_id to "other-source"
+    neg2 = tmp_path / "r24_neg2_sidecar_sid_mismatch"
+    shutil.copytree(base_rf, neg2)
+    _mutate_sidecar(neg2, day13, sym, lambda r: r["source_refs"]["official"].update(source_id="other-source"))
+    c2, r2 = _run_cli(neg2)
+    assert c2 == 1 and r2["verdict"] == "unproven", r2
+    s2 = r2["checks"]["sessions"]
+    assert s2["session_count"] == 19, s2
+    assert day13 not in s2["sessions"], s2["sessions"]
+    assert not any(x.get("date") == day13 and x.get("symbol") == sym for x in s2["readmitted"]), s2["readmitted"]
+    assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+               for b in s2["rejected_symbol_days"]), s2["rejected_symbol_days"]
+    assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("quarantine") is True
+               for b in s2["rejected_symbol_days"]), s2["rejected_symbol_days"]
+
+    # 4. Negative 2b/2c: sidecar source_id=None, deleted source_id, or quarantine detail source_id="other-source"
+    for tag, mut_target, mut_fn in [
+        ("neg2b_sid_none", "sidecar", lambda r: r["source_refs"]["official"].update(source_id=None)),
+        ("neg2b_sid_del", "sidecar", lambda r: r["source_refs"]["official"].pop("source_id", None)),
+        ("neg2c_q_sid_other", "qrec", lambda q: q["detail"]["source_refs"]["official"].update(source_id="other-source")),
+    ]:
+        case_dir = tmp_path / f"r24_{tag}"
+        shutil.copytree(base_rf, case_dir)
+        if mut_target == "sidecar":
+            _mutate_sidecar(case_dir, day13, sym, mut_fn)
+        else:
+            _mutate_qrec(case_dir, day13, sym, mut_fn)
+        cx, rx = _run_cli(case_dir)
+        assert cx == 1 and rx["verdict"] == "unproven", (tag, rx)
+        sx = rx["checks"]["sessions"]
+        assert sx["session_count"] == 19 and day13 not in sx["sessions"], (tag, sx)
+        assert any(
+            b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+            for b in sx["rejected_symbol_days"]
+        ), (tag, sx["rejected_symbol_days"])
+
+    # 5. Negative control: swap ONLY line_sha256 on 11/13 sidecar -> official_source_hash_mismatch
+    neg_ctrl = tmp_path / "r24_neg_ctrl_sha_only"
+    shutil.copytree(base_rf, neg_ctrl)
+    _mutate_sidecar(neg_ctrl, day13, sym, lambda r: r["source_refs"]["official"].update(line_sha256=h12))
+    cc, rc = _run_cli(neg_ctrl)
+    assert cc == 1 and rc["verdict"] == "unproven", rc
+    sc = rc["checks"]["sessions"]
+    assert sc["session_count"] == 19 and day13 not in sc["sessions"], sc
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "official_source_hash_mismatch"
+        for b in sc["rejected_symbol_days"]
+    ), sc["rejected_symbol_days"]
+
+    # 6. Positive P1 (same-day different-hash revision on later write-date partition) & Negative 3 (quarantine detail cross-day)
+    base_rev = tmp_path / "r24_pos_p1_rev"
+    shutil.copytree(base_rf, base_rev)
+    snap_rev = tmp_path / "r24_snap_rev"
+    rf_p2 = snap_rev / "normalized" / "tw_price_daily" / "2026-11-17" / "run-02.jsonl"
+    rf_p2.parent.mkdir(parents=True, exist_ok=True)
+    rf_p2.write_text(_rf_line(day13, close=104.2, source_id="src-rf-2") + "\n", encoding="utf-8")
+    re2_ts = datetime.fromisoformat(f"{day13}T10:30:00+00:00")
+    store_rev = IntradayStore(base_rev / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: re2_ts)
+    assert reconcile_symbol_day(
+        store_rev,
+        OfficialDaily.from_snapshot(snap_rev, session_date=day13, symbols=[sym], reader="run_files"),
+        sym,
+        day13,
+        CFG,
+        clock=lambda: re2_ts,
+    ).outcome == "pass"
+    cp1, rp1 = _run_cli(base_rev)
+    assert cp1 == 0 and rp1["verdict"] == "passed" and rp1["checks"]["sessions"]["session_count"] == 20, rp1
+    assert {"date": day13, "symbol": sym, "resolution": "refetch_reconciled_pass"} in rp1["checks"]["sessions"]["readmitted"]
+
+    neg3 = tmp_path / "r24_neg3_q_detail_cross_day"
+    shutil.copytree(base_rev, neg3)
+    _mutate_qrec(neg3, day13, sym, lambda q: q["detail"]["source_refs"].__setitem__("official", dict(ref12)))
+    c3, r3 = _run_cli(neg3)
+    assert c3 == 1 and r3["verdict"] == "unproven", r3
+    s3 = r3["checks"]["sessions"]
+    assert s3["session_count"] == 18 and day12 not in s3["sessions"] and day13 not in s3["sessions"], s3
+    assert any(b.get("date") == day12 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+               for b in s3["rejected_symbol_days"]), s3["rejected_symbol_days"]
+    assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+               for b in s3["rejected_symbol_days"]), s3["rejected_symbol_days"]
+
+    # 7. Negative 4 (cross-symbol same-day conflict: 2330/2026-11-12 borrows 2603/2026-11-12 H12)
+    neg4 = tmp_path / "r24_neg4_cross_symbol"
+    shutil.copytree(base_rf, neg4)
+    d12_ts = datetime.fromisoformat(f"{day12}T09:00:00+00:00")
+    store_n4 = IntradayStore(neg4 / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: d12_ts)
+    store_n4.put_symbol_day(
+        "2330",
+        day12,
+        [{**b, "fetched_at": f"{day12}T08:00:00Z"} for b in bars("2330", day12)],
+        raw_envelope=raw_kbar_envelope("2330", day12, fetched=f"{day12}T08:00:00Z"),
+    )
+    snap_2330 = tmp_path / "r24_snap_2330"
+    rf_2330 = snap_2330 / "normalized" / "tw_price_daily" / "2026-11-16" / "run-01.jsonl"
+    rf_2330.parent.mkdir(parents=True, exist_ok=True)
+    rf_2330.write_text(_rf_line(day12, sym_str="2330.TWSE", close=104.0, source_id="src-rf-2330") + "\n", encoding="utf-8")
+    assert reconcile_symbol_day(
+        store_n4,
+        OfficialDaily.from_snapshot(snap_2330, session_date=day12, symbols=["2330"], reader="run_files"),
+        "2330",
+        day12,
+        CFG,
+        clock=lambda: d12_ts,
+    ).outcome == "pass"
+    _mutate_sidecar(
+        neg4,
+        day12,
+        "2330",
+        lambda r: (
+            r["source_refs"].__setitem__("official", dict(ref12)),
+            r.__setitem__("official_row_hash", h12),
+        ),
+    )
+    c4, r4 = _run_cli(neg4)
+    assert c4 == 1 and r4["verdict"] == "unproven", r4
+    s4 = r4["checks"]["sessions"]
+    assert day12 not in s4["sessions"], s4["sessions"]
+    assert any(b.get("date") == day12 and b.get("symbol") == "2330" and b.get("reason") == "official_source_ref_conflict"
+               for b in s4["rejected_symbol_days"]), s4["rejected_symbol_days"]
+    assert any(b.get("date") == day12 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+               for b in s4["rejected_symbol_days"]), s4["rejected_symbol_days"]
+
+    # 8. Negative 5 (unresolved quarantine detail conflict: 2317/2026-10-12 borrows 2603/2026-11-12 H12)
+    neg5 = tmp_path / "r24_neg5_unresolved_q_conflict"
+    shutil.copytree(base_rf, neg5)
+    _mutate_qrec(neg5, "2026-10-12", "2317", lambda q: q["detail"]["source_refs"].__setitem__("official", dict(ref12)))
+    c5, r5 = _run_cli(neg5)
+    assert c5 == 1 and r5["verdict"] == "unproven", r5
+    s5 = r5["checks"]["sessions"]
+    assert not any(q.get("date") == "2026-10-12" and q.get("symbol") == "2317" for q in s5["quarantined"]), s5["quarantined"]
+    assert any(
+        b.get("date") == "2026-10-12" and b.get("symbol") == "2317"
+        and b.get("reason") == "official_source_ref_conflict" and b.get("quarantine") is True
+        for b in s5["rejected_symbol_days"]
+    ), s5["rejected_symbol_days"]
+    assert any(b.get("date") == day12 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+               for b in s5["rejected_symbol_days"]), s5["rejected_symbol_days"]
+
+    # 9. Negative 6 (reconciliation_official_row_conflict source_id contradiction via run_files)
+    snap_conf = tmp_path / "r24_snap_conf"
+    rf_conf = snap_conf / "normalized" / "tw_price_daily" / "2026-11-16" / "run-01.jsonl"
+    rf_conf.parent.mkdir(parents=True, exist_ok=True)
+    line_conf_bad = _rf_line(day13, close=120.0, source_id="src-rf-bad")
+    line_conf_ok = _rf_line(day13, close=104.0, source_id="src-rf-ok")
+    rf_conf.write_text(line_conf_bad + "\n" + line_conf_ok + "\n", encoding="utf-8")
+    base_conf = tmp_path / "r24_base_conf"
+    build(base_conf)
+    _drop_base_sessions(base_conf)
+    q_ts = datetime.fromisoformat(f"{day13}T09:00:00+00:00")
+    rf_ts = f"{day13}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day13}T10:00:00+00:00")
+    store_c = IntradayStore(base_conf / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    store_c.put_symbol_day(
+        sym,
+        day13,
+        [{**b, "fetched_at": f"{day13}T08:00:00Z"} for b in bars(sym, day13)],
+        raw_envelope=raw_kbar_envelope(sym, day13, fetched=f"{day13}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_c,
+        OfficialDaily.from_snapshot(snap_conf, session_date=day13, symbols=[sym], reader="run_files"),
+        sym,
+        day13,
+        CFG,
+        clock=lambda: q_ts,
+    ).outcome == "official_row_conflict"
+    rf_conf.write_text(line_conf_ok + "\n", encoding="utf-8")
+    store_c.clock = lambda: res_ts
+    assert readmit_after_refetch(
+        store_c,
+        OfficialDaily.from_snapshot(snap_conf, session_date=day13, symbols=[sym], reader="run_files"),
+        sym,
+        day13,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day13)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day13, fetched=rf_ts),
+        clock=lambda: res_ts,
+    ).outcome == "pass"
+    cc_pos, rc_pos = _run_cli(base_conf)
+    assert cc_pos == 0 and rc_pos["verdict"] == "passed" and rc_pos["checks"]["sessions"]["session_count"] == 20
+
+    neg6_sid = tmp_path / "r24_neg6_conf_sid"
+    shutil.copytree(base_conf, neg6_sid)
+    _mutate_sidecar(neg6_sid, day13, sym, lambda r: r["source_refs"]["official"].update(source_id="other-source"))
+    c6a, r6a = _run_cli(neg6_sid)
+    assert c6a == 1 and r6a["verdict"] == "unproven" and r6a["checks"]["sessions"]["session_count"] == 19
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+        for b in r6a["checks"]["sessions"]["rejected_symbol_days"]
+    ), r6a["checks"]["sessions"]["rejected_symbol_days"]
+
+    neg6_dup = tmp_path / "r24_neg6_conf_dup_item"
+    shutil.copytree(base_conf, neg6_dup)
+
+    def _add_conf_sid_dup(q):
+        q["detail"]["official"]["rows"].append(list(q["detail"]["official"]["rows"][1]))
+        dup_ref = dict(q["detail"]["source_refs"]["official"][1])
+        dup_ref["source_id"] = "other-source"
+        q["detail"]["source_refs"]["official"].append(dup_ref)
+
+    _mutate_qrec(neg6_dup, day13, sym, _add_conf_sid_dup)
+    c6b, r6b = _run_cli(neg6_dup)
+    assert c6b == 1 and r6b["verdict"] == "unproven" and r6b["checks"]["sessions"]["session_count"] == 19
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+        for b in r6b["checks"]["sessions"]["rejected_symbol_days"]
+    ), r6b["checks"]["sessions"]["rejected_symbol_days"]
+
+    # 10. Negative 7 (chain day conflict in 22-session receipt: 2603/2026-11-12 borrows 2330/2026-11-11 T-day ref)
+    neg7 = tmp_path / "r24_neg7_chain_conflict"
+    build(neg7)
+    store_n7 = IntradayStore(neg7 / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: d12_ts)
+    store_n7.put_symbol_day(
+        sym,
+        day12,
+        [{**b, "fetched_at": f"{day12}T08:00:00Z"} for b in bars(sym, day12)],
+        raw_envelope=raw_kbar_envelope(sym, day12, fetched=f"{day12}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_n7,
+        OfficialDaily.from_snapshot(snap_rf, session_date=day12, symbols=[sym], reader="run_files"),
+        sym,
+        day12,
+        CFG,
+        clock=lambda: d12_ts,
+    ).outcome == "pass"
+    rec_t = json.loads((neg7 / RECDIR / T / f"{SYMBOL}.json").read_text(encoding="utf-8"))
+    ref_t = dict(rec_t["source_refs"]["official"])
+    ht = rec_t["official_row_hash"]
+    _mutate_sidecar(
+        neg7,
+        day12,
+        sym,
+        lambda r: (
+            r["source_refs"].__setitem__("official", dict(ref_t)),
+            r.__setitem__("official_row_hash", ht),
+        ),
+    )
+    c7, r7 = _run_cli(neg7)
+    assert c7 == 1 and r7["verdict"] == "unproven", r7
+    assert r7["checks"]["chain:c1"]["status"] == "unproven"
+    assert r7["checks"]["chain:c1"]["reason"] == "official_source_ref_conflict", r7["checks"]["chain:c1"]
+
+    # 11. Positive P2 (re-emitted byte-identical JSONL line for same symbol/day/source_id on different path/line)
+    pos_p2 = tmp_path / "r24_pos_p2_reemitted"
+    shutil.copytree(base_rf, pos_p2)
+    _mutate_sidecar(
+        pos_p2,
+        day13,
+        sym,
+        lambda r: r["source_refs"]["official"].update(path="2026-11-17/run-02.jsonl", line=5),
+    )
+    cp2, rp2 = _run_cli(pos_p2)
+    assert cp2 == 0 and rp2["verdict"] == "passed" and rp2["checks"]["sessions"]["session_count"] == 20, rp2
+    assert {"date": day13, "symbol": sym, "resolution": "refetch_reconciled_pass"} in rp2["checks"]["sessions"]["readmitted"]
+
+    # 12. Positive P3 (run_files line with source_id=None on both quarantine detail and readmitted sidecar)
+    pos_p3, _ = _setup_rf_baseline("no_sid", include_sid=False)
+    cp3, rp3 = _run_cli(pos_p3)
+    assert cp3 == 0 and rp3["verdict"] == "passed" and rp3["checks"]["sessions"]["session_count"] == 20, rp3
+    assert rp3["checks"]["sessions"]["rejected_symbol_days"] == []
