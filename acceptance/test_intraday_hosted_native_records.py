@@ -5584,3 +5584,450 @@ def test_round22_quarantine_shard_and_incoming_row_stamps_and_dataset_cli(tmp_pa
         shutil.copytree(base_bf, case_dir)
         _mutate_qrec_incoming(case_dir, day_bf, mut)
         _assert_rejected_19(case_dir, day_bf, want_reason, tag)
+
+
+# ------------------------------------------------------------------ Review Round 23 CLI Regressions
+def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+    from services.source_ingestion.daily_bars_store import DailyBarsStore, _row_hash
+
+    sym = "2603"
+    day_other = "2026-11-10"
+    day = "2026-11-13"
+    vol = float(271 * 100 * 1000)
+
+    def _db_row(trade_date, *, bar_symbol=f"{sym}.TWSE", close=104.0, high=110.0, run_id="r23-run"):
+        avail = datetime.fromisoformat(f"{trade_date}T14:30:00+08:00").astimezone(timezone.utc)
+        row = {
+            "market": "TW",
+            "symbol": bar_symbol,
+            "trade_date": trade_date,
+            "open": 100.0,
+            "high": high,
+            "low": 95.0,
+            "close": close,
+            "volume": vol,
+            "adjusted": False,
+            "source_id": "collector-tw-twse-price-history",
+            "ingest_run_id": run_id,
+            "lineage_ref": run_id,
+            "traded_value": 2_818_400_000.0,
+            "available_time": avail,
+            "trading_status": "traded",
+        }
+        row["content_hash"] = _row_hash(row)
+        return row
+
+    def _assert_passed_20(case_dir, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 0 and rep["verdict"] == "passed", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 20, (tag, sessions)
+        assert day in sessions["sessions"], (tag, sessions["sessions"])
+        assert sessions["rejected_symbol_days"] == [], (tag, sessions["rejected_symbol_days"])
+        assert {"date": day, "symbol": sym, "resolution": "refetch_reconciled_pass"} in sessions["readmitted"], (
+            tag, sessions["readmitted"]
+        )
+
+    def _assert_rejected_19(case_dir, want_reason, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        sessions = rep["checks"]["sessions"]
+        assert sessions["session_count"] == 19, (tag, sessions)
+        assert day not in sessions["sessions"], (tag, sessions["sessions"])
+        assert not any(r.get("date") == day and r.get("symbol") == sym for r in sessions["readmitted"]), (
+            tag, sessions["readmitted"]
+        )
+        assert any(
+            r.get("date") == day and r.get("symbol") == sym and r.get("reason") == want_reason
+            for r in sessions["rejected_symbol_days"]
+        ), (tag, sessions["rejected_symbol_days"])
+
+    def _mutate_sidecar(case_dir, fn, target_day=day):
+        spath = case_dir / RECDIR / target_day / f"{sym}.json"
+        rec = json.loads(spath.read_text(encoding="utf-8"))
+        fn(rec)
+        write(spath, rec)
+
+    def _mutate_qrec(case_dir, fn):
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        fn(qrec)
+        write(qpath, qrec)
+
+    # 1. Build daily_bars snapshot with 2026-11-10 and 2026-11-13 (same OHLCV on final readmission)
+    snap_db = tmp_path / "r23_snap_daily_bars"
+    db_store = DailyBarsStore(snap_db)
+    db_store.write_day(day_other, [_db_row(day_other, close=104.0, run_id="r23-1110")], ingest_run_id="r23-1110")
+    db_store.write_day(day, [_db_row(day, close=120.0, run_id="r23-1113-bad")], ingest_run_id="r23-1113-bad")
+    off_other_ref = dict(
+        OfficialDaily.from_snapshot(snap_db, session_date=day_other, symbols=[sym], reader="daily_bars")
+        .rows_for(sym, day_other)[0]
+        .ref
+    )
+    assert off_other_ref["reader"] == "daily_bars"
+    assert off_other_ref["path"] == f"daily_bars/_manifest/date={day_other}.json"
+
+    # Positive 1: daily_bars initial readmission (Shape A)
+    base_db_a = tmp_path / "r23_db_shape_a"
+    build(base_db_a)
+    _drop_base_sessions(base_db_a)
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+    re2_ts = datetime.fromisoformat(f"{day}T10:30:00+00:00")
+
+    store_a = IntradayStore(base_db_a / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    # Initial 2026-11-13 fetch -> quarantine (daily_bars close=120.0) -> clean daily_bars -> readmit_after_refetch
+    store_a.clock = lambda: q_ts
+    store_a.put_symbol_day(
+        sym,
+        day,
+        [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)],
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_a,
+        OfficialDaily.from_snapshot(snap_db, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        CFG,
+        clock=lambda: q_ts,
+    ).outcome == "fail"
+
+    db_store.write_day(day, [_db_row(day, close=104.0, run_id="r23-1113-ok")], ingest_run_id="r23-1113-ok")
+    store_a.clock = lambda: res_ts
+    assert readmit_after_refetch(
+        store_a,
+        OfficialDaily.from_snapshot(snap_db, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_db_a, "pos_db_shape_a")
+
+    # Positive 2: daily_bars same-day revision -> reconcile_symbol_day (Shape B)
+    base_db_b = tmp_path / "r23_db_shape_b"
+    shutil.copytree(base_db_a, base_db_b)
+    db_store.write_day(day, [_db_row(day, close=104.2, run_id="r23-1113-rev")], ingest_run_id="r23-1113-rev")
+    store_b = IntradayStore(base_db_b / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: re2_ts)
+    assert reconcile_symbol_day(
+        store_b,
+        OfficialDaily.from_snapshot(snap_db, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        CFG,
+        clock=lambda: re2_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_db_b, "pos_db_shape_b")
+
+    # Negative checks on both Shape A and Shape B daily_bars fixtures
+    for shape_name, base_dir in (("shape_a", base_db_a), ("shape_b", base_db_b)):
+        # 1) Mutate ONLY sidecar source_refs.official.path -> date=2026-11-10.json
+        neg_sc_path = tmp_path / f"r23_{shape_name}_neg_sc_path_1110"
+        shutil.copytree(base_dir, neg_sc_path)
+        _mutate_sidecar(neg_sc_path, lambda r: r["source_refs"]["official"].update(path=off_other_ref["path"]))
+        _assert_rejected_19(neg_sc_path, "official_source_ref_invalid", f"{shape_name}_neg_sc_path_1110")
+
+        # 2) Mutate ONLY quarantine detail.source_refs.official.path -> date=2026-11-10.json
+        neg_q_path = tmp_path / f"r23_{shape_name}_neg_q_path_1110"
+        shutil.copytree(base_dir, neg_q_path)
+        _mutate_qrec(neg_q_path, lambda q: q["detail"]["source_refs"]["official"].update(path=off_other_ref["path"]))
+        _assert_rejected_19(neg_q_path, "readmit_quarantine_binding_mismatch", f"{shape_name}_neg_q_path_1110")
+
+        # 3) Swap ENTIRE sidecar source_refs.official to 2026-11-10 ref and sync official_row_hash
+        neg_sc_swap = tmp_path / f"r23_{shape_name}_neg_sc_swap_1110"
+        shutil.copytree(base_dir, neg_sc_swap)
+        _mutate_sidecar(
+            neg_sc_swap,
+            lambda r: (
+                r["source_refs"].__setitem__("official", dict(off_other_ref)),
+                r.__setitem__("official_row_hash", off_other_ref["line_sha256"]),
+            ),
+        )
+        _assert_rejected_19(neg_sc_swap, "official_source_ref_invalid", f"{shape_name}_neg_sc_swap_1110")
+
+        # 4) Swap ENTIRE quarantine detail.source_refs.official to 2026-11-10 ref
+        neg_q_swap = tmp_path / f"r23_{shape_name}_neg_q_swap_1110"
+        shutil.copytree(base_dir, neg_q_swap)
+        _mutate_qrec(neg_q_swap, lambda q: q["detail"]["source_refs"].__setitem__("official", dict(off_other_ref)))
+        _assert_rejected_19(neg_q_swap, "readmit_quarantine_binding_mismatch", f"{shape_name}_neg_q_swap_1110")
+
+    # 5) Sidecar path -> future date=2099-12-31.json
+    neg_sc_2099 = tmp_path / "r23_neg_sc_2099"
+    shutil.copytree(base_db_a, neg_sc_2099)
+    _mutate_sidecar(neg_sc_2099, lambda r: r["source_refs"]["official"].update(path="daily_bars/_manifest/date=2099-12-31.json"))
+    _assert_rejected_19(neg_sc_2099, "official_source_ref_invalid", "neg_sc_2099")
+
+    # 6) Delete / empty / all-zero content_digest on sidecar and quarantine detail
+    for tag, mut, want_reason in [
+        ("sc_del_digest", lambda r: r["source_refs"]["official"].pop("content_digest"), "missing_native_source_refs"),
+        ("sc_empty_digest", lambda r: r["source_refs"]["official"].update(content_digest=""), "missing_native_source_refs"),
+        ("sc_zero_digest", lambda r: r["source_refs"]["official"].update(content_digest="0" * 64), "official_source_ref_invalid"),
+        ("sc_del_reader", lambda r: r["source_refs"]["official"].pop("reader"), "official_source_ref_invalid"),
+        ("sc_bad_reader", lambda r: r["source_refs"]["official"].update(reader="run_files"), "official_source_ref_invalid"),
+        ("sc_nonnull_line", lambda r: r["source_refs"]["official"].update(line=1), "official_source_ref_invalid"),
+        ("sc_nonnull_sid", lambda r: r["source_refs"]["official"].update(source_id="src-1"), "official_source_ref_invalid"),
+        ("sc_bad_avail", lambda r: r.update(official_available_at=f"{day_other}T06:30:00Z"), "official_source_ref_invalid"),
+    ]:
+        case_dir = tmp_path / f"r23_{tag}"
+        shutil.copytree(base_db_a, case_dir)
+        _mutate_sidecar(case_dir, mut)
+        _assert_rejected_19(case_dir, want_reason, tag)
+
+    for tag, mut in [
+        ("q_del_digest", lambda q: q["detail"]["source_refs"]["official"].pop("content_digest")),
+        ("q_zero_digest", lambda q: q["detail"]["source_refs"]["official"].update(content_digest="0" * 64)),
+        ("q_nonnull_line", lambda q: q["detail"]["source_refs"]["official"].update(line=1)),
+        ("q_early_checked_at", lambda q: q["detail"].update(checked_at=f"{day}T06:00:00Z")),
+    ]:
+        case_dir = tmp_path / f"r23_{tag}"
+        shutil.copytree(base_db_a, case_dir)
+        _mutate_qrec(case_dir, mut)
+        _assert_rejected_19(case_dir, "readmit_quarantine_binding_mismatch", tag)
+
+    # Normal reconciled day_norm (2026-11-12) via daily_bars: positive and wrong-date path negative
+    day_norm = "2026-11-12"
+    snap_norm = tmp_path / "r23_snap_norm"
+    DailyBarsStore(snap_norm).write_day(day_norm, [_db_row(day_norm, close=104.0, run_id="r23-1112")], ingest_run_id="r23-1112")
+    base_norm = tmp_path / "r23_norm_base"
+    shutil.copytree(base_db_a, base_norm)
+    _drop_base_sessions(base_norm, days=("2026-10-15",))
+    d12_ts = datetime.fromisoformat(f"{day_norm}T09:00:00+00:00")
+    store_n = IntradayStore(base_norm / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: d12_ts)
+    store_n.put_symbol_day(
+        sym,
+        day_norm,
+        [{**b, "fetched_at": f"{day_norm}T08:00:00Z"} for b in bars(sym, day_norm)],
+        raw_envelope=raw_kbar_envelope(sym, day_norm, fetched=f"{day_norm}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_n,
+        OfficialDaily.from_snapshot(snap_norm, session_date=day_norm, symbols=[sym], reader="daily_bars"),
+        sym,
+        day_norm,
+        CFG,
+        clock=lambda: d12_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_norm, "pos_norm_1112_daily_bars")
+
+    neg_norm_1112 = tmp_path / "r23_neg_norm_1112"
+    shutil.copytree(base_norm, neg_norm_1112)
+    _mutate_sidecar(
+        neg_norm_1112,
+        lambda r: r["source_refs"]["official"].update(path=off_other_ref["path"]),
+        target_day=day_norm,
+    )
+    code_n, rep_n = _run_cli(neg_norm_1112)
+    assert code_n == 1 and rep_n["verdict"] == "unproven", rep_n
+    assert rep_n["checks"]["sessions"]["session_count"] == 19, rep_n["checks"]["sessions"]
+    assert day_norm not in rep_n["checks"]["sessions"]["sessions"], rep_n["checks"]["sessions"]
+    assert any(
+        b.get("date") == day_norm and b.get("symbol") == sym and b.get("reason") == "official_source_ref_invalid"
+        for b in rep_n["checks"]["sessions"]["rejected_symbol_days"]
+    ), rep_n["checks"]["sessions"]["rejected_symbol_days"]
+
+    # Positive 3 & Negative 7: daily_bars reconciliation_official_row_conflict list
+    snap_conflict = tmp_path / "r23_snap_conflict"
+    db_conflict = DailyBarsStore(snap_conflict)
+    db_conflict.write_day(
+        day,
+        [
+            _db_row(day, bar_symbol=sym, close=120.0, run_id="r23-conf-a"),
+            _db_row(day, bar_symbol=f"{sym}.TWSE", close=104.0, run_id="r23-conf-b"),
+        ],
+        ingest_run_id="r23-conf",
+    )
+    base_conf = tmp_path / "r23_db_conflict_base"
+    build(base_conf)
+    _drop_base_sessions(base_conf)
+    store_c = IntradayStore(base_conf / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    store_c.put_symbol_day(
+        sym,
+        day,
+        [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)],
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_c,
+        OfficialDaily.from_snapshot(snap_conflict, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        CFG,
+        clock=lambda: q_ts,
+    ).outcome == "official_row_conflict"
+    q_conf_rec = json.loads((base_conf / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json").read_text())
+    assert q_conf_rec["reason"] == "reconciliation_official_row_conflict", q_conf_rec
+
+    snap_conflict_ok = tmp_path / "r23_snap_conflict_ok"
+    DailyBarsStore(snap_conflict_ok).write_day(day, [_db_row(day, close=104.0, run_id="r23-conf-ok")], ingest_run_id="r23-conf-ok")
+    store_c.clock = lambda: res_ts
+    assert readmit_after_refetch(
+        store_c,
+        OfficialDaily.from_snapshot(snap_conflict_ok, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_conf, "pos_db_conflict")
+
+    for tag, mut in [
+        ("conf_item0_path_1110", lambda q: q["detail"]["source_refs"]["official"][0].update(path=off_other_ref["path"])),
+        ("conf_item1_swap_1110", lambda q: q["detail"]["source_refs"]["official"].__setitem__(1, dict(off_other_ref))),
+        ("conf_item0_del_digest", lambda q: q["detail"]["source_refs"]["official"][0].pop("content_digest")),
+        ("conf_item1_digest_mismatch", lambda q: q["detail"]["source_refs"]["official"][1].update(content_digest="f" * 64)),
+    ]:
+        case_dir = tmp_path / f"r23_{tag}"
+        shutil.copytree(base_conf, case_dir)
+        _mutate_qrec(case_dir, mut)
+        _assert_rejected_19(case_dir, "readmit_quarantine_binding_mismatch", tag)
+
+    # Positive 4: run_files legal write-date partition (2026-11-16/run-01.jsonl != trade date 2026-11-13) & same-day revision
+    snap_rf = tmp_path / "r23_snap_run_files"
+    rf_p1 = snap_rf / "normalized" / "tw_price_daily" / "2026-11-16" / "run-01.jsonl"
+    rf_p1.parent.mkdir(parents=True, exist_ok=True)
+    rf_body_bad = {
+        "symbol": f"{sym}.TWSE",
+        "date": day,
+        "open": 100.0,
+        "high": 110.0,
+        "low": 95.0,
+        "close": 120.0,
+        "volume": int(vol),
+        "available_time": f"{day}T14:30:00+08:00",
+    }
+    rf_p1.write_text(json.dumps({"source_id": "src-rf-1", "metadata": {"body": rf_body_bad}}) + "\n", encoding="utf-8")
+
+    base_rf = tmp_path / "r23_run_files_base"
+    build(base_rf)
+    _drop_base_sessions(base_rf)
+    store_rf = IntradayStore(base_rf / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    store_rf.put_symbol_day(
+        sym,
+        day,
+        [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)],
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_rf,
+        OfficialDaily.from_snapshot(snap_rf, session_date=day, symbols=[sym], reader="run_files"),
+        sym,
+        day,
+        CFG,
+        clock=lambda: q_ts,
+    ).outcome == "fail"
+
+    rf_p2 = snap_rf / "normalized" / "tw_price_daily" / "2026-11-17" / "run-02.jsonl"
+    rf_p2.parent.mkdir(parents=True, exist_ok=True)
+    rf_body_ok = {**rf_body_bad, "close": 104.0}
+    rf_p1.unlink()
+    rf_p2.write_text(json.dumps({"source_id": "src-rf-2", "metadata": {"body": rf_body_ok}}) + "\n", encoding="utf-8")
+    store_rf.clock = lambda: res_ts
+    assert readmit_after_refetch(
+        store_rf,
+        OfficialDaily.from_snapshot(snap_rf, session_date=day, symbols=[sym], reader="run_files"),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_rf, "pos_run_files_write_date_a")
+
+    # Same-day revision via run_files (Shape B)
+    rf_p3 = snap_rf / "normalized" / "tw_price_daily" / "2026-11-18" / "run-03.jsonl"
+    rf_p3.parent.mkdir(parents=True, exist_ok=True)
+    rf_body_rev = {**rf_body_ok, "close": 104.2}
+    rf_p2.unlink()
+    rf_p3.write_text(json.dumps({"source_id": "src-rf-3", "metadata": {"body": rf_body_rev}}) + "\n", encoding="utf-8")
+    store_rf.clock = lambda: re2_ts
+    assert reconcile_symbol_day(
+        store_rf,
+        OfficialDaily.from_snapshot(snap_rf, session_date=day, symbols=[sym], reader="run_files"),
+        sym,
+        day,
+        CFG,
+        clock=lambda: re2_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_rf, "pos_run_files_write_date_b")
+
+    # Negative 9: run_files sidecar pointing to daily_bars manifest path
+    for tag, bad_p in [
+        ("rf_neg_db_1110", f"daily_bars/_manifest/date={day_other}.json"),
+        ("rf_neg_db_1113", f"daily_bars/_manifest/date={day}.json"),
+    ]:
+        case_dir = tmp_path / f"r23_{tag}"
+        shutil.copytree(base_rf, case_dir)
+        _mutate_sidecar(case_dir, lambda r: r["source_refs"]["official"].update(path=bad_p))
+        _assert_rejected_19(case_dir, "official_source_ref_invalid", tag)
+
+    # Positive 5: daily_bars + 4-component volume_basis unchanged
+    snap_vb = tmp_path / "r23_snap_vb"
+    DailyBarsStore(snap_vb).write_day(
+        day,
+        [_db_row(day, close=120.0, run_id="r23-vb-bad")],
+        ingest_run_id="r23-vb-bad",
+    )
+    comp_dir = snap_vb / "normalized" / "tw_price_daily_volume_components"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    comp_lines = [
+        json.dumps({
+            "source_id": f"comp-{idx}",
+            "metadata": {
+                "available_time": f"{day}T06:30:00Z",
+                "body": {
+                    "symbol": sym,
+                    "date": day,
+                    "market": "TWSE",
+                    "category": cat,
+                    "volume": 1000,
+                    "unit": "shares",
+                },
+            },
+        })
+        for idx, cat in enumerate(CFG.volume_component_categories)
+    ]
+    (comp_dir / f"{day}.jsonl").write_text("\n".join(comp_lines) + "\n", encoding="utf-8")
+    base_vb = tmp_path / "r23_db_vb_base"
+    build(base_vb)
+    _drop_base_sessions(base_vb)
+    store_vb = IntradayStore(base_vb / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    store_vb.put_symbol_day(
+        sym,
+        day,
+        [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)],
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z"),
+    )
+    assert reconcile_symbol_day(
+        store_vb,
+        OfficialDaily.from_snapshot(snap_vb, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        CFG,
+        clock=lambda: q_ts,
+    ).outcome == "fail"
+    # 4000 non-regular shares across 4 components -> total minus components == 271*100*1000
+    vb_ok_row = _db_row(day, close=104.0, run_id="r23-vb-ok")
+    vb_ok_row["volume"] = vol + 4000.0
+    vb_ok_row["content_hash"] = _row_hash(vb_ok_row)
+    DailyBarsStore(snap_vb).write_day(day, [vb_ok_row], ingest_run_id="r23-vb-ok")
+    store_vb.clock = lambda: res_ts
+    assert readmit_after_refetch(
+        store_vb,
+        OfficialDaily.from_snapshot(snap_vb, session_date=day, symbols=[sym], reader="daily_bars"),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    ).outcome == "pass"
+    _assert_passed_20(base_vb, "pos_db_volume_basis")

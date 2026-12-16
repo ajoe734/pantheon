@@ -503,21 +503,99 @@ def check_store_origin(store, symbol, day, fetched):
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
+_UNSET = object()
+
+
+def verify_official_ref(
+    official,
+    day,
+    label,
+    *,
+    expected_sha=_UNSET,
+    official_available_at=None,
+    stamp_ts=ts,
+    missing_code="missing_native_source_refs",
+    hash_code="official_source_hash_mismatch",
+    invalid_code="official_source_ref_invalid",
+):
+    """Verify one native official source_ref (run_files or daily_bars) against its session day."""
+    is_dict = isinstance(official, dict)
+    path = official.get("path") if is_dict else None
+    line_sha = official.get("line_sha256") if is_dict else None
+    gaps = []
+    if expected_sha is not _UNSET and (not isinstance(expected_sha, str) or not expected_sha.strip()):
+        gaps.append(f"{label}:official_row_hash")
+    if not isinstance(path, str) or not path.strip():
+        gaps.append(f"{label}:source_refs.official.path")
+    if not isinstance(line_sha, str) or not line_sha.strip():
+        gaps.append(f"{label}:source_refs.official.line_sha256")
+    if gaps:
+        if missing_code == "missing_native_source_refs":
+            raise Unproven(missing_code, gaps)
+        raise Unproven(missing_code)
+    need(
+        HEX64.fullmatch(line_sha)
+        and line_sha.strip("0")
+        and (expected_sha is _UNSET or line_sha == expected_sha),
+        hash_code,
+    )
+    need(
+        path == path.strip()
+        and not Path(path).is_absolute()
+        and "\\" not in path
+        and "\x00" not in path
+        and ".." not in Path(path).parts,
+        invalid_code,
+    )
+
+    if "reader" in official:
+        need(official["reader"] == "daily_bars", invalid_code)
+        digest = official.get("content_digest")
+        if not isinstance(digest, str) or not digest.strip():
+            if missing_code == "missing_native_source_refs":
+                raise Unproven(missing_code, [f"{label}:source_refs.official.content_digest"])
+            raise Unproven(missing_code)
+        need(
+            set(official.keys()) == {"reader", "path", "line", "line_sha256", "content_digest", "source_id"},
+            invalid_code,
+        )
+        need(path == f"daily_bars/_manifest/date={day}.json", invalid_code)
+        need(official["line"] is None and official["source_id"] is None, invalid_code)
+        need(HEX64.fullmatch(digest) and digest.strip("0"), invalid_code)
+        if official_available_at is not None:
+            need(stamp_ts(official_available_at) == datetime.fromisoformat(f"{day}T14:30:00+08:00"), invalid_code)
+        return "daily_bars", line_sha, digest
+
+    # run_files reader (intraday_reconcile.py:548-549): write-date partition paths remain valid.
+    need(set(official.keys()) <= {"path", "line", "line_sha256", "source_id"}, invalid_code)
+    need(
+        not path.startswith("daily_bars/")
+        and "daily_bars/_manifest/" not in path
+        and path.endswith(".jsonl"),
+        invalid_code,
+    )
+    line_no = official.get("line")
+    need(type(line_no) is int and line_no >= 1, invalid_code)
+    if "source_id" in official and official["source_id"] is not None:
+        sid = official["source_id"]
+        need(isinstance(sid, str) and bool(sid.strip()) and sid == sid.strip(), invalid_code)
+    return "run_files", line_sha, None
+
+
 def check_official_source_ref(rec, day, symbol):
-    """Verify the sidecar's official source ref hash against official_row_hash."""
+    """Verify the sidecar's official source ref (run_files or daily_bars) against official_row_hash and day."""
     label = f"reconciliation record {day}/{symbol}.json"
     refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
-    official = refs.get("official") if isinstance(refs.get("official"), dict) else {}
-    wanted = {
-        "official_row_hash": rec.get("official_row_hash"),
-        "source_refs.official.path": official.get("path"),
-        "source_refs.official.line_sha256": official.get("line_sha256"),
-    }
-    gaps = [f"{label}:{k}" for k, v in wanted.items() if not isinstance(v, str) or not v.strip()]
-    if gaps:
-        raise Unproven("missing_native_source_refs", gaps)
-    line = wanted["source_refs.official.line_sha256"]
-    need(HEX64.fullmatch(line) and line.strip("0") and line == wanted["official_row_hash"], "official_source_hash_mismatch")
+    official = refs.get("official") if isinstance(refs.get("official"), dict) else None
+    stamp_ts = recovery_ts if rec.get("kind") == "readmitted" else ts
+    verify_official_ref(
+        official,
+        day,
+        label,
+        expected_sha=rec.get("official_row_hash"),
+        official_available_at=rec.get("official_available_at"),
+        stamp_ts=stamp_ts,
+    )
     return refs
 
 
@@ -697,7 +775,7 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
 
 def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=None, *,
                                q_stored_at=None, rec_official_sha=None, rec_official_vals=None,
-                               rec_official_available_at=None):
+                               rec_official_available_at=None, rec_official_reader=None):
     """Verify original quarantine references (raw envelope, shard, incoming refs, and detail content)."""
     store_root = Path(store.root).resolve()
     raw_dir = store.raw_path(code, day).parent.resolve()
@@ -1035,12 +1113,16 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             if detail_minute is None:
                 raise Unproven("missing_native_source_refs", [f"{q_label}:detail.source_refs.minute"])
             ref_official = detail_refs.get("official")
-            need(isinstance(ref_official, dict)
-                 and isinstance(ref_official.get("path"), str) and bool(ref_official["path"].strip())
-                 and isinstance(ref_official.get("line_sha256"), str)
-                 and bool(HEX64.fullmatch(ref_official["line_sha256"]))
-                 and bool(ref_official["line_sha256"].strip("0")),
-                 "readmit_quarantine_binding_mismatch")
+            ref_reader, ref_off_sha, _ref_digest = verify_official_ref(
+                ref_official,
+                day,
+                f"{q_label}:detail",
+                missing_code="readmit_quarantine_binding_mismatch",
+                hash_code="readmit_quarantine_binding_mismatch",
+                invalid_code="readmit_quarantine_binding_mismatch",
+            )
+            if ref_reader == "daily_bars":
+                need(checked_at >= datetime.fromisoformat(f"{day}T14:30:00+08:00"), "readmit_quarantine_binding_mismatch")
             vb = detail_refs.get("volume_basis")
             need(isinstance(vb, dict) and vb.get("status") in ("ok", "unavailable"),
                  "readmit_quarantine_binding_mismatch")
@@ -1106,12 +1188,14 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             need(isinstance(off, dict) and set(off.keys()) == {*PRICE_FIELDS, "volume"},
                  "readmit_quarantine_binding_mismatch")
             off_vals = {k: dec(off.get(k), "readmit_quarantine_binding_mismatch") for k in (*PRICE_FIELDS, "volume")}
-            if rec_official_sha is not None and ref_official["line_sha256"] == rec_official_sha:
+            if rec_official_sha is not None and ref_off_sha == rec_official_sha:
                 need(off_vals == rec_official_vals, "readmit_quarantine_binding_mismatch")
                 need(
                     rec_official_available_at is None or rec_official_available_at <= checked_at,
                     "readmit_quarantine_binding_mismatch",
                 )
+                if rec_official_reader is not None:
+                    need(ref_reader == rec_official_reader, "readmit_quarantine_binding_mismatch")
             off_row = OfficialRow(code, day, *(off_vals[k] for k in (*PRICE_FIELDS, "volume")), None, {})
             need(vb.get("official_total_volume") in (None, "")
                  or dec(vb["official_total_volume"], "readmit_quarantine_binding_mismatch") == off_row.volume,
@@ -1175,19 +1259,30 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                      and len(detail_refs["official"]) == len(off["rows"]),
                      "readmit_quarantine_binding_mismatch")
                 seen_off_by_sha = {}
+                conflict_readers = set()
+                conflict_digests = set()
                 for ref_item, parsed_row in zip(detail_refs["official"], parsed_rows):
-                    need(isinstance(ref_item, dict)
-                         and isinstance(ref_item.get("path"), str) and bool(ref_item["path"].strip())
-                         and isinstance(ref_item.get("line_sha256"), str)
-                         and bool(HEX64.fullmatch(ref_item["line_sha256"]))
-                         and bool(ref_item["line_sha256"].strip("0")),
-                         "readmit_quarantine_binding_mismatch")
-                    item_sha = ref_item["line_sha256"]
+                    item_reader, item_sha, item_digest = verify_official_ref(
+                        ref_item,
+                        day,
+                        f"{q_label}:detail",
+                        missing_code="readmit_quarantine_binding_mismatch",
+                        hash_code="readmit_quarantine_binding_mismatch",
+                        invalid_code="readmit_quarantine_binding_mismatch",
+                    )
+                    conflict_readers.add(item_reader)
+                    if item_reader == "daily_bars":
+                        conflict_digests.add(item_digest)
                     prev_row = seen_off_by_sha.setdefault(item_sha, parsed_row)
                     need(prev_row == parsed_row, "readmit_quarantine_binding_mismatch")
                     if rec_official_sha is not None and item_sha == rec_official_sha:
                         need(parsed_row == tuple(rec_official_vals[k] for k in (*PRICE_FIELDS, "volume")),
                              "readmit_quarantine_binding_mismatch")
+                        if rec_official_reader is not None:
+                            need(item_reader == rec_official_reader, "readmit_quarantine_binding_mismatch")
+                need(len(conflict_readers) == 1, "readmit_quarantine_binding_mismatch")
+                if conflict_readers == {"daily_bars"}:
+                    need(len(conflict_digests) == 1, "readmit_quarantine_binding_mismatch")
 
     elif reason in ("conflicting_duplicate_minute_bars", "unsupported_session_shape"):
         need(detail_minute is None, "readmit_quarantine_binding_mismatch")
@@ -1344,6 +1439,7 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
     refs = check_official_source_ref(rec, day, code)
     rec_off_vals = official_values(rec, label)
     rec_off_sha = refs["official"]["line_sha256"]
+    rec_off_reader = "daily_bars" if refs["official"].get("reader") == "daily_bars" else "run_files"
     rec_off_avail = recovery_ts(rec["official_available_at"])
     readmitted_sha, readmit_shape = readmitted_shape_and_sha(rec, day, code)
     if readmit_shape == "initial":
@@ -1382,7 +1478,7 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
     q_comp_by_sha, orig_fetched_floor = check_quarantine_originals(
         store, code, day, qrec, entry, q_at, q_label, now=now,
         q_stored_at=q_stored_at, rec_official_sha=rec_off_sha, rec_official_vals=rec_off_vals,
-        rec_official_available_at=rec_off_avail,
+        rec_official_available_at=rec_off_avail, rec_official_reader=rec_off_reader,
     )
 
     stored = readmitted_rows(store, code, day)
