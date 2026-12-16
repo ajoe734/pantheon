@@ -246,32 +246,44 @@ async def persona_lifespan(app):
         from services.control_plane.cron.persona_cron_registrar import PersonaCronRegistrar
         from services.persona.pool_autonomy_cycle import governed_discovery_loader
 
-        def _seed_store_reads(persona) -> list:
+        def _source_read_unconfigured(code):
+            # Bounded code the cycle can report (data_needs_unavailable:RuntimeError:<code>); no message text.
+            exc = RuntimeError(code)
+            exc.error_code = code
+            return exc
+
+        def _source_ingest_read(persona, read, **client_options):
             # Background-safe owner read: no request is in flight, so the persona's tenant and the
             # persona service's own admitted source-ingest credential are bound for this read only.
             from services.control_plane.bff.core.owner_reads import authorization, selected_tenant
             from services.control_plane.bff.source_management_client import SourceManagementClient
             from services.service_token_file import configured_service_token
-            # Bounded background read (own per-page and total budget, not the 2 s interactive limit).
-            client = SourceManagementClient(background_seed_read={
-                "page_size": int(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_SIZE", "100")),
-                "max_pages": int(os.getenv("PERSONA_DISCOVERY_SEED_MAX_PAGES", "50")),
-                "page_timeout_seconds": float(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_TIMEOUT_SECONDS", "10")),
-                "budget_seconds": float(os.getenv("PERSONA_DISCOVERY_SEED_BUDGET_SECONDS", "60"))})
+            client = SourceManagementClient(**client_options)
             if not client.configured:
-                raise RuntimeError("seed_store_unconfigured")
+                raise _source_read_unconfigured("seed_store_unconfigured")
             token = configured_service_token("PERSONA_SOURCE_INGEST_SERVICE_TOKEN") or configured_service_token(
                 "PERSONA_POOL_SOURCE_READ_TOKEN"
             )
             if not token:
-                raise RuntimeError("seed_store_credential_unconfigured")
+                raise _source_read_unconfigured("seed_store_credential_unconfigured")
             auth_mark = authorization.set("Bearer " + token)
             tenant_mark = selected_tenant.set(persona["tenant_id"])
             try:
-                return client.list_all()
+                return read(client)
             finally:
                 selected_tenant.reset(tenant_mark)
                 authorization.reset(auth_mark)
+
+        def _seed_store_reads(persona) -> list:
+            # Bounded background read (own per-page and total budget, not the 2 s interactive limit).
+            return _source_ingest_read(persona, lambda client: client.list_all(), background_seed_read={
+                "page_size": int(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_SIZE", "100")),
+                "max_pages": int(os.getenv("PERSONA_DISCOVERY_SEED_MAX_PAGES", "50")),
+                "page_timeout_seconds": float(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_TIMEOUT_SECONDS", "10")),
+                "budget_seconds": float(os.getenv("PERSONA_DISCOVERY_SEED_BUDGET_SECONDS", "60"))})
+
+        def _data_needs_read(persona):
+            return _source_ingest_read(persona, lambda client: client.read_discovery_summary(timeout_seconds=10.0))
 
         def _owner_surface_reads(persona, read):
             # Same owners the operator discovery route uses (bff/personas/service.py), bound to the
@@ -327,6 +339,7 @@ async def persona_lifespan(app):
                     pool_store=_pool_store(),
                     dataset_loader=dataset_loader,
                     discovery_loader=discovery_loader,
+                    data_needs_loader=_data_needs_read,
                     env=env_view,
                 )
             ),
