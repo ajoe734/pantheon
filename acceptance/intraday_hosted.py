@@ -629,11 +629,12 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now):
 
 
 def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=None, *,
-                               rec_official_sha=None, rec_official_vals=None):
+                               q_stored_at=None, rec_official_sha=None, rec_official_vals=None):
     """Verify original quarantine references (raw envelope, shard, incoming refs, and detail content)."""
     store_root = Path(store.root).resolve()
     raw_dir = store.raw_path(code, day).parent.resolve()
     floor = kbar_publication_time(date.fromisoformat(day))
+    write_at = q_at if q_stored_at is None else q_stored_at
     orig_raw_hash = entry.get("raw_response_hash")
     need(qrec.get("original_raw_response_hash") == orig_raw_hash, "readmit_quarantine_binding_mismatch")
     need(qrec.get("incoming_raw_response_hash") == entry.get("incoming_raw_response_hash"),
@@ -646,7 +647,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         need({"path": qrec["incoming_raw_path"], "response_hash": qrec.get("incoming_raw_response_hash")} in q_in_refs,
              "readmit_quarantine_binding_mismatch")
 
-    def _verify_quarantine_raw(raw_path, rel, want_hash):
+    def _verify_quarantine_raw(raw_path, rel, want_hash, upper_bound=q_at):
         if Path(rel).is_absolute() or ".." in Path(rel).parts:
             raise Unproven("raw_source_identity")
         if not raw_path.is_file():
@@ -668,7 +669,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         for holder in (header, quota if isinstance(quota, dict) else {}):
             check_published(holder, got)
         need(got >= floor, "fetched_before_publication")
-        need(got <= q_at, "raw_source_fetched_at_mismatch")
+        need(got <= upper_bound, "raw_source_fetched_at_mismatch")
         return header, raw_rows, got
 
     verified_raw = False
@@ -748,13 +749,21 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     else:
         need(entry.get("row_count") in (0, None), "readmit_quarantine_binding_mismatch")
 
+    raw_main_rel = f"raw/tw_price_1m/{day}/{code}.raw.jsonl.gz"
     verified_incoming_raws = {}
-    for ref in q_in_refs:
+    for idx, ref in enumerate(q_in_refs):
         need(isinstance(ref, dict), "readmit_quarantine_binding_mismatch")
         rel = text(ref.get("path"), "raw_source_identity")
         want_h = ref.get("response_hash")
         need(isinstance(want_h, str) and bool(want_h.strip()), "raw_source_hash_mismatch")
-        verified_incoming_raws[rel] = _verify_quarantine_raw(store_root / rel, rel, want_h)
+        ref_path = store_root / rel
+        need(
+            ref_path.name in (f"{code}.raw.jsonl.gz", f"{code}.raw.conflict-{want_h[:16]}.jsonl.gz"),
+            "raw_source_identity",
+        )
+        need(rel not in verified_incoming_raws, "readmit_quarantine_binding_mismatch")
+        ref_upper = q_at if (rel == raw_main_rel or (idx == 0 and rel != qrec.get("incoming_raw_path"))) else write_at
+        verified_incoming_raws[rel] = _verify_quarantine_raw(ref_path, rel, want_h, upper_bound=ref_upper)
         verified_raw = True
 
     if not verified_raw:
@@ -767,6 +776,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     incoming_count = qrec.get("incoming_row_count")
     need(isinstance(incoming_rows, list) and type(incoming_count) is int and incoming_count == len(incoming_rows),
          "readmit_quarantine_binding_mismatch")
+    incoming_upper = q_at if qrec.get("incoming_raw_path") == raw_main_rel else write_at
     for row in incoming_rows:
         need(isinstance(row, dict) and not row.get("waived") and row.get("replication_eligible") is not False,
              "waived_not_evidence")
@@ -779,7 +789,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             r_got = ts(row["fetched_at"])
             check_published(row, r_got)
             need(r_got >= floor, "fetched_before_publication")
-            need(r_got <= q_at, "raw_source_fetched_at_mismatch")
+            need(r_got <= incoming_upper, "raw_source_fetched_at_mismatch")
 
     if "source_refs" in detail and detail["source_refs"] is not None:
         need(isinstance(detail["source_refs"], dict), "readmit_quarantine_binding_mismatch")
@@ -928,25 +938,15 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  or dec(vb["official_total_volume"], "readmit_quarantine_binding_mismatch") == off_row.volume,
                  "readmit_quarantine_binding_mismatch")
             if vb["status"] == "ok":
-                comps = vb.get("components")
-                need(isinstance(comps, list), "readmit_quarantine_binding_mismatch")
-                if comps:
-                    need(vb.get("basis") == "official_total_minus_non_regular_categories"
-                         and vb.get("component_available_at") not in (None, "")
-                         and ts(vb["component_available_at"]) <= checked_at,
-                         "readmit_quarantine_binding_mismatch")
-                    non_regular = dec(vb.get("non_regular_total"), "readmit_quarantine_binding_mismatch")
-                    comp_vol = dec(vb.get("comparable_volume"), "readmit_quarantine_binding_mismatch")
-                    need(non_regular >= 0 and comp_vol >= 0 and comp_vol == off_row.volume - non_regular,
-                         "readmit_quarantine_binding_mismatch")
-                    basis_eval = {"status": "ok", "volume": comp_vol, "basis": vb["basis"]}
-                else:
-                    need(vb.get("basis") == "official_total" and vb.get("component_available_at") in (None, ""),
-                         "readmit_quarantine_binding_mismatch")
-                    basis_eval = {"status": "ok", "volume": off_row.volume, "basis": "official_total"}
+                comp_vol = check_volume_basis(detail, checked_at, f"{q_label}:detail")
+                basis_eval = {"status": "ok", "volume": comp_vol, "basis": vb["basis"]}
             else:
-                basis_eval = {"status": "unavailable", "reason": vb.get("reason"), "volume": None,
-                              "basis": vb.get("basis", "official_total")}
+                need(isinstance(vb.get("reason"), str) and bool(vb["reason"].strip())
+                     and isinstance(vb.get("components"), list)
+                     and vb.get("basis") == "official_total",
+                     "readmit_quarantine_binding_mismatch")
+                basis_eval = {"status": "unavailable", "reason": vb["reason"], "volume": None,
+                              "basis": vb["basis"]}
             expected_violations = json.loads(_canonical(evaluate_aggregate(expected_agg, off_row, cfg, basis_eval)))
             need(bool(expected_violations) and detail.get("violations") == expected_violations,
                  "readmit_quarantine_binding_mismatch")
@@ -1183,7 +1183,13 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
     no_replay_marks(entry, {k: v for k, v in manifest.items() if k != "symbols"})
     need(entry.get("status") == STATUS_QUARANTINED and entry.get("reason") == qrec["reason"], "quarantine_not_in_manifest")
     need(not entry.get("waived") and entry.get("replication_eligible") is not False, "waived_not_evidence")
+    if entry.get("stored_at") in (None, ""):
+        raise Unproven("invalid_or_missing_time", f"{m_label}/manifest.json:symbols.{code}.stored_at")
+    q_stored_at = ts(entry["stored_at"])
+    need(now is None or q_stored_at <= now, "quarantine_not_yet_recorded")
+    need(q_at <= q_stored_at <= res_at, "readmit_time_order")
     check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=now,
+                               q_stored_at=q_stored_at,
                                rec_official_sha=rec_off_sha, rec_official_vals=rec_off_vals)
 
     stored = readmitted_rows(store, code, day)

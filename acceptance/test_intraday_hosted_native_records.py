@@ -50,6 +50,7 @@ from services.source_ingestion.intraday_backfill import BackfillReport, _store_r
 from services.source_ingestion.intraday_reconcile import (
     OfficialDaily,
     OfficialRow,
+    VolumeComponent,
     read_reconciled_rows,
     read_record,
     readmit_after_refetch,
@@ -1843,3 +1844,211 @@ def test_readmitted_sidecar_config_tolerances_and_shape_a_b_observed_cli(root, t
         assert rb["checks"]["chain:c1"]["reason"] == "observed_not_original_minutes", (missing_key, rb["checks"]["chain:c1"])
         assert any(b["date"] == T and b["reason"] == "observed_not_original_minutes"
                    for b in rb["checks"]["sessions"]["rejected_symbol_days"]), (missing_key, rb["checks"]["sessions"])
+
+
+# ------------------------------------------------------------------ Review Round 6 CLI Regressions
+def test_readmitted_quarantine_volume_basis_components_verified_cli(root, tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    day, sym = "2026-11-13", "2603"
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    comp_avail = datetime.fromisoformat(f"{day}T08:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+
+    bad_rows = [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bars(sym, day)]
+    bad_rows[-1]["close"] = 120.0
+    init_env = raw_kbar_envelope(sym, day, fetched=f"{day}T08:00:00Z", rows=bad_rows)
+    store.clock = lambda: q_ts
+    store.put_symbol_day(sym, day, bad_rows, raw_envelope=init_env)
+
+    base_off = official(sym, day)
+    off_row = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at, base_off.ref, market="TWSE",
+    )
+    comps = [
+        VolumeComponent(
+            sym, day, "TWSE", cat, probe.Decimal("1"), "shares", comp_avail,
+            {"path": "c.jsonl", "line": idx + 1, "line_sha256": _sha256(f"{sym}-{day}-{cat}")},
+        )
+        for idx, cat in enumerate(CFG.volume_component_categories)
+    ]
+    off_daily = OfficialDaily([off_row], [day], comps)
+    q_res = reconcile_symbol_day(store, off_daily, sym, day, CFG, clock=lambda: q_ts)
+    assert q_res.outcome == "fail"
+
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        off_daily,
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass", res
+    code_ok, rep_ok = _run_cli(root)
+    assert code_ok == 0 and rep_ok["verdict"] == "passed", rep_ok
+    assert {"date": day, "symbol": sym, "resolution": "refetch_reconciled_pass"} in rep_ok["checks"]["sessions"]["readmitted"]
+
+    def _mutate_comp0_avail_2099(q):
+        q["detail"]["source_refs"]["volume_basis"]["components"][0]["available_at"] = "2099-01-01T00:00:00Z"
+
+    def _mutate_comp0_avail_0830(q):
+        q["detail"]["source_refs"]["volume_basis"]["components"][0]["available_at"] = f"{day}T08:30:00Z"
+
+    def _mutate_comp0_shares_huge(q):
+        q["detail"]["source_refs"]["volume_basis"]["components"][0]["shares"] = "100000000"
+
+    def _mutate_comp0_shares_two(q):
+        q["detail"]["source_refs"]["volume_basis"]["components"][0]["shares"] = "2"
+
+    negatives = [
+        ("comp_avail_2099", _mutate_comp0_avail_2099, "component_after_reconciled"),
+        ("comp_avail_0830", _mutate_comp0_avail_0830, "component_available_at_mismatch"),
+        ("comp_shares_huge", _mutate_comp0_shares_huge, "components_exceed_official_total"),
+        ("comp_shares_two", _mutate_comp0_shares_two, "volume_basis_invalid"),
+    ]
+    for label, mutate, want_reason in negatives:
+        case_dir = tmp_path / label
+        shutil.copytree(root, case_dir)
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        mutate(qrec)
+        write(qpath, qrec)
+        c_bad, r_bad = _run_cli(case_dir)
+        assert c_bad == 1 and r_bad["verdict"] == "unproven", (label, r_bad)
+        assert day not in r_bad["checks"]["sessions"]["sessions"], (label, r_bad["checks"]["sessions"])
+        assert all(r["date"] != day for r in r_bad["checks"]["sessions"]["readmitted"]), (label, r_bad["checks"]["sessions"])
+        assert any(b["date"] == day and b["reason"] == want_reason
+                   for b in r_bad["checks"]["sessions"]["rejected_symbol_days"]), (label, r_bad["checks"]["sessions"])
+
+    # Positive 1e: legitimate status="unavailable" quarantine (missing 1 component) -> readmit with all 4 passes.
+    unavail_dir = tmp_path / "unavail_vb"
+    build(unavail_dir)
+    u_store = IntradayStore(unavail_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    u_store.clock = lambda: q_ts
+    u_store.put_symbol_day(sym, day, bad_rows, raw_envelope=init_env)
+    u_q = reconcile_symbol_day(u_store, OfficialDaily([off_row], [day], comps[:3]), sym, day, CFG, clock=lambda: q_ts)
+    assert u_q.outcome == "fail"
+    u_qrec = json.loads(u_store.quarantine_path(sym, day).read_text(encoding="utf-8"))
+    assert u_qrec["detail"]["source_refs"]["volume_basis"]["status"] == "unavailable"
+    u_store.clock = lambda: res_ts
+    u_res = readmit_after_refetch(
+        u_store,
+        off_daily,
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert u_res.outcome == "pass", u_res
+    c_u, r_u = _run_cli(unavail_dir)
+    assert c_u == 0 and r_u["verdict"] == "passed", r_u
+    assert {"date": day, "symbol": sym, "resolution": "refetch_reconciled_pass"} in r_u["checks"]["sessions"]["readmitted"]
+
+
+def test_repeated_same_reason_backfill_quarantine_readmit_and_write_time_bounds_cli(root, tmp_path):
+    import shutil
+
+    day, sym = "2026-11-12", "2603"
+    store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    q1_ts = datetime.fromisoformat(f"{day}T08:15:00+00:00")
+    q2_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rf_ts = f"{day}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+
+    _quarantine_via_backfill_conflict(store, sym, day, fetched=f"{day}T08:00:00Z", q_ts=q1_ts)
+    _quarantine_via_backfill_conflict(store, sym, day, fetched=f"{day}T08:30:00Z", q_ts=q2_ts)
+
+    qrec = json.loads(store.quarantine_path(sym, day).read_text(encoding="utf-8"))
+    assert qrec["quarantined_at"] == f"{day}T08:15:00Z"
+    assert len(qrec["incoming_raw_refs"]) == 2
+    manifest = store.read_manifest(day)
+    assert manifest["symbols"][sym]["stored_at"] == f"{day}T09:00:00Z"
+
+    base_off = official(sym, day)
+    rev_off = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+        base_off.volume, base_off.available_at,
+        {**base_off.ref, "line_sha256": _sha256(f"{sym}-{day}-revised")},
+    )
+    store.clock = lambda: res_ts
+    res = readmit_after_refetch(
+        store,
+        OfficialDaily([rev_off], [day]),
+        sym,
+        day,
+        [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
+        CFG,
+        raw_envelope=raw_kbar_envelope(sym, day, fetched=rf_ts),
+        clock=lambda: res_ts,
+    )
+    assert res.outcome == "pass", res
+    assert len(read_reconciled_rows(store, sym, day)) == 271
+
+    code_ok, rep_ok = _run_cli(root)
+    assert code_ok == 0 and rep_ok["verdict"] == "passed", rep_ok
+    assert day in rep_ok["checks"]["sessions"]["sessions"]
+    assert {"date": day, "symbol": sym, "resolution": "refetch_reconciled_pass"} in rep_ok["checks"]["sessions"]["readmitted"]
+
+    def _tamper_raw_fetched(raw_path, new_fetched):
+        with gzip.open(raw_path, "rt", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        lines[0]["_envelope"]["fetched_at"] = new_fetched
+        if isinstance(lines[0]["_envelope"].get("quota_meta"), dict):
+            lines[0]["_envelope"]["quota_meta"]["fetched_at"] = new_fetched
+        with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+
+    # Negative 2a: 1st raw fetched_at tampered to 08:20Z (> q_at 08:15Z, < stored_at 09:00Z) -> rejected.
+    neg2a = tmp_path / "first_raw_after_q_at"
+    shutil.copytree(root, neg2a)
+    _tamper_raw_fetched(neg2a / "store" / qrec["incoming_raw_refs"][0]["path"], f"{day}T08:20:00Z")
+    c2a, r2a = _run_cli(neg2a)
+    assert c2a == 1 and r2a["verdict"] == "unproven"
+    assert any(b["date"] == day and b["reason"] == "raw_source_fetched_at_mismatch"
+               for b in r2a["checks"]["sessions"]["rejected_symbol_days"])
+
+    # Negative 2b: 2nd conflict raw + incoming_rows fetched_at tampered to 09:05Z (> stored_at 09:00Z) -> rejected.
+    neg2b = tmp_path / "second_raw_after_stored_at"
+    shutil.copytree(root, neg2b)
+    _tamper_raw_fetched(neg2b / "store" / qrec["incoming_raw_refs"][1]["path"], f"{day}T09:05:00Z")
+    q2b_path = neg2b / "store" / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json"
+    q2b = json.loads(q2b_path.read_text(encoding="utf-8"))
+    for row in q2b["incoming_rows"]:
+        row["fetched_at"] = f"{day}T09:05:00Z"
+    write(q2b_path, q2b)
+    c2b, r2b = _run_cli(neg2b)
+    assert c2b == 1 and r2b["verdict"] == "unproven"
+    assert any(b["date"] == day and b["reason"] == "raw_source_fetched_at_mismatch"
+               for b in r2b["checks"]["sessions"]["rejected_symbol_days"])
+
+    # Negative 2c-2f: manifest stored_at ordering/future/missing checks.
+    manifest_cases = [
+        ("stored_before_q_at", lambda e: e.__setitem__("stored_at", f"{day}T08:10:00Z"), "readmit_time_order", None),
+        ("stored_after_res_at", lambda e: e.__setitem__("stored_at", f"{day}T10:05:00Z"), "readmit_time_order", None),
+        ("stored_future_2099", lambda e: e.__setitem__("stored_at", "2099-01-01T00:00:00Z"), "quarantine_not_yet_recorded", None),
+        ("stored_missing", lambda e: e.pop("stored_at", None), "invalid_or_missing_time",
+         f"normalized/tw_price_1m/{day}/manifest.json:symbols.{sym}.stored_at"),
+    ]
+    for label, mutate, want_reason, want_missing in manifest_cases:
+        case_dir = tmp_path / label
+        shutil.copytree(root, case_dir)
+        mpath = case_dir / "store" / "normalized" / "tw_price_1m" / day / "manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mutate(mdata["symbols"][sym])
+        write(mpath, mdata)
+        cb, rb = _run_cli(case_dir)
+        assert cb == 1 and rb["verdict"] == "unproven", (label, rb)
+        assert any(b["date"] == day and b["reason"] == want_reason
+                   for b in rb["checks"]["sessions"]["rejected_symbol_days"]), (label, rb["checks"]["sessions"])
+        if want_missing is not None:
+            assert want_missing in rb["missing"], (label, rb["missing"])

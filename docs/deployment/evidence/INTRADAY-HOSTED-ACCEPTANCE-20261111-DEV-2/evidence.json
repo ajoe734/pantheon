@@ -69,6 +69,10 @@
     "2_same_official_hash_ohlcv_consistency": "check_readmitted_origin passes sidecar official_values and source_refs.official.line_sha256 to check_quarantine_originals; matching line_sha256 across quarantine detail.official (or reconciliation_official_row_conflict items) and readmitted sidecar official must agree on OHLCV while distinct-hash revisions stay accepted.",
     "3_sidecar_config_tolerances_and_shape_a_b_observed": "day_rows requires non-empty config_hash and tolerances matching load_config(); check_original_minutes enforces exact native observed key sets per shape (Shape A 6 keys vs Shape B and normal reconciled 9 keys, rejecting booleans and missing or extra keys)."
   },
+  "review_round_6_hardening": {
+    "1_detail_volume_basis_per_component_verification": "check_quarantine_originals now delegates status=='ok' detail.source_refs.volume_basis verification directly to check_volume_basis(detail, checked_at, ...), verifying every configured component category, single valid market, supported unit, non-negative shares, recomputed non_regular_total/comparable_volume, component_available_at == max(components[*].available_at) <= checked_at, while preserving empty-component official_total and legitimate status=='unavailable' quarantines without changing official volume basis policy.",
+    "2_repeated_same_reason_write_time_bounds": "check_readmitted_origin requires and validates manifest entry stored_at (q_at <= q_stored_at <= res_at and <= now) and passes q_stored_at to check_quarantine_originals; original accepted raw/add/shard sources and initial raw.jsonl.gz remain bounded by q_at, while subsequent same-reason conflict raw envelopes and incoming_rows are bounded by the verified manifest write time q_stored_at, preserving original source and readmission timing checks."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -77,24 +81,25 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 61,
+      "total_collected": 63,
       "batches": [
-        "Slice 0:20: 20 passed in 10.49s (exit 0)",
-        "Slice 20:40: 20 passed in 50.01s (exit 0)",
-        "Slice 40:61 (includes Round 4 & Round 5 CLI regressions): 21 passed in 173.72s (exit 0)"
+        "Slice 0:20: 20 passed in 6.63s (exit 0)",
+        "Slice 20:40: 20 passed in 28.63s (exit 0)",
+        "Slice 40:52: 12 passed in 45.19s (exit 0)",
+        "Slice 52:63 (includes Round 5 & Round 6 CLI regressions): 11 passed in 141.93s (exit 0)"
       ],
-      "summary": "61 passed / 61 collected (0 failed, 0 skipped)"
+      "summary": "63 passed / 63 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:58: 58 passed in 31.18s (exit 0)",
-        "Slice 58:116: 58 passed in 30.89s (exit 0)",
-        "Slice 116:174: 58 passed in 29.71s (exit 0)",
-        "Slice 174:232: 58 passed in 82.08s (exit 0)",
-        "Slice 232:290: 58 passed in 60.04s (exit 0)",
-        "Slice 290:348: 58 passed in 40.27s (exit 0)"
+        "Slice 0:58: 58 passed in 31.53s (exit 0)",
+        "Slice 58:116: 58 passed in 32.39s (exit 0)",
+        "Slice 116:174: 58 passed in 25.42s (exit 0)",
+        "Slice 174:232: 58 passed in 60.02s (exit 0)",
+        "Slice 232:290: 58 passed in 46.06s (exit 0)",
+        "Slice 290:348: 58 passed in 30.84s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 6 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
@@ -103,6 +108,10 @@
       "positive_put_symbol_day_batch_and_existing_key_readmit": "exit 0, verdict=passed with matching incoming_raw_path + raw_envelope",
       "positive_official_revision_different_hash": "exit 0, verdict=passed on revised OfficialRow line_sha256",
       "positive_shape_b_reconcile_rewrite": "exit 0, verdict=passed with 9 observed keys and source_refs.minute.readmitted_rows_sha256",
+      "positive_volume_basis_4_components_and_unavailable_quarantine": "exit 0, verdict=passed for 4-component TWSE status=ok quarantine->readmit and 3-component status=unavailable quarantine->readmit",
+      "positive_repeated_same_reason_backfill_quarantine": "exit 0, verdict=passed when 2nd same-reason backfill quarantine at 09:00Z preserves quarantined_at=08:15Z, stored_at=09:00Z, 2 incoming_raw_refs, and 271 readmitted rows",
+      "negative_volume_basis_component_tampering": "exit 1, verdict=unproven (components[0].available_at=2099 -> component_after_reconciled; 08:30Z -> component_available_at_mismatch; shares=100000000 -> components_exceed_official_total; shares=2 -> volume_basis_invalid)",
+      "negative_repeated_quarantine_write_time_tampering": "exit 1, verdict=unproven (1st raw fetched_at 08:20Z -> raw_source_fetched_at_mismatch; 2nd conflict raw+incoming_rows 09:05Z -> raw_source_fetched_at_mismatch; manifest stored_at 08:10Z/10:05Z -> readmit_time_order; 2099 -> quarantine_not_yet_recorded; missing stored_at -> invalid_or_missing_time)",
       "negative_batch_and_existing_key_quarantine_tampering": "exit 1, verdict=unproven (incoming_rows.close=9999 -> readmit_quarantine_binding_mismatch; incoming_rows.fetched_at -> raw_source_fetched_at_mismatch; missing incoming_raw_path / raw_envelope=None -> missing_native_raw_source)",
       "negative_same_official_hash_contradiction": "exit 1, verdict=unproven, chain:c1 + sessions reason=readmit_quarantine_binding_mismatch when official.open=100.5 shares line_sha256",
       "negative_missing_or_tampered_config_tolerances_and_observed": "exit 1, verdict=unproven (deleted config_hash/tolerances -> missing_native_fields; price_pct=0.99 / wrong config_hash -> reconciliation_config_mismatch; Shape A extra/missing observed or Shape B missing raw_volume/coverage/longest_missing_run -> observed_not_original_minutes)",
