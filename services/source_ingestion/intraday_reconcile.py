@@ -25,6 +25,7 @@ import gzip
 import hashlib
 import json
 import re
+from bisect import bisect_left
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -457,6 +458,133 @@ class _ReportWindow:
         return sorted(self.available)[:self.limit]
 
 
+def _symbol_case_intervals(bare_symbols: Iterable[str]) -> list[tuple[str, str]]:
+    """Sorted, merged UTF-8 string bounds covering all case variants of ``bare_symbols`` and venue suffixes."""
+    raw: list[tuple[str, str]] = []
+    for sym in bare_symbols:
+        text = str(sym).strip()
+        if not text:
+            continue
+        first_cased = next((i for i, ch in enumerate(text) if ch.upper() != ch.lower()), None)
+        if first_cased is None:
+            raw.append((text, f"{text}.twse"))
+        else:
+            prefix = text[:first_cased]
+            ch = text[first_cased]
+            rest = text[first_cased + 1:]
+            rest_lo = "".join(min(c.upper(), c.lower()) for c in rest)
+            rest_hi = "".join(max(c.upper(), c.lower()) for c in rest)
+            for head_ch in sorted({ch.upper(), ch.lower()}):
+                raw.append((f"{prefix}{head_ch}{rest_lo}", f"{prefix}{head_ch}{rest_hi}.twse"))
+    if not raw:
+        return []
+    raw.sort()
+    merged: list[tuple[str, str]] = [raw[0]]
+    for lo, hi in raw[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _range_overlaps(intervals: Sequence[tuple[str, str]], ends: Sequence[str], rmin: str, rmax: str) -> bool:
+    idx = bisect_left(ends, rmin)
+    return idx < len(intervals) and intervals[idx][0] <= rmax
+
+
+def _discover_daily_bars_case_variants(
+    store: Any,
+    dates: Sequence[str],
+    manifests: Mapping[str, Mapping[str, Any]],
+    target_bare: frozenset[str],
+    canonical_forms: set[str],
+) -> set[str]:
+    """Discover actually-stored non-canonical-case spellings for ``target_bare`` without scanning the market."""
+    from .daily_bars_store import STATUS_ONLY_KIND, DailyBarsCorrupt, _require_pyarrow
+
+    intervals = _symbol_case_intervals(target_bare)
+    if not intervals or not dates:
+        return set()
+    ends = [hi for _, hi in intervals]
+    _, pq = _require_pyarrow()
+    meta_cache = getattr(store, "_meta_cache", None)
+    manifest_cache = getattr(store, "_manifest_cache", None)
+    found: set[str] = set()
+
+    def _raise_changed_or_corrupt(day: str, manifest: Mapping[str, Any], message: str, exc: Exception | None = None) -> None:
+        if isinstance(manifest_cache, dict):
+            manifest_cache.pop(day, None)
+        if store._manifest(day) != manifest:
+            raise ReconcileError(f"daily bars changed during reconciliation for {day}")
+        raise DailyBarsCorrupt(message) from exc
+
+    for day in dates:
+        manifest = manifests.get(day) or {}
+        for entry in manifest.get("files") or ():
+            if entry.get("kind") == STATUS_ONLY_KIND:
+                continue
+            min_sym, max_sym = entry.get("min_symbol"), entry.get("max_symbol")
+            if isinstance(min_sym, str) and isinstance(max_sym, str) and not _range_overlaps(intervals, ends, min_sym, max_sym):
+                continue
+            path = store.bars_dir / entry["path"]
+            try:
+                st = path.stat()
+            except FileNotFoundError as exc:
+                _raise_changed_or_corrupt(
+                    day, manifest, f"daily bars partition {day} lists a file that does not exist", exc
+                )
+            if st.st_size != int(entry["bytes"]):
+                _raise_changed_or_corrupt(
+                    day, manifest, f"daily bars file {entry['path']} has a different size than its manifest"
+                )
+            sig = (st.st_mtime_ns, st.st_size)
+            hit = meta_cache.get(path) if isinstance(meta_cache, dict) else None
+            handle = None
+            if hit is None or hit[0] != sig:
+                if isinstance(meta_cache, dict) and len(meta_cache) > 4096:
+                    meta_cache.clear()
+                try:
+                    handle = pq.ParquetFile(path)
+                except FileNotFoundError as exc:
+                    _raise_changed_or_corrupt(
+                        day, manifest, f"daily bars partition {day} lists a file that does not exist", exc
+                    )
+                metadata = handle.metadata
+                col = metadata.schema.names.index("symbol")
+                bounds = []
+                for rg_idx in range(metadata.num_row_groups):
+                    stats = metadata.row_group(rg_idx).column(col).statistics
+                    bounds.append((stats.min, stats.max) if stats is not None and stats.has_min_max else None)
+                hit = (sig, metadata, bounds)
+                if isinstance(meta_cache, dict):
+                    meta_cache[path] = hit
+            _, metadata, bounds = hit
+            groups = [
+                rg_idx for rg_idx, b in enumerate(bounds)
+                if b is None or not (isinstance(b[0], str) and isinstance(b[1], str)) or _range_overlaps(intervals, ends, b[0], b[1])
+            ]
+            if not groups:
+                continue
+            try:
+                reader_handle = handle or pq.ParquetFile(path, metadata=metadata)
+                col_values = reader_handle.read_row_groups(groups, columns=["symbol"], use_threads=False)["symbol"].to_pylist()
+            except FileNotFoundError as exc:
+                _raise_changed_or_corrupt(
+                    day, manifest, f"daily bars partition {day} lists a file that does not exist", exc
+                )
+            for raw_sym in col_values:
+                if (
+                    isinstance(raw_sym, str)
+                    and raw_sym == raw_sym.strip()
+                    and raw_sym not in canonical_forms
+                    and _bare(raw_sym) in target_bare
+                ):
+                    found.add(raw_sym)
+    return found
+
+
 class OfficialDaily:
     """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl)."""
 
@@ -679,10 +807,17 @@ class OfficialDaily:
                 dates = [d for d in dates if d in selection.days]
                 # Request exact forms in the same order as the full read. any_form
                 # would reject duplicate forms before reconciliation can compare them.
-                names = sorted({form for sym in selection.symbols for form in symbol_forms(sym)})
-                if names or report is None:
+                canonical_forms = {form for sym in selection.symbols for form in symbol_forms(sym)}
+                if canonical_forms or report is None:
                     manifests = {day: store._manifest(day) for day in dates}
                     digests = {day: manifest.get("content_digest") for day, manifest in manifests.items()}
+                if canonical_forms and dates:
+                    extra_variants = _discover_daily_bars_case_variants(
+                        store, dates, manifests, selection.symbols, canonical_forms
+                    )
+                    names = sorted(canonical_forms | extra_variants)
+                else:
+                    names = sorted(canonical_forms)
             rows: list[OfficialRow] = []
             skipped = 0
             for i in range(0, len(names), MAX_SYMBOLS):
