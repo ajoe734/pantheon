@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+import os
 from typing import Any, Mapping, Sequence
 import uuid
 
@@ -22,7 +23,26 @@ _CONTEXT_FIELDS = frozenset({
     "require_citations", "as_of", "filters", "keyword_terms", "signature", *_LIST_FIELDS,
 })
 SIGNING_KEY_ENV = "PANTHEON_REPLAY_CONTEXT_KEY"
+MAX_REPLAY_CONTEXT_BYTES = 8192
 _TIME_FILTERS = ("event_time_gte", "event_time_lte", "available_time_lte")
+
+
+def configured_signing_key(env: Mapping[str, str] | None = None) -> bytes | None:
+    """Return the configured replay signing key bytes, or None when unset/blank."""
+    source = os.environ if env is None else env
+    raw = source.get(SIGNING_KEY_ENV)
+    if raw is None or not raw.strip():
+        return None
+    return raw.encode("utf-8")
+
+
+def serialized_replay_context_bytes(entry: Mapping[str, Any]) -> int:
+    """Return UTF-8 byte length using PostgreSQL jsonb::text spacing as an upper bound."""
+    try:
+        raw = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(", ", ": "))
+        return len(raw.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ReplayContextError("access_context_invalid", "invalid UTF-8") from None
 
 
 def sign_context(key: bytes, query_text: str, entry: Mapping[str, Any]) -> str:
@@ -185,6 +205,8 @@ def build_replay_context(
     }
     _validate_fields(entry)
     entry["signature"] = sign_context(signing_key, query_text, entry)
+    if serialized_replay_context_bytes(entry) > MAX_REPLAY_CONTEXT_BYTES:
+        raise ReplayContextError("access_context_oversized", f"exceeds {MAX_REPLAY_CONTEXT_BYTES} bytes")
     return entry
 
 
@@ -197,9 +219,13 @@ def recorded_context(
     expected_query_log_id: str | None = None,
 ) -> tuple[SearchAccessContext, SearchRequest]:
     """Verify a signed context against the logged row before reconstructing the query."""
-    if not isinstance(entry, Mapping):
+    if entry is None:
         raise ReplayContextError("access_context_unavailable")
+    if not isinstance(entry, Mapping):
+        raise ReplayContextError("access_context_invalid", "entry must be a mapping")
     _validate_fields(entry)
+    if serialized_replay_context_bytes(entry) > MAX_REPLAY_CONTEXT_BYTES:
+        raise ReplayContextError("access_context_oversized", f"exceeds {MAX_REPLAY_CONTEXT_BYTES} bytes")
     row_log_id = row_query_log_id(row)
     if entry["query_log_id"] != row_log_id:
         raise ReplayContextError("access_context_mismatch", "query_log_id")
