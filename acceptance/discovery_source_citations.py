@@ -184,7 +184,12 @@ def main(argv=None) -> int:
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--queue", type=Path, required=True)
     parser.add_argument("--tenant-id", required=True)
-    parser.add_argument("--since", type=int, default=0, help="inclusive outbox enqueue time (Unix seconds)")
+    parser.add_argument(
+        "--since", type=int, default=0,
+        help="Inclusive outbox enqueue time in Unix seconds (default 0 scans all cards). "
+             "The queue can prune source text seven days after processing by default. "
+             "A pruned version in scope fails verification with missing_version.",
+    )
     args = parser.parse_args(argv)
     report = check(args.ledger, args.queue, args.tenant_id, args.since)
     print(json.dumps(report, sort_keys=True))

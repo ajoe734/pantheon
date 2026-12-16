@@ -78,6 +78,7 @@ def snapshots(tmp_path):
     def add(source, origin, *, card=None, at=100):
         job = queue.enqueue_source_record(source, enqueued_at=at)
         ledger.put_card(source.source_id, job.source_digest, card or _card(source, origin))
+        return job
 
     return ledger_path, queue_path, add
 
@@ -200,6 +201,24 @@ def test_only_attributable_weekly_themes_count(snapshots, theme, issue):
     assert result["verdict"] == "failed"
     assert result["missing_origins"] == ["community_theme"]
     assert result["errors"] == {"origin_mismatch" if issue == "raw_post" else "invalid_weekly_theme": 1}
+
+
+def test_pruned_history_fails_unless_outside_requested_window(snapshots, theme):
+    ledger, queue, add = snapshots
+    jobs = DistillationJobQueue(queue)
+    old = add(replace(PAPER, source_id="old-paper"), "paper", at=98)
+    jobs.mark_skipped(old.job_id, reason="needs_data", processed_at=99)
+    current = add(PAPER, "paper", at=100)
+    jobs.mark_skipped(current.job_id, reason="needs_data", processed_at=100)
+    add(theme, "community_theme", at=100)
+    assert jobs.prune(now=100 + 7 * 86400)["payloads"] == 1
+
+    history = probe.check(ledger, queue, TENANT)
+    assert history["verdict"] == "failed"
+    assert history["errors"] == {"missing_version": 1}
+    window = probe.check(ledger, queue, TENANT, since=100)
+    assert window["verdict"] == "passed"
+    assert window["origins"] == history["origins"]
 
 
 def test_never_mix_tenants_or_reuse_an_older_card(snapshots, theme):
