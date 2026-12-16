@@ -1,0 +1,177 @@
+"""Offline only. Build the native owner tables and weekly handoff without a provider."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timezone
+
+import pytest
+
+from acceptance import discovery_source_citations as probe
+from services.source_ingestion.connectors.base import SourceRecord
+from services.source_ingestion.connectors.collector_bundle import (
+    community_theme_rows_from_ledger,
+    community_theme_rows_to_records,
+)
+from services.source_ingestion.distillation_worker import DistillationJobQueue, source_version_digest
+from services.source_ingestion.hypothesis_card import ExtractionLedger, stored_text
+
+TENANT = "tenant-a"
+QUOTE = "月營收持續增加的公司，未來一個月報酬較高。"
+PAPER = SourceRecord("paper-1", "papers", "paper", "private title", "private ref",
+                     metadata={"tenant_id": TENANT, "abstract": "摘要 " + QUOTE})
+
+
+@pytest.fixture
+def theme():
+    post = {
+        "kind": "theme_post", "tenant_id": TENANT, "platform": "ptt",
+        "week": "2026-W47", "day": "2026-11-18", "author": "hashed",
+        "available": "2026-11-18T09:05:00Z", "first_seen": "2026-11-18T09:05:00Z",
+        "event_time": "2026-11-18T09:00:00Z", "source_id": "raw-post",
+        "post_id": "post-1", "excerpt": QUOTE,
+    }
+    rows = community_theme_rows_from_ledger(
+        {"post": post}, now=datetime(2026, 11, 24, tzinfo=timezone.utc),
+    )
+    record, = community_theme_rows_to_records(rows, connector_id="social", collector_source_id="ptt")
+    return record
+
+
+def _card(source, origin):
+    start = stored_text(source.metadata).find(QUOTE)
+    return {
+        "origin": origin, "claim": "private claim", "mechanism": "underreaction",
+        "signal_inputs": ["revenue"], "rule_sketch": "", "horizon": "1m", "universe": "TW",
+        "direction": "long", "conditions": [], "testability": "testable",
+        "cited_spans": [{"source_record_id": source.source_id, "start": start,
+                         "end": start + len(QUOTE), "exact_text": QUOTE}],
+    }
+
+
+def _nested(card):
+    observable = {"dataset": "prices", "field": "close"}
+    for name in ("entry_idea", "screen_idea"):
+        card[name] = {"statement": "idea", "signal_inputs": [observable],
+                      "cited_spans": [card["cited_spans"][0].copy()]}
+    card["predictions"] = [
+        {"statement": "prediction", "observable": observable, "test_kind": "lead_lag",
+         "expected_sign": "+", "window": {"before": 0, "after": 1},
+         "cited_spans": [card["cited_spans"][0].copy()]} for _ in range(2)
+    ]
+
+
+def _write(path, sql, *args):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(sql, args)
+
+
+@pytest.fixture
+def snapshots(tmp_path):
+    ledger_path = tmp_path / "cards ?.sqlite"
+    queue_path = tmp_path / "queue #.sqlite"
+    ledger = ExtractionLedger(ledger_path)
+    queue = DistillationJobQueue(queue_path)
+
+    def add(source, origin, *, card=None, at=100):
+        job = queue.enqueue_source_record(source, enqueued_at=at)
+        ledger.put_card(source.source_id, job.source_digest, card or _card(source, origin))
+
+    return ledger_path, queue_path, add
+
+
+@pytest.mark.parametrize("families", [(), ("news",), ("paper",), ("community_theme",)])
+def test_both_origins_required(snapshots, theme, families):
+    ledger, queue, add = snapshots
+    for origin in families:
+        source = {"news": replace(PAPER, source_type="news"), "paper": PAPER, "community_theme": theme}[origin]
+        add(source, origin)
+    result = probe.check(ledger, queue, TENANT)
+    assert result["verdict"] == "failed"
+    assert result["missing_origins"] == [o for o in probe.ORIGINS if o not in families]
+
+
+def test_cli_native_versions_including_skipped_card_and_all_offsets(snapshots, theme, capsys, tmp_path):
+    ledger, queue, add = snapshots
+    card = _card(theme, "community_theme")
+    _nested(card)
+    card["predictions"][1]["cited_spans"][0].update(start=0, end=1)
+    add(theme, "community_theme", card=card)
+    add(PAPER, "paper")
+    add(replace(PAPER, metadata={**PAPER.metadata, "abstract": QUOTE + " revised"}), "paper")
+    _write(queue, "UPDATE distillation_outbox SET status='skipped', skip_reason='needs_data'")
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert probe.main(["--ledger", str(ledger), "--queue", str(queue), "--tenant-id", TENANT]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert all(value not in output.out for value in (QUOTE, "private", "paper-1", "post-1", TENANT))
+    report = json.loads(output.out)
+    assert report["verdict"] == "passed"
+    assert report["origins"]["paper"]["verified_cards"] == 2
+    assert report["origins"]["paper"]["original_offsets"] == 2
+    assert report["origins"]["community_theme"] == {
+        "cards": 1, "verified_cards": 1, "citations": 5, "original_offsets": 4,
+        "reanchored": 1, "rejected": 0, "missing_text": 0,
+    }
+    assert before == {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("delete_outbox", "unbound_card"), ("delete_version", "missing_version"),
+    ("pruned", "missing_version"), ("other_version", "digest_mismatch"),
+    ("id", "source_mismatch"), ("type", "source_mismatch"), ("tenant", "tenant_mismatch"),
+    ("wrong_key", "unbound_card"), ("malformed", "malformed_record"),
+])
+def test_broken_join_cannot_hide_behind_good_cards(snapshots, theme, change, reason):
+    ledger, queue, add = snapshots
+    add(theme, "community_theme")
+    add(PAPER, "paper")
+    other = replace(PAPER, metadata={**PAPER.metadata, "abstract": "摘要 " + QUOTE + " revised"})
+    add(other, "paper")
+    digest = source_version_digest(PAPER)
+    if change == "delete_outbox":
+        _write(queue, "DELETE FROM distillation_outbox WHERE source_digest=?", digest)
+    elif change == "delete_version":
+        _write(queue, "DELETE FROM distillation_source_versions WHERE source_digest=?", digest)
+    elif change == "wrong_key":
+        _write(ledger, "UPDATE cards SET digest='wrong' WHERE digest=?", digest)
+    else:
+        payload = {
+            "pruned": '{"_pruned":true}', "malformed": "{private",
+            "other_version": json.dumps(other.to_dict()),
+            "id": json.dumps(dict(PAPER.to_dict(), source_id="different")),
+            "type": json.dumps(dict(PAPER.to_dict(), source_type="news")),
+            "tenant": json.dumps(dict(PAPER.to_dict(), metadata={"tenant_id": "tenant-b"})),
+        }[change]
+        _write(queue, "UPDATE distillation_source_versions SET payload_json=? WHERE source_digest=?", payload, digest)
+    result = probe.check(ledger, queue, TENANT)
+    assert result["verdict"] == "failed" and not result["missing_origins"]
+    assert result["errors"] == {reason: 1}
+
+
+@pytest.mark.parametrize("location", ["top", "screen_idea", "entry_idea", "prediction"])
+@pytest.mark.parametrize("issue", ["wrong_source", "short_offset", "normalized_only", "absent"])
+def test_no_dropping_bad_spans_or_echoing_exceptions(snapshots, theme, location, issue, capsys):
+    ledger, queue, add = snapshots
+    add(theme, "community_theme")
+    card = _card(PAPER, "paper")
+    _nested(card)
+    group = card if location == "top" else card["predictions"][1] if location == "prediction" else card[location]
+    span = group["cited_spans"][0]
+    span.update({
+        "wrong_source": {"source_record_id": "other"},
+        "short_offset": {"start": 0, "end": 1, "exact_text": QUOTE[:3]},
+        "normalized_only": {"exact_text": QUOTE.replace("，", ",")},
+        "absent": {"exact_text": "private absent text"},
+    }[issue])
+    add(PAPER, "paper", card=card)
+    assert probe.main(["--ledger", str(ledger), "--queue", str(queue), "--tenant-id", TENANT]) == 1
+    output = capsys.readouterr()
+    assert not output.err
+    report = json.loads(output.out)
+    assert "private" not in str(report) and QUOTE[:3] not in str(report)
+    assert report["missing_origins"] == ["paper"]
+    counts = report["origins"]["paper"]
+    assert (counts["citations"], counts["rejected"], counts["original_offsets"]) == (5, 1, 4)
