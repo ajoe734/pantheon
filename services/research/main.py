@@ -1416,8 +1416,7 @@ def list_alpha_replication_entries(
 
 @app.get("/api/research-orchestrator/tasks")
 def list_tasks(status: Optional[str] = Query(default=None)) -> List[Dict[str, Any]]:
-    _expire_collector_query_plans()
-    tasks = store.list_tasks() + query_plan_store.list_tasks()
+    tasks = store.list_tasks() + _list_collector_query_plan_tasks()
     return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()] if status else tasks
 
 
@@ -1539,8 +1538,7 @@ def create_task(body: CreateTaskBody) -> Dict[str, Any]:
 
 @app.get("/api/research-orchestrator/tasks/{task_id}")
 def get_task(task_id: str) -> Dict[str, Any]:
-    _expire_collector_query_plans()
-    task = store.get_task(task_id) or query_plan_store.get_task(task_id)
+    task = store.get_task(task_id) or _get_collector_query_plan_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="research task not found")
     return task
@@ -4083,13 +4081,29 @@ def _refresh_collector_query_plan(tenant_id: str) -> None:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-def _expire_collector_query_plans() -> None:
-    # Demand expiry is time-based and has no write event: re-evaluate on read.
-    for tenant_id in query_plan_store.tenants():
-        try:
-            _refresh_collector_query_plan(tenant_id)
-        except HTTPException:
-            pass
+def _project_collector_query_plan_task(
+    task: Mapping[str, Any], demands_by_tenant: Dict[str, List[Dict[str, Any]]]
+) -> Dict[str, Any]:
+    """Project demand expiry onto a stored query-plan task purely in memory without writes or locks."""
+    tenant_id = str(task.get("tenant_id") or "")
+    if tenant_id not in demands_by_tenant:
+        demands_by_tenant[tenant_id] = research_demand_store.list(tenant_id)
+    try:
+        return query_plan_store.project_task(task, demands_by_tenant[tenant_id])
+    except QueryPlanError:
+        return dict(task)
+
+
+def _list_collector_query_plan_tasks() -> List[Dict[str, Any]]:
+    demands_by_tenant: Dict[str, List[Dict[str, Any]]] = {}
+    return [_project_collector_query_plan_task(task, demands_by_tenant) for task in query_plan_store.list_tasks()]
+
+
+def _get_collector_query_plan_task(task_id: str) -> Optional[Dict[str, Any]]:
+    task = query_plan_store.get_task(task_id)
+    if not task:
+        return None
+    return _project_collector_query_plan_task(task, {})
 
 
 @app.post("/api/research/persona-demands", status_code=201)
