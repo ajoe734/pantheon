@@ -490,7 +490,9 @@ def test_better_candidate_creates_a_candidate_child_and_leaves_the_session_activ
         "source_run_ids": sources,
     })]
     assert registered["version"] == child["entry"]["version"] == judged["version"]
-    assert registered["lineage"] == child["entry"]["lineage"] == judged["lineage"]
+    assert registered["lineage"] == judged["lineage"]
+    # The auth fixture has no StrategySpec. The Registry response model emits its optional field as null.
+    assert child["entry"]["lineage"] == {"source_strategy_spec_id": None, **registered["lineage"]}
     assert registered["lineage"]["source_run_ids"] == sources
     assert registered["lineage"]["parent_registry_ids"] == [parent_id]
     assert child["entry"]["producer_run_id"] == run["candidate_proof_ref"]
