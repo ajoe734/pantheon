@@ -4192,3 +4192,164 @@ def test_round15_requarantine_must_match_latest_prior_readmission_cli(tmp_path):
         {**lines[0]["_envelope"], "raw_rows": lines[1:]},
     )
     _assert_rejected(neg_tied, "tied_latest_got")
+
+
+# ------------------------------------------------------------------ Review Round 16 CLI Regressions
+def test_round16_same_official_avail_and_initial_stored_at_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    base_dir = tmp_path / "r16_base"
+    build(base_dir)
+    _drop_base_sessions(base_dir, days=("2026-10-13",))
+    _setup_readmitted_d_day(base_dir)
+
+    sidecar_rel = f"store/normalized/tw_price_1m_reconciled/{D}/{SYMBOL}.json"
+    qrec_rel = f"store/normalized/tw_price_1m_quarantine/{D}/{SYMBOL}.json"
+    manifest_rel = f"store/normalized/tw_price_1m/{D}/manifest.json"
+
+    def _assert_cli_pass(case_dir, tag):
+        code, rep = _run_cli(case_dir)
+        assert code == 0 and rep["verdict"] == "passed", (tag, rep)
+        assert rep["checks"]["sessions"]["session_count"] == 20, (tag, rep["checks"]["sessions"])
+        assert rep["checks"]["sessions"]["rejected_symbol_days"] == [], (tag, rep["checks"]["sessions"])
+        assert rep["checks"]["chain:c1"]["status"] == "passed", (tag, rep["checks"]["chain:c1"])
+        assert rep["checks"]["chain"]["status"] == "passed", (tag, rep["checks"]["chain"])
+        return rep
+
+    def _assert_cli_reject(case_dir, tag, want_reason):
+        code, rep = _run_cli(case_dir)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        assert rep["checks"]["sessions"]["session_count"] == 19, (tag, rep["checks"]["sessions"])
+        assert D not in rep["checks"]["sessions"]["sessions"], (tag, rep["checks"]["sessions"])
+        assert any(
+            b["date"] == D and b["reason"] == want_reason
+            for b in rep["checks"]["sessions"]["rejected_symbol_days"]
+        ), (tag, rep["checks"]["sessions"])
+        assert rep["checks"]["chain:c1"]["status"] == "unproven", (tag, rep["checks"]["chain:c1"])
+        assert rep["checks"]["chain:c1"]["reason"] == want_reason, (tag, rep["checks"]["chain:c1"])
+        assert rep["checks"]["chain"]["status"] == "unproven", (tag, rep["checks"]["chain"])
+        return rep
+
+    # Baseline Shape A (initial) passes, and native reconcile_symbol_day(write=False) at 09:00Z
+    # with official available_at=09:45Z yields pending_official/official_row_not_yet_available.
+    _assert_cli_pass(base_dir, "base_shape_a")
+    base_store = IntradayStore(base_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    base_off = official(SYMBOL, D)
+    late_off = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low,
+        base_off.close, base_off.volume, datetime.fromisoformat(f"{D}T09:45:00+00:00"), base_off.ref,
+    )
+    probe_dir = tmp_path / "r16_native_pending_probe"
+    shutil.copytree(base_dir, probe_dir)
+    # Restore manifest status=accepted for SYMBOL/D to run reconcile_symbol_day on the original bad shard at 09:00Z.
+    pm_path = probe_dir / manifest_rel
+    pm = json.loads(pm_path.read_text(encoding="utf-8"))
+    pm["symbols"][SYMBOL]["status"] = "accepted"
+    write(pm_path, pm)
+    probe_store = IntradayStore(probe_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    pending_res = reconcile_symbol_day(
+        probe_store, OfficialDaily([late_off], [D]), SYMBOL, D, CFG,
+        clock=lambda: datetime.fromisoformat(f"{D}T09:00:00+00:00"), write=False,
+    )
+    assert pending_res.outcome == "pending_official" and pending_res.reason == "official_row_not_yet_available"
+
+    # Build genuine Shape B (reconciled rewrite) baseline on a copy of base_dir.
+    shape_b_dir = tmp_path / "r16_base_shape_b"
+    shutil.copytree(base_dir, shape_b_dir)
+    sb_rec = json.loads((shape_b_dir / sidecar_rel).read_text(encoding="utf-8"))
+    sb_rec["config_hash"] = "stale-config-hash"
+    write(shape_b_dir / sidecar_rel, sb_rec)
+    sb_store = IntradayStore(shape_b_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    sb_res = reconcile_symbol_day(
+        sb_store, OfficialDaily([base_off], [D]), SYMBOL, D, CFG,
+        clock=lambda: datetime.fromisoformat(f"{D}T10:00:00+00:00"),
+    )
+    assert sb_res.outcome == "pass" and not sb_res.unchanged
+    assert "readmitted_rows_sha256" in read_record(sb_store, SYMBOL, D)["source_refs"]["minute"]
+    _assert_cli_pass(shape_b_dir, "base_shape_b")
+
+    # Finding 1: same official line_sha256 with official_available_at=09:45Z (> checked_at=09:00Z, < reconciled_at=10:00Z)
+    # must fail closed on both Shape A and Shape B; equal time 09:00Z and different-hash revision at 09:45Z pass.
+    for shape_name, src_dir in (("shape_a", base_dir), ("shape_b", shape_b_dir)):
+        neg_avail = tmp_path / f"r16_neg_{shape_name}_same_off_after_checked"
+        shutil.copytree(src_dir, neg_avail)
+        srec = json.loads((neg_avail / sidecar_rel).read_text(encoding="utf-8"))
+        srec["official_available_at"] = f"{D}T09:45:00Z"
+        write(neg_avail / sidecar_rel, srec)
+        _assert_cli_reject(neg_avail, f"{shape_name}_same_off_after_checked", "readmit_quarantine_binding_mismatch")
+
+        pos_eq = tmp_path / f"r16_pos_{shape_name}_same_off_equal_checked"
+        shutil.copytree(src_dir, pos_eq)
+        eq_rec = json.loads((pos_eq / sidecar_rel).read_text(encoding="utf-8"))
+        eq_rec["official_available_at"] = f"{D}T09:00:00Z"
+        write(pos_eq / sidecar_rel, eq_rec)
+        _assert_cli_pass(pos_eq, f"{shape_name}_same_off_equal_checked")
+
+        pos_rev = tmp_path / f"r16_pos_{shape_name}_diff_hash_late_rev"
+        shutil.copytree(src_dir, pos_rev)
+        rev_rec = json.loads((pos_rev / sidecar_rel).read_text(encoding="utf-8"))
+        rev_sha = _sha256(f"{SYMBOL}-{D}-late-official-revision")
+        rev_rec["official_available_at"] = f"{D}T09:45:00Z"
+        rev_rec["official_row_hash"] = rev_sha
+        rev_rec["source_refs"]["official"]["line_sha256"] = rev_sha
+        write(pos_rev / sidecar_rel, rev_rec)
+        _assert_cli_pass(pos_rev, f"{shape_name}_diff_hash_late_rev")
+
+    # Positive 1e: reconciliation_official_row_conflict is NOT subject to official_available_at <= checked_at.
+    conflict_dir = tmp_path / "r16_pos_official_conflict_same_sha_late_avail"
+    shutil.copytree(base_dir, conflict_dir)
+    for folder in ("normalized/tw_price_1m", "normalized/tw_price_1m_reconciled", "normalized/tw_price_1m_quarantine", "raw/tw_price_1m"):
+        p = conflict_dir / "store" / folder / D
+        if p.exists():
+            shutil.rmtree(p)
+    cst = IntradayStore(conflict_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    t_cq = datetime.fromisoformat(f"{D}T09:00:00+00:00")
+    t_cres = datetime.fromisoformat(f"{D}T10:00:00+00:00")
+    bad_rows = bars(SYMBOL, D)
+    bad_rows[-1]["close"] = 120.0
+    cst.clock = lambda: t_cq
+    cst.put_symbol_day(
+        SYMBOL, D, [{**b, "fetched_at": f"{D}T08:00:00Z"} for b in bad_rows],
+        raw_envelope=raw_kbar_envelope(SYMBOL, D, fetched=f"{D}T08:00:00Z", rows=bad_rows),
+    )
+    off_other = OfficialRow(
+        base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low,
+        probe.Decimal("118.0"), base_off.volume, datetime.fromisoformat(f"{D}T06:30:00+00:00"),
+        {**base_off.ref, "line": 2, "line_sha256": _sha256(f"{SYMBOL}-{D}-conflict-other")},
+    )
+    cq_res = reconcile_symbol_day(cst, OfficialDaily([late_off, off_other], [D]), SYMBOL, D, CFG, clock=lambda: t_cq)
+    assert cq_res.outcome == "official_row_conflict"
+    cst.clock = lambda: t_cres
+    good_rows = [{**b, "fetched_at": f"{D}T09:30:00+00:00"} for b in bars(SYMBOL, D)]
+    creadmit = readmit_after_refetch(
+        cst, OfficialDaily([late_off], [D]), SYMBOL, D, good_rows, CFG,
+        raw_envelope=raw_kbar_envelope(SYMBOL, D, fetched=f"{D}T09:30:00+00:00"), clock=lambda: t_cres,
+    )
+    assert creadmit.outcome == "pass"
+    _assert_cli_pass(conflict_dir, "official_row_conflict_same_sha_late_avail")
+
+    # Finding 2: initial readmission must enforce q_stored_at <= reconciled_at <= resolved_at.
+    pos_res_1015 = tmp_path / "r16_pos_initial_resolved_1015"
+    shutil.copytree(base_dir, pos_res_1015)
+    q_1015 = json.loads((pos_res_1015 / qrec_rel).read_text(encoding="utf-8"))
+    q_1015["resolved_at"] = f"{D}T10:15:00Z"
+    write(pos_res_1015 / qrec_rel, q_1015)
+    s_1015 = json.loads((pos_res_1015 / sidecar_rel).read_text(encoding="utf-8"))
+    s_1015["quarantine_resolved_at"] = f"{D}T10:15:00Z"
+    write(pos_res_1015 / sidecar_rel, s_1015)
+    _assert_cli_pass(pos_res_1015, "initial_resolved_1015_stored_0900")
+
+    pos_stored_eq = tmp_path / "r16_pos_initial_stored_eq_reconciled"
+    shutil.copytree(pos_res_1015, pos_stored_eq)
+    m_eq = json.loads((pos_stored_eq / manifest_rel).read_text(encoding="utf-8"))
+    m_eq["symbols"][SYMBOL]["stored_at"] = f"{D}T10:00:00Z"
+    write(pos_stored_eq / manifest_rel, m_eq)
+    _assert_cli_pass(pos_stored_eq, "initial_stored_eq_reconciled_1000")
+
+    neg_stored_late = tmp_path / "r16_neg_initial_stored_1010_after_reconciled_1000"
+    shutil.copytree(pos_res_1015, neg_stored_late)
+    m_late = json.loads((neg_stored_late / manifest_rel).read_text(encoding="utf-8"))
+    m_late["symbols"][SYMBOL]["stored_at"] = f"{D}T10:10:00Z"
+    write(neg_stored_late / manifest_rel, m_late)
+    _assert_cli_reject(neg_stored_late, "initial_stored_1010_after_reconciled_1000", "readmit_time_order")

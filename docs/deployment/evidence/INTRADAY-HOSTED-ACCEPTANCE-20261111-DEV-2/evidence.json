@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "ccdd30e041059e2589be53323ba93ef37b0bf98d",
+  "base_commit": "c72622bf97366c0cb655781422e9118b52bbfac3",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted_native_records.py",
@@ -105,6 +105,10 @@
   "review_round_15_hardening": {
     "1_latest_prior_refetch_binding_and_checked_at_order": "Added _latest_prior_refetch(cfg, checked_at) in check_quarantine_originals over all prior raw.refetch-*.jsonl.gz (got <= q_at), requiring a unique latest_got <= checked_at and > shard_fetched_max / conflict_fetched_max; bound reconciliation_fail (readmitted_rows_sha256) strictly to that latest prior generation while rejecting original-shard detail replay whenever _prior_refetches(cfg) is non-empty, and unified reconciliation_no_official_row / reconciliation_official_row_conflict so latest_got <= checked_at is enforced even without conflict_fetched_max."
   },
+  "review_round_16_hardening": {
+    "1_same_official_line_available_at_le_checked_at": "check_readmitted_origin passes rec_official_available_at = ts(rec['official_available_at']) to check_quarantine_originals, which enforces rec_official_available_at <= checked_at on reconciliation_fail whenever detail.source_refs.official.line_sha256 == rec_official_sha (covering both Shape A and Shape B), while preserving equal-time official_available_at == checked_at, different-hash late official revisions, and reconciliation_official_row_conflict.",
+    "2_initial_readmit_stored_at_le_reconciled_le_resolved": "check_readmitted_origin enforces q_at <= q_stored_at <= reconciled <= res_at on readmit_shape == 'initial' (matching readmit_after_refetch reading manifest status before clock/reconcile/resolve) while preserving q_at <= q_stored_at <= res_at <= reconciled on Shape B."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -113,27 +117,33 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 88,
+      "total_collected": 89,
       "batches": [
-        "Slice 0:28: 28 passed in 14.19s (exit 0)",
-        "Slice 28:52: 24 passed in 58.86s (exit 0)",
-        "Slice 52:70: 18 passed in 151.78s (exit 0)",
-        "Slice 70:80: 10 passed in 60.90s (exit 0)",
-        "Slice 80:88: 8 passed in 263.10s (exit 0)"
+        "Slice 0:15: 15 passed in 5.38s (exit 0)",
+        "Slice 15:28: 13 passed in 12.88s (exit 0)",
+        "Slice 28:35: 7 passed in 12.45s (exit 0)",
+        "Slice 35:43: 8 passed in 16.66s (exit 0)",
+        "Slice 43:52: 9 passed in 37.91s (exit 0)",
+        "Slice 52:61: 9 passed in 96.41s (exit 0)",
+        "Slice 61:70: 9 passed in 62.37s (exit 0)",
+        "Slice 70:80: 10 passed in 62.87s (exit 0)",
+        "Slice 80:89: 9 passed in 298.34s (exit 0)"
       ],
-      "summary": "88 passed / 88 collected (0 failed, 0 skipped)"
+      "summary": "89 passed / 89 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 54.84s (exit 0)",
-        "Slice 116:232: 116 passed in 68.30s (exit 0)",
-        "Slice 232:348: 116 passed in 55.28s (exit 0)"
+        "Slice 0:116: 116 passed in 58.33s (exit 0)",
+        "Slice 116:232: 116 passed in 70.82s (exit 0)",
+        "Slice 232:348: 116 passed in 54.89s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round16_same_official_avail_boundaries_and_initial_stored_at": "exit 0, verdict=passed, sessions=20, rejected=[], chain:c1 passed on 2330/2026-11-10 for Shape A & Shape B baselines, equal-time official_available_at=09:00Z, different-hash late official revisions (09:45Z), reconciliation_official_row_conflict with same-hash row available_at=09:45Z, initial resolved_at=10:15Z with stored_at=09:00Z, and initial stored_at=10:00Z == reconciled_at",
+      "negative_round16_late_same_official_avail_and_late_initial_stored_at": "exit 1, verdict=unproven, sessions=19 (2026-11-10 excluded), chain:c1 unproven: readmit_quarantine_binding_mismatch when same-hash reconciliation_fail has official_available_at=09:45Z (> checked_at=09:00Z, < reconciled_at=10:00Z) on both Shape A & Shape B (where reconcile_symbol_day write=False at 09:00Z yields pending_official/official_row_not_yet_available); readmit_time_order when initial manifest stored_at=10:10Z (> reconciled_at=10:00Z, < resolved_at=10:15Z)",
       "positive_round15_latest_prior_multigen_and_direct": "exit 0, verdict=passed, sessions=20, rejected=[] for 2317/2026-11-12 3-cycle chains (08:00Z shard -> 08:30Z/08:40Z gen1 -> 09:30Z/09:40Z gen2 -> 10:15Z re-quarantine across {reconciliation_fail, reconciliation_no_official_row, reconciliation_official_row_conflict} -> 10:30Z/11:00Z readmit) and direct first-time quarantine controls across all three outcomes",
       "negative_round15_prior_gen_replay_and_early_checked_at": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch when replaying gen1 10:15Z detail (older readmitted_rows_sha256, with or without checked_at=09:20Z) or original-shard 10:15Z detail onto mainline 3-cycle fail, when setting detail.checked_at=09:20Z (< 09:30Z latest prior refetch) on 3-cycle no_official_row or official_row_conflict, or when tying gen1 fetched_at to 09:30Z",
       "positive_round14_prior_refetch_after_shard_and_multi_prior": "exit 0, verdict=passed, sessions=20, rejected=[] for 2317/2026-11-12 re-quarantined readmit at 09:30Z and 08:00:01Z (> 08:00:00Z orig shard, <= 10:15Z checked_at), and 3-cycle native chain (2 legitimate prior refetches + 1 post-quarantine refetch)",

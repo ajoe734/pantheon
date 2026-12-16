@@ -652,7 +652,8 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
 
 
 def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now=None, *,
-                               q_stored_at=None, rec_official_sha=None, rec_official_vals=None):
+                               q_stored_at=None, rec_official_sha=None, rec_official_vals=None,
+                               rec_official_available_at=None):
     """Verify original quarantine references (raw envelope, shard, incoming refs, and detail content)."""
     store_root = Path(store.root).resolve()
     raw_dir = store.raw_path(code, day).parent.resolve()
@@ -1052,6 +1053,10 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             off_vals = {k: dec(off.get(k), "readmit_quarantine_binding_mismatch") for k in (*PRICE_FIELDS, "volume")}
             if rec_official_sha is not None and ref_official["line_sha256"] == rec_official_sha:
                 need(off_vals == rec_official_vals, "readmit_quarantine_binding_mismatch")
+                need(
+                    rec_official_available_at is None or rec_official_available_at <= checked_at,
+                    "readmit_quarantine_binding_mismatch",
+                )
             off_row = OfficialRow(code, day, *(off_vals[k] for k in (*PRICE_FIELDS, "volume")), None, {})
             need(vb.get("official_total_volume") in (None, "")
                  or dec(vb["official_total_volume"], "readmit_quarantine_binding_mismatch") == off_row.volume,
@@ -1276,6 +1281,7 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
     refs = check_official_source_ref(rec, day, code)
     rec_off_vals = official_values(rec, label)
     rec_off_sha = refs["official"]["line_sha256"]
+    rec_off_avail = ts(rec["official_available_at"])
     readmitted_sha, readmit_shape = readmitted_shape_and_sha(rec, day, code)
     if readmit_shape == "initial":
         need(refs.get("quarantine_reason") == qrec["reason"], "readmit_quarantine_binding_mismatch")
@@ -1306,10 +1312,14 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now):
         raise Unproven("invalid_or_missing_time", f"{m_label}/manifest.json:symbols.{code}.stored_at")
     q_stored_at = ts(entry["stored_at"])
     need(now is None or q_stored_at <= now, "quarantine_not_yet_recorded")
-    need(q_at <= q_stored_at <= res_at, "readmit_time_order")
+    if readmit_shape == "initial":
+        need(q_at <= q_stored_at <= reconciled <= res_at, "readmit_time_order")
+    else:
+        need(q_at <= q_stored_at <= res_at <= reconciled, "readmit_time_order")
     q_comp_by_sha, orig_fetched_floor = check_quarantine_originals(
         store, code, day, qrec, entry, q_at, q_label, now=now,
         q_stored_at=q_stored_at, rec_official_sha=rec_off_sha, rec_official_vals=rec_off_vals,
+        rec_official_available_at=rec_off_avail,
     )
 
     stored = readmitted_rows(store, code, day)
