@@ -799,7 +799,7 @@ def run_post_close_session(
     official_daily_status = "available"
     official_daily_reason: str | None = None
     try:
-        official = OfficialDaily.from_snapshot(official_daily_root)
+        official = OfficialDaily.from_snapshot(official_daily_root, session_date=day_iso, symbols=syms)
     except OfficialDailyUnavailableError as exc:
         official = OfficialDaily(rows=(), dates_present=())
         official_daily_status = "unavailable"
