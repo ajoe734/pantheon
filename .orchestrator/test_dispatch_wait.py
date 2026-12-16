@@ -110,8 +110,6 @@ def test_native_resume_preserves_hosted_parent_and_is_idempotent(held):
     assert child["status"] == "in_progress" and child["generation"] == 4
     assert "waiting_for" not in child and child["development_for"] == "P"
     assert held["blockers"][1]["status"] == "resolved"
-    assert held["blockers"][1]["resumed_generation"] == 4
-    assert held["blockers"][1]["resumed_by"] == "Orchestrator"
     assert parent == before["tasks"][0] and held["blockers"][0] == before["blockers"][0]
     api.validate_reassignment_runtime_admission.assert_called_once_with("C")
     assert api.append_log.call_args.args[0]["agent"] == "Orchestrator"

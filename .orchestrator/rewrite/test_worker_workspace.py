@@ -1548,20 +1548,20 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         }
         return config, task
 
-    def _prepare(self, config, task, agent, *, state=None, status=None, generation=1):
+    def _prepare(self, config, task, agent, *, state=None):
         request = worker_workspace.DeliveryRequest(
             agent_id=agent, provider="test", delivery_mode="auto", message="launch",
             task_id=self.task_id, reason=worker_workspace.REASON_OWNED_IN_PROGRESS,
             metadata={
                 "workspace_path": str(self.worktree),
-                "task_generation": generation,
+                "task_generation": 1,
                 "task": {"review_requeue_intent": task.get("review_requeue_intent")},
             },
         )
         state = state if state is not None else {"worker_worktrees": {"leases": {}}}
         sup = worker_workspace._supervisor_module()
         with (
-            mock.patch.object(worker_workspace, "load_status", return_value=status or {}),
+            mock.patch.object(worker_workspace, "load_status", return_value={}),
             mock.patch.object(worker_workspace, "_fetch_worker_base_ref", return_value=(True, None)),
             mock.patch.object(sup, "task_index_from_status", return_value={self.task_id: task}),
             mock.patch.object(sup, "canonical_agent_name", side_effect=lambda c, v: str(v or "")),
@@ -1644,67 +1644,6 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             "def run():\n    return 'wip'\n",
         )
         self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), self.source_head)
-
-    def _resumed_fixture(self):
-        config, task = self._resume_fixture()
-        task = {k: v for k, v in task.items() if k != "review_requeue_intent"}
-        task.update(generation=2, depends_on=["DEP-1"])
-        status = {"blockers": [{
-            "task_id": self.task_id, "owner": task["owner"], "waiting_for": "Codex",
-            "status": "resolved", "resolved_at": "2026-12-16T01:00:00Z",
-            "blocker_kind": "task_dependency", "dependency_id": "DEP-1",
-            "task_generation": 1, "resumed_generation": 2, "resumed_by": "Orchestrator",
-        }]}
-        lease = {self.task_id: {
-            "path": str(self.worktree), "branch": self.source_branch,
-            "last_target_agent": task["owner"],
-        }}
-        return config, task, status, {"worker_worktrees": {"leases": lease}}
-
-    def test_native_dependency_resume_lets_original_writer_continue_wip(self) -> None:
-        config, task, status, state = self._resumed_fixture()
-        self._dirty_owned_wip()
-        before = self._snapshot()
-        (ok, error), _ = self._prepare(
-            config, task, "Claude2", state=state, status=status, generation=2
-        )
-        self.assertTrue(ok, error)
-        self.assertEqual(self._snapshot(), before)
-        self.assertEqual(self._git(self.worktree, "stash", "list"), "")
-        self.assertEqual(self._git(self.worktree, "diff", "--cached", "--name-only"), "")
-
-    def test_engineering_resume_without_native_basis_keeps_wip_refused(self) -> None:
-        import copy
-        config, task, status, state = self._resumed_fixture()
-        self._dirty_owned_wip()
-        before = self._snapshot()
-
-        def refused(task_, agent, status_, state_, generation=2):
-            (ok, error), _ = self._prepare(
-                config, task_, agent, state=state_, status=status_, generation=generation
-            )
-            self.assertFalse(ok)
-            self.assertEqual(self._snapshot(), before)
-
-        refused(task, "Claude2", {}, state)  # no blocker proof (text/in_progress only)
-        refused(task, "Codex", status, state)  # reviewer
-        refused(task, "Claude", status, state)  # other writer
-        refused(task, "Claude2", status, {"worker_worktrees": {"leases": {}}})  # no lease
-        refused(task, "Claude2", status, state, generation=3)  # stale generation
-        for key, value in (
-            ("resumed_generation", 3), ("resumed_by", "Claude2"), ("status", "open"),
-            ("task_generation", 2), ("owner", "Claude"), ("dependency_id", "OTHER"),
-        ):
-            bad = copy.deepcopy(status)
-            bad["blockers"][0][key] = value
-            refused(task, "Claude2", bad, state)
-        # Out-of-scope edit stays preserved when scope is not verified.
-        (self.worktree / "unrelated.py").write_text("# stray\n", encoding="utf-8")
-        before = self._snapshot()
-        refused(task, "Claude2", status, state)
-        self.assertEqual(
-            (self.worktree / "unrelated.py").read_text(encoding="utf-8"), "# stray\n"
-        )
 
     def _run_process_queue(self, config, task, agent, *, state):
         """Real process_queue + real prepare + real block-mode tree guard."""

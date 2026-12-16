@@ -7320,17 +7320,7 @@ def resume_dispatch_dependency(state: dict[str, Any], task_id: str) -> str:
     task.pop("waiting_for")
     message = f"Canonical dependency {dep} satisfied. Resume the original development contract."
     task.update(generation=previous + 1, last_update=timestamp, next=message)
-    resumed_blockers = [
-        b for b in state.get("blockers", [])
-        if b.get("task_id") == task_id and b.get("status") == "open"
-    ]
     mark_blockers_resolved(state, task_id)
-    # Same native transaction: bind the resolved blocker to the new assignment
-    # generation so the original writer's worktree can later be re-admitted
-    # from canonical state without a review_requeue_intent or invented receipt.
-    for blocker in resumed_blockers:
-        blocker["resumed_generation"] = previous + 1
-        blocker["resumed_by"] = current_actor()
     append_log({
         "ts": timestamp, "type": "dispatch_dependency_resumed", "task_id": task_id,
         "agent": current_actor(), "dependency_id": dep, "message": message,
