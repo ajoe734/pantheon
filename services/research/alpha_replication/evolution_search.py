@@ -407,14 +407,16 @@ def verify_retrain_candidate(
     ):
         raise EvolutionSearchError("candidate_registry_mismatch")
 
+    summary = entry.get("evaluation_summary") or {}
+    proof = entry.get("replication_proof")
     if not child_context:
-        if entry.get("producer_run_id") != judged["lineage"]["source_run_ids"][-1]:
+        # /mutate has only a Training producer. OOS evidence belongs to Research.
+        if (entry.get("producer_run_id") != judged["lineage"]["source_run_ids"][-1]
+                or proof or not isinstance(summary, dict) or "out_of_sample_gate" in summary):
             raise EvolutionSearchError("candidate_training_proof_mismatch")
         return
 
     # Pool registration carries the actual Registry-verified producer proof.
-    summary = entry.get("evaluation_summary")
-    proof = entry.get("replication_proof")
     binding = proof.get("owner_verified_binding") if isinstance(proof, dict) else None
     if (
         metadata.get("persona_id") != persona_id

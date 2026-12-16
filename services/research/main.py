@@ -2260,14 +2260,14 @@ def _retrain_prior_state(run_id: str, params: Dict[str, Any], tenant_id: str) ->
             continue
         if not other.get("session_id"):
             continue
+        if (other_params.get("target_artifact_id") != params["target_artifact_id"]
+                or _evolution_action(other_params) != "retrain"):
+            raise _RetrainFinished("evaluation_rejected", "retrain_decision_target_mismatch")
         related.append(other)
-    related.sort(key=lambda item: str(item.get("created_at") or ""))
-    state: Dict[str, Any] = {}
-    for other in related:  # later attempts override earlier ones
-        for key in keys:
-            if other.get(key) not in (None, "", {}, []):
-                state[key] = other[key]
-    return state
+    # Each attempt checkpoints its inherited progress. Never splice a verdict
+    # from one attempt onto another attempt's session or proposed parameters.
+    latest = max(related, key=lambda item: (str(item.get("created_at") or ""), item["run_id"]), default={})
+    return {key: latest[key] for key in keys if latest.get(key) not in (None, "", {}, [])}
 
 
 def _retrain_finite(value: Any) -> Optional[float]:
@@ -2536,7 +2536,6 @@ def _retrain_metrics(proof: Dict[str, Any]) -> Dict[str, Any]:
 def _execute_retrain(run_id: str, params: Dict[str, Any]) -> None:
     decision_id = str(params["decision_id"])
     target_artifact_id = str(params["target_artifact_id"])
-    work_item_id = str(params.get("work_item_id") or "")
     tenant_id = str(params.get("tenant_id") or "").strip()
     training_url = os.getenv("TRAINING_SESSION_URL", "http://training-session-svc:8099").rstrip("/")
     registry_url = os.getenv("REGISTRY_URL", "http://registry:8087").rstrip("/")
@@ -2574,14 +2573,16 @@ def _execute_retrain(run_id: str, params: Dict[str, Any]) -> None:
 
     if parent_artifact.get("artifact_id") != target_artifact_id:
         raise _RetrainFinished("evaluation_rejected", "target_artifact_mismatch")
-    if recorded_id or outcome == "candidate_created":
+    if outcome == "candidate_created" and not recorded_id:
+        raise _RetrainFinished("evaluation_rejected", "recorded_candidate_missing")
+    if recorded_id or state.get("out_of_sample_gate"):
         # A previous writeback is a lookup hint only. Do not reopen Training or
         # charge another trial to verify a registered revision.
         return _register_retrain_candidate(
-            run_id, params, parent_artifact, metadata, state, recorded_id=recorded_id, recovery=True,
+            run_id, params, parent_artifact, metadata, state, recorded_id=recorded_id,
         )
 
-    _case_file, child_context = _evolution_member_case_context(run_id, parent_artifact, params)
+    _evolution_member_case_context(run_id, parent_artifact, params)
 
     # 2. One Teaching session for this decision (resumed, never duplicated).
     session_id = str(state.get("session_id") or "")
@@ -2690,7 +2691,7 @@ def _execute_retrain(run_id: str, params: Dict[str, Any]) -> None:
 
 def _register_retrain_candidate(
     run_id: str, params: Dict[str, Any], parent_artifact: Dict[str, Any], metadata: Dict[str, Any],
-    progress: Dict[str, Any], *, recorded_id: Optional[str] = None, recovery: bool = False,
+    progress: Dict[str, Any], *, recorded_id: Optional[str] = None,
 ) -> None:
     # 7. Every retrain child is judged on the untouched out-of-sample window by the real
     #    §10 ReplicationGate (family trial counts accumulate, deflated Sharpe) BEFORE any
@@ -2759,7 +2760,7 @@ def _register_retrain_candidate(
             raise _RetrainFinished("evaluation_rejected", "candidate_oos_backtest_mismatch")
 
     child_view = read_child()
-    if recovery and (recorded_id != new_artifact_id or child_view is None):
+    if recorded_id and (recorded_id != new_artifact_id or child_view is None):
         raise _RetrainFinished("evaluation_rejected", "recorded_candidate_mismatch")
     if child_view is not None:
         entry = child_view.get("entry") if isinstance(child_view, dict) else None
@@ -2769,6 +2770,9 @@ def _register_retrain_candidate(
         child = build_child(entry["version"])
         require_oos(child, verdict)
     else:
+        if (progress.get("out_of_sample_gate") or {}).get("passed") is False:
+            raise _RetrainFinished("no_candidate", "children_failed_out_of_sample_gate")
+
         def registry_read(step: str, path: str) -> Any:
             return _retrain_call(
                 step=step, service="registry", method="GET", token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN",
@@ -2833,6 +2837,7 @@ def _register_retrain_candidate(
                     raise _RetrainFinished("evaluation_rejected", f"candidate rejected by Registry: {exc.detail}") from None
                 child_view = read_child()
                 if child_view is not None:
+                    require_oos(child, verdict)
                     break  # check the racing entry against this exact judged revision below
                 # the revision was taken by another registration: allocate a fresh one and re-judge
         if child_view is None:
