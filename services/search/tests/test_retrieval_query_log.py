@@ -1906,7 +1906,9 @@ def _run_cli(runner, monkeypatch, capsys, rows, labels, rankers=_FIVE_RANKERS):
 
     for index, row in enumerate(rows):
         row.setdefault("origin", "live_request")
-        row.setdefault("persona_private", False)
+        if row["persona_id"] is None:
+            row["persona_id"] = "owner"
+        row.setdefault("persona_private", True)
         row.setdefault("request_id", f"r-{index}")
     _install_cited_cohort(monkeypatch, rows, citations=labels)
 
@@ -1915,7 +1917,7 @@ def _run_cli(runner, monkeypatch, capsys, rows, labels, rankers=_FIVE_RANKERS):
         return _ranked([group[0] for group in batch.values()], rankers), []
 
     monkeypatch.setattr(runner, "replay_batch", _replay)
-    code = runner.main(["--dsn", "postgresql://unused/unused"])
+    code = runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner"])
     return code, json.loads(capsys.readouterr().out)
 
 
@@ -1941,9 +1943,9 @@ def test_cli_without_recorded_contexts_reads_nothing_and_stays_incomplete(runner
     pytest.importorskip("ranx")
     rows = _mode_rows("hybrid")
     for index, row in enumerate(rows):
-        row.update(origin="live_request", persona_private=False, request_id=f"r-{index}")
+        row.update(origin="live_request", persona_id="owner", persona_private=True, request_id=f"r-{index}")
     _install_cited_cohort(monkeypatch, rows, citations=_labels(rows))
-    assert runner.main(["--dsn", "postgresql://unused/unused"]) == 2
+    assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner"]) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "comparison_incomplete" and report["replay"] == []
     refused = next(m for m in report["comparison"]["missing"] if m["reason"] == "access_context_unavailable")
@@ -1966,6 +1968,8 @@ def test_cli_ineligible_requests_are_not_in_the_batch(runner, monkeypatch, capsy
         row["query_log_id"] = f"excluded-{i}"
         row["query_text"] += " 排除"
         row.update({k: v.format(i=i) if isinstance(v, str) else v for k, v in ineligible.items()})
+        if "request_id" not in ineligible:
+            labels[row["query_log_id"]] = {"other"}
         rows.append(row)
     code, report = _run_cli(runner, monkeypatch, capsys, rows, labels)
     assert report["label_recovery"]["totals"]["excluded"] == 150

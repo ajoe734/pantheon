@@ -70,7 +70,7 @@ def test_duplicates_scope_and_labels_match_formal_entry(monkeypatch, capsys):
     rows[1]["replay_context"] = {"signature": "present"}
     rows.extend([
         _row(0, query_log_id="other-mode", retrieval_mode="semantic"),
-        _row(1, query_log_id="same-mode", request_id="second"),
+        _row(1, query_log_id="same-mode"),
         _row(149, persona_id="unauthorized"),
         _row(150, tenant_id="other-tenant"),
         _row(151, origin="backfill"),
@@ -78,7 +78,7 @@ def test_duplicates_scope_and_labels_match_formal_entry(monkeypatch, capsys):
         _row(153),
         _row(154),
     ])
-    citations = {r["query_log_id"]: {"evi-long"} for r in rows[:-6]}
+    citations = {r["query_log_id"]: {"evi-long"} for r in rows if r["query_log_id"] not in {"q152", "q153"}}
     citations["q154"] = {"never-returned"}
     _install_cited_cohort(monkeypatch, rows, citations=citations)
     inventory = _inventory(monkeypatch, capsys)
@@ -140,7 +140,7 @@ def test_truncated_at_threshold_is_partial(monkeypatch, capsys):
 
 def test_same_mode_repetitions_still_trigger_diversity_gate(monkeypatch, capsys):
     rows = [_row(i) for i in range(150)]
-    rows.extend(_row(0, query_log_id=f"repeat-{i}", request_id=f"r-extra-{i}") for i in range(151))
+    rows.extend(_row(0, query_log_id=f"repeat-{i}") for i in range(151))
     _install_cited_cohort(monkeypatch, rows)
     inventory = _inventory(monkeypatch, capsys)
     assert inventory["qualified_queries"] == 150

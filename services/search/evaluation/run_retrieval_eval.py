@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Score retrieval from the recorded query log; never generate or load query sets.
 
-Reads only retrieval_query_log (rows written by the live search request path),
+Reads only retrieval_query_log (rows written by the live search request path)
 and canonical owner read-only receipts (case-file decisions and Memory
 usefulness outcomes) to recover evaluation labels for genuine live queries.
 Persona-private rows are read only through an explicit, repeatable --persona
@@ -866,10 +866,20 @@ def _refs_from_case_file_items(
     return list(dict.fromkeys(resolved))
 
 
+def _case_file_request_matches(case_file: Mapping[str, Any], request_id: str) -> bool:
+    """Some owner projections omit the search request. Reject a conflicting recorded one."""
+    groups = case_file.get("groups")
+    evidence = groups.get("evidence") if isinstance(groups, Mapping) else None
+    if not isinstance(evidence, Mapping) or "search_request_id" not in evidence:
+        return True
+    return str(evidence["search_request_id"] or "").strip() == request_id.strip()
+
+
 def _verify_raw_case_file(
     case_file: Any,
     *,
     expected_tenant: str,
+    request_id: str,
     expected_persona: str | None,
     expected_decision_type: str | None = None,
     expected_case_file_id: str | None = None,
@@ -878,6 +888,8 @@ def _verify_raw_case_file(
 ) -> tuple[Mapping[str, Any] | None, str | None]:
     if not isinstance(case_file, Mapping):
         return None, "case_file_missing"
+    if not _case_file_request_matches(case_file, request_id):
+        return None, "unverified_request_binding"
     subject = case_file.get("subject")
     if not isinstance(subject, Mapping):
         return None, "unverified_scope"
@@ -905,6 +917,7 @@ def _verify_projected_case_file(
     *,
     packet_tenant: str,
     expected_tenant: str,
+    request_id: str,
     expected_persona: str | None,
     expected_decision_type: str | None = None,
     expected_case_file_id: str | None = None,
@@ -919,6 +932,8 @@ def _verify_projected_case_file(
     """
     if not isinstance(case_file, Mapping):
         return None, "case_file_missing"
+    if not _case_file_request_matches(case_file, request_id):
+        return None, "unverified_request_binding"
     if not isinstance(case_file.get("groups"), Mapping):
         return None, "case_file_binding_invalid"
     if not packet_tenant or packet_tenant != expected_tenant:
@@ -1016,6 +1031,7 @@ def _recover_for_persona_cycle(
                         verified_cf, cf_err = _verify_raw_case_file(
                             raw_cases[cf_id],
                             expected_tenant=tenant_id,
+                            request_id=row["request_id"],
                             expected_persona=persona_id or None,
                             expected_decision_type=decision_type,
                             expected_case_file_id=cf_id,
@@ -1035,6 +1051,7 @@ def _recover_for_persona_cycle(
                             projected_cases[cf_id],
                             packet_tenant=pkt_tenant,
                             expected_tenant=tenant_id,
+                            request_id=row["request_id"],
                             expected_persona=persona_id or None,
                             expected_decision_type=decision_type,
                             expected_case_file_id=cf_id,
@@ -1229,9 +1246,9 @@ def _recover_for_meeting(
         ).strip()
         if meeting_persona != persona_id:
             return [], "unverified_scope"
-    ev_group = ((case_file.get("groups") or {}).get("evidence") or {}) if isinstance(case_file.get("groups"), Mapping) else {}
-    recorded_req_id = str(ev_group.get("search_request_id") or "").strip()
-    if recorded_req_id and recorded_req_id != str(row.get("request_id") or "").strip():
+    if str(subject.get("decision_type") or "").strip() != "consult":
+        return [], "decision_type_mismatch"
+    if not _case_file_request_matches(case_file, row["request_id"]):
         return [], "unverified_request_binding"
 
     case_items = _case_file_item_index(case_file)
@@ -1315,6 +1332,7 @@ def _recover_for_panel(
     verified_cf, cf_err = _verify_raw_case_file(
         content.get("case_file"),
         expected_tenant=tenant_id,
+        request_id=row["request_id"],
         expected_persona=persona_id or None,
         expected_decision_type=decision_type,
         expected_case_file_id=str(content.get("case_file_id") or "").strip() or None,
@@ -1382,6 +1400,7 @@ def _recover_for_research_demand(
     verified_cf, cf_err = _verify_raw_case_file(
         demand.get("case_file"),
         expected_tenant=tenant_id,
+        request_id=row["request_id"],
         expected_persona=persona_id or None,
         expected_decision_type="research_demand",
         expected_case_file_id=str(demand.get("case_file_id") or "").strip() or None,
@@ -1456,6 +1475,7 @@ def _recover_for_evolution_child(
     verified_cf, cf_err = _verify_raw_case_file(
         run.get("evolution_case_file"),
         expected_tenant=tenant_id,
+        request_id=row["request_id"],
         expected_persona=persona_id or None,
         expected_decision_type="evolution_proposal",
         expected_case_file_id=str(child_ctx.get("case_file_id") or "").strip() or None,
@@ -1573,6 +1593,12 @@ def recover_owner_labels(
             continue
         if path == "unknown":
             _exclude("unknown_caller_path")
+            continue
+
+        # Each case-file request carries the subject persona. A public log
+        # row without that identity cannot prove an owner receipt belongs to it.
+        if not str(row.get("persona_id") or "").strip():
+            _exclude("unverified_scope")
             continue
 
         # 5. Duplicate requests for the same durable event fail closed (ambiguous retry refusal).

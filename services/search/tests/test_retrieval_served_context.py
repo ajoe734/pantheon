@@ -790,9 +790,9 @@ def test_pg_149_vs_150_persisted_receipt_boundary_without_cli_contexts_file(pg_s
         ranker_version="postgres-hybrid-rrf-v1",
     )
 
-    _install_meetings(monkeypatch, {i: {"ko-allowed"} for i in range(150)}, tenant=pg_served_env.tenant)
+    meetings = _install_meetings(monkeypatch, {i: {"ko-allowed"} for i in range(150)}, tenant=pg_served_env.tenant)
 
-    def _insert_one(idx: int) -> None:
+    def _insert_one(idx: int) -> str:
         req = SearchRequest(
             request_id=_meeting_request(idx)["request_id"],
             query=QUERIES[idx],
@@ -800,7 +800,7 @@ def test_pg_149_vs_150_persisted_receipt_boundary_without_cli_contexts_file(pg_s
             persona_id="owner",
             workspace_id="w1",
         )
-        pg_served_env.backend.record_query(
+        return pg_served_env.backend.record_query(
             context=context,
             **_meeting_request(idx),
             query=QUERIES[idx],
@@ -813,7 +813,13 @@ def test_pg_149_vs_150_persisted_receipt_boundary_without_cli_contexts_file(pg_s
     for i in range(149):
         _insert_one(i)
 
-    # 149 persisted receipts: pre-replay gate halts before replay_batch with exit 2.
+    # All 150 have a signed access context. Only 149 have an owner citation.
+    last = meetings.pop("mtg-149")
+    last_qid = _insert_one(149)
+    pg_served_env.backend.record_label(
+        tenant_id=pg_served_env.tenant, query_log_id=last_qid, source_event_id="evi-allowed",
+        labelled_by="reviewer", persona_id="owner",
+    )
     replay_calls = 0
     orig_replay_batch = runner.replay_batch
 
@@ -837,9 +843,10 @@ def test_pg_149_vs_150_persisted_receipt_boundary_without_cli_contexts_file(pg_s
     assert rep_149["status"] == "unavailable"
     assert rep_149["replay"] == []
     assert rep_149["comparison"]["batch_queries"] == 149
+    assert rep_149["label_recovery"]["totals"]["scanned"] == 150
 
-    # Add 150th query: read-only CLI replays all 5 modes from persisted DB receipts without --replay-contexts.
-    _insert_one(149)
+    # Only the owner receipt changes. Replay uses the same persisted access contexts.
+    meetings["mtg-149"] = last
     report_150_path = pg_served_env.tmp_path / "report_150.json"
     code_150 = runner.main([
         "--dsn", pg_served_env.dsn,

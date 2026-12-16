@@ -7,7 +7,7 @@ import pytest
 
 from services.search.evaluation import run_retrieval_eval as runner
 from services.search.tests.test_retrieval_eval_minimum_cohort import (
-    _install_meetings, _meeting_request, _row,
+    _install_meetings, _meeting_request, _row, _signed_case_file,
 )
 
 ARGS = ["--dsn", "unused", "--persona", "owner"]
@@ -88,8 +88,8 @@ def test_manual_label_cannot_supply_last_receipt(monkeypatch, capsys, valid):
 
 
 def test_wrong_scope_event_request_or_source_cannot_qualify(monkeypatch):
-    rows = [_row(i, **_meeting_request(i)) for i in range(10)]
-    meetings = _install_meetings(monkeypatch, {i: {"ko-long"} for i in range(10)})
+    rows = [_row(i, **_meeting_request(i)) for i in range(12)]
+    meetings = _install_meetings(monkeypatch, {i: {"ko-long"} for i in range(12)})
     meetings["mtg-0"]["tenant_id"] = "other"
     meetings["mtg-1"]["case_file"]["subject"]["persona_id"] = "other"
     meetings["mtg-2"]["meeting_id"] = "mtg-wrong"
@@ -99,13 +99,47 @@ def test_wrong_scope_event_request_or_source_cannot_qualify(monkeypatch):
     rows[6]["returned_source_event_ids"] = []
     rows[7]["caller_decision_type"] = "weight_change"
     rows[8].update(_meeting_request(9))
+    rows[10].update(persona_id=None, persona_private=False)
+    meetings["mtg-11"]["case_file"]["subject"]["decision_type"] = "weight_change"
     labels, recovery = runner.recover_owner_labels(rows, tenant_id="default", personas=["owner"])
     assert labels == {}
     assert recovery["totals"]["excluded"] == len(rows)
     assert recovery["by_caller_path"]["meeting"]["excluded_by_reason"] == {
-        "unverified_scope": 2,
+        "unverified_scope": 3,
+        "decision_type_mismatch": 1,
         "unverified_request_binding": 3,
         "cited_item_not_in_returned_results": 1,
         "no_returned_results": 1,
         "duplicate_requests_for_event": 2,
     }
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_conflicting_case_file_request_rejects_even_a_cited_returned_item(monkeypatch, projected):
+    packet_id = "ooda-persona-" + "a" * 64
+    row = _row(0, caller_decision_type="weight_change", source_event_id=packet_id,
+               request_id=f"case-file-{packet_id}")
+    case = _signed_case_file(tenant_id="default", persona_id="owner", decision_type="weight_change",
+                             evidence_ids=["ko-long"], search_request_id="case-file-other")
+    decision = {
+        "case_file_id": case["case_file_id"],
+        "case_file_digest": case["digest"],
+        "cited_case_file_item_ids": ["evidence:search_excerpt:ko-long"],
+    }
+    cycle = {"phase": "terminal", "decisions": [decision]}
+    packet = {
+        "packet_id": packet_id, "tenant_id": "default", "persona_ids": ["owner"],
+        "status": "closed", "persona_cycle": cycle,
+    }
+    if projected:
+        view = {**case, **case["subject"]}
+        del view["subject"]
+        packet["case_file_view"] = {"status": "ok", "case_files": [view]}
+    else:
+        cycle["case_files"] = {case["case_file_id"]: case}
+    monkeypatch.setattr(runner.OwnerReceiptReader, "get_ooda_packet", lambda self, key: (packet, None))
+    labels, report = runner.recover_owner_labels(
+        [row], tenant_id="default", personas=["owner"], owner_config=runner.OwnerEvidenceConfig()
+    )
+    assert labels == {}
+    assert report["by_caller_path"]["persona_cycle"]["excluded_by_reason"] == {"case_file_binding_invalid": 1}

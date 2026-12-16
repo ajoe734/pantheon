@@ -25,7 +25,10 @@ Inventory and evaluation count a source only when the deciding owner cited it
 or a verified Memory usefulness receipt marked it `helped`. The tenant, authorized
 persona, caller, unique event and exact request must match. The source must
 also appear in that request’s results. Retries for the same event are excluded,
-including duplicates visible beyond the read limit.
+including duplicates visible beyond the read limit. A public log row without
+the subject persona cannot establish ownership. The request ID must match
+the one derived from the caller and event, and any search request ID recorded
+in the case file must agree.
 
 The evaluator leaves manual annotations in `retrieval_query_labels` untouched
 and never reads them. A signed replay context establishes access for replay.
