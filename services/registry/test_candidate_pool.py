@@ -540,3 +540,37 @@ def test_replay_mixed_bar_columns_preserves_missing_input_exclusion_and_matches_
     assert "2317.TW" not in views["2317.TW"]["candidate_pool_snapshot"]["members"]
     seen = assert_replay_matches_per_day(artifact, market, market["trading_sessions"][20:])
     assert seen["days"] == len(market["trading_sessions"]) - 20
+
+
+def test_filer_boundary_precedes_industry_neutralization_and_preserves_legacy_pool():
+    from services.registry.candidate_pool import ScreenReplay
+
+    artifact, market = screen_artifact(), recorded_market()
+    logic = artifact["strategy_logic"]
+    logic["inputs"] += [
+        {"name": "industry", "dataset": "tw_industry_classification", "field": "industry_code", "availability_lag_days": 0},
+        {"name": "growth", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+    ]
+    logic["screen"]["steps"] = [{
+        "kind": "filter", "refresh": "monthly", "group_by": {"industry_input": "industry"},
+        "expression": {"op": "industry_neutralize", "args": [{"ref": "growth"}]},
+    }]
+    market["symbols"]["0050.TW"] = copy.deepcopy(market["symbols"]["2330.TW"])
+    for symbol, growth in (("2317.TW", 8), ("2330.TW", 12)):
+        stamp = {"event_time": "2026-07-31", "available_time": "2026-08-15T08:00:00Z"}
+        market["symbols"][symbol]["features"] = {
+            "tw_industry_classification.industry_code": [{**stamp, "value": 10}],
+            "tw_monthly_revenue.yoy": [{**stamp, "value": growth}],
+        }
+    # A persona market without a listing projection keeps the strict complete-group rule.
+    assert build_candidate_pool_snapshot(artifact, market, "2026-10-02")["data_status"] == "needs_data"
+    market["fundamental_universe"] = {
+        "listing_date": "2026-10-02", "filers": ["2317.TW", "2330.TW"],
+        "non_filers": ["0050.TW"], "unknown_symbols": [],
+    }
+    for replay in (None, ScreenReplay(artifact, market)):
+        snapshot = build_candidate_pool_snapshot(artifact, market, "2026-10-02", replay=replay)
+        assert snapshot["data_status"] == "ok"
+        assert snapshot["steps"][0]["scores"] == {"2317.TW": -2, "2330.TW": 2}
+        assert snapshot["members"] == ["2330.TW"]
+        assert {"symbol": "0050.TW", "reason": "fundamentals_non_filer"} in snapshot["excluded"]

@@ -490,7 +490,7 @@ def test_per_card_hold_continues_to_price_only_card_in_same_tick(tmp_path: Path)
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolver_calls.append(dict(b)) or _current_dataset(b),
     )
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
 
     drafts = [
         _draft_entry("reg-margin-1", _price_plus_margin_artifact("strat-reg-margin-1")),
@@ -591,7 +591,7 @@ def test_77_held_cards_followed_by_price_only_card_admitted_within_two_ticks_and
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: resolver_calls.append(dict(b)) or _current_dataset(b),
     )
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
 
     with mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
         # Tick 1: reads 3 pages (60 held cards). Zero matcher, dataset, Governance, or Registry write calls.
@@ -660,7 +660,7 @@ def test_price_only_card_at_start_of_pass_still_produces_exact_full_pass_held_co
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=_current_dataset,
     )
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
 
     with mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):
         run_controller_tick(config=config, state=state, store=state_store, writer=None)
@@ -694,7 +694,7 @@ def test_held_card_admitted_automatically_after_gate_market_definition_gains_dat
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=_current_dataset,
     )
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
 
     draft = _draft_entry("reg-margin-later", _price_plus_margin_artifact("strat-reg-margin-later"))
     draft_snapshot = copy.deepcopy(draft)
@@ -738,7 +738,7 @@ def test_already_admitted_unserved_card_does_not_end_insufficient_history_spend_
         registry_url="http://registry.test",
         lease_seconds=300,
         dataset_resolver=lambda b: resolver_calls.append(dict(b)) or _current_dataset(b),
-        memory_probe=lambda: (100 * MIB, 768 * MIB),
+        memory_probe=lambda: (100 * MIB, 1024 * MIB),
     )
     worker._backtest_run_store = mock.Mock()
 
@@ -816,7 +816,7 @@ def test_already_admitted_unserved_card_does_not_end_insufficient_history_spend_
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=_current_dataset,
     )
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
     next_draft = _draft_entry("reg-next-price", _price_only_artifact("strat-reg-next-price"))
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=[next_draft]):
         admit_out = rc._admit_card_specs(config, TENANT, queue)
@@ -861,7 +861,7 @@ def test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_
         demands_provider=lambda t: [{"tenant_id": t, "demand_id": "dem-1", "persona_id": "persona-1"}],
         dataset_resolver=lambda b: None,  # triggers deferred on the price-only draft
     )
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
 
     with mock.patch.object(rc, "_list_card_admission_drafts", return_value=drafts), \
          mock.patch.object(rc, "_get_approved_specs_for_strategy", return_value=[]):

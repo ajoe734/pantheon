@@ -42,13 +42,43 @@ def validate_role_based_acceptance(
         )
 
 
+def has_bound_pr_approval(task: Mapping[str, Any]) -> bool:
+    """Protect the approval epoch until a governed reopen clears it.
+
+    A blocker may retain the approval. A merge receipt permits closeout,
+    not a new assignment. Never require the actor or head to match here:
+    already inconsistent evidence must remain available for investigation.
+    """
+    # Reopened work may carry historical review context during lease recovery.
+    status = str(task.get("status") or "").strip().lower()
+    if status not in {"review_approved", "blocked"}:
+        return False
+    if task.get("review_binding") is not None:
+        return True
+    bridge = task.get("github_review_bridge")
+    if isinstance(bridge, Mapping) and str(bridge.get("decision")).lower() == "approve":
+        return True
+    delivery = task.get("delivery_binding")
+    return status == "review_approved" and (
+        isinstance(task.get("operator_acceptance"), Mapping)
+        or (isinstance(delivery, Mapping) and delivery.get("kind") == "pull_request")
+    )
+
+
 def validate_reassignment_against_acceptance(
     task: Mapping[str, Any],
     *,
     new_owner: str,
     new_reviewer: str,
 ) -> None:
-    """Refuse silently invalidating a legacy identity-pinned contract."""
+    """Protect exact-head approval and legacy identity-pinned acceptance."""
+
+    # Even assigning the same pair advances generation and emits an audit event.
+    if has_bound_pr_approval(task):
+        raise ValueError(
+            "PR approval freezes the assignment and generation. Preserve the "
+            "original pair for closeout or reopen for fresh independent review."
+        )
 
     changed_identities: list[str] = []
     old_owner = str(task.get("owner") or "").strip()

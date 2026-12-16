@@ -558,14 +558,6 @@ def _sha256_json(payload: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
-def _norm_cdf(value: float) -> float:
-    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
-
-
-def _norm_pdf(value: float) -> float:
-    return math.exp(-0.5 * value * value) / math.sqrt(2.0 * math.pi)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Emit OSS-QUANTLIB-V2-001 pricing_snapshot.json.")
     parser.add_argument("--output", type=Path, default=DEFAULT_PRICING_SNAPSHOT_PATH)

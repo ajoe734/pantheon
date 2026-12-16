@@ -921,27 +921,6 @@ def _nested_value(data: dict[str, Any], outer: str, inner: str) -> Optional[Any]
     return None
 
 
-def _as_str_set(value: Any) -> set[str]:
-    if value in (None, ""):
-        return set()
-    if isinstance(value, list):
-        return {str(item) for item in value if item not in (None, "")}
-    if isinstance(value, tuple) or isinstance(value, set):
-        return {str(item) for item in value if item not in (None, "")}
-    return {str(value)}
-
-
-def _data_refs(data: dict[str, Any], *keys: str) -> set[str]:
-    values: set[str] = set()
-    for key in keys:
-        values.update(_as_str_set(data.get(key)))
-    return values
-
-
-def _matches_any_ref(data: dict[str, Any], refs: set[str], *keys: str) -> bool:
-    return bool(refs and (_data_refs(data, *keys) & refs))
-
-
 _ORDER_LIFECYCLE_EVENT_TYPES = {
     "fill_observation",
     "fill_received",

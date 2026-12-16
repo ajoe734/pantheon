@@ -9404,6 +9404,281 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         }
         self.assertEqual(pair(exhausted), ("Codex", "Claude2"))
 
+    def _unavailable_pair_state(self):
+        self._add_agent("claude", "Claude")
+        self._add_agent("claude2", "Claude2")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Claude2"]}
+        state = self._state()
+        state["delivery_health"]["accounts"]["codex_account"] = {
+            "state": "retry_after", "reason_kind": "quota_terminal",
+            "retry_at": "2999-01-01T00:00:00Z",
+        }
+        state["delivery_health"]["endpoints"]["claude"].update(
+            state="unavailable", reason_kind="auth",
+        )
+        return state
+
+    def _pending_integration(self):
+        state = self._unavailable_pair_state()
+        delivery = review_admission_binding()
+        binding = {key: delivery[key] for key in ("pr", "head_sha", "head_branch", "base")}
+        self.task.update(
+            status="review_approved", reviewer="Claude", review_binding=binding,
+            delivery_binding=delivery, review_file=delivery["evidence_manifest"]["path"],
+            github_review_bridge={**binding, "actor": "Claude", "decision": "approve"},
+            next="Wait for the canonical integration receipt.",
+        )
+        self.status["handoffs"] = [
+            {"task_id": "TASK-1", "from": "Claude", "to": "Codex", "status": "pending"}
+        ]
+        supervisor.write_status(self.config, self.status, source="test-approved")
+        return state
+
+    def _assert_integration_stable(self, state):
+        before = supervisor.load_status(self.config)
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            for _ in range(2):
+                supervisor.reconcile_unavailable_assignments(self.config, state)
+                after = supervisor.load_status(self.config)
+                self.assertEqual(after, before)
+                plan = supervisor.build_dispatch_plan(
+                    self.config, state, after, supervisor.queue_events(state),
+                    live_total=len(state["workers"]),
+                )
+                self.assertEqual(plan["events"], [])
+                self.assertEqual(supervisor.queue_events(state), [])
+
+    def test_pending_integration_survives_terminal_quota(self) -> None:
+        self._assert_integration_stable(self._pending_integration())
+
+    def test_pending_integration_survives_saturated_owner(self) -> None:
+        state = self._pending_integration()
+        self.config["worker_reassignment"]["load_balance"] = {
+            "enabled": True, "min_saturated_seconds": 900,
+        }
+        state["delivery_health"]["accounts"] = healthy_delivery_health(self.config)["accounts"]
+        state["workers"] = {
+            key: self._worker(run_id=key, task_id=key) for key in ("other-a", "other-b")
+        }
+        state["load_balance_watch"] = {
+            "TASK-1": {"first_seen_at": "2000-01-01T00:00:00Z", "owner": "Codex"}
+        }
+        self._assert_integration_stable(state)
+        self.assertNotIn("TASK-1", state["load_balance_watch"])
+
+    def _bound_closeout(self):
+        self._add_agent("claude", "Claude")
+        self._add_agent("claude2", "Claude2")
+        self.config["worker_reassignment"]["owner_fallbacks"] = {"Claude2": ["Claude"]}
+        state = self._state()
+        for account in ("claude2_account", "codex2_account"):
+            state["delivery_health"]["accounts"][account] = {
+                "state": "retry_after", "reason_kind": "quota_terminal",
+                "retry_at": "2999-01-01T00:00:00Z",
+            }
+        delivery = review_admission_binding()
+        binding = {key: delivery[key] for key in ("pr", "head_sha", "head_branch", "base")}
+        self.task.update(
+            owner="Claude2", reviewer="Codex2", status="review_approved",
+            delivery_binding=delivery, review_binding=binding,
+            github_review_bridge={**binding, "actor": "Codex2", "decision": "approve",
+                                  "mode": "pull_request_review", "github_review_id": 101},
+            review_file=delivery["evidence_manifest"]["path"],
+        )
+        self.status["handoffs"] = [
+            {"task_id": "TASK-1", "from": "Codex2", "to": "Claude2", "status": "pending"}
+        ]
+        self.task["integration_receipt"] = {
+            "version": 1, "result": "landed", "observation": "performed_merge",
+            "task_generation": 1, "repository": "ajoe734/pantheon", "target_branch": "dev",
+            "pr": 42, "head_sha": "a" * 40, "merge_commit_sha": "b" * 40,
+            "observed_at": "2026-08-11T00:00:00Z", "source": "canonical_auto_integrator",
+        }
+        supervisor.write_status(self.config, self.status, source="test-closeout")
+        return state
+
+    def test_pending_integration_rejects_stale_assignment_under_lock(self) -> None:
+        state = self._bound_closeout()
+        persist = supervisor.persist_task_reassignment
+        # Only an unbound closeout can reach planning now. Publish the PR
+        # binding before the locked write, keeping all four CAS fields equal.
+        planned = copy.deepcopy(self.status)
+        for key in ("review_binding", "delivery_binding", "github_review_bridge",
+                    "integration_receipt", "review_file"):
+            planned["tasks"][0].pop(key)
+
+        def race(config, **kwargs):
+            supervisor.write_status(config, self.status, source="test-approved")
+            return persist(config, **kwargs)
+
+        for landed in (True, False):
+            if not landed:
+                self.task.pop("integration_receipt")
+            supervisor.write_status(self.config, planned, source="test-unbound")
+            with (
+                self.subTest(landed=landed),
+                mock.patch.object(supervisor, "persist_task_reassignment", side_effect=race) as attempt,
+                mock.patch.object(supervisor, "sync_status_pipeline") as sync,
+            ):
+                self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+                attempt.assert_called_once()
+                sync.assert_not_called()
+                self.assertEqual(supervisor.load_status(self.config), self.status)
+
+    def test_bound_closeout_preserves_journal_until_original_owner_recovers(self) -> None:
+        state = self._bound_closeout()
+        journal = Path(self.config["task_state_store"]["event_log"])
+        original = journal.read_bytes()
+        with mock.patch.object(supervisor, "plan_task_assignment_pair") as plan_pair:
+            self._assert_integration_stable(state)
+            self.config["worker_reassignment"]["load_balance"] = {
+                "enabled": True, "min_saturated_seconds": 900,
+            }
+            state["delivery_health"] = healthy_delivery_health(self.config)
+            state["workers"] = {
+                key: self._worker(run_id=key, task_id=key, agent_id="claude2")
+                for key in ("other-a", "other-b")
+            }
+            state["load_balance_watch"] = {
+                "TASK-1": {"first_seen_at": "2000-01-01T00:00:00Z", "owner": "Claude2"}
+            }
+            self._assert_integration_stable(state)
+            self.assertNotIn("TASK-1", state["load_balance_watch"])
+            plan_pair.assert_not_called()
+        self.assertEqual(journal.read_bytes(), original)
+        state["workers"].clear()
+        event, = self._review_plan(state)["events"]
+        self.assertEqual((event["target_agent"], event["reason"]),
+                         ("Claude2", supervisor.REASON_OWNED_FINALIZE))
+
+    def test_bound_closeout_only_refreshes_incumbent_owner(self) -> None:
+        state = self._bound_closeout()
+        board = supervisor.load_status(self.config)
+        state["delivery_health"]["endpoints"].clear()
+        self.assertEqual(supervisor.unavailable_assignment_fallback_refresh_targets(
+            self.config, state, board,
+        ), [])
+        state["delivery_health"]["accounts"] = healthy_delivery_health(self.config)["accounts"]
+        self.assertEqual(supervisor.zero_fleet_assignment_refresh_targets(
+            self.config, state, board, live_total=0,
+        ), [{"scope": "endpoint", "id": "claude2"}])
+
+    def test_bound_closeout_gate_rejects_drift_without_repair(self) -> None:
+        from scripts.git import task_review_merge_gate as gate
+        from scripts.git.test_auto_integrator import green_pr
+
+        state = self._bound_closeout()
+        approval = gate.load_approval_record("TASK-1", events=[{
+            "type": "review_approved", "agent": "Codex2", "task_id": "TASK-1",
+            "ts": "2026-08-11T00:00:00Z", "review_binding": self.task["review_binding"],
+        }])
+        pr = green_pr(42, task_id="TASK-1")
+        self.task.pop("integration_receipt")
+        for drift in (False, True):
+            if drift:
+                self.task.update(owner="Claude", reviewer="Codex", generation=2)
+            supervisor.write_status(self.config, self.status, source="test-gate")
+            self._assert_integration_stable(state)
+            current = supervisor.load_status(self.config)["tasks"][0]
+            result = gate.evaluate_gate(gate.contract_from_task_row(current), approval, pr)
+            self.assertEqual(result.allow_merge, not drift)
+            self.assertEqual(result.reason, "approval_reviewer_mismatch" if drift else "exact_head_approved")
+            self.assertEqual(bool(gate.integration_resume_error(current, approval)), drift)
+
+    def test_unapproved_work_still_moves_once_after_epoch_checks(self) -> None:
+        state = self._bound_closeout()
+        todo = task_fixture(owner="Claude2")
+        rework = task_fixture("TASK-2", owner="Claude2", status="in_progress")
+        rework["github_review_bridge"] = {"decision": "reopen", "actor": "Codex2", "pr": 42}
+        board = {"tasks": [todo, rework], "handoffs": [], "blockers": []}
+        supervisor.write_status(self.config, board, source="test-unapproved")
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            for status, generation in (("in_progress", 1), ("todo", 2)):
+                self.assertFalse(supervisor.persist_task_reassignment(
+                    self.config, task_id="TASK-1", new_owner="Claude", new_reviewer="Codex",
+                    expected_owner="Claude2", expected_reviewer="Codex2", expected_generation=generation,
+                    expected_status=status, message="stale plan",
+                ))
+            self.assertEqual(supervisor.load_status(self.config), board)
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        rows = supervisor.load_status(self.config)["tasks"]
+        self.assertEqual([(t["owner"], t["reviewer"], t["generation"]) for t in rows],
+                         [("Claude", "Codex", 2)] * 2)
+        self.assertEqual(rows[1]["github_review_bridge"], rework["github_review_bridge"])
+
+    def test_ordinary_quota_recovery_commits_once_for_owner_and_reviewer(self) -> None:
+        state = self._unavailable_pair_state()
+        review = task_fixture("TASK-2", status="review", reviewer="Claude")
+        review["delivery_binding"] = review_admission_binding("TASK-2")
+        self.status["tasks"] = [task_fixture(reviewer="Claude"), review]
+        supervisor.write_status(self.config, self.status, source="test-available-fallbacks")
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            after = supervisor.load_status(self.config)
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        self.assertEqual(supervisor.load_status(self.config), after)
+        self.assertEqual(
+            [(t["status"], t["owner"], t["reviewer"], t["generation"]) for t in after["tasks"]],
+            [("todo", "Codex2", "Claude2", 2), ("review", "Codex", "Claude2", 2)],
+        )
+        self.assertEqual(after["tasks"][1]["delivery_binding"], review["delivery_binding"])
+        self.assertEqual(after["handoffs"][0]["to"], "Claude2")
+        self.assertEqual(supervisor.queue_events(state), [])
+
+    def test_pending_integration_reviewer_mismatch_precedes_ci_red(self) -> None:
+        from scripts.git.test_auto_integrator import FakeRunner, green_pr
+
+        self._assert_integration_stable(self._pending_integration())
+        board = supervisor.load_status(self.config)
+        binding = board["tasks"][0]["review_binding"]
+        events = [{
+            "type": "review_approved", "agent": "Claude", "task_id": "TASK-1",
+            "ts": "2026-08-11T00:00:00Z", "review_binding": binding,
+        }]
+        pr = green_pr(number=binding["pr"], task_id="TASK-1")
+        pr["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        settings = auto_integrator.Settings(
+            status_identity_sha256=supervisor.canonical_task_state_identity(self.config)["identity_sha256"],
+            command_runtime_sha="b" * 40,
+        )
+        drifted = copy.deepcopy(board)
+        drifted["tasks"][0].update(owner="Codex2", reviewer="Claude2", generation=2)
+        for snapshot in (drifted, board):
+            candidate, = auto_integrator.integration_candidates(
+                snapshot, config=self.config, status_root=self.root,
+            )
+            gate = auto_integrator.ReviewGate(state=snapshot, events=events)
+            result = auto_integrator.integrate_candidate(
+                candidate, settings, FakeRunner(pr=pr), status_root=self.root, execute=True, gate=gate,
+            )
+            self.assertEqual(result.action, "blocked")
+            requests = list((self.root / auto_integrator.UNBLOCK_REQUEST_INBOX).glob("*.json"))
+            if snapshot is drifted:
+                self.assertIn("approval_reviewer_mismatch", result.detail)
+                self.assertEqual(requests, [])
+            else:
+                request, = requests
+                payload = json.loads(request.read_text(encoding="utf-8"))
+                self.assertEqual(payload["reason"], "ci-red")
+                self.assertEqual(payload["head_sha"], binding["head_sha"])
+                self.assertEqual(payload["source_task_generation"], 1)
+                self.assertTrue(supervisor.unblock_contract.requires_source_reopen(
+                    payload["reason"], payload["repository_id"],
+                ))
+
+    def test_pending_integration_does_not_demand_fallback_health(self) -> None:
+        state = self._pending_integration()
+        state["delivery_health"]["endpoints"].pop("codex2")
+        state["delivery_health"]["endpoints"].pop("claude2")
+        board = supervisor.load_status(self.config)
+        self.assertEqual(supervisor.unavailable_assignment_fallback_refresh_targets(
+            self.config, state, board,
+        ), [])
+        self.assertEqual(supervisor.zero_fleet_assignment_refresh_targets(
+            self.config, state, board, live_total=0,
+        ), [])
+
     def test_approved_closeout_recovery_preserves_exact_reviewer_binding(self) -> None:
         self.task.update(
             {

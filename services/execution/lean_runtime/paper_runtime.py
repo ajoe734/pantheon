@@ -1012,10 +1012,6 @@ def _runtime_context_snapshot(context: PantheonRuntimeContext | None) -> dict[st
     }
 
 
-def _is_installed_bridge_path(p: Any) -> bool:
-    return False
-
-
 def _extract_verified_bridge(binding: Mapping[str, Any]) -> dict[str, str] | None:
     return None
 

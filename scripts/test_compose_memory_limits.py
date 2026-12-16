@@ -81,7 +81,7 @@ class ComposeMemoryLimits(unittest.TestCase):
     def test_minimum_limits_from_incident(self):
         floors = {
             "openclaw-gateway-adapter": 3072, "postgres": 8192,
-            "paper-fleet-reconciler": 1280, "alpha-replication-worker": 512,
+            "paper-fleet-reconciler": 1280, "alpha-replication-worker": 1024,
             "hindsight": 8192, "persona": 512, "postmortems": 512,
         }
         for name, floor in floors.items():

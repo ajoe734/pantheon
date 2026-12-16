@@ -419,8 +419,14 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         symbols = binding.get("symbols")
         if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
             resolved["replaced_binding_symbols"] = list(symbols)
-        # Projected to this dataset's symbols: the whole-market non-traded lists do not fit the 768 MiB worker.
+        # Projected to this dataset's symbols: the whole-market non-traded lists do not fit the 1024 MiB worker.
         market = market_from_dataset(resolved, root=governed.store_root(env), project_non_traded=True)
+        # What stays alive here is ~12 MiB; the whole-market scan that built it left ~260 MiB of freed heap that the
+        # allocator keeps (measured at the 1024 MiB cap: peak cgroup 911 -> 817 MiB with it). Hand it back before the
+        # backtest protocol starts, so the evaluation's own growth begins from the live data, not the scan's garbage.
+        from services.research.alpha_replication.revalidation_worker import release_free_memory
+
+        release_free_memory()
         from services.registry.candidate_pool import market_survivorship_attested
         from services.research.template_demand_search import _survivorship_refusal
 

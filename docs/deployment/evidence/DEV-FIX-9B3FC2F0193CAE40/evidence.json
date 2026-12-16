@@ -1,0 +1,44 @@
+{
+  "task_id": "DEV-FIX-9B3FC2F0193CAE40",
+  "work_package": "RC4 WP4.3",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "Preserve approved PR roles, generation, audit and finalize handoff across general assignment, quota recovery and load balancing. No gate change or live repair.",
+  "reproduction": {
+    "requested_baseline": "548c6c9833098f168b6d9102a2f465675f85125d",
+    "synchronized_dev": "c84e0f809e7c4f997a30f76c8628ea17938bb4f0",
+    "method": "Loaded .orchestrator and scripts from git archive of the requested revision, then repeated against dev and the candidate. DurableWorkerRecoveryTests temporary authoritative TaskStore, real planner and persist_task_reassignment including the locked writer. Only post-write sync used the fixture's local outbox drain. Each case used a fresh store. Gate used load_approval_record and evaluate_gate with a synthetic approval event and green PR.",
+    "fixture": "TASK-1 PR 42, task/TASK-1 to dev, head a repeated 40 times. Generation 1 Claude2/Codex2, matching delivery_binding, review_binding and approve bridge by Codex2. Pending handoff Codex2 to Claude2. Both accounts quota_terminal with healthy Claude/Codex fallbacks. Repeated with a matching landed receipt and separately with unapproved todo.",
+    "baseline_result": "Both before and after receipt, two reconcile_unavailable_assignments calls returned true then false. Direct locked persistence also returned true on an independent seed. Claude/Codex generation 2, Codex2 bridge, handoff done, one task_reassigned, approval_reviewer_mismatch. Todo moved once.",
+    "dev_result": "DEV-FIX-04FD24BE25F62708 already prevents pending-integration reassignment. With a receipt, both entry points still reproduced the mismatch. General assign also lacked an approval guard.",
+    "candidate_result": "For both receipt states, two passes returned false then false and direct persistence returned false. Claude2/Codex2 generation 1, pending handoff, no new assignment event, exact_head_approved. Todo moved once to Claude/Codex generation 2."
+  },
+  "contract": [
+    "The shared validator refuses even same-pair assignment because an ordinary write advances generation. Approval evidence remains protected on blocked rows and in inconsistent states. PR handoff alone, a reviewer reopen and non-PR artifact closeout remain eligible subject to existing holds and recovery fences.",
+    "The planner drops stale timers and skips fallback search. The locked writer rechecks roles, status, generation and current binding. Governed assign reads the locked TaskStore row and now also honors optional TASK_ASSIGN_EXPECTED_STATUS and TASK_ASSIGN_EXPECTED_GENERATION alongside existing expected roles.",
+    "Tests compare exact journal bytes during quota and saturation passes, check empty queues and plans, then verify one original-owner finalize event when capacity returns. Typed lost-lease retry retains its existing generation fence and original pair."
+  ],
+  "recovery": {
+    "isolated_result": "On the baseline, command_assign could move the pair at generation 2 and write it back at generation 3. This general assignment did not verify the original approval. On this candidate both moves refuse with no row or audit change. A blocked mismatched fixture with matching PR evidence was refused by command_resume_integration on both revisions with 'approval actor differs from the current acceptance authority'.",
+    "existing_mismatch": "Keep approval_reviewer_mismatch closed. No dedicated native transaction restores the historical pair and handoff while verifying approval, source identity, audit, generation and absence of revocation. Do not follow the older generic assign workaround after promotion. resume_integration only clears a resumable blocker with intact authority. A governed reopen relinquishes the binding, then permits reassignment, a fresh owner handoff and independent review. No original approval is transferred or reconstructed."
+  },
+  "runtime_budget": "No new job, probe, storage, queue or persistent writer. The existing cycle skips fallback work and avoids invalid writes. No growth or cleanup change.",
+  "handoff": {
+    "return_to": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2, https://github.com/ajoe734/pantheon/pull/8938",
+    "remaining": "Claude2 independent review of this frozen head, required checks, canonical integration and native runtime promotion. Verify loaded supervisor and command revisions, then observe actual dispatch. The original owner retains candidate recovery, CI and external acceptance. No original task, PR, service or permission was changed.",
+    "residual_findings": [
+      "RC4 WP4.3 historical mismatches need fresh review or a separately authorized verified restoration transaction if preserving the old approval is required."
+    ]
+  },
+  "verification": {
+    "tested_base": "2ae9cb32e3957b4bcca4015bbc32dc6d7f71d379",
+    "tested_source_and_tests": "d405daa7d4f9af97db8d7652bc8289e11942e0e1",
+    "initial_regression": "The first full run failed 7 RecoveryContinuationTests (1420 passed, exit 1). Historical review metadata on in_progress rework was incorrectly treated as a live approval. Restricted protection to review_approved and retained approval on blocked rows. Kept the original recovery tests unchanged.",
+    "focused_command": "PYTHONPATH=\"$PWD/scripts:$PWD/.orchestrator\" TMPDIR=/tmp AI_NAME=Codex timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/rewrite/test_task_contract.py scripts/test_ai_status.py .orchestrator/rewrite/test_worker_recovery.py -k 'test_worker_recovery or unapproved_work or bound_closeout or pending_integration or approved_closeout or ordinary_quota_recovery or assign_cannot_move or assign_checks_expected or TaskContractTests'",
+    "focused_result": "43 passed, 128 subtests passed, exit 0",
+    "full_command": "TMPDIR=/tmp AI_NAME=Codex timeout 420 .venv-pantheon/bin/python3 -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/rewrite/test_task_contract.py .orchestrator/rewrite/test_worker_recovery.py scripts/test_ai_status.py scripts/git/test_task_review_merge_gate.py scripts/git/test_auto_integrator.py",
+    "full_result": "1428 passed, 1712 subtests passed in 295.03s, exit 0",
+    "additional_probes": "Replayed both old revisions and candidate with matching pull_request_review bridge. On candidate, operator hold, active recovery, retained blocked approval and operator hold arriving before locked reopen each preserved the temporary journal, task and empty queue over three attempts. Exit 0.",
+    "review_scope": "The stale-plan test now starts from unbound closeout because landed PRs no longer enter fallback planning. It introduces a live binding before the locked write with unchanged roles, status and generation, testing both receipt states."
+  }
+}

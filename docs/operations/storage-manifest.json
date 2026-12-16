@@ -8266,6 +8266,29 @@
    }
   },
   {
+   "name": "One-off entries task commands leave directly under /tmp on the development host (worker_worktree_cleanup.host_temp_root)",
+   "kind": "development_host_temp_dir",
+   "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
+   "task": "OPS-DEV-HOST-TMP-SWEEP-20261215",
+   "register_class": "RC3",
+   "writer": "Worker and chat-session commands that create repository copies, venvs, build output, git index files and commit-message files at a hard-coded /tmp path instead of the per-run TMPDIR",
+   "bound_status": "bounded",
+   "cadence": "Event-driven by task and review commands",
+   "count_at_hosted_scale": "Development host only; 1,512 entries on 2026-12-15 08:35Z, 3.4 days after the reboot that emptied /tmp",
+   "size": "From under 1 KB (commit messages) to 2.15 GB (a review with several repository copies); 28.1 GB in total on 2026-12-15 08:35Z",
+   "growth_driver": "Number of review and repair runs that make their own checkout or venv",
+   "growth_per_day": "About 8 GB/day gross before the cap; 0 B net after 48 idle hours, so about 16-20 GB at the measured rate",
+   "cap": "host_temp_idle_hours = 48: an entry of the supervisor's user with no mtime or ctime change under it for 48 hours and no reference from a live process (cwd, argv, environment, open file, bind mount) is removed. Kept: registered git worktrees, the agent session scratchpad root claude-<uid>, CLI daemon and tmux directories, *.lock files, sockets, and the supervisor roots that have their own caps. Files a root container wrote cannot be removed and are reported in host_temp_failed. There is no byte cap; ready_dispatcher.min_host_disk_free_gb = 30 pauses dispatch if the rate rises",
+   "cleanup": "sweep_host_storage -> host_storage.sweep_host_temp every 600 s (at most 30 s and 2000 removals per pass); the wake-up template tells workers to use TMPDIR, which is deleted with the run; /tmp is also cleared on host reboot",
+   "readers": [
+    "worker task commands"
+   ],
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/host_storage.py",
+    "contains": "def sweep_host_temp("
+   }
+  },
+  {
    "name": "Antigravity CLI history of each configured Antigravity provider home (<home>/.gemini/antigravity-cli/{conversations,brain,annotations,log})",
    "kind": "development_host_cli_history",
    "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",

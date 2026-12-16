@@ -241,10 +241,11 @@ def test_eval_scores_above_threshold_fixture_not_quality_evidence(monkeypatch, t
     comparison = out["comparison"]
     assert comparison["status"] == "incomplete" and comparison["metrics"] == []
     assert {(m.get("mode"), m["reason"]) for m in comparison["missing"]} == {
-        ("keyword_fallback", "ranker_not_recorded_in_query_log"),
-        ("lexical", "no_recorded_sample"),
-        ("dense", "no_recorded_sample"),
-        ("hybrid_rerank", "no_reranker_implementation"),
+        ("keyword_fallback", "no_replayed_sample"),
+        ("lexical", "no_replayed_sample"),
+        ("dense", "no_replayed_sample"),
+        ("hybrid", "no_replayed_sample"),  # a logged ranking is never a comparison candidate
+        ("hybrid_rerank", "no_replayed_sample"),
     }
 
 
@@ -1772,98 +1773,78 @@ def test_pg_owner_label_recovery_tenant_and_persona_isolation_end_to_end(tmp_pat
 # ---- RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV -------------------------
 # Same-batch five-mode completeness. Every row is an offline fixture: it proves
 # the admission logic and ranx wiring, never retrieval quality or hosted coverage.
+# The replay itself is covered in test_retrieval_eval_replay.py.
 
-# No reranker is implemented; this identity exists only in these tests.
-_FIXTURE_RERANKER = "fixture-only-reranker"
-_FIVE_PATHS = (
-    # (logged retrieval_mode, stated ranker_version)
-    ("keyword", "keyword-v1"),
-    ("full_text", None),
-    ("semantic", None),
-    ("hybrid", None),
-    ("hybrid", _FIXTURE_RERANKER),
+_FIVE_RANKERS = (
+    "keyword-v1", "postgres-fts-v1", "postgres-pgvector-v1", "postgres-hybrid-rrf-v1", "hybrid-bm25-rerank-v1",
 )
 
 
-def _mode_rows(mode, ranker, queries=range(150)):
-    rows = []
-    for i in queries:
-        row = {"query_log_id": f"{ranker or mode}-{i}", "tenant_id": "default", "persona_id": None,
-               "workspace_id": None, "query_text": "查詢" * (i + 1) + f" {i}", "model_name": "fixture-model",
-               "retrieval_mode": mode, "returned_source_event_ids": [f"e{i}", "other"], "latency_ms": 5.0}
-        if ranker:
-            row["ranker_version"] = ranker
-        rows.append(row)
-    return rows
+def _mode_rows(mode, queries=range(150)):
+    """Logged requests of one retrieval_mode."""
+    return [{"query_log_id": f"{mode}-{i}", "tenant_id": "default", "persona_id": None,
+             "workspace_id": None, "query_text": "查詢" * (i + 1) + f" {i}", "model_name": "fixture-model",
+             "retrieval_mode": mode, "returned_source_event_ids": [f"e{i}", "other"], "latency_ms": 5.0}
+            for i in queries]
 
 
-def _five_mode_batch():
-    rows = [r for mode, ranker in _FIVE_PATHS for r in _mode_rows(mode, ranker)]
-    return rows, {r["query_log_id"]: {r["returned_source_event_ids"][0]} for r in rows}
+def _ranked(logged, rankers=_FIVE_RANKERS):
+    """One replayed ranking per (logged query, ranker)."""
+    return [{**row, "ranker_version": ranker} for ranker in rankers for row in logged]
+
+
+def _labels(rows):
+    return {r["query_log_id"]: {r["returned_source_event_ids"][0]} for r in rows}
 
 
 @pytest.fixture
-def fixture_reranker(monkeypatch, tmp_path):
+def runner(monkeypatch, tmp_path):
     monkeypatch.setenv("IR_DATASETS_HOME", str(tmp_path))
-    from services.search.evaluation import run_retrieval_eval as runner
-    monkeypatch.setitem(runner.RANKER_MODES, _FIXTURE_RERANKER, "hybrid_rerank")
-    return runner
+    from services.search.evaluation import run_retrieval_eval
+    return run_retrieval_eval
 
 
 def _reasons(comparison):
     return {(m.get("mode"), m["reason"]) for m in comparison["missing"]}
 
 
-def test_complete_same_batch_scores_all_five_modes(fixture_reranker):
+def test_complete_same_batch_scores_all_five_modes(runner):
     pytest.importorskip("ranx")
-    rows, labels = _five_mode_batch()
-    out = fixture_reranker.score(rows, labels)
+    rows = _mode_rows("hybrid")
+    out = runner.score(rows, _labels(rows), _ranked(rows))
     assert out["labelled_queries"] == 150  # five rankings of a query are one query
     comparison = out["comparison"]
     assert comparison["status"] == "complete" and comparison["missing"] == []
-    assert [m["mode"] for m in comparison["metrics"]] == list(fixture_reranker.COMPARISON_MODES)
+    assert [m["mode"] for m in comparison["metrics"]] == list(runner.COMPARISON_MODES)
     assert all(m["queries"] == 150 and m["recall@10"] == 1.0 and m["p95_latency_ms"] == 5.0
                for m in comparison["metrics"])
 
 
-def test_shipped_rankers_have_no_reranker_candidate():
-    from services.search.evaluation.run_retrieval_eval import RANKER_MODES, assess_comparison
+def test_every_comparison_mode_has_exactly_one_ranker(runner):
+    from services.search.evaluation.replay_rankings import KEYWORD_RANKER, RERANK_RANKER
 
-    assert "hybrid_rerank" not in RANKER_MODES.values()
-    comparison, _ = assess_comparison(*_five_mode_batch())
-    assert _reasons(comparison) == {("hybrid_rerank", "no_reranker_implementation")}
-    assert comparison["unrecognized_ranker_rows"] == 150
-
-
-def test_logged_keyword_and_full_text_are_one_ranking_path():
-    from services.search.evaluation.run_retrieval_eval import assess_comparison
-
-    rows = _mode_rows("keyword", None) + _mode_rows("full_text", None)
-    comparison, _ = assess_comparison(rows, {r["query_log_id"]: {"s"} for r in rows})
-    assert comparison["modes"]["lexical"]["logged_modes"] == ["full_text", "keyword"]
-    assert comparison["modes"]["keyword_fallback"]["queries"] == 0
-    assert ("keyword_fallback", "ranker_not_recorded_in_query_log") in _reasons(comparison)
-    assert ("lexical", "duplicate_samples") in _reasons(comparison)
+    assert sorted(runner.RANKER_MODES) == sorted(_FIVE_RANKERS)
+    assert sorted(runner.RANKER_MODES.values()) == sorted(runner.COMPARISON_MODES)
+    assert runner.RANKER_MODES[KEYWORD_RANKER] == "keyword_fallback"
+    assert runner.RANKER_MODES[RERANK_RANKER] == "hybrid_rerank"
 
 
-def test_different_queries_per_mode_are_not_one_batch(fixture_reranker):
-    pytest.importorskip("ranx")
-    rows = _mode_rows("hybrid", None, range(75)) + _mode_rows("semantic", None, range(75, 150))
-    comparison = fixture_reranker.score(rows, {r["query_log_id"]: {"s"} for r in rows})["comparison"]
-    assert comparison["status"] == "incomplete" and comparison["metrics"] == []
-    gaps = {m["mode"]: m["queries"] for m in comparison["missing"] if m["reason"] == "missing_queries"}
-    assert gaps == {"hybrid": 75, "dense": 75}
+def test_logged_rankings_of_every_mode_are_not_a_comparison(runner):
+    rows = [r for mode in ("keyword", "full_text", "semantic", "hybrid") for r in _mode_rows(mode)]
+    comparison, _ = runner.assess_comparison(rows, _labels(rows))
+    assert comparison["status"] == "incomplete" and comparison["batch_queries"] == 150
+    assert _reasons(comparison) == {(mode, "no_replayed_sample") for mode in runner.COMPARISON_MODES}
 
 
-def test_repeating_queries_across_modes_does_not_reach_the_threshold(fixture_reranker):
-    rows = [r for mode, ranker in _FIVE_PATHS for r in _mode_rows(mode, ranker, range(30))]
+def test_repeating_queries_across_modes_does_not_reach_the_threshold(runner):
+    rows = [r for mode in ("keyword", "semantic", "hybrid") for r in _mode_rows(mode, range(30))]
     with pytest.raises(ValueError, match="Only 30 real labelled queries"):
-        fixture_reranker.score(rows, {r["query_log_id"]: {"s"} for r in rows})
+        runner.score(rows, _labels(rows))
 
 
 @pytest.mark.parametrize("defect,expected", [
     ("absent_query", ("dense", "missing_queries")),
-    ("absent_mode", ("dense", "no_recorded_sample")),
+    ("absent_mode", ("dense", "no_replayed_sample")),
     ("duplicate", ("dense", "duplicate_samples")),
     ("latency_none", ("dense", "missing_latency")),
     ("latency_zero", ("dense", "missing_latency")),
@@ -1873,55 +1854,145 @@ def test_repeating_queries_across_modes_does_not_reach_the_threshold(fixture_rer
     ("other_persona", ("dense", "missing_queries")),
     ("mixed_model", (None, "mixed_model_identity")),
     ("no_model", (None, "missing_model_identity")),
+    ("refused", ("dense", "mode_unavailable")),
     ("truncated", (None, "cohort_truncated")),
 ])
-def test_one_defect_leaves_the_batch_incomplete(fixture_reranker, defect, expected):
+def test_one_defect_leaves_the_batch_incomplete(runner, defect, expected):
     pytest.importorskip("ranx")
-    rows, labels = _five_mode_batch()
-    target = next(r for r in rows if r["retrieval_mode"] == "semantic")
+    rows = _mode_rows("hybrid")
+    labels = _labels(rows)
+    ranked = _ranked(rows)
+    target = next(r for r in ranked if r["ranker_version"] == "postgres-pgvector-v1")
     qid = target["query_log_id"]
-    if defect == "absent_query":
-        rows.remove(target)
+    refusals = []
+    if defect in ("absent_query", "refused"):
+        ranked.remove(target)
+        if defect == "refused":
+            refusals = [{"reason": "mode_unavailable", "mode": "dense", "detail": "boom", "query_log_ids": [qid]}]
     elif defect == "absent_mode":
-        rows = [r for r in rows if r["retrieval_mode"] != "semantic"]
+        ranked = [r for r in ranked if r["ranker_version"] != "postgres-pgvector-v1"]
     elif defect == "duplicate":
-        rows.append({**target, "query_log_id": "again"})
-        labels["again"] = labels[qid]
+        ranked.append(dict(target))
     elif defect.startswith("latency_"):
         target["latency_ms"] = {"none": None, "zero": 0.0, "nan": float("nan")}[defect[8:]]
-    elif defect == "labels_differ":
-        labels[qid] = {"different"}
-    elif defect == "unlabelled":
-        del labels[qid]
+    elif defect in ("labels_differ", "unlabelled"):
+        rows.append({**rows[0], "query_log_id": "again"})  # the same query served twice
+        if defect == "labels_differ":
+            labels["again"] = {"different"}
     elif defect == "other_persona":
         target["persona_id"] = "p2"
     elif defect in ("mixed_model", "no_model"):
         target["model_name"] = "other-model" if defect == "mixed_model" else ""
-    out = fixture_reranker.score(rows, labels, cohort_truncated=defect == "truncated")
+    out = runner.score(rows, labels, ranked, refusals=refusals, cohort_truncated=defect == "truncated")
     assert out["comparison"]["status"] == "incomplete" and out["comparison"]["metrics"] == []
     assert expected in _reasons(out["comparison"])
     assert out["group_diagnostics"]  # diagnostics survive an incomplete comparison
 
 
-@pytest.mark.parametrize("drop,code,status", [
-    (0, 0, "comparison_complete_pending_independent_review"),
-    (1, 2, "comparison_incomplete"),
+def _run_cli(runner, monkeypatch, capsys, rows, labels, rankers=_FIVE_RANKERS):
+    """Formal CLI path with the database read and the replay replaced."""
+    import json
+
+    for index, row in enumerate(rows):
+        row.setdefault("origin", "live_request")
+        row.setdefault("persona_private", False)
+        row.setdefault("request_id", f"r-{index}")
+    meta = {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []}
+    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (rows, labels, meta))
+
+    def _replay(eligible, eligible_labels, **_):
+        batch, _mismatched = runner.query_batch(eligible, eligible_labels)
+        return _ranked([group[0] for group in batch.values()], rankers), []
+
+    monkeypatch.setattr(runner, "replay_batch", _replay)
+    code = runner.main(["--dsn", "postgresql://unused/unused"])
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("rankers,code,status", [
+    (_FIVE_RANKERS, 0, "comparison_complete_pending_independent_review"),
+    (_FIVE_RANKERS[:-1], 2, "comparison_incomplete"),
 ])
-def test_cli_exit_status_follows_batch_completeness(fixture_reranker, monkeypatch, capsys, drop, code, status):
-    """Formal CLI path with only the database read replaced; labels pass the real recovery step."""
+def test_cli_exit_status_follows_batch_completeness(runner, monkeypatch, capsys, rankers, code, status):
+    pytest.importorskip("ranx")
+    rows = _mode_rows("hybrid")
+    got, report = _run_cli(runner, monkeypatch, capsys, rows, _labels(rows), rankers)
+    assert got == code
+    assert report["status"] == status and report["accepted"] is False
+    assert report["label_recovery"]["totals"]["labelled_from_db"] == 150
+    assert len(report["replay"]) == 150 * len(rankers)
+    assert not {"query_text", "persona_id"} & set(report["replay"][0])
+
+
+def test_cli_without_recorded_contexts_reads_nothing_and_stays_incomplete(runner, monkeypatch, capsys):
+    """The real replay step: with no recorded context no backend or repository is even built."""
     import json
 
     pytest.importorskip("ranx")
-    rows, labels = _five_mode_batch()
+    rows = _mode_rows("hybrid")
     for index, row in enumerate(rows):
         row.update(origin="live_request", persona_private=False, request_id=f"r-{index}")
-    meta = {"queries_scanned": len(rows) - drop, "queries_truncated": False, "duplicate_source_event_ids": []}
-    monkeypatch.setattr(fixture_reranker, "load_recorded_cohort",
-                        lambda *a, **k: (rows[drop:], labels, meta))
-    assert fixture_reranker.main(["--dsn", "postgresql://unused/unused"]) == code
+    meta = {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []}
+    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (rows, _labels(rows), meta))
+    assert runner.main(["--dsn", "postgresql://unused/unused"]) == 2
     report = json.loads(capsys.readouterr().out)
-    assert report["status"] == status and report["accepted"] is False
-    assert report["label_recovery"]["totals"]["labelled_from_db"] == 750 - drop
+    assert report["status"] == "comparison_incomplete" and report["replay"] == []
+    refused = next(m for m in report["comparison"]["missing"] if m["reason"] == "access_context_unavailable")
+    assert refused["rows"] == 150 and len(refused["query_log_ids"]) == 20
+    assert report["group_diagnostics"][0]["mode"] == "hybrid"
+
+
+@pytest.mark.parametrize("probe_mode", ["semantic", "hybrid"])
+@pytest.mark.parametrize("ineligible", [
+    {"request_id": "probe-{i}"},
+    {"origin": "backfill"},
+    {"tenant_id": "other"},
+    {"persona_id": "unauthorized", "persona_private": True},
+])
+def test_cli_ineligible_requests_are_not_in_the_batch(runner, monkeypatch, capsys, ineligible, probe_mode):
+    pytest.importorskip("ranx")
+    rows = _mode_rows("hybrid")
+    labels = _labels(rows)
+    for i, row in enumerate(_mode_rows(probe_mode)):
+        row["query_log_id"] = f"excluded-{i}"
+        row["query_text"] += " 排除"
+        row.update({k: v.format(i=i) if isinstance(v, str) else v for k, v in ineligible.items()})
+        labels[row["query_log_id"]] = {"other"}
+        rows.append(row)
+    code, report = _run_cli(runner, monkeypatch, capsys, rows, labels)
+    assert report["label_recovery"]["totals"]["excluded"] == 150
+    assert report["comparison"]["batch_queries"] == 150
+    assert not any(r["query_log_id"].startswith("excluded-") for r in report["replay"])
+    assert code == 0
+
+
+def test_cli_eligible_unlabelled_requests_stay_a_mismatch_diagnostic(runner, monkeypatch, capsys):
+    pytest.importorskip("ranx")
+    rows = _mode_rows("hybrid")
+    labels = _labels(rows)
+    rows += _mode_rows("semantic")
+    code, report = _run_cli(runner, monkeypatch, capsys, rows, labels)
+    assert code == 2
+    assert (None, "label_mismatch") in _reasons(report["comparison"])
+
+
+@pytest.mark.parametrize("failure", ["templated", "scoring_error"])
+def test_cli_never_reports_complete_when_scoring_fails(runner, monkeypatch, capsys, failure):
+    rows = _mode_rows("hybrid")
+    labels = _labels(rows)
+    if failure == "templated":
+        for index, row in enumerate(rows):
+            row["query_text"] = f"台積電 {index} 營收"
+    else:
+        def _boom(samples):
+            raise RuntimeError("ranx failed")
+
+        monkeypatch.setattr(runner, "_evaluate", _boom)
+    code, report = _run_cli(runner, monkeypatch, capsys, rows, labels)
+    assert code == 2 and report["status"] == "unavailable"
+    comparison = report["comparison"]
+    assert comparison["status"] == "incomplete" and comparison["metrics"] == []
+    assert comparison["missing"][-1] == {"reason": "scoring_unavailable", "detail": report["reason"]}
 
 
 def test_pg_cli_single_mode_above_threshold_is_comparison_incomplete(monkeypatch, tmp_path):
@@ -1931,7 +2002,7 @@ def test_pg_cli_single_mode_above_threshold_is_comparison_incomplete(monkeypatch
     import uuid
     from services.search.evaluation.run_retrieval_eval import main
     from services.search.filters import SearchAccessContext
-    from services.search.pg_retrieval import PostgresRetrievalBackend
+    from services.search.pg_retrieval import PostgresRetrievalBackend, RetrievalHitItem
 
     dsn = os.getenv("PANTHEON_RETRIEVAL_INTEGRATION_DSN")
     if not dsn:
@@ -1944,7 +2015,6 @@ def test_pg_cli_single_mode_above_threshold_is_comparison_incomplete(monkeypatch
     backend.setup_schema()
     tenant = f"eval-batch-{uuid.uuid4().hex[:8]}"
     context = SearchAccessContext(tenant_id=tenant, persona_id="owner")
-    from services.search.pg_retrieval import RetrievalHitItem
     hit = RetrievalHitItem(
         id="ko-1", record_kind="knowledge_object", score=1.0, title="t", search_text="s", content_ref=None,
         citation_label=None, evidence_bundle_id=None, evidence_item_id="src-1", component_scores={},
@@ -1961,72 +2031,5 @@ def test_pg_cli_single_mode_above_threshold_is_comparison_incomplete(monkeypatch
     assert report["status"] == "comparison_incomplete" and report["labelled_queries"] == 150
     assert report["group_diagnostics"][0]["mode"] == "hybrid"
     assert report["comparison"]["batch_queries"] == 150
-    assert ("dense", "no_recorded_sample") in _reasons(report["comparison"])
-
-
-def _run_cli(runner, monkeypatch, capsys, rows, labels):
-    """Formal CLI path with only the database read replaced."""
-    import json
-
-    for index, row in enumerate(rows):
-        row.setdefault("origin", "live_request")
-        row.setdefault("persona_private", False)
-        row.setdefault("request_id", f"r-{index}")
-    meta = {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []}
-    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (rows, labels, meta))
-    code = runner.main(["--dsn", "postgresql://unused/unused"])
-    return code, json.loads(capsys.readouterr().out)
-
-
-@pytest.mark.parametrize("probe_mode", ["semantic", "hybrid"])
-@pytest.mark.parametrize("ineligible", [
-    {"request_id": "probe-{i}"},
-    {"origin": "backfill"},
-    {"tenant_id": "other"},
-    {"persona_id": "unauthorized", "persona_private": True},
-])
-def test_cli_ineligible_requests_are_not_mode_coverage(fixture_reranker, monkeypatch, capsys, ineligible, probe_mode):
-    pytest.importorskip("ranx")
-    rows = _mode_rows("hybrid", None)
-    labels = {r["query_log_id"]: {r["returned_source_event_ids"][0]} for r in rows}
-    for i, row in enumerate(_mode_rows(probe_mode, None)):
-        row["query_log_id"] = f"excluded-{i}"
-        row.update({k: v.format(i=i) if isinstance(v, str) else v for k, v in ineligible.items()})
-        rows.append(row)
-    code, report = _run_cli(fixture_reranker, monkeypatch, capsys, rows, labels)
-    assert code == 2 and report["status"] == "comparison_incomplete"
-    assert report["label_recovery"]["totals"]["excluded"] == 150
-    comparison = report["comparison"]
-    assert comparison["modes"]["dense"]["queries"] == 0
-    assert comparison["modes"]["hybrid"]["queries"] == 150
-    assert ("dense", "no_recorded_sample") in _reasons(comparison)
-    assert not {"duplicate_samples", "label_mismatch"} & {reason for _, reason in _reasons(comparison)}
-
-
-def test_cli_eligible_unlabelled_requests_stay_a_mismatch_diagnostic(fixture_reranker, monkeypatch, capsys):
-    pytest.importorskip("ranx")
-    rows = _mode_rows("hybrid", None)
-    labels = {r["query_log_id"]: {r["returned_source_event_ids"][0]} for r in rows}
-    rows += _mode_rows("semantic", None)
-    code, report = _run_cli(fixture_reranker, monkeypatch, capsys, rows, labels)
-    assert code == 2
-    assert report["comparison"]["modes"]["dense"]["queries"] == 150
-    assert (None, "label_mismatch") in _reasons(report["comparison"])
-
-
-@pytest.mark.parametrize("failure", ["templated", "scoring_error"])
-def test_cli_never_reports_complete_when_scoring_fails(fixture_reranker, monkeypatch, capsys, failure):
-    rows, labels = _five_mode_batch()
-    if failure == "templated":
-        for index, row in enumerate(rows):
-            row["query_text"] = f"台積電 {index % 150} 營收"
-    else:
-        def _boom(samples):
-            raise RuntimeError("ranx failed")
-
-        monkeypatch.setattr(fixture_reranker, "_evaluate", _boom)
-    code, report = _run_cli(fixture_reranker, monkeypatch, capsys, rows, labels)
-    assert code == 2 and report["status"] == "unavailable"
-    comparison = report["comparison"]
-    assert comparison["status"] == "incomplete" and comparison["metrics"] == []
-    assert comparison["missing"] == [{"reason": "scoring_unavailable", "detail": report["reason"]}]
+    assert ("dense", "no_replayed_sample") in _reasons(report["comparison"])
+    assert (None, "access_context_unavailable") in _reasons(report["comparison"])

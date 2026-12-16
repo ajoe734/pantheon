@@ -1,0 +1,72 @@
+{
+  "task_id": "DEV-FIX-149290353A49BE9B",
+  "work_package": "RC4 WP4.3",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "d6f09a3bcf64d7f384f67268f69e7c788af4f86b",
+  "shared_problem": "approved-review-assignment-recovery",
+  "origin": {
+    "original_task": "INTRADAY-KBAR-CONNECTOR-20261111-DEV-2",
+    "candidate": "https://github.com/ajoe734/pantheon/pull/8938",
+    "reconnect_point": "After this delivery is integrated and the native runtime is promoted, Human/Ops runs the existing `resume_integration` command on the original task; the original owner keeps candidate recovery, CI and hosted/external acceptance. The original task, #8938 and its branch were not touched."
+  },
+  "scope": "Verified native restoration of an exact-head approval whose owner and reviewer were both replaced after approval (approval_reviewer_mismatch), implemented inside the existing Human/Ops `resume_integration` transaction. No general reassignment exception, no gate change, no permission/config change.",
+  "mechanism": {
+    "entry": "scripts/ai_status.py::command_resume_integration (already in LOCAL_HUMAN_OPS_ACTIONS; no permission change)",
+    "proof": ".orchestrator/rewrite/task_machine.py::plan_approved_assignment_restoration (pure). The original pair is read from the first canonical, generation-bound task_reassigned event after the approval (never from current names), corroborated by the pre-approval assignment event and the completed original finalize handoff; chain must be gap-free, strictly ordered and end exactly at the canonical owner/reviewer/generation.",
+    "binding_checks": "Reuses review_gate.integration_resume_error against the proved original reviewer (same PR, head, branch, base, acceptance authority; revoked/non-resumable approvals refused), exact_head_acceptance_available, bridge actor == approving reviewer, delivery/review binding equality, integration receipt (consumed) refusal. Review round 1 fixes: same-repository (validate_task_repository_scope/repository_slug vs bridge.repository via github_review_bridge.validate_result_evidence against the proved original reviewer; empty/missing actor or bridge now fails closed and must equal the approval audit bridge), PR contract via require_current_pr_delivery_binding (base_sha, MERGE method, manifest) plus head_branch task/<id>[-vN] and validate_review_manifest_contract_path; scope refuses pending review_decision_intent and terminal/archived tasks; plan_approved_assignment_restoration requires the completed finalize handoff created_at within [approval_ts, first hop ts] and first hop >= approval_ts.",
+    "commit": "One locked transaction: lifecycle action restore_approved_assignment (review_approved->review_approved) or resume_integration (blocked->review_approved); build_assignment_activity_event(Human/Ops, generation+1) with approved_assignment_restoration evidence; stale pending handoff closed, one successor handoff appended; completed handoffs, approval, review_binding, delivery_binding and bridge evidence untouched.",
+    "reused_guards": "validate_reassignment_runtime_admission (active worker/queue/launch), CAS env TASK_ASSIGN_EXPECTED_{STATUS,GENERATION,OWNER,REVIEWER}, pending review-decision fence, task-state lock.",
+    "unchanged": "validate_reassignment_against_acceptance / command_assign still refuse any reassignment of an approved PR (#8981 guard kept); task_review_merge_gate.evaluate_gate untouched."
+  },
+  "refusals_without_state_change": [
+    "missing pre-approval assignment event",
+    "missing/incomplete original finalize handoff",
+    "chain gap or forged hop",
+    "legacy ungenerated hop",
+    "any post-approval writer event (progress, reopen, ...)",
+    "do-not-merge/reopen revocation",
+    "approver not the first hop's old reviewer",
+    "pending handoff to another agent",
+    "integration receipt present",
+    "review requeue intent / active worker recovery",
+    "active worker lease or queued dispatch",
+    "bridge actor mismatch",
+    "audit vs review_binding head mismatch",
+    "generation/owner/status CAS drift",
+    "non-Human/Ops actor",
+    "bridge actor empty/missing or repository/actor mismatch",
+    "bridge differs from approval audit event",
+    "head branch not task/<id>[-vN]",
+    "delivery binding lacks base_sha/MERGE/manifest or manifest outside artifact contract",
+    "pending review_decision_intent",
+    "terminal fact or archived task",
+    "finalize handoff predating the approval or newer than the first hop",
+    "first hop earlier than approval"
+  ],
+  "acceptance_map": {
+    "1": "ApprovedAssignmentRestorationTests.test_restore_reproduces_mismatch_then_restores_original_pair_once (isolated authoritative TaskStore journal, formal ai_status.main entrypoint, 3 consecutive approval_reviewer_mismatch rounds) and IntegratorGateTests.test_restored_original_pair_merges_through_the_unchanged_gate_but_red_ci_blocks (3 consecutive blocked integrate_candidate rounds before restore)",
+    "2": "same tests: audit bytes are a strict prefix, one appended task_reassigned, approval/bindings/old handoff unchanged",
+    "3": "test_restore_refuses_unprovable_cases_without_any_change (25 subtests incl. bridge/repository/branch/manifest/base_sha/method/terminal/intent) and task_machine ApprovedAssignmentRestorationPlanTests",
+    "4": "test_restore_lists_every_missing_item_and_checks_actor_and_cas; active_new_writer / writer_after_approval / revoked subtests",
+    "5": "duplicate refusal in the first test; test_concurrent_restore_commits_once_against_a_locked_task_store (4 racing main() callers parked behind a held TaskStore lock, 1 commit, 1 pending handoff)",
+    "6": "IntegratorGateTests restored-pair test: restored pair merges, FAILURE check never merges",
+    "7": "test_restore_does_not_widen_general_reassignment_or_matching_resume; test_original_pair_restoration_is_not_a_general_reassignment_exception",
+    "8": "runtime_budget below",
+    "9": "pending: independent cross-family review of the frozen head and required CI"
+  },
+  "runtime_budget": {
+    "existing_transaction": "resume_integration (Human/Ops local, on demand)",
+    "frequency": "0 scheduled runs; one invocation per operator action",
+    "events_and_size": "restore appends 1 task_reassigned (~0.8 KB) plus, only for a blocked row, 1 integration_resumed (~0.3 KB); one handoff row (~0.3 KB); one task row update; reads the task's activity events once through the existing validated source walk",
+    "retention": "inherits existing activity-log rotation/archive and handoff retention; nothing new to prune",
+    "new_resident_work": "none: no job, probe, queue, writer or persistent storage"
+  },
+  "verification": {
+    "env": "venv with pytest; PYTHONPATH=scripts:.orchestrator:scripts/git; AI_NAME=Claude2",
+    "batch_1": "pytest .orchestrator/rewrite/test_task_machine.py .orchestrator/rewrite/test_task_contract.py scripts/git/test_task_review_merge_gate.py scripts/test_ai_status.py -> 767 passed, 727 subtests passed, exit 0 (after review round 1 fixes)",
+    "batch_2": ".orchestrator/test_supervisor.py + test_worker_recovery.py -> 517 passed, 1 failed (RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart: 'queue-launched child never published verification evidence', bwrap/real-process sandbox; reproduced on isolated rerun; the code path is not touched by this change; CI hosted run is the authority)",
+    "not_run": "live board, services, permissions, approvals and #8938 were not operated"
+  },
+  "native_manager_followup": "After integration and runtime promotion, the native manager verifies the loaded command revision, runs `resume_integration` for the original task under local Human/Ops, and observes the actual restore. #8938 CI and hosted obligations remain with the original owner."
+}
