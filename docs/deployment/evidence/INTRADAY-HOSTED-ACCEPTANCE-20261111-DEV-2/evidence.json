@@ -35,7 +35,7 @@
     "trigger": "PR #9009 Branch CI Gate run 49914712980 (job 153838139337, Test sweep shard 0) timed out in Batch 14 (10 acceptance/ files under --timeout 600 and 25m step cap) after ~1,267s in test_intraday_hosted_native_records.py + 311s in test_intraday_hosted.py.",
     "root_cause": "test_intraday_hosted_native_records._run_cli spawned 151+ subprocess invocations of python -m acceptance.intraday_hosted (re-importing and re-verifying all 20 days per call) and called build() 51 times (~1.5-2.6s each), while _memo_check_sessions only cached whole-store digests (re-verifying all 20 unchanged days on every 1-day mutation) and uncached probe.is_trading_day / copy.deepcopy(rows) added per-call overhead.",
     "changes": [
-      "acceptance/test_intraday_hosted.py (harness lines 1-297 only): process-cached _build_fresh() template in build(root) with atexit cleanup; added byte-content-keyed _memo_day_rows (caching only unchanged, non-quarantined, non-symlink, passing kind=='reconciled' days with flat-row shallow dict cloning and now <= bar_availability_ts / official_conflicts guards), lru_cache-backed _memo_is_trading_day, and memoized_unchanged_days() context manager.",
+      "acceptance/test_intraday_hosted.py (harness lines 1-297 only): process-cached _build_fresh() template in build(root) with atexit cleanup; added byte-content-keyed _memo_day_rows (caching only unchanged, non-quarantined, non-symlink, passing kind=='reconciled' days with flat-row shallow dict cloning and cached_avail <= now / official_conflicts guards), lru_cache-backed _memo_is_trading_day, and memoized_unchanged_days() context manager.",
       "acceptance/test_intraday_hosted_native_records.py (_run_cli + imports only): execute probe.main([str(root.resolve()), '--host', HOST, '--store-path', STORE_PATH]) in-process under memoized_unchanged_days() and contextlib.redirect_stdout while preserving unmemoized probe.main (abs/rel) and real subprocess.run CLI coverage in test_combined_native_patterns_pass_through_formal_cli_entrypoint.",
       "acceptance/intraday_hosted.py: zero diff relative to Codex-approved b1700df485a79bdb52a6f10e0a3036bba0b57a0e."
     ],
@@ -47,8 +47,25 @@
       "real_cli_subprocess_smoke": "python3 -m acceptance.intraday_hosted positive exit 0 (verdict=passed, sessions=21, 95 files unchanged) and negative replay exit 1 (verdict=unproven, reason=replay_not_evidence, 95 files unchanged)"
     },
     "residual_findings": [
-      "Pre-existing unrelated failure on origin/dev (54aed7b7da, CI run 49913733242): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day fails on wall-clock boundary; already tracked by Codex task DEV-FIX-449ECB9ED73EB315 (PR #9027, open at handoff time) and intentionally untouched outside task scope."
+      "Pre-existing unrelated failure on origin/dev (54aed7b7da, CI run 49913733242) and reproduced on PR #9009 Branch CI Gate run 49925893328 (job 153876774005): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day fails on wall-clock boundary; already tracked by Codex task DEV-FIX-449ECB9ED73EB315 (PR #9027, still OPEN at commit time) and intentionally untouched outside task scope."
     ]
+  },
+  "ci_shard0_pyarrow_fix": {
+    "trigger": "PR #9009 Branch CI Gate run 49925893328 (job 153876774005, Test sweep shard 0) failed acceptance/test_intraday_hosted_native_records.py::test_round23_official_source_ref_daily_bars_and_run_files_cli with DailyBarsError: pyarrow is required for the daily bars store (pyarrow>=15,<30) (68.46s; 97 passed, 1 failed; plus unrelated dev failure in scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day).",
+    "root_cause": "Branch CI Gate Test sweep shards install only root requirements.txt, where pyarrow is omitted (pyarrow is only in services/source_ingestion/requirements.txt and services/paper_fleet_reconciler/requirements.txt), so DailyBarsStore.write_day / OfficialDaily.from_snapshot(..., reader='daily_bars') failed in shard 0.",
+    "changes": [
+      "acceptance/test_intraday_hosted_native_records.py: added _DailyBarsOfficialFixture using native DailyBarsStore / OfficialDaily.from_snapshot(reader='daily_bars') when pyarrow is importable and constructing exact equivalent OfficialRow / DailyBarsStore.day_digest / OfficialDaily._load_components fixtures when pyarrow is absent; updated test_round23_official_source_ref_daily_bars_and_run_files_cli to use _DailyBarsOfficialFixture without altering any assertion or run_files check; added test_round23_daily_bars_fixture_matches_native_store_when_pyarrow_available (guarded with pytest.importorskip('pyarrow')) proving exact dates_present, rows_for, and _components parity across initial, overwrite, same-day revision, multi-row conflict, and 4-component volume basis.",
+      "acceptance/intraday_hosted.py: zero diff relative to Codex-approved b1700df485a79bdb52a6f10e0a3036bba0b57a0e.",
+      "acceptance/test_intraday_hosted.py: zero diff relative to Codex-approved 6618272189d5adf452539134e8803bab63e79cf9.",
+      "docs/deployment/evidence/INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2/evidence.json: corrected cached_avail <= now typo in ci_sweep_timeout_fix and recorded ci_shard0_pyarrow_fix verification."
+    ],
+    "verification": {
+      "round23_with_pyarrow": "2 passed, 97 deselected in 10.97s, exit 0 (.venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py -k test_round23)",
+      "round23_pyarrow_blocked": "1 passed, 1 skipped, 97 deselected in 9.35s, exit 0 (sys.meta_path BlockPyarrow simulating Test sweep shard 0)",
+      "full_native_records_suite": "99 passed in 105.80s (0:01:45), exit 0",
+      "full_existing_probe_suite": "348 passed in 59.93s, exit 0",
+      "ci_guards": "python3 scripts/ci_test_inventory.py check (test inventory ok) + python3 scripts/check_test_wall_clock.py check (test wall-clock check: ok) + git diff --check, exit 0"
+    }
   },
   "fixes_implemented": {
     "1_check_release_binding_pcb_only_decision": {
@@ -163,18 +180,18 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 98,
+      "total_collected": 99,
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
       "exit_code": 0,
-      "duration": "108.49s (real 1m49.349s)",
-      "summary": "98 passed / 98 collected in single foreground run (0 failed, 0 skipped; down from ~1,267s pre-optimization)"
+      "duration": "105.80s",
+      "summary": "99 passed / 99 collected in single foreground run (0 failed, 0 skipped; pyarrow-blocked round23 also verified: 1 passed, 1 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (test functions/assertions unmodified; test-speed harness optimized)",
       "total_collected": 348,
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted.py",
       "exit_code": 0,
-      "duration": "58.57s (real 59.387s)",
+      "duration": "59.93s",
       "summary": "348 passed / 348 collected in single foreground run (exit 0; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {

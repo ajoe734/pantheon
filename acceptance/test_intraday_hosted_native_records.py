@@ -9,6 +9,7 @@ Nothing here is hosted evidence.
 import contextlib
 import copy
 import gzip
+import importlib.util
 import io
 import json
 import os
@@ -5584,10 +5585,97 @@ def test_round22_quarantine_shard_and_incoming_row_stamps_and_dataset_cli(tmp_pa
 
 
 # ------------------------------------------------------------------ Review Round 23 CLI Regressions
+class _DailyBarsOfficialFixture:
+    """Test-only daily_bars snapshot helper that runs native DailyBarsStore/DailyBarsReader
+    when pyarrow is installed, and constructs the exact same OfficialDaily/OfficialRow shape
+    (via DailyBarsStore.day_digest + OfficialDaily._load_components) when pyarrow is absent
+    (e.g. Branch CI Gate Test sweep shards where pyarrow is not in root requirements.txt).
+    """
+
+    def __init__(self, snap_dir, *, use_pyarrow=None):
+        self.snap_dir = probe.Path(snap_dir)
+        if use_pyarrow is None:
+            try:
+                use_pyarrow = importlib.util.find_spec("pyarrow") is not None
+            except ImportError:
+                use_pyarrow = False
+        self.use_pyarrow = bool(use_pyarrow)
+        self._days = {}
+
+    def write_day(self, trade_date, rows, *, ingest_run_id):
+        if self.use_pyarrow:
+            from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+            return DailyBarsStore(self.snap_dir).write_day(
+                trade_date, rows, ingest_run_id=ingest_run_id
+            )
+        merged = self._days.setdefault(trade_date, {})
+        for row in rows:
+            key = (row["market"], row["symbol"], row["trade_date"])
+            old = merged.get(key)
+            if old is None or old["content_hash"] != row["content_hash"]:
+                merged[key] = dict(row)
+        return True
+
+    def load_official(self, day, symbols):
+        if self.use_pyarrow:
+            return OfficialDaily.from_snapshot(
+                self.snap_dir, session_date=day, symbols=symbols, reader="daily_bars"
+            )
+        from decimal import Decimal
+        from services.source_ingestion.daily_bars_store import DailyBarsStore
+        from services.source_ingestion.intraday_reconcile import (
+            PRICE_FIELDS,
+            _OfficialSelection,
+            _bare,
+            _dec,
+            _parse_ts,
+            _sha256,
+            _venue_market,
+        )
+        from services.source_ingestion.security_listing import bare_symbol
+
+        wanted = frozenset(_bare(s) for s in symbols)
+        day_rows = [
+            self._days.get(day, {})[k]
+            for k in sorted(self._days.get(day, {}))
+        ]
+        digest = DailyBarsStore.day_digest(day_rows)
+        out_rows = []
+        for bar in day_rows:
+            if _bare(bar["symbol"]) not in wanted:
+                continue
+            vals = [_dec(bar.get(k)) for k in (*PRICE_FIELDS, "volume")]
+            if any(v is None for v in vals):
+                continue
+            vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
+            ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
+            out_rows.append(
+                OfficialRow(
+                    bare_symbol(bar["symbol"]).upper(),
+                    day,
+                    *vals,
+                    _parse_ts(day),
+                    {
+                        "reader": "daily_bars",
+                        "path": f"daily_bars/_manifest/date={day}.json",
+                        "line": None,
+                        "line_sha256": _sha256(ident),
+                        "content_digest": digest,
+                        "source_id": None,
+                    },
+                    _venue_market(bar["symbol"]),
+                )
+            )
+        selection = _OfficialSelection(frozenset([day]), wanted)
+        components = OfficialDaily._load_components(self.snap_dir, selection)
+        return OfficialDaily(out_rows, [day] if day_rows else [], components)
+
+
 def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     import shutil
     from acceptance.test_intraday_hosted import build
-    from services.source_ingestion.daily_bars_store import DailyBarsStore, _row_hash
+    from services.source_ingestion.daily_bars_store import _row_hash
 
     sym = "2603"
     day_other = "2026-11-10"
@@ -5655,11 +5743,11 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
 
     # 1. Build daily_bars snapshot with 2026-11-10 and 2026-11-13 (same OHLCV on final readmission)
     snap_db = tmp_path / "r23_snap_daily_bars"
-    db_store = DailyBarsStore(snap_db)
+    db_store = _DailyBarsOfficialFixture(snap_db)
     db_store.write_day(day_other, [_db_row(day_other, close=104.0, run_id="r23-1110")], ingest_run_id="r23-1110")
     db_store.write_day(day, [_db_row(day, close=120.0, run_id="r23-1113-bad")], ingest_run_id="r23-1113-bad")
     off_other_ref = dict(
-        OfficialDaily.from_snapshot(snap_db, session_date=day_other, symbols=[sym], reader="daily_bars")
+        db_store.load_official(day_other, [sym])
         .rows_for(sym, day_other)[0]
         .ref
     )
@@ -5686,7 +5774,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     )
     assert reconcile_symbol_day(
         store_a,
-        OfficialDaily.from_snapshot(snap_db, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_store.load_official(day, [sym]),
         sym,
         day,
         CFG,
@@ -5697,7 +5785,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     store_a.clock = lambda: res_ts
     assert readmit_after_refetch(
         store_a,
-        OfficialDaily.from_snapshot(snap_db, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_store.load_official(day, [sym]),
         sym,
         day,
         [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
@@ -5714,7 +5802,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     store_b = IntradayStore(base_db_b / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: re2_ts)
     assert reconcile_symbol_day(
         store_b,
-        OfficialDaily.from_snapshot(snap_db, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_store.load_official(day, [sym]),
         sym,
         day,
         CFG,
@@ -5790,7 +5878,8 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     # Normal reconciled day_norm (2026-11-12) via daily_bars: positive and wrong-date path negative
     day_norm = "2026-11-12"
     snap_norm = tmp_path / "r23_snap_norm"
-    DailyBarsStore(snap_norm).write_day(day_norm, [_db_row(day_norm, close=104.0, run_id="r23-1112")], ingest_run_id="r23-1112")
+    db_norm = _DailyBarsOfficialFixture(snap_norm)
+    db_norm.write_day(day_norm, [_db_row(day_norm, close=104.0, run_id="r23-1112")], ingest_run_id="r23-1112")
     base_norm = tmp_path / "r23_norm_base"
     shutil.copytree(base_db_a, base_norm)
     _drop_base_sessions(base_norm, days=("2026-10-15",))
@@ -5804,7 +5893,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     )
     assert reconcile_symbol_day(
         store_n,
-        OfficialDaily.from_snapshot(snap_norm, session_date=day_norm, symbols=[sym], reader="daily_bars"),
+        db_norm.load_official(day_norm, [sym]),
         sym,
         day_norm,
         CFG,
@@ -5830,7 +5919,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
 
     # Positive 3 & Negative 7: daily_bars reconciliation_official_row_conflict list
     snap_conflict = tmp_path / "r23_snap_conflict"
-    db_conflict = DailyBarsStore(snap_conflict)
+    db_conflict = _DailyBarsOfficialFixture(snap_conflict)
     db_conflict.write_day(
         day,
         [
@@ -5851,7 +5940,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     )
     assert reconcile_symbol_day(
         store_c,
-        OfficialDaily.from_snapshot(snap_conflict, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_conflict.load_official(day, [sym]),
         sym,
         day,
         CFG,
@@ -5861,11 +5950,12 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     assert q_conf_rec["reason"] == "reconciliation_official_row_conflict", q_conf_rec
 
     snap_conflict_ok = tmp_path / "r23_snap_conflict_ok"
-    DailyBarsStore(snap_conflict_ok).write_day(day, [_db_row(day, close=104.0, run_id="r23-conf-ok")], ingest_run_id="r23-conf-ok")
+    db_conflict_ok = _DailyBarsOfficialFixture(snap_conflict_ok)
+    db_conflict_ok.write_day(day, [_db_row(day, close=104.0, run_id="r23-conf-ok")], ingest_run_id="r23-conf-ok")
     store_c.clock = lambda: res_ts
     assert readmit_after_refetch(
         store_c,
-        OfficialDaily.from_snapshot(snap_conflict_ok, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_conflict_ok.load_official(day, [sym]),
         sym,
         day,
         [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
@@ -5968,7 +6058,8 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
 
     # Positive 5: daily_bars + 4-component volume_basis unchanged
     snap_vb = tmp_path / "r23_snap_vb"
-    DailyBarsStore(snap_vb).write_day(
+    db_vb = _DailyBarsOfficialFixture(snap_vb)
+    db_vb.write_day(
         day,
         [_db_row(day, close=120.0, run_id="r23-vb-bad")],
         ingest_run_id="r23-vb-bad",
@@ -6005,7 +6096,7 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     )
     assert reconcile_symbol_day(
         store_vb,
-        OfficialDaily.from_snapshot(snap_vb, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_vb.load_official(day, [sym]),
         sym,
         day,
         CFG,
@@ -6015,11 +6106,11 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
     vb_ok_row = _db_row(day, close=104.0, run_id="r23-vb-ok")
     vb_ok_row["volume"] = vol + 4000.0
     vb_ok_row["content_hash"] = _row_hash(vb_ok_row)
-    DailyBarsStore(snap_vb).write_day(day, [vb_ok_row], ingest_run_id="r23-vb-ok")
+    db_vb.write_day(day, [vb_ok_row], ingest_run_id="r23-vb-ok")
     store_vb.clock = lambda: res_ts
     assert readmit_after_refetch(
         store_vb,
-        OfficialDaily.from_snapshot(snap_vb, session_date=day, symbols=[sym], reader="daily_bars"),
+        db_vb.load_official(day, [sym]),
         sym,
         day,
         [{**b, "fetched_at": rf_ts} for b in bars(sym, day)],
@@ -6028,6 +6119,94 @@ def test_round23_official_source_ref_daily_bars_and_run_files_cli(tmp_path):
         clock=lambda: res_ts,
     ).outcome == "pass"
     _assert_passed_20(base_vb, "pos_db_volume_basis")
+
+
+def test_round23_daily_bars_fixture_matches_native_store_when_pyarrow_available(tmp_path):
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_store import _row_hash
+
+    sym = "2603"
+    day = "2026-11-13"
+    vol = float(271 * 100 * 1000)
+
+    def _row(trade_date, *, bar_symbol=f"{sym}.TWSE", close=104.0, volume=vol, run_id="r23-parity"):
+        avail = datetime.fromisoformat(f"{trade_date}T14:30:00+08:00").astimezone(timezone.utc)
+        row = {
+            "market": "TW",
+            "symbol": bar_symbol,
+            "trade_date": trade_date,
+            "open": 100.0,
+            "high": 110.0,
+            "low": 95.0,
+            "close": close,
+            "volume": volume,
+            "adjusted": False,
+            "source_id": "collector-tw-twse-price-history",
+            "ingest_run_id": run_id,
+            "lineage_ref": run_id,
+            "traded_value": 2_818_400_000.0,
+            "available_time": avail,
+            "trading_status": "traded",
+        }
+        row["content_hash"] = _row_hash(row)
+        return row
+
+    def _write_components(root_dir):
+        comp_dir = root_dir / "normalized" / "tw_price_daily_volume_components"
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        comp_lines = [
+            json.dumps({
+                "source_id": f"comp-{idx}",
+                "metadata": {
+                    "available_time": f"{day}T06:30:00Z",
+                    "body": {
+                        "symbol": sym,
+                        "date": day,
+                        "market": "TWSE",
+                        "category": cat,
+                        "volume": 1000,
+                        "unit": "shares",
+                    },
+                },
+            })
+            for idx, cat in enumerate(CFG.volume_component_categories)
+        ]
+        (comp_dir / f"{day}.jsonl").write_text("\n".join(comp_lines) + "\n", encoding="utf-8")
+
+    def _assert_parity(real_fx, fb_fx, label):
+        real_off = real_fx.load_official(day, [sym])
+        fb_off = fb_fx.load_official(day, [sym])
+        assert real_off.dates_present == fb_off.dates_present, label
+        assert real_off.rows_for(sym, day) == fb_off.rows_for(sym, day), label
+        assert real_off._components == fb_off._components, label
+
+    # 1) Initial write, same-day overwrite/revision, and 4-component volume basis
+    real_dir = tmp_path / "parity_real"
+    fb_dir = tmp_path / "parity_fb"
+    real_fx = _DailyBarsOfficialFixture(real_dir, use_pyarrow=True)
+    fb_fx = _DailyBarsOfficialFixture(fb_dir, use_pyarrow=False)
+    _write_components(real_dir)
+    _write_components(fb_dir)
+    for close, volume, run_id, label in [
+        (120.0, vol, "p-init", "initial"),
+        (104.0, vol + 4000.0, "p-ok", "overwrite_readmit"),
+        (104.2, vol + 4000.0, "p-rev", "same_day_revision"),
+    ]:
+        rows = [_row(day, close=close, volume=volume, run_id=run_id)]
+        real_fx.write_day(day, rows, ingest_run_id=run_id)
+        fb_fx.write_day(day, rows, ingest_run_id=run_id)
+        _assert_parity(real_fx, fb_fx, label)
+
+    # 2) Multi-row conflict (bare + venue-qualified symbol)
+    real_conf = _DailyBarsOfficialFixture(tmp_path / "parity_conf_real", use_pyarrow=True)
+    fb_conf = _DailyBarsOfficialFixture(tmp_path / "parity_conf_fb", use_pyarrow=False)
+    conf_rows = [
+        _row(day, bar_symbol=sym, close=120.0, run_id="p-conf-a"),
+        _row(day, bar_symbol=f"{sym}.TWSE", close=104.0, run_id="p-conf-b"),
+    ]
+    real_conf.write_day(day, conf_rows, ingest_run_id="p-conf")
+    fb_conf.write_day(day, conf_rows, ingest_run_id="p-conf")
+    _assert_parity(real_conf, fb_conf, "multi_row_conflict")
 
 
 # ------------------------------------------------------------------ Review Round 24 CLI Regressions
