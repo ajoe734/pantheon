@@ -125,6 +125,9 @@
   "review_round_21_hardening": {
     "1_per_response_provider_published_at_consistency": "Updated check_published to return parsed timestamp (or None when omitted), added check_envelope_published (checking _envelope and quota_meta provider_published_at against fetched_at and each other with raw_source_published_at_mismatch on conflict), and added check_row_source_stamps (checking row fetched_at first with row_fetched_at_not_from_source, then comparing explicit row provider_published_at against the exact supplying raw response(s) with row_published_at_not_from_source on contradiction). Applied across check_readmitted_raw (readmitted refetch raw vs .readmitted.jsonl.gz rows), check_quarantine_originals (original raw and raw.add-* envelopes vs quarantined shard rows, _prior_refetches envelope/quota_meta, and incoming_rows on conflicting_duplicate_minute_bars / unsupported_session_shape / conflicting_duplicate_in_batch / conflicting_content_for_existing_key), and check_store_origin (normal raw/add envelopes vs shard rows), preserving equivalent timezone offsets (e.g. 08:20Z == 16:20+08:00) and omitted optional provider_published_at while remaining strictly read-only with zero writer changes."
   },
+  "review_round_22_hardening": {
+    "1_quarantine_original_shard_and_incoming_row_stamps_and_dataset": "Hardened check_quarantine_originals in acceptance/intraday_hosted.py: (a) on q_shard_rows, enforce dataset == 'tw_price_1m' when present (failing closed with not_minute_data), boolean guard on CONTENT_FIELDS, and both reconciled_at is None and bar_availability_ts is None (failing closed with readmit_quarantine_binding_mismatch on any fabricated or pre-reconciliation timestamp, without relying on hash mutation), while preserving omitted keys and native FinMindTaiwanKBarAdapter.normalize_kbar_payload JSON null timestamps; (b) on the shared incoming_rows loop, uniformly enforce dataset == 'tw_price_1m' when present (not_minute_data) and reconciled_at is None and bar_availability_ts is None (readmit_quarantine_binding_mismatch) across all incoming-raw quarantine paths."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
@@ -133,36 +136,38 @@
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 95,
+      "total_collected": 96,
       "batches": [
-        "Slice 0:28: 28 passed in 15.96s (exit 0)",
-        "Slice 28:43: 15 passed in 27.02s (exit 0)",
-        "Slice 43:52: 9 passed in 41.68s (exit 0)",
-        "Slice 52:64: 12 passed in 142.54s (exit 0)",
-        "Slice 64:80: 16 passed in 87.84s (exit 0)",
-        "Slice 80:86: 6 passed in 238.49s (exit 0)",
-        "Slice 86:90: 4 passed in 126.19s (exit 0)",
-        "Slice 90:93: 3 passed in 127.91s (exit 0)",
-        "Slice 93:95: 2 passed in 82.02s (exit 0)"
+        "Slice 0:28: 28 passed in 16.20s (exit 0)",
+        "Slice 28:43: 15 passed in 31.07s (exit 0)",
+        "Slice 43:52: 9 passed in 48.38s (exit 0)",
+        "Slice 52:64: 12 passed in 192.57s (exit 0)",
+        "Slice 64:80: 16 passed in 119.25s (exit 0)",
+        "Slice 80:86: 6 passed in 292.39s (exit 0)",
+        "Slice 86:90: 4 passed in 175.71s (exit 0)",
+        "Slice 90:93: 3 passed in 173.98s (exit 0)",
+        "Slice 93:96: 3 passed in 172.44s (exit 0)"
       ],
-      "summary": "95 passed / 95 collected (0 failed, 0 skipped)"
+      "summary": "96 passed / 96 collected (0 failed, 0 skipped)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (unmodified)",
       "total_collected": 348,
       "batches": [
-        "Slice 0:116: 116 passed in 59.01s (exit 0)",
-        "Slice 116:232: 116 passed in 72.50s (exit 0)",
-        "Slice 232:348: 116 passed in 56.02s (exit 0)"
+        "Slice 0:116: 116 passed in 90.79s (exit 0)",
+        "Slice 116:232: 116 passed in 102.60s (exit 0)",
+        "Slice 232:348: 116 passed in 76.36s (exit 0)"
       ],
       "summary": "348 passed / 348 collected (exit 0 across all 3 bounded foreground batches; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 2.85s (exit 0)"
+      "summary": "22 passed in 3.58s (exit 0)"
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round22_quarantine_shard_and_incoming_dataset_and_null_stamps": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains target day across _setup_2603_readmitted (omitted stamps/dataset and explicit dataset='tw_price_1m'), native FinMindTaiwanKBarAdapter.normalize_kbar_payload no_official_row -> readmit_after_refetch (explicit JSON null reconciled_at/bar_availability_ts and omitted dataset), and _quarantine_via_backfill_conflict -> readmit_after_refetch (omitted dataset and explicit dataset='tw_price_1m')",
+      "negative_round22_quarantine_shard_and_incoming_stamps_and_dataset": "exit 1, verdict=unproven, sessions=19 (target readmitted day excluded from sessions and readmitted): rejects mutating ONLY normalized/tw_price_1m/<day>/2603.jsonl.gz row[0] without re-hashing to reconciled_at/bar_availability_ts='2099-01-01T00:00:00Z' or '<day>T09:00:00Z' (-> readmit_quarantine_binding_mismatch) or dataset='tw_price_daily'/None/'' (-> not_minute_data) on both _setup_2603_readmitted and native FinMindTaiwanKBarAdapter no_official_row -> readmit_after_refetch; rejects _quarantine_via_backfill_conflict incoming_rows[0] dataset='tw_price_daily'/None/'' (-> not_minute_data) and reconciled_at/bar_availability_ts='2099-01-01T00:00:00Z' (-> readmit_quarantine_binding_mismatch)",
       "positive_round21_published_at_tz_and_optional": "exit 0, verdict=passed, sessions=20, rejected=[], chain:c1 passed on D+1 2330/2026-11-11 readmitted fixture (via FinMindTaiwanKBarAdapter.normalize_kbar_payload + _drop_base_sessions(days=(T,'2026-10-13'))) for matching raw/row timestamps, split main+raw.add per-response timestamps, equivalent +08:00 timezone offsets (08:20Z == 16:20+08:00, 07:55Z == 15:55+08:00) on raw envelopes and .readmitted.jsonl.gz rows, and omitted optional provider_published_at on both sides or either side",
       "negative_round21_published_at_contradictions": "exit 1, verdict=unproven, sessions=19 (2330/2026-11-11 rejected), chain:c1 unproven: rejects mutating ONLY raw.refetch _envelope.provider_published_at to 08:25Z or ONLY original raw _envelope.provider_published_at to 07:58Z (-> row_published_at_not_from_source), rejects quota_meta.provider_published_at contradicting _envelope.provider_published_at on raw.refetch (-> raw_source_published_at_mismatch), and rejects mutating raw.add _envelope.provider_published_at or cross-mixing quarantined shard row[200] provider_published_at across main/raw.add responses (-> row_published_at_not_from_source)",
       "positive_round20_recovery_timestamp_equivalent_offsets_and_microseconds": "exit 0, verdict=passed, sessions=20, rejected=[]: 2603/2026-11-13 readmitted day passes when .readmitted.jsonl.gz rows[135].fetched_at uses 18:00:00+08:00 (with synced SHA), on full native add_readmitted_day(refetch_time=18:00:00+08:00), when qrec/sidecar/raw.refetch use equivalent +08:00 offsets (17:00:00+08:00 quarantined_at, 18:00:00+08:00 resolved_at/fetched_at), and on legal microsecond precision (09:30:00.000001Z)",
