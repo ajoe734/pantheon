@@ -1,0 +1,96 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-8",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "previous_delivery": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-7",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "scope": "RC2 offline Research retrain candidate verification. The original task retains its delivery, hosted verification and real human approval. No hosted access or changes to the parent candidate.",
+  "base_sha": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "dev7_merge": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "tested_source_sha": "abad3b47949b5875f333d926156585d18ec1fa51",
+  "source_blobs": {
+    "scripts/test_run_evolution_program_simulation.py": "3754c902c6bfb9f7e79d8a0af72b8fee08bcbbfd",
+    "services/research/alpha_replication/evolution_search.py": "4c3dfcd1a18a5d7eb7b529e0ad2ab43476752bb6",
+    "services/research/main.py": "efefd750ec582ecd2bf8cb02be4ac83c8ed7555e",
+    "services/research/tests/test_retrain_executor_real_auth.py": "0715c67d9ccfc3eb79b122e241aa2750ad5e60e5"
+  },
+  "ownership": "At dispatch, the only active task declaring services/research/main.py was DEV-8. MEMORY-WRITEBACK-WIRING-20261112 was blocked. Its d0397ad1cc ancestor and Memory code remain intact.",
+  "original_receipt": {
+    "pr": 8908,
+    "merge_sha": "bae4c159b88f58e566475eca797f52abe372f2fc",
+    "path": "docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV/evidence.json",
+    "blob": "91e956b30f651bfb655a08b32b3a9091ec3c609e",
+    "section": "simulations.better",
+    "decision_id": "evo-sweep-inc-drift-db1ab5760150",
+    "run_id": "rrun-20261214-001",
+    "oos": "artifact-sim-isolated-20261107-v1-retrain-2ada480473",
+    "registry": "artifact-sim-isolated-20261107-v1-retrain-c357d4eb53",
+    "version": "1.1.0"
+  },
+  "reproduction": {
+    "commit": "b79abe59236c74ceb0a67cf48c3363b1f38381bf",
+    "command": "timeout 240 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no services/research/tests/test_retrain_executor_real_auth.py -k existing_candidate",
+    "exit": 1,
+    "observed": "Before the fix both initial-read and after-409 returned candidate_created for a different decision and lookback. Same-ID content conflicts alone return 400. The regression takes the version with a sibling, observes a real 409 and inserts the foreign ID before the executor GET."
+  },
+  "verification": [
+    "The non-pool OOS child ID uses the first ten SHA-256 hex digits of decision_id + '|retrain'. Registry /mutate uses decision_id alone. Preserve both formulas. Rebuild the exact judged revision with build_child_artifact, using the parent, decision, Training session, proof and proposed controls.",
+    "Check the Research run verdict and the existing tenant-bound backtest record for decision, status and checksum. On initial read the persisted checksum pins the returned version. After a 409 bind to the attempted revision and recheck the backtest digest. An absent ID allows a new version and fresh judgment.",
+    "For every readback, including normal POST and startup, compare the complete artifact checksum after changing only the expected top-level ID. Check envelope ID, candidate state, tenant, family, version, lineage and producer. HTTP can serialize optional lineage fields as null. The non-pool Training proof alone cannot satisfy OOS.",
+    "Pool registration keeps one ID and requires case metadata and a Registry-verified producer binding to the same backtest, artifact and evaluation digest. An active run cannot report stale success after a rejected replay. Previously completed runs and historical receipts are unchanged."
+  ],
+  "coverage": [
+    "Real loopback Registry and Training, controlled proposal and counting OOS gate with a temporary backtest store. Real 409 collision and reallocation. A separate replay matrix controls 404/409 timing and changes one binding at a time on actual readback. Restart before and after writeback preserves a single evaluation and registration.",
+    "The isolated better/worse simulation exercises the real non-pool vectorbt path and the two ID formulas. Ten self-consistent altered envelopes are rejected by the same runtime verifier. The real rejected OOS test leaves the Registry unchanged.",
+    "Pool retrain readback uses a controlled envelope. Producer verification, backtest owner readback and pool integration have separate tests. These tests do not certify a hosted pool admission."
+  ],
+  "environment": {
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "vectorbt": "1.1.1",
+    "setup": "py=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)\" --print-python) && export NUMBA_CACHE_DIR=\"$TMPDIR/numba\" MPLCONFIGDIR=\"$TMPDIR/mpl\" PYTHONDONTWRITEBYTECODE=1"
+  },
+  "validations": [
+    {
+      "command": "timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/research.xml\" services/research/tests/test_retrain_oos_gate.py services/research/tests/test_retrain_search_update.py services/research/tests/test_retrain_executor_real_auth.py",
+      "exit": 0,
+      "passed": 48,
+      "skipped": 0,
+      "seconds": 144.387,
+      "by_module": {
+        "services.research.tests.test_retrain_oos_gate": 1,
+        "services.research.tests.test_retrain_search_update": 5,
+        "services.research.tests.test_retrain_executor_real_auth": 42
+      },
+      "junit_sha256": "e74cebb50280df0d5268ffcec1f8f994d58a2b9f6a5db5b238ea47e0d8a897bf"
+    },
+    {
+      "command": "timeout 360 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/simulation-final.xml\" scripts/test_run_evolution_program_simulation.py",
+      "exit": 0,
+      "passed": 31,
+      "skipped": 0,
+      "seconds": 58.65,
+      "by_module": {
+        "scripts.test_run_evolution_program_simulation": 31
+      },
+      "junit_sha256": "7be409c2a316d292d8a0c64b83d6800ad77387c1d905a2205feb35ce0dc25e00"
+    },
+    {
+      "command": "timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/owner-pool.xml\" services/research/tests/test_backtest_owner_readback.py services/research/alpha_replication/test_evolution_search.py services/research/tests/test_evolution_gate_executor.py services/research/tests/test_pool_evolution_integration.py",
+      "exit": 0,
+      "passed": 45,
+      "skipped": 0,
+      "seconds": 257.72,
+      "by_module": {
+        "services.research.tests.test_backtest_owner_readback": 7,
+        "services.research.alpha_replication.test_evolution_search": 21,
+        "services.research.tests.test_evolution_gate_executor": 8,
+        "services.research.tests.test_pool_evolution_integration": 9
+      },
+      "junit_sha256": "4133e63b1b72074edbfa02542bb852ea823bdc97f2c4aece60e932fae9fbd5d6"
+    }
+  ],
+  "runtime_budget": "No new recurring job, emitter or persistent writer. Zero new hosted records or files per day. Reuse the existing run checkpoint, verdict and backtest/owner stores. Temporary loopback fixtures and JUnit reports are confined to the worker TMPDIR.",
+  "residual_findings": [],
+  "rejoin": "After Antigravity2 independent review, required CI and supervisor integration, return the exact dev merge SHA to EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 at _execute_retrain / _register_retrain_candidate. The parent must verify the serving release and real decision, OOS backtest, Registry candidate and replay on hosted under its existing authority. No human decision or hosted acceptance is inferred here."
+}
