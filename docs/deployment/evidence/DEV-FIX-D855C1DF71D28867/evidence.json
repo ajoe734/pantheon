@@ -5,14 +5,24 @@
   "origin_card_reentry": "After merge, the origin card's PR (#9022, task/RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-9) must be re-verified by the origin card on the workflow version it actually loads (a pull_request run uses the merge of head and current dev, so it needs a branch update or new run after this lands). This card does not touch the origin card, its candidate, or its still-running runs.",
   "failure_records": {
     "runs": {
-      "49898911550": {"pr": 9022, "head": "8590e209c00f903a6971c831d87ffc26bfa288a8"},
-      "49896879033": {"pr": 9009, "head": "6d5fccb8f68ab909e126fbd39dbd26a26f3438bd"},
-      "49897086600": {"pr": 9021, "head": "f7c792f91f1290064a6a67dc13509db5715d2eae"}
+      "49898911550": {
+        "pr": 9022,
+        "head": "8590e209c00f903a6971c831d87ffc26bfa288a8"
+      },
+      "49896879033": {
+        "pr": 9009,
+        "head": "6d5fccb8f68ab909e126fbd39dbd26a26f3438bd"
+      },
+      "49897086600": {
+        "pr": 9021,
+        "head": "f7c792f91f1290064a6a67dc13509db5715d2eae"
+      }
     },
-    "image_pull_limit": "In all three runs, 'Initialize containers' failed for Smoke acceptance (docker pull postgres:16) and Service suites (postgres) (docker pull postgres:16-alpine) after 3 attempts: registry-1.docker.io returned 'toomanyrequests: too many failed login attempts for username or IP address'. The remaining steps of both jobs were skipped.",
-    "postgres_step_7": "Not independent. 'Run postgres service tests' has if: !cancelled(), so it still ran after the container step failed, with checkout/pip install skipped, and failed with 'No module named pytest'. It is a cascade of the failed container initialization and still correctly fails the job.",
-    "misc_service_suite": "Independent of the two service containers, same Docker Hub cause (inferred for the first three runs, proven in the post-fix run below). Five setup errors in services/execution/lean_runtime/test_retirement_release_history.py: the signal_pg_dsn fixture in services/trade_journey/test_hosted_lifecycle_probe.py runs 'docker run postgres:16-alpine' from Docker Hub (exit 125, stderr not captured). All other misc suites passed.",
-    "test_sweep_shard_1": "In runs 49896879033 and 49897086600 and the post-fix run: scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only runs 'docker run redis:7-alpine' from Docker Hub (toomanyrequests, later 'unauthorized: incorrect username or password'). Not a PostgreSQL service container."
+    "image_pull_limit": "In all three runs, 'Initialize containers' failed after 3 attempts for Smoke acceptance (docker pull postgres:16) and Service suites (postgres) (docker pull postgres:16-alpine) at registry-1.docker.io. Five of these six jobs returned 'toomanyrequests: too many failed login attempts for username or IP address'. The sixth, Smoke acceptance in run 49898911550 (job 153780444306), returned 'unauthorized: incorrect username or password' on all three attempts. In both jobs checkout and dependency installation were skipped; Smoke acceptance ran none of its later test steps.",
+    "postgres_step_7": "Not independent. In all three runs 'Run postgres service tests' (step 7, if: !cancelled()) still ran after the container step failed and, because checkout and dependency installation had been skipped, failed with 'No module named pytest'. It is a cascade of the failed container initialization and still correctly fails the job.",
+    "misc_service_suite": "Separate from the two service containers. In the three original runs and the post-fix run 49904323313 (job 153803134184): five setup errors in services/execution/lean_runtime/test_retirement_release_history.py, where the signal_pg_dsn fixture in services/trade_journey/test_hosted_lifecycle_probe.py runs 'docker run postgres:16-alpine' from Docker Hub and gets exit 125. No Docker daemon stderr was captured in any of the four, so a Docker Hub pull limit or login failure is an inference, not proven. The other four misc groups in each job exited 0.",
+    "test_sweep_shard_1": "scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only runs 'docker run redis:7-alpine' from Docker Hub. The daemon error was 'toomanyrequests' in runs 49896879033 (job 153773367832) and 49897086600 (job 153773749216), and 'unauthorized: incorrect username or password' in runs 49898911550 (job 153780444424) and 49904323313 (job 153803134388). Not a PostgreSQL service container.",
+    "test_sweep_shard_0": "Residual, not an image-pull failure established here: in run 49896879033 (job 153773367878) the sweep shard step was stopped by its 25-minute timeout. Cause not investigated; outside this card."
   },
   "image_equivalence": {
     "chosen_source": "public.ecr.aws/docker/library/postgres (Amazon ECR Public, Docker Official Images library)",
@@ -22,13 +32,21 @@
       "16": {
         "index_digest": "sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811",
         "linux_amd64": "sha256:93ae0bbaa24901043cb60b584589bc6b899e162bce714b9a78b2d4db5bbce11a",
-        "sources_with_identical_index_digest": ["registry-1.docker.io/library/postgres", "public.ecr.aws/docker/library/postgres", "mirror.gcr.io/library/postgres"],
+        "sources_with_identical_index_digest": [
+          "registry-1.docker.io/library/postgres",
+          "public.ecr.aws/docker/library/postgres",
+          "mirror.gcr.io/library/postgres"
+        ],
         "server_version": "16.16 (Debian 16.16-1.pgdg13+1)"
       },
       "16-alpine": {
         "index_digest": "sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585",
         "linux_amd64": "sha256:a21b89cba8b1d2fde2c32d6bf5b50d540ab370ac05e93dfc63ad36a8893341ae",
-        "sources_with_identical_index_digest": ["registry-1.docker.io/library/postgres", "public.ecr.aws/docker/library/postgres", "mirror.gcr.io/library/postgres"],
+        "sources_with_identical_index_digest": [
+          "registry-1.docker.io/library/postgres",
+          "public.ecr.aws/docker/library/postgres",
+          "mirror.gcr.io/library/postgres"
+        ],
         "server_version": "16.16 on x86_64-pc-linux-musl (Alpine)"
       }
     },
@@ -36,7 +54,10 @@
     "known_residual": "ECR Public can also answer 'toomanyrequests: Rate exceeded'; in run 49902005282 the runner's built-in pull retry recovered after one 2 s back-off."
   },
   "change": {
-    "files": [".github/workflows/branch-ci.yml", "scripts/test_branch_ci_postgres_images.py"],
+    "files": [
+      ".github/workflows/branch-ci.yml",
+      "scripts/test_branch_ci_postgres_images.py"
+    ],
     "workflow": "smoke and service-suites-postgres service image fields moved to the ECR Public path (job names, health checks, env, ports, steps, needs and the Service suites aggregation unchanged); the trade_journey slot of the postgres job additionally sets PROBE_TEST_POSTGRES_DSN to the job's own service container so the signal-snapshot fixture stops pulling postgres:16-alpine a second time. No dual path: no remaining Docker Hub PostgreSQL service pull in branch-ci.yml.",
     "not_changed": "persona-owner-contract.yml still uses docker.io postgres:16-alpine (a different workflow, outside this card)."
   },
@@ -48,26 +69,41 @@
     ],
     "pre_existing_unrelated": "scripts/test_auto_deploy_dev_pair.py reader-inventory tests fail identically on unmodified dev (acceptance/intraday_hosted.py readers); the Smoke step for it is continue-on-error.",
     "actions_run_first_head": {
-      "run": 49902005282, "head": "f39276174db76e90a5a347bd55a6f9dbacef7f50",
+      "run": 49902005282,
+      "head": "f39276174db76e90a5a347bd55a6f9dbacef7f50",
       "result": "Smoke acceptance and Service suites (postgres) 'Initialize containers' succeeded; Service suites (postgres) failed with 18 trade_journey signal fixture setup errors (second Docker Hub pull), which led to the PROBE_TEST_POSTGRES_DSN change."
     },
     "actions_run_final_code": {
-      "run": 49904323313, "head": "629b628aa52244563d941cb2a0f43de91d7ae554",
+      "run": 49904323313,
+      "head": "629b628aa52244563d941cb2a0f43de91d7ae554",
       "note": "Same workflow and test bytes as this PR's final head; the final head only adds this evidence file.",
       "results": {
         "Smoke acceptance": "success (container initialized, original steps ran)",
         "Service suites (postgres)": "success (container initialized, consultation/deployment/governance/trade_journey ran)",
         "Commit trailers / Runtime mirror guard / Python packaging provision / Test inventory guard / heavy / runtime / Research suite / Test sweep shard 0": "success",
-        "Service suites (misc)": "failure: same 5 Docker Hub fixture errors as above",
+        "Service suites (misc)": "failure: same 5 fixture setup errors (docker run exit 125, daemon stderr not captured)",
         "Test sweep (shard 1)": "failure: redis:7-alpine Docker Hub pull in test_disposable_container.py",
         "Service suites": "failure, because misc and sweep legs fail (correct propagation)"
+      }
+    },
+    "actions_run_review_head": {
+      "run": 49912363433,
+      "head": "44204822709e223925edba0e381fafac87d8dd5c",
+      "observed_at_handoff": "run still in progress when this evidence was written; only completed jobs are listed",
+      "results": {
+        "Service suites (postgres)": "success (job 153829072455; container initialized, tests ran)",
+        "Smoke acceptance": "Initialize containers succeeded (job 153829072543); job still running, no final result recorded here",
+        "Service suites (misc)": "success (job 153829072501)",
+        "Test sweep (shard 1)": "success (job 153829072585)",
+        "Test sweep (shard 0)": "failure (job 153829072649): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day AssertionError; not an image pull, not investigated, outside this card",
+        "Service suites": "failure (job 153844119995), propagated from the shard 0 failure"
       }
     }
   },
   "remaining_gap": {
-    "summary": "The required check 'Service suites' stays red until two other test fixtures stop pulling from Docker Hub directly. Both are outside this card's scoped artifacts and were deliberately not widened or worked around.",
+    "summary": "The Docker Hub fixture pulls below are intermittent, not constant: in run 49912363433 (head 44204822709e223925edba0e381fafac87d8dd5c) Service suites (misc) and Test sweep (shard 1) succeeded, while in run 49904323313 both failed. They remain exposed to the same Docker Hub failure until the fixtures stop pulling from it directly. Both are outside this card's scoped artifacts and were deliberately not widened or worked around.",
     "needed": [
-      "services/trade_journey/test_hosted_lifecycle_probe.py signal_pg_dsn fixture (used by the misc execution suite, which has no PostgreSQL service): image reference postgres:16-alpine -> public.ecr.aws/docker/library/postgres:16-alpine (same equivalence evidence)",
+      "services/trade_journey/test_hosted_lifecycle_probe.py signal_pg_dsn fixture (used by the misc execution suite, which has no PostgreSQL service; pull failure inferred, daemon stderr not captured): image reference postgres:16-alpine -> public.ecr.aws/docker/library/postgres:16-alpine (same equivalence evidence)",
       "scripts/test_disposable_container.py IMAGE redis:7-alpine (Test sweep shard 1) and the same-reason reaper test: needs an anonymous equivalent for redis or a runner-side fix of the failing Docker Hub credential ('unauthorized: incorrect username or password' suggests the runner has a bad stored login)"
     ]
   }
