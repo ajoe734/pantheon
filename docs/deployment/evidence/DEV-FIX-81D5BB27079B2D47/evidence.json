@@ -2,11 +2,22 @@
   "task_id": "DEV-FIX-81D5BB27079B2D47",
   "origin_card": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV-2",
   "base": "cf8cbd8f7940661505e015f0917fd04ae6f41337",
-  "change": "conversion.card_rule_identity/card_rule_artifact_id shared by compiler and admission.verify_card_artifact_identity, called in register_card_pass before any registrar/evaluation access",
-  "rejects": ["artifact_id swap", "strategy_id swap", "source_strategy_spec_id swap/removal", "lineage removal", "content tamper", "entry bound to other strategy"],
-  "tests": {"new": "services/research/alpha_replication/test_card_registration_identity.py (8 passed; registrar spy proves zero side effects)",
-            "regression": "test_hypothesis_card_gate_candidate.py e2e + strategy_spec suite: 116 passed",
-            "known_env_failures": "~11 tests in test_revalidation_worker/test_replication_controller/test_card_gate_evaluation_ready fail identically on base HEAD (pyarrow missing / pre-existing); not caused by this change"},
+  "change": "conversion.card_rule_identity/card_rule_artifact_id shared by compiler and admission.verify_card_artifact_identity, called in register_card_pass before any registrar/evaluation access; embedded spec strategy_id now required (missing/null/mismatch rejected as card_identity_spec_*)",
+  "rejects": [
+    "artifact_id swap",
+    "strategy_id swap",
+    "source_strategy_spec_id swap/removal",
+    "lineage removal",
+    "content tamper",
+    "entry bound to other strategy",
+    "spec strategy_id missing",
+    "spec strategy_id null",
+    "spec strategy_id mismatch"
+  ],
+  "tests": {
+    "new": "test_card_registration_identity.py reuses the formal E2E (read-only): 9 forged variants with recomputed artifact+entry checksums; old entry (identity check disabled) reaches register_passed_attempt, new entry raises card_identity_* with zero registrar calls and unchanged governance/queue/admission counts; legitimate register_card_pass + retry both approved. Verified the test fails on the previous admission.py (missing spec strategy_id accepted).",
+    "regression": "new + test_hypothesis_card_gate_candidate + strategy_spec: 113 passed (pyarrow installed in scratch target)"
+  },
   "w3_residual": "original W3 card and candidates untouched; reconnect after merge by re-running W3 acceptance on merged dev",
   "merged_version": "pending CI/integration"
 }

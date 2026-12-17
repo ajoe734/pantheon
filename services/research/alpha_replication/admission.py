@@ -496,8 +496,10 @@ def verify_card_artifact_identity(entry: Mapping[str, Any], artifact: Mapping[st
     if not strategy_id:
         raise CardAdmissionError("card_identity_strategy_id_missing")
     spec = (entry.get("metadata") or {}).get("strategy_spec") or {}
-    spec_sid = spec.get("strategy_id")
-    if spec_sid is not None and str(spec_sid) != strategy_id:
+    spec_sid = spec.get("strategy_id") if isinstance(spec, Mapping) else None
+    if not isinstance(spec_sid, str) or not spec_sid.strip():
+        raise CardAdmissionError("card_identity_spec_strategy_id_missing")
+    if spec_sid != strategy_id:
         raise CardAdmissionError("card_identity_spec_strategy_mismatch")
     if artifact.get("strategy_id") != strategy_id:
         raise CardAdmissionError("card_identity_strategy_id_mismatch")

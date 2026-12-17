@@ -1,7 +1,11 @@
 """Card registration must bind the artifact identity to the registered StrategySpec.
 
-Counterexamples rebuild the artifact checksum after tampering, so digest consistency
-alone would accept them; ``register_card_pass`` must reject before any side effect.
+The scenarios reuse (read-only) the formal end-to-end construction of
+``test_hypothesis_card_gate_candidate``: the real approved Registry entry, gate run
+metadata, registrar, demand and governance. At the final ``register_card_pass`` call the
+approved entry is copied, tampered, its artifact/entry digests recomputed (so digest
+consistency holds) and submitted. The old entry point (identity check disabled) reaches
+registration; the real one rejects first, with zero Registry/governance/queue growth.
 """
 from __future__ import annotations
 
@@ -11,74 +15,87 @@ from typing import Any
 import pytest
 
 from services.registry.strategy_artifact import strategy_artifact_checksum
-from services.research.alpha_replication.admission import (
-    CardAdmissionError,
-    register_card_pass,
-    verify_card_artifact_identity,
-)
-from services.research.strategy_spec.conversion import build_card_strategy_artifact
-from services.research.strategy_spec.test_conversion import _BINDING, _rule
-
-SID = "strategy-card-1"
+from services.research.alpha_replication import admission as adm
+from services.research.alpha_replication.admission import CardAdmissionError, register_card_pass
+from services.research.tests import test_hypothesis_card_gate_candidate as formal
 
 
-class _SpyRegistrar:
-    """Any touch of the registrar or its stores is a side effect."""
-
-    def __init__(self) -> None:
-        self.touched: list[str] = []
-        self.data_dir = "/nonexistent-must-not-be-read"
-
-    def __getattr__(self, name: str) -> Any:
-        self.touched.append(name)
-        raise AssertionError(f"registrar touched: {name}")
+class _Reached(Exception):
+    pass
 
 
-def _entry(artifact: dict[str, Any], strategy_id: str = SID) -> dict[str, Any]:
-    return {"strategy_id": strategy_id, "registry_id": "reg-1", "metadata": {"strategy_spec": {
-        "strategy_id": strategy_id,
-        "metadata": {"strategy_artifact": artifact,
-                     "strategy_artifact_checksum": strategy_artifact_checksum(artifact),
-                     "backtest_dataset": {"dataset_id": _BINDING["dataset_id"]}}}}}
+def _sid_swap(spec, art): art["strategy_id"] = "someone-else"
+def _sid_missing_in_spec(spec, art): spec.pop("strategy_id")
+def _sid_null_in_spec(spec, art): spec["strategy_id"] = None
+def _sid_mismatch_in_spec(spec, art): spec["strategy_id"] = "someone-else"
+def _artifact_id_swap(spec, art): art["artifact_id"] = "card-rule-" + "0" * 24
+def _source_swap(spec, art): art["lineage"]["source_strategy_spec_id"] = "someone-else"
+def _source_removed(spec, art): art["lineage"].pop("source_strategy_spec_id")
+def _lineage_removed(spec, art): art.pop("lineage")
+def _params_tamper(spec, art): art["parameters"]["tampered"] = 5
+
+SCENARIOS = [_sid_swap, _sid_missing_in_spec, _sid_null_in_spec, _sid_mismatch_in_spec, _artifact_id_swap,
+             _source_swap, _source_removed, _lineage_removed, _params_tamper]
 
 
-def _good() -> dict[str, Any]:
-    return build_card_strategy_artifact(_rule(), strategy_id=SID, dataset_binding=_BINDING)
+def _tampered(entry: dict[str, Any], mutate) -> dict[str, Any]:
+    forged = copy.deepcopy(entry)
+    spec = forged["metadata"]["strategy_spec"]
+    mutate(spec, spec["metadata"]["strategy_artifact"])
+    spec["metadata"]["strategy_artifact_checksum"] = strategy_artifact_checksum(spec["metadata"]["strategy_artifact"])
+    forged["checksum"] = "recomputed-" + spec["metadata"]["strategy_artifact_checksum"]
+    return forged
 
 
-def _meta() -> dict[str, Any]:
-    return {"replication_gate": {"family_id": "f"}, "backtest_run_id": "run-1"}
+def test_forged_cards_rejected_before_any_effect_and_old_entry_accepts_them(tmp_path, monkeypatch):
+    captured: dict[str, Any] = {}
+    real_env = formal.OwnerEnvironment
 
+    def make_env(*a, **kw):
+        captured["env"] = real_env(*a, **kw)
+        return captured["env"]
 
-def _swap_artifact_id(a): a["artifact_id"] = "card-rule-" + "0" * 24
-def _swap_strategy_id(a): a["strategy_id"] = "someone-else"
-def _swap_source_spec(a): a["lineage"]["source_strategy_spec_id"] = "someone-else"
-def _drop_lineage(a): a.pop("lineage")
-def _drop_source_spec(a): a["lineage"].pop("source_strategy_spec_id")
-def _tamper_params(a): a["parameters"]["w"] = 5  # id no longer derived from the content
+    monkeypatch.setattr(formal, "OwnerEnvironment", make_env)
+    real_register = register_card_pass
+    report: dict[str, Any] = {}
 
+    def probe(*, registrar, entry, demand, run_metadata):
+        env = captured["env"]
 
-@pytest.mark.parametrize("mutate", [_swap_artifact_id, _swap_strategy_id, _swap_source_spec,
-                                    _drop_lineage, _drop_source_spec, _tamper_params])
-def test_mismatched_card_rejected_before_any_registration_effect(mutate):
-    artifact = _good()
-    mutate(artifact)
-    entry = _entry(artifact)  # checksum recomputed over the tampered artifact: digest is consistent
-    assert entry["metadata"]["strategy_spec"]["metadata"]["strategy_artifact_checksum"] == \
-        strategy_artifact_checksum(artifact)
-    registrar = _SpyRegistrar()
-    with pytest.raises(CardAdmissionError, match="card_identity"):
-        register_card_pass(registrar=registrar, entry=entry, demand={"demand_id": "d"}, run_metadata=_meta())
-    assert registrar.touched == []
+        def counts():
+            return (len(env.governance.decisions), len(env.research.alpha_replication_queue.list()) if hasattr(
+                env.research.alpha_replication_queue, "list") else None,
+                len(env.research.alpha_replication_admission_store.list_admissions()))
 
+        class Spy:
+            def __init__(self): self.calls = 0
+            def __getattr__(self, n): return getattr(registrar, n)
+            def register_passed_attempt(self, **kw):
+                self.calls += 1
+                raise _Reached
 
-def test_entry_bound_to_other_strategy_rejected():
-    artifact = _good()  # genuine artifact of SID presented under another registry strategy
-    with pytest.raises(CardAdmissionError, match="card_identity"):
-        verify_card_artifact_identity(_entry(artifact, strategy_id="other-strategy"), artifact)
+        before = counts()
+        for mutate in SCENARIOS:
+            forged = _tampered(entry, mutate)
+            spy = Spy()
+            with pytest.raises(CardAdmissionError, match="card_identity"):
+                register_card_pass(registrar=spy, entry=forged, demand=demand, run_metadata=run_metadata)
+            assert spy.calls == 0, mutate.__name__
+            # Old entry point (identity check absent) accepts the same forged card.
+            with monkeypatch.context() as m:
+                m.setattr(adm, "verify_card_artifact_identity", lambda e, a: None)
+                legacy = Spy()
+                with pytest.raises(_Reached):
+                    register_card_pass(registrar=legacy, entry=forged, demand=demand, run_metadata=run_metadata)
+                assert legacy.calls == 1, mutate.__name__
+        assert counts() == before
+        report["done"] = True
+        first = real_register(registrar=registrar, entry=entry, demand=demand, run_metadata=run_metadata)
+        retry = real_register(registrar=registrar, entry=entry, demand=demand, run_metadata=run_metadata)
+        report["first"], report["retry"] = first, retry
+        return first
 
-
-def test_legitimate_compiled_card_passes_identity_and_is_deterministic():
-    artifact = _good()
-    verify_card_artifact_identity(_entry(artifact), artifact)
-    verify_card_artifact_identity(_entry(artifact), copy.deepcopy(_good()))
+    monkeypatch.setattr(formal, "register_card_pass", probe)
+    formal.test_stored_text_to_registered_candidate_end_to_end(tmp_path, monkeypatch)
+    assert report["done"] and report["first"]["status"] == "approved"
+    assert report["retry"]["status"] == "approved"
