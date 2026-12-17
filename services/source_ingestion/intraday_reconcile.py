@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import re
 from bisect import bisect_left
@@ -149,6 +150,8 @@ def load_config(path: str | Path | None = None) -> ReconcileConfig:
 
 # ---------------------------------------------------------------- time helpers
 def _parse_ts(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=TAIPEI)).astimezone(timezone.utc)
     text = str(value or "").strip()
     if not text:
         return None
@@ -231,14 +234,26 @@ def _venue_market(symbol: Any) -> str | None:
     return {"TWSE": "TWSE", "TPEX": "TPEX", "TWO": "TPEX"}.get(suffix)
 
 
+_PROVEN_MARKETS: Mapping[str, str] = {
+    "TWSE": "TWSE",
+    "TSE": "TWSE",
+    "TPEX": "TPEX",
+    "TWO": "TPEX",
+    "OTC": "TPEX",
+    "GRETAI": "TPEX",
+    "GTSM": "TPEX",
+}
+
+
 def _normalize_market(value: Any) -> str | None:
-    """Normalize an explicit exchange/venue market token; coarse ``TW`` and blanks give ``None``."""
+    """Normalize a proven exchange/venue token per taiwan_official._canonical_venue;
+    coarse ``TW``, blanks, and unknown strings give ``None``."""
     if not isinstance(value, str):
         return None
     text = value.strip().upper()
-    if not text or text == "TW":
+    if not text:
         return None
-    return {"TWSE": "TWSE", "TPEX": "TPEX", "TWO": "TPEX"}.get(text, text)
+    return _PROVEN_MARKETS.get(text)
 
 
 def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any] = ()) -> tuple[str, ...]:
@@ -585,6 +600,22 @@ def _discover_daily_bars_case_variants(
     return found
 
 
+_DAILY_BARS_COLUMNS = (
+    "market", "symbol", "trade_date",
+    "open", "high", "low", "close", "volume",
+    "adjusted", "content_hash", "available_time",
+)
+
+
+def _read_daily_bars_range(
+    store: Any, symbols: Sequence[str], start: str, end: str
+) -> Mapping[str, Sequence[Mapping[str, Any]]]:
+    params = inspect.signature(store.read_range).parameters
+    if "columns" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return store.read_range(symbols, start, end, columns=_DAILY_BARS_COLUMNS)
+    return store.read_range(symbols, start, end)
+
+
 class OfficialDaily:
     """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl)."""
 
@@ -768,8 +799,9 @@ class OfficialDaily:
                          report: _ReportWindow | None = None) -> "OfficialDaily":
         """The same rows from ``DailyBarsReader``. Differences from the run file read, all named:
 
-        * ``available_time`` is not stored: it is the regular 14:30 Taipei publish time of the trade date
-          (the rule ``_parse_ts`` already applies to a date-only value);
+        * ``available_time`` is read from the stored ``available_time`` column when present, falling back to
+          the regular 14:30 Taipei publish time of the trade date (``_parse_ts(day)``) only when absent/null
+          (for example legacy v1 partitions);
         * the line provenance (file, line, line sha256) does not exist: ``ref`` carries ``reader`` =
           ``daily_bars``, the day manifest as ``path``, ``line`` None, ``line_sha256`` = sha256 of the stored
           row identity and content hash (it changes when the stored bar changes, which is what the idempotence
@@ -823,7 +855,9 @@ class OfficialDaily:
             for i in range(0, len(names), MAX_SYMBOLS):
                 for j in range(0, len(dates), MAX_RANGE_DAYS):
                     window = dates[j:j + MAX_RANGE_DAYS]
-                    for _sym, bars in store.read_range(names[i:i + MAX_SYMBOLS], window[0], window[-1]).items():
+                    for _sym, bars in _read_daily_bars_range(
+                        store, names[i:i + MAX_SYMBOLS], window[0], window[-1]
+                    ).items():
                         for bar in bars:
                             day = bar["trade_date"]
                             vals = [_dec(bar.get(k)) for k in (*PRICE_FIELDS, "volume")]
@@ -839,8 +873,10 @@ class OfficialDaily:
                                 digests[day] = store._manifest(day).get("content_digest")
                             ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
                             claims = _collect_market_claims(symbols=(bar["symbol"],), markets=(bar.get("market"),))
+                            raw_avail = bar.get("available_time")
+                            avail = _parse_ts(day) if raw_avail is None else _parse_ts(raw_avail)
                             rows.append(OfficialRow(
-                                bare_symbol(bar["symbol"]).upper(), day, *vals, _parse_ts(day),
+                                bare_symbol(bar["symbol"]).upper(), day, *vals, avail,
                                 {"reader": "daily_bars", "path": f"daily_bars/_manifest/date={day}.json", "line": None,
                                  "line_sha256": _sha256(ident), "content_digest": digests[day], "source_id": None},
                                 claims[0] if len(claims) == 1 else None,
@@ -976,6 +1012,7 @@ def volume_basis(official: OfficialRow, components: Sequence[VolumeComponent], c
     if not components:
         return out
     need = set(cfg.volume_component_categories)
+    official_market = _normalize_market(official.market)
     problems: list[str] = []
     seen: dict[str, VolumeComponent] = {}
     for c in components:
@@ -986,7 +1023,7 @@ def volume_basis(official: OfficialRow, components: Sequence[VolumeComponent], c
             problems.append("component_stock_or_date_mismatch")
         comp_venue = _venue_market(c.symbol)
         comp_market = _normalize_market(c.market)
-        if (comp_market is None or official.market is None or comp_market != official.market
+        if (comp_market is None or official_market is None or comp_market != official_market
                 or (comp_venue is not None and comp_venue != comp_market)):
             problems.append("component_market_unbound_or_mismatch")
         if c.shares is None:
