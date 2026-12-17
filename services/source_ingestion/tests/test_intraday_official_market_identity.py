@@ -3822,3 +3822,431 @@ def test_official_rows_source_refs_cap_bounds_disk_record_and_tracks_tail_change
     assert late.official_available_at == "2026-11-10T10:00:00Z"
     assert late.reconciled_at == "2026-11-10T11:00:00Z"
     assert all(r["bar_availability_ts"] == "2026-11-10T11:00:00Z" for r in read_reconciled_rows(reuse_store, "2330", DAY))
+
+
+@pytest.mark.parametrize(
+    "body_day",
+    ["2026-W46-2", "2026-W46-2T06:30:00Z", "2026-11-10 06:30:00 UTC", " 2026-11-10 "],
+)
+@pytest.mark.parametrize("tpex_non_iso", [False, True])
+def test_run_files_body_date_normalization_cross_market_conflict_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body_day: str,
+    tpex_non_iso: bool,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    pairs = [
+        ("2330.TPEX", body_day) if tpex_non_iso else ("2330.TWSE", DAY),
+        ("2330.TWSE", DAY) if tpex_non_iso else ("2330.TPEX", body_day),
+    ]
+    lines: list[str] = []
+    expected_hashes: list[str] = []
+    records: list[SimpleNamespace] = []
+    for idx, (sym, d_val) in enumerate(pairs):
+        b = _quote("2330", day=d_val, market="TW", available_time=AVAIL)
+        line = _line(json.dumps(b), normalized_row=dict(b, symbol_canonical=sym, trade_date=DAY))
+        lines.append(line)
+        expected_hashes.append(hashlib.sha256(line.encode("utf-8")).hexdigest())
+        records.append(SimpleNamespace(source_id=f"s-{idx}", metadata=json.loads(line)["metadata"]))
+
+    off_root = _write_run_files(tmp_path / "off", lines)
+
+    bars_root = tmp_path / "bars"
+    dbs = DailyBarsStore(bars_root)
+    write_res = dbs.write_records(records, ingest_run_id="run")
+    assert write_res["days_written"] == [DAY]
+    assert not write_res["rejected"]
+    for db_off in (
+        OfficialDaily.from_snapshot(bars_root, reader="daily_bars", session_date=DAY, symbols=["2330"]),
+        OfficialDaily.from_snapshot(bars_root, reader="daily_bars"),
+    ):
+        db_store = _store(tmp_path / f"db_minutes_{id(db_off)}")
+        db_store.put_symbol_day("2330", DAY, _bars())
+        db_res = _run(db_store, db_off)
+        assert db_res.outcome == "official_row_conflict"
+        assert db_res.reason == "conflicting_official_markets"
+        assert read_reconciled_rows(db_store, "2330", DAY) == []
+
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    full = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    scoped = OfficialDaily.from_snapshot(off_root, reader="run_files", session_date=DAY, symbols=["2330"])
+    assert full.dates_present == frozenset({DAY})
+    assert scoped.dates_present == frozenset({DAY})
+    assert len(full.rows_for("2330", DAY)) == 2
+    assert len(scoped.rows_for("2330", DAY)) == 2
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"official_row_conflict": 1}
+    assert rep["summary"]["decided_symbol_days"] == 1
+    assert rep["non_pass"][0]["reason"] == "conflicting_official_markets"
+    assert [r["line_sha256"] for r in rep["non_pass"][0]["source_refs"]["official"]] == expected_hashes
+
+    later = NOW + timedelta(hours=1)
+    fresh = _bars(fetched=f"{DAY}T09:30:00Z")
+    for label, off_view in (("scoped", scoped), ("full", full)):
+        s = _store(tmp_path / f"init_{label}")
+        s.put_symbol_day("2330", DAY, _bars())
+        res = _run(s, off_view)
+        assert res.outcome == "official_row_conflict"
+        assert res.reason == "conflicting_official_markets"
+        assert res.official["markets"] == ["TPEX", "TWSE"]
+        assert [r["line"] for r in res.source_refs["official"]] == [1, 2]
+        assert [r["line_sha256"] for r in res.source_refs["official"]] == expected_hashes
+        assert s.symbol_day_status("2330", DAY) == "quarantined"
+        assert read_reconciled_rows(s, "2330", DAY) == []
+
+        readmit = readmit_after_refetch(s, off_view, "2330", DAY, fresh, CFG, clock=lambda: later)
+        assert readmit.outcome == "official_row_conflict"
+        assert readmit.reason == "conflicting_official_markets"
+        assert read_reconciled_rows(s, "2330", DAY) == []
+
+    early_off = OfficialDaily.from_snapshot(
+        _write_run_files(tmp_path / "early_off", [_line(_quote("2330.TWSE"))]), reader="run_files"
+    )
+    pass_store = _store(tmp_path / "pass_minutes")
+    pass_store.put_symbol_day("2330", DAY, _bars())
+    assert _run(pass_store, early_off).outcome == "pass"
+    pass_rerun = reconcile_symbol_day(pass_store, scoped, "2330", DAY, CFG, clock=lambda: later)
+    assert pass_rerun.outcome == "official_row_conflict"
+    assert pass_rerun.reason == "conflicting_official_markets"
+    assert read_reconciled_rows(pass_store, "2330", DAY) == []
+
+    readmit_pass_store = _store(tmp_path / "readmit_pass_minutes")
+    readmit_pass_store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    assert _run(readmit_pass_store, early_off).outcome == "fail"
+    assert readmit_after_refetch(
+        readmit_pass_store, early_off, "2330", DAY, fresh, CFG, clock=lambda: later
+    ).outcome == "pass"
+    readmit_rerun = reconcile_symbol_day(
+        readmit_pass_store, scoped, "2330", DAY, CFG, clock=lambda: later + timedelta(hours=1)
+    )
+    assert readmit_rerun.outcome == "official_row_conflict"
+    assert readmit_rerun.reason == "conflicting_official_markets"
+    assert read_reconciled_rows(readmit_pass_store, "2330", DAY) == []
+
+
+@pytest.mark.parametrize("late_first", [False, True])
+@pytest.mark.parametrize("late_ts,expect_pass_at_11", [("2099-01-01T06:30:00Z", False), (f"{DAY}T10:00:00Z", True)])
+def test_run_files_body_date_normalization_same_market_availability_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_first: bool,
+    late_ts: str,
+    expect_pass_at_11: bool,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    rows_spec = [
+        ("2026-W46-2", late_ts) if late_first else (DAY, AVAIL),
+        (DAY, AVAIL) if late_first else ("2026-W46-2", late_ts),
+    ]
+    lines = []
+    records = []
+    for idx, (d_val, avail_val) in enumerate(rows_spec):
+        b = _quote("2330", day=d_val, market="TW", available_time=avail_val)
+        line = _line(json.dumps(b), normalized_row=dict(b, symbol_canonical="2330.TWSE", trade_date=DAY))
+        lines.append(line)
+        records.append(SimpleNamespace(source_id=f"s-{idx}", metadata=json.loads(line)["metadata"]))
+
+    off_root = _write_run_files(tmp_path / "off", lines)
+    bars_root = tmp_path / "bars"
+    dbs = DailyBarsStore(bars_root)
+    assert dbs.write_records(records, ingest_run_id="run")["days_written"] == [DAY]
+
+    db_off = OfficialDaily.from_snapshot(bars_root, reader="daily_bars", session_date=DAY, symbols=["2330"])
+    db_store = _store(tmp_path / "db_minutes")
+    db_store.put_symbol_day("2330", DAY, _bars())
+    db_res = _run(db_store, db_off)
+    assert db_res.outcome == "pending_official"
+    assert db_res.official_available_at == late_ts
+    assert read_reconciled_rows(db_store, "2330", DAY) == []
+
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    full = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    scoped = OfficialDaily.from_snapshot(off_root, reader="run_files", session_date=DAY, symbols=["2330"])
+    assert full.dates_present == frozenset({DAY})
+    assert scoped.dates_present == frozenset({DAY})
+    assert len(full.rows_for("2330", DAY)) == 2
+    assert len(scoped.rows_for("2330", DAY)) == 2
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    if expect_pass_at_11:
+        assert rep["summary"]["decided_symbol_days"] == 1
+        assert rep["summary"]["outcome_counts"] == {"pass": 1}
+    else:
+        assert rep["summary"]["decided_symbol_days"] == 0
+        assert rep["summary"]["outcome_counts"] == {"pending_official": 1}
+
+    res = _run(store, scoped)
+    assert res.outcome == "pending_official"
+    assert res.reason == "official_row_not_yet_available"
+    assert res.official_available_at == late_ts
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+    later = NOW + timedelta(minutes=45)
+    fresh = _bars(fetched=f"{DAY}T09:30:00Z")
+    early_off = OfficialDaily.from_snapshot(
+        _write_run_files(tmp_path / "early_off", [_line(_quote("2330.TWSE"))]), reader="run_files"
+    )
+    q_store = _store(tmp_path / "qminutes")
+    q_store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    assert _run(q_store, early_off).outcome == "fail"
+    readmit = readmit_after_refetch(q_store, scoped, "2330", DAY, fresh, CFG, clock=lambda: later)
+    assert readmit.outcome == "pending_official"
+    assert readmit.official_available_at == late_ts
+    assert read_reconciled_rows(q_store, "2330", DAY) == []
+
+    pass_store = _store(tmp_path / "pass_minutes")
+    pass_store.put_symbol_day("2330", DAY, _bars())
+    assert _run(pass_store, early_off).outcome == "pass"
+    pass_rerun = reconcile_symbol_day(pass_store, scoped, "2330", DAY, CFG, clock=lambda: later)
+    assert pass_rerun.outcome == "pending_official"
+    assert pass_rerun.official_available_at == late_ts
+    assert read_reconciled_rows(pass_store, "2330", DAY) == []
+
+    readmit_pass_store = _store(tmp_path / "readmit_pass_minutes")
+    readmit_pass_store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    assert _run(readmit_pass_store, early_off).outcome == "fail"
+    assert readmit_after_refetch(
+        readmit_pass_store, early_off, "2330", DAY, fresh, CFG, clock=lambda: later
+    ).outcome == "pass"
+    readmit_rerun = reconcile_symbol_day(
+        readmit_pass_store, scoped, "2330", DAY, CFG, clock=lambda: later
+    )
+    assert readmit_rerun.outcome == "pending_official"
+    assert readmit_rerun.official_available_at == late_ts
+    assert read_reconciled_rows(readmit_pass_store, "2330", DAY) == []
+
+    if expect_pass_at_11:
+        t11 = NOW + timedelta(hours=2)
+        pass_11 = reconcile_symbol_day(store, scoped, "2330", DAY, CFG, clock=lambda: t11)
+        assert pass_11.outcome == "pass"
+        assert pass_11.official_available_at == late_ts
+        assert len(pass_11.source_refs["official_rows"]) == 2
+        assert len(read_reconciled_rows(store, "2330", DAY)) == 271
+
+
+@pytest.mark.parametrize(
+    "bad_day,expected_cause",
+    [
+        ("not-a-date", "parse_failed"),
+        ("2026-13-45", "parse_failed"),
+        ("20261110", "parse_failed"),
+        (20261110, "parse_failed"),
+        (True, "parse_failed"),
+        ("", "missing_required_field"),
+        ("   ", "missing_required_field"),
+        (None, "missing_required_field"),
+    ],
+)
+def test_run_files_invalid_body_date_fails_closed_and_component_week_date_normalizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_day: object,
+    expected_cause: str,
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    bad_off_root = _write_run_files(
+        tmp_path / "bad_off",
+        [_line(_quote("2330.TWSE", day=bad_day))],
+    )
+    full = OfficialDaily.from_snapshot(bad_off_root, reader="run_files", diagnose_symbols=["2330"])
+    scoped = OfficialDaily.from_snapshot(
+        bad_off_root, reader="run_files", session_date=DAY, symbols=["2330"]
+    )
+    assert full.dates_present == frozenset()
+    assert scoped.dates_present == frozenset()
+    assert full.rows_for("2330", DAY) == []
+    assert scoped.rows_for("2330", DAY) == []
+    assert full.line_counts["official_rows"] == 0
+    assert full.line_counts[expected_cause] == 1
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, bad_off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"pending_official": 1}
+    assert rep["summary"]["decided_symbol_days"] == 0
+
+    res = _run(store, scoped)
+    assert res.outcome == "pending_official"
+    assert res.reason == "official_partition_not_available"
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+    q_store = _store(tmp_path / "qminutes")
+    q_store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    valid_off = OfficialDaily.from_snapshot(
+        _write_run_files(tmp_path / "valid_off", [_line(_quote("2330.TWSE"))]), reader="run_files"
+    )
+    assert _run(q_store, valid_off).outcome == "fail"
+    later = NOW + timedelta(hours=1)
+    readmit = readmit_after_refetch(
+        q_store, scoped, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: later
+    )
+    assert readmit.outcome == "pending_official"
+    assert readmit.reason == "official_partition_not_available"
+    assert read_reconciled_rows(q_store, "2330", DAY) == []
+
+    comp_root = _write_run_files(
+        tmp_path / "comp_week",
+        [_line(_quote("2330.TWSE", volume=REGULAR + sum(CATS.values())))],
+        components=_twse_components("2330", day="2026-W46-2"),
+    )
+    comp_off = OfficialDaily.from_snapshot(comp_root, reader="run_files", session_date=DAY, symbols=["2330"])
+    comp_store = _store(tmp_path / "comp_minutes")
+    comp_store.put_symbol_day("2330", DAY, _bars())
+    comp_res = _run(comp_store, comp_off)
+    assert comp_res.outcome == "pass"
+    assert comp_res.source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+    assert len(read_reconciled_rows(comp_store, "2330", DAY)) == 271
+
+
+@pytest.mark.parametrize("tail_conflict", [True, False])
+def test_conflict_payload_cap_preserves_witnesses_and_bounds_quarantine_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tail_conflict: bool
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    sizes: dict[int, int] = {}
+    counts = (2, MAX_OFFICIAL_ROW_REFS, MAX_OFFICIAL_ROW_REFS + 1, 100, 1000) if tail_conflict else (100,)
+    for n in counts:
+        if tail_conflict:
+            lines = [_line(_quote("2330.TWSE")) for _ in range(n - 1)] + [_line(_quote("2330.TPEX"))]
+            twse_hash = hashlib.sha256(lines[0].encode("utf-8")).hexdigest()
+            tpex_hash = hashlib.sha256(lines[-1].encode("utf-8")).hexdigest()
+        else:
+            lines = [_line(_quote("2330.TPEX"))] + [_line(_quote("2330.TWSE")) for _ in range(n - 1)]
+            tpex_hash = hashlib.sha256(lines[0].encode("utf-8")).hexdigest()
+            twse_hash = hashlib.sha256(lines[1].encode("utf-8")).hexdigest()
+
+        off_root = _write_run_files(tmp_path / f"off_{n}", lines)
+        minutes_root = tmp_path / f"minutes_{n}"
+        store = _store(minutes_root)
+        store.put_symbol_day("2330", DAY, _bars())
+
+        before = _snapshot(tmp_path)
+        rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+        assert _snapshot(tmp_path) == before
+        assert rep["summary"]["outcome_counts"] == {"official_row_conflict": 1}
+        rep_np = rep["non_pass"][0]
+        assert rep_np["reason"] == "conflicting_official_markets"
+        assert rep_np["official"]["markets"] == ["TPEX", "TWSE"]
+
+        official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+        res = _run(store, official)
+        assert res.outcome == "official_row_conflict"
+        assert res.reason == "conflicting_official_markets"
+        assert res.official["markets"] == ["TPEX", "TWSE"]
+        assert store.symbol_day_status("2330", DAY) == "quarantined"
+        assert read_reconciled_rows(store, "2330", DAY) == []
+
+        qpath = store.quarantine_path("2330", DAY)
+        sizes[n] = qpath.stat().st_size
+        qdetail = json.loads(qpath.read_text(encoding="utf-8"))["detail"]
+        refs = res.source_refs["official"]
+        qrefs = qdetail["source_refs"]["official"]
+        assert refs == qrefs
+        assert res.official == qdetail["official"]
+        assert {r["line_sha256"] for r in refs} >= {twse_hash, tpex_hash}
+        if n <= MAX_OFFICIAL_ROW_REFS:
+            assert len(refs) == n
+            assert len(res.official["rows"]) == n
+            assert "rows_total" not in res.official
+            assert "rows_sha256" not in res.official
+            assert "official_rows_total" not in res.source_refs
+            assert "official_rows_sha256" not in res.source_refs
+        else:
+            assert len(refs) == MAX_OFFICIAL_ROW_REFS
+            assert len(res.official["rows"]) == MAX_OFFICIAL_ROW_REFS
+            assert res.official["rows_total"] == n
+            assert len(str(res.official["rows_sha256"])) == 64
+            assert res.source_refs["official_rows_total"] == n
+            assert len(str(res.source_refs["official_rows_sha256"])) == 64
+            assert len(rep_np["source_refs"]["official"]) == MAX_OFFICIAL_ROW_REFS
+            assert rep_np["official"]["rows_total"] == n
+
+        later = NOW + timedelta(hours=1)
+        readmit = readmit_after_refetch(
+            store, official, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: later
+        )
+        assert readmit.outcome == "official_row_conflict"
+        assert readmit.reason == "conflicting_official_markets"
+        assert len(readmit.source_refs["official"]) == min(n, MAX_OFFICIAL_ROW_REFS)
+        assert {r["line_sha256"] for r in readmit.source_refs["official"]} >= {twse_hash, tpex_hash}
+        assert read_reconciled_rows(store, "2330", DAY) == []
+
+    if tail_conflict:
+        assert sizes[100] < 3000
+        assert sizes[1000] < 3000
+        assert sizes[1000] - sizes[MAX_OFFICIAL_ROW_REFS + 1] < 100
+
+
+def test_tail_ohlcv_and_combined_conflict_caps_preserve_both_sides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    for kind in ("ohlcv_only", "combined"):
+        if kind == "ohlcv_only":
+            lines = [_line(_quote("2330.TWSE", close=104)) for _ in range(99)] + [_line(_quote("2330.TWSE", close=105))]
+            expected_reason = "conflicting_official_rows"
+            witness_hashes = {
+                hashlib.sha256(lines[0].encode("utf-8")).hexdigest(),
+                hashlib.sha256(lines[-1].encode("utf-8")).hexdigest(),
+            }
+        else:
+            lines = (
+                [_line(_quote("2330.TWSE", close=104)) for _ in range(98)]
+                + [_line(_quote("2330.TPEX", close=104)), _line(_quote("2330.TWSE", close=105))]
+            )
+            expected_reason = "conflicting_official_rows_and_markets"
+            witness_hashes = {
+                hashlib.sha256(lines[0].encode("utf-8")).hexdigest(),
+                hashlib.sha256(lines[-2].encode("utf-8")).hexdigest(),
+                hashlib.sha256(lines[-1].encode("utf-8")).hexdigest(),
+            }
+
+        off_root = _write_run_files(tmp_path / f"off_{kind}", lines)
+        minutes_root = tmp_path / f"minutes_{kind}"
+        store = _store(minutes_root)
+        store.put_symbol_day("2330", DAY, _bars())
+
+        rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+        assert rep["non_pass"][0]["reason"] == expected_reason
+
+        official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+        res = _run(store, official)
+        assert res.outcome == "official_row_conflict"
+        assert res.reason == expected_reason
+        assert len(res.official["rows"]) == MAX_OFFICIAL_ROW_REFS
+        assert res.official["rows_total"] == 100
+        assert len(res.source_refs["official"]) == MAX_OFFICIAL_ROW_REFS
+        assert res.source_refs["official_rows_total"] == 100
+        assert {r[3] for r in res.official["rows"]} == {"104", "105"}
+        assert {r["line_sha256"] for r in res.source_refs["official"]} >= witness_hashes
+        if kind == "combined":
+            assert res.official["markets"] == ["TPEX", "TWSE"]
+        assert store.quarantine_path("2330", DAY).stat().st_size < 3000
+        assert read_reconciled_rows(store, "2330", DAY) == []
+
+        later = NOW + timedelta(hours=1)
+        readmit = readmit_after_refetch(
+            store, official, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: later
+        )
+        assert readmit.outcome == "official_row_conflict"
+        assert readmit.reason == expected_reason
+        assert read_reconciled_rows(store, "2330", DAY) == []

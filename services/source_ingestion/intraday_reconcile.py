@@ -216,12 +216,11 @@ def _component_from_body(body: Mapping[str, Any], ref: Mapping[str, Any], defaul
     symbol, day = body.get("symbol"), body.get("date")
     if not isinstance(symbol, str) or not symbol.strip() or not isinstance(day, str):
         raise ValueError("component identity (symbol/date) missing or untyped")
-    try:
-        date.fromisoformat(day.strip()[:10])
-    except ValueError:
-        raise ValueError("component date is not a valid session date") from None
+    norm_day = validate_trade_date(day)
+    if norm_day is None:
+        raise ValueError("component date is not a valid session date")
     return VolumeComponent(
-        symbol.strip().upper(), day.strip()[:10], None if market is None else str(market).upper(),
+        symbol.strip().upper(), norm_day, None if market is None else str(market).upper(),
         str(body.get("category") or ""), shares, unit, _parse_ts(body.get("available_time") or default_avail), ref)
 
 
@@ -853,7 +852,7 @@ class OfficialDaily:
                     if not isinstance(body, Mapping):
                         raise TypeError("body must be a mapping")
                     raw_sym, raw_day = body["symbol"], body["date"]
-                    sym, day = str(raw_sym).upper(), str(raw_day)[:10]
+                    sym = str(raw_sym).strip().upper()
                 except KeyError:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
@@ -861,15 +860,19 @@ class OfficialDaily:
                     skip(SKIP_PARSE_FAILED, _skipped_identity(rec, body))
                     continue
                 sym_ok = raw_sym is not None and bool(str(raw_sym).strip())
-                day_ok = raw_day is not None and bool(str(raw_day).strip())
+                day_present = _has_present_value(raw_day)
+                day = validate_trade_date(raw_day) if isinstance(raw_day, str) else None
                 if _is_provisional(meta):
                     skip(
                         SKIP_PROVISIONAL,
-                        (_bare(sym), day) if (sym_ok and day_ok) else _skipped_identity(rec, body),
+                        (_bare(sym), day) if (sym_ok and day is not None) else _skipped_identity(rec, body),
                     )
                     continue
-                if not day_ok:
+                if not day_present:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
+                    continue
+                if day is None:
+                    skip(SKIP_PARSE_FAILED, _skipped_identity(rec, body))
                     continue
                 # Partitions can be write dates. A non-provisional row for a different
                 # symbol still establishes the trading day, even if OHLCV is incomplete.
@@ -1336,6 +1339,44 @@ class _OfficialResolution:
     source_refs: dict[str, Any] = field(default_factory=dict)
 
 
+def _select_conflict_indices(
+    off_rows: Sequence[OfficialRow], *, limit: int = MAX_OFFICIAL_ROW_REFS
+) -> list[int]:
+    """Select up to ``limit`` row indices retaining witnesses for all conflicting markets/OHLCVs."""
+    if len(off_rows) <= limit:
+        return list(range(len(off_rows)))
+    selected: list[int] = []
+    seen_indices: set[int] = set()
+
+    def _add(idx: int) -> None:
+        if idx not in seen_indices and len(selected) < limit:
+            seen_indices.add(idx)
+            selected.append(idx)
+
+    market_first: dict[str, int] = {}
+    for idx, row in enumerate(off_rows):
+        for mkt in sorted(_row_markets(row)):
+            market_first.setdefault(mkt, idx)
+    for mkt in sorted(market_first):
+        _add(market_first[mkt])
+
+    seen_ohlcv = {off_rows[idx].ohlcv() for idx in selected}
+    for idx, row in enumerate(off_rows):
+        ohlcv = row.ohlcv()
+        if ohlcv not in seen_ohlcv:
+            seen_ohlcv.add(ohlcv)
+            _add(idx)
+            if len(selected) >= limit:
+                break
+
+    for idx in range(len(off_rows)):
+        _add(idx)
+        if len(selected) >= limit:
+            break
+
+    return sorted(selected)
+
+
 def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _OfficialResolution:
     """Resolve official rows for one symbol-day without picking off_rows[0] across conflicts.
 
@@ -1361,14 +1402,23 @@ def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _Officia
             reason = "conflicting_official_markets"
         else:
             reason = "conflicting_official_rows"
-        official_detail: dict[str, Any] = {"rows": [[str(v) for v in o.ohlcv()] for o in off_rows]}
+        all_rows = [[str(v) for v in o.ohlcv()] for o in off_rows]
+        all_refs = [dict(o.ref) for o in off_rows]
+        selected = _select_conflict_indices(off_rows, limit=MAX_OFFICIAL_ROW_REFS)
+        official_detail: dict[str, Any] = {"rows": [all_rows[i] for i in selected]}
         if market_conflict:
             official_detail["markets"] = sorted(claimed_markets)
+        refs: dict[str, Any] = {"official": [all_refs[i] for i in selected]}
+        if len(off_rows) > MAX_OFFICIAL_ROW_REFS:
+            official_detail["rows_total"] = len(off_rows)
+            official_detail["rows_sha256"] = _sha256(_canonical(all_rows))
+            refs["official_rows_total"] = len(all_refs)
+            refs["official_rows_sha256"] = _sha256(_canonical(all_refs))
         return _OfficialResolution(
             row=None,
             reason=reason,
             official=official_detail,
-            source_refs={"official": [dict(o.ref) for o in off_rows]},
+            source_refs=refs,
         )
     resolved_market = next(iter(row_markets)) if len(row_markets) == 1 else None
     if any(r.available_at is None for r in off_rows):
