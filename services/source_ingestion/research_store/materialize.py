@@ -210,10 +210,10 @@ def _resolve_version(backend: Backend, family: str, version: str) -> str:
         return version
     prefix = f"verified/{family}/"
     record = re.compile(rf"{re.escape(prefix)}(dv-[0-9]{{8}}T[0-9]{{6}}Z-{re.escape(family)}-[0-9a-f]{{12}})\.json")
-    ids = [m[1] for name in backend.list(prefix) if (m := record.fullmatch(name))]
-    if not ids:
+    latest = max((m[1] for name in backend.list(prefix) if (m := record.fullmatch(name))), default=None)
+    if latest is None:
         raise ManifestError(f"no verified version for {family}")
-    return max(ids)
+    return latest
 
 
 def _selection(
@@ -226,7 +226,7 @@ def _selection(
     selected = sorted(set(available if datasets is None else datasets))
     if not selected or not set(selected) <= available.keys():
         raise ManifestError(f"empty or unknown dataset selection: {selected}")
-    files = {}
+    files: dict[str, tuple[str, int]] = {}
     for dataset in selected:
         summary = available[dataset]
         digest = summary["list_sha256"]
@@ -271,7 +271,7 @@ def _matches(version: Path, description: bytes, files: dict[str, tuple[str, int]
         for name in (_COMPLETE, _DESCRIPTION):
             if stat.S_IMODE(_regular(fd, name).st_mode) != 0o444:
                 raise ValueError(f"writable cache metadata: {name}")
-        if (version / _DESCRIPTION).read_bytes() != description:
+        if (version / _COMPLETE).stat().st_size or (version / _DESCRIPTION).read_bytes() != description:
             return False
     seen = 0
     for directory, dirs, names in os.walk(version):
@@ -299,10 +299,14 @@ def _install(
     store = root / "objects" / "sha256"
     for path in (store.parent, store, version.parent):
         _mkdir(path)
-    staging = version.parent / ".building"
-    if staging.exists():
-        _remove_tree(staging)
-    staging.mkdir()
+    # Renaming a 0555 directory across parents requires write access to change "..".
+    # Keep both trees next to their destination, including during crash recovery.
+    staging = version.parent / ".downloads"
+    tree = version.parent / ".building"
+    retired = version.parent / ".retired"
+    for leftover in (staging, tree, retired):
+        if leftover.exists():
+            _remove_tree(leftover)
     try:
         objects = {}
         for sha, size in files.values():
@@ -311,6 +315,7 @@ def _install(
                 obj = root / name
                 _mkdir(obj.parent)
                 if not os.path.lexists(obj):
+                    staging.mkdir(exist_ok=True)
                     download = staging / "download"
                     backend.get(name, download, sha)
                     download.rename(obj)
@@ -325,7 +330,6 @@ def _install(
             if exists:
                 old = locks.enter_context(_directory(version))
                 fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            tree = staging / "new"
             tree.mkdir()
             for rel, (sha, _) in files.items():
                 link = tree / rel
@@ -341,10 +345,17 @@ def _install(
             (tree / _COMPLETE).chmod(0o444)
             tree.chmod(0o555)
             if exists:
-                version.rename(staging / "old")
-            tree.rename(version)
+                version.rename(retired)
+            try:
+                tree.rename(version)
+            except OSError:
+                if exists:
+                    retired.rename(version)
+                raise
     finally:
-        _remove_tree(staging)
+        for leftover in (staging, tree, retired):
+            if leftover.exists():
+                _remove_tree(leftover)
 
 
 @contextmanager
@@ -361,7 +372,8 @@ def materialize(
             raise ValueError("cache and local backend must be disjoint")
     version = _resolve_version(backend, family, version)
     description, files = _selection(backend, family, version, datasets)
-    if sum(dict(files.values()).values()) > cap:
+    unique_sizes = {sha: size for sha, size in files.values()}
+    if sum(unique_sizes.values()) > cap:
         raise ValueError("selected objects exceed cache capacity")
     root.mkdir(parents=True, exist_ok=True)
     with ExitStack() as pins:
