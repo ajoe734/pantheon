@@ -301,6 +301,19 @@ _ARTIFACT_ALGORITHM_REF = {
 }
 
 
+def card_rule_identity(
+    strategy_id: str, logic: Mapping[str, Any], parameters: Mapping[str, Any], dataset_id: str
+) -> str:
+    """Single source of the card-rule identity digest (compiler and registration share it)."""
+    return hashlib.sha256(
+        json.dumps([strategy_id, logic, parameters, dataset_id], sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def card_rule_artifact_id(identity: str) -> str:
+    return f"card-rule-{identity}"
+
+
 def build_card_strategy_artifact(
     rule: Mapping[str, Any],
     *,
@@ -338,12 +351,10 @@ def build_card_strategy_artifact(
         if key not in controlled and key not in immutable:
             immutable.append(key)
     surface["immutable_parameters"] = immutable
-    identity = hashlib.sha256(
-        json.dumps([strategy_id, logic, parameters, dataset_id], sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()[:24]
+    identity = card_rule_identity(strategy_id, logic, parameters, dataset_id)
     artifact = {
         "artifact_schema_version": "1.0",
-        "artifact_id": f"card-rule-{identity}",
+        "artifact_id": card_rule_artifact_id(identity),
         "strategy_id": strategy_id,
         "version": "1.0.0",
         "algorithm_ref": dict(_ARTIFACT_ALGORITHM_REF),

@@ -1,0 +1,29 @@
+{
+  "task_id": "DEV-FIX-81D5BB27079B2D47",
+  "origin_card": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV-2",
+  "base": "cf8cbd8f7940661505e015f0917fd04ae6f41337",
+  "change": "admission.verify_card_artifact_identity validates entry/spec/artifact strategy_id and lineage.source_strategy_spec_id, requires non-empty governed backtest_dataset.symbols (without fallback to artifact parameters) matching market_boundary.bound_symbols, requires governed backtest_dataset.source_dataset_refs and binding bar_frequency, re-derives expected via conversion.build_card_strategy_artifact, verifies conversion.card_rule_identity on both submitted content and expected id, and checks full type-sensitive canonical JSON equality (_canonical_card_json) across the whole artifact including lineage and provenance_refs",
+  "rejects": [
+    "artifact_id swap (including all-zero card-rule id)",
+    "strategy_id swap",
+    "source_strategy_spec_id swap/removal",
+    "lineage removal or lineage.source_dataset_refs tamper (e.g. ['different-dataset'])",
+    "provenance_refs or bar_frequency tamper",
+    "JSON type drift on parameters (e.g. parameters.order_quantity 10 -> 10.0) keeping stale card-rule id",
+    "governed backtest_dataset.symbols removal with shrunk artifact symbols or market_boundary.bound_symbols mismatch",
+    "governed backtest_dataset.source_dataset_refs removal",
+    "content tamper",
+    "entry bound to other strategy",
+    "spec strategy_id missing/null/mismatch",
+    "reviewer counterexample: original rule kept, artifact w 4->5 with recomputed card-rule id/checksums",
+    "factor_rule_v1 removed",
+    "backtest_dataset removed or other dataset"
+  ],
+  "tests": {
+    "new": "test_card_registration_identity.py: 5 passed (4 gate-matched pre-POST E2E forged cases proving real register_card_pass rejects before registrar with calls==0 and unchanged counts (1,1,1,1), while legacy verify-disabled path approves via real registrar incrementing governance/queue/admissions/registry counts (1,1,1,1)->(2,2,2,2) and GET strategy-artifacts returns approved; plus 20-variant forged matrix with zero side effects and legit register + retry approved)",
+    "regression": "test_hypothesis_card_gate_candidate.py 7 passed; strategy_spec/ 105 passed; alpha_replication/ (excl. test_revalidation_worker.py needing vectorbt absent locally, and test_card_registration_identity.py) 166 passed; test_candidate_registration.py + test_card_gate_evaluation_ready.py 60 passed",
+    "runtime_budget": "no new persistent writer, emitter, or recurring schedule added"
+  },
+  "w3_residual": "original W3 card and approved candidates untouched; reconnect after merge by re-running W3 acceptance on merged dev",
+  "merged_version": "pending CI/integration"
+}
