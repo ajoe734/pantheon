@@ -43,7 +43,8 @@ def formal_flow(tmp_path, monkeypatch):
     evaluation = card._governed_passing_evaluation_for_artifact
     monkeypatch.setattr(card, "_governed_passing_evaluation_for_artifact", lambda *a, **k: (
         lambda ev: ev | {"artifact_ref": "vectorbt://backtest-runs/" + ev["backtest_run_id"]})(evaluation(*a, **k)))
-    observed = {"environments": environments, "registered": [], "rejected": [], "counts": []}
+    observed = {"environments": environments, "registered": [], "rejected": [], "counts": [],
+                "before_register": lambda entry: None}
     real_register = card.register_card_pass
 
     def counts(env):
@@ -54,6 +55,7 @@ def formal_flow(tmp_path, monkeypatch):
     def register(**kw):
         env, = environments
         before = counts(env)
+        observed["before_register"](kw["entry"])
         try:
             result = real_register(**kw)
         except CardAdmissionError as exc:
@@ -108,7 +110,7 @@ def _rebind_artifact_id(entry, artifact_id):
 def test_formal_registration_rejects_borrowed_artifact_id(formal_flow, monkeypatch):
     """Formal registration refuses a card whose artifact_id is borrowed, with no registration side effects."""
     real_build_card = conversion.build_card_strategy_artifact
-    ids = {}
+    ids, submitted = {}, []
 
     def borrowed_id_build(*args, **kwargs):
         real_artifact = real_build_card(*args, **kwargs)
@@ -116,9 +118,18 @@ def test_formal_registration_rejects_borrowed_artifact_id(formal_flow, monkeypat
         ids["real"], ids["borrowed"] = real_artifact["artifact_id"], borrowed_artifact["artifact_id"]
         return dict(real_artifact, artifact_id=borrowed_artifact["artifact_id"])
 
+    def restore_before_formal_registration(entry):
+        # The borrowed builder only shapes the distillation input; formal verification rebuilds
+        # its expected artifact with the original builder.
+        monkeypatch.setattr(conversion, "build_card_strategy_artifact", real_build_card)
+        submitted.append(entry["metadata"]["strategy_spec"]["metadata"]["strategy_artifact"]["artifact_id"])
+
+    formal_flow["before_register"] = restore_before_formal_registration
     monkeypatch.setattr(conversion, "build_card_strategy_artifact", borrowed_id_build)
     with pytest.raises(CardAdmissionError, match="^card_identity_artifact_id_mismatch$"):
         formal_flow["run"]()
+    assert conversion.build_card_strategy_artifact is real_build_card
+    assert submitted == [BORROWED_ID]
     assert ids == {"real": REAL_ID, "borrowed": BORROWED_ID}
     assert formal_flow["rejected"] == ["card_identity_artifact_id_mismatch"]
     assert formal_flow["registered"] == []
