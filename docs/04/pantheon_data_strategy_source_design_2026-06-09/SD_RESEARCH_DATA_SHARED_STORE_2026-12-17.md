@@ -134,7 +134,7 @@ version never mixes two generations of one day.
 
 ## 6. Readers and the cache
 
-- `materialize(version, datasets)` fetches only the named datasets of one version into
+- `materialize(version, backend, cache_root, datasets, cap_bytes=None)` fetches only the named datasets of one version into
   `<cache>/objects/sha256/...` (verified against `sha256` after download, mode 0444) and builds
   `<cache>/versions/<version_id>/<path>` from hard links, directories 0555, with a `.complete` marker
   written last and a `.research_store_version.json` file at its root.
@@ -146,6 +146,68 @@ version never mixes two generations of one day.
   A run that reads the working store records `working:<host>` instead.
 - The development host, tests and measurements use the materializer. Copying a hosted store by hand is no
   longer done.
+
+### 6.1 Getting data for a test or measurement
+
+Use the materializer for real published inputs. Set `PUBLISHED` to an authorized local publisher backend
+and `VERSION` to its exact `dataset_version_id`. Use a dedicated, disposable POSIX cache outside the
+backend, with hard links and directory locks on one filesystem. This command prepares two datasets.
+
+```sh
+CACHE=$(mktemp -d)
+python3 -m services.source_ingestion.research_store.materialize \
+  --backend "local:$PUBLISHED" --cache "$CACHE" --version "$VERSION" \
+  --dataset daily_bars --dataset keyed/tw_institutional_flow
+```
+
+The command prints the directory. Repeat `--dataset` for each dataset. Omitting it selects the entire
+version, which can exceed the default cap. A warm call still fetches the version manifest and selected
+lists, then hashes the cached payloads. It needs access to the backend. `gcs:<bucket>` uses the same
+backend interface when provisioned. P0 tests use only local publications.
+
+A CLI process releases its lock on exit. For a concurrent reader, keep the Python context open through
+the last read, including any subprocess. This example uses the same shell variables.
+
+```sh
+python3 - "$PUBLISHED" "$CACHE" "$VERSION" <<'PY'
+import subprocess
+import sys
+from services.source_ingestion.research_store.backends import LocalDirBackend
+from services.source_ingestion.research_store.materialize import materialize
+
+source, cache, version = sys.argv[1:]
+with materialize(version, LocalDirBackend(source), cache, ["daily_bars"]) as root:
+    subprocess.run(["cat", root / ".research_store_version.json"], check=True)
+PY
+```
+
+The marker gives `store_version_id`, the sorted selection and the manifest checksum. Only one selection
+occupies a version directory. A different selection replaces it under the writer lock after all payload
+checks and links succeed. While the old selection is pinned the caller gets `BlockingIOError` and can
+retry after release. Never point a writer or a summary rebuild at this directory.
+
+`--version latest-verified` selects the greatest version id named by a record under
+`verified/tw-market/`. Without records it fails. An explicit id checks the selected content and makes no
+claim of whole-version verification. DEV-3 provides `check_version_objects` only.
+`RESEARCH-STORE-PINNED-READ-CACHE-20261217` must still recompute daily digests and write create-only
+verification records with counts and verifier identity. It owns the storage manifest registration,
+keyed summary reuse, `gmd-` replay and end-to-end research acceptance.
+
+### 6.2 Local cache budget
+
+Only an explicit invocation writes to the cache. There is no scheduled fetch. Each distinct uncached
+payload costs its file size once, plus one hard link per path and two small metadata files per version.
+For scale, the two datasets above total roughly 341 MB on hosted dev. Section 8 estimates 1 to 3 MB of
+new content per trading day across all datasets. Storing another version adds directory entries even
+for unchanged files. Repeating the same selection adds no payloads. Each call temporarily stages one
+manifest or compressed list at a time and updates the version directory mtime for LRU.
+
+`RESEARCH_STORE_CACHE_MAX_BYTES` sets the limit in bytes (default 10 GiB). The API's `cap_bytes`
+overrides it. The limit counts unique payload bytes, excluding filesystem metadata, version descriptors
+and temporary files. Leave room for the incoming selection until eviction. An oversized selection fails
+before cache writes. If pins prevent eviction, release them and retry. To trim, call
+`evict_cache(cache_root, 0)` and inspect `locked` and `bytes_used`. A later materialization clears abandoned
+staging trees. Remove the dedicated cache only once all readers and writers have exited.
 
 ## 7. Raw files
 
