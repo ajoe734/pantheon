@@ -1,11 +1,10 @@
 {
  "task_id": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
- "owner": "Claude2",
- "reviewer": "Codex",
+ "owner": "Codex",
+ "reviewer": "Antigravity2",
  "base": {
   "branch": "dev",
-  "sha": "582a677dd31f7605f5d07a36059440d186381770",
-  "origin_dev_checked": "2026-12-17, 0 commits behind"
+  "sha": "1ad62036539fc016f70905b218a8888fb80e9276"
  },
  "source_document": {
   "path": ".orchestrator/assistant-dev-packets/sources/research-store-publish-versions-20261217/EXECUTION_TASKS.md",
@@ -55,65 +54,74 @@
    "The checksum body excludes both `checksum` and `dataset_version_id`: the id embeds the first 12 hex of the checksum, so it cannot be inside the checksummed body. Parse recomputes the id and refuses a mismatch.",
    "A dataset with per-date manifests lists the manifest files and the parts they name only; unreferenced generation files and `_manifest/.lock` are never published (they are not committed content).",
    "A version manifest is named by id, not by its file hash, so latest_version reads it with expected_sha256=None (GCS then checks the object's own pantheon_sha256 metadata; the manifest checksum is validated by parse).",
-   "The hash cache stores a row only when the file is older than 2 s at hash time, so a file still being written is never cached.",
-   "Datasets: top-level directories and the children of keyed/, normalized/ and features/ are datasets; loose root files form `_root`; lineage/ is its own dataset."
+   "Cache entries require matching size, mtime_ns and inode. A file younger than two seconds at hash time is not cached.",
+   "Datasets: top-level directories and the children of keyed/, normalized/ and features/ are datasets; loose root files form `_root`; lineage/ is its own dataset.",
+   "The publisher reads each part with its declared byte count. It retries the entire date on a size mismatch and refuses to freeze the version if the mismatch persists. Missing or malformed byte counts are rejected.",
+   "Keep both the local backend and the optional cache outside the store. The API and dry-run reject paths that resolve to or below the store root, including symlink aliases. Local backend creation is deferred until the first put."
   ]
  },
  "dependency_lock": {
   "requirements": "google-cloud-storage added to services/source_ingestion/requirements.txt (constraints-core.txt pins 3.14.1)",
   "command": "uv pip compile -c dependencies/constraints-core.txt -o dependencies/locks/services-source_ingestion.txt services/source_ingestion/requirements.txt",
   "result": "15 packages added, none changed or removed (google-cloud-storage==3.14.1, google-api-core 2.46.2, google-auth 2.63.7, google-cloud-core 2.9.2, google-crc32c 1.9.1, google-resumable-media 2.11.1, googleapis-common-protos 1.76.0, protobuf 7.37.0, requests 2.34.2, urllib3 2.8.1, charset-normalizer 3.5.3, opentelemetry-api 1.46.2, proto-plus 1.29.0, pyasn1 0.6.5, pyasn1-modules 0.4.2)",
-  "check": "python3 scripts/check_service_lock_shared_deps.py exit 0"
+  "check": "python3 scripts/check_service_lock_shared_deps.py exit 0",
+  "recheck": "Recompiled a copy of the lock with uv pip compile using the same requirements and constraints. All lines after the two command header lines matched."
  },
  "measurement": {
   "tool": "python -m services.source_ingestion.tests.test_research_store_publish --work <empty dir> --scale 0.10 (measurement tool kept in the publish test module: the task artifact contract has no separate file for it)",
   "synthetic": true,
-  "conditions": "random bytes; hosted file counts and MB scaled to 10% (6,056 files, 1,926,468,780 bytes, 51 daily_bars dates); LocalDirBackend on the same local disk, warm page cache, 12 cores; each publish runs in a fresh interpreter that imports only the publisher, peak RSS is that process's VmHWM (an earlier run used ru_maxrss, which carries over the forking parent's RSS; its time figures were 67.8 s full and 3.8 s incremental, noisier because of concurrent load). Hosted disks are colder, so the seconds are a lower bound.",
+  "conditions": "Local synthetic data at 10% scale, 51 daily_bars dates, random bytes, LocalDirBackend, 12 logical CPUs. Fresh publisher process per run. VmHWM from /proc/self/status. Concurrent CI tests and local filesystem load affect elapsed times. No hosted measurements.",
   "full_publish": {
+   "bytes": 1926469290,
    "files": 6056,
-   "bytes": 1926468780,
-   "seconds": 47.874,
-   "peak_rss_mib": 37.7,
+   "lists_uploaded": 11,
    "objects_uploaded": 6056,
-   "lists_uploaded": 11
+   "peak_rss_mib": 38.6,
+   "seconds": 69.094,
+   "status": "published"
   },
   "incremental_one_day_no_cache": {
+   "bytes": 1929660566,
    "files": 6068,
-   "seconds": 3.779,
-   "peak_rss_mib": 37.9,
+   "lists_uploaded": 4,
    "objects_uploaded": 12,
-   "lists_uploaded": 4
+   "peak_rss_mib": 37.9,
+   "seconds": 9.649,
+   "status": "published"
   },
   "incremental_one_day_with_hash_cache": {
+   "bytes": 1932851842,
    "files": 6080,
-   "seconds": 1.291,
-   "peak_rss_mib": 39.1,
-   "objects_uploaded": 1,
-   "lists_uploaded": 4
+   "lists_uploaded": 4,
+   "objects_uploaded": 12,
+   "peak_rss_mib": 38.3,
+   "seconds": 3.282,
+   "status": "published"
   },
   "extrapolated_to_59747_files": {
    "factor": 9.866,
-   "full_seconds": 472.3,
-   "incremental_seconds": 37.3,
-   "incremental_seconds_with_hash_cache": 12.7,
+   "full_peak_rss_mib": 56.4,
+   "full_seconds": 681.7,
+   "incremental_peak_rss_mib": 56.1,
+   "incremental_seconds": 95.2,
+   "incremental_seconds_with_hash_cache": 32.4,
    "largest_dataset_list_rss_mib": {
-    "scaled_files": 1257,
-    "scaled": 35.3,
+    "growth": 17.8,
+    "hosted": 53.2,
     "hosted_files": 12566,
-    "hosted": 53.0,
-    "growth": 17.7
+    "scaled": 35.4,
+    "scaled_files": 1257
    },
-   "full_peak_rss_mib": 55.4,
-   "incremental_peak_rss_mib": 56.8,
-   "method": "The publisher holds one dataset's entries at a time (plus the small per-dataset summary), so peak RSS grows with the largest dataset (normalized/tw_trading_suspension, 12,566 files hosted), not with the total. Each of full and incremental is extrapolated as its measured 10% peak plus the growth of one fresh publisher process publishing a single dataset of 1,257 files (scaled) versus 12,566 files (hosted), both measured independently (VmHWM). Limit 256 MiB: met with a wide margin."
+   "method": "Time scales linearly by file count. For peak RSS, add the measured growth from a single list of 1,257 files to one of 12,566. Use the larger of the two incremental peaks."
   },
   "limit_peak_rss_mib": 256,
   "hash_cache": {
    "bytes": 1458176,
-   "entries": 6056,
-   "bytes_per_entry": 241
+   "entries": 6025,
+   "bytes_per_entry": 242.0
   },
-  "reading": "An incremental publish still enumerates and stats or re-hashes every in-scope file, so it scales with file count, not with the day added. Seconds are from the 2026-12-17 rerun after the review fixes."
+  "reading": "Both incremental runs added one day with distinct content. The cached run used a second backend primed with the preceding days. The row count is measured by SELECT COUNT(*) after the cached run. Manifest files bypass the cache.",
+  "head_sha_tested": "e727469b6e3e50c75a6a9b8f95ecffad54f64ee4"
  },
  "budget": {
   "storage_manifest": "docs/operations/storage-manifest.json: entries sqlite_connect services/source_ingestion/research_store/publish.py and table research_store_hash_cache (bounded, CACHE_ENTRY_CAP = 200000 rows); runtime_budgets planned_gcs_bucket and local_hash_cache",
@@ -122,44 +130,55 @@
    "first_import_bytes": "18.87 GB",
    "per_publish": "a few KB manifest plus the lists of changed datasets (daily_bars list about 0.2 MB); at most hourly; only when content changed",
    "deletion": "none; retention 2,555 days (unlocked first)",
-   "monthly_cost_estimate_usd": 0.42
+   "monthly_cost_estimate_usd": 0.42,
+   "growth_per_day": "Planned 1 to 3 MB of new partitions plus changed lists and version manifests up to 24 times per day. No code cap on objects. No scheduled writes in this task."
   },
   "hash_cache": {
-   "bytes_per_entry": 241,
+   "bytes_per_entry": 242.0,
    "cap_entries": 200000,
    "cap_bytes_about": "48 MB",
-   "cleanup": "rows not seen in a complete run are deleted, oldest first over the cap, the file may be deleted at any time"
+   "cleanup": "rows not seen in a complete run are deleted, oldest first over the cap, the file may be deleted at any time",
+   "cadence_and_growth": "Optional, updated once per publish, at most hourly when scheduled. One file with up to about 59,747 rows initially and about 500 new rows per day."
   },
   "wiring": "none: no scheduler, compose or hosted change"
  },
  "verification": {
   "new_tests": {
+   "head_sha_tested": "e727469b6e3e50c75a6a9b8f95ecffad54f64ee4",
    "command": "python -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py",
-   "result": "37 passed (21 backends, 16 publish) at the final head; with test_daily_bars_store.py 101 passed"
+   "result": "41 passed (21 backends and 20 publisher) with google-cloud-storage 3.14.1 and its locked dependencies installed in an isolated target. GCS client calls were faked."
   },
   "branch_ci_commands": [
    "python3 -m pip install -r services/source_ingestion/requirements.txt",
    "python3 -m unittest scripts.test_check_storage_manifest",
-   "python3 scripts/check_storage_manifest.py --output <file>",
+   "python3 scripts/check_storage_manifest.py --output <temporary file>",
+   "python3 -m pytest -q scripts/test_check_market_data_budget.py",
+   "python3 scripts/check_market_data_budget.py --output <temporary file>",
    "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300"
   ],
-  "storage_manifest": "unittest scripts.test_check_storage_manifest: 11 tests OK; check_storage_manifest.py exit 0",
-  "source_ingestion_suite": {
-   "head_sha_tested": "bdcd0a5db06494c5bc2c06e2dee77fcb472f95a3. Later commits: merge of dev (no source_ingestion change), the measurement tool moved into the publish test module (one test added: 4,465 collected now; the 31 new tests rerun green at the final head), and this file.",
-   "collected": 4464,
-   "files": 171,
-   "ran": 4464,
-   "unique": 4464,
-   "failed_or_error": 0,
-   "skipped": 112,
-   "how": "The shard runner exceeds this host's 10 minute single-command limit (it timed out at 595 s on a first attempt), so the runner's own deterministic plan (plan_shards over the collected files, 4 shards) was run as bounded batches with the runner's pytest arguments (-q -p no:cacheprovider --junitxml, own SOURCE_INGEST_DATA_DIR). 36 junit files were merged and each of the 4,464 collected tests appears exactly once. Batches killed by their timeout were rerun in smaller batches; only completed batches are counted.",
-   "skips": "The 112 skips include the real-PostgreSQL tests (no SOURCE_INGEST_TEST_POSTGRES_DSN on this host); CI provides one.",
-   "rerun_after_review_fixes": "Not rerun in full: the change is confined to research_store and its two test files (no other module imports it); the full 4,464-test run above predates it. Rerun here: test_daily_bars_store.py + both new test files, 101 passed; scripts.test_check_storage_manifest 11 OK; check_storage_manifest.py and check_service_lock_shared_deps.py exit 0."
-  },
+  "storage_manifest": "11 tests OK. Storage manifest scan exit 0, 397 entries, 0 failures. Rechecked with updated cache budget before commit 418fe64113.",
   "services_touched": [
    "source_ingestion"
   ],
-  "not_run": "Postgres-backed tests and other CI jobs (no other service was changed)"
+  "source_ingestion_suite": {
+   "head_sha_tested": "418fe64113fd5879beb1ed7c5026e54e61340394",
+   "collected": 4475,
+   "files": 171,
+   "ran": 4475,
+   "unique": 4475,
+   "passed": 4465,
+   "failed_or_error": 0,
+   "skipped": 10,
+   "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300",
+   "exit_code": 0,
+   "shard_elapsed_seconds": 1425,
+   "slowest_test_seconds": 255.137,
+   "environment": "Python 3.12 in a checkout-specific environment. Service requirements installed as in branch CI (google-cloud-storage 3.17.3). SOURCE_INGEST_TEST_POSTGRES_DSN pointed to a fresh disposable postgres:16-alpine container on loopback. No external data access.",
+   "audit": "Four JUnit files, 755 + 1007 + 1218 + 1495 cases. All (classname, name) pairs distinct. Both research store modules included (21 + 20 passed).",
+   "skips": "Opt-in sequential close, embed-state DSN, retention shape, object tenant case, compaction benchmark, TW live smoke, three admission/change benchmarks and native RSS pack.",
+   "retry": "First local run on e727469b6e reached the 1500s wrapper timeout (exit 124), excluded from results. Repeated the entire command with a 3000s outer bound and the same 300s per-test limit after the storage budget update. Service and test trees unchanged. Only the evidence file follows the tested commit."
+  },
+  "market_data_budget": "21 passed and 2 subtests passed on e727469b6e after repeating an initial 100s timeout (exit 124). Budget check exit 0, 35 passed, 3 timing measurements, 8 waivers, 0 failed."
  },
  "scope_checks": {
   "no_cloud": "no bucket, IAM, Google network call, hosted read or write; GcsBackend is tested only with a fake client",
@@ -169,8 +188,7 @@
  "residual_findings": [
   "lineage/ is published as its own dataset and is not read together with daily_bars; a version can pair a daily_bars date with a lineage file from an adjacent write. No reader needs them atomic today.",
   "The per-date read relies on the store's manifest-swap protocol (generation-named immutable parts, manifest renamed last), not on flock; a writer that edited a part in place would break it, none does.",
-  "Plain datasets (normalized run files, features) are appended in place by writers; a file appended between hashing and upload fails the publish with ContentMismatch and is rerun. A scheduled publish should tolerate one rerun.",
-  "check_storage_manifest.py flags every sqlite3.connect, so the optional hash cache needed manifest entries."
+  "Concurrent appends to plain files can exhaust the five dataset retries and require a later rerun. A future scheduler should handle this."
  ],
  "review_fixes": {
   "round": "PR #9036 review of e8b08428",
@@ -187,6 +205,18 @@
    "test_a_first_write_in_progress_publishes_no_uncommitted_daily_bars",
    "test_versions_in_one_second_are_ordered_and_an_unchanged_store_writes_nothing",
    "test_an_existing_object_with_other_content_blocks_the_version"
+  ]
+ },
+ "review_fixes_round_2": {
+  "reviewed_head": "c5ca1f0e46e9c213a9fb89f06ae30169b9177db6",
+  "source_commits": [
+   "1cbae25540a99c45afebdb08fad796f9865eee29",
+   "e727469b6e3e50c75a6a9b8f95ecffad54f64ee4"
+  ],
+  "coverage": [
+   "Truncated DailyBarsStore part blocks publication. A mismatched part followed by a new manifest retries from that manifest. Missing part size fails closed. Keyed fixture and synthetic daily parts use their actual lengths.",
+   "Nested output paths fail before creating a directory or opening SQLite. CLI, dry-run and API use the same rule. Rebuilding an external cache leaves the version unchanged.",
+   "The full branch CI run is recorded under verification.source_ingestion_suite with the tested commit and counts."
   ]
  }
 }
