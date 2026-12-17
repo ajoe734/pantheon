@@ -122,10 +122,15 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
                           virtual_only=virtual_only)
 
 
-def load_proof(binding, tenant, envelope, plan):
+def load_proof(binding, tenant, envelope_entry, plan):
     """The fields of runtime-manager's authority report that the publish-route fake leaves out."""
+    evidence = envelope_entry["approval_evidence"]
     binding["metadata"]["authoritative_loader_attestation"].update(
-        tenant_id=tenant, artifact_checksum=strategy_artifact_checksum(envelope), registry_deployment_stage="none",
+        tenant_id=tenant,
+        artifact_checksum=strategy_artifact_checksum(envelope_entry["metadata"]["strategy_artifact"]),
+        approval_actor_id=str(evidence["actor_id"]).strip(),
+        approval_decision_sha256=probe.approval_decision_digest(evidence),
+        registry_deployment_stage="none",
         allowed_deployment_scope="paper", persona_capital_binding_status="active", single_runtime_enforced=True,
         verified_at=binding["effective_at"],
         **{"deployment_plan_" + key: deepcopy(plan[key])
@@ -183,7 +188,19 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
              artifact_id=envelope_id, artifact_version="1.1.0", strategy_id=ids.strategy_id,
              approval_decision_id=approval_id, capital_pool_id=ids.capital_pool_id),
         persona, ids.persona_capital_binding_id)
-    load_proof(binding, tenant, envelope, dict(
+    envelope_entry_dict = envelope_approved(ids, dict(
+        registry_id=envelope_id, owner_tenant=tenant, artifact_state="approved", version="1.1.0",
+        strategy_id=ids.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
+        checksum=strategy_artifact_checksum(envelope),
+        evaluation_summary=dict(admission="persona_pool_envelope", risk_level="low", execution_context="paper",
+                                capital_scale_pct=0.0, pool_version=1),
+        metadata=dict(
+            strategy_artifact=envelope, tenant_id=tenant, persona_id=persona, execution_context="paper",
+            capital_scale_pct=0.0, capital_pool_id=ids.capital_pool_id,
+            persona_capital_binding_id=ids.persona_capital_binding_id, pool_version=1,
+            pool_digest=published["pool_digest"], previous_envelope_id="env-0",
+            previous_envelope_version="1.0.0", rollback_target_registry_id="env-0")))
+    load_proof(binding, tenant, envelope_entry_dict, dict(
         transition_type="replace", runtime_action="replace_binding",
         scale=dict(capital_scale_pct=0.0, gross_scale_pct=100.0),
         rollback=dict(target_artifact_id="env-0", target_version="1.0.0", action_type="pause_then_replace")))
@@ -194,18 +211,7 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
         "history.json": {"data": dict(
             tenant_id=tenant, persona_id=persona, published={"1": published},
             current_envelope=dict(pool_version=1, artifact_id=envelope_id, version="1.1.0", plan_id=plan_id))},
-        "envelope.json": {"deployment_stage": "none", "entry": envelope_approved(ids, dict(
-            registry_id=envelope_id, owner_tenant=tenant, artifact_state="approved", version="1.1.0",
-            strategy_id=ids.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
-            checksum=strategy_artifact_checksum(envelope),
-            evaluation_summary=dict(admission="persona_pool_envelope", risk_level="low", execution_context="paper",
-                                    capital_scale_pct=0.0, pool_version=1),
-            metadata=dict(
-                strategy_artifact=envelope, tenant_id=tenant, persona_id=persona, execution_context="paper",
-                capital_scale_pct=0.0, capital_pool_id=ids.capital_pool_id,
-                persona_capital_binding_id=ids.persona_capital_binding_id, pool_version=1,
-                pool_digest=published["pool_digest"], previous_envelope_id="env-0",
-                previous_envelope_version="1.0.0", rollback_target_registry_id="env-0")))},
+        "envelope.json": {"deployment_stage": "none", "entry": envelope_entry_dict},
         "bindings.json": {"data": [binding, replaced],
                           "meta": {"surfaces": {"runtime_binding_list": {"status": "ok"}}}},
     })
@@ -487,7 +493,7 @@ def publisher_files(world, *, stage="active", risk_weight=1.0, policy=False):
     plan = {**world.transport.objects[("deployment", plan_path)], **{k: posted[k] for k in ("scale", "rollback")}}
     for binding in bindings:
         if binding["status"] == "active":
-            load_proof(binding, publish_route.TENANT, envelope_entry_["metadata"]["strategy_artifact"], plan)
+            load_proof(binding, publish_route.TENANT, envelope_entry_, plan)
     files = {
         "member.json": {"entry": member, "deployment_stage": "none"},
         "origin.json": source["origin.json"],
@@ -502,15 +508,21 @@ def publisher_files(world, *, stage="active", risk_weight=1.0, policy=False):
 
 
 def rehash_envelope(files):
-    """Recompute envelope checksum, approval candidate_digest and loader artifact_checksum."""
+    """Recompute envelope checksum, approval candidate_digest and loader artifact/approval digests."""
     entry = files["envelope.json"]["entry"]
     envelope = entry["metadata"]["strategy_artifact"]
     checksum = strategy_artifact_checksum(envelope)
     entry["checksum"] = checksum
     entry["approval_evidence"]["candidate_digest"] = checksum
+    approval_actor = str(entry["approval_evidence"]["actor_id"]).strip()
+    approval_sha256 = probe.approval_decision_digest(entry["approval_evidence"])
     for binding in files["bindings.json"]["data"]:
         if binding.get("status") == "active":
-            binding["metadata"]["authoritative_loader_attestation"]["artifact_checksum"] = checksum
+            binding["metadata"]["authoritative_loader_attestation"].update(
+                artifact_checksum=checksum,
+                approval_actor_id=approval_actor,
+                approval_decision_sha256=approval_sha256,
+            )
 
 
 def evaluate_world(tmp_path, files):
@@ -1059,6 +1071,15 @@ CONTRADICTIONS = [
     ("oos_admission", "unreadable:KeyError", recorded(lambda d: d.pop("out_of_sample_total_return"))),
     ("oos_admission", "invalid_trial_count", recorded(lambda d: d.update(frequency_trial_count=2))),
     ("oos_admission", "mismatch_deflated_sharpe_ratio", recorded(lambda d: d.update(deflated_sharpe_ratio=-10))),
+    ("paper_runtime", "mismatch_approval_actor_id", attested(approval_actor_id="other-actor")),
+    ("paper_runtime", "mismatch_approval_actor_id",
+     lambda f: f["bindings.json"]["data"][0]["metadata"]["authoritative_loader_attestation"].pop("approval_actor_id")),
+    ("paper_runtime", "mismatch_approval_decision_sha256",
+     lambda f: attested(approval_decision_sha256=probe.approval_decision_digest(
+         envelope_entry(f)["approval_evidence"] | {"target_id": "other-envelope", "target_version": "9.9.9"}))(f)),
+    ("paper_runtime", "invalid_plan_status", attested(plan_status="executed")),
+    ("paper_runtime", "parent_retired_before_replacement", replaced(retired_at="2026-01-09T10:00:00Z")),
+    ("paper_runtime", "invalid_time", replaced(retired_at="2999-01-01T00:00:00Z")),
 ]
 
 
@@ -1179,7 +1200,10 @@ def test_loader_and_envelope_approval_scope_must_admit_dev_paper(tmp_path, build
     files = build()
     scope = dict(environment="dev", allowed_target_stages=["paper"], max_capital_scale_pct=0) | change
     decision(envelope_entry, authorization_scope=scope)(files)
-    attested(approval_authorization_scope=scope)(files)
+    attested(
+        approval_authorization_scope=scope,
+        approval_decision_sha256=probe.approval_decision_digest(envelope_entry(files)["approval_evidence"]),
+    )(files)
     report = run(tmp_path, files)
     assert report["passed"] is passed
     assert passed or report["segments"]["paper_runtime"]["reason"] == "approval_scope_not_dev_paper"
@@ -1370,12 +1394,14 @@ def test_real_publisher_revalidates_envelope_approval_at_loader_verified_at(worl
     # Valid at approved_at and at load time T, even though already expired before wall-clock now.
     valid_at_load = deepcopy(files)
     valid_at_load["envelope.json"]["entry"]["approval_evidence"]["expires_at"] = _iso_utc(load_t + timedelta(seconds=5))
+    rehash_envelope(valid_at_load)
     assert evaluate_world(tmp_path / "valid-at-load", valid_at_load)["passed"]
 
     # Valid at approved_at, expired 1s before load time T.
     expired_before_load = deepcopy(files)
     expired_before_load["envelope.json"]["entry"]["approval_evidence"]["expires_at"] = _iso_utc(
         load_t - timedelta(seconds=1))
+    rehash_envelope(expired_before_load)
     r_expired = evaluate_world(tmp_path / "expired-before-load", expired_before_load)
     assert not r_expired["passed"]
     assert statuses(r_expired)["pool_publication"] == "passed"
@@ -1387,6 +1413,7 @@ def test_real_publisher_revalidates_envelope_approval_at_loader_verified_at(worl
         "verified_at"] = _iso_utc(load_t + timedelta(microseconds=500000))
     subsecond_expired["envelope.json"]["entry"]["approval_evidence"]["expires_at"] = _iso_utc(
         load_t + timedelta(microseconds=100000))
+    rehash_envelope(subsecond_expired)
     r_sub = evaluate_world(tmp_path / "subsecond-expired", subsecond_expired)
     assert not r_sub["passed"]
     assert r_sub["segments"]["paper_runtime"]["reason"] == "approval_not_valid"
@@ -1395,6 +1422,124 @@ def test_real_publisher_revalidates_envelope_approval_at_loader_verified_at(worl
     verified_before_approval["envelope.json"]["entry"]["approved_at"] = _iso_utc(load_t + timedelta(seconds=5))
     verified_before_approval["envelope.json"]["entry"]["approval_evidence"]["decided_at"] = _iso_utc(
         load_t + timedelta(seconds=5))
+    rehash_envelope(verified_before_approval)
     r_before = evaluate_world(tmp_path / "verified-before-approval", verified_before_approval)
     assert not r_before["passed"]
     assert r_before["segments"]["paper_runtime"]["reason"] == "verified_before_approval"
+
+
+def test_real_publisher_checks_loader_approval_digest_and_actor(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    _binding_by_status(files, "retired")["effective_at"] = "2026-01-01T00:00:00Z"
+    assert evaluate_world(tmp_path / "baseline", files)["passed"]
+
+    other_actor = deepcopy(files)
+    _binding_by_status(other_actor, "active")["metadata"]["authoritative_loader_attestation"][
+        "approval_actor_id"] = "other-actor"
+    r_actor = evaluate_world(tmp_path / "other-actor", other_actor)
+    assert not r_actor["passed"]
+    assert r_actor["segments"]["paper_runtime"]["reason"] == "mismatch_approval_actor_id"
+
+    other_digest = deepcopy(files)
+    other_evidence = deepcopy(other_digest["envelope.json"]["entry"]["approval_evidence"])
+    other_evidence["target_id"] = "other-envelope"
+    other_evidence["target_version"] = "9.9.9"
+    _binding_by_status(other_digest, "active")["metadata"]["authoritative_loader_attestation"][
+        "approval_decision_sha256"] = probe.approval_decision_digest(other_evidence)
+    r_digest = evaluate_world(tmp_path / "other-digest", other_digest)
+    assert not r_digest["passed"]
+    assert r_digest["segments"]["paper_runtime"]["reason"] == "mismatch_approval_decision_sha256"
+
+    # Explicit null authorization_scope produces the same canonical digest as omitting it.
+    explicit_null_scope = deepcopy(files)
+    explicit_null_scope["envelope.json"]["entry"]["approval_evidence"]["authorization_scope"] = None
+    assert evaluate_world(tmp_path / "null-scope", explicit_null_scope)["passed"]
+
+    # Non-null authorization_scope must remain hash-covered (omitting it fails).
+    scoped = deepcopy(files)
+    scope = dict(environment="dev", allowed_target_stages=["paper"], max_capital_scale_pct=0)
+    scoped["envelope.json"]["entry"]["approval_evidence"]["authorization_scope"] = scope
+    scoped_att = _binding_by_status(scoped, "active")["metadata"]["authoritative_loader_attestation"]
+    scoped_att["approval_authorization_scope"] = scope
+    scoped_att["approval_decision_sha256"] = probe.approval_decision_digest(
+        scoped["envelope.json"]["entry"]["approval_evidence"])
+    assert evaluate_world(tmp_path / "scoped-covered", scoped)["passed"]
+
+    unscoped_digest = deepcopy(scoped)
+    unscoped_ev = deepcopy(unscoped_digest["envelope.json"]["entry"]["approval_evidence"])
+    unscoped_ev.pop("authorization_scope", None)
+    _binding_by_status(unscoped_digest, "active")["metadata"]["authoritative_loader_attestation"][
+        "approval_decision_sha256"] = probe.approval_decision_digest(unscoped_ev)
+    r_scoped = evaluate_world(tmp_path / "scoped-uncovered", unscoped_digest)
+    assert not r_scoped["passed"]
+    assert r_scoped["segments"]["paper_runtime"]["reason"] == "mismatch_approval_decision_sha256"
+
+
+def test_real_publisher_checks_forward_plan_status_and_cutover_retirement_order(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    _binding_by_status(files, "retired")["effective_at"] = "2026-01-01T00:00:00Z"
+    assert evaluate_world(tmp_path / "baseline", files)["passed"]
+
+    executing = deepcopy(files)
+    _binding_by_status(executing, "active")["metadata"]["authoritative_loader_attestation"][
+        "plan_status"] = "executing"
+    assert evaluate_world(tmp_path / "executing", executing)["passed"]
+
+    executed = deepcopy(files)
+    _binding_by_status(executed, "active")["metadata"]["authoritative_loader_attestation"][
+        "plan_status"] = "executed"
+    r_executed = evaluate_world(tmp_path / "executed", executed)
+    assert not r_executed["passed"]
+    assert r_executed["segments"]["paper_runtime"]["reason"] == "invalid_plan_status"
+
+    # Parent retired before replacement effective_at (e.g. 2026-02-01 vs active effective_at).
+    early_retired = deepcopy(files)
+    _binding_by_status(early_retired, "retired")["retired_at"] = "2026-02-01T00:00:00Z"
+    r_early = evaluate_world(tmp_path / "early-retired-2026-02-01", early_retired)
+    assert not r_early["passed"]
+    assert r_early["segments"]["paper_runtime"]["reason"] == "parent_retired_before_replacement"
+
+    active_dt = datetime.fromisoformat(
+        _binding_by_status(files, "active")["effective_at"].replace("Z", "+00:00")
+    ).replace(microsecond=0)
+    one_sec_early = deepcopy(files)
+    _binding_by_status(one_sec_early, "retired")["retired_at"] = _iso_utc(active_dt - timedelta(seconds=1))
+    r_one_sec = evaluate_world(tmp_path / "retired-one-sec-early", one_sec_early)
+    assert not r_one_sec["passed"]
+    assert r_one_sec["segments"]["paper_runtime"]["reason"] == "parent_retired_before_replacement"
+
+    # Same-second retirement (including sub-second difference within the same second) passes.
+    same_second = deepcopy(files)
+    _binding_by_status(same_second, "active")["effective_at"] = _iso_utc(active_dt)
+    _binding_by_status(same_second, "retired")["retired_at"] = _iso_utc(active_dt)
+    assert evaluate_world(tmp_path / "same-second-retired", same_second)["passed"]
+
+    # Later retirement and sub-second same-second retirement (shifted past now so +800ms is never in the future).
+    base = active_dt - timedelta(seconds=15)
+    shifted = deepcopy(files)
+    pool = shifted["pool.json"]
+    pool["created_at"] = _iso_utc(base)
+    pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
+    pub = shifted["history.json"]["data"]["published"]["1"]
+    pub["pool_digest"] = canonical_digest(pool)
+    pub["published_at"] = _iso_utc(base + timedelta(seconds=10))
+    env_entry = shifted["envelope.json"]["entry"]
+    env_entry["approved_at"] = _iso_utc(base)
+    env_entry["approval_evidence"].update(decided_at=_iso_utc(base), recorded_at=_iso_utc(base))
+    env_entry["metadata"]["pool_digest"] = pub["pool_digest"]
+    env_entry["metadata"]["strategy_artifact"]["parameters"]["pool_digest"] = pub["pool_digest"]
+    rehash_envelope(shifted)
+    active_shifted = _binding_by_status(shifted, "active")
+    active_shifted["effective_at"] = _iso_utc(base + timedelta(seconds=5))
+    active_shifted["metadata"]["authoritative_loader_attestation"]["verified_at"] = _iso_utc(
+        base + timedelta(seconds=5))
+    _binding_by_status(shifted, "retired")["retired_at"] = _iso_utc(base + timedelta(seconds=10))
+    assert evaluate_world(tmp_path / "later-retired", shifted)["passed"]
+
+    same_second_sub = deepcopy(shifted)
+    sub_sec = base + timedelta(seconds=5)
+    _binding_by_status(same_second_sub, "active")["effective_at"] = (
+        sub_sec + timedelta(microseconds=800000)).isoformat()
+    _binding_by_status(same_second_sub, "retired")["retired_at"] = (
+        sub_sec + timedelta(microseconds=200000)).isoformat()
+    assert evaluate_world(tmp_path / "same-second-sub", same_second_sub)["passed"]

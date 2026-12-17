@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -63,6 +64,19 @@ SOURCE_RECORD_SCHEMA = Path(__file__).resolve().parents[1] / "services/source_in
 _SOURCE_RECORD_VALIDATOR = Draft7Validator(json.loads(SOURCE_RECORD_SCHEMA.read_text(encoding="utf-8")))
 # Registry deployment stages deploy_authority.py admits for a paper RuntimeBinding.
 PAPER_REGISTRY_STAGES = ("none", "paper")
+# DeploymentPlan statuses runtime-manager admits for a forward replace without rollback_parent.
+FORWARD_PLAN_STATUSES = ("approved", "executing")
+
+
+def approval_decision_digest(evidence):
+    """Canonical approval digest matching deploy_authority.py:636 (omits only null authorization_scope)."""
+    dumped = (evidence if isinstance(evidence, ApprovalEvidence)
+              else ApprovalEvidence.model_validate(evidence)).model_dump()
+    encoded = json.dumps(
+        {key: value for key, value in dumped.items() if key != "authorization_scope" or value is not None},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def paper_view(root, name):
@@ -147,7 +161,7 @@ def approved(entry, *, as_of=None, **scope):
     require(approved_at.replace(microsecond=0) <= checked_at.replace(microsecond=0), "verified_before_approval")
     try:
         # A scoped approval admits only dev paper at zero capital; an unscoped one ignores the context.
-        ApprovalEvidence.model_validate(recorded).require_valid(
+        return ApprovalEvidence.model_validate(recorded).require_valid(
             now=checked_at,
             usage_context=ApprovalUsageContext(DEV_PAPER_ENVIRONMENT, "paper", 0.0))
     except ApprovalInvalid:
@@ -530,15 +544,22 @@ class Member:
         except (AuthorizationScopeError, UsageContextViolation):
             raise Pending("approval_scope_not_dev_paper")
         # Re-verify the envelope approval as of loader verification time (deploy_authority.py:465,651).
-        approved(envelope, as_of=verified_exact, persona_id=self.persona, capital_pool_id=ids.capital_pool_id,
-                 proposal_id=f"persona-pool-publish-pool-{ids.token}-v{pool['pool_version']}")
+        envelope_approval = approved(
+            envelope, as_of=verified_exact, persona_id=self.persona, capital_pool_id=ids.capital_pool_id,
+            proposal_id=f"persona-pool-publish-pool-{ids.token}-v{pool['pool_version']}")
+        approval_actor = str(envelope_approval.actor_id or "").strip()
+        require(bool(approval_actor), "approval_not_valid")
         previous = published["previous"]
         # What deploy_authority.py read from the publication plan and capital owner when it admitted the load.
         match(attestation, tenant_id=self.tenant, deployment_plan_current_stage="paper",
               artifact_checksum=strategy_artifact_checksum(envelope["metadata"]["strategy_artifact"]),
+              approval_actor_id=approval_actor,
+              approval_decision_sha256=approval_decision_digest(envelope_approval),
               deployment_plan_transition_type="replace", deployment_plan_runtime_action="replace_binding",
               allowed_deployment_scope="paper", persona_capital_binding_status="active",
               single_runtime_enforced=True)
+        # Forward replace has no rollback_parent (runtime_manager/service.py:948, deploy_authority.py:199).
+        require(attestation.get("plan_status") in FORWARD_PLAN_STATUSES, "invalid_plan_status")
         require(attestation["registry_deployment_stage"] in PAPER_REGISTRY_STAGES, "not_paper_deployment_stage")
         scale = attestation["deployment_plan_scale"]
         match(scale, capital_scale_pct=0.0, gross_scale_pct=100.0)
@@ -553,7 +574,10 @@ class Member:
         # RuntimeBindingStore.cutover retires the source it replaces.
         parent = by_id[parent_id]
         match(parent, status="retired", artifact_id=previous["artifact_id"], artifact_version=previous["version"])
-        require(instant(parent["effective_at"]) <= instant(parent["retired_at"]), "retired_before_effective")
+        parent_retired_at = instant(parent["retired_at"])
+        require(instant(parent["effective_at"]) <= parent_retired_at, "retired_before_effective")
+        # RuntimeManagerService.forward_replace creates the child before cutover retires its source.
+        require(effective_at <= parent_retired_at, "parent_retired_before_replacement")
         require(not validate_binding(RuntimeBinding.from_dict(parent)), "invalid_runtime_binding")
         own_binding(parent, self.tenant, self.persona)
         require(parent.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
