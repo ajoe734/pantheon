@@ -8401,6 +8401,26 @@
    "measured": "synthetic local run at 10% scale, evidence docs/deployment/evidence/RESEARCH-STORE-PUBLISH-VERSIONS-20261217/evidence.json"
   },
   {
+   "name": "research store verification records: verified/<family>/<version_id>.json",
+   "kind": "create_only_object",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/verify.py verify() through Backend.put_if_absent",
+   "bound_status": "unbounded",
+   "cadence": "explicit verification only, no schedule or hosted wiring",
+   "growth_driver": "one successful first verification per changed publication, within the planned research store bucket above",
+   "count_at_hosted_scale": "one record per verified family and version, 24 per day if content changes and verification succeeds hourly",
+   "size": "180, 181 and 181 bytes measured locally with verifier offline-ci. The same encoding takes 196 bytes for 45 datasets, 59,747 files, 18,870,000,000 logical bytes and 59,747 distinct objects. Size varies with verifier and counts.",
+   "growth_per_day": "0 scheduled today. At hourly publication, 24 x 196 = 4,704 bytes/day at modeled scale. Identical retries add zero.",
+   "cap": "one immutable record per version. No aggregate cap. Planned 2,555-day minimum retention under SD section 4.",
+   "cleanup": "no backend deletion or overwrite. Corrections publish a new version. Temporary record staging is removed on context exit. Daily bars reuse the materializer cache (10 GiB default payload limit, LRU skips pins).",
+   "readers": [
+    "services/source_ingestion/research_store/materialize.py latest-verified via has_verification_record"
+   ],
+   "measured": "docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6/evidence.json"
+  },
+  {
    "name": "research store publisher local hash cache (optional file given with --hash-cache)",
    "kind": "local_hash_cache",
    "owner": "market-data domain cb4f6795 / source_ingestion research_store",

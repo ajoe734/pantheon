@@ -186,12 +186,28 @@ occupies a version directory. A different selection replaces it under the writer
 checks and links succeed. While the old selection is pinned the caller gets `BlockingIOError` and can
 retry after release. Never point a writer or a summary rebuild at this directory.
 
-`--version latest-verified` selects the greatest version id named by a record under
-`verified/tw-market/`. Without records it fails. An explicit id checks the selected content and makes no
-claim of whole-version verification. DEV-3 provides `check_version_objects` only.
-`RESEARCH-STORE-PINNED-READ-CACHE-20261217` must still recompute daily digests and write create-only
-verification records with counts and verifier identity. It owns the storage manifest registration,
-keyed summary reuse, `gmd-` replay and end-to-end research acceptance.
+Both the API and `--version latest-verified` select the greatest published id with a usable record in
+`verified/tw-market/`. The reader requires a nonblank verifier and a nonnegative integer
+`counts.objects_checked`. It accepts older records with just these fields. All supplied counts must be
+nonnegative integers and any repeated family and id must match the name. Selection fails if no candidate
+qualifies. An explicit id checks the selected content and makes no claim of whole-version verification.
+
+To verify a concrete publication, pass a stable verifier identity to the Python API.
+
+```python
+from services.source_ingestion.research_store.verify import verify
+
+created = verify(backend, "tw-market", version_id, cache_root, verifier="offline-ci")
+```
+
+Every call runs `check_version`. It checks the manifests and distinct payload hashes across all datasets,
+then recomputes each daily digest from the pinned daily bars and compares it to both stored digests.
+Only after success does `verify` call `Backend.put_if_absent` for `verified/<family>/<version_id>.json`.
+The canonical JSON plus one newline contains `dataset_version_id`, `family`, `verifier` and `counts`
+(`datasets`, logical `files` and `bytes`, distinct `objects_checked`). Creation returns `True`, a byte-identical
+retry returns `False` and different content raises `BackendConflict`. Corrections require a new version.
+`RESEARCH-STORE-PINNED-READ-CACHE-20261217` retains keyed summary reuse, `gmd-` replay, research integration
+and end-to-end measurements.
 
 ### 6.2 Local cache budget
 
@@ -208,6 +224,16 @@ and temporary files. Leave room for the incoming selection until eviction. An ov
 before cache writes. If pins prevent eviction, release them and retry. To trim, call
 `evict_cache(cache_root, 0)` and inspect `locked` and `bytes_used`. A later materialization clears abandoned
 staging trees. Remove the dedicated cache only once all readers and writers have exited.
+
+### 6.3 Verification record budget
+
+Verification runs on demand and has no scheduled writes. Each verified version adds one record. Three
+local synthetic publications with verifier `offline-ci` measured 180, 181 and 181 bytes. At the scale in
+section 8, encoding 45 datasets, 59,747 files, 18,870,000,000 bytes and 59,747 distinct objects with the
+same identity gives 196 bytes. At one changed publication per hour that is 24 records and 4,704 bytes
+per day. Size varies with the identity and count widths. The planned 2,555-day retention in section 4
+sets a minimum. There is no automatic deletion or total size cap. Temporary record files are removed
+on exit and verification reuses the cache in section 6.2.
 
 ## 7. Raw files
 
