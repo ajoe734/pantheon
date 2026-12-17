@@ -21,6 +21,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from services.knowledge.evidence.repository import _UNSCOPED
 from services.search.evaluation.replay_context import (
+    PUBLIC_CONTEXT_DETAILS,
     SIGNING_KEY_ENV as SIGNING_KEY_ENV,
     ReplayContextError as _Unreplayable,
     recorded_context as _recorded_context,
@@ -62,6 +63,16 @@ _SERVED_MODES = {
     "lexical": ("full_text", "postgres-fts-v1"),
     "dense": ("semantic", "postgres-pgvector-v1"),
     "hybrid": ("hybrid", "postgres-hybrid-rrf-v1"),
+}
+
+PUBLIC_REPLAY_DETAILS = PUBLIC_CONTEXT_DETAILS | {
+    "contexts must be a mapping", "duplicate query_log_id in batch", "batch identity",
+    "outer query_log_id key", "outer key does not match query_log_id",
+    "invalid append_id cursor", "object does not resolve to one original under the tenant",
+    f"more than {MAX_CANDIDATES}", f"more than {MAX_CANDIDATES} index rows",
+    "first-stage result absent from verified candidate scope", "keyword_terms_require_postgres_retrieval",
+    "refill_time_budget_exceeded", "refill_excluded_id_cap_reached", "refill_round_limit_reached",
+    *(f"expected {ranker}" for _, ranker in _SERVED_MODES.values()),
 }
 
 

@@ -26,6 +26,16 @@ SIGNING_KEY_ENV = "PANTHEON_REPLAY_CONTEXT_KEY"
 MAX_REPLAY_CONTEXT_BYTES = 8192
 _TIME_FILTERS = ("event_time_gte", "event_time_lte", "available_time_lte")
 
+# Only contract field names and fixed diagnostics may enter comparison evidence.
+PUBLIC_CONTEXT_DETAILS = frozenset({
+    *_CONTEXT_FIELDS, *(f"filters.{key}" for key in SearchFilters().to_dict()),
+    "invalid UTF-8", "missing or unexpected fields", "require_citations/filters", "unknown filter",
+    "duplicate query_log_id key in replay contexts", "duplicate JSON key in replay context entry",
+    "no signing key configured", "signature does not match the request",
+    "entry must be a mapping", "invalid recorded context or request",
+    f"exceeds {MAX_REPLAY_CONTEXT_BYTES} bytes",
+})
+
 
 def configured_signing_key(env: Mapping[str, str] | None = None) -> bytes | None:
     """Return the configured replay signing key bytes, or None when unset/blank."""

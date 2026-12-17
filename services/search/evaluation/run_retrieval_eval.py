@@ -356,7 +356,9 @@ def _bounded_owner_get_json(
             raw = response.read(budget.max_response_bytes + 1)
     except urllib.error.HTTPError as exc:
         budget.owner_reads_failed += 1
-        raise _OwnerReadError(owner, f"http_{exc.code}") from None
+        code = exc.code
+        reason = f"http_{code}" if type(code) is int and 100 <= code <= 599 else "owner_unreachable"
+        raise _OwnerReadError(owner, reason) from None
     except Exception as exc:  # noqa: BLE001
         budget.owner_reads_failed += 1
         if isinstance(exc, TimeoutError) or (
@@ -1800,12 +1802,17 @@ def assess_comparison(
         missing.append(item)
 
     refused: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
-    for refusal in refusals:
-        ids, details = refused.setdefault(
-            (str(refusal["reason"]), str(refusal.get("mode") or "")), (set(), set()))
-        ids.update(refusal["query_log_ids"])
-        if refusal.get("detail"):
-            details.add(str(refusal["detail"]))
+    if refusals:
+        from services.search.evaluation.replay_rankings import PUBLIC_REPLAY_DETAILS
+
+        for refusal in refusals:
+            ids, details = refused.setdefault(
+                (str(refusal["reason"]), str(refusal.get("mode") or "")), (set(), set()))
+            ids.update(refusal["query_log_ids"])
+            # Callers can supply refusals directly, including arbitrary error text.
+            detail = refusal.get("detail")
+            if isinstance(detail, str) and detail in PUBLIC_REPLAY_DETAILS:
+                details.add(detail)
     for (reason, mode), (ids, details) in sorted(refused.items()):
         _miss(reason, mode or None, [{"query_log_id": i} for i in ids],
               rows=len(ids), **({"detail": sorted(details)[:3]} if details else {}))

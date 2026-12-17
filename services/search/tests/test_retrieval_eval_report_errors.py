@@ -66,7 +66,7 @@ def cohort(monkeypatch):
     return rows
 
 
-def test_invalid_recorded_timestamp(monkeypatch, capsys, tmp_path, cohort):
+def test_invalid_recorded_timestamp(capsys, tmp_path, cohort):
     cohort[0]["recorded_at"] = MARKER
     report = _failed_report(capsys, tmp_path, "--persona", "owner")
     assert report["status"] == "comparison_incomplete" and not report["replay"]
@@ -112,3 +112,26 @@ def test_replay_and_score_failures(monkeypatch, capsys, tmp_path, cohort, stage,
             assert {r["mode"] for r in report["replay"]} == set(runner.COMPARISON_MODES) - {"dense"}
         else:
             assert not report["replay"]
+
+
+def test_comparison_drops_free_text_but_keeps_contract_detail():
+    refusal = {"reason": "mode_unavailable", "mode": "keyword_fallback", "query_log_ids": ["q0"]}
+    contract = "keyword_terms_require_postgres_retrieval"
+    comparison, _ = runner.assess_comparison([], {}, refusals=[
+        {**refusal, "detail": MARKER},
+        {**refusal, "detail": contract},
+    ])
+    assert MARKER not in json.dumps(comparison)
+    missing = next(m for m in comparison["missing"] if m["reason"] == "mode_unavailable")
+    assert missing["detail"] == [contract]
+    assert missing["mode"] == "keyword_fallback" and missing["query_log_ids"] == ["q0"]
+
+
+@pytest.mark.parametrize("field", ["context", "filters"])
+def test_unknown_context_fields_are_not_echoed(capsys, tmp_path, cohort, field):
+    entry = cohort[0]["replay_context"]
+    target = entry if field == "context" else entry["filters"]
+    target[MARKER] = True
+    report = _failed_report(capsys, tmp_path, "--persona", "owner")
+    assert report["status"] == "comparison_incomplete" and not report["replay"]
+    assert any(m["reason"] == "access_context_invalid" for m in report["comparison"]["missing"])
