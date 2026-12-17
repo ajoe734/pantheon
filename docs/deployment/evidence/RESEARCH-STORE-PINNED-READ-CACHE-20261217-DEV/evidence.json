@@ -1,0 +1,33 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "pr": 9035,
+  "base": "1ad62036539fc016f70905b218a8888fb80e9276",
+  "candidate_code_sha": "a4b2ab0b26aeb44a25db468bde2e8ed57bc807e1",
+  "research_tree": "4375d3cbc7f713c0779e8da5e0b5dbf28b00ec7e",
+  "reviewer": "Antigravity2",
+  "changes": {
+    "governed_market_dataset.py": "Both dataset_for and _resolve_symbol_sessions read .research_store_version.json under the selected root. Only a missing directory entry yields working:<hostname>. Dangling links, read errors, invalid JSON including non-standard constants and invalid IDs raise store_version_marker_invalid.",
+    "card_production_wiring.py": "Existing dataset and current dictionary expansions preserve store_version_id beside compiled_dataset_ref. Covered without a second marker read.",
+    "template_demand_search.py": "New and reused attempts carry the current dataset identity. That identity takes precedence over stale receipt metadata."
+  },
+  "tests": {
+    "reproduction": "Against 74961047a4e740127644ec71e0da04af930e1965 with the new tests, 8 failed to raise and 1 passed (exit 1). After the fix, 9 passed (exit 0). Selection: test_governed_market_dataset.py -k 'invalid_store_version_marker_stops_both_read_paths or symbol_session_dataset_carries'.",
+    "coverage": "Full and explicit single-session reads reject a dangling marker link, NaN, Infinity and -Infinity. Valid pinned and unpinned session reads select exactly one bar using environment and explicit roots.",
+    "environment": "Python 3.12.3, isolated branch-ci.yml research-suite dependencies, pip check exit 0. Separate temporary directories for the two runs.",
+    "targeted": "python -m pytest -q -n 3 --dist=loadfile services/research/tests/test_governed_market_dataset.py services/research/alpha_replication/test_card_production_wiring.py services/research/tests/test_template_demand_search.py",
+    "targeted_result": "187 passed, 567 warnings in 696.99s (exit 0)",
+    "full_suite": "python -m pytest -q -n 4 --dist=loadfile services/research",
+    "full_suite_result": "1772 passed, 117 skipped, 6238 warnings, 10 subtests passed in 1448.38s (exit 0)"
+  },
+  "offline_comparison": {
+    "reference": "582a677dd31f7605f5d07a36059440d186381770",
+    "datasets": "Compared build_store fixtures under v-a, v-b and no marker. The reference omitted store_version_id. Removing only that field from each candidate produced identical full (60 records) and single-session (1 record) results across roots and versions.",
+    "dataset_id": "gmd-2026-11-24-eb61b8714c490cc832cf51460bd0cffb441157f2",
+    "search": "Using setup_search with each version, all 10 criterion verdicts matched the reference. Admission and replication both remained insufficient_history.",
+    "reuse_key": "adf9c009a95654fabd15fdb70b4d3e886842894efd2dec27d3f7a20dcbf9e4cf"
+  },
+  "residual_findings": [
+    "Parent must confirm the publisher writes a nonempty store_version_id string and verify the materializer exposes the marker under the actual read root through the card and template flows. Hosted and GCS verification remain with the parent."
+  ]
+}
