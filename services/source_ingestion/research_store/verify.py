@@ -1,4 +1,4 @@
-"""Read-only object and daily-bar checks for a pinned research store version."""
+"""Read-only checks and create-only verification records for pinned versions."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,10 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .backends import Backend, ContentMismatch
-from .manifest import ManifestError, object_name, parse_dataset_list, parse_version_manifest, version_name
+from .manifest import (
+    ManifestError, canonical_json, object_name, parse_dataset_list, parse_version_manifest,
+    sha256_hex, version_name,
+)
 
 
 @dataclass(frozen=True)
@@ -29,19 +32,30 @@ def _read_manifest(backend: Backend, name: str, expected_sha256: str | None) -> 
         return path.read_bytes()
 
 
-def has_verification_record(backend: Backend, family: str, version_id: str) -> bool:
-    """The SD binds the record by name. Check any repeated DatasetVersion identity.
+def _record_name(family: str, version_id: str) -> str:
+    return f"verified/{family}/{version_id}.json"
 
-    Leave the layout of counts and verifier metadata to the record writer.
-    Backend errors other than a missing record must reach the caller.
+
+def _valid_verifier(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def has_verification_record(backend: Backend, family: str, version_id: str) -> bool:
+    """Allow older records with only the verifier and distinct object count.
+
+    The name binds the version. Any repeated identity must agree with it.
     """
-    name = f"verified/{family}/{version_id}.json"
+    name = _record_name(family, version_id)
     try:
         record = json.loads(_read_manifest(backend, name, None))
     except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         return False
+    if not isinstance(record, dict) or not _valid_verifier(record.get("verifier")):
+        return False
+    counts = record.get("counts")
     return (
-        isinstance(record, dict) and bool(record)
+        isinstance(counts, dict) and "objects_checked" in counts
+        and all(type(n) is int and n >= 0 for n in counts.values())
         and record.get("family", family) == family
         and record.get("dataset_version_id", version_id) == version_id
         and backend.exists(version_name(family, version_id))
@@ -124,3 +138,31 @@ def check_version(
             if actual != expected[day] or actual != manifest.get("content_digest"):
                 raise ManifestError(f"daily_bars digest mismatch for {day}")
     return checked
+
+
+def verify(
+    backend: Backend, family: str, version_id: str, cache_root: str | Path,
+    *, verifier: str, cap_bytes: int | None = None,
+) -> bool:
+    """Recheck the version on every call. Return True for creation, False for an identical retry.
+
+    A different verifier or different totals at the same name raise BackendConflict.
+    """
+    if not _valid_verifier(verifier):
+        raise ValueError("verifier must be a nonempty identity")
+    checked = check_version(backend, family, version_id, cache_root, cap_bytes)
+    data = canonical_json({
+        "dataset_version_id": version_id,
+        "family": family,
+        "verifier": verifier,
+        "counts": {
+            "datasets": checked.datasets,
+            "files": checked.files,
+            "bytes": checked.bytes,
+            "objects_checked": checked.objects_checked,
+        },
+    }) + b"\n"
+    with TemporaryDirectory(prefix="research-store-verify-") as tmp:
+        path = Path(tmp) / "record.json"
+        path.write_bytes(data)
+        return backend.put_if_absent(_record_name(family, version_id), path, sha256_hex(data))
