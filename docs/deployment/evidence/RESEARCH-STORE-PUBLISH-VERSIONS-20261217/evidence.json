@@ -4,7 +4,7 @@
  "reviewer": "Antigravity2",
  "base": {
   "branch": "dev",
-  "sha": "1ad62036539fc016f70905b218a8888fb80e9276"
+  "sha": "818214cbc7e9865affeed21fee0e3952a51450c4"
  },
  "source_document": {
   "path": ".orchestrator/assistant-dev-packets/sources/research-store-publish-versions-20261217/EXECUTION_TASKS.md",
@@ -47,7 +47,7 @@
  ],
  "implementation": {
   "package": "services/source_ingestion/research_store",
-  "backends": "Backend interface: put_if_absent, get, exists, list; no delete or overwrite. LocalDirBackend: O_EXCL temp file mode 0444, then os.link to the final name (never half visible, never replaced). GcsBackend: ADC only (storage.Client() without arguments), if_generation_match=0, pantheon_sha256 metadata, a precondition failure succeeds only on equal metadata, downloads verified against sha256.",
+  "backends": "Backend interface: put_if_absent, get, exists, list; no delete or overwrite. LocalDirBackend: O_EXCL temporary file, explicit chmod 0444 after verification, then os.link to the final name (never half visible, never replaced). GcsBackend: ADC only (storage.Client() without arguments), if_generation_match=0, pantheon_sha256 metadata, a precondition failure succeeds only on equal metadata, downloads verified against sha256.",
   "manifest": "gzip dataset lists (mtime 0, canonical JSON lines sorted by path) stored as content-addressed objects; version manifest in canonical JSON with checksum; id dv-<UTC stamp>-tw-market-<12 hex>; parse validates checksum and id.",
   "publisher": "scope declared once (TW_MARKET_SCOPE); a dataset with a _manifest directory follows the per-date protocol and lists only committed dates (a manifest and the parts it names), also before its first date is committed; each date is read as one set (manifest, parts, manifest re-read); content upload failing with a vanished or changed file re-reads the whole dataset (5 tries), so a version never mixes generations of a date; existing objects are trusted only when held_sha256 equals the expected sha256 (otherwise BackendConflict and no version); GCS uploads a private snapshot copied while hashing, not the mutable path; a version is stamped strictly after its parent (same second or earlier clock: parent + 1 s) so the greatest name is the latest; unchanged store writes nothing; optional sqlite hash cache; --dry-run hashes nothing.",
   "implementation_notes": [
@@ -64,7 +64,7 @@
   "requirements": "google-cloud-storage added to services/source_ingestion/requirements.txt (constraints-core.txt pins 3.14.1)",
   "command": "uv pip compile -c dependencies/constraints-core.txt -o dependencies/locks/services-source_ingestion.txt services/source_ingestion/requirements.txt",
   "result": "15 packages added, none changed or removed (google-cloud-storage==3.14.1, google-api-core 2.46.2, google-auth 2.63.7, google-cloud-core 2.9.2, google-crc32c 1.9.1, google-resumable-media 2.11.1, googleapis-common-protos 1.76.0, protobuf 7.37.0, requests 2.34.2, urllib3 2.8.1, charset-normalizer 3.5.3, opentelemetry-api 1.46.2, proto-plus 1.29.0, pyasn1 0.6.5, pyasn1-modules 0.4.2)",
-  "check": "python3 scripts/check_service_lock_shared_deps.py exit 0",
+  "check": "python3 scripts/check_service_lock_shared_deps.py exit 0 on b58695e112 with a 300s bound. Initial 30s timeout (exit 124) excluded.",
   "recheck": "Recompiled a copy of the lock with uv pip compile using the same requirements and constraints. All lines after the two command header lines matched."
  },
  "measurement": {
@@ -76,8 +76,8 @@
    "files": 6056,
    "lists_uploaded": 11,
    "objects_uploaded": 6056,
-   "peak_rss_mib": 38.6,
-   "seconds": 69.094,
+   "peak_rss_mib": 46.4,
+   "seconds": 48.866,
    "status": "published"
   },
   "incremental_one_day_no_cache": {
@@ -85,8 +85,8 @@
    "files": 6068,
    "lists_uploaded": 4,
    "objects_uploaded": 12,
-   "peak_rss_mib": 37.9,
-   "seconds": 9.649,
+   "peak_rss_mib": 47.2,
+   "seconds": 5.816,
    "status": "published"
   },
   "incremental_one_day_with_hash_cache": {
@@ -94,34 +94,34 @@
    "files": 6080,
    "lists_uploaded": 4,
    "objects_uploaded": 12,
-   "peak_rss_mib": 38.3,
-   "seconds": 3.282,
+   "peak_rss_mib": 47.4,
+   "seconds": 2.009,
    "status": "published"
   },
   "extrapolated_to_59747_files": {
    "factor": 9.866,
-   "full_peak_rss_mib": 56.4,
-   "full_seconds": 681.7,
-   "incremental_peak_rss_mib": 56.1,
-   "incremental_seconds": 95.2,
-   "incremental_seconds_with_hash_cache": 32.4,
+   "full_peak_rss_mib": 62.4,
+   "full_seconds": 482.1,
+   "incremental_peak_rss_mib": 63.4,
+   "incremental_seconds": 57.4,
+   "incremental_seconds_with_hash_cache": 19.8,
    "largest_dataset_list_rss_mib": {
-    "growth": 17.8,
-    "hosted": 53.2,
+    "growth": 16.0,
+    "hosted": 60.5,
     "hosted_files": 12566,
-    "scaled": 35.4,
+    "scaled": 44.5,
     "scaled_files": 1257
    },
    "method": "Time scales linearly by file count. For peak RSS, add the measured growth from a single list of 1,257 files to one of 12,566. Use the larger of the two incremental peaks."
   },
   "limit_peak_rss_mib": 256,
   "hash_cache": {
-   "bytes": 1458176,
+   "bytes": 1454080,
    "entries": 6025,
-   "bytes_per_entry": 242.0
+   "bytes_per_entry": 241.3
   },
-  "reading": "Both incremental runs added one day with distinct content. The cached run used a second backend primed with the preceding days. The row count is measured by SELECT COUNT(*) after the cached run. Manifest files bypass the cache.",
-  "head_sha_tested": "e727469b6e3e50c75a6a9b8f95ecffad54f64ee4"
+  "reading": "Both incremental runs added one day with distinct content. The cached run used a second backend primed with the preceding days. The row count is measured by SELECT COUNT(*) after the cached run. Manifest files bypass the cache. The storage budget retains the earlier 1,458,176 bytes for 6,025 entries measured on e727469b6e, rounded to 242 bytes per entry.",
+  "head_sha_tested": "b58695e112f05681eb80970385b130cb2c4c9534"
  },
  "budget": {
   "storage_manifest": "docs/operations/storage-manifest.json: entries sqlite_connect services/source_ingestion/research_store/publish.py and table research_store_hash_cache (bounded, CACHE_ENTRY_CAP = 200000 rows); runtime_budgets planned_gcs_bucket and local_hash_cache",
@@ -144,9 +144,9 @@
  },
  "verification": {
   "new_tests": {
-   "head_sha_tested": "e727469b6e3e50c75a6a9b8f95ecffad54f64ee4",
-   "command": "python -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py",
-   "result": "41 passed (21 backends and 20 publisher) with google-cloud-storage 3.14.1 and its locked dependencies installed in an isolated target. GCS client calls were faked."
+   "head_sha_tested": "3c182283df41e87d225faee4a190212cee945e82",
+   "command": "python3 -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py",
+   "result": "46 passed (23 backend and 23 publisher) under each of umask 0077 and 0022. Isolated google-cloud-storage 3.14.1 with constraints from dependencies/locks/services-source_ingestion.txt. Fake GCS client only."
   },
   "branch_ci_commands": [
    "python3 -m pip install -r services/source_ingestion/requirements.txt",
@@ -156,29 +156,35 @@
    "python3 scripts/check_market_data_budget.py --output <temporary file>",
    "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300"
   ],
-  "storage_manifest": "11 tests OK. Storage manifest scan exit 0, 397 entries, 0 failures. Rechecked with updated cache budget before commit 418fe64113.",
+  "storage_manifest": "11 tests OK. Storage manifest scan exit 0, 397 entries, 0 failures on b58695e112f05681eb80970385b130cb2c4c9534.",
   "services_touched": [
    "source_ingestion"
   ],
   "source_ingestion_suite": {
-   "head_sha_tested": "418fe64113fd5879beb1ed7c5026e54e61340394",
-   "collected": 4475,
+   "head_sha_tested": "b58695e112f05681eb80970385b130cb2c4c9534",
+   "collected": 4480,
    "files": 171,
-   "ran": 4475,
-   "unique": 4475,
-   "passed": 4465,
+   "ran": 4480,
+   "unique": 4480,
+   "passed": 4470,
    "failed_or_error": 0,
    "skipped": 10,
    "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300",
    "exit_code": 0,
-   "shard_elapsed_seconds": 1425,
-   "slowest_test_seconds": 255.137,
+   "shard_elapsed_seconds": 1244,
+   "slowest_test_seconds": 221.005,
    "environment": "Python 3.12 in a checkout-specific environment. Service requirements installed as in branch CI (google-cloud-storage 3.17.3). SOURCE_INGEST_TEST_POSTGRES_DSN pointed to a fresh disposable postgres:16-alpine container on loopback. No external data access.",
-   "audit": "Four JUnit files, 755 + 1007 + 1218 + 1495 cases. All (classname, name) pairs distinct. Both research store modules included (21 + 20 passed).",
+   "audit": "Four JUnit files, 757 + 1007 + 1221 + 1495 cases. All (classname, name) pairs distinct. Both research store modules included (23 + 23 passed).",
    "skips": "Opt-in sequential close, embed-state DSN, retention shape, object tenant case, compaction benchmark, TW live smoke, three admission/change benchmarks and native RSS pack.",
-   "retry": "First local run on e727469b6e reached the 1500s wrapper timeout (exit 124), excluded from results. Repeated the entire command with a 3000s outer bound and the same 300s per-test limit after the storage budget update. Service and test trees unchanged. Only the evidence file follows the tested commit."
+   "source_ingestion_tree": "f8bfcc7a069f2f84eed8f1d09d84590507580907"
   },
-  "market_data_budget": "21 passed and 2 subtests passed on e727469b6e after repeating an initial 100s timeout (exit 124). Budget check exit 0, 35 passed, 3 timing measurements, 8 waivers, 0 failed."
+  "market_data_budget": "21 passed and 2 subtests passed on b58695e112f05681eb80970385b130cb2c4c9534. Budget check exit 0, 35 passed, 3 timing measurements, 8 waivers, 0 failed.",
+  "post_dev_sync": {
+   "head_sha_tested": "3c182283df41e87d225faee4a190212cee945e82",
+   "scope": "Merged dev PR #9035 after the full run. The source_ingestion tree stayed identical. Repeated the two research store modules above and tested the updated reader and ingestion callers.",
+   "command": "python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_distillation_controller.py",
+   "result": "148 passed, 3 deprecation warnings in 143.73s (exit 0)"
+  }
  },
  "scope_checks": {
   "no_cloud": "no bucket, IAM, Google network call, hosted read or write; GcsBackend is tested only with a fake client",
@@ -217,6 +223,16 @@
    "Truncated DailyBarsStore part blocks publication. A mismatched part followed by a new manifest retries from that manifest. Missing part size fails closed. Keyed fixture and synthetic daily parts use their actual lengths.",
    "Nested output paths fail before creating a directory or opening SQLite. CLI, dry-run and API use the same rule. Rebuilding an external cache leaves the version unchanged.",
    "The full branch CI run is recorded under verification.source_ingestion_suite with the tested commit and counts."
+  ]
+ },
+ "review_fixes_round_3": {
+  "reviewed_head": "d18702f2377668caccba346fac098e6b2c9cb117",
+  "source_commit": "b58695e112f05681eb80970385b130cb2c4c9534",
+  "reproduction": "Under umask 0077 before the fix, the two research store modules with the new tests produced 6 failures and 40 passes (exit 1).",
+  "coverage": [
+   "Both local put and get set mode 0444 before linking, independent of umask. The test restores the original umask in finally.",
+   "Local get checks every non-None digest before creating the temporary file. An empty string raises BackendError and leaves no destination or partial file. None still permits a version manifest download.",
+   "Dataset list parsing requires strictly increasing paths, string SHA-256 values and nonnegative integer sizes. Regression cases cover duplicate paths and both JSON boolean values."
   ]
  }
 }
