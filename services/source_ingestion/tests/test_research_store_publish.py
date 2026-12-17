@@ -42,7 +42,8 @@ def build_store(root: Path) -> DailyBarsStore:
         write(base / f"date={day}" / "part-g1.jsonl.gz", gzip.compress(f"flow {day}".encode(), mtime=0))
         write(base / "_manifest" / f"date={day}.json", json.dumps(
             {"generation": 1, "content_digest": f"k-{day}", "files": [
-                {"path": f"date={day}/part-g1.jsonl.gz", "bytes": 1}]}))
+                {"path": f"date={day}/part-g1.jsonl.gz",
+                 "bytes": len(gzip.compress(f"flow {day}".encode(), mtime=0))}]}))
     # run-file datasets (plain), one of them a duplicate
     write(root / "normalized/tw_price_daily/date=2026-11-13/run-1.jsonl", "price rows\n")
     write(root / "normalized/tw_institutional_flow/date=2026-11-13/run-1.jsonl", "flow rows\n")
@@ -391,7 +392,7 @@ def build(root: Path, scale: float, seed: int = 7) -> dict[str, int]:
         for n in range(per_day):
             rel = f"market=TW/date={day}/part-g1-{n}.parquet"
             put(f"daily_bars/{rel}", int(mb * 1e6 * scale / (days * per_day)))
-            parts.append({"path": rel, "bytes": 1})
+            parts.append({"path": rel, "bytes": (root / "daily_bars" / rel).stat().st_size})
         doc = json.dumps({"generation": 1, "content_digest": f"{d:064x}", "files": parts}).encode()
         path = root / "daily_bars" / "_manifest" / f"date={day}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -415,7 +416,7 @@ def add_day(root: Path, scale: float, day: str = "2026-12-31") -> None:
         path = root / "daily_bars" / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(rng.randbytes(int(DAILY_BARS[1] * 1e6 / DAILY_BARS[2] / max(1, round(DAILY_BARS[0] / DAILY_BARS[2])))))
-        parts.append({"path": rel, "bytes": 1})
+        parts.append({"path": rel, "bytes": path.stat().st_size})
     manifest = root / "daily_bars" / "_manifest" / f"date={day}.json"
     manifest.write_text(json.dumps({"generation": 1, "content_digest": "f" * 64, "files": parts}))
     for dataset in ("normalized/tw_price_daily", "normalized/tw_trading_suspension", "normalized/tw_institutional_flow"):
@@ -512,3 +513,25 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_a_part_shorter_than_its_manifest_declares_blocks_the_version(env):
+    root, store, backend, tmp_path = env
+    part = next((root / "daily_bars").rglob("part-g1-0.parquet"))
+    part.write_bytes(b"x")
+    with pytest.raises(pub.PublishError, match="declares"):
+        pub.publish(root, backend, "tw-market", "scheduled", now=T0)
+    assert backend.list("") == []
+
+
+def test_outputs_inside_the_store_are_refused_before_any_write(env, capsys):
+    root, store, backend, tmp_path = env
+    for kwargs, out in (({"hash_cache": root / "hash.sqlite"}, None), ({}, LocalDirBackend(root / "published"))):
+        with pytest.raises(pub.PublishError, match="inside the store root"):
+            pub.publish(root, out or backend, "tw-market", "scheduled", now=T0, **kwargs)
+    assert not (root / "published").exists() or not any((root / "published").rglob("*.json"))
+    assert backend.list("") == []
+    assert pub.main(["--store", str(root), "--backend", f"local:{root / 'published'}", "--reason", "scheduled",
+                     "--dry-run"]) == 1
+    assert pub.main(["--store", str(root), "--backend", f"local:{tmp_path / 'b2'}", "--reason", "scheduled",
+                     "--hash-cache", str(root / "h.sqlite"), "--dry-run"]) == 1
