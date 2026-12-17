@@ -117,7 +117,15 @@ def _shape(query: str) -> str:
     return re.sub(r"\d+", "#", re.sub(r"[A-Za-z]+", "a", query.strip().lower()))
 
 
-class _CohortRefusal(ValueError):
+class _EvaluationRefusal(ValueError):
+    """Only evaluator-authored diagnostics, never messages from dependencies."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.public_message = message
+
+
+class _CohortRefusal(_EvaluationRefusal):
     """Keep the formal diagnostic and a stable, aggregate-only inventory reason."""
 
     def __init__(self, reason: str, message: str):
@@ -355,7 +363,7 @@ def _bounded_owner_get_json(
             isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError)
         ):
             raise _OwnerReadError(owner, f"owner_timeout:{budget.timeout_seconds:g}s") from None
-        raise _OwnerReadError(owner, f"owner_unreachable:{type(exc).__name__}") from None
+        raise _OwnerReadError(owner, "owner_unreachable") from None
 
     if len(raw) > budget.max_response_bytes:
         budget.owner_reads_failed += 1
@@ -471,7 +479,7 @@ class OwnerReceiptReader:
         try:
             raw_bytes = path.read_bytes()
             if len(raw_bytes) > self.budget.max_response_bytes:
-                raise ValueError("owner_response_budget_exceeded")
+                raise _OwnerReadError("ooda_packets", "owner_response_budget_exceeded")
             self.budget.owner_bytes_read += len(raw_bytes)
             text = raw_bytes.decode("utf-8").strip()
             packets: dict[str, dict[str, Any]] = {}
@@ -510,7 +518,7 @@ class OwnerReceiptReader:
             return packets, None
         except Exception as exc:  # noqa: BLE001
             self.budget.owner_reads_failed += 1
-            reason = str(exc) if str(exc) == "owner_response_budget_exceeded" else f"store_read_error:{type(exc).__name__}"
+            reason = exc.reason if isinstance(exc, _OwnerReadError) else "store_read_error"
             self._note_unavailable("ooda_packets", reason)
             self._cache[key] = (False, reason)
             return None, reason
@@ -641,7 +649,7 @@ class OwnerReceiptReader:
         try:
             raw_bytes = path.read_bytes()
             if len(raw_bytes) > self.budget.max_response_bytes:
-                raise ValueError("owner_response_budget_exceeded")
+                raise _OwnerReadError("memory_persona_store", "owner_response_budget_exceeded")
             self.budget.owner_bytes_read += len(raw_bytes)
             parsed = json.loads(raw_bytes.decode("utf-8") or "[]")
             if isinstance(parsed, Mapping) and isinstance(parsed.get("entries"), list):
@@ -649,7 +657,7 @@ class OwnerReceiptReader:
             elif isinstance(parsed, list):
                 rows = [e for e in parsed if isinstance(e, Mapping)]
             else:
-                raise ValueError("owner_invalid_payload")
+                raise _OwnerReadError("memory_persona_store", "owner_invalid_payload")
             self.budget.owner_reads_succeeded += 1
             if len(rows) > MAX_LOCAL_STORE_RECORDS:
                 self.budget.owner_reads_truncated = True
@@ -658,7 +666,7 @@ class OwnerReceiptReader:
             return rows[:MAX_LOCAL_STORE_RECORDS], None
         except Exception as exc:  # noqa: BLE001
             self.budget.owner_reads_failed += 1
-            reason = str(exc) if str(exc) in {"owner_response_budget_exceeded", "owner_invalid_payload"} else f"store_read_error:{type(exc).__name__}"
+            reason = exc.reason if isinstance(exc, _OwnerReadError) else "store_read_error"
             self._note_unavailable("memory_persona_store", reason)
             self._cache[key] = (False, reason)
             return None, reason
@@ -1968,6 +1976,8 @@ def replay_batch(
                 {str(r.get("query_log_id") or "") for group in batch.values() for r in group}
             )
             return [], [{"reason": exc.reason, "detail": exc.detail, "query_log_ids": refused_ids}]
+        except (OSError, ValueError):
+            raise _EvaluationRefusal("access_context_unavailable") from None
     key = replay_context.configured_signing_key()
     # Every recorded context is traced to its request before any document is opened.
     prepared, refusals = replay_rankings.prepare(batch, contexts, key)
@@ -1977,7 +1987,7 @@ def replay_batch(
 
     if os.getenv("SEARCH_EVIDENCE_BACKEND", "jsonl").strip().lower() != "postgres":
         if evidence_store is None or not evidence_store.is_file():
-            raise ValueError("--evidence-store must name the existing evidence JSONL used by the index")
+            raise _EvaluationRefusal("--evidence-store must name the existing evidence JSONL used by the index")
     ranked, refusals = replay_rankings._replay_prepared(
         batch, prepared, backend=replay_rankings.ReplayReadOnlyBackend(dsn),
         repository=build_search_evidence_repository(evidence_store or Path("unused")),
@@ -2012,20 +2022,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         try:
             args.report.write_text(raw, encoding="utf-8")
-        except OSError:
-            if not args.inventory_only:
-                raise
-            print(json.dumps({"status": "unavailable", "reasons": ["report_write_failed"]}))
-            return 2
+        except (OSError, ValueError):
+            if args.inventory_only:
+                report = {"status": "unavailable", "reasons": ["report_write_failed"]}
+            else:
+                report = {"task_id": report["task_id"], "accepted": False,
+                          "status": "unavailable", "reason": "report_write_failed"}
+            raw = json.dumps(report) + "\n"
+            code = 2
     print(raw, end="")
     return code
 
 
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     report: dict[str, Any] = {"task_id": "RETRIEVAL-BACKEND-ACTIVATION-R2-20261113", "accepted": False}
+    failure_reason = "cohort_read_unavailable"
     try:
         if not args.dsn:
-            raise ValueError("No retrieval database DSN configured")
+            raise _EvaluationRefusal("No retrieval database DSN configured")
         max_queries = _clamp_bound(args.max_queries, default=DEFAULT_MAX_QUERIES, ceiling=MAX_QUERIES_CEILING)
         max_owner_reads = _clamp_bound(
             args.max_owner_reads, default=DEFAULT_MAX_OWNER_READS, ceiling=MAX_OWNER_READS_CEILING
@@ -2036,6 +2050,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         )
         budget.queries_scanned = cohort_meta["queries_scanned"]
         budget.queries_truncated = cohort_meta["queries_truncated"]
+        failure_reason = "label_recovery_unavailable"
         owner_config = OwnerEvidenceConfig.from_env(
             ooda_packet_store=args.ooda_packet_store,
             persona_memory_store=args.persona_memory_store,
@@ -2055,10 +2070,12 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
         if args.inventory_only:
             return _cohort_inventory(rows, labels, budget, recovery)
+        failure_reason = "cohort_validation_unavailable"
         # Listed even when the replay or the scoring is refused.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
         report["replay"] = []
         validate_qualified_cohort(rows, labels)
+        failure_reason = "replay_unavailable"
         ranked, refusals = replay_batch(
             rows, labels, dsn=args.dsn, contexts_path=args.replay_contexts,
             evidence_store=args.evidence_store)
@@ -2070,6 +2087,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ]
         report["comparison"] = assess_comparison(
             rows, labels, ranked, refusals=refusals, cohort_truncated=truncated)[0]
+        failure_reason = "scoring_unavailable"
         report.update(score(rows, labels, ranked, refusals=refusals, cohort_truncated=truncated))
         if report["comparison"]["status"] == "complete":
             report["status"] = "comparison_complete_pending_independent_review"
@@ -2082,10 +2100,11 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         if args.inventory_only:
             # Database/owner exceptions may contain DSNs, paths or request data.
             return {"status": "unavailable", "reasons": ["inventory_unavailable"]}, 2
-        report.update(status="unavailable", reason=str(exc))
+        reason = exc.public_message if isinstance(exc, _EvaluationRefusal) else failure_reason
+        report.update(status="unavailable", reason=reason)
         if "comparison" in report:  # coverage alone is not a comparison without scores
             report["comparison"]["status"] = "incomplete"
-            report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": str(exc)})
+            report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": reason})
         code = 2
     return report, code
 
