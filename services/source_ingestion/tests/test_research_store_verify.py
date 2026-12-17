@@ -105,15 +105,42 @@ def test_valid_manifest_at_wrong_location(published, wrong_family):
     reader.held_sha256.assert_not_called()
 
 
+def _store_with_new_checksum(root, manifest):
+    manifest["checksum"] = mf.manifest_checksum(manifest)
+    version = mf.derive_version_id(manifest["created_at"], DEFAULT_FAMILY, manifest["checksum"])
+    manifest["dataset_version_id"] = version
+    (root / mf.version_name(DEFAULT_FAMILY, version)).write_bytes(mf.serialize_version_manifest(manifest)[0])
+    return version
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("file_count", 3), ("bytes", 9), ("file_count", 2.0), ("bytes", None),
 ])
 def test_mismatched_dataset_totals_even_with_valid_checksum(published, field, value):
     reader, root, manifest = published
     manifest["datasets"]["features/close"][field] = value
-    manifest["checksum"] = mf.manifest_checksum(manifest)
-    version = mf.derive_version_id(manifest["created_at"], DEFAULT_FAMILY, manifest["checksum"])
-    manifest["dataset_version_id"] = version
-    (root / mf.version_name(DEFAULT_FAMILY, version)).write_bytes(mf.serialize_version_manifest(manifest)[0])
+    version = _store_with_new_checksum(root, manifest)
     with pytest.raises(mf.ManifestError, match=field):
+        check_version_objects(reader, DEFAULT_FAMILY, version)
+
+
+@pytest.mark.parametrize("invalid_gzip", [False, True])
+def test_invalid_list_even_when_both_hashes_match(published, invalid_gzip):
+    reader, root, manifest = published
+    summary = manifest["datasets"]["features/close"]
+    if invalid_gzip:
+        data = b"invalid gzip"
+        error = "not readable"
+    else:
+        entries = mf.parse_dataset_list((root / mf.object_name(summary["list_sha256"])).read_bytes())
+        entries[0]["size"] += 1  # same payload as daily_bars/b
+        summary["bytes"] += 1
+        data, _ = mf.build_dataset_list(entries)
+        error = "conflicting sizes"
+    summary["list_sha256"] = mf.sha256_hex(data)
+    path = root / mf.object_name(summary["list_sha256"])
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(data)
+    version = _store_with_new_checksum(root, manifest)
+    with pytest.raises(mf.ManifestError, match=error):
         check_version_objects(reader, DEFAULT_FAMILY, version)
