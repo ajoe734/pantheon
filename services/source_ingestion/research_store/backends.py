@@ -71,6 +71,12 @@ class Backend(ABC):
     def exists(self, name: str) -> bool: ...
 
     @abstractmethod
+    def held_sha256(self, name: str) -> str | None:
+        """The sha256 of the content held under ``name`` (verified for the local backend, the object's
+        ``pantheon_sha256`` metadata for GCS), or None when the name is absent. Lets a caller refuse a name that
+        holds other content before relying on it."""
+
+    @abstractmethod
     def list(self, prefix: str) -> list[str]:
         """Sorted names that start with ``prefix``."""
 
@@ -133,6 +139,10 @@ class LocalDirBackend(Backend):
     def exists(self, name: str) -> bool:
         return self._path(name).is_file()
 
+    def held_sha256(self, name: str) -> str | None:
+        path = self._path(name)
+        return file_sha256(path) if path.is_file() else None
+
     def list(self, prefix: str) -> list[str]:
         found: list[str] = []
         for base, dirs, files in os.walk(self.root):
@@ -165,20 +175,22 @@ class GcsBackend(Backend):
 
         check_name(name)
         check_sha256(sha256)
-        actual = file_sha256(file)  # a name is derived from content: never upload bytes other than the declared ones
-        if actual != sha256:
-            raise ContentMismatch(f"{file} hashes to {actual}, expected {sha256}")
-        blob = self._bucket.blob(name)
-        blob.metadata = {SHA256_METADATA_KEY: sha256}
-        try:
-            blob.upload_from_filename(str(file), if_generation_match=0, checksum="crc32c")
-            return True
-        except PreconditionFailed:
-            existing = self._bucket.get_blob(name)
-            held = (getattr(existing, "metadata", None) or {}).get(SHA256_METADATA_KEY) if existing else None
-            if held != sha256:
-                raise BackendConflict(f"{name} exists with {SHA256_METADATA_KEY}={held!r}, not {sha256}") from None
-            return False
+        # A name is derived from content: upload only bytes that hash to the declared sha256. The source path is
+        # mutable, so copy it once into a private snapshot while hashing, then upload that snapshot.
+        with tempfile.TemporaryDirectory(prefix="research-store-put-") as snap_dir:
+            snapshot = Path(snap_dir) / "snapshot"
+            fd = os.open(snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            _copy_verified(file, fd, sha256)
+            blob = self._bucket.blob(name)
+            blob.metadata = {SHA256_METADATA_KEY: sha256}
+            try:
+                blob.upload_from_filename(str(snapshot), if_generation_match=0, checksum="crc32c")
+                return True
+            except PreconditionFailed:
+                held = self.held_sha256(name)
+                if held != sha256:
+                    raise BackendConflict(f"{name} exists with {SHA256_METADATA_KEY}={held!r}, not {sha256}") from None
+                return False
 
     def get(self, name: str, dest: str | Path, expected_sha256: str | None) -> None:
         check_name(name)
@@ -207,6 +219,12 @@ class GcsBackend(Backend):
 
     def exists(self, name: str) -> bool:
         return bool(self._bucket.blob(check_name(name)).exists())
+
+    def held_sha256(self, name: str) -> str | None:
+        existing = self._bucket.get_blob(check_name(name))
+        if existing is None:
+            return None
+        return (getattr(existing, "metadata", None) or {}).get(SHA256_METADATA_KEY) or ""
 
     def list(self, prefix: str) -> list[str]:
         return sorted(blob.name for blob in self._client.list_blobs(self.bucket_name, prefix=prefix))

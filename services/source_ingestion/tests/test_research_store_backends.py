@@ -150,6 +150,28 @@ class TestGcs:
         assert metadata == {"pantheon_sha256": sha(b"alpha")}
         assert bucket.objects[name][0] == b"alpha"
 
+    def test_uploads_the_verified_snapshot_not_the_mutable_path(self, tmp_path, gcs, monkeypatch):
+        backend, bucket, _ = gcs
+        src = make(tmp_path, "run.jsonl", b"before")
+        real = bucket.blob("x").__class__.upload_from_filename
+
+        def swap_then_upload(self, filename, **kwargs):
+            src.write_bytes(b"after!")  # the working file changes while the upload starts
+            return real(self, filename, **kwargs)
+
+        monkeypatch.setattr(bucket.blob("x").__class__, "upload_from_filename", swap_then_upload)
+        backend.put_if_absent("objects/x", src, sha(b"before"))
+        assert bucket.objects["objects/x"][0] == b"before"
+        assert bucket.objects["objects/x"][1] == {be.SHA256_METADATA_KEY: sha(b"before")}
+
+    def test_held_sha256(self, tmp_path, gcs):
+        backend, bucket, _ = gcs
+        assert backend.held_sha256("objects/x") is None
+        backend.put_if_absent("objects/x", make(tmp_path, "a", b"alpha"), sha(b"alpha"))
+        assert backend.held_sha256("objects/x") == sha(b"alpha")
+        bucket.objects["objects/y"] = (b"z", {})
+        assert backend.held_sha256("objects/y") == ""  # no metadata: never equal to a sha256
+
     def test_precondition_failure_is_success_only_for_the_same_sha(self, tmp_path, gcs):
         backend, bucket, _ = gcs
         backend.put_if_absent("n/one", make(tmp_path, "a", b"alpha"), sha(b"alpha"))

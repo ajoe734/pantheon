@@ -192,6 +192,83 @@ def test_a_day_rewritten_during_the_publish_is_never_a_mix(env):
         assert mf.sha256_hex((backend.root / mf.object_name(entry["sha256"])).read_bytes()) == entry["sha256"]
 
 
+def test_a_rewrite_of_an_earlier_day_while_a_later_day_is_read_gives_a_whole_generation(env):
+    root, store, backend, _ = env
+    first_day, last_day = DAYS[0], DAYS[-1]
+    fired = []
+
+    def rewrite_first_day(rel):
+        if rel.startswith(f"daily_bars/market=TW/date={last_day}/") and not fired:
+            fired.append(rel)  # the first day was read already; its parts are replaced and deleted now
+            assert store.write_day(first_day, make_rows(30, first_day, run="run-2", bump=5.0),
+                                   ingest_run_id="run-2", connector_id="c")
+
+    old_manifest = store.read_manifest(first_day)
+    result = pub.publish(root, backend, "tw-market", "initial_import", now=T0, hasher_hook=rewrite_first_day)
+    assert fired and result.status == "published"
+    new_manifest = store.read_manifest(first_day)
+    assert new_manifest["generation"] == old_manifest["generation"] + 1
+    version = pub.latest_version(backend, "tw-market")
+    listed = files_of(backend, version, "daily_bars")
+    day_paths = {p for p in listed if f"date={first_day}" in p}
+    assert day_paths == {f"daily_bars/_manifest/date={first_day}.json"} | {
+        f"daily_bars/{f['path']}" for f in new_manifest["files"]}
+    assert version["dataset_digests"]["daily_bars"][first_day] == new_manifest["content_digest"]
+    for entry in listed.values():
+        assert mf.sha256_hex((backend.root / mf.object_name(entry["sha256"])).read_bytes()) == entry["sha256"]
+
+
+def test_a_first_write_in_progress_publishes_no_uncommitted_daily_bars(tmp_path):
+    root = tmp_path / "store"
+    seen = {}
+
+    def at_rename(step):
+        if step == "before_manifest_rename":  # parts are on disk, the date manifest is not committed yet
+            assert list((root / "daily_bars").rglob("part-*.parquet"))
+            seen["counts"] = pub.scope_counts(root)
+            seen["result"] = pub.publish(root, LocalDirBackend(tmp_path / "bucket"), "tw-market", "initial_import", now=T0)
+
+    store = DailyBarsStore(root, fault=at_rename)
+    assert store.write_day(DAYS[0], make_rows(30, DAYS[0]), ingest_run_id="r", connector_id="c")
+    assert seen["counts"]["datasets"] == 2 and seen["counts"]["files"] == seen["result"].files  # daily_bars + lineage
+    version = pub.latest_version(LocalDirBackend(tmp_path / "bucket"), "tw-market")
+    assert version["datasets"]["daily_bars"]["file_count"] == 0 and version["dataset_digests"] == {}
+    assert not [p for p in files_of(LocalDirBackend(tmp_path / "bucket"), version, "daily_bars")]
+    later = pub.publish(root, LocalDirBackend(tmp_path / "bucket"), "tw-market", "scheduled", now=T0 + timedelta(hours=1))
+    assert later.status == "published" and later.files > 1  # committed now: the manifest and its parts
+
+
+def test_versions_in_one_second_are_ordered_and_an_unchanged_store_writes_nothing(env):
+    root, store, backend, _ = env
+    first = run(root, backend, 0, reason="initial_import")
+    write(root / "normalized/tw_index_daily/date=2026-11-13/run-1.jsonl", "9\n")
+    second = run(root, backend, 0)  # the same fixed second, writer unchanged
+    assert second.status == "published" and second.parent_version_id == first.version_id
+    assert second.version_id > first.version_id and pub.latest_version(backend, "tw-market")["dataset_version_id"] == second.version_id
+    names = backend.list("")
+    third = run(root, backend, 0)
+    assert third.status == "unchanged" and third.version_id == second.version_id and backend.list("") == names
+    write(root / "normalized/tw_index_daily/date=2026-11-13/run-1.jsonl", "10\n")
+    fourth = run(root, backend, 0)
+    assert fourth.parent_version_id == second.version_id and fourth.version_id > second.version_id
+    assert run(root, backend, 1).status == "unchanged"
+
+
+def test_an_existing_object_with_other_content_blocks_the_version(env):
+    root, _, backend, tmp_path = env
+    target = root / "normalized/tw_index_daily/date=2026-11-13/run-1.jsonl"
+    sha = mf.sha256_hex(target.read_bytes())
+    squat = tmp_path / "squat"
+    squat.write_bytes(b"not the content")
+    # a name that holds other bytes (planted, or corrupted): the backend itself refuses a put with its own sha
+    final = backend.root / mf.object_name(sha)
+    final.parent.mkdir(parents=True)
+    final.write_bytes(squat.read_bytes())
+    with pytest.raises(pub.BackendConflict):
+        run(root, backend)
+    assert backend.list("versions/") == []
+
+
 def test_gmd_id_derived_from_dataset_digests_equals_the_stores(env):
     root, _, backend, _ = env
     run(root, backend)
@@ -380,6 +457,17 @@ def test_measure_tool_builds_a_scaled_store_that_publishes(tmp_path):
     assert first.status == "published" and first.files > built["files"]  # the added day is in scope too
 
 
+def _single_list_rss(work: Path, n_files: int) -> float:
+    """VmHWM (MiB) of a fresh publisher process publishing one dataset of ``n_files`` tiny files: the publisher holds
+    one dataset's entries at a time, so the largest dataset (12,566 files on hosted) is what grows its memory."""
+    store, bucket = work / f"single-{n_files}" / "store", work / f"single-{n_files}" / "bucket"
+    for n in range(n_files):
+        path = store / "normalized" / "tw_trading_suspension" / f"date=2025-01-{1 + n % 28:02d}" / f"run-{n}.ndjson"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"row {n}\n".encode())
+    return _run(store, bucket, "", "initial_import")["peak_rss_mib"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", help="empty directory for the synthetic store and the backend")
@@ -400,12 +488,17 @@ def main() -> int:
     add_day(store, args.scale, "2027-01-04")
     incremental_cached = _run(store, bucket2, str(cache), "scheduled")
     factor = HOSTED_FILES / full["files"]
+    small, large = _single_list_rss(work, round(12_566 * args.scale)), _single_list_rss(work, 12_566)
+    growth = round(large - small, 1)  # what the largest dataset's list adds going from the scaled to the hosted size
     report = {
         "scale": args.scale, "built": built, "full_publish": full, "incremental_publish_one_day": incremental,
         "incremental_publish_one_day_with_hash_cache": incremental_cached,
         "extrapolated_to_59747_files": {
             "factor": round(factor, 3), "full_seconds": round(full["seconds"] * factor, 1),
-            "full_peak_rss_mib_upper_bound": round(full["peak_rss_mib"], 1),
+            "largest_dataset_list_rss_mib": {"scaled_files": round(12_566 * args.scale), "scaled": small,
+                                             "hosted_files": 12_566, "hosted": large, "growth": growth},
+            "full_peak_rss_mib": round(full["peak_rss_mib"] + growth, 1),
+            "incremental_peak_rss_mib": round(max(incremental["peak_rss_mib"], incremental_cached["peak_rss_mib"]) + growth, 1),
             "incremental_seconds": round(incremental["seconds"] * factor, 1),
             "incremental_seconds_with_hash_cache": round(incremental_cached["seconds"] * factor, 1),
             "hash_cache_bytes": cache.stat().st_size if cache.exists() else None,

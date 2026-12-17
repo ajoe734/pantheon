@@ -15,11 +15,11 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from .backends import Backend, ContentMismatch, open_backend
+from .backends import Backend, BackendConflict, ContentMismatch, open_backend
 from .manifest import (
     build_dataset_list, build_version_manifest, format_timestamp, object_name, parse_dataset_list,
     parse_version_manifest, serialize_version_manifest, version_name, version_prefix,
@@ -202,6 +202,12 @@ def _dataset_files(root: Path, dataset: str, scope: StoreScope) -> Iterator[Path
         yield from _walk_files(root / dataset, scope)
 
 
+def _is_per_date(root: Path, dataset: str) -> bool:
+    """A dataset with a ``_manifest`` directory follows the per-date manifest protocol: only committed dates (a
+    ``date=*.json`` manifest and the parts it names) are content, even before the first date is committed."""
+    return (root / dataset / MANIFEST_DIR).is_dir()
+
+
 def _per_date_manifests(root: Path, dataset: str) -> list[Path]:
     manifest_dir = root / dataset / MANIFEST_DIR
     if not manifest_dir.is_dir():
@@ -282,7 +288,7 @@ def _collect_plain(root: Path, dataset: str, scope: StoreScope, hasher: Hasher) 
 
 
 def collect_dataset(root: Path, dataset: str, scope: StoreScope, hasher: Hasher) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    if _per_date_manifests(root, dataset):
+    if _is_per_date(root, dataset):
         return _collect_per_date(root, dataset, hasher)
     return _collect_plain(root, dataset, scope, hasher), {}
 
@@ -294,11 +300,13 @@ def scope_counts(root: str | Path, scope: StoreScope = TW_MARKET_SCOPE) -> dict[
     for dataset in list_datasets(root, scope):
         datasets += 1
         paths: list[Path]
-        manifests = _per_date_manifests(root, dataset)
-        if manifests:
+        if _is_per_date(root, dataset):
             paths = []
-            for manifest_path in manifests:
-                _, parts = _date_set(root, dataset, manifest_path)
+            for manifest_path in _per_date_manifests(root, dataset):
+                try:
+                    _, parts = _date_set(root, dataset, manifest_path)
+                except FileNotFoundError:
+                    continue
                 paths.append(manifest_path)
                 paths.extend(path for _, path in parts)
         else:
@@ -327,11 +335,46 @@ def latest_version(backend: Backend, family: str) -> dict[str, Any] | None:
     return manifest
 
 
+def _next_created_at(now: datetime, parent: Mapping[str, Any] | None) -> str:
+    """Version ids sort by their timestamp, so a child is always stamped after its parent (same second or a
+    clock that went back: parent + 1 s). Then the greatest name is always the latest version."""
+    stamp = format_timestamp(now)
+    if parent and stamp <= parent["created_at"]:
+        moment = datetime.strptime(parent["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        stamp = format_timestamp(moment + timedelta(seconds=1))
+    return stamp
+
+
 def _read_list(backend: Backend, sha256: str, tmp: Path) -> list[dict[str, Any]]:
     dest = tmp / f"list-{sha256}"
     if not dest.exists():
         backend.get(object_name(sha256), dest, sha256)
     return parse_dataset_list(dest.read_bytes(), sha256)
+
+
+def _upload_missing(backend: Backend, entries: Sequence[Mapping[str, Any]], before: Mapping[str, Any] | None,
+                    tmp: Path) -> int:
+    """Create the content objects of ``entries`` that the parent's list of this dataset does not already hold.
+    An existing object is trusted only when it holds the expected sha256: another content under the name raises
+    ``BackendConflict`` and no version is written."""
+    known: set[str] = set()
+    if before:
+        known = {e["sha256"] for e in _read_list(backend, before["list_sha256"], tmp)}
+    uploaded = 0
+    for entry in entries:
+        sha = entry["sha256"]
+        if sha in known:
+            continue
+        known.add(sha)
+        name = object_name(sha)
+        held = backend.held_sha256(name)
+        if held is not None:
+            if held != sha:
+                raise BackendConflict(f"{name} holds sha256 {held!r}, not {sha}; refusing to publish")
+            continue
+        if backend.put_if_absent(name, entry["abs"], sha):
+            uploaded += 1
+    return uploaded
 
 
 def writer_identity() -> dict[str, str]:
@@ -369,8 +412,23 @@ def publish(
                                    parent["dataset_version_id"] if parent else None)
             # 1. content objects (per dataset; a dataset whose list equals the parent's is already in the backend)
             for dataset in list_datasets(root, scope):
-                entries, day_digests = collect_dataset(root, dataset, scope, hasher)
-                data, list_sha = build_dataset_list(entries)
+                before = parent_lists.get(dataset)
+                for attempt in range(STABLE_RETRIES):
+                    entries, day_digests = collect_dataset(root, dataset, scope, hasher)
+                    data, list_sha = build_dataset_list(entries)
+                    if before and before["list_sha256"] == list_sha:
+                        break  # already in the backend
+                    try:
+                        uploaded = _upload_missing(backend, entries, before, tmp)
+                    except (FileNotFoundError, ContentMismatch):
+                        # a writer replaced a file after it was read (a date swapped meanwhile): read the dataset
+                        # again, so a version holds one whole generation per date, never a mix
+                        if attempt + 1 == STABLE_RETRIES:
+                            raise PublishError(f"{dataset} kept changing during {STABLE_RETRIES} reads; run again") from None
+                        continue
+                    result.objects_uploaded += uploaded
+                    changed.append(dataset)
+                    break
                 total = sum(e["size"] for e in entries)
                 summary[dataset] = {"list_sha256": list_sha, "file_count": len(entries), "bytes": total,
                                     "duplicate_of": scope.duplicate_of.get(dataset)}
@@ -381,25 +439,6 @@ def publish(
                 list_path = tmp / f"dataset-{len(list_files)}.gz"
                 list_path.write_bytes(data)
                 list_files.append((dataset, list_path, list_sha))
-                before = parent_lists.get(dataset)
-                if before and before["list_sha256"] == list_sha:
-                    continue
-                changed.append(dataset)
-                known: set[str] = set()
-                if before:
-                    known = {e["sha256"] for e in _read_list(backend, before["list_sha256"], tmp)}
-                for entry in entries:
-                    sha = entry["sha256"]
-                    if sha in known:
-                        continue
-                    known.add(sha)
-                    if backend.exists(object_name(sha)):
-                        continue
-                    try:
-                        if backend.put_if_absent(object_name(sha), entry["abs"], sha):
-                            result.objects_uploaded += 1
-                    except ContentMismatch:  # the working file changed after it was hashed
-                        raise PublishError(f"{entry['path']} changed while publishing; run again") from None
             same_set = parent is not None and set(summary) == set(parent_lists)
             if same_set and not changed:
                 complete = True
@@ -412,7 +451,7 @@ def publish(
                 if backend.put_if_absent(object_name(list_sha), list_path, list_sha):
                     result.lists_uploaded += 1
             # 3. the version manifest, last
-            created = format_timestamp(now or datetime.now(timezone.utc))
+            created = _next_created_at(now or datetime.now(timezone.utc), parent)
             manifest = build_version_manifest(
                 family=family, datasets=summary, dataset_digests=digests,
                 parent_version_id=parent["dataset_version_id"] if parent else None, created_at=created,
