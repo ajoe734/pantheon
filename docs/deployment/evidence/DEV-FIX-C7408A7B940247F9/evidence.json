@@ -1,0 +1,15 @@
+{
+  "task": "DEV-FIX-C7408A7B940247F9",
+  "origin_card": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+  "return_to": "#9024",
+  "base_commit": "166777c6cf37af7dbe0b7ce7203c199042209641",
+  "change": "scripts/test_disposable_container.py:156 IMAGE redis:7-alpine -> public.ecr.aws/docker/library/redis:7-alpine (sole constant; used by own at line 190 and OWNER chain at 213)",
+  "image_identity": {
+    "docker.io/library/redis:7-alpine": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "public.ecr.aws/docker/library/redis:7-alpine": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "method": "docker buildx imagetools inspect, anonymous, 2026-12-17; index digests identical"
+  },
+  "local_run": "pytest scripts/test_disposable_container.py: 37 passed, 0 skipped (real Docker daemon)",
+  "not_verified_here": "run 49902233613 job 153794568271 log not accessed; historical Docker Hub failure treated as auth/rate rejection, current source reachable. Normal CI run count/skips pending.",
+  "assertions_unchanged": "labels, expiry, isolation, cleanup assertions untouched; no login/retry/skip added"
+}
