@@ -86,6 +86,21 @@ def _utc_iso(now: datetime | None = None) -> str:
     return (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _run_observation(raw: Mapping[str, Any], path: Path) -> datetime:
+    # SourceRecord.from_dict defaults a missing created_at to now. Only use stored values.
+    meta = raw.get("metadata") or {}
+    for key in ("ingest_time", "observed_at", "available_time", "created_at"):
+        for source in (meta, raw, meta.get("normalized_row")):
+            if not isinstance(source, Mapping) or not source.get(key):
+                continue
+            try:
+                stamp = datetime.fromisoformat(str(source[key]).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+
+
 class SnapshotUniverse:
     def __init__(
         self,
@@ -401,7 +416,7 @@ class SnapshotUniverse:
         needed = self.store.max_closes
         records: list[SourceRecord] = []
         context: list[tuple[str, str | None]] = []
-        newest_mtime = 0.0
+        observations: list[datetime] = []
         days_with_rows = 0
         files_read = 0
         for day, files in reversed(self._partition_dates()):
@@ -411,7 +426,8 @@ class SnapshotUniverse:
                 run_id = path.name.split(".jsonl")[0]
                 for line in self._lines(path, code):
                     try:
-                        record = SourceRecord.from_dict(json.loads(line))
+                        raw = json.loads(line)
+                        record = SourceRecord.from_dict(raw)
                     except (ValueError, KeyError, TypeError):
                         continue
                     if is_minute_bar_record(record) or is_index_breadth_record(record):
@@ -420,7 +436,7 @@ class SnapshotUniverse:
                     if candidate is None or member_key(candidate[0]) != target:
                         continue
                     day_records.append((record, run_id, self._connector_market(record.connector_id)))
-                    newest_mtime = max(newest_mtime, path.stat().st_mtime)
+                    observations.append(_run_observation(raw, path))
             if day_records:
                 days_with_rows += 1
                 # prepend: partitions are walked newest first, replay must be oldest first
@@ -433,7 +449,7 @@ class SnapshotUniverse:
                            "path": "run_files", "seconds": elapsed}
         if not records:
             return None
-        observed = _utc_iso(datetime.fromtimestamp(newest_mtime, tz=timezone.utc))
+        observed = _utc_iso(max(observations))
         self.store.append_normalized_records(
             records,
             ingest_run_id=context[-1][0],

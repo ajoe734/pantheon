@@ -410,8 +410,10 @@ _INSTRUMENT_AUTHORITY_LOCK = threading.RLock()
 _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX = 16384
 _INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int], tuple[tuple[str, str], ...]] = {}
 _INSTRUMENT_AUTHORITY_ROOT_CACHE: dict[tuple[str, bool], tuple[Any, dict[str, tuple[str, ...]]]] = {}
+_RunSignature = tuple[str, int, str]  # relative name, byte count, SHA-256
+# Keep stat hints process-local. Only content signatures reach the persisted summary.
 _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE: dict[
-    tuple[str, str], tuple[tuple[int, int, int], tuple[tuple[str, int, int, int], ...], bool]
+    tuple[str, str], tuple[tuple[tuple[str, int, int, int], ...], tuple[_RunSignature, ...]]
 ] = {}
 
 
@@ -459,7 +461,7 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[tuple[tuple[str, str], .
 # Process-lifetime count of run files (and their bytes) actually opened by the authority scan; tests and the
 # startup stage line read it to show how much stored data a cold start re-read.
 _INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0}
-_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v1"
+_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v2"
 _INSTRUMENT_AUTHORITY_SUMMARY_PATHS: dict[str, Path] = {}
 _INSTRUMENT_AUTHORITY_SUMMARIES: dict[str, "_InstrumentAuthoritySummary"] = {}
 _INSTRUMENT_AUTHORITY_LAST_STATS: dict[str, dict[str, Any]] = {}
@@ -495,19 +497,19 @@ class _InstrumentAuthoritySummary:
     """Bounded persisted summary of the run-file instrument authority scan (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
 
     One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: the directory's run-file
-    signatures ``(name, inode, mtime_ns, size)`` and the canonical symbols found in it, as indices into one shared
+    signatures ``(name, size, SHA-256)`` and the canonical symbols found in it, as indices into one shared
     symbol table.  A cold start reuses an entry only when the directory's files are exactly the recorded ones, so
     only directories that gained or changed files since the last write are re-read; the result is the same union a
     full read gives.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
     Cadence: rewritten atomically (temp file + rename) after a scan that read at least one directory or saw one
     disappear.  Cap: one entry per date directory present in the store; directories that are gone are dropped on
-    the next write.  Size: about 5 bytes per (date, symbol) plus about 60 bytes per run file.
+    the next write.  Size: about 5 bytes per (date, symbol) plus about 100 bytes per run file.
     """
 
     def __init__(self, root: str, path: Path) -> None:
         self.root = root
         self.path = path
-        self.dates: dict[str, tuple[tuple[tuple[str, int, int, int], ...], frozenset[str]]] = {}
+        self.dates: dict[str, tuple[tuple[_RunSignature, ...], frozenset[str]]] = {}
         self.status = "missing"
         self.dirty = False
         self.write_error: str | None = None
@@ -528,7 +530,7 @@ class _InstrumentAuthoritySummary:
             doc = json.loads(raw)
             if not isinstance(doc, dict) or doc.get("schema_version") != _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA:
                 raise ValueError("schema_version")
-            if doc.get("root") != root:
+            if doc.get("root", root) != root:
                 raise ValueError("root")
             symbols = doc["symbols"]
             if not isinstance(symbols, list) or not all(isinstance(x, str) and "." in x for x in symbols):
@@ -536,16 +538,17 @@ class _InstrumentAuthoritySummary:
             raw_dates = doc["dates"]
             if not isinstance(raw_dates, dict):
                 raise ValueError("dates")
-            dates: dict[str, tuple[tuple[tuple[str, int, int, int], ...], frozenset[str]]] = {}
+            dates: dict[str, tuple[tuple[_RunSignature, ...], frozenset[str]]] = {}
             for name, entry in raw_dates.items():
                 if not isinstance(entry, dict):
                     raise ValueError("dates")
                 raw_files, raw_indices = entry["files"], entry["symbols"]
                 if not isinstance(raw_files, list) or not all(
                     isinstance(f, list)
-                    and len(f) == 4
+                    and len(f) == 3
                     and isinstance(f[0], str)
-                    and all(_is_nonneg_int(v) for v in f[1:])
+                    and _is_nonneg_int(f[1])
+                    and isinstance(f[2], str) and re.fullmatch("[a-f0-9]{64}", f[2])
                     for f in raw_files
                 ):
                     raise ValueError("files")
@@ -555,7 +558,7 @@ class _InstrumentAuthoritySummary:
                     _is_nonneg_int(i) and i < len(symbols) for i in raw_indices
                 ):
                     raise ValueError("symbols")
-                files = tuple((f[0], f[1], f[2], f[3]) for f in raw_files)
+                files = tuple((f[0], f[1], f[2]) for f in raw_files)
                 dates[name] = (files, frozenset(symbols[i] for i in raw_indices))
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
@@ -577,13 +580,13 @@ class _InstrumentAuthoritySummary:
             }
         )
 
-    def lookup(self, name: str, files: tuple[tuple[str, int, int, int], ...]) -> frozenset[str] | None:
+    def lookup(self, name: str, files: tuple[_RunSignature, ...]) -> frozenset[str] | None:
         hit = self.dates.get(name)
         if hit is not None and hit[0] == files:
             return hit[1]
         return None
 
-    def put(self, name: str, files: tuple[tuple[str, int, int, int], ...], canonicals: frozenset[str]) -> None:
+    def put(self, name: str, files: tuple[_RunSignature, ...], canonicals: frozenset[str]) -> None:
         if self.dates.get(name) != (files, canonicals):
             self.dates[name] = (files, canonicals)
             self.dirty = True
@@ -600,7 +603,6 @@ class _InstrumentAuthoritySummary:
         index = {c: i for i, c in enumerate(table)}
         doc = {
             "schema_version": _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA,
-            "root": self.root,
             "written_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "symbols": table,
             "dates": {
@@ -659,86 +661,27 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
     base = root / "normalized" / _slug(SOCIAL_SYMBOL_AUTHORITY_DATASET)
     if not base.is_dir():
         return {}
-    manifest_dir = root / "daily_bars" / "_manifest"
-    manifests: dict[str, tuple[int, int, int]] = {}
-    if manifest_dir.is_dir():
-        for mf in sorted(manifest_dir.glob("date=*.json")):
+    # A newer manifest timestamp cannot prove that a run file is covered by bars.
+    # Match stored_instrument_authority: run_files mode uses the normalized rows.
+    scan_dirs = []
+    for directory in sorted(base.glob("date=*")):
+        dir_files = []
+        for path in sorted(directory.glob("*.jsonl*")):
             try:
-                mst = mf.stat()
-                manifests[mf.stem] = (mst.st_ino, mst.st_mtime_ns, mst.st_size)
+                st = path.stat()
             except OSError:
                 continue
+            dir_files.append((path, (str(path), st.st_ino, st.st_mtime_ns, st.st_size)))
+        if dir_files:
+            scan_dirs.append((directory.name, dir_files))
 
-    date_dirs: list[tuple[Path, int]] = []
-    for d in sorted(base.glob("date=*")):
-        try:
-            if d.is_dir():
-                date_dirs.append((d, d.stat().st_mtime_ns))
-        except OSError:
-            continue
-
-    date_dir_names = {d.name for d, _ in date_dirs}
-    use_daily_bars = bool(manifests) and all(k in date_dir_names for k in manifests)
-
-    covered_sigs: list[tuple[str, int, tuple[int, int, int], tuple[tuple[str, int, int, int], ...]]] = []
-    covered_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]] = []
-    uncovered_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]] = []
-    uncovered_sigs: list[tuple[str, int, int, int]] = []
-    for d, d_mtime_ns in date_dirs:
-        dir_files: list[tuple[Path, tuple[str, int, int, int]]] = []
-        max_file_mtime_ns = d_mtime_ns
-        for p in sorted(d.glob("*.jsonl*")):
-            try:
-                pst = p.stat()
-            except OSError:
-                continue
-            fsig = (str(p), pst.st_ino, pst.st_mtime_ns, pst.st_size)
-            dir_files.append((p, fsig))
-            if pst.st_mtime_ns > max_file_mtime_ns:
-                max_file_mtime_ns = pst.st_mtime_ns
-        if not dir_files:
-            continue
-        file_sigs = tuple(fsig for _, fsig in dir_files)
-        msig = manifests.get(d.name) if use_daily_bars else None
-        is_covered = False
-        if msig is not None and msig[1] >= max_file_mtime_ns:
-            cov_key = (root_str, d.name)
-            with _INSTRUMENT_AUTHORITY_LOCK:
-                prev_cov = _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.get(cov_key)
-                if prev_cov is None or prev_cov[0] != msig:
-                    if len(_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
-                        _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.clear()
-                    _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[cov_key] = (msig, file_sigs, True)
-                    is_covered = True
-                elif prev_cov[2] and prev_cov[1] == file_sigs:
-                    is_covered = True
-                else:
-                    _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[cov_key] = (msig, file_sigs, False)
-                    is_covered = False
-        if is_covered and msig is not None:
-            covered_sigs.append((d.name, d_mtime_ns, msig, file_sigs))
-            covered_dirs.append((d.name, dir_files))
-        else:
-            uncovered_dirs.append((d.name, dir_files))
-            uncovered_sigs.extend(fsig for _, fsig in dir_files)
-
-    root_sig = (tuple(covered_sigs), tuple(uncovered_sigs))
+    root_sig = tuple(sig for _, files in scan_dirs for _, sig in files)
     with _INSTRUMENT_AUTHORITY_LOCK:
         hit = _INSTRUMENT_AUTHORITY_ROOT_CACHE.get((root_str, False))
         if hit is not None and hit[0] == root_sig:
             return hit[1]
 
     found_run: dict[str, set[str]] = {}
-    scan_dirs = uncovered_dirs
-    if covered_sigs:
-        bars_symbols = _daily_bars_symbols(root)
-        if bars_symbols:
-            for canonical in bars_symbols:
-                canonical = canonical.upper()
-                if "." in canonical:
-                    found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
-        else:
-            scan_dirs = covered_dirs + uncovered_dirs
     summary = _instrument_authority_summary(root_str)
     summary_lock = summary.lock if summary is not None else threading.Lock()
     with summary_lock:
@@ -748,8 +691,8 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
             summary.retain({name for name, _ in scan_dirs})
             summary.save_if_dirty()
     _INSTRUMENT_AUTHORITY_LAST_STATS[root_str] = {
-        "date_dirs": len(date_dirs),
-        "covered_dates": len(covered_dirs),
+        "date_dirs": len(scan_dirs),
+        "covered_dates": 0,
         "scan_dates": len(scan_dirs),
         "summary_hit_dates": summary_hits,
         "files_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] - scanned_before["files"],
@@ -772,8 +715,27 @@ def _scan_dirs_with_summary(
     """Union the symbols of ``scan_dirs`` into ``found_run``, reading only directories the summary cannot answer."""
     summary_hits = 0
     for name, dir_files in scan_dirs:
-        persisted_files = tuple((p.name, fsig[1], fsig[2], fsig[3]) for p, fsig in dir_files)
-        canonicals = summary.lookup(name, persisted_files) if summary is not None else None
+        persisted_files = None
+        if summary is not None:
+            from .daily_bars_store import file_sha256
+
+            key = (summary.root, name)
+            hints = tuple(sig for _, sig in dir_files)
+            with _INSTRUMENT_AUTHORITY_LOCK:
+                previous = _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.get(key)
+            if previous and previous[0] == hints:
+                persisted_files = previous[1]
+            else:
+                try:
+                    persisted_files = tuple((p.name, sig[3], file_sha256(p)) for p, sig in dir_files)
+                except OSError:
+                    pass  # A partial directory must never be persisted.
+                else:
+                    with _INSTRUMENT_AUTHORITY_LOCK:
+                        if len(_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
+                            _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.clear()
+                        _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[key] = (hints, persisted_files)
+        canonicals = summary.lookup(name, persisted_files) if summary and persisted_files else None
         if canonicals is not None:
             summary_hits += 1
         else:
@@ -784,7 +746,7 @@ def _scan_dirs_with_summary(
                 complete = complete and ok
                 found.update(canonical for _, canonical in pairs)
             canonicals = frozenset(found)
-            if summary is not None and complete:
+            if summary is not None and complete and persisted_files:
                 summary.put(name, persisted_files, canonicals)
         for canonical in canonicals:
             found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
