@@ -196,3 +196,37 @@ def test_no_traversal_of_symlinks_in_versions(tmp_path):
     version.chmod(0o555)
     assert cache.evict_cache(tmp_path, 0).within_cap
     assert sentinel.read_bytes() == b"safe"
+
+
+@pytest.mark.parametrize("dataset, rel", [
+    ("daily_bars", "daily_bars/../escape"),
+    ("daily_bars", "/daily_bars/a"),
+    ("daily_bars", "daily_bars//a"),
+    ("daily_bars", "keyed/other/a"),
+    ("_root", ".complete"),
+    ("_root", ".research_store_version.json"),
+    ("_root", "sub/entry"),
+])
+def test_reject_paths_outside_the_selected_dataset(tmp_path, dataset, rel):
+    from services.source_ingestion.research_store import manifest as mf
+    from services.source_ingestion.research_store.backends import LocalDirBackend
+
+    backend = LocalDirBackend(tmp_path / "backend")
+    data, digest = mf.build_dataset_list([{"path": rel, "size": 0, "sha256": mf.sha256_hex(b"")}])
+    manifest = mf.build_version_manifest(
+        family="tw-market", datasets={dataset: {"list_sha256": digest, "file_count": 1, "bytes": 0}},
+        dataset_digests={}, parent_version_id=None, created_at="2026-12-17T00:00:00Z",
+        writer={}, reason="scheduled", known_defects=[],
+    )
+    version = manifest["dataset_version_id"]
+    path = tmp_path / "source"
+    path.write_bytes(data)
+    backend.put_if_absent(mf.object_name(digest), path, digest)
+    raw, sha = mf.serialize_version_manifest(manifest)
+    path.write_bytes(raw)
+    backend.put_if_absent(mf.version_name("tw-market", version), path, sha)
+
+    with pytest.raises(mf.ManifestError, match="path"):
+        with cache.materialize(version, backend, tmp_path / "cache", [dataset]):
+            pytest.fail("invalid path")
+    assert not (tmp_path / "cache").exists()
