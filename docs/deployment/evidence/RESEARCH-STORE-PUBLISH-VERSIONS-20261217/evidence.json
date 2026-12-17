@@ -2,7 +2,11 @@
   "task_id": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
   "owner": "Claude2",
   "reviewer": "Codex",
-  "base": {"branch": "dev", "sha": "582a677dd31f7605f5d07a36059440d186381770", "origin_dev_checked": "2026-12-17, 0 commits behind"},
+  "base": {
+    "branch": "dev",
+    "sha": "582a677dd31f7605f5d07a36059440d186381770",
+    "origin_dev_checked": "2026-12-17, 0 commits behind"
+  },
   "source_document": {
     "path": ".orchestrator/assistant-dev-packets/sources/research-store-publish-versions-20261217/EXECUTION_TASKS.md",
     "sha256": "14ccb413419a9601e69e896cbec91913470acd03102bffdb697a2b0d5a4d43b7",
@@ -11,9 +15,24 @@
   },
   "design_document": "docs/04/pantheon_data_strategy_source_design_2026-06-09/SD_RESEARCH_DATA_SHARED_STORE_2026-12-17.md",
   "base_fact_corrections": [
-    {"where": "section 2 item 2", "was": "`staging.yml:579/607`, `prod-control.yml:531/559`", "now": "`deploy/staging/docker-compose.staging.yml:579/607`, `deploy/production/docker-compose.prod-control.yml:531/559`", "why": "staging.yml and prod-control.yml do not exist on the task base; the cited lines are the source-ingest data mounts of these two files (checked)."},
-    {"where": "section 2 item 3", "was": "persisted digests bind size, mtime_ns and ctime_ns, listing instrument_authority_summary.json and instrument_candidates.py:440 and :496 alike", "now": "instrument_authority_summary.json binds name, inode, mtime_ns and size, not ctime_ns (runtime.py:494-505); instrument_candidates.py:440 is date-directory mtimes in a cache key and :496 is the manifest directory mtime as store_version", "why": "read on the task base; the keyed survivorship binding (daily_bars_store.py:2012-2055) and survivorship_attestation.py:82-90 do bind ctime_ns."},
-    {"where": "section 1", "was": "`DATASET_VERSION_AND_REPLAY_POLICY.md` section 2", "now": "`DATASET_VERSION_AND_REPLAY_POLICY.md` (repository root) section 2", "why": "path added; the file is at the repository root, not under docs/."}
+    {
+      "where": "section 2 item 2",
+      "was": "`staging.yml:579/607`, `prod-control.yml:531/559`",
+      "now": "`deploy/staging/docker-compose.staging.yml:579/607`, `deploy/production/docker-compose.prod-control.yml:531/559`",
+      "why": "staging.yml and prod-control.yml do not exist on the task base; the cited lines are the source-ingest data mounts of these two files (checked)."
+    },
+    {
+      "where": "section 2 item 3",
+      "was": "persisted digests bind size, mtime_ns and ctime_ns, listing instrument_authority_summary.json and instrument_candidates.py:440 and :496 alike",
+      "now": "instrument_authority_summary.json binds name, inode, mtime_ns and size, not ctime_ns (runtime.py:494-505); instrument_candidates.py:440 is date-directory mtimes in a cache key and :496 is the manifest directory mtime as store_version",
+      "why": "read on the task base; the keyed survivorship binding (daily_bars_store.py:2012-2055) and survivorship_attestation.py:82-90 do bind ctime_ns."
+    },
+    {
+      "where": "section 1",
+      "was": "`DATASET_VERSION_AND_REPLAY_POLICY.md` section 2",
+      "now": "`DATASET_VERSION_AND_REPLAY_POLICY.md` (repository root) section 2",
+      "why": "path added; the file is at the repository root, not under docs/."
+    }
   ],
   "base_facts_confirmed": [
     "daily_bars_store.py:1206-1213 os.replace plus unlink of the old parts",
@@ -47,25 +66,68 @@
     "check": "python3 scripts/check_service_lock_shared_deps.py exit 0"
   },
   "measurement": {
-    "tool": "python -m services.source_ingestion.research_store.measure --work <empty dir> --scale 0.10",
+    "tool": "python -m services.source_ingestion.tests.test_research_store_publish --work <empty dir> --scale 0.10 (measurement tool kept in the publish test module: the task artifact contract has no separate file for it)",
     "synthetic": true,
-    "conditions": "random bytes; hosted file counts and MB scaled to 10% (6,056 files, 1,926,468,780 bytes, 51 daily_bars dates); LocalDirBackend on the same local disk, warm page cache, 12 cores; each publish runs in its own process and RSS is ru_maxrss of that process. Hosted disks are colder, so the seconds are a lower bound.",
-    "full_publish": {"files": 6056, "bytes": 1926468780, "seconds": 67.753, "peak_rss_mib": 47.6, "objects_uploaded": 6056, "lists_uploaded": 11},
-    "incremental_one_day_no_cache": {"files": 6068, "seconds": 3.757, "peak_rss_mib": 47.6, "objects_uploaded": 12, "lists_uploaded": 4},
-    "incremental_one_day_with_hash_cache": {"files": 6080, "seconds": 2.565, "peak_rss_mib": 47.6, "objects_uploaded": 1, "lists_uploaded": 4},
-    "extrapolated_to_59747_files": {"factor": 9.866, "full_seconds": 668.4, "incremental_seconds": 37.1, "incremental_seconds_with_hash_cache": 25.3, "peak_rss_mib": "47.6 measured, flat in file count: files are hashed in 1 MiB chunks and only lists are held"},
+    "conditions": "random bytes; hosted file counts and MB scaled to 10% (6,056 files, 1,926,468,780 bytes, 51 daily_bars dates); LocalDirBackend on the same local disk, warm page cache, 12 cores; each publish runs in a fresh interpreter that imports only the publisher, peak RSS is that process's VmHWM (an earlier run used ru_maxrss, which carries over the forking parent's RSS; its time figures were 67.8 s full and 3.8 s incremental, noisier because of concurrent load). Hosted disks are colder, so the seconds are a lower bound.",
+    "full_publish": {
+      "files": 6056,
+      "bytes": 1926468780,
+      "seconds": 46.305,
+      "peak_rss_mib": 37.9,
+      "objects_uploaded": 6056,
+      "lists_uploaded": 11
+    },
+    "incremental_one_day_no_cache": {
+      "files": 6068,
+      "seconds": 4.037,
+      "peak_rss_mib": 38.0,
+      "objects_uploaded": 12,
+      "lists_uploaded": 4
+    },
+    "incremental_one_day_with_hash_cache": {
+      "files": 6080,
+      "seconds": 1.378,
+      "peak_rss_mib": 39.0,
+      "objects_uploaded": 1,
+      "lists_uploaded": 4
+    },
+    "extrapolated_to_59747_files": {
+      "factor": 9.866,
+      "full_seconds": 456.8,
+      "incremental_seconds": 39.8,
+      "incremental_seconds_with_hash_cache": 13.6,
+      "peak_rss_mib": "37.9 measured, flat in file count: files are hashed in 1 MiB chunks and only lists are held"
+    },
     "limit_peak_rss_mib": 256,
-    "hash_cache": {"bytes": 1445888, "entries": 6056, "bytes_per_entry": 239},
+    "hash_cache": {
+      "bytes": 1458176,
+      "entries": 6056,
+      "bytes_per_entry": 241
+    },
     "reading": "An incremental publish still enumerates and stats or re-hashes every in-scope file, so it scales with file count, not with the day added."
   },
   "budget": {
     "storage_manifest": "docs/operations/storage-manifest.json: entries sqlite_connect services/source_ingestion/research_store/publish.py and table research_store_hash_cache (bounded, CACHE_ENTRY_CAP = 200000 rows); runtime_budgets planned_gcs_bucket and local_hash_cache",
-    "bucket": {"first_import_objects": "about 60,000 (59,747 files plus about 45 lists plus 1 manifest)", "first_import_bytes": "18.87 GB", "per_publish": "a few KB manifest plus the lists of changed datasets (daily_bars list about 0.2 MB); at most hourly; only when content changed", "deletion": "none; retention 2,555 days (unlocked first)", "monthly_cost_estimate_usd": 0.42},
-    "hash_cache": {"bytes_per_entry": 239, "cap_entries": 200000, "cap_bytes_about": "48 MB", "cleanup": "rows not seen in a complete run are deleted, oldest first over the cap, the file may be deleted at any time"},
+    "bucket": {
+      "first_import_objects": "about 60,000 (59,747 files plus about 45 lists plus 1 manifest)",
+      "first_import_bytes": "18.87 GB",
+      "per_publish": "a few KB manifest plus the lists of changed datasets (daily_bars list about 0.2 MB); at most hourly; only when content changed",
+      "deletion": "none; retention 2,555 days (unlocked first)",
+      "monthly_cost_estimate_usd": 0.42
+    },
+    "hash_cache": {
+      "bytes_per_entry": 241,
+      "cap_entries": 200000,
+      "cap_bytes_about": "48 MB",
+      "cleanup": "rows not seen in a complete run are deleted, oldest first over the cap, the file may be deleted at any time"
+    },
     "wiring": "none: no scheduler, compose or hosted change"
   },
   "verification": {
-    "new_tests": {"command": "python -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py", "result": "30 passed (19 backends, 11 publish)"},
+    "new_tests": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py",
+      "result": "30 passed (19 backends, 11 publish)"
+    },
     "branch_ci_commands": [
       "python3 -m pip install -r services/source_ingestion/requirements.txt",
       "python3 -m unittest scripts.test_check_storage_manifest",
@@ -84,7 +146,9 @@
       "how": "The shard runner exceeds this host's 10 minute single-command limit (it timed out at 595 s on a first attempt), so the runner's own deterministic plan (plan_shards over the collected files, 4 shards) was run as bounded batches with the runner's pytest arguments (-q -p no:cacheprovider --junitxml, own SOURCE_INGEST_DATA_DIR). 36 junit files were merged and each of the 4,464 collected tests appears exactly once. Batches killed by their timeout were rerun in smaller batches; only completed batches are counted.",
       "skips": "The 112 skips include the real-PostgreSQL tests (no SOURCE_INGEST_TEST_POSTGRES_DSN on this host); CI provides one."
     },
-    "services_touched": ["source_ingestion"],
+    "services_touched": [
+      "source_ingestion"
+    ],
     "not_run": "Postgres-backed tests and other CI jobs (no other service was changed)"
   },
   "scope_checks": {

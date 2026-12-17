@@ -6745,7 +6745,7 @@
    "register_class": "RC3",
    "growth_driver": "optional local hash cache of the research store publisher (--hash-cache); not created unless the flag is given, and nothing schedules the publisher yet",
    "growth_per_day": "0 until the publisher is scheduled (planned: one row per in-scope file, about 59,747 rows plus about 500 a day with growth of the store)",
-   "cap": "CACHE_ENTRY_CAP = 200000 rows (about 240 bytes each, measured 1.4 MB for 6,056 rows: about 48 MB at the cap)",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows (about 240 bytes each, measured 1.46 MB for 6,056 rows: about 48 MB at the cap)",
    "cleanup": "HashCache.close(prune=True) after a complete run drops rows not seen in it and enforces the cap oldest first; the file is only a cache and may be deleted at any time",
    "readers": [
     "services/source_ingestion/research_store/publish.py"
@@ -8410,7 +8410,7 @@
    "bound_status": "planned",
    "cadence": "read and updated once per publish (at most hourly once scheduled)",
    "count_at_hosted_scale": "one sqlite file; one row per in-scope file, about 59,747 rows at first",
-   "size": "about 240 bytes per row (measured 1,445,888 bytes for 6,056 rows), about 14 MB at 59,747 rows",
+   "size": "about 240 bytes per row (measured 1,458,176 bytes for 6,056 rows), about 14 MB at 59,747 rows",
    "growth_per_day": "about 500 rows (about 0.1 MB) a day",
    "cap": "CACHE_ENTRY_CAP = 200000 rows, about 48 MB; a row is cached only when the file is older than 2 s at hash time",
    "cleanup": "rows not seen in a complete run are deleted after it; over the cap the oldest rows are deleted; the file may be deleted at any time and costs only the re-hash time",
