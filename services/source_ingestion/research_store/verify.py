@@ -1,0 +1,67 @@
+"""Read-only object integrity stage for a pinned research store version."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from .backends import Backend, ContentMismatch
+from .manifest import ManifestError, object_name, parse_dataset_list, parse_version_manifest, version_name
+
+
+@dataclass(frozen=True)
+class VersionObjectCheck:
+    """Logical totals count every file reference. Objects count distinct payloads."""
+
+    manifest: dict[str, Any]
+    datasets: int
+    files: int
+    bytes: int
+    objects_checked: int
+
+
+def _read_manifest(backend: Backend, name: str, expected_sha256: str | None) -> bytes:
+    with TemporaryDirectory(prefix="research-store-check-") as tmp:
+        path = Path(tmp) / "manifest"
+        backend.get(name, path, expected_sha256)
+        return path.read_bytes()
+
+
+def check_version_objects(backend: Backend, family: str, version_id: str) -> VersionObjectCheck:
+    """Check both manifest levels and the backend's held digest for each payload.
+
+    Local storage hashes bytes, while GCS reports object metadata. The caller
+    still needs to recompute daily digests before recording verification.
+    """
+    name = version_name(family, version_id)
+    manifest = parse_version_manifest(_read_manifest(backend, name, None))
+    if manifest["family"] != family or manifest["dataset_version_id"] != version_id:
+        raise ManifestError(f"version identity mismatch at {name}")
+
+    checked: dict[str, int] = {}
+    files = total_bytes = 0
+    for dataset, summary in manifest["datasets"].items():
+        digest = summary["list_sha256"]
+        entries = parse_dataset_list(_read_manifest(backend, object_name(digest), digest), digest)
+        size = sum(entry["size"] for entry in entries)
+        for field, actual in (("file_count", len(entries)), ("bytes", size)):
+            declared = summary.get(field)
+            if type(declared) is not int or declared != actual:
+                raise ManifestError(f"{dataset} {field} mismatch: manifest {declared!r}, list {actual}")
+
+        for entry in entries:
+            sha = entry["sha256"]
+            if sha in checked:
+                if checked[sha] != entry["size"]:
+                    raise ManifestError(f"conflicting sizes for {sha} at {entry['path']}")
+                continue
+            obj = object_name(sha)
+            held = backend.held_sha256(obj)
+            if held != sha:
+                raise ContentMismatch(f"{obj} referenced by {entry['path']} holds sha256 {held!r}")
+            checked[sha] = entry["size"]
+        files += len(entries)
+        total_bytes += size
+
+    return VersionObjectCheck(manifest, len(manifest["datasets"]), files, total_bytes, len(checked))
