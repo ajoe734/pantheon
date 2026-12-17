@@ -30,6 +30,30 @@ def test_interface_has_no_delete_or_overwrite():
 
 
 class TestLocalDir:
+    def test_put_and_get_keep_mode_0444_under_restrictive_umask(self, tmp_path):
+        backend = LocalDirBackend(tmp_path / "b")
+        src = make(tmp_path, "a", b"alpha")
+        dest = tmp_path / "out"
+        previous = os.umask(0o077)
+        try:
+            backend.put_if_absent("n/one", src, sha(b"alpha"))
+            backend.get("n/one", dest, sha(b"alpha"))
+        finally:
+            os.umask(previous)
+        for path in (backend.root / "n/one", dest):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o444
+
+    def test_get_rejects_empty_sha256_before_writing(self, tmp_path):
+        backend = LocalDirBackend(tmp_path / "b")
+        backend.put_if_absent("n/one", make(tmp_path, "a", b"alpha"), sha(b"alpha"))
+        dest = tmp_path / "out"
+        with pytest.raises(BackendError, match="invalid sha256"):
+            backend.get("n/one", dest, "")
+        assert not dest.exists()
+        assert not list(tmp_path.glob(".out.*.part"))
+        backend.get("n/one", dest, None)
+        assert dest.read_bytes() == b"alpha"
+
     def test_create_only_mode_0444_and_same_content_succeeds(self, tmp_path):
         backend = LocalDirBackend(tmp_path / "b")
         src = make(tmp_path, "a", b"alpha")

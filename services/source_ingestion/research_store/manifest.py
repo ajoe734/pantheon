@@ -72,16 +72,17 @@ def parse_dataset_list(data: bytes, expected_sha256: str | None = None) -> list[
         for line in text.splitlines():
             item = json.loads(line)
             if not (isinstance(item, dict) and set(item) == {"path", "sha256", "size"}
-                    and isinstance(item["path"], str) and _SHA256.match(str(item["sha256"]))
-                    and isinstance(item["size"], int) and item["size"] >= 0):
+                    and isinstance(item["path"], str) and isinstance(item["sha256"], str)
+                    and _SHA256.fullmatch(item["sha256"])
+                    and type(item["size"]) is int and item["size"] >= 0):
                 raise ManifestError("malformed dataset file list entry")
+            if entries and item["path"] <= entries[-1]["path"]:
+                raise ManifestError("dataset file list paths must be unique and sorted")
             entries.append(item)
     except (OSError, EOFError, ValueError) as exc:
         if isinstance(exc, ManifestError):
             raise
         raise ManifestError(f"dataset file list is not readable: {exc}") from exc
-    if [e["path"] for e in entries] != sorted(e["path"] for e in entries):
-        raise ManifestError("dataset file list is not sorted by path")
     return entries
 
 

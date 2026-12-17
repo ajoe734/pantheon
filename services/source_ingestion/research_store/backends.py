@@ -83,7 +83,7 @@ class Backend(ABC):
 
 def _copy_verified(src: str | Path, dst_fd: int, expected: str | None) -> None:
     digest = hashlib.sha256()
-    with open(src, "rb") as handle, os.fdopen(dst_fd, "wb") as out:
+    with os.fdopen(dst_fd, "wb") as out, open(src, "rb") as handle:
         while chunk := handle.read(_CHUNK):
             digest.update(chunk)
             out.write(chunk)
@@ -113,6 +113,7 @@ class LocalDirBackend(Backend):
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o444)
         try:
             _copy_verified(file, fd, sha256)
+            os.chmod(tmp, 0o444)  # os.open applies the process umask.
             try:
                 os.link(tmp, final)
             except FileExistsError:
@@ -126,11 +127,14 @@ class LocalDirBackend(Backend):
 
     def get(self, name: str, dest: str | Path, expected_sha256: str | None) -> None:
         src = self._path(name)
+        if expected_sha256 is not None:
+            check_sha256(expected_sha256)
         dest = Path(dest)
         tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.part")
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o444)
         try:
-            _copy_verified(src, fd, check_sha256(expected_sha256) if expected_sha256 else None)
+            _copy_verified(src, fd, expected_sha256)
+            os.chmod(tmp, 0o444)
             os.link(tmp, dest)
         finally:
             tmp.unlink(missing_ok=True)

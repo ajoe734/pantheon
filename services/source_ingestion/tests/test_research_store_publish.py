@@ -132,6 +132,13 @@ def test_list_and_manifest_are_canonical_and_validated(env):
         mf.parse_version_manifest(raw.replace(version["checksum"].encode(), b"0" * 64))
 
 
+@pytest.mark.parametrize("sizes", [(1, 2), (True,), (False,)], ids=["duplicate-path", "true-size", "false-size"])
+def test_parse_dataset_list_rejects_invalid_entries(sizes):
+    raw = b"".join(mf.canonical_json({"path": "a", "sha256": "0" * 64, "size": size}) + b"\n" for size in sizes)
+    with pytest.raises(mf.ManifestError):
+        mf.parse_dataset_list(gzip.compress(raw, mtime=0))
+
+
 def test_unchanged_store_publishes_nothing(env):
     root, _, backend, tmp_path = env
     first = run(root, backend)
