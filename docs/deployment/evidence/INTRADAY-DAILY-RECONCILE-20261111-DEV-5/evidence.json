@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "b6006ce664740b185c3563cdf506ef7bf3d771e6",
-  "tested_source_commit": "4c5ec2d71cc24a7de8a70d3be81a2286966b1579",
+  "tested_source_commit": "0c61a188696b5d741938edfdf4952742279d9b22",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -209,6 +209,11 @@
         "reopen_beac800c1d": "DailyBarsStore.write_records wrote 2 rows on DAY (0 rejected, daily_bars conflict/0 bars or pending_official on 2099 alias), while run_files _read_snapshot skipped on body['date'] missing/invalid/unparsed before formal resolution: full/scoped retained 1 row, missing_required_field=1, and build_report, initial reconcile, 09:30Z refetch/10:00Z readmit, and prior pass/readmitted reruns all passed/unchanged with 271 readable bars.",
         "candidate_4c5ec2d71c": "OfficialDaily._read_snapshot evaluates _resolve_run_file_formal_identity before skipping non-provisional lines lacking valid body['date'] (with formal_body={} when metadata has no body or normalized_row) and shares emit_formal_row: all 7 dateless/unparsed cross-market representations and both orders quarantine with official_row_conflict/conflicting_official_markets (0 readable bars, missing_required_field=0, parse_failed=0, exact refs preserved) across daily_bars, run_files (full/scoped), build_report, initial reconcile, readmit_after_refetch, and prior pass/readmitted reruns; 2099/11:00Z bare aliases hold pending_official across all paths and reruns before passing at 12:00Z (271 bars), while provisional, cross-day, foreign-body, and truly missing-field guards stay intact."
       },
+      "body_norm_outer_date_avail_and_dateless_ohlcv_repro": {
+        "scenario": "P1-1: _line(None, normalized_row=_quote('2330.TWSE', market='TW', trade_date=DAY)) paired with _line(None, normalized_row=_quote('2330.TPEX', market='TW', trade_date='N/A' or as_of_date='N/A'), event_time=DAY+'T06:30:00Z') (both orders, plus 2099 outer available_time and 2026-11-09 / absent outer event_time guards). P1-2: n=_quote('2330', market='TW', trade_date=DAY, volume=REGULAR+sum(CATS.values())) with n['date'] deleted or volume renamed volume_shares in _line(None, normalized_row=n, symbol_canonical='2330.TWSE', event_time='2026-11-11T06:30:00Z', available_time='2099-01-01T06:30:00Z' or DAY+'T11:00:00Z') + _twse_components(), plus date+volume, no-outer-market, and malformed available_time controls. P1-3: n=_quote('2330.TWSE', market='TW', trade_date=DAY) paired with separate JSON body missing body['date'] and carrying close=105, volume=26000000, volume_shares=26000000, as_of_date=DAY+close=105, or event_time=DAY+close=105, plus same-OHLCV, cross-day 2026-11-09, and provisional controls.",
+        "reopen_5ffac4c889": "P1-1: DailyBarsStore wrote 2 rows on DAY (daily_bars conflict/0 bars), while run_files norm_distinct=False dropped norm_claims=() on body is norm when outer event_time resolved DAY, passing build_report, initial reconcile, readmit, and reruns (271 bars). P1-2: _resolve_same_day_formal_row_details omitted formal.meta_contributed_market when outer event_time was 2026-11-11, returning 06:30Z instead of pending_official/2099 or 11:00Z. P1-3: emit_formal_row skipped comparing a separate dateless formal JSON body against normalized_row, passing with 271 bars.",
+        "candidate_0c61a18869": "P1-1: _extract_run_file_market_evidence drops norm_distinct and enforces meta_supplied_norm_identity available_time, quarantining both orders/keys with conflicting_official_markets and both refs across daily_bars, run_files (full/scoped), build_report, initial reconcile, readmit_after_refetch, and reruns while honoring outer 2099/2026-11-09/missing-date guards. P1-2: _FormalRunFileRow.meta_contributed_market and body_supplied_vol enforce outer/body available_time across no-date and volume_shares variants (pending_official on 2099 and 09:00Z/10:00Z, passing at 12:00Z with 271 bars and comparable_volume=REGULAR) while no-outer-market fails closed on components. P1-3: emit_formal_row invokes _resolve_body_formal_identity for separate formal body mappings, quarantining all dateless OHLCV mismatches (conflicting_official_rows, 0 bars) while preserving same-OHLCV pass, cross-day isolation, and provisional skips."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -229,6 +234,7 @@
         "Unified formal identity and trade-date resolution (_resolve_run_file_formal_identity, other_day_formal guard in _extract_run_file_market_evidence, bare OfficialRow.symbol in run_files) prevents skipping outer-symbol formal rows before resolution and blocks contradictory-date suffix cross-day binding across all representations while keeping provisional and genuinely missing-field skips intact.",
         "Same-day formal resolution (same_day_formal + _resolve_same_day_formal_row_details in OfficialDaily._read_snapshot and key-first _formal_daily_bars_ohlcv volume precedence) admits complete same-day DailyBarsStore rows before skip when body lacks volume/close/symbol, matching daily_bars on cross-market conflicts, bare-alias late available_time, OHLCV conflicts, and valid aliases across build_report, initial reconcile, readmit_after_refetch, and prior pass/readmitted reruns.",
         "Dateless/unparsed body formal fallback in OfficialDaily._read_snapshot evaluates _resolve_run_file_formal_identity before skipping non-provisional lines lacking body['date'] (body-missing-date+norm, meta-only _line(None,**b), trade_date-only norm, blank/invalid/text body+norm) via shared emit_formal_row while keeping provisional, cross-day, foreign-body, and truly missing-field skips intact.",
+        "Outer-date/outer-market/dateless-body formal parity: body is norm retains outer-date formal market claims and meta-supplied available_time, adopted outer market evidence (meta_contributed_market) enforces outer/volume-supplying available_time on no-date and volume_shares rows, and emit_formal_row compares separate dateless formal body OHLCV against normalized_row via _resolve_body_formal_identity.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -239,7 +245,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 295,
+      "passed": 312,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -252,8 +258,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (295 focused + 88 reconcile + 89 remaining across 6 files)",
-      "passed": 472,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (312 focused + 88 reconcile + 89 remaining across 6 files)",
+      "passed": 489,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
