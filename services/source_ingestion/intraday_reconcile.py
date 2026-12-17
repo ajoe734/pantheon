@@ -33,7 +33,11 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .daily_bars_store import _DATE_KEYS as _DAILY_BARS_DATE_KEYS, validate_trade_date
+from .daily_bars_store import (
+    _DATE_KEYS as _DAILY_BARS_DATE_KEYS,
+    _available_time as _daily_bars_available_time,
+    validate_trade_date,
+)
 from .intraday_store import (
     STATUS_ACCEPTED,
     STATUS_QUARANTINED,
@@ -163,6 +167,14 @@ def _parse_ts(value: Any) -> datetime | None:
     except ValueError:
         return None
     return (dt if dt.tzinfo else dt.replace(tzinfo=TAIPEI)).astimezone(timezone.utc)
+
+
+def _parse_official_ts(value: Any) -> datetime | None:
+    """Parse official daily ``available_time`` with ``DailyBarsStore._available_time`` semantics:
+    date-only -> 14:30+08:00 (06:30Z), explicit Z / offset preserved, naive timestamp -> UTC."""
+    if isinstance(value, bool) or not _has_present_value(value):
+        return None
+    return _daily_bars_available_time(({"available_time": value},))
 
 
 def _utc_now() -> datetime:
@@ -305,6 +317,31 @@ def _mapping_for_other_symbol(mapping: Mapping[str, Any], target_bare: str) -> b
     return False
 
 
+def _mapping_symbol_state(
+    mapping: Mapping[str, Any], target_bare: str
+) -> tuple[bool, bool, bool]:
+    """Return ``(has_symbol, all_match_target, canonical_raw_conflict)`` for one mapping.
+
+    Follows ``DailyBarsStore.extract_rows`` symbol precedence (``symbol_canonical`` before
+    ``symbol``):
+    - ``has_symbol``: at least one of ``symbol_canonical`` or ``symbol`` is present.
+    - ``all_match_target``: every present symbol key matches ``target_bare``.
+    - ``canonical_raw_conflict``: ``symbol_canonical`` matches ``target_bare`` while a
+      present raw ``symbol`` does not match ``target_bare``.
+    """
+    raw_canon = mapping.get("symbol_canonical")
+    raw_sym = mapping.get("symbol")
+    has_canon = _has_present_value(raw_canon)
+    has_raw = _has_present_value(raw_sym)
+    if not has_canon and not has_raw:
+        return False, False, False
+    canon_ok = _same_bare_symbol(raw_canon, target_bare) if has_canon else True
+    raw_ok = _same_bare_symbol(raw_sym, target_bare) if has_raw else True
+    if has_canon and canon_ok and has_raw and not raw_ok:
+        return True, False, True
+    return True, canon_ok and raw_ok, False
+
+
 def _resolve_envelope_day(sources: Sequence[Mapping[str, Any]]) -> tuple[bool, str | None, int | None]:
     """Resolve the effective trade date across ``sources`` using ``DailyBarsStore`` normalization and precedence.
 
@@ -359,8 +396,8 @@ def _mapping_market_claims(
 
 def _extract_run_file_market_evidence(
     sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]
-) -> tuple[tuple[str, ...], datetime | None]:
-    """Collect explicit exchange/venue claims and effective ``available_time`` from a run file record.
+) -> tuple[tuple[str, ...], datetime | None, bool]:
+    """Collect explicit exchange/venue claims, effective ``available_time``, and canonical/raw conflict flag.
 
     Inspects symbol suffixes (only when the candidate matches ``sym``'s bare code) and
     market/venue/exchange fields on ``body``, ``meta``, and ``meta['normalized_row']``;
@@ -384,11 +421,34 @@ def _extract_run_file_market_evidence(
     saw_date_key, resolved_day, date_source_idx = _resolve_envelope_day(envelope_sources)
     envelope_day_ok = (not saw_date_key) or (not day) or (resolved_day == day)
 
-    norm_has_symbol = norm is not None and _mapping_has_any_key(norm, _RUN_FILE_SYMBOL_KEYS)
-    norm_other_symbol = _mapping_for_other_symbol(norm, target_bare) if norm_has_symbol else False
-    meta_other_symbol = _mapping_for_other_symbol(meta, target_bare)
-    norm_symbol_ok = (not norm_other_symbol) if norm_has_symbol else (not meta_other_symbol)
-    meta_symbol_ok = (not meta_other_symbol) and (not norm_other_symbol)
+    if norm is not None:
+        norm_has_symbol, norm_all_ok, norm_canon_raw_conflict = _mapping_symbol_state(norm, target_bare)
+    else:
+        norm_has_symbol, norm_all_ok, norm_canon_raw_conflict = False, False, False
+    meta_has_symbol, meta_all_ok, meta_canon_raw_conflict = _mapping_symbol_state(meta, target_bare)
+    norm_canon_only_target = (
+        norm is not None
+        and _has_present_value(norm.get("symbol_canonical"))
+        and _same_bare_symbol(norm.get("symbol_canonical"), target_bare)
+        and not _has_present_value(norm.get("symbol"))
+    )
+    meta_raw_other = (
+        _has_present_value(meta.get("symbol"))
+        and not _same_bare_symbol(meta.get("symbol"), target_bare)
+    )
+    if norm_has_symbol:
+        identity_conflict = envelope_day_ok and (
+            norm_canon_raw_conflict or (norm_canon_only_target and meta_raw_other)
+        )
+    else:
+        identity_conflict = envelope_day_ok and meta_canon_raw_conflict
+
+    norm_other_symbol = norm_has_symbol and not norm_all_ok
+    meta_other_symbol = meta_has_symbol and not meta_all_ok
+    norm_symbol_ok = (not identity_conflict) and (
+        (not norm_other_symbol) if norm_has_symbol else (not meta_other_symbol)
+    )
+    meta_symbol_ok = (not identity_conflict) and (not meta_other_symbol) and (not norm_other_symbol)
 
     norm_ok = norm_distinct and envelope_day_ok and norm_symbol_ok
     meta_ok = envelope_day_ok and meta_symbol_ok
@@ -401,7 +461,7 @@ def _extract_run_file_market_evidence(
     raw_body_avail = body.get("available_time")
     raw_meta_avail = meta.get("available_time")
     base_raw = raw_body_avail if _has_present_value(raw_body_avail) else raw_meta_avail
-    avail = _parse_ts(base_raw) if _has_present_value(base_raw) else None
+    avail = _parse_official_ts(base_raw) if _has_present_value(base_raw) else None
 
     if avail is not None:
         meta_supplied_norm_identity = norm_ok and (
@@ -418,13 +478,13 @@ def _extract_run_file_market_evidence(
             elif norm_claims and _has_present_value(raw_meta_avail):
                 evidence_raws.append(raw_meta_avail)
         for raw in evidence_raws:
-            parsed = _parse_ts(raw)
+            parsed = _parse_official_ts(raw)
             if parsed is None:
                 avail = None
                 break
             if parsed > avail:
                 avail = parsed
-    return claims, avail
+    return claims, avail, identity_conflict
 
 
 def _extract_run_file_markets(sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
@@ -452,6 +512,7 @@ class OfficialRow:
     market: str | None = None
     components: tuple["VolumeComponent", ...] = ()
     market_claims: tuple[str, ...] = ()
+    identity_conflict: bool = False
 
     def ohlcv(self) -> tuple[Decimal, ...]:
         return (self.open, self.high, self.low, self.close, self.volume)
@@ -893,7 +954,7 @@ class OfficialDaily:
                     continue
                 if report is not None and (day not in report.rows or _bare(sym) not in report.symbols):
                     continue
-                claims, avail = _extract_run_file_market_evidence(sym, day, body, meta)
+                claims, avail, identity_conflict = _extract_run_file_market_evidence(sym, day, body, meta)
                 bucket = rows if report is None else report.rows[day]
                 bucket.append(OfficialRow(
                     sym, day, *vals, avail,
@@ -901,6 +962,7 @@ class OfficialDaily:
                      "line_sha256": _sha256(line), "source_id": rec.get("source_id")},
                     claims[0] if len(claims) == 1 else None,
                     market_claims=claims,
+                    identity_conflict=identity_conflict,
                 ))
         if report is not None:
             window = report.window()
@@ -992,7 +1054,7 @@ class OfficialDaily:
                             ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
                             claims = _collect_market_claims(symbols=(bar["symbol"],), markets=(bar.get("market"),))
                             raw_avail = bar.get("available_time")
-                            avail = _parse_ts(day) if raw_avail is None else _parse_ts(raw_avail)
+                            avail = _parse_official_ts(day) if raw_avail is None else _parse_official_ts(raw_avail)
                             rows.append(OfficialRow(
                                 bare_symbol(bar["symbol"]).upper(), day, *vals, avail,
                                 {"reader": "daily_bars", "path": f"daily_bars/_manifest/date={day}.json", "line": None,
@@ -1360,6 +1422,13 @@ def _select_conflict_indices(
     for mkt in sorted(market_first):
         _add(market_first[mkt])
 
+    if any(r.identity_conflict for r in off_rows):
+        first_id_conflict = next(i for i, r in enumerate(off_rows) if r.identity_conflict)
+        _add(first_id_conflict)
+        first_clean = next((i for i, r in enumerate(off_rows) if not r.identity_conflict), None)
+        if first_clean is not None:
+            _add(first_clean)
+
     seen_ohlcv = {off_rows[idx].ohlcv() for idx in selected}
     for idx, row in enumerate(off_rows):
         ohlcv = row.ohlcv()
@@ -1395,11 +1464,18 @@ def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _Officia
     if requested_market is not None and row_markets:
         claimed_markets.add(requested_market)
     market_conflict = len(claimed_markets) > 1
-    if ohlcv_conflict or market_conflict:
+    identity_conflict = any(r.identity_conflict for r in off_rows)
+    if ohlcv_conflict or market_conflict or identity_conflict:
         if ohlcv_conflict and market_conflict:
             reason = "conflicting_official_rows_and_markets"
+        elif ohlcv_conflict and identity_conflict:
+            reason = "conflicting_official_rows_and_symbol_identity"
+        elif market_conflict and identity_conflict:
+            reason = "conflicting_official_markets_and_symbol_identity"
         elif market_conflict:
             reason = "conflicting_official_markets"
+        elif identity_conflict:
+            reason = "conflicting_official_symbol_identity"
         else:
             reason = "conflicting_official_rows"
         all_rows = [[str(v) for v in o.ohlcv()] for o in off_rows]
@@ -1408,6 +1484,8 @@ def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _Officia
         official_detail: dict[str, Any] = {"rows": [all_rows[i] for i in selected]}
         if market_conflict:
             official_detail["markets"] = sorted(claimed_markets)
+        if identity_conflict:
+            official_detail["symbol_identity_conflict"] = True
         refs: dict[str, Any] = {"official": [all_refs[i] for i in selected]}
         if len(off_rows) > MAX_OFFICIAL_ROW_REFS:
             official_detail["rows_total"] = len(off_rows)
