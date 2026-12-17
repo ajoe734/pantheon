@@ -43,7 +43,8 @@ from services.governance.approval_authority import ApprovalEvidence, ApprovalInv
 from services.governance.paper_approval_scope import (
     DEV_PAPER_ENVIRONMENT, ApprovalUsageContext, AuthorizationScopeError, UsageContextViolation,
     enforce_authorization_scope)
-from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
+from services.registry.alpha_template import (
+    ALPHA_TEMPLATE_METADATA_KEY, alpha_template_definition_checksum, validate_alpha_template)
 from services.registry.models import BUILTIN_TENANT, ArtifactType, Lineage, StorageBackend
 from services.registry.portfolio_envelope import is_portfolio
 from services.registry.promotion.gate import real_backtest_verdict_digest
@@ -83,6 +84,20 @@ def approval_decision_digest(evidence):
 def template_strategy_id(tenant_id, template_id):
     """Canonical template strategy_id matching compile_template (template_demand_search.py:911)."""
     return "template-" + _template_digest([tenant_id, template_id])[:20]
+
+
+def card_artifact_id(artifact):
+    """Canonical card-rule artifact_id matching build_card_strategy_artifact (strategy_spec/conversion.py:341-346)."""
+    parameters = artifact["parameters"]
+    require(isinstance(parameters, dict), "card_registration_mismatch")
+    data_source = identifier(parameters.get("data_source"))
+    identity = hashlib.sha256(
+        json.dumps(
+            [identifier(artifact.get("strategy_id")), artifact["strategy_logic"], parameters, data_source],
+            sort_keys=True, default=str,
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    return f"card-rule-{identity}"
 
 
 def paper_view(root, name):
@@ -214,6 +229,9 @@ class Member:
             match(record.metadata, tenant_id=self.tenant)
             # Card registration names the compiled artifact itself as its template.
             require(template_id == self.artifact["artifact_id"], "card_registration_mismatch")
+            # build_card_strategy_artifact derives card-rule-<sha256[:24]> from (strategy_id, logic, parameters, data_source)
+            # (strategy_spec/conversion.py:341-346).
+            match(self.artifact, artifact_id=card_artifact_id(self.artifact))
             # A card's gate counts trials under its own strategy (ReplicationGate._resolve_family_id).
             match(self.meta, family_id=self.artifact["strategy_id"])
             # build_card_strategy_artifact binds source_strategy_spec_id to strategy_id (strategy_spec/conversion.py:354).
@@ -224,7 +242,7 @@ class Member:
         ref = "registry:" + identifier(template_entry["registry_id"])
         require(ref in cited, "template_not_cited")
         require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT), "foreign_template")
-        template = validate_alpha_template(template_entry["metadata"]["alpha_template"])
+        template = validate_alpha_template(template_entry["metadata"][ALPHA_TEMPLATE_METADATA_KEY])
         match(template, template_id=template_id)
         # compile_template binds strategy_id to (tenant_id, template_id) (template_demand_search.py:911).
         match(self.artifact, strategy_id=template_strategy_id(self.tenant, template_id))
@@ -232,7 +250,24 @@ class Member:
         match(self.artifact["lineage"], source_strategy_spec_id=self.artifact["artifact_id"])
         # Trials are counted per source family (template_demand_search); no other family's count applies.
         match(self.meta, family_id=f"template:{template['origin']['library']}:{template['family']}")
-        match(template_entry, artifact_type="alpha_template", checksum=alpha_template_definition_checksum(template))
+        # build_alpha_template_registry_payload binds outer strategy_id, lineage, storage_ref and evaluation_summary
+        # to the validated template definition (services/registry/alpha_template.py:290-312).
+        match(template_entry, artifact_type=ArtifactType.ALPHA_TEMPLATE.value, strategy_id=template_id,
+              checksum=alpha_template_definition_checksum(template),
+              storage_ref=dict(backend=StorageBackend.INLINE.value,
+                               path=f"$.entry.metadata.{ALPHA_TEMPLATE_METADATA_KEY}"))
+        require(isinstance(template_entry["lineage"], dict), "mismatch_lineage")
+        expected_origin_ref = f"{template['origin']['library']}:{template['origin']['ref']}"
+        match(dict(lineage=Lineage.from_dict(template_entry["lineage"]).to_dict()),
+              lineage=dict(source_dataset_refs=[expected_origin_ref]))
+        template_summary = template_entry["evaluation_summary"]
+        require(isinstance(template_summary, dict), "mismatch_evaluation_summary")
+        match(template_summary, **{key: template[key] for key in (
+            "template_id", "family", "scope", "status", "origin", "licence", "evaluation_ref")})
+        if "duplicate_of" in template:
+            match(template_summary, duplicate_of=template["duplicate_of"])
+        elif "duplicate_of" in template_summary:
+            require(False, "mismatch_duplicate_of")
         require(template["scope"] == "time_series" and template["status"] not in ("retired", "rejected"),
                 "template_ineligible")
         params = self.artifact["parameters"]

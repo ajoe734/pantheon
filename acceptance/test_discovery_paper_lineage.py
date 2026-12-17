@@ -15,7 +15,9 @@ from services.control_plane.persona.persona_strategy_pool import PoolMember, can
 from services.research.tests import test_candidate_registration as registration
 from services.research.tests.test_candidate_registration import recorded_screen_contribution  # noqa: F401  (fixture)
 from services.registry.alpha_template import (
-    alpha_template_definition_checksum, build_alpha_template_registry_payload, load_library_templates)
+    alpha_template_definition_checksum, alpha_template_registry_id,
+    build_alpha_template_registry_payload, ensure_builtin_alpha_templates,
+    load_library_templates, record_alpha_template_evaluation)
 from services.registry.models import Lineage
 from services.registry.portfolio_envelope import build_portfolio_envelope
 from services.registry.promotion.gate import real_backtest_verdict_digest
@@ -41,8 +43,19 @@ ENVELOPE_ID = f"artifact-persona-pool-{IDS.token}-v1"
 def template_entry(template_id):
     template = next(t for t in load_library_templates() if t["template_id"] == template_id)
     registry_id, payload = build_alpha_template_registry_payload(template)
-    return dict(registry_id=registry_id, owner_tenant="__builtin__", artifact_type=payload.artifact_type.value,
-                checksum=payload.checksum, metadata=deepcopy(payload.metadata))
+    return dict(
+        registry_id=registry_id,
+        owner_tenant="__builtin__",
+        artifact_type=payload.artifact_type.value,
+        strategy_id=payload.strategy_id,
+        version=payload.version,
+        artifact_state=payload.artifact_state.value,
+        lineage=Lineage.from_dict(None).__dict__ | payload.lineage.to_dict(),
+        storage_ref=payload.storage_ref.to_dict(),
+        checksum=payload.checksum,
+        evaluation_summary=deepcopy(payload.evaluation_summary),
+        metadata=deepcopy(payload.metadata),
+    )
 
 
 def compiled(template, demand="demand", tenant=TENANT):
@@ -1176,7 +1189,13 @@ def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
     registration.test_passing_template_attempt_registers_bundle_approves_baseline_and_records_replication_entry(
         tmp_path, monkeypatch)
     env, = environments
-    template = registration._template_entries("qlib_alpha158:KMID")[0]
+    ensure_builtin_alpha_templates(registration.get_registry_service())
+    template_resp = env.registry_client.get(
+        "/api/registry/entries/" + alpha_template_registry_id("qlib_alpha158:KMID"),
+        headers=env.registry_headers(registration.TENANT),
+    )
+    assert template_resp.status_code == 200, template_resp.text
+    template = template_resp.json()
     demand, = env.research.research_demand_store.list(registration.TENANT)
     attempt, = demand["discovery"]["template_search"]["attempts"].values()
     response = env.registry_client.get("/api/registry/entries/" + attempt["registry_id"],
@@ -1963,8 +1982,14 @@ def test_unedited_registry_registration_rejects_tampered_spec_and_reversed_rules
 
     env = registration.OwnerEnvironment(tmp_path, monkeypatch)
     dataset = registration._recorded_dataset()
-    tpl_views = registration._template_entries("qlib_alpha158:KMID")
-    template_view = tpl_views[0]
+    ensure_builtin_alpha_templates(registration.get_registry_service())
+    template_resp = env.registry_client.get(
+        "/api/registry/entries/" + alpha_template_registry_id("qlib_alpha158:KMID"),
+        headers=env.registry_headers(registration.TENANT),
+    )
+    assert template_resp.status_code == 200, template_resp.text
+    template_view = template_resp.json()
+    tpl_views = [template_view]
     template = template_view["entry"]["metadata"]["alpha_template"]
     demand = env.research.research_demand_store.open(registration.TENANT, {
         "persona_id": "persona-alpha", "mandate": "TW equity", "missing_datasets": [],
@@ -2053,3 +2078,214 @@ def test_unedited_registry_registration_rejects_tampered_spec_and_reversed_rules
     assert report["segments"]["origin"] == {"status": "missing", "reason": expected_reason}
     for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
         assert statuses(report)[seg] == "passed"
+
+
+def test_formal_card_registration_rejects_borrowed_artifact_id(tmp_path, monkeypatch):
+    """Real card distillation -> gate -> registration -> unedited GET rejects a borrowed card-rule artifact_id."""
+    from services.research.strategy_spec import conversion
+    from services.research.tests import test_hypothesis_card_gate_candidate as card
+
+    environments = []
+    build = registration.OwnerEnvironment.__init__
+    monkeypatch.setattr(registration.OwnerEnvironment, "__init__",
+                        lambda env, *args: (build(env, *args), environments.append(env))[0])
+    evaluation = card._governed_passing_evaluation_for_artifact
+    monkeypatch.setattr(card, "_governed_passing_evaluation_for_artifact", lambda *a, **k: (
+        lambda ev: ev | {"artifact_ref": "vectorbt://backtest-runs/" + ev["backtest_run_id"]})(evaluation(*a, **k)))
+    real_build_card = conversion.build_card_strategy_artifact
+    observed = {}
+
+    def borrowed_id_build(*args, **kwargs):
+        real_artifact = real_build_card(*args, **kwargs)
+        borrowed_artifact = real_build_card(*args, **dict(kwargs, strategy_id="other-strategy"))
+        observed["real_id"] = real_artifact["artifact_id"]
+        observed["borrowed_id"] = borrowed_artifact["artifact_id"]
+        return dict(real_artifact, artifact_id=borrowed_artifact["artifact_id"])
+
+    monkeypatch.setattr(conversion, "build_card_strategy_artifact", borrowed_id_build)
+    (tmp_path / "card").mkdir()
+    registered = []
+    register = card.register_card_pass
+    monkeypatch.setattr(card, "register_card_pass", lambda **kw: registered.append(register(**kw)) or registered[-1])
+    card.test_stored_text_to_registered_candidate_end_to_end(tmp_path / "card", monkeypatch)
+    assert observed == {
+        "real_id": "card-rule-988c4cd90fb29b19090352c5",
+        "borrowed_id": "card-rule-4b019a2c1d42e614b9e83718",
+    }
+    env, = environments
+    entry = env.registry_client.get("/api/registry/entries/" + registered[0]["registry_id"],
+                                    headers=env.registry_headers(card.TENANT)).json()
+    member = entry["entry"]
+    artifact = member["metadata"]["strategy_artifact"]
+    assert artifact["artifact_id"] == "card-rule-4b019a2c1d42e614b9e83718"
+    cited, = (r for r in artifact["provenance_refs"] if r.startswith("source:"))
+    origin = {"source_record": source_record(cited.split(":", 1)[1], card.TENANT)}
+    files = publication_of(member, artifact, origin) | {"member.json": entry}
+    report = probe.evaluate(export(tmp_path / "borrowed-card", files), card.TENANT, "persona-alpha")
+    assert not report["passed"]
+    assert report["segments"]["origin"] == {"status": "missing", "reason": "mismatch_artifact_id"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(report)[seg] == "passed"
+
+
+def test_card_origin_verifies_compiler_derived_card_rule_id(tmp_path):
+    """Card origin verifies card-rule ID from (strategy_id, logic, parameters, data_source) and preserves custom cards."""
+    kmid_rule = template_chain("qlib_alpha158:KMID")["member.json"]["entry"]["metadata"]["strategy_artifact"]
+    klen_rule = template_chain("qlib_alpha158:KLEN")["member.json"]["entry"]["metadata"]["strategy_artifact"]
+    kmid_card = build_card_strategy_artifact(
+        dict(kmid_rule, rule_fingerprint="rule-kmid"), strategy_id="card-strategy",
+        dataset_binding=DATASET, source_ids=["src-1"])
+    klen_card = build_card_strategy_artifact(
+        dict(klen_rule, rule_fingerprint="rule-klen"), strategy_id="card-strategy",
+        dataset_binding=DATASET, source_ids=["src-1"])
+    borrowed_card = build_card_strategy_artifact(
+        dict(kmid_rule, rule_fingerprint="rule-kmid"), strategy_id="other-strategy",
+        dataset_binding=DATASET, source_ids=["src-1"])
+
+    def eval_artifact(name, artifact):
+        files = chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"],
+                      family=artifact["strategy_id"], backtest="bt-erun-alpha-1")
+        files["member.json"]["entry"]["replication_proof"]["candidate_id"] = "erun-alpha-1"
+        return probe.evaluate(export(tmp_path / name, files), TENANT, PERSONA)
+
+    no_data_source = deepcopy(kmid_card)
+    no_data_source["parameters"].pop("data_source")
+    no_data_source["mutation_surface"]["immutable_parameters"] = [
+        k for k in no_data_source["mutation_surface"]["immutable_parameters"] if k != "data_source"
+    ]
+
+    # KLEN card registered under KMID's card-rule ID fails origin while passing every other segment.
+    klen_under_kmid = deepcopy(klen_card)
+    klen_under_kmid["artifact_id"] = kmid_card["artifact_id"]
+    for name, bad_artifact, expected_reason in (
+        ("klen-under-kmid-id", klen_under_kmid, "mismatch_artifact_id"),
+        ("borrowed-strategy-id", dict(kmid_card, artifact_id=borrowed_card["artifact_id"]), "mismatch_artifact_id"),
+        ("tampered-data-source", dict(kmid_card, parameters=dict(kmid_card["parameters"], data_source="other-ds")),
+         "mismatch_artifact_id"),
+        ("tampered-order-qty", dict(kmid_card, parameters=dict(kmid_card["parameters"], order_quantity=20)),
+         "mismatch_artifact_id"),
+        ("missing-data-source", no_data_source, "missing_identifier"),
+    ):
+        report = eval_artifact(name, bad_artifact)
+        assert not report["passed"]
+        assert report["segments"]["origin"] == {"status": "missing", "reason": expected_reason}
+        for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+            assert statuses(report)[seg] == "passed"
+
+    tampered_logic = deepcopy(kmid_card)
+    tampered_logic["strategy_logic"]["entry"]["long_when"]["op"] = "lt"
+    logic_report = eval_artifact("tampered-logic", tampered_logic)
+    assert not logic_report["passed"]
+    assert logic_report["segments"]["origin"] == {"status": "missing", "reason": "mismatch_artifact_id"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(logic_report)[seg] == "passed"
+
+    custom_rule = deepcopy(kmid_rule)
+    custom_rule["strategy_logic"]["entry"]["long_when"]["op"] = "lt"
+    custom_rule["strategy_logic"]["exit"]["flat_when"]["args"][0]["op"] = "lt"
+    custom_rule["strategy_logic"]["exit"]["max_holding_bars"] = {"const_param": "max_hold"}
+    custom_rule["parameters"]["max_hold"] = 5
+    custom_rule["mutation_surface"]["controls"].append({
+        "parameter_key": "max_hold",
+        "value_type": "integer",
+        "current_value": 5,
+        "allowed_range": {"min": 5, "max": 5},
+        "step": 1,
+    })
+    custom_rule["parameters"]["demand_zero"] = 0.25
+    for ctrl in custom_rule["mutation_surface"]["controls"]:
+        if ctrl["parameter_key"] == "demand_zero":
+            ctrl["current_value"] = 0.25
+            ctrl["allowed_range"] = {"min": 0.25, "max": 0.25}
+    custom_card = build_card_strategy_artifact(
+        dict(custom_rule, rule_fingerprint="rule-custom"), strategy_id="card-strategy",
+        dataset_binding=DATASET, source_ids=["src-1"])
+    assert eval_artifact("custom-positive", custom_card)["passed"]
+
+
+def test_alpha_template_origin_checks_outer_entry_fields_and_allows_evaluated_template(tmp_path, monkeypatch):
+    """Alpha-template origin checks outer strategy_id, lineage, storage_ref and summary; evaluated templates pass."""
+    from fastapi.testclient import TestClient
+    from services.registry.service import RegistryService, app as registry_app
+    from services.registry.storage import get_store, reset_store
+
+    def eval_case(name, files):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+        return run(tmp_path / name, files)
+
+    baseline = template_chain("qlib_alpha158:KMID")
+    assert eval_case("baseline", baseline)["passed"]
+
+    # Evaluated built-in template fetched through real Registry HTTP GET passes with extra summary metrics.
+    monkeypatch.setenv("REGISTRY_STORE_BACKEND", "memory")
+    reset_store()
+    try:
+        svc = RegistryService(get_store())
+        ensure_builtin_alpha_templates(svc)
+        record_alpha_template_evaluation(
+            svc, "qlib_alpha158:KMID",
+            evaluation_ref="eval-run-1",
+            evaluation_summary={"pooled_ic": 0.05, "hit_rate": 0.55},
+            duplicate_of=None,
+            status="evaluated",
+        )
+        with TestClient(registry_app, headers={"Authorization": "Bearer test-operator:operator"}) as client:
+            resp = client.get("/api/registry/entries/" + alpha_template_registry_id("qlib_alpha158:KMID"))
+            assert resp.status_code == 200, resp.text
+            evaluated_origin = resp.json()
+    finally:
+        reset_store()
+    evaluated_files = deepcopy(baseline) | {"origin.json": evaluated_origin}
+    assert eval_case("evaluated-positive", evaluated_files)["passed"]
+
+    klen_entry = template_entry("qlib_alpha158:KLEN")
+
+    def eval_origin_edit(name, change):
+        edited = deepcopy(baseline)
+        change(edited["origin.json"]["entry"])
+        return eval_case(name, edited)
+
+    cases = [
+        ("klen-strategy-id", lambda e: e.update(strategy_id=klen_entry["strategy_id"]), "mismatch_strategy_id"),
+        ("klen-lineage", lambda e: e.update(lineage=deepcopy(klen_entry["lineage"])), "mismatch_lineage"),
+        ("extra-lineage-parent", lambda e: e["lineage"].update(parent_registry_ids=["other"]), "mismatch_lineage"),
+        ("klen-summary", lambda e: e.update(evaluation_summary=deepcopy(klen_entry["evaluation_summary"])),
+         "mismatch_template_id"),
+        ("summary-family", lambda e: e["evaluation_summary"].update(family="other"), "mismatch_family"),
+        ("summary-scope", lambda e: e["evaluation_summary"].update(scope="cross_sectional"), "mismatch_scope"),
+        ("summary-status", lambda e: e["evaluation_summary"].update(status="retired"), "mismatch_status"),
+        ("summary-origin", lambda e: e["evaluation_summary"].update(origin={"library": "qlib_alpha158", "ref": "KLEN"}),
+         "mismatch_origin"),
+        ("summary-licence", lambda e: e["evaluation_summary"].update(licence="proprietary"), "mismatch_licence"),
+        ("summary-evaluation-ref", lambda e: e["evaluation_summary"].update(evaluation_ref="eval-other"),
+         "mismatch_evaluation_ref"),
+        ("spurious-duplicate-of", lambda e: e["evaluation_summary"].update(duplicate_of="qlib_alpha158:KLEN"),
+         "mismatch_duplicate_of"),
+        ("storage-ref", lambda e: e.update(storage_ref={"backend": "inline", "path": "$.entry.metadata.other"}),
+         "mismatch_storage_ref"),
+        ("missing-strategy-id", lambda e: e.pop("strategy_id"), "mismatch_strategy_id"),
+        ("missing-lineage", lambda e: e.pop("lineage"), "unreadable:KeyError"),
+        ("missing-storage-ref", lambda e: e.pop("storage_ref"), "mismatch_storage_ref"),
+        ("missing-summary", lambda e: e.pop("evaluation_summary"), "unreadable:KeyError"),
+    ]
+    for name, change, reason in cases:
+        report = eval_origin_edit(name, change)
+        assert not report["passed"], (name, report)
+        assert report["segments"]["origin"] == {"status": "missing", "reason": reason}, (name, report)
+        for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+            assert statuses(report)[seg] == "passed", (name, seg, report)
+
+    # When duplicate_of is present on the template itself, evaluation_summary.duplicate_of must match it.
+    dup_files = deepcopy(evaluated_files)
+    dup_tpl = dup_files["origin.json"]["entry"]["metadata"]["alpha_template"]
+    dup_tpl["duplicate_of"] = "qlib_alpha158:KLEN"
+    dup_files["origin.json"]["entry"]["evaluation_summary"]["duplicate_of"] = "qlib_alpha158:KLEN"
+    assert eval_case("dup-match-positive", dup_files)["passed"]
+
+    dup_mismatch = deepcopy(dup_files)
+    dup_mismatch["origin.json"]["entry"]["evaluation_summary"]["duplicate_of"] = "qlib_alpha158:OTHER"
+    dup_report = eval_case("dup-mismatch", dup_mismatch)
+    assert not dup_report["passed"]
+    assert dup_report["segments"]["origin"] == {"status": "missing", "reason": "mismatch_duplicate_of"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(dup_report)[seg] == "passed"
