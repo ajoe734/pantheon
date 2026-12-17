@@ -126,7 +126,7 @@
   "verification": {
     "new_tests": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py",
-      "result": "30 passed (19 backends, 11 publish)"
+      "result": "31 passed (19 backends, 12 publish) at the final head"
     },
     "branch_ci_commands": [
       "python3 -m pip install -r services/source_ingestion/requirements.txt",
@@ -136,7 +136,7 @@
     ],
     "storage_manifest": "unittest scripts.test_check_storage_manifest: 11 tests OK; check_storage_manifest.py exit 0",
     "source_ingestion_suite": {
-      "head_sha_tested": "bdcd0a5db06494c5bc2c06e2dee77fcb472f95a3 (the evidence commit after it adds only this file)",
+      "head_sha_tested": "bdcd0a5db06494c5bc2c06e2dee77fcb472f95a3. Later commits: merge of dev (no source_ingestion change), the measurement tool moved into the publish test module (one test added: 4,465 collected now; the 31 new tests rerun green at the final head), and this file.",
       "collected": 4464,
       "files": 171,
       "ran": 4464,
