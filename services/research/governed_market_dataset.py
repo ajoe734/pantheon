@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import statistics
 import threading
 import uuid
@@ -150,6 +151,31 @@ def selection_summary(boundary: MarketBoundary, symbols: Sequence[str], *, defau
 def store_root(env: Mapping[str, str] | None = None) -> Path:
     source = os.environ if env is None else env
     return Path(str(source.get(STORE_ROOT_ENV) or "").strip() or DEFAULT_STORE_ROOT)
+
+
+STORE_VERSION_MARKER = ".research_store_version.json"
+
+
+def read_store_version_id(root: str | Path) -> str:
+    """The ``store_version_id`` of the store directory actually read (marker ``.research_store_version.json``).
+
+    Only a missing marker means a plain working directory (``working:<hostname>``). An unreadable, malformed or
+    id-less marker is refused: it must never pass for a valid version."""
+    path = Path(root) / STORE_VERSION_MARKER
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return f"working:{socket.gethostname()}"
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GovernedMarketDatasetError("store_version_marker_invalid", f"{path}: {type(exc).__name__}") from exc
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise GovernedMarketDatasetError("store_version_marker_invalid", f"{path}: not valid JSON") from exc
+    version = value.get("store_version_id") if isinstance(value, dict) else None
+    if not isinstance(version, str) or not version.strip() or version != version.strip():
+        raise GovernedMarketDatasetError("store_version_marker_invalid", f"{path}: store_version_id missing or invalid")
+    return version
 
 
 def _require_worker() -> None:
@@ -606,6 +632,7 @@ def dataset_for(
             **boundary.summary(), "symbol_selection": selection_summary(boundary, wanted, default=symbols is None)},
         "price_adjustment": price_adjustment,
         "bars_not_point_in_time": unavailable,
+        "store_version_id": read_store_version_id(resolved_root),
     }
 
 
@@ -737,6 +764,7 @@ def _resolve_symbol_sessions(
         "source_dataset_refs": [f"daily_bars:{derived_id}"], "data_frequency": "daily",
         "records": records, "price_adjustment": price_adjustment,
         "bars_not_point_in_time": unavailable,
+        "store_version_id": read_store_version_id(resolved_root),
     }
 
 
