@@ -847,7 +847,7 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         initial = [p.read_bytes() for p in files]
         with pytest.raises((ValueError, SystemExit)):
             board.commit(cfg, {"source": base}, [plan])
-        assert [p.read_bytes() for p in files] == initial
+        assert [p.read_bytes() for p in files] == initial and not api.LOG_FILE.exists()
         return
     result = board.commit(cfg, {"source": base}, [plan])
     state = store.load_snapshot(journal)["state"]

@@ -6506,7 +6506,7 @@ def new_review_requeue_intent(
     message: str,
     timestamp: str,
 ) -> dict[str, Any]:
-    """Build the one pending dispatch intent shared by reopen and native resume."""
+    """Build the pending dispatch intent used by command_reopen."""
 
     return {
         "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
