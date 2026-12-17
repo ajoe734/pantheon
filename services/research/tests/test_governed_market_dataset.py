@@ -1428,11 +1428,27 @@ def test_unreadable_store_version_marker_is_refused(tmp_path):
         gmd.read_store_version_id(root)
 
 
+@pytest.mark.parametrize("constant", [None, "NaN", "Infinity", "-Infinity"], ids=["dangling-link", "nan", "inf", "neg-inf"])
+@pytest.mark.parametrize("sessions", [None, [END]], ids=["full", "symbol-session"])
+def test_invalid_store_version_marker_stops_both_read_paths(tmp_path, constant, sessions):
+    root = _versioned_store(tmp_path, None)
+    marker = root / gmd.STORE_VERSION_MARKER
+    if constant is None:
+        marker.symlink_to(root / "missing-marker.json")
+    else:
+        marker.write_text(f'{{"store_version_id":"v-a","meta":{constant}}}', encoding="utf-8")
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        gmd.resolve_governed_dataset(symbols=["2330.TW"] if sessions else None, sessions=sessions,
+                                     root=root, now=NOW, policy=SMALL)
+
+
 def test_symbol_session_dataset_carries_the_store_version_id(tmp_path):
     root = _versioned_store(tmp_path, "v-sessions")
-    resolved = gmd.resolve_governed_dataset(symbols=["2330.TW"], root=root, now=NOW, policy=SMALL)
+    resolved = gmd.resolve_governed_dataset(symbols=["2330.TW"], sessions=[END], root=root, now=NOW, policy=SMALL)
     assert resolved["store_version_id"] == "v-sessions"
+    assert [(r["instrument"], r["date"]) for r in resolved["records"]] == [("2330.TW", END)]
     boundary = gmd.build_market_boundary(root, policy=SMALL, now=NOW)
-    pinned = gmd.resolve_governed_dataset(symbols=["2330.TW"], snapshot_id=boundary.snapshot_id, root=root, now=NOW,
-                                          policy=SMALL)
+    pinned = gmd.resolve_governed_dataset(symbols=["2330.TW"], snapshot_id=boundary.snapshot_id, sessions=[END],
+                                          env={gmd.STORE_ROOT_ENV: str(root)}, now=NOW, policy=SMALL)
+    assert pinned["records"] == resolved["records"]
     assert pinned["store_version_id"] == "v-sessions" and pinned["dataset_id"] == boundary.snapshot_id

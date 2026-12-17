@@ -34,7 +34,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, NoReturn, Sequence
 
 STORE_ROOT_ENV = "GOVERNED_MARKET_STORE_ROOT"
 DEFAULT_STORE_ROOT = "/data/source-ingest/market_data_store"
@@ -156,6 +156,10 @@ def store_root(env: Mapping[str, str] | None = None) -> Path:
 STORE_VERSION_MARKER = ".research_store_version.json"
 
 
+def _reject_json_constant(name: str) -> NoReturn:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
 def read_store_version_id(root: str | Path) -> str:
     """The ``store_version_id`` of the store directory actually read (marker ``.research_store_version.json``).
 
@@ -163,13 +167,15 @@ def read_store_version_id(root: str | Path) -> str:
     id-less marker is refused: it must never pass for a valid version."""
     path = Path(root) / STORE_VERSION_MARKER
     try:
+        try:
+            path.lstat()  # A dangling symlink is still a marker.
+        except FileNotFoundError:
+            return f"working:{socket.gethostname()}"
         raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return f"working:{socket.gethostname()}"
     except (OSError, UnicodeDecodeError) as exc:
         raise GovernedMarketDatasetError("store_version_marker_invalid", f"{path}: {type(exc).__name__}") from exc
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, parse_constant=_reject_json_constant)
     except ValueError as exc:
         raise GovernedMarketDatasetError("store_version_marker_invalid", f"{path}: not valid JSON") from exc
     version = value.get("store_version_id") if isinstance(value, dict) else None
