@@ -270,7 +270,8 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
 
 
 _RUN_FILE_SYMBOL_KEYS = ("symbol", "symbol_canonical")
-_RUN_FILE_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date", "event_time")
+_RUN_FILE_DATE_KEYS = ("trade_date", "as_of_date", "date", "event_time")
+_RUN_FILE_FALLBACK_DATE_KEYS = ("session_date",)
 _RUN_FILE_MARKET_KEYS = ("market", "venue", "exchange")
 
 
@@ -330,19 +331,27 @@ def _extract_iso_day(value: Any) -> str | None:
 
 
 def _resolve_envelope_day(sources: Sequence[Mapping[str, Any]]) -> tuple[bool, str | None, int | None]:
-    """Resolve the effective trade date across ``sources`` in ``DailyBarsStore`` field precedence."""
-    saw_date_key = False
-    for idx, src in enumerate(sources):
-        for key in _RUN_FILE_DATE_KEYS:
-            val = src.get(key)
-            if not _has_present_value(val):
-                continue
-            saw_date_key = True
-            iso_day = _extract_iso_day(val)
-            if iso_day is not None:
-                return True, iso_day, idx
-            break
-    return saw_date_key, None, None
+    """Resolve the effective trade date across ``sources`` in ``DailyBarsStore`` field precedence.
+
+    Checks the official ``DailyBarsStore`` date keys (``trade_date``, ``as_of_date``, ``date``,
+    ``event_time``) across all ``sources`` first. Only when none of those keys are present
+    anywhere in ``sources`` does it fall back to ``session_date`` to preserve cross-day protection.
+    """
+    for key_group in (_RUN_FILE_DATE_KEYS, _RUN_FILE_FALLBACK_DATE_KEYS):
+        saw_date_key = False
+        for idx, src in enumerate(sources):
+            for key in key_group:
+                val = src.get(key)
+                if not _has_present_value(val):
+                    continue
+                saw_date_key = True
+                iso_day = _extract_iso_day(val)
+                if iso_day is not None:
+                    return True, iso_day, idx
+                break
+        if saw_date_key:
+            return True, None, None
+    return False, None, None
 
 
 def _mapping_for_other_day(mapping: Mapping[str, Any], target_day: str) -> bool:
