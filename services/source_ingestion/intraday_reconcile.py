@@ -294,6 +294,10 @@ def _symbol_text(value: Any) -> str | None:
     return None
 
 
+def _valid_symbol_value(value: Any) -> bool:
+    return _symbol_text(value) is not None
+
+
 def _has_present_value(value: Any) -> bool:
     return value is not None and (not isinstance(value, str) or bool(value.strip()))
 
@@ -489,6 +493,55 @@ def _extract_run_file_market_evidence(
 
 def _extract_run_file_markets(sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
     return _extract_run_file_market_evidence(sym, day, body, meta)[0]
+
+
+def _resolve_same_day_canonical_symbol(
+    sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]
+) -> str | None:
+    """Return a same-day effective canonical symbol for a DIFFERENT bare code than ``sym``, or ``None``.
+
+    Follows ``DailyBarsStore.extract_rows`` symbol and trade-date precedence across
+    ``(normalized_row, meta)`` (falling back to ``body['symbol_canonical']`` when the envelope
+    names no symbol), and only matches when the source's resolved date agrees with ``day``
+    (or carries no date key). Used before selection/report filtering and bucketing so a line
+    whose raw ``body.symbol`` belongs to another stock cannot hide a canonical identity
+    contradiction for ``day``.
+    """
+    body_bare = _bare(sym)
+    raw_norm = meta.get("normalized_row")
+    norm = raw_norm if isinstance(raw_norm, Mapping) else None
+    envelope_sources: tuple[Mapping[str, Any], ...] = (norm, meta) if norm is not None else (meta,)
+    saw_date_key, resolved_day, _ = _resolve_envelope_day(envelope_sources)
+    envelope_day_ok = (not saw_date_key) or (resolved_day == day)
+
+    candidate: str | None = None
+    if envelope_day_ok:
+        if norm is not None:
+            for src in (norm, meta):
+                for key in ("symbol_canonical", "symbol"):
+                    text = _symbol_text(src.get(key))
+                    if text is not None:
+                        candidate = text.upper()
+                        break
+                if candidate is not None:
+                    break
+        else:
+            for key in ("symbol_canonical", "symbol"):
+                text = _symbol_text(meta.get(key))
+                if text is not None:
+                    candidate = text.upper()
+                    break
+
+    if candidate is None:
+        saw_body_date, body_resolved_day, _ = _resolve_envelope_day((body,))
+        if (not saw_body_date) or (body_resolved_day == day):
+            text = _symbol_text(body.get("symbol_canonical"))
+            if text is not None:
+                candidate = text.upper()
+
+    if candidate is None or _bare(candidate) == body_bare:
+        return None
+    return candidate
 
 
 def _bare(symbol: str) -> str:
@@ -908,11 +961,29 @@ class OfficialDaily:
                         meta = raw_meta
                     else:
                         raise TypeError("metadata must be a mapping")
-                    raw_body = meta.get("body") or meta.get("normalized_row") or rec
+                    raw_norm_val = meta.get("normalized_row")
+                    norm = raw_norm_val if isinstance(raw_norm_val, Mapping) else None
+                    raw_body = meta.get("body") or raw_norm_val or rec
                     body = json.loads(raw_body) if isinstance(raw_body, str) else raw_body
                     if not isinstance(body, Mapping):
                         raise TypeError("body must be a mapping")
-                    raw_sym, raw_day = body["symbol"], body["date"]
+                    raw_day = body["date"]
+                    raw_sym_from_body_symbol = _valid_symbol_value(body.get("symbol"))
+                    raw_sym_from_meta = False
+                    if raw_sym_from_body_symbol:
+                        raw_sym = body["symbol"]
+                    elif _valid_symbol_value(body.get("symbol_canonical")):
+                        raw_sym = body["symbol_canonical"]
+                    elif body is norm and _valid_symbol_value(meta.get("symbol_canonical")):
+                        raw_sym = meta["symbol_canonical"]
+                        raw_sym_from_meta = True
+                    elif body is norm and _valid_symbol_value(meta.get("symbol")):
+                        raw_sym = meta["symbol"]
+                        raw_sym_from_meta = True
+                    elif "symbol" in body or "symbol_canonical" in body:
+                        raw_sym = body.get("symbol")
+                    else:
+                        raise KeyError("symbol")
                     sym = str(raw_sym).strip().upper()
                 except KeyError:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
@@ -920,7 +991,7 @@ class OfficialDaily:
                 except (ValueError, TypeError, AttributeError):
                     skip(SKIP_PARSE_FAILED, _skipped_identity(rec, body))
                     continue
-                sym_ok = raw_sym is not None and bool(str(raw_sym).strip())
+                sym_ok = _valid_symbol_value(raw_sym)
                 day_present = _has_present_value(raw_day)
                 day = validate_trade_date(raw_day) if isinstance(raw_day, str) else None
                 if _is_provisional(meta):
@@ -941,6 +1012,10 @@ class OfficialDaily:
                     report.observe(day)
                 if selection is None or day in selection.days:
                     dates.add(day)
+                if raw_sym_from_meta and sym_ok:
+                    saw_env_day, resolved_env_day, _ = _resolve_envelope_day((norm, meta) if norm is not None else (meta,))
+                    if saw_env_day and resolved_env_day != day:
+                        sym_ok = False
                 if not sym_ok:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
@@ -950,20 +1025,45 @@ class OfficialDaily:
                     skip(_skip_category(body), (_bare(sym), day))  # not an official bar
                     continue
                 counts["official_rows"] += 1
-                if selection is not None and not selection.includes(sym, day):
-                    continue
-                if report is not None and (day not in report.rows or _bare(sym) not in report.symbols):
-                    continue
-                claims, avail, identity_conflict = _extract_run_file_market_evidence(sym, day, body, meta)
-                bucket = rows if report is None else report.rows[day]
-                bucket.append(OfficialRow(
-                    sym, day, *vals, avail,
-                    {"path": path.relative_to(base).as_posix(), "line": number,
-                     "line_sha256": _sha256(line), "source_id": rec.get("source_id")},
-                    claims[0] if len(claims) == 1 else None,
-                    market_claims=claims,
-                    identity_conflict=identity_conflict,
-                ))
+                ref = {
+                    "path": path.relative_to(base).as_posix(),
+                    "line": number,
+                    "line_sha256": _sha256(line),
+                    "source_id": rec.get("source_id"),
+                }
+                primary_selected = (
+                    (selection is None or selection.includes(sym, day))
+                    and (report is None or (day in report.rows and _bare(sym) in report.symbols))
+                )
+                if primary_selected:
+                    claims, avail, identity_conflict = _extract_run_file_market_evidence(sym, day, body, meta)
+                    row_sym = sym
+                    if identity_conflict and not raw_sym_from_body_symbol:
+                        row_sym = _bare(sym)
+                        claims = ()
+                    bucket = rows if report is None else report.rows[day]
+                    bucket.append(OfficialRow(
+                        row_sym, day, *vals, avail,
+                        ref,
+                        claims[0] if len(claims) == 1 else None,
+                        market_claims=claims,
+                        identity_conflict=identity_conflict,
+                    ))
+                canon_sym = _resolve_same_day_canonical_symbol(sym, day, body, meta)
+                if canon_sym is not None:
+                    canon_selected = (
+                        (selection is None or selection.includes(canon_sym, day))
+                        and (report is None or (day in report.rows and _bare(canon_sym) in report.symbols))
+                    )
+                    if canon_selected:
+                        bucket = rows if report is None else report.rows[day]
+                        bucket.append(OfficialRow(
+                            _bare(canon_sym), day, *vals, None,
+                            dict(ref),
+                            None,
+                            market_claims=(),
+                            identity_conflict=True,
+                        ))
         if report is not None:
             window = report.window()
             selection = _OfficialSelection(frozenset(window), report.symbols)
