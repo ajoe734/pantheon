@@ -4,8 +4,8 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "base_commit": "cf8cbd8f7940661505e015f0917fd04ae6f41337",
-  "tested_source_commit": "417f0e4aea47657287f34612ee9b48f341ab762e",
+  "base_commit": "b6006ce664740b185c3563cdf506ef7bf3d771e6",
+  "tested_source_commit": "2bdd7068640e62dffa8f3317b43a62ad7242491b",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -18,7 +18,7 @@
       "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
       "scripts/report_intraday_reconciliation.py build_report (write=False)"
     ],
-    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev cf8cbd8f7940661505e015f0917fd04ae6f41337.",
+    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev b6006ce664740b185c3563cdf506ef7bf3d771e6.",
     "caller_check": "Searched services/, scripts/, and acceptance/ for _extract_run_file_markets, _resolve_official_row, OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
     "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
   },
@@ -194,6 +194,11 @@
         "reopen_db8536c53e": "P1-formal-date: DailyBarsStore.write_records wrote both rows on DAY (daily_bars official_row_conflict/0 bars), while run_files bucketed by body.date so full/scoped only saw TWSE and build_report, initial reconcile, and readmit_after_refetch all passed with 271 readable bars. P1-bare-meta-avail: daily_bars held pending_official at 09:00Z/10:00Z, while run_files ignored meta.available_time when normalized_row was absent and bare/coarse meta produced no meta_claims, passing 09:00Z/10:00Z (271 bars) and 2099 build_report. P2-primary-ref-cap: source_refs.official was line 9 while official_rows held lines 1..8 (9 distinct refs).",
         "candidate_417f0e4aea": "P1-formal-date: _resolve_other_day_formal_row mirrors DailyBarsStore.extract_rows trade-date and OHLCV resolution in OfficialDaily._read_snapshot after all skip checks, rejecting both orders and encodings across daily_bars, run_files (full/scoped), build_report, initial reconcile, readmit_after_refetch, and prior pass/readmitted reruns (official_row_conflict, 0 bars, both refs preserved) while preserving 2026-11-09 no-borrow and provisional/missing-field skip rules. P1-bare-meta-avail: _extract_run_file_market_evidence enforces meta_formal_row available_time when normalized_row is absent, holding 09:00Z initial, 10:00Z readmit, 2099 build_report, and prior-pass/readmitted reruns at pending_official (0 bars) and passing at 12:00Z (271 bars) without leaking foreign/other-day timestamps. P2-primary-ref-cap: _resolve_official_row ensures selected official_rows indices always contain chosen_idx within MAX_OFFICIAL_ROW_REFS=8 ([1..7, 9] for 9 rows; 2,893 B; 8 distinct line_sha256s across official + official_rows) while official_rows_sha256 still detects line-8 mutations."
       },
+      "unified_formal_id_and_cross_day_suffix_repro": {
+        "scenario": "P1-A: DAY=2026-11-10 line 1 _line(None, normalized_row=_quote('2330', trade_date=DAY, symbol_canonical='2330.TWSE', market='TW')) + line 2 n=_quote('2330', day='2026-11-09', trade_date=DAY, market='TW', available_time=AVAIL) with n['symbol'] deleted and _line(None, normalized_row=n, symbol_canonical='2330.TPEX') or symbol='2330.TPEX' (both orders, plus outer event_time='2026-11-11T06:30:00Z'), plus 2026-11-09 no-borrow and provisional/missing-field controls. P1-B: n=_quote('2330', day=DAY, trade_date='2026-11-09', market='TW', volume=REGULAR+sum(CATS.values()), available_time=AVAIL) across symbol_canonical-only (del n['symbol']), symbol='2330.TWSE', bare+symbol_canonical, and separate body+normalized_row paired with DAY _twse_components('2330') and same-day controls.",
+        "reopen_9e25d31e3a": "P1-A: DailyBarsStore.write_records wrote 2 rows on DAY (0 rejected, daily_bars conflict/0 bars), while run_files _read_snapshot skipped line 2 as missing_required_field before formal resolution so full/scoped retained only 1 row and build_report, initial reconcile, 09:30Z refetch/10:00Z readmit, and prior pass/readmitted reruns all passed with 271 readable bars. P1-B: DailyBarsStore wrote only 2026-11-09, while run_files unconditionally extracted sym/row.symbol suffix claims without verifying trade_date parity and passed build_report, initial reconcile, and readmit (271 bars) for symbol_canonical-only and symbol='2330.TWSE'.",
+        "candidate_2bdd706864": "P1-A: OfficialDaily._read_snapshot resolves complete formal DailyBarsStore identity via _resolve_run_file_formal_identity before skipping/indexing without relaxing provisional or genuinely missing-field skips; both orders and outer keys retain both conflicting sources on DAY, quarantine across daily_bars, run_files (full/scoped), build_report, initial reconcile, 09:30Z refetch/10:00Z readmit, and prior pass/readmitted reruns (0 readable bars), and never borrow onto 2026-11-09. P1-B: _extract_run_file_market_evidence guards body_claims with other_day_formal and checks _mapping_matches_target before suffix extraction, and OfficialDaily._read_snapshot stores _bare(sym) on run_files OfficialRow records so _row_markets never re-extracts unverified suffixes; all contradictory-date representations produce market=None, market_claims=(), and fail closed with component_market_unbound_or_mismatch (0 readable bars) across build_report, initial reconcile, and readmit while same-day controls pass (271 bars)."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -211,6 +216,7 @@
         "Pre-filter formal trade-date conflict resolution (_resolve_other_day_formal_row, _resolve_formal_daily_bars_day, _formal_daily_bars_ohlcv) detects contradictory DailyBarsStore formal trade dates vs body.date before selection and report filtering without relaxing skip rules or cross-day no-borrow.",
         "Formal metadata rows without normalized_row (including bare symbol and coarse market='TW') constrain available_time via meta_formal_row in _extract_run_file_market_evidence across initial reconcile, readmit_after_refetch, build_report, and prior pass/readmitted reruns.",
         "Primary chosen official ref (source_refs.official) is always retained inside source_refs.official_rows within MAX_OFFICIAL_ROW_REFS=8, capping total distinct retained refs per record at <=8 even when the winning venue-qualified row appears after line 8.",
+        "Unified formal identity and trade-date resolution (_resolve_run_file_formal_identity, other_day_formal guard in _extract_run_file_market_evidence, bare OfficialRow.symbol in run_files) prevents skipping outer-symbol formal rows before resolution and blocks contradictory-date suffix cross-day binding across all representations while keeping provisional and genuinely missing-field skips intact.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -221,21 +227,21 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 253,
+      "passed": 261,
       "skipped": 0,
       "failed": 0,
       "exit": 0
     },
     "acceptance_compat": {
-      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short (2x174 bounded node batches)",
+      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
       "passed": 348,
       "skipped": 0,
       "failed": 0,
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (253 focused + 88 reconcile + 89 remaining across 6 files)",
-      "passed": 430,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (261 focused + 88 reconcile + 89 remaining across 6 files)",
+      "passed": 438,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
