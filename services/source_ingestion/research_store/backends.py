@@ -99,7 +99,6 @@ class LocalDirBackend(Backend):
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
         self._tmp = self.root / ".tmp"
 
     def _path(self, name: str) -> Path:

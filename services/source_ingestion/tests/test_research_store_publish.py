@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import random
+import sqlite3
 import subprocess
 import sys
 import time
@@ -39,11 +40,12 @@ def build_store(root: Path) -> DailyBarsStore:
     # a keyed dataset with a per-date manifest
     base = root / "keyed" / "tw_institutional_flow"
     for day in DAYS[:2]:
-        write(base / f"date={day}" / "part-g1.jsonl.gz", gzip.compress(f"flow {day}".encode(), mtime=0))
+        part = gzip.compress(f"flow {day}".encode(), mtime=0)
+        write(base / f"date={day}" / "part-g1.jsonl.gz", part)
         write(base / "_manifest" / f"date={day}.json", json.dumps(
             {"generation": 1, "content_digest": f"k-{day}", "files": [
                 {"path": f"date={day}/part-g1.jsonl.gz",
-                 "bytes": len(gzip.compress(f"flow {day}".encode(), mtime=0))}]}))
+                 "bytes": len(part)}]}))
     # run-file datasets (plain), one of them a duplicate
     write(root / "normalized/tw_price_daily/date=2026-11-13/run-1.jsonl", "price rows\n")
     write(root / "normalized/tw_institutional_flow/date=2026-11-13/run-1.jsonl", "flow rows\n")
@@ -343,6 +345,67 @@ def test_a_changed_file_with_the_same_size_is_rehashed_by_the_cache(env):
     assert run(root, backend, 1, hash_cache=cache).changed_datasets == ["normalized/tw_index_daily"]
 
 
+def test_a_part_shorter_than_its_manifest_declares_blocks_the_version(env):
+    root, store, backend, _ = env
+    day = DAYS[0]
+    part = root / "daily_bars" / store.read_manifest(day)["files"][0]["path"]
+    part.write_bytes(b"x")
+    assert not store.verify_day(day)["verified"]
+    with pytest.raises(pub.PublishError, match="has 1 bytes, its manifest declares"):
+        run(root, backend)
+    assert backend.list("") == []
+
+
+def test_a_size_mismatch_retries_the_whole_date(tmp_path):
+    root = tmp_path / "store"
+    backend = LocalDirBackend(tmp_path / "bucket")
+    manifest = root / "keyed/flow/_manifest/date=2026-12-17.json"
+    rel = "date=2026-12-17/part-g1.jsonl.gz"
+    write(manifest, json.dumps({"files": [{"path": rel, "bytes": 42}], "content_digest": "old"}))
+    write(root / "keyed/flow" / rel, b"x")
+    replacement = rel.replace("g1", "g2")
+
+    def swap(path):
+        if path == f"keyed/flow/{rel}":
+            write(root / "keyed/flow" / replacement, b"new")
+            write(manifest, json.dumps({"files": [{"path": replacement, "bytes": 3}], "content_digest": "new"}))
+
+    assert run(root, backend, hasher_hook=swap).status == "published"
+    version = pub.latest_version(backend, "tw-market")
+    assert version["dataset_digests"]["keyed/flow"] == {"2026-12-17": "new"}
+    assert set(files_of(backend, version, "keyed/flow")) == {
+        manifest.relative_to(root).as_posix(), f"keyed/flow/{replacement}"}
+
+
+def test_missing_part_size_is_not_verifiable(env):
+    root, store, backend, _ = env
+    doc = store.read_manifest(DAYS[0])
+    del doc["files"][0]["bytes"]
+    write(root / f"daily_bars/_manifest/date={DAYS[0]}.json", json.dumps(doc))
+    with pytest.raises(pub.PublishError, match="bytes"):
+        run(root, backend)
+    assert backend.list("versions/") == []
+
+
+def test_outputs_inside_the_store_are_refused_before_any_write(env, capsys):
+    root, _, backend, tmp_path = env
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    counts = pub.scope_counts(root)
+    for target, cache, label in ((alias / "published", None, "backend directory"),
+                                 (backend.root, alias / "hash.sqlite", "hash cache")):
+        with pytest.raises(pub.PublishError, match=label):
+            run(root, LocalDirBackend(target), hash_cache=cache)
+        args = ["--store", str(root), "--backend", f"local:{target}", "--reason", "scheduled"]
+        if cache:
+            args.extend(["--hash-cache", str(cache)])
+        for flags in (["--dry-run"], []):
+            assert pub.main(args + flags) == 1
+            assert label in capsys.readouterr().err
+    assert not (root / "published").exists() and not (root / "hash.sqlite").exists()
+    assert pub.scope_counts(root) == counts and backend.list("") == []
+
+
 # -- measurement tool (task acceptance 7; run as a module, not collected as tests) -------------------------------------
 # python -m services.source_ingestion.tests.test_research_store_publish --work <empty dir> --scale 0.10
 # Builds a store with the hosted file counts and bytes of 2026-12-17 scaled by --scale, then runs a full publish and an
@@ -409,7 +472,7 @@ def build(root: Path, scale: float, seed: int = 7) -> dict[str, int]:
 
 def add_day(root: Path, scale: float, day: str = "2026-12-31") -> None:
     """One more trading day: a daily_bars date plus its share of run files (what a day adds on hosted)."""
-    rng = random.Random(99)
+    rng = random.Random(day)
     parts = []
     for n in range(max(1, round(DAILY_BARS[0] / DAILY_BARS[2]))):
         rel = f"market=TW/date={day}/part-g1-{n}.parquet"
@@ -491,6 +554,8 @@ def main() -> int:
     factor = HOSTED_FILES / full["files"]
     small, large = _single_list_rss(work, round(12_566 * args.scale)), _single_list_rss(work, 12_566)
     growth = round(large - small, 1)  # what the largest dataset's list adds going from the scaled to the hosted size
+    with sqlite3.connect(f"file:{cache}?mode=ro", uri=True) as db:
+        entries = db.execute("SELECT COUNT(*) FROM research_store_hash_cache").fetchone()[0]
     report = {
         "scale": args.scale, "built": built, "full_publish": full, "incremental_publish_one_day": incremental,
         "incremental_publish_one_day_with_hash_cache": incremental_cached,
@@ -503,7 +568,7 @@ def main() -> int:
             "incremental_seconds": round(incremental["seconds"] * factor, 1),
             "incremental_seconds_with_hash_cache": round(incremental_cached["seconds"] * factor, 1),
             "hash_cache_bytes": cache.stat().st_size if cache.exists() else None,
-            "hash_cache_entries": built["files"],
+            "hash_cache_entries": entries,
         },
         "limit_peak_rss_mib": 256, "cpu_count": os.cpu_count(),
     }
@@ -513,25 +578,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-def test_a_part_shorter_than_its_manifest_declares_blocks_the_version(env):
-    root, store, backend, tmp_path = env
-    part = next((root / "daily_bars").rglob("part-g1-0.parquet"))
-    part.write_bytes(b"x")
-    with pytest.raises(pub.PublishError, match="declares"):
-        pub.publish(root, backend, "tw-market", "scheduled", now=T0)
-    assert backend.list("") == []
-
-
-def test_outputs_inside_the_store_are_refused_before_any_write(env, capsys):
-    root, store, backend, tmp_path = env
-    for kwargs, out in (({"hash_cache": root / "hash.sqlite"}, None), ({}, LocalDirBackend(root / "published"))):
-        with pytest.raises(pub.PublishError, match="inside the store root"):
-            pub.publish(root, out or backend, "tw-market", "scheduled", now=T0, **kwargs)
-    assert not (root / "published").exists() or not any((root / "published").rglob("*.json"))
-    assert backend.list("") == []
-    assert pub.main(["--store", str(root), "--backend", f"local:{root / 'published'}", "--reason", "scheduled",
-                     "--dry-run"]) == 1
-    assert pub.main(["--store", str(root), "--backend", f"local:{tmp_path / 'b2'}", "--reason", "scheduled",
-                     "--hash-cache", str(root / "h.sqlite"), "--dry-run"]) == 1

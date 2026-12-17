@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from .backends import Backend, BackendConflict, ContentMismatch, open_backend
+from .backends import Backend, BackendConflict, ContentMismatch, LocalDirBackend, open_backend
 from .manifest import (
     build_dataset_list, build_version_manifest, format_timestamp, object_name, parse_dataset_list,
     parse_version_manifest, serialize_version_manifest, version_name, version_prefix,
@@ -28,7 +28,7 @@ from .manifest import (
 _CHUNK = 1 << 20
 DEFAULT_FAMILY = "tw-market"
 CACHE_RACY_NS = 2_000_000_000  # a file modified within 2 s of being hashed is not cached (it may still change)
-CACHE_ENTRY_CAP = 200_000  # hash cache cap in entries; about 150 bytes each
+CACHE_ENTRY_CAP = 200_000  # hash cache cap in entries; about 240 bytes each
 STABLE_RETRIES = 5
 
 
@@ -219,17 +219,19 @@ def _per_date_manifests(root: Path, dataset: str) -> list[Path]:
     return sorted(p for p in manifest_dir.glob("date=*.json") if p.is_file())
 
 
-def _date_set(root: Path, dataset: str, manifest_path: Path) -> tuple[bytes, list[tuple[str, Path, int | None]]]:
+def _date_set(root: Path, dataset: str, manifest_path: Path) -> tuple[bytes, list[tuple[str, Path, int]]]:
     """The manifest bytes of one date and the part files it names as ``(store-relative path, absolute path,
     declared bytes)``."""
     raw = manifest_path.read_bytes()
     try:
         doc = json.loads(raw)
-        names = [(str(f["path"]), None if f.get("bytes") is None else int(f["bytes"])) for f in doc.get("files", ())]
+        names = [(f["path"], f["bytes"]) for f in doc["files"]]
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise PublishError(f"{manifest_path} is not a readable manifest: {exc}") from exc
-    parts: list[tuple[str, Path, int | None]] = []
+    parts: list[tuple[str, Path, int]] = []
     for name, declared in names:
+        if not isinstance(name, str) or type(declared) is not int or declared < 0:
+            raise PublishError(f"{manifest_path} has an invalid part path or byte count")
         rel = os.path.normpath(f"{dataset}/{name}")
         if rel.startswith("..") or os.path.isabs(rel) or not rel.startswith(f"{dataset}/"):
             raise PublishError(f"{manifest_path} names a path outside its dataset: {name}")
@@ -249,7 +251,7 @@ def _read_date(root: Path, dataset: str, manifest_path: Path, hasher: Hasher) ->
                 "abs": manifest_path}]
         for rel, path, declared in parts:
             sha, size = hasher.hash_file(rel, path)
-            if declared is not None and size != declared:
+            if size != declared:
                 # the bytes read must match the generation the manifest declares (the store's verify_day rule)
                 raise _Unstable(f"{rel} has {size} bytes, its manifest declares {declared}")
             day.append({"path": rel, "sha256": sha, "size": size, "abs": path})
@@ -399,20 +401,11 @@ def writer_identity() -> dict[str, str]:
     }
 
 
-def _inside(path: Path, root: Path) -> bool:
-    path, root = path.resolve(), root.resolve()
-    return path == root or root in path.parents
-
-
-def check_outputs_outside_store(root: Path, backend: Backend | None, hash_cache: str | Path | None) -> None:
-    """An output (local backend directory, hash cache file) under the store root would be published as input."""
-    outputs = []
-    if backend is not None and getattr(backend, "root", None) is not None:
-        outputs.append(("backend directory", Path(backend.root)))
-    if hash_cache:
-        outputs.append(("hash cache", Path(hash_cache)))
-    for label, path in outputs:
-        if _inside(path, root):
+def _check_outputs(root: Path, backend_root: str | Path | None, hash_cache: str | Path | None) -> None:
+    """Reject local outputs before creating anything that would change the input dataset inventory."""
+    root = root.resolve()
+    for label, path in (("backend directory", backend_root), ("hash cache", hash_cache)):
+        if path and Path(path).resolve().is_relative_to(root):
             raise PublishError(f"{label} {path} is inside the store root {root}; choose a path outside it")
 
 
@@ -427,7 +420,7 @@ def publish(
     root = Path(store_root)
     if not root.is_dir():
         raise PublishError(f"store root {root} is not a directory")
-    check_outputs_outside_store(root, backend, hash_cache)
+    _check_outputs(root, backend.root if isinstance(backend, LocalDirBackend) else None, hash_cache)
     parent = latest_version(backend, family)
     cache = HashCache(hash_cache) if hash_cache else None
     hasher = Hasher(cache, hasher_hook)
@@ -516,22 +509,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.family not in SCOPES:
         parser.error(f"unknown family {args.family!r}")
-    if args.dry_run:
-        try:
-            cache_path = args.hash_cache
-            backend_root = args.backend[6:] if args.backend.startswith("local:") else None
-            check_outputs_outside_store(Path(args.store), None, cache_path)
-            if backend_root:
-                check_outputs_outside_store(Path(args.store), None, backend_root)
-        except PublishError as exc:
-            print(f"publish failed: PublishError: {exc}", file=sys.stderr)
-            return 1
-        started = time.monotonic()
-        counts = scope_counts(args.store, SCOPES[args.family])
-        print(json.dumps({"dry_run": True, "family": args.family, **counts,
-                          "seconds": round(time.monotonic() - started, 3)}, sort_keys=True))
-        return 0
     try:
+        if args.dry_run:
+            backend_root = args.backend.removeprefix("local:") if args.backend.startswith("local:") else None
+            _check_outputs(Path(args.store), backend_root, args.hash_cache)
+            started = time.monotonic()
+            counts = scope_counts(args.store, SCOPES[args.family])
+            print(json.dumps({"dry_run": True, "family": args.family, **counts,
+                              "seconds": round(time.monotonic() - started, 3)}, sort_keys=True))
+            return 0
         build_version_manifest(family=args.family, datasets={}, dataset_digests={}, parent_version_id=None,
                                created_at=format_timestamp(datetime.now(timezone.utc)), writer={}, reason=args.reason,
                                known_defects=[])  # validates --reason before anything is read or written
