@@ -270,7 +270,8 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
 
 
 _RUN_FILE_SYMBOL_KEYS = ("symbol", "symbol_canonical")
-_RUN_FILE_DATE_KEYS = ("date", "trade_date", "as_of_date", "session_date", "event_time")
+_RUN_FILE_EXPLICIT_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date")
+_RUN_FILE_DATE_KEYS = (*_RUN_FILE_EXPLICIT_DATE_KEYS, "event_time")
 _RUN_FILE_MARKET_KEYS = ("market", "venue", "exchange")
 
 
@@ -282,6 +283,14 @@ def _symbol_text(value: Any) -> str | None:
     return None
 
 
+def _has_present_value(value: Any) -> bool:
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
+def _mapping_has_any_key(mapping: Mapping[str, Any], keys: Sequence[str]) -> bool:
+    return any(_has_present_value(mapping.get(k)) for k in keys)
+
+
 def _same_bare_symbol(candidate: Any, target_bare: str) -> bool:
     text = _symbol_text(candidate)
     return bool(target_bare) and text is not None and _bare(text) == target_bare
@@ -290,19 +299,16 @@ def _same_bare_symbol(candidate: Any, target_bare: str) -> bool:
 def _mapping_for_other_symbol(mapping: Mapping[str, Any], target_bare: str) -> bool:
     for key in _RUN_FILE_SYMBOL_KEYS:
         val = mapping.get(key)
-        if val is None or (isinstance(val, str) and not val.strip()):
+        if not _has_present_value(val):
             continue
         if not _same_bare_symbol(val, target_bare):
             return True
     return False
 
 
-def _mapping_day_matches(value: Any, target_day: str, *, key: str) -> bool:
+def _mapping_day_matches(value: Any, target_day: str) -> bool:
     if isinstance(value, datetime):
-        taipei_day = (value.astimezone(TAIPEI) if value.tzinfo else value).date().isoformat()
-        if key == "event_time":
-            return taipei_day == target_day
-        return taipei_day == target_day and value.date().isoformat() == target_day
+        return value.date().isoformat() == target_day
     if isinstance(value, date):
         return value.isoformat() == target_day
     if not isinstance(value, str):
@@ -320,30 +326,29 @@ def _mapping_day_matches(value: Any, target_day: str, *, key: str) -> bool:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return False
-    taipei_day = (dt.astimezone(TAIPEI) if dt.tzinfo else dt).date().isoformat()
-    if key == "event_time":
-        return taipei_day == target_day
-    return taipei_day == target_day and dt.date().isoformat() == target_day
+    return text[:10] == dt.date().isoformat() == target_day
 
 
 def _mapping_for_other_day(mapping: Mapping[str, Any], target_day: str) -> bool:
     if not target_day:
         return False
-    for key in _RUN_FILE_DATE_KEYS:
+    has_explicit = False
+    for key in _RUN_FILE_EXPLICIT_DATE_KEYS:
         val = mapping.get(key)
-        if val is None or (isinstance(val, str) and not val.strip()):
+        if not _has_present_value(val):
             continue
-        if not _mapping_day_matches(val, target_day, key=key):
+        has_explicit = True
+        if not _mapping_day_matches(val, target_day):
+            return True
+    if not has_explicit:
+        val = mapping.get("event_time")
+        if _has_present_value(val) and not _mapping_day_matches(val, target_day):
             return True
     return False
 
 
 def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target_day: str) -> bool:
     return not _mapping_for_other_symbol(mapping, target_bare) and not _mapping_for_other_day(mapping, target_day)
-
-
-def _has_ts_value(value: Any) -> bool:
-    return value is not None and (not isinstance(value, str) or bool(value.strip()))
 
 
 def _mapping_market_claims(
@@ -382,30 +387,38 @@ def _extract_run_file_market_evidence(
     meta_claims = _mapping_market_claims(meta, target_bare) if meta_ok else ()
 
     norm = meta.get("normalized_row")
-    norm_ok = (
-        isinstance(norm, Mapping)
-        and norm is not body
-        and meta_ok
-        and _mapping_matches_target(norm, target_bare, day)
-    )
+    if isinstance(norm, Mapping) and norm is not body:
+        norm_symbol_ok = (
+            not _mapping_for_other_symbol(norm, target_bare)
+            if _mapping_has_any_key(norm, _RUN_FILE_SYMBOL_KEYS)
+            else not _mapping_for_other_symbol(meta, target_bare)
+        )
+        norm_date_ok = (
+            not _mapping_for_other_day(norm, day)
+            if _mapping_has_any_key(norm, _RUN_FILE_DATE_KEYS)
+            else not _mapping_for_other_day(meta, day)
+        )
+        norm_ok = norm_symbol_ok and norm_date_ok
+    else:
+        norm_ok = False
     norm_claims = _mapping_market_claims(norm, target_bare) if norm_ok else ()
 
     claims = tuple(sorted(body_claims | set(meta_claims) | set(norm_claims)))
 
     raw_body_avail = body.get("available_time")
     raw_meta_avail = meta.get("available_time")
-    base_raw = raw_body_avail if _has_ts_value(raw_body_avail) else raw_meta_avail
-    avail = _parse_ts(base_raw) if _has_ts_value(base_raw) else None
+    base_raw = raw_body_avail if _has_present_value(raw_body_avail) else raw_meta_avail
+    avail = _parse_ts(base_raw) if _has_present_value(base_raw) else None
 
     if avail is not None:
         evidence_raws: list[Any] = []
-        if meta_claims and _has_ts_value(raw_meta_avail):
+        if meta_claims and _has_present_value(raw_meta_avail):
             evidence_raws.append(raw_meta_avail)
-        if norm_claims:
+        if norm_ok:
             raw_norm_avail = norm.get("available_time")
-            if _has_ts_value(raw_norm_avail):
+            if _has_present_value(raw_norm_avail):
                 evidence_raws.append(raw_norm_avail)
-            elif _has_ts_value(raw_meta_avail):
+            elif norm_claims and _has_present_value(raw_meta_avail):
                 evidence_raws.append(raw_meta_avail)
         for raw in evidence_raws:
             parsed = _parse_ts(raw)
