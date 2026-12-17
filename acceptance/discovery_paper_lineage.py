@@ -51,6 +51,7 @@ from services.registry.strategy_artifact import strategy_artifact_checksum, vali
 from services.research.replication.gate import DAILY_BAR_FREQUENCY, ReplicationGate
 from services.research.replication.gate_config import GateConfig
 from services.research.replication.mechanism_tests import MECHANISM_TESTED, MECHANISM_UNTESTED
+from services.research.template_demand_search import _digest as _template_digest
 from services.research.vectorbt.adapter.vectorbt_adapter import (
     TAIWAN_BROKER_COMMISSION_RATE, TAIWAN_EQUITY_TRANSACTION_TAX_RATE, TAIWAN_ETF_TRANSACTION_TAX_RATE)
 from services.runtime_manager.runtime_binding import RuntimeBinding, validate_binding
@@ -77,6 +78,11 @@ def approval_decision_digest(evidence):
         sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
     ).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def template_strategy_id(tenant_id, template_id):
+    """Canonical template strategy_id matching compile_template (template_demand_search.py:911)."""
+    return "template-" + _template_digest([tenant_id, template_id])[:20]
 
 
 def paper_view(root, name):
@@ -218,6 +224,8 @@ class Member:
         require(template_entry.get("owner_tenant") in (self.tenant, BUILTIN_TENANT), "foreign_template")
         template = validate_alpha_template(template_entry["metadata"]["alpha_template"])
         match(template, template_id=template_id)
+        # compile_template binds strategy_id to (tenant_id, template_id) (template_demand_search.py:911).
+        match(self.artifact, strategy_id=template_strategy_id(self.tenant, template_id))
         # Trials are counted per source family (template_demand_search); no other family's count applies.
         match(self.meta, family_id=f"template:{template['origin']['library']}:{template['family']}")
         match(template_entry, artifact_type="alpha_template", checksum=alpha_template_definition_checksum(template))
@@ -228,7 +236,8 @@ class Member:
         require(resolved(logic["signal"], params) == resolved(template["expression"], template["parameters"]),
                 "rule_differs_from_template")
         require(all(item in logic["inputs"] for item in template["inputs"]), "rule_inputs_differ_from_template")
-        require(demand in self.artifact["lineage"]["source_run_ids"], "unbound_discovery_demand")
+        require(demand in self.artifact["lineage"]["source_run_ids"]
+                and "research-demand:" + demand in self.artifact["provenance_refs"], "unbound_discovery_demand")
         return dict(kind="alpha_template", ref=ref, template_id=template_id)
 
     def oos_admission(self):

@@ -45,9 +45,9 @@ def template_entry(template_id):
                 checksum=payload.checksum, metadata=deepcopy(payload.metadata))
 
 
-def compiled(template, demand="demand"):
+def compiled(template, demand="demand", tenant=TENANT):
     return compile_template(template["metadata"]["alpha_template"], universe=["2330.TW"],
-                            demand=dict(tenant_id=TENANT, demand_id=demand),
+                            demand=dict(tenant_id=tenant, demand_id=demand),
                             source_ref="registry:" + template["registry_id"], dataset=DATASET)
 
 
@@ -227,10 +227,12 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
     })
 
 
-def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="bt-1", **publication):
+def template_chain(template_id="qlib_alpha158:KMID", demand="demand", backtest="bt-1", *,
+                   tenant=TENANT, **publication):
     template = template_entry(template_id)
     source = template["metadata"]["alpha_template"]
-    files = chain(compiled(template, demand), {"entry": template}, template_id=template_id,
+    artifact = compiled(template, demand) if tenant == TENANT else compiled(template, demand, tenant)
+    files = chain(artifact, {"entry": template}, template_id=template_id,
                   demand=demand, backtest=backtest,
                   family=f"template:{source['origin']['library']}:{source['family']}", **publication)
     entry = files["member.json"]["entry"]
@@ -468,9 +470,10 @@ def test_contradictory_admission_record_is_rejected(tmp_path, target, key, value
     assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
 
 
-def publisher_files(world, *, stage="active", risk_weight=1.0, policy=False):
+def publisher_files(world, *, stage="active", risk_weight=1.0, policy=False,
+                    compiled_tenant=publish_route.TENANT):
     """The envelope, history and binding written by the production publisher and coordinator."""
-    source = template_chain()
+    source = template_chain(tenant=compiled_tenant)
     member = source["member.json"]["entry"]
     meta = member["metadata"]
     member["owner_tenant"] = meta["tenant_id"] = publish_route.TENANT
@@ -1733,3 +1736,72 @@ def test_real_publisher_checks_envelope_producer_run_id_and_rollback_target(worl
     r_missing_rb = evaluate_world(tmp_path / "missing-rollback-target", missing_rollback)
     assert not r_missing_rb["passed"]
     assert r_missing_rb["segments"]["pool_publication"]["reason"] == "mismatch_rollback_target"
+
+
+def test_real_publisher_template_strategy_id_matches_target_tenant(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    member = files["member.json"]["entry"]
+    expected = probe.template_strategy_id(publish_route.TENANT, "qlib_alpha158:KMID")
+    assert expected == "template-83168c9bf18fe83e1c95"
+    assert member["strategy_id"] == member["metadata"]["strategy_artifact"]["strategy_id"] == expected
+    report = evaluate_world(tmp_path / "same-tenant", files)
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("foreign_tenant,expected_strategy_id", [
+    ("unrelated-tenant", "template-4c8db01964325be4dfb5"),
+    (TENANT, "template-1db62cdacc7eeb77131b"),
+])
+def test_real_publisher_rejects_cross_tenant_compiled_template_strategy_id(
+    world, tmp_path, foreign_tenant, expected_strategy_id
+):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True, compiled_tenant=foreign_tenant)
+    member = files["member.json"]["entry"]
+    assert member["strategy_id"] == member["metadata"]["strategy_artifact"]["strategy_id"] == expected_strategy_id
+    report = evaluate_world(tmp_path / "cross-tenant", files)
+    assert not report["passed"]
+    assert report["segments"]["origin"] == {"status": "missing", "reason": "mismatch_strategy_id"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(report)[seg] == "passed"
+
+
+def test_template_origin_requires_tenant_and_template_derived_strategy_id_while_preserving_card(tmp_path):
+    template = template_entry("qlib_alpha158:KMID")
+    source = template["metadata"]["alpha_template"]
+    family = f"template:{source['origin']['library']}:{source['family']}"
+
+    def build_and_eval(name, artifact):
+        files = chain(artifact, {"entry": template}, template_id="qlib_alpha158:KMID",
+                      demand="demand", backtest="bt-1", family=family)
+        entry = files["member.json"]["entry"]
+        entry["replication_proof"].update(candidate_id=entry["registry_id"])
+        entry["replication_proof"]["metadata"]["source_task_id"] = "demand"
+        return probe.evaluate(export(tmp_path / name, files), TENANT, PERSONA)
+
+    cross_tenant = build_and_eval("cross-tenant", compiled(template, "demand", "unrelated-tenant"))
+    assert not cross_tenant["passed"]
+    assert cross_tenant["segments"]["origin"] == {"status": "missing", "reason": "mismatch_strategy_id"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(cross_tenant)[seg] == "passed"
+
+    wrong_tpl = compiled(template, "demand")
+    wrong_tpl["strategy_id"] = probe.template_strategy_id(TENANT, "qlib_alpha158:KLEN")
+    wrong_tpl_report = build_and_eval("wrong-template", wrong_tpl)
+    assert not wrong_tpl_report["passed"]
+    assert wrong_tpl_report["segments"]["origin"] == {"status": "missing", "reason": "mismatch_strategy_id"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(wrong_tpl_report)[seg] == "passed"
+
+    missing_demand_ref = compiled(template, "demand")
+    missing_demand_ref["provenance_refs"] = [r for r in missing_demand_ref["provenance_refs"]
+                                           if not r.startswith("research-demand:")]
+    unbound = build_and_eval("missing-demand-ref", missing_demand_ref)
+    assert not unbound["passed"]
+    assert unbound["segments"]["origin"] == {"status": "missing", "reason": "unbound_discovery_demand"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(unbound)[seg] == "passed"
+
+    card = card_chain()
+    assert card["member.json"]["entry"]["strategy_id"] == "card-strategy"
+    card_report = probe.evaluate(export(tmp_path / "card", card), TENANT, PERSONA)
+    assert card_report["passed"], card_report
