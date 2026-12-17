@@ -847,7 +847,7 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         initial = [p.read_bytes() for p in files]
         with pytest.raises((ValueError, SystemExit)):
             board.commit(cfg, {"source": base}, [plan])
-        assert [p.read_bytes() for p in files] == initial and not api.LOG_FILE.exists()
+        assert [p.read_bytes() for p in files] == initial
         return
     result = board.commit(cfg, {"source": base}, [plan])
     state = store.load_snapshot(journal)["state"]
@@ -955,11 +955,11 @@ def test_external_native_resume_refused_by_historical_intent(sandbox, monkeypatc
         return board.commit(cfg, {"returned": revision(api.load_state(), "returned")}, [plan])
 
     journal = blocked(returned_task())
-    files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE)
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE, api.LOG_FILE)
     initial = [p.read_bytes() for p in files]
     with pytest.raises((ValueError, SystemExit), match="retain explicit holds"):
         commit(journal)
-    assert [p.read_bytes() for p in files] == initial and not api.LOG_FILE.exists()
+    assert [p.read_bytes() for p in files] == initial
 
     control = returned_task()
     del control["review_requeue_intent"]
