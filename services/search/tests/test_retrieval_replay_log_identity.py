@@ -18,6 +18,9 @@ from services.search.evaluation import replay_context, replay_rankings, run_retr
 from services.search.evaluation.replay_context import ReplayContextError, build_replay_context
 from services.search.filters import SearchAccessContext, SearchRequest
 from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+from services.search.tests.test_retrieval_eval_minimum_cohort import (
+    _install_cited_cohort,
+)
 from services.source_ingestion.connectors import SourceRecord
 
 KEY = b"isolated-log-identity-test-key"
@@ -258,20 +261,12 @@ def test_cli_duplicate_json_key_exits_2_without_opening_backend_or_metrics(monke
     vocab = ("營收", "法說", "毛利", "訂單", "庫存", "匯率", "殖利", "擴產")
     queries = [QUERY] + [" ".join(words) for words in permutations(vocab, 3)][:149]
     rows = [_row(f"q{i}", request_id=f"req-{i + 1}", query_text=q) for i, q in enumerate(queries)]
-    req0, ctx0 = _served("req-1")
+    _install_cited_cohort(monkeypatch, rows)
+    req0, ctx0 = _served(rows[0]["request_id"])
     e0 = build_replay_context(req0, ctx0, query_log_id="q0", signing_key=KEY, query_text=QUERY)
     ctx_path = tmp_path / "contexts.json"
     ctx_path.write_text(f'{{"q0": {json.dumps(e0)}, "q0": {json.dumps(e0)}}}', encoding="utf-8")
 
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (
-            rows,
-            {r["query_log_id"]: {"evi-long"} for r in rows},
-            {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []},
-        ),
-    )
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
         "--persona", "owner",

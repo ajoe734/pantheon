@@ -213,7 +213,8 @@ def _install_pipeline_spies(monkeypatch, repository: JsonlEvidenceRepository | N
     return counts
 
 
-def _signed_case_file(*, tenant_id: str, persona_id: str, decision_type: str, evidence_ids: list[str]) -> dict:
+def _signed_case_file(*, tenant_id: str, persona_id: str, decision_type: str, evidence_ids: list[str],
+                      search_request_id: str | None = None) -> dict:
     body = {
         "schema_version": "decision_case_file.v1",
         "composed_at": "2026-12-03T10:00:00+00:00",
@@ -257,8 +258,63 @@ def _signed_case_file(*, tenant_id: str, persona_id: str, decision_type: str, ev
         },
         "execution_may_read": False,
     }
+    if search_request_id:
+        body["groups"]["evidence"]["search_request_id"] = search_request_id
     digest = runner._case_file_digest(body)
     return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+
+def _meeting_request(key):
+    event = f"mtg-{key}"
+    return {
+        "source_event_id": event,
+        "request_id": f"case-file-meeting-{event}",
+        "caller_decision_type": "consult",
+    }
+
+
+def _install_meetings(monkeypatch, citations, *, tenant="default", persona="owner"):
+    """Supply closed owner decisions at the read boundary, keeping real receipt checks."""
+    meetings = {}
+    for key, sources in citations.items():
+        request = _meeting_request(key)
+        event = request["source_event_id"]
+        meetings[event] = {
+            "meeting_id": event,
+            "tenant_id": tenant,
+            "status": "closed",
+            "case_file": _signed_case_file(
+                tenant_id=tenant, persona_id=persona, decision_type="consult",
+                evidence_ids=sorted(sources), search_request_id=request["request_id"],
+            ),
+            "synthesis": {"proposals": [{
+                "citations": [f"evidence:search_excerpt:{source}" for source in sorted(sources)]
+            }]},
+        }
+
+    def get_meeting(self, event):
+        return (meetings[event], None) if event in meetings else (None, "http_404")
+
+    monkeypatch.setattr(runner.OwnerReceiptReader, "get_meeting", get_meeting)
+    monkeypatch.setattr(runner.OwnerEvidenceConfig, "from_env", lambda **kw: runner.OwnerEvidenceConfig())
+    return meetings
+
+
+def _install_log(monkeypatch, rows, *, truncated=False, duplicates=()):
+    meta = {"queries_scanned": len(rows), "queries_truncated": truncated, "duplicate_source_event_ids": duplicates}
+    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **kw: (rows, meta))
+
+
+def _install_cited_cohort(monkeypatch, rows, *, citations=None, truncated=False):
+    """Bind each cited row to a distinct owner event before signing replay contexts."""
+    if citations is None:
+        citations = {row["query_log_id"]: {"evi-long"} for row in rows}
+    for row in rows:
+        key = row["query_log_id"]
+        if key in citations:
+            row.update(_meeting_request(key))
+    _install_meetings(monkeypatch, citations)
+    _install_log(monkeypatch, rows, truncated=truncated)
 
 
 @pytest.fixture(autouse=True)
@@ -274,17 +330,12 @@ def test_cli_below_threshold_stops_before_replay_backend_evidence_and_ranx(tmp_p
     store = tmp_path / "e.jsonl"
     repository = _corpus(store)
     rows = [_row(i) for i in range(count)]
-    labels = {r["query_log_id"]: {"evi-long"} for r in rows}
+    _install_cited_cohort(monkeypatch, rows)
     contexts_path = tmp_path / "contexts.json"
     contexts_path.write_text(json.dumps({r["query_log_id"]: _signed_context(r) for r in rows}), encoding="utf-8")
     report_path = tmp_path / "report.json"
 
     counts = _install_pipeline_spies(monkeypatch, repository)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (rows, labels, {"queries_scanned": count, "queries_truncated": False, "duplicate_source_event_ids": []}),
-    )
 
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
@@ -361,11 +412,7 @@ def test_cli_below_threshold_with_owner_receipt_label_recovery_stops_before_repl
     )
 
     counts = _install_pipeline_spies(monkeypatch, repository)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (rows, {}, {"queries_scanned": 2, "queries_truncated": False, "duplicate_source_event_ids": []}),
-    )
+    _install_log(monkeypatch, rows)
 
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
@@ -393,7 +440,7 @@ def test_cli_cross_mode_and_same_mode_duplicates_cannot_reach_threshold(
 ):
     store = tmp_path / "e.jsonl"
     repository = _corpus(store)
-    rows = [_row(i, query_log_id=f"base-{i}", request_id=f"r-base-{i}") for i in range(149)]
+    rows = [_row(i, query_log_id=f"base-{i}") for i in range(149)]
     if duplicate_kind == "cross_mode":
         for mode in ("keyword", "semantic"):
             for i in range(50):
@@ -401,7 +448,6 @@ def test_cli_cross_mode_and_same_mode_duplicates_cannot_reach_threshold(
                     _row(
                         i,
                         query_log_id=f"{mode}-{i}",
-                        request_id=f"r-{mode}-{i}",
                         retrieval_mode=mode,
                     )
                 )
@@ -411,25 +457,15 @@ def test_cli_cross_mode_and_same_mode_duplicates_cannot_reach_threshold(
                 _row(
                     0,
                     query_log_id=f"same-mode-{extra}",
-                    request_id=f"r-same-{extra}",
                     retrieval_mode="hybrid",
                 )
             )
 
-    labels = {r["query_log_id"]: {"evi-long"} for r in rows}
+    _install_cited_cohort(monkeypatch, rows)
     contexts_path = tmp_path / "contexts.json"
     contexts_path.write_text(json.dumps({r["query_log_id"]: _signed_context(r) for r in rows}), encoding="utf-8")
 
     counts = _install_pipeline_spies(monkeypatch, repository)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (
-            rows,
-            labels,
-            {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []},
-        ),
-    )
 
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
@@ -452,8 +488,6 @@ def test_cli_unlabelled_unauthorized_synthetic_and_non_live_cannot_pad_149_cohor
     store = tmp_path / "e.jsonl"
     repository = _corpus(store)
     rows = [_row(i) for i in range(149)]
-    labels = {r["query_log_id"]: {"evi-long"} for r in rows}
-
     # Eligible unlabelled query + 7 ineligible/synthetic/unauthorized rows must not count toward 150.
     extra_rows = [
         _row(149, query_log_id="unlabelled-eligible", request_id="r-unlabelled"),
@@ -465,9 +499,7 @@ def test_cli_unlabelled_unauthorized_synthetic_and_non_live_cannot_pad_149_cohor
         _row(155, query_log_id="synth-req", request_id="synthetic-1"),
         _row(156, query_log_id="smoke-event", request_id="r-smk", source_event_id="smoke-2"),
     ]
-    for extra in extra_rows[1:]:
-        labels[extra["query_log_id"]] = {"evi-long"}
-    all_rows = rows + extra_rows
+    _install_cited_cohort(monkeypatch, rows + extra_rows, citations={r["query_log_id"]: {"evi-long"} for r in rows})
 
     contexts_path = tmp_path / "contexts.json"
     contexts_path.write_text(
@@ -476,15 +508,6 @@ def test_cli_unlabelled_unauthorized_synthetic_and_non_live_cannot_pad_149_cohor
     )
 
     counts = _install_pipeline_spies(monkeypatch, repository)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (
-            all_rows,
-            labels,
-            {"queries_scanned": len(all_rows), "queries_truncated": False, "duplicate_source_event_ids": []},
-        ),
-    )
 
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
@@ -507,16 +530,11 @@ def test_cli_templated_150_queries_stops_before_replay(tmp_path, monkeypatch, ca
     store = tmp_path / "e.jsonl"
     repository = _corpus(store)
     rows = [_row(i, query_text=f"台積電 {i} 營收") for i in range(150)]
-    labels = {r["query_log_id"]: {"evi-long"} for r in rows}
+    _install_cited_cohort(monkeypatch, rows)
     contexts_path = tmp_path / "contexts.json"
     contexts_path.write_text(json.dumps({r["query_log_id"]: _signed_context(r) for r in rows}), encoding="utf-8")
 
     counts = _install_pipeline_spies(monkeypatch, repository)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (rows, labels, {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}),
-    )
 
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
@@ -543,22 +561,14 @@ def test_cli_label_conflict_and_truncation_below_threshold_preserve_diagnostics_
     repository = _corpus(store)
     rows = [_row(i) for i in range(149)]
     # Add a second logged request for query 0 with a different label -> still 149 distinct queries.
-    rows.append(_row(0, query_log_id="q0-conflict", request_id="r-0-conflict"))
-    labels = {r["query_log_id"]: {"evi-long"} for r in rows}
-    labels["q0-conflict"] = {"evi-short"}
+    rows.append(_row(0, query_log_id="q0-conflict", returned_source_event_ids=["evi-short"]))
+    citations = {r["query_log_id"]: {"evi-long"} for r in rows}
+    citations["q0-conflict"] = {"evi-short"}
+    _install_cited_cohort(monkeypatch, rows, citations=citations, truncated=True)
     contexts_path = tmp_path / "contexts.json"
     contexts_path.write_text(json.dumps({r["query_log_id"]: _signed_context(r) for r in rows}), encoding="utf-8")
 
     counts = _install_pipeline_spies(monkeypatch, repository)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (
-            rows,
-            labels,
-            {"queries_scanned": len(rows), "queries_truncated": True, "duplicate_source_event_ids": []},
-        ),
-    )
 
     code = runner.main([
         "--dsn", "postgresql://unused/unused",
@@ -622,7 +632,7 @@ def test_cli_150_qualified_queries_enter_five_mode_flow_and_refuse_missing_conte
     store = tmp_path / "e.jsonl"
     repository = _corpus(store)
     rows = [_row(i) for i in range(150)]
-    labels = {r["query_log_id"]: {"evi-long"} for r in rows}
+    _install_cited_cohort(monkeypatch, rows)
     contexts_path = tmp_path / "contexts.json"
     contexts_path.write_text(json.dumps({r["query_log_id"]: _signed_context(r) for r in rows}), encoding="utf-8")
 
@@ -636,11 +646,6 @@ def test_cli_150_qualified_queries_enter_five_mode_flow_and_refuse_missing_conte
         return orig_replay_batch(*args, **kwargs)
 
     monkeypatch.setattr(runner, "replay_batch", counting_replay)
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (rows, labels, {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}),
-    )
     monkeypatch.setattr(replay_rankings, "ReplayReadOnlyBackend", lambda dsn: _SpyIndex(repository))
 
     code_ok = runner.main([
@@ -694,11 +699,7 @@ def test_cli_150_qualified_queries_enter_five_mode_flow_and_refuse_missing_conte
 
     # 4. 150 queries with truncated cohort or label mismatch remains comparison_incomplete.
     monkeypatch.setattr(replay_rankings, "ReplayReadOnlyBackend", lambda dsn: _SpyIndex(repository))
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (rows, labels, {"queries_scanned": 150, "queries_truncated": True, "duplicate_source_event_ids": []}),
-    )
+    _install_log(monkeypatch, rows, truncated=True)
     code_trunc = runner.main([
         "--dsn", "postgresql://unused/unused",
         "--persona", "owner",
@@ -711,17 +712,10 @@ def test_cli_150_qualified_queries_enter_five_mode_flow_and_refuse_missing_conte
     assert rep_trunc["comparison"]["metrics"] == []
     assert any(m["reason"] == "cohort_truncated" for m in rep_trunc["comparison"]["missing"])
 
-    mismatch_rows = list(rows) + [_row(0, query_log_id="q0-other-label", request_id="r-0-other")]
-    mismatch_labels = {**labels, "q0-other-label": {"evi-short"}}
-    monkeypatch.setattr(
-        runner,
-        "load_recorded_cohort",
-        lambda *a, **k: (
-            mismatch_rows,
-            mismatch_labels,
-            {"queries_scanned": len(mismatch_rows), "queries_truncated": False, "duplicate_source_event_ids": []},
-        ),
-    )
+    mismatch_rows = rows + [_row(0, query_log_id="q0-other-label", returned_source_event_ids=["evi-short"])]
+    citations = {r["query_log_id"]: {"evi-long"} for r in rows}
+    citations["q0-other-label"] = {"evi-short"}
+    _install_cited_cohort(monkeypatch, mismatch_rows, citations=citations)
     code_mismatch = runner.main([
         "--dsn", "postgresql://unused/unused",
         "--persona", "owner",
