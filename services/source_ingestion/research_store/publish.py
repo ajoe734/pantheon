@@ -97,15 +97,15 @@ class HashCache:
         self._db.execute("PRAGMA journal_mode=OFF")
         self._db.execute("PRAGMA synchronous=OFF")
         self._db.execute(
-            "CREATE TABLE IF NOT EXISTS h (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inode INTEGER,"
+            "CREATE TABLE IF NOT EXISTS research_store_hash_cache (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inode INTEGER,"
             " sha256 TEXT, seen INTEGER)")
         self._run = int(time.time_ns())
         self.hits = 0
 
     def lookup(self, path: str, st: os.stat_result) -> str | None:
-        row = self._db.execute("SELECT size, mtime_ns, inode, sha256 FROM h WHERE path=?", (path,)).fetchone()
+        row = self._db.execute("SELECT size, mtime_ns, inode, sha256 FROM research_store_hash_cache WHERE path=?", (path,)).fetchone()
         if row and row[:3] == (st.st_size, st.st_mtime_ns, st.st_ino):
-            self._db.execute("UPDATE h SET seen=? WHERE path=?", (self._run, path))
+            self._db.execute("UPDATE research_store_hash_cache SET seen=? WHERE path=?", (self._run, path))
             self.hits += 1
             return row[3]
         return None
@@ -113,16 +113,16 @@ class HashCache:
     def store(self, path: str, st: os.stat_result, sha256: str, hashed_at_ns: int) -> None:
         if hashed_at_ns - st.st_mtime_ns < CACHE_RACY_NS:
             return
-        self._db.execute("INSERT OR REPLACE INTO h VALUES (?,?,?,?,?,?)",
+        self._db.execute("INSERT OR REPLACE INTO research_store_hash_cache VALUES (?,?,?,?,?,?)",
                          (path, st.st_size, st.st_mtime_ns, st.st_ino, sha256, self._run))
 
     def close(self, *, prune: bool) -> None:
         """After a complete run drop entries not seen in it; always enforce the cap (oldest first)."""
         if prune:
-            self._db.execute("DELETE FROM h WHERE seen IS NOT ? ", (self._run,))
-        count = self._db.execute("SELECT COUNT(*) FROM h").fetchone()[0]
+            self._db.execute("DELETE FROM research_store_hash_cache WHERE seen IS NOT ? ", (self._run,))
+        count = self._db.execute("SELECT COUNT(*) FROM research_store_hash_cache").fetchone()[0]
         if count > self.cap:
-            self._db.execute("DELETE FROM h WHERE path IN (SELECT path FROM h ORDER BY seen ASC LIMIT ?)",
+            self._db.execute("DELETE FROM research_store_hash_cache WHERE path IN (SELECT path FROM research_store_hash_cache ORDER BY seen ASC LIMIT ?)",
                              (count - self.cap,))
         self._db.commit()
         self._db.close()
