@@ -490,8 +490,6 @@ def verify_card_artifact_identity(entry: Mapping[str, Any], artifact: Mapping[st
     Digest consistency alone is not enough: artifact_id, strategy_id and
     lineage.source_strategy_spec_id must all be bound to the registered StrategySpec.
     """
-    from services.research.strategy_spec.conversion import card_rule_artifact_id, card_rule_identity
-
     strategy_id = str(entry.get("strategy_id") or "").strip()
     if not strategy_id:
         raise CardAdmissionError("card_identity_strategy_id_missing")
@@ -509,12 +507,31 @@ def verify_card_artifact_identity(entry: Mapping[str, Any], artifact: Mapping[st
     logic, params = artifact.get("strategy_logic"), artifact.get("parameters")
     if not isinstance(logic, Mapping) or not isinstance(params, Mapping) or not params.get("data_source"):
         raise CardAdmissionError("card_identity_inputs_missing")
-    expected = card_rule_artifact_id(card_rule_identity(strategy_id, logic, params, str(params["data_source"])))
-    if artifact.get("artifact_id") != expected:
-        raise CardAdmissionError("card_identity_artifact_id_mismatch")
-    bound = ((spec.get("metadata") or {}).get("backtest_dataset") or {}).get("dataset_id")
-    if bound is not None and str(bound) != str(params["data_source"]):
+    spec_meta = spec.get("metadata") or {}
+    rule = spec_meta.get("factor_rule_v1")
+    binding = spec_meta.get("backtest_dataset")
+    if not isinstance(rule, Mapping) or not isinstance(binding, Mapping) or not binding.get("dataset_id"):
+        raise CardAdmissionError("card_identity_source_rule_missing")
+    if str(binding["dataset_id"]) != str(params["data_source"]):
         raise CardAdmissionError("card_identity_dataset_mismatch")
+    # Re-derive the expected artifact from the registered source rule and governed binding
+    # with the compiler's own function; the submitted artifact must match it.
+    from services.research.strategy_spec.conversion import build_card_strategy_artifact
+
+    try:
+        expected = build_card_strategy_artifact(
+            rule, strategy_id=strategy_id,
+            dataset_binding={"dataset_id": binding["dataset_id"],
+                             "symbols": binding.get("symbols") or params.get("symbols") or [],
+                             "bar_frequency": params.get("bar_frequency"),
+                             "source_dataset_refs": binding.get("source_dataset_refs")})
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CardAdmissionError("card_identity_source_rule_invalid") from exc
+    if artifact.get("artifact_id") != expected["artifact_id"]:
+        raise CardAdmissionError("card_identity_artifact_id_mismatch")
+    for key in ("strategy_logic", "parameters", "mutation_surface"):
+        if artifact.get(key) != expected[key]:
+            raise CardAdmissionError("card_identity_artifact_source_mismatch")
 
 
 def register_card_pass(*, registrar: Any, entry: Mapping[str, Any], demand: Mapping[str, Any],
