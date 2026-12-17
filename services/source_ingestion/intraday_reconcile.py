@@ -447,7 +447,8 @@ def _mapping_market_claims(
 
 
 def _extract_run_file_market_evidence(
-    sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]
+    sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any],
+    *, other_day_formal: bool = False,
 ) -> tuple[tuple[str, ...], datetime | None, bool]:
     """Collect explicit exchange/venue claims, effective ``available_time``, and canonical/raw conflict flag.
 
@@ -461,9 +462,9 @@ def _extract_run_file_market_evidence(
     identity cannot be read before the evidence proving it is available.
     """
     target_bare = _bare(sym)
-    body_claims: set[str] = set(_collect_market_claims(symbols=(sym,)))
-    if _mapping_matches_target(body, target_bare, day):
-        body_claims.update(_mapping_market_claims(body, target_bare, include_symbol=False))
+    body_claims: set[str] = set()
+    if (not other_day_formal) and _mapping_matches_target(body, target_bare, day):
+        body_claims.update(_mapping_market_claims(body, target_bare, include_symbol=True))
 
     raw_norm = meta.get("normalized_row")
     norm = raw_norm if isinstance(raw_norm, Mapping) else None
@@ -600,85 +601,97 @@ def _resolve_same_day_canonical_symbol(
     return candidate
 
 
-def _resolve_other_day_formal_row(
-    sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]
-) -> tuple[str, str, list[Decimal], tuple[str, ...]] | None:
-    """Return ``(symbol, formal_day, ohlcv, market_claims)`` when a line's formal ``DailyBarsStore``
-    trade date differs from ``body.date`` (``day``).
+def _first_valid_symbol(sources: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return the first present symbol/canonical string across ``sources`` in ``DailyBarsStore`` order."""
+    for src in sources:
+        for key in ("symbol_canonical", "symbol"):
+            text = _symbol_text(src.get(key))
+            if text is not None:
+                return text.upper()
+    return None
 
-    Mirrors ``DailyBarsStore.extract_rows`` across ``(normalized_row, meta)`` (or ``body`` when the
-    envelope carries no formal row for another day) so contradictory-date official rows cannot escape
-    scoped reads, reporting, initial reconciliation, or refetch readmission.
+
+@dataclass(frozen=True)
+class _FormalRunFileRow:
+    from_envelope: bool
+    symbol: str
+    day: str
+    vals: list[Decimal]
+    market_claims: tuple[str, ...]
+    symbol_conflict: bool
+
+
+def _resolve_run_file_formal_identity(
+    body: Mapping[str, Any], norm: Mapping[str, Any] | None, meta: Mapping[str, Any]
+) -> _FormalRunFileRow | None:
+    """Resolve complete formal ``DailyBarsStore`` identity for a run-file line.
+
+    Evaluates ``(normalized_row, meta)`` in ``DailyBarsStore.extract_rows`` precedence
+    first, falling back to ``body`` when the envelope carries no complete formal row.
     """
-    raw_norm = meta.get("normalized_row")
-    norm = raw_norm if isinstance(raw_norm, Mapping) else None
     formal_row: Mapping[str, Any] = norm if norm is not None else meta
     formal_sources: tuple[Mapping[str, Any], ...] = (norm, meta) if norm is not None else (meta,)
 
-    from_envelope = False
-    formal_sym: str | None = None
-    formal_day: str | None = None
-    formal_vals = _formal_daily_bars_ohlcv(formal_row, body, meta)
-    if formal_vals is not None:
+    env_vals = _formal_daily_bars_ohlcv(formal_row, body, meta)
+    if env_vals is not None:
         env_day = _resolve_formal_daily_bars_day(formal_sources)
-        if env_day is not None and env_day != day:
-            for src in formal_sources:
-                for key in ("symbol_canonical", "symbol"):
-                    text = _symbol_text(src.get(key))
-                    if text is not None:
-                        formal_sym = text.upper()
-                        break
-                if formal_sym is not None:
-                    break
-            if formal_sym is not None:
-                formal_day = env_day
-                from_envelope = True
+        env_sym = _first_valid_symbol(formal_sources)
+        if env_day is not None and env_sym is not None:
+            formal_bare = _bare(env_sym)
+            claims: set[str] = set()
+            if norm is not None:
+                norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, formal_bare)
+                meta_has_sym, meta_all_ok, meta_conflict = _mapping_symbol_state(meta, formal_bare)
+                norm_canon_only = (
+                    _has_present_value(norm.get("symbol_canonical"))
+                    and _same_bare_symbol(norm.get("symbol_canonical"), formal_bare)
+                    and not _has_present_value(norm.get("symbol"))
+                )
+                meta_raw_other = (
+                    _has_present_value(meta.get("symbol"))
+                    and not _same_bare_symbol(meta.get("symbol"), formal_bare)
+                )
+                symbol_conflict = (
+                    norm_conflict
+                    or (norm_canon_only and meta_raw_other)
+                    or (not norm_has_sym and meta_conflict)
+                )
+                if not symbol_conflict and (norm_all_ok if norm_has_sym else meta_all_ok):
+                    claims.update(_mapping_market_claims(norm, formal_bare))
+                    if not meta_has_sym or meta_all_ok:
+                        claims.update(_mapping_market_claims(meta, formal_bare))
+            else:
+                meta_has_sym, meta_all_ok, meta_conflict = _mapping_symbol_state(meta, formal_bare)
+                symbol_conflict = meta_conflict
+                if meta_has_sym and meta_all_ok and not meta_conflict:
+                    claims.update(_mapping_market_claims(meta, formal_bare))
+            return _FormalRunFileRow(
+                from_envelope=True,
+                symbol=env_sym,
+                day=env_day,
+                vals=env_vals,
+                market_claims=tuple(sorted(claims)),
+                symbol_conflict=symbol_conflict,
+            )
 
-    if not from_envelope:
-        body_day = _resolve_formal_daily_bars_day((body,))
-        body_vals = _formal_daily_bars_ohlcv(body, body, {}) if body_day is not None and body_day != day else None
-        if body_day is None or body_vals is None:
-            return None
-        formal_day = body_day
-        formal_vals = body_vals
-        for key in ("symbol_canonical", "symbol"):
-            text = _symbol_text(body.get(key))
-            if text is not None:
-                formal_sym = text.upper()
-                break
-        if formal_sym is None:
-            formal_sym = sym
-
-    assert formal_day is not None and formal_sym is not None
-    formal_bare = _bare(formal_sym)
-    claims: set[str] = set()
-    if from_envelope and norm is not None:
-        norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, formal_bare)
-        meta_has_sym, meta_all_ok, meta_conflict = _mapping_symbol_state(meta, formal_bare)
-        norm_canon_only = (
-            _has_present_value(norm.get("symbol_canonical"))
-            and _same_bare_symbol(norm.get("symbol_canonical"), formal_bare)
-            and not _has_present_value(norm.get("symbol"))
-        )
-        meta_raw_other = (
-            _has_present_value(meta.get("symbol"))
-            and not _same_bare_symbol(meta.get("symbol"), formal_bare)
-        )
-        has_conflict = norm_conflict or (norm_canon_only and meta_raw_other) or (not norm_has_sym and meta_conflict)
-        if not has_conflict and (norm_all_ok if norm_has_sym else meta_all_ok):
-            claims.update(_mapping_market_claims(norm, formal_bare))
-            if (not meta_has_sym or meta_all_ok) and not _mapping_for_other_day(meta, formal_day):
-                claims.update(_mapping_market_claims(meta, formal_bare))
-    elif from_envelope:
-        meta_has_sym, meta_all_ok, meta_conflict = _mapping_symbol_state(meta, formal_bare)
-        if meta_has_sym and meta_all_ok and not meta_conflict:
-            claims.update(_mapping_market_claims(meta, formal_bare))
-    else:
-        body_has_sym, body_all_ok, body_conflict = _mapping_symbol_state(body, formal_bare)
-        if (not body_has_sym or body_all_ok) and not body_conflict:
-            claims.update(_mapping_market_claims(body, formal_bare))
-
-    return formal_sym, formal_day, formal_vals, tuple(sorted(claims))
+    body_day = _resolve_formal_daily_bars_day((body,))
+    body_vals = _formal_daily_bars_ohlcv(body, body, {}) if body_day is not None else None
+    body_sym = _first_valid_symbol((body,)) if body_vals is not None else None
+    if body_day is None or body_vals is None or body_sym is None:
+        return None
+    formal_bare = _bare(body_sym)
+    body_has_sym, body_all_ok, body_conflict = _mapping_symbol_state(body, formal_bare)
+    body_claims: set[str] = set()
+    if (not body_has_sym or body_all_ok) and not body_conflict:
+        body_claims.update(_mapping_market_claims(body, formal_bare))
+    return _FormalRunFileRow(
+        from_envelope=False,
+        symbol=body_sym,
+        day=body_day,
+        vals=body_vals,
+        market_claims=tuple(sorted(body_claims)),
+        symbol_conflict=body_conflict,
+    )
 
 
 def _bare(symbol: str) -> str:
@@ -1105,36 +1118,19 @@ class OfficialDaily:
                     if not isinstance(body, Mapping):
                         raise TypeError("body must be a mapping")
                     raw_day = body["date"]
-                    raw_sym_from_body_symbol = _valid_symbol_value(body.get("symbol"))
-                    raw_sym_from_meta = False
-                    if raw_sym_from_body_symbol:
-                        raw_sym = body["symbol"]
-                    elif _valid_symbol_value(body.get("symbol_canonical")):
-                        raw_sym = body["symbol_canonical"]
-                    elif body is norm and _valid_symbol_value(meta.get("symbol_canonical")):
-                        raw_sym = meta["symbol_canonical"]
-                        raw_sym_from_meta = True
-                    elif body is norm and _valid_symbol_value(meta.get("symbol")):
-                        raw_sym = meta["symbol"]
-                        raw_sym_from_meta = True
-                    elif "symbol" in body or "symbol_canonical" in body:
-                        raw_sym = body.get("symbol")
-                    else:
-                        raise KeyError("symbol")
-                    sym = str(raw_sym).strip().upper()
                 except KeyError:
                     skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
                     continue
                 except (ValueError, TypeError, AttributeError):
                     skip(SKIP_PARSE_FAILED, _skipped_identity(rec, body))
                     continue
-                sym_ok = _valid_symbol_value(raw_sym)
                 day_present = _has_present_value(raw_day)
                 day = validate_trade_date(raw_day) if isinstance(raw_day, str) else None
                 if _is_provisional(meta):
+                    prov_sym = _symbol_text(body.get("symbol")) or _symbol_text(body.get("symbol_canonical"))
                     skip(
                         SKIP_PROVISIONAL,
-                        (_bare(sym), day) if (sym_ok and day is not None) else _skipped_identity(rec, body),
+                        (_bare(prov_sym), day) if (prov_sym is not None and day is not None) else _skipped_identity(rec, body),
                     )
                     continue
                 if not day_present:
@@ -1149,17 +1145,31 @@ class OfficialDaily:
                     report.observe(day)
                 if selection is None or day in selection.days:
                     dates.add(day)
-                if raw_sym_from_meta and sym_ok:
-                    saw_env_day, resolved_env_day, _ = _resolve_envelope_day((norm, meta) if norm is not None else (meta,))
-                    if saw_env_day and resolved_env_day != day:
-                        sym_ok = False
-                if not sym_ok:
-                    skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
-                    continue
+                formal = _resolve_run_file_formal_identity(body, norm, meta)
+                other_day_formal = formal if (formal is not None and formal.day != day) else None
+                raw_sym_from_body_symbol = _valid_symbol_value(body.get("symbol"))
+                raw_sym: Any = None
+                if raw_sym_from_body_symbol:
+                    raw_sym = body["symbol"]
+                elif _valid_symbol_value(body.get("symbol_canonical")):
+                    raw_sym = body["symbol_canonical"]
+                elif body is norm and other_day_formal is None:
+                    saw_env_day, resolved_env_day, _ = _resolve_envelope_day((norm, meta))
+                    if (not saw_env_day) or (resolved_env_day == day):
+                        if _valid_symbol_value(meta.get("symbol_canonical")):
+                            raw_sym = meta["symbol_canonical"]
+                        elif _valid_symbol_value(meta.get("symbol")):
+                            raw_sym = meta["symbol"]
+                sym_ok = _valid_symbol_value(raw_sym)
+                sym = str(raw_sym).strip().upper() if sym_ok else ""
                 vals = [_dec(body.get(k)) for k in PRICE_FIELDS]
                 vals.append(_official_volume_shares(body))
-                if any(v is None for v in vals):
-                    skip(_skip_category(body), (_bare(sym), day))  # not an official bar
+                body_row_ok = sym_ok and all(v is not None for v in vals)
+                if not body_row_ok and other_day_formal is None:
+                    if not sym_ok:
+                        skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
+                    else:
+                        skip(_skip_category(body), (_bare(sym), day))  # not an official bar
                     continue
                 counts["official_rows"] += 1
                 ref = {
@@ -1168,42 +1178,45 @@ class OfficialDaily:
                     "line_sha256": _sha256(line),
                     "source_id": rec.get("source_id"),
                 }
-                primary_selected = (
-                    (selection is None or selection.includes(sym, day))
-                    and (report is None or (day in report.rows and _bare(sym) in report.symbols))
-                )
-                if primary_selected:
-                    claims, avail, identity_conflict = _extract_run_file_market_evidence(sym, day, body, meta)
-                    row_sym = sym
-                    if identity_conflict and not raw_sym_from_body_symbol:
-                        row_sym = _bare(sym)
-                        claims = ()
-                    bucket = rows if report is None else report.rows[day]
-                    bucket.append(OfficialRow(
-                        row_sym, day, *vals, avail,
-                        ref,
-                        claims[0] if len(claims) == 1 else None,
-                        market_claims=claims,
-                        identity_conflict=identity_conflict,
-                    ))
-                canon_sym = _resolve_same_day_canonical_symbol(sym, day, body, meta)
-                if canon_sym is not None:
-                    canon_selected = (
-                        (selection is None or selection.includes(canon_sym, day))
-                        and (report is None or (day in report.rows and _bare(canon_sym) in report.symbols))
+                if body_row_ok:
+                    primary_selected = (
+                        (selection is None or selection.includes(sym, day))
+                        and (report is None or (day in report.rows and _bare(sym) in report.symbols))
                     )
-                    if canon_selected:
+                    if primary_selected:
+                        claims, avail, identity_conflict = _extract_run_file_market_evidence(
+                            sym, day, body, meta, other_day_formal=(other_day_formal is not None)
+                        )
+                        if identity_conflict and not raw_sym_from_body_symbol:
+                            claims = ()
                         bucket = rows if report is None else report.rows[day]
                         bucket.append(OfficialRow(
-                            _bare(canon_sym), day, *vals, None,
-                            dict(ref),
-                            None,
-                            market_claims=(),
-                            identity_conflict=True,
+                            _bare(sym), day, *vals, avail,
+                            ref,
+                            claims[0] if len(claims) == 1 else None,
+                            market_claims=claims,
+                            identity_conflict=identity_conflict,
                         ))
-                other_day_formal = _resolve_other_day_formal_row(sym, day, body, meta)
+                    canon_sym = _resolve_same_day_canonical_symbol(sym, day, body, meta)
+                    if canon_sym is not None:
+                        canon_selected = (
+                            (selection is None or selection.includes(canon_sym, day))
+                            and (report is None or (day in report.rows and _bare(canon_sym) in report.symbols))
+                        )
+                        if canon_selected:
+                            bucket = rows if report is None else report.rows[day]
+                            bucket.append(OfficialRow(
+                                _bare(canon_sym), day, *vals, None,
+                                dict(ref),
+                                None,
+                                market_claims=(),
+                                identity_conflict=True,
+                            ))
                 if other_day_formal is not None:
-                    formal_sym, formal_day, formal_vals, formal_claims = other_day_formal
+                    formal_sym = other_day_formal.symbol
+                    formal_day = other_day_formal.day
+                    formal_vals = other_day_formal.vals
+                    formal_claims = other_day_formal.market_claims
                     if report is not None:
                         report.observe(formal_day)
                     if selection is None or formal_day in selection.days:
