@@ -1761,3 +1761,280 @@ def test_coarse_tw_never_inferred_and_does_not_conflict_with_explicit_tpex(tmp_p
     res = _run(tw_store, tw_off)
     assert res.outcome == "fail"
     assert read_reconciled_rows(tw_store, "2330", DAY) == []
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"symbol": 6488, "venue": "TWSE"},
+        {"normalized_row": {"symbol": 6488, "market": "TWSE"}},
+        {"symbol": 6488, "symbol_canonical": "2330.TWSE", "venue": "TWSE"},
+        {"symbol": True, "venue": "TWSE"},
+        {"normalized_row": {"symbol_canonical": "2330.TWSE", "trade_date": "2026-11-09"}},
+        {"symbol": "2330.TWSE", "date": "2026-11-09"},
+        {"venue": "TWSE", "date": "2026-11-09"},
+        {"symbol": "2330.TWSE", "event_time": "2026-11-09T06:30:00Z"},
+        {"normalized_row": {"symbol_canonical": "2330.TWSE", "session_date": "2026-11-09", "market": "TWSE"}},
+        {"date": "2026-11-09", "normalized_row": {"symbol_canonical": "2330.TWSE"}},
+        {"normalized_row": {"symbol_canonical": "2330.TWSE", "trade_date": 20261109}},
+    ],
+)
+def test_numeric_foreign_symbol_and_other_date_metadata_never_lend_market(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meta: dict[str, object]
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    vol = REGULAR + sum(CATS.values())
+    off_root = _write_run_files(
+        tmp_path / "off",
+        [_line(_quote("2330", volume=vol), **meta)],
+        components=_twse_components("2330"),
+    )
+    official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    rows = official.rows_for("2330", DAY)
+    assert len(rows) == 1
+    assert rows[0].market is None
+    assert rows[0].market_claims == ()
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"fail": 1}
+
+    res = _run(store, official)
+    assert res.outcome == "fail"
+    assert any(
+        v.get("reason") == "volume_basis_unavailable"
+        and "component_market_unbound_or_mismatch" in str(v.get("basis_reason"))
+        for v in res.violations
+    )
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+    later = NOW + timedelta(hours=1)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+    readmit = readmit_after_refetch(store, official, "2330", DAY, fresh_bars, CFG, clock=lambda: later)
+    assert readmit.outcome == "fail"
+    assert any(
+        v.get("reason") == "volume_basis_unavailable"
+        and "component_market_unbound_or_mismatch" in str(v.get("basis_reason"))
+        for v in readmit.violations
+    )
+    assert read_reconciled_rows(store, "2330", DAY) == []
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"normalized_row": {"symbol_canonical": "2330.TWSE", "trade_date": DAY}},
+        {"symbol": "2330.TWSE", "date": DAY},
+        {"symbol": 2330, "venue": "TWSE", "date": DAY},
+        {"symbol": "2330.TWSE", "event_time": f"{DAY}T06:30:00Z"},
+    ],
+)
+def test_same_day_legal_aliases_and_same_stock_numeric_symbol_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meta: dict[str, object]
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    vol = REGULAR + sum(CATS.values())
+    off_root = _write_run_files(
+        tmp_path / "off",
+        [_line(_quote("2330", volume=vol), **meta)],
+        components=_twse_components("2330"),
+    )
+    official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    rows = official.rows_for("2330", DAY)
+    assert len(rows) == 1
+    assert rows[0].market == "TWSE"
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    store.put_symbol_day("2330", DAY, _bars())
+
+    before = _snapshot(tmp_path)
+    rep = report.build_report(minutes_root, off_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"pass": 1}
+
+    res = _run(store, official)
+    assert res.outcome == "pass"
+    assert res.source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+    assert len(read_reconciled_rows(store, "2330", DAY)) == 271
+
+    q_store = _store(tmp_path / "qminutes")
+    q_store.put_symbol_day("2330", DAY, _bars(close=120.0))
+    assert _run(q_store, official).outcome == "fail"
+    later = NOW + timedelta(hours=1)
+    readmit = readmit_after_refetch(
+        q_store, official, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: later
+    )
+    assert readmit.outcome == "pass"
+    assert len(read_reconciled_rows(q_store, "2330", DAY)) == 271
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+@pytest.mark.parametrize(
+    "off_symbol,comp_market,expected_market",
+    [
+        ("2330.TWSE", "TSE", "TWSE"),
+        ("2330.TPEX", "OTC", "TPEX"),
+        ("2330.TPEX", "GRETAI", "TPEX"),
+        ("2330.TPEX", "TWO", "TPEX"),
+        ("2330.TPEX", "GTSM", "TPEX"),
+        ("2330.TWSE", "TWSE", "TWSE"),
+        ("2330.TPEX", "TPEX", "TPEX"),
+    ],
+)
+def test_component_markets_write_canonical_names_for_hosted_day_rows_and_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    off_symbol: str,
+    comp_market: str,
+    expected_market: str,
+) -> None:
+    from acceptance import intraday_hosted as hosted
+    from acceptance.test_intraday_hosted import add_day
+
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", reader)
+    vol = REGULAR + sum(CATS.values())
+    comps = _twse_components("2330", market=comp_market)
+    off_root = tmp_path / "off"
+    if reader == "run_files":
+        _write_run_files(off_root, [_line(_quote(off_symbol, volume=vol))], components=comps)
+    else:
+        _write_daily_bars(off_root, [_quote(off_symbol, volume=vol)], components=comps)
+    official = OfficialDaily.from_snapshot(off_root, reader=reader, session_date=DAY, symbols=["2330"])
+    expected_refs = {c.category: dict(c.ref) for c in official.components_for("2330", DAY)}
+
+    minutes_root = tmp_path / "minutes"
+    store = _store(minutes_root)
+    assert add_day(store, "2330", DAY).outcome == "pass"
+
+    t_run = NOW + timedelta(hours=1)
+    res = reconcile_symbol_day(store, official, "2330", DAY, CFG, clock=lambda: t_run)
+    assert res.outcome == "pass"
+    rec = read_record(store, "2330", DAY)
+    assert rec is not None and rec["replication_eligible"] is True
+    written_comps = rec["source_refs"]["volume_basis"]["components"]
+    assert len(written_comps) == len(CATS)
+    assert all(c["market"] == expected_market for c in written_comps)
+    assert {c["category"]: c["ref"] for c in written_comps} == expected_refs
+
+    t_check = NOW + timedelta(hours=2)
+    assert len(hosted.day_rows(store, "2330", DAY, now=t_check)) == 271
+
+    # Unchanged rerun keeps timestamps and still passes hosted.day_rows.
+    t_reuse = NOW + timedelta(hours=3)
+    res_reuse = reconcile_symbol_day(store, official, "2330", DAY, CFG, clock=lambda: t_reuse)
+    assert res_reuse.outcome == "pass" and res_reuse.unchanged
+    assert res_reuse.reconciled_at == res.reconciled_at
+    assert len(hosted.day_rows(store, "2330", DAY, now=t_reuse)) == 271
+
+    # Legacy alias sidecar fails hosted check and auto-refreshes back to canonical market with preserved ref.
+    if comp_market != expected_market:
+        rec_path = store.root / "normalized" / "tw_price_1m_reconciled" / DAY / "2330.json"
+        legacy = json.loads(rec_path.read_text(encoding="utf-8"))
+        for c in legacy["source_refs"]["volume_basis"]["components"]:
+            c["market"] = comp_market
+        rec_path.write_text(json.dumps(legacy), encoding="utf-8")
+        with pytest.raises(hosted.Unproven, match="component_market_unbound_or_mismatch"):
+            hosted.day_rows(store, "2330", DAY, now=t_reuse)
+
+        t_refresh = NOW + timedelta(hours=4)
+        res_refresh = reconcile_symbol_day(store, official, "2330", DAY, CFG, clock=lambda: t_refresh)
+        assert res_refresh.outcome == "pass" and not res_refresh.unchanged
+        assert res_refresh.reconciled_at == "2026-11-10T13:00:00Z"
+        refreshed = read_record(store, "2330", DAY)
+        assert refreshed is not None
+        assert all(c["market"] == expected_market for c in refreshed["source_refs"]["volume_basis"]["components"])
+        assert {c["category"]: c["ref"] for c in refreshed["source_refs"]["volume_basis"]["components"]} == expected_refs
+        assert len(hosted.day_rows(store, "2330", DAY, now=t_refresh)) == 271
+
+        # Updating component source from alias to canonical changes ref line_sha256 and refreshes record.
+        comp_file = off_root / "normalized" / "tw_price_daily_volume_components" / DAY / "c.jsonl"
+        comp_file.write_text(
+            "".join(json.dumps(c) + "\n" for c in _twse_components("2330", market=expected_market)),
+            encoding="utf-8",
+        )
+        official2 = OfficialDaily.from_snapshot(off_root, reader=reader, session_date=DAY, symbols=["2330"])
+        expected_refs2 = {c.category: dict(c.ref) for c in official2.components_for("2330", DAY)}
+        assert expected_refs2 != expected_refs
+        t_ref_change = NOW + timedelta(hours=5)
+        res_ref_change = reconcile_symbol_day(store, official2, "2330", DAY, CFG, clock=lambda: t_ref_change)
+        assert res_ref_change.outcome == "pass" and not res_ref_change.unchanged
+        rec2 = read_record(store, "2330", DAY)
+        assert rec2 is not None
+        assert all(c["market"] == expected_market for c in rec2["source_refs"]["volume_basis"]["components"])
+        assert {c["category"]: c["ref"] for c in rec2["source_refs"]["volume_basis"]["components"]} == expected_refs2
+        assert len(hosted.day_rows(store, "2330", DAY, now=t_ref_change)) == 271
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+@pytest.mark.parametrize(
+    "off_symbol,comp_market,expected_market",
+    [
+        ("2330.TWSE", "TSE", "TWSE"),
+        ("2330.TPEX", "OTC", "TPEX"),
+        ("2330.TPEX", "GRETAI", "TPEX"),
+        ("2330.TPEX", "TWO", "TPEX"),
+        ("2330.TPEX", "GTSM", "TPEX"),
+    ],
+)
+def test_component_markets_write_canonical_names_on_readmit_and_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    off_symbol: str,
+    comp_market: str,
+    expected_market: str,
+) -> None:
+    from acceptance.test_intraday_hosted import add_day
+
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", reader)
+    vol = REGULAR + sum(CATS.values())
+    comps = _twse_components("2330", market=comp_market)
+    off_root = tmp_path / "off"
+    if reader == "run_files":
+        _write_run_files(off_root, [_line(_quote(off_symbol, volume=vol))], components=comps)
+    else:
+        _write_daily_bars(off_root, [_quote(off_symbol, volume=vol)], components=comps)
+    official = OfficialDaily.from_snapshot(off_root, reader=reader, session_date=DAY, symbols=["2330"])
+    expected_refs = {c.category: dict(c.ref) for c in official.components_for("2330", DAY)}
+
+    store = _store(tmp_path / "minutes")
+    assert add_day(store, "2330", DAY, quarantine=True).outcome == "fail"
+    t_readmit = NOW + timedelta(hours=1)
+    readmit = readmit_after_refetch(
+        store, official, "2330", DAY, _bars(fetched=f"{DAY}T09:30:00Z"), CFG, clock=lambda: t_readmit
+    )
+    assert readmit.outcome == "pass"
+    rec = read_record(store, "2330", DAY)
+    assert rec is not None and rec["kind"] == "readmitted" and rec["replication_eligible"] is True
+    written_comps = rec["source_refs"]["volume_basis"]["components"]
+    assert all(c["market"] == expected_market for c in written_comps)
+    assert {c["category"]: c["ref"] for c in written_comps} == expected_refs
+    assert len(read_reconciled_rows(store, "2330", DAY)) == 271
+
+    t_reuse = NOW + timedelta(hours=2)
+    res_reuse = reconcile_symbol_day(store, official, "2330", DAY, CFG, clock=lambda: t_reuse)
+    assert res_reuse.outcome == "pass" and res_reuse.unchanged
+    assert res_reuse.reconciled_at == readmit.reconciled_at
+
+    # Mutate sidecar back to legacy raw alias and verify reuse refreshes to canonical market.
+    rec_path = store.root / "normalized" / "tw_price_1m_reconciled" / DAY / "2330.json"
+    legacy = json.loads(rec_path.read_text(encoding="utf-8"))
+    for c in legacy["source_refs"]["volume_basis"]["components"]:
+        c["market"] = comp_market
+    rec_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    t_refresh = NOW + timedelta(hours=3)
+    res_refresh = reconcile_symbol_day(store, official, "2330", DAY, CFG, clock=lambda: t_refresh)
+    assert res_refresh.outcome == "pass" and not res_refresh.unchanged
+    refreshed = read_record(store, "2330", DAY)
+    assert refreshed is not None and refreshed["kind"] == "readmitted"
+    assert all(c["market"] == expected_market for c in refreshed["source_refs"]["volume_basis"]["components"])
+    assert {c["category"]: c["ref"] for c in refreshed["source_refs"]["volume_basis"]["components"]} == expected_refs
+    assert len(read_reconciled_rows(store, "2330", DAY)) == 271

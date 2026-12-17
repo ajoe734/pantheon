@@ -269,46 +269,109 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
     return tuple(sorted(claims))
 
 
+_RUN_FILE_SYMBOL_KEYS = ("symbol", "symbol_canonical")
+_RUN_FILE_DATE_KEYS = ("date", "trade_date", "session_date", "event_time")
+_RUN_FILE_MARKET_KEYS = ("market", "venue", "exchange")
+
+
+def _symbol_text(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
 def _same_bare_symbol(candidate: Any, target_bare: str) -> bool:
-    return (
-        bool(target_bare)
-        and isinstance(candidate, str)
-        and bool(candidate.strip())
-        and _bare(candidate) == target_bare
-    )
+    text = _symbol_text(candidate)
+    return bool(target_bare) and text is not None and _bare(text) == target_bare
 
 
 def _mapping_for_other_symbol(mapping: Mapping[str, Any], target_bare: str) -> bool:
-    for key in ("symbol", "symbol_canonical"):
+    for key in _RUN_FILE_SYMBOL_KEYS:
         val = mapping.get(key)
-        if isinstance(val, str) and val.strip() and not _same_bare_symbol(val, target_bare):
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        if not _same_bare_symbol(val, target_bare):
             return True
     return False
 
 
-def _extract_run_file_markets(sym: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
+def _mapping_day_matches(value: Any, target_day: str, *, key: str) -> bool:
+    if isinstance(value, datetime):
+        taipei_day = (value.astimezone(TAIPEI) if value.tzinfo else value).date().isoformat()
+        if key == "event_time":
+            return taipei_day == target_day
+        return taipei_day == target_day and value.date().isoformat() == target_day
+    if isinstance(value, date):
+        return value.isoformat() == target_day
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return True
+    if len(text) == 10:
+        try:
+            date.fromisoformat(text)
+        except ValueError:
+            return False
+        return text == target_day
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    taipei_day = (dt.astimezone(TAIPEI) if dt.tzinfo else dt).date().isoformat()
+    if key == "event_time":
+        return taipei_day == target_day
+    return taipei_day == target_day and dt.date().isoformat() == target_day
+
+
+def _mapping_for_other_day(mapping: Mapping[str, Any], target_day: str) -> bool:
+    if not target_day:
+        return False
+    for key in _RUN_FILE_DATE_KEYS:
+        val = mapping.get(key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        if not _mapping_day_matches(val, target_day, key=key):
+            return True
+    return False
+
+
+def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target_day: str) -> bool:
+    return not _mapping_for_other_symbol(mapping, target_bare) and not _mapping_for_other_day(mapping, target_day)
+
+
+def _extract_run_file_markets(sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
     """Collect explicit exchange/venue claims from structured fields of a run file record.
 
     Inspects symbol suffixes (only when the candidate matches ``sym``'s bare code) and
     market/venue/exchange fields on ``body``, ``meta``, and ``meta['normalized_row']``;
-    never borrows another stock's market, never parses opaque ``source_id`` strings, and
-    never guesses coarse ``TW``.
+    never borrows from another stock or another session date, never parses opaque
+    ``source_id`` strings, and never guesses coarse ``TW``.
     """
     target_bare = _bare(sym)
     symbols: list[Any] = [sym]
-    for cand in (body.get("symbol_canonical"), meta.get("symbol"), meta.get("symbol_canonical")):
+    markets: list[Any] = []
+    if _mapping_matches_target(body, target_bare, day):
+        cand = body.get("symbol_canonical")
         if _same_bare_symbol(cand, target_bare):
             symbols.append(cand)
-    markets: list[Any] = [body.get("market"), body.get("venue"), body.get("exchange")]
-    if not _mapping_for_other_symbol(meta, target_bare):
-        markets.extend((meta.get("market"), meta.get("venue"), meta.get("exchange")))
-    norm = meta.get("normalized_row")
-    if isinstance(norm, Mapping) and norm is not body:
-        for cand in (norm.get("symbol"), norm.get("symbol_canonical")):
+        markets.extend(body.get(k) for k in _RUN_FILE_MARKET_KEYS)
+    meta_ok = _mapping_matches_target(meta, target_bare, day)
+    if meta_ok:
+        for key in _RUN_FILE_SYMBOL_KEYS:
+            cand = meta.get(key)
             if _same_bare_symbol(cand, target_bare):
                 symbols.append(cand)
-        if not _mapping_for_other_symbol(norm, target_bare):
-            markets.extend((norm.get("market"), norm.get("venue"), norm.get("exchange")))
+        markets.extend(meta.get(k) for k in _RUN_FILE_MARKET_KEYS)
+    norm = meta.get("normalized_row")
+    if isinstance(norm, Mapping) and norm is not body and meta_ok and _mapping_matches_target(norm, target_bare, day):
+        for key in _RUN_FILE_SYMBOL_KEYS:
+            cand = norm.get(key)
+            if _same_bare_symbol(cand, target_bare):
+                symbols.append(cand)
+        markets.extend(norm.get(k) for k in _RUN_FILE_MARKET_KEYS)
     return _collect_market_claims(symbols=symbols, markets=markets)
 
 
@@ -775,7 +838,7 @@ class OfficialDaily:
                 if report is not None and (day not in report.rows or _bare(sym) not in report.symbols):
                     continue
                 avail = _parse_ts(body.get("available_time") or meta.get("available_time"))
-                claims = _extract_run_file_markets(sym, body, meta)
+                claims = _extract_run_file_markets(sym, day, body, meta)
                 bucket = rows if report is None else report.rows[day]
                 bucket.append(OfficialRow(
                     sym, day, *vals, avail,
@@ -1016,16 +1079,27 @@ def volume_basis(official: OfficialRow, components: Sequence[VolumeComponent], c
     problems: list[str] = []
     seen: dict[str, VolumeComponent] = {}
     for c in components:
-        out["components"].append({"category": c.category, "shares": None if c.shares is None else str(c.shares),
-                                  "unit": c.unit, "market": c.market, "ref": dict(c.ref),
-                                  "available_at": None if c.available_at is None else _iso(c.available_at)})
-        if _bare(c.symbol) != _bare(official.symbol) or c.date != official.date:
+        identity_ok = _bare(c.symbol) == _bare(official.symbol) and c.date == official.date
+        if not identity_ok:
             problems.append("component_stock_or_date_mismatch")
         comp_venue = _venue_market(c.symbol)
         comp_market = _normalize_market(c.market)
-        if (comp_market is None or official_market is None or comp_market != official_market
-                or (comp_venue is not None and comp_venue != comp_market)):
+        market_ok = (
+            comp_market is not None
+            and official_market is not None
+            and comp_market == official_market
+            and (comp_venue is None or comp_venue == comp_market)
+        )
+        if not market_ok:
             problems.append("component_market_unbound_or_mismatch")
+        out["components"].append({
+            "category": c.category,
+            "shares": None if c.shares is None else str(c.shares),
+            "unit": c.unit,
+            "market": comp_market if (identity_ok and market_ok) else c.market,
+            "ref": dict(c.ref),
+            "available_at": None if c.available_at is None else _iso(c.available_at),
+        })
         if c.shares is None:
             problems.append("component_unit_or_amount_unsupported")
         elif c.shares < 0:
