@@ -1,4 +1,4 @@
-"""Read-only object integrity stage for a pinned research store version."""
+"""Read-only object and daily-bar checks for a pinned research store version."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -65,3 +65,42 @@ def check_version_objects(backend: Backend, family: str, version_id: str) -> Ver
         total_bytes += size
 
     return VersionObjectCheck(manifest, len(manifest["datasets"]), files, total_bytes, len(checked))
+
+
+def check_version(
+    backend: Backend, family: str, version_id: str, cache_root: str | Path, cap_bytes: int | None = None,
+) -> VersionObjectCheck:
+    """Check a concrete version before the caller issues any verification record."""
+    from ..daily_bars_store import DailyBarsStore, validate_trade_date
+    from .materialize import materialize
+
+    checked = check_version_objects(backend, family, version_id)
+    digests = checked.manifest["dataset_digests"]
+    expected = digests.get("daily_bars") if isinstance(digests, dict) else None
+    if not isinstance(expected, dict) or not expected:
+        raise ManifestError("missing daily_bars digests")
+
+    with materialize(version_id, backend, cache_root, ["daily_bars"], cap_bytes, family=family) as root:
+        store = DailyBarsStore(root)
+        dates = set(store.read_manifest_dates())
+        if dates != expected.keys():
+            raise ManifestError(
+                f"daily_bars date mismatch: missing {sorted(expected.keys() - dates)}, "
+                f"extra {sorted(dates - expected.keys())}"
+            )
+        for day in sorted(dates):
+            manifest = store.read_manifest(day)
+            if validate_trade_date(day) != day or not manifest or manifest.get("trade_date") != day:
+                raise ManifestError(f"invalid daily_bars manifest for {day}")
+            # Nested part paths come from the day manifest, independently of the version file list.
+            for entry in manifest["files"]:
+                part = Path(entry["path"])
+                if part.is_absolute() or ".." in part.parts:
+                    raise ManifestError(f"invalid daily_bars part path for {day}: {part}")
+            rows = store._read_day_rows(manifest)
+            if any(row["trade_date"] != day for row in rows.values()):
+                raise ManifestError(f"daily_bars row date mismatch for {day}")
+            actual = DailyBarsStore.day_digest(rows.values())
+            if actual != expected[day] or actual != manifest.get("content_digest"):
+                raise ManifestError(f"daily_bars digest mismatch for {day}")
+    return checked

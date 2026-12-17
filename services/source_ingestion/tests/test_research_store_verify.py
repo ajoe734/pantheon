@@ -1,14 +1,17 @@
 """Offline integrity checks against versions created by the real publisher."""
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock, call
 
 import pytest
 
+from services.source_ingestion.daily_bars_store import DailyBarsStore
 from services.source_ingestion.research_store import manifest as mf
 from services.source_ingestion.research_store.backends import Backend, ContentMismatch, LocalDirBackend
 from services.source_ingestion.research_store.publish import DEFAULT_FAMILY, publish
-from services.source_ingestion.research_store.verify import check_version_objects
+from services.source_ingestion.research_store.materialize import evict_cache
+from services.source_ingestion.research_store.verify import check_version, check_version_objects
 
 
 @pytest.fixture
@@ -144,3 +147,71 @@ def test_invalid_list_even_when_both_hashes_match(published, invalid_gzip):
     version = _store_with_new_checksum(root, manifest)
     with pytest.raises(mf.ManifestError, match=error):
         check_version_objects(reader, DEFAULT_FAMILY, version)
+
+
+@pytest.fixture
+def bars(tmp_path):
+    from services.source_ingestion.tests.test_daily_bars_store import make_rows
+
+    store = DailyBarsStore(tmp_path / "input")
+    for day in ("2026-11-10", "2026-11-11"):
+        assert store.write_day(day, make_rows(30, day), ingest_run_id="synthetic", connector_id="c")
+    backend = LocalDirBackend(tmp_path / "published")
+    yield store, backend, tmp_path / "cache"
+    assert not backend.list("verified/")
+
+
+def test_check_version_reads_each_day_under_shared_pin(bars, monkeypatch):
+    store, backend, cache = bars
+    version = publish(store.root, backend).version_id
+    original = DailyBarsStore.day_digest
+    seen = []
+
+    def digest(rows):
+        assert evict_cache(cache, 0).locked == (version,)
+        seen.extend({row["trade_date"] for row in rows})
+        return original(rows)
+
+    monkeypatch.setattr(DailyBarsStore, "day_digest", staticmethod(digest))
+    checked = check_version(backend, DEFAULT_FAMILY, version, cache)
+    assert seen == store.read_manifest_dates()
+    assert checked.datasets == 2  # lineage is also checked, but never materialized
+    assert not (cache / "versions" / version / "lineage").exists()
+    assert evict_cache(cache, 0).evicted == (version,)
+
+
+def test_matching_stored_digests_do_not_prove_row_content(bars):
+    store, backend, cache = bars
+    day = store.read_manifest_dates()[-1]
+    manifest = store.read_manifest(day)
+    manifest["content_digest"] = "0" * 64
+    (store.manifest_dir / f"date={day}.json").write_text(json.dumps(manifest))
+    version = publish(store.root, backend).version_id
+    checked = check_version_objects(backend, DEFAULT_FAMILY, version)
+    assert checked.manifest["dataset_digests"]["daily_bars"][day] == manifest["content_digest"]
+    with pytest.raises(mf.ManifestError, match=f"digest mismatch for {day}"):
+        check_version(backend, DEFAULT_FAMILY, version, cache)
+    assert evict_cache(cache, 0).evicted == (version,)
+
+
+@pytest.mark.parametrize("change", ["extra", "missing", "wrong", "absent"])
+def test_version_digests_must_cover_exactly_the_materialized_dates(bars, change):
+    store, backend, cache = bars
+    version = publish(store.root, backend).version_id
+    manifest = check_version_objects(backend, DEFAULT_FAMILY, version).manifest
+    digests = manifest["dataset_digests"]["daily_bars"]
+    if change == "extra":
+        del digests["2026-11-11"]
+        error = "extra .*2026-11-11"
+    elif change == "missing":
+        digests["2026-11-12"] = "0" * 64
+        error = "missing .*2026-11-12"
+    elif change == "wrong":
+        digests["2026-11-10"] = "0" * 64
+        error = "digest mismatch for 2026-11-10"
+    else:
+        del manifest["dataset_digests"]["daily_bars"]
+        error = "missing daily_bars digests"
+    version = _store_with_new_checksum(backend.root, manifest)
+    with pytest.raises(mf.ManifestError, match=error):
+        check_version(backend, DEFAULT_FAMILY, version, cache)
