@@ -4,23 +4,24 @@
   "origin_card": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
   "origin_card_reentry": "After merge, the origin card's PR (#9022, task/RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-9) must be re-verified by the origin card on the workflow version it actually loads (a pull_request run uses the merge of head and current dev, so it needs a branch update or new run after this lands). This card does not touch the origin card, its candidate, or its still-running runs.",
   "dev_sync": {
-    "synced_dev_sha": "b4d5141bc3e988f44b376f11a197eb899f55e9f9",
-    "synced_dev_pr": 9031,
-    "synced_dev_task": "DEV-FIX-C7408A7B940247F9",
-    "synced_dev_merged_at": "2026-12-17T07:25:19Z",
+    "synced_dev_sha": "d49873671ca41726206f2d10a70e9f3e86a57f44",
+    "synced_dev_pr": 9032,
+    "synced_dev_task": "DEV-FIX-3C2C4582CBEEEC88",
+    "synced_dev_merged_at": "2026-12-17T08:35:15Z",
     "previous_synced_dev": {
-      "sha": "166777c6cf37af7dbe0b7ce7203c199042209641",
-      "pr": 9029,
-      "task": "DEV-FIX-81D5BB27079B2D47",
-      "merged_at": "2026-12-17T05:45:16Z",
-      "merge_head": "1224c1440f1e1e31270b00f125de69db863f1110"
+      "sha": "b4d5141bc3e988f44b376f11a197eb899f55e9f9",
+      "pr": 9031,
+      "task": "DEV-FIX-C7408A7B940247F9",
+      "merged_at": "2026-12-17T07:25:19Z",
+      "merge_head": "7cfda1594841ced472dcf06e62793b56f0a2bada",
+      "reviewed_head": "7ce622038d7b41aa6eb7165d5b1e35727b7a0779"
     },
     "includes_retention_fix": "11e40b0922565f545438180e84e9aa2fcfe2d454",
     "retention_fix_pr": 9027,
     "retention_fix_task": "DEV-FIX-449ECB9ED73EB315",
     "retention_fix_merged_at": "2026-12-16T23:41:00Z",
-    "merge_head": "7cfda1594841ced472dcf06e62793b56f0a2bada",
-    "artifact_diff_from_dec38de082": "empty across .github/workflows/branch-ci.yml and scripts/test_branch_ci_postgres_images.py (byte-identical across dec38de082, 1224c1440f, e9a751a9f9, and 7cfda15948; only docs/deployment/evidence/DEV-FIX-D855C1DF71D28867/evidence.json updated)"
+    "merge_head": "4338f46cf60a398364c308e72f10fb2b27d9f257",
+    "artifact_diff_from_dec38de082": "empty across .github/workflows/branch-ci.yml and scripts/test_branch_ci_postgres_images.py (byte-identical across dec38de082, 1224c1440f, e9a751a9f9, 7cfda15948, 7ce622038d, and 4338f46cf6; only docs/deployment/evidence/DEV-FIX-D855C1DF71D28867/evidence.json updated)"
   },
   "failure_records": {
     "runs": {
@@ -89,7 +90,8 @@
       "services/trade_journey/test_signal_snapshot_query_plan.py with PROBE_TEST_POSTGRES_DSN against a local 16-alpine container: 11 passed.",
       "2026-12-17 (on 1224c1440f after dev sync 166777c6cf): workflow regression pytest (scripts/test_branch_ci_postgres_images.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_runtime_suite_bounds.py scripts/test_ci_docs_only_change.py scripts/test_agora_workshop_restart_persistence_smoke.py scripts/test_ci_test_inventory.py) 169 passed, 10 subtests passed in 70.34s; scripts/ci_test_inventory.py check ok; scripts/test_migrate_ingest_receipts.py 17 passed in 7.29s; git diff --check origin/dev...HEAD and scripts/git/diff_budget.py --base origin/dev --head HEAD exit 0 (production +5 (+7/-2), test +97, docs/evidence +110).",
       "2026-12-17 local shard 0 (scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 600 under worker umask 0077): 499 passed, 2 failed, wall 1498s (108 batches). scripts/test_migrate_ingest_receipts.py passed (17 passed). Isolated reruns: (umask 0022 && pytest -q scripts/test_fetch_dev_artifact_evidence.py) 119 passed in 3.49s (umask 0077 artifact); acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed locally with CardAdmissionError: card_identity_artifact_id_mismatch at services/research/alpha_replication/admission.py:594 (from PR #9029 / 166777c6cf), whereas CI Test sweep (shard 0) job 154094612603 passed 501 passed, 0 failed.",
-      "2026-12-17 (on 7cfda15948 after dev sync b4d5141bc3 / PR #9031): workflow regression pytest (scripts/test_branch_ci_postgres_images.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_runtime_suite_bounds.py scripts/test_ci_docs_only_change.py scripts/test_agora_workshop_restart_persistence_smoke.py scripts/test_ci_test_inventory.py) 169 passed, 10 subtests passed in 55.87s; scripts/ci_test_inventory.py check ok."
+      "2026-12-17 (on 7cfda15948 after dev sync b4d5141bc3 / PR #9031): workflow regression pytest (scripts/test_branch_ci_postgres_images.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_runtime_suite_bounds.py scripts/test_ci_docs_only_change.py scripts/test_agora_workshop_restart_persistence_smoke.py scripts/test_ci_test_inventory.py) 169 passed, 10 subtests passed in 55.87s; scripts/ci_test_inventory.py check ok.",
+      "2026-12-17 (on 4338f46cf6 after dev sync d49873671c / PR #9032): workflow regression pytest (same 6 files) 169 passed, 10 subtests passed in 55.71s; scripts/ci_test_inventory.py check ok."
     ],
     "pre_existing_unrelated": "scripts/test_auto_deploy_dev_pair.py reader-inventory tests fail identically on unmodified dev (acceptance/intraday_hosted.py readers); the Smoke step for it is continue-on-error.",
     "actions_run_first_head": {
@@ -172,6 +174,11 @@
         "Test sweep (shard 1)": "success (job 154116104181, 07:06:16Z -> 07:17:29Z)",
         "Service suites": "success (job 154126474919, 07:27:18Z -> 07:27:23Z; Require every leg to succeed success)"
       }
+    },
+    "actions_run_7ce622038d": {
+      "run": 50008611608,
+      "head": "7ce622038d7b41aa6eb7165d5b1e35727b7a0779",
+      "note": "Both containers initialized cleanly from ECR Public (Smoke acceptance job 154152511536 Initialize containers success; Service suites (postgres) job 154152511495 pulled public.ecr.aws/docker/library/postgres:16-alpine and ran consultation/deployment/governance/trade_journey). Codex approved 7ce622038d at 08:27:14Z; auto_integrator returned ci-red at 08:30:58Z solely because job 154152511495 failed 1 pre-existing WP6.3 timing test: services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds (elapsed=8.1s budget=8.0s, outside scoped artifacts). Completed jobs Commit trailers, Classify docs-only change, Runtime mirror guard, Test inventory guard, Python packaging provision, Service suites (misc), Service suites (runtime), Service suites (heavy installs), Research suite, and Test sweep (shard 0) all succeeded; Smoke acceptance and Test sweep (shard 1) remained in_progress when returned (run was not rerun or cancelled)."
     }
   },
   "remaining_gap": {
@@ -179,7 +186,8 @@
     "needed": [
       "services/trade_journey/test_hosted_lifecycle_probe.py signal_pg_dsn fixture (used by the misc execution suite, which has no PostgreSQL service; pull failure inferred, daemon stderr not captured): tracked separately under DEV-FIX-9A3336D32F423D60 (PR #9026, head bd7f12d022c9c76187d9eacfb00ce1981a60c29f, not modified here).",
       "scripts/test_disposable_container.py IMAGE redis:7-alpine (Test sweep shard 1): resolved on dev by DEV-FIX-C7408A7B940247F9 (PR #9031, merge commit b4d5141bc3e988f44b376f11a197eb899f55e9f9), which moved IMAGE to public.ecr.aws/docker/library/redis:7-alpine; the runner's separate Docker Hub credential error ('unauthorized: incorrect username or password') remains outside this card.",
-      "Residual local-only finding outside scope: acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed locally on 166777c6cf (PR #9029) with CardAdmissionError: card_identity_artifact_id_mismatch at services/research/alpha_replication/admission.py:594 while passing in CI Test sweep (shard 0) job 154094612603."
+      "Residual local-only finding outside scope: acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed locally on 166777c6cf (PR #9029) with CardAdmissionError: card_identity_artifact_id_mismatch at services/research/alpha_replication/admission.py:594 while passing in CI Test sweep (shard 0) job 154094612603.",
+      "Residual CI timing finding outside scope: services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds failed in run 50008611608 job 154152511495 (elapsed=8.1s budget=8.0s, existing WP6.3 concurrent-index wait timing risk under parallel CI WAL checkpoints; outside scoped artifacts and deliberately not modified or relaxed)."
     ]
   },
   "affected_candidates_2026_12_17": {
