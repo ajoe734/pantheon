@@ -16,14 +16,14 @@ import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 
 from .backends import Backend, ContentMismatch, LocalDirBackend, open_backend
 from .manifest import (
     ManifestError, canonical_json, object_name, parse_dataset_list, parse_version_manifest, version_name,
 )
 from .publish import DEFAULT_FAMILY, SCOPES
-from .verify import _read_manifest
+from .verify import _read_manifest, has_verification_record
 
 DEFAULT_CAP_BYTES = 10 * 1024**3
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -201,7 +201,11 @@ _DESCRIPTION = ".research_store_version.json"
 _COMPLETE = ".complete"
 
 
-def _resolve_version(backend: Backend, family: str, version: str) -> str:
+def _resolve_version(
+    backend: Backend, family: str, version: str, *,
+    eligible: Callable[[Backend, str, str], bool] | None = None,
+) -> str:
+    """Select by name, optionally checking candidates from greatest to least."""
     if family not in SCOPES:
         raise ManifestError(f"unknown family: {family}")
     if version != "latest-verified":
@@ -210,10 +214,11 @@ def _resolve_version(backend: Backend, family: str, version: str) -> str:
         return version
     prefix = f"verified/{family}/"
     record = re.compile(rf"{re.escape(prefix)}(dv-[0-9]{{8}}T[0-9]{{6}}Z-{re.escape(family)}-[0-9a-f]{{12}})\.json")
-    latest = max((m[1] for name in backend.list(prefix) if (m := record.fullmatch(name))), default=None)
-    if latest is None:
-        raise ManifestError(f"no verified version for {family}")
-    return latest
+    for name in sorted(backend.list(prefix), reverse=True):
+        match = record.fullmatch(name)
+        if match and (eligible is None or eligible(backend, family, match[1])):
+            return match[1]
+    raise ManifestError(f"no verified version for {family}")
 
 
 def _selection(
@@ -370,7 +375,7 @@ def materialize(
         source, target = backend.root.resolve(), root.resolve()
         if source.is_relative_to(target) or target.is_relative_to(source):
             raise ValueError("cache and local backend must be disjoint")
-    version = _resolve_version(backend, family, version)
+    version = _resolve_version(backend, family, version, eligible=has_verification_record)
     description, files = _selection(backend, family, version, datasets)
     unique_sizes = {sha: size for sha, size in files.values()}
     if sum(unique_sizes.values()) > cap:

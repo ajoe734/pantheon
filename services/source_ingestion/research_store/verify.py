@@ -1,6 +1,7 @@
 """Read-only object and daily-bar checks for a pinned research store version."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,25 @@ def _read_manifest(backend: Backend, name: str, expected_sha256: str | None) -> 
         path = Path(tmp) / "manifest"
         backend.get(name, path, expected_sha256)
         return path.read_bytes()
+
+
+def has_verification_record(backend: Backend, family: str, version_id: str) -> bool:
+    """The SD binds the record by name. Check any repeated DatasetVersion identity.
+
+    Leave the layout of counts and verifier metadata to the record writer.
+    Backend errors other than a missing record must reach the caller.
+    """
+    name = f"verified/{family}/{version_id}.json"
+    try:
+        record = json.loads(_read_manifest(backend, name, None))
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return (
+        isinstance(record, dict) and bool(record)
+        and record.get("family", family) == family
+        and record.get("dataset_version_id", version_id) == version_id
+        and backend.exists(version_name(family, version_id))
+    )
 
 
 def check_version_objects(backend: Backend, family: str, version_id: str) -> VersionObjectCheck:
