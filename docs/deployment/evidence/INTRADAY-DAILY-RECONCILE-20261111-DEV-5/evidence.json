@@ -4,8 +4,8 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
-  "tested_source_commit": "0bf5e1252c54071735580f27797d48e7bdc431b2",
+  "base_commit": "11e40b0922565f545438180e84e9aa2fcfe2d454",
+  "tested_source_commit": "ff1a883d26498f82061e02d4debd9ec694396ee0",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -17,7 +17,7 @@
       "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
       "scripts/report_intraday_reconciliation.py build_report (write=False)"
     ],
-    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Fast-forwarded to current origin/dev 54aed7b7dae116c5fd209d2063553b1349ddfb8d before anchoring.",
+    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev 11e40b0922565f545438180e84e9aa2fcfe2d454.",
     "caller_check": "Searched services/, scripts/, and acceptance/ for _extract_run_file_markets, _resolve_official_row, OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
     "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
   },
@@ -108,16 +108,37 @@
           "mixed_case_aliases_and_bounds": "2330.TPEx+2330.tpex, 6488.TPEx+6488.two, 2330.TwSe+2330, and 2330.tw+2330.TWSE pass; coarse 2330.tw stays market=None and fails closed on components; 2500-symbol partition decodes only overlapping row group 1 and respects MAX_SYMBOLS"
         }
       },
+      "daily_bars_available_time_repro": {
+        "scenario": "DailyBarsStore.write_records writes 2330 (06:30Z) and 2330.TwSe (10:00Z or 2099-01-01T06:30:00Z) with volume=REGULAR+sum(CATS.values()) and _twse_components('2330').",
+        "reopen_66ea606176": "OfficialDaily._from_daily_bars ignored stored available_time and stamped _parse_ts(day)=06:30Z, passing scoped reconcile at 09:00Z, readmit at 09:45Z (271 bars), and future-2099 build_report.",
+        "candidate_ff1a883d26": {
+          "initial_0900Z": "pending_official / official_row_not_yet_available (official_available_at=10:00Z), 0 readable bars",
+          "readmit_0945Z": "pending_official / official_row_not_yet_available (09:30Z refetch held pending, 0 readable bars)",
+          "build_report_2099": "pending_official (zero writes, 0 readable bars)",
+          "after_1000Z_and_reuse": "11:00Z initial/readmit pass with comparable_volume=REGULAR and 271 bars; late 10:00Z alias invalidates/withholds prior 09:00Z pass or 09:45Z readmitted record until 11:00Z; v1 partitions without available_time keep 06:30Z fallback"
+        }
+      },
+      "unknown_market_no_component_bind_repro": {
+        "scenario": "run_files and daily_bars with market='UNKNOWN', 'TAIWAN', or 'TW' plus volume=REGULAR+sum(CATS.values()) and _twse_components('2330', market=...).",
+        "reopen_66ea606176": "_normalize_market returned raw unknown text via .get(text, text), passing build_report, initial reconcile, and readmit_after_refetch with 271 bars.",
+        "candidate_ff1a883d26": "extracted market=None, market_claims=(); build_report, initial reconcile, readmit_after_refetch, and direct volume_basis all fail closed with component_market_unbound_or_mismatch and 0 readable bars"
+      },
+      "known_venue_alias_normalization_repro": {
+        "scenario": "2330.TWSE paired with venue='TSE' and 2330.TPEX/6488.TWO paired with venue='OTC'/'GTSM'/'GRETAI' (plus cross-market pairs 2330.TWSE+OTC/GTSM/GRETAI and 2330.TPEX+TSE).",
+        "reopen_66ea606176": "Valid aliases failed across all 3 paths with conflicting_official_markets.",
+        "candidate_ff1a883d26": "Legal aliases normalize per taiwan_official._canonical_venue and pass build_report, initial reconcile, and readmit_after_refetch (271 bars); coarse TW stays None; cross-market alias pairs still quarantine with conflicting_official_markets (['TPEX','TWSE'])"
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with both official refs and zero writes.",
         "Refetch readmission (readmit_after_refetch) rejects fresh bars with official_row_conflict / conflicting_official_markets and keeps readable_bars == 0.",
         "metadata.symbol cross-market conflicts (two-row both orders and single-line body.symbol vs metadata.symbol) reject across build_report, initial reconcile, and readmit_after_refetch with preserved source_refs and 0 readable bars.",
         "Foreign-symbol suffixes and metadata/normalized_row market fields (e.g. 6488.TWSE on a 2330 row) never lend a market after bare-symbol verification, failing closed with component_market_unbound_or_mismatch while legal same-code aliases pass.",
-        "daily_bars reader (full snapshot, post-close session_date+symbols scope, and build_report) discovers actually-stored mixed-case spellings via row-group-pruned symbol-column inspection without list_symbols(), rejects 2330.TWSE + 2330.TPEX / 2330.TWO / 2330.TPEx / 2330.tpex and 00631L.TWSE + 00631l.TPEx with reader='daily_bars' provenance refs, and preserves mixed-case legal aliases.",
+        "daily_bars reader (full snapshot, post-close session_date+symbols scope, and build_report) discovers actually-stored mixed-case spellings via row-group-pruned symbol-column inspection without list_symbols(), honors stored available_time (falling back to 06:30Z on v1/null rows) across initial reconcile, prior pass/readmitted reuse, build_report, and readmit_after_refetch, and rejects mixed-case cross-market conflicts with reader='daily_bars' refs.",
+        "Proven exchange/venue normalization aligned with taiwan_official._canonical_venue accepts TSE->TWSE and TWO/OTC/GTSM/GRETAI->TPEX across rows and components, rejects UNKNOWN/TAIWAN/coarse TW in both _normalize_market and volume_basis, and quarantines cross-market alias conflicts.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + official_rows); prepended/appended later aliases, same-time alias order swaps, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
-        "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW') stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
+        "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
       ]
     }
   },
@@ -125,7 +146,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 77,
+      "passed": 101,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -138,8 +159,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 77 + batch 89 + reconcile 88)",
-      "passed": 254,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 101 + batch 89 + reconcile 88)",
+      "passed": 278,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
