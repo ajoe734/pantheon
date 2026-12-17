@@ -1,0 +1,32 @@
+{
+  "task_id": "DEV-FIX-3C2C4582CBEEEC88",
+  "source_card": "DEV-FIX-9A3336D32F423D60",
+  "reverted": [
+    "a dispatch_policy.py / test_dispatch_wait.py dependency-resume change (out of scope: it applied only to task_dependency waits, not the engineering blocker without blocker_kind/dependency_id)",
+    "the dead settled-intent branch in ai_status.resume_dispatch_dependency"
+  ],
+  "kept": "ai_status.new_review_requeue_intent: the single builder, currently called only by command_reopen (behavior unchanged); native resume does not call it",
+  "finding": "In-repo path accepts it: owner adds a plain blocker after a materialized return; command_reopen -> task_machine reopen works at the same generation (new test) and at a revised generation (existing test_settled_return_dispatch_after_resume), minting exactly one fresh pending intent. No in-repo rejection reproduced. check_dev_resume does not exist in this repo (grep), so any remaining refusal is in the external manager, not changed here and not recorded as resume success.",
+  "tests": "rewrite/test_dev_plan.py + test_dispatch_wait.py: 232 passed, 8 skipped without DEV_PLAN_BOARD_DIR; reviewer reported 237 passed/3 failed with the adapter at the prior head (assertion defect fixed here, LOG_FILE now compared byte-for-byte)",
+  "unchanged": [
+    "roles",
+    "approvals",
+    "lease admission",
+    "human holds",
+    "external acceptance",
+    "no new writers or schedules"
+  ],
+  "post_integration_followup": "recheck DEV-FIX-9A3336D32F423D60 for one real dispatch, lease and new result",
+  "external_refusal": {
+    "entry": "installed board.commit -> plan.prepare -> check_dev_resume (outside this repo), refuses resume when review_requeue_intent is non-empty ('retain explicit holds, admission and delivery history') before validate_pantheon; journal, head, status, runtime state and activity log bytes unchanged. Reported by reviewer for include=None and include=[MISSING_TEST]; control without historical intent resumes.",
+    "regression": "test_dev_plan.py::test_external_native_resume_refused_by_historical_intent (needs DEV_PLAN_BOARD_DIR; skipped otherwise)",
+    "executed_in_this_worker": false,
+    "note": "adapter run not executed in this worker after the assertion fix; reviewer's isolated copy passed 2/2 with the same assertion change"
+  },
+  "not_verified": [
+    "external entry fix",
+    "source card DEV-FIX-9A3336D32F423D60 reconnect",
+    "real dispatch, lease, restart"
+  ],
+  "residual": "test_external_board_commit_with_signed_source[True-None] changes brief with resume and is refused at plan.py:321; recorded separately, not addressed here"
+}

@@ -6497,6 +6497,34 @@ def command_artifact_contract(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
+def new_review_requeue_intent(
+    task_id: str,
+    generation: int,
+    owner: str,
+    reviewer: str,
+    actor: str,
+    message: str,
+    timestamp: str,
+) -> dict[str, Any]:
+    """Build the pending dispatch intent used by command_reopen."""
+
+    return {
+        "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+        "task_id": task_id,
+        "task_generation": generation,
+        "owner": owner,
+        "reviewer": reviewer,
+        "reopened_at": timestamp,
+        "reopened_by": actor,
+        "reason": message,
+        # Timestamp/task content can repeat within one second after an earlier
+        # reopen completes. A fresh cryptographic nonce prevents an old durable
+        # queue row from becoming indistinguishable from this new intent.
+        "intent_id": "review-requeue-" + os.urandom(32).hex(),
+        "status": "pending",
+    }
+
+
 def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: reopen <task-id> <message>")
@@ -6538,24 +6566,9 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     landed = integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
     if landed is not None and landed["task_generation"] == generation:
         generation += 1
-    requeue_basis = {
-        "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
-        "task_id": task_id,
-        "task_generation": generation,
-        "owner": owner,
-        "reviewer": reviewer,
-        "reopened_at": timestamp,
-        "reopened_by": actor,
-        "reason": message,
-    }
-    requeue_intent = {
-        **requeue_basis,
-        # Timestamp/task content can repeat within one second after an earlier
-        # reopen completes. A fresh cryptographic nonce prevents an old durable
-        # queue row from becoming indistinguishable from this new intent.
-        "intent_id": "review-requeue-" + os.urandom(32).hex(),
-        "status": "pending",
-    }
+    requeue_intent = new_review_requeue_intent(
+        task_id, generation, owner, reviewer, actor, message, timestamp
+    )
     # The canonical task row and its activity outbox are committed by the same
     # TaskStore transaction in ``main``.  The supervisor materializes this
     # immutable intent into the runtime queue with the intent id as its
