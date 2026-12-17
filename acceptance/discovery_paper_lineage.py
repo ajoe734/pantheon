@@ -21,6 +21,7 @@ of two strategies cannot be combined. Exit 0 only when every segment passes; oth
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import re
 from pathlib import Path
@@ -81,6 +82,33 @@ def own_binding(row, tenant, persona):
                 "foreign_binding")
 
 
+def exact_instant(value):
+    """Zone-aware non-future UTC timestamp keeping sub-second precision (for loader expiry checks)."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(parsed.utcoffset() is not None and parsed <= datetime.now(timezone.utc), "invalid_time")
+    return parsed.astimezone(timezone.utc)
+
+
+def binding_metadata(row, *, artifact_id, strategy_id, capital_pool_id, persona_capital_binding_id, runtime_id):
+    """Any scope metadata a RuntimeBinding carries must agree with its artifact, paper context and binding."""
+    meta = row.get("metadata")
+    if meta is None:
+        return
+    require(isinstance(meta, dict), "invalid_runtime_binding")
+    for key, expected in (
+        ("strategy_artifact_id", artifact_id),
+        ("execution_context", "paper"),
+        ("persona_capital_binding_id", persona_capital_binding_id),
+        ("strategy_id", strategy_id),
+        ("capital_pool_id", capital_pool_id),
+        ("deployment_mode", "paper"),
+        ("execution_mode", "paper"),
+        ("runtime_id", runtime_id),
+    ):
+        if key in meta:
+            match(meta, **{key: expected})
+
+
 def resolved(node, params):
     """Expression with every declared constant substituted, so rule and template compare by value."""
     if isinstance(node, list):
@@ -104,8 +132,8 @@ def artifact_view(entry, artifact):
           lineage=Lineage.from_dict(artifact["lineage"]).to_dict())
 
 
-def approved(entry, **scope):
-    """The Governance decision Registry recorded on this entry, judged as of the approval it admitted.
+def approved(entry, *, as_of=None, **scope):
+    """The Governance decision Registry recorded on this entry, judged as of ``as_of`` or ``approved_at``.
 
     ``scope`` is what its proposer bound the decision to (persona, proposal, capital pool).
     """
@@ -113,11 +141,14 @@ def approved(entry, **scope):
     match(recorded, decision_id=identifier(entry["approval_decision_id"]), tenant_id=entry["owner_tenant"],
           target_type="registry_entry", target_id=entry["registry_id"], target_version=entry["version"],
           candidate_digest=entry["checksum"], **scope)
-    require(instant(recorded["decided_at"]) <= instant(entry["approved_at"]), "decided_after_approval")
+    approved_at = exact_instant(entry["approved_at"])
+    require(instant(recorded["decided_at"]) <= approved_at.replace(microsecond=0), "decided_after_approval")
+    checked_at = approved_at if as_of is None else as_of
+    require(approved_at.replace(microsecond=0) <= checked_at.replace(microsecond=0), "verified_before_approval")
     try:
         # A scoped approval admits only dev paper at zero capital; an unscoped one ignores the context.
         ApprovalEvidence.model_validate(recorded).require_valid(
-            now=instant(entry["approved_at"]),
+            now=checked_at,
             usage_context=ApprovalUsageContext(DEV_PAPER_ENVIRONMENT, "paper", 0.0))
     except ApprovalInvalid:
         raise Pending("approval_not_valid")
@@ -440,7 +471,7 @@ class Member:
         pool, published = self.published()
         envelope = paper_view(self.root, "envelope.json")
         match(envelope, registry_id=published["envelope_artifact_id"], version=published["envelope_version"],
-              owner_tenant=self.tenant)
+              owner_tenant=self.tenant, approval_decision_id=published["approval_decision_id"])
         body = read(self.root, "bindings.json")
         rows = _rows(body)
         require(rows is not None and not _surface_problem(body, "runtime_binding_list"),
@@ -456,7 +487,7 @@ class Member:
               persona_capital_binding_id=ids.persona_capital_binding_id,
               plan_id=published["deployment_plan_id"])
         # Running now: already in effect, and never retired.
-        instant(binding["effective_at"])
+        effective_at = instant(binding["effective_at"])
         require(binding.get("retired_at") is None, "binding_retired")
         # A forward replacement carries no rollback lineage (RuntimeManagerService.forward_replace drops both).
         require(all(binding.get(key) is None for key in ("rollback_parent", "rollback_action_type")),
@@ -470,6 +501,10 @@ class Member:
         for stated in (binding, binding.get("metadata") or {}):
             require(stated.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
         require(not validate_binding(RuntimeBinding.from_dict(binding)), "invalid_runtime_binding")
+        runtime_id = identifier(binding["runtime_id"])
+        binding_metadata(binding, artifact_id=published["envelope_artifact_id"], strategy_id=ids.strategy_id,
+                         capital_pool_id=ids.capital_pool_id,
+                         persona_capital_binding_id=ids.persona_capital_binding_id, runtime_id=runtime_id)
         # The load proof of the formal paper publication, which always replaces the running paper binding
         # (publish_pool_envelope): same plan, artifact, approval, persona, binding and replaced binding.
         saga = dict(plan_id=published["deployment_plan_id"], capital_pool_id=ids.capital_pool_id,
@@ -483,6 +518,10 @@ class Member:
                     expected_persona_capital_binding_id=ids.persona_capital_binding_id,
                     expected_sponsor_persona_id=self.persona, expected_source_binding_id=source_id) is None,
                 "load_attestation_mismatch")
+        verified_exact = exact_instant(attestation["verified_at"])
+        verified_at = verified_exact.replace(microsecond=0)
+        require(instant(pool["created_at"]) <= verified_at, "verified_before_pool_created")
+        require(verified_at <= effective_at, "effective_before_verification")
         # The loader admitted this load under the envelope decision's own scope, which must admit dev paper.
         scope = attestation.get("approval_authorization_scope")
         require(scope == envelope["approval_evidence"].get("authorization_scope"), "approval_scope_mismatch")
@@ -490,6 +529,9 @@ class Member:
             enforce_authorization_scope(scope, ApprovalUsageContext(DEV_PAPER_ENVIRONMENT, "paper", 0.0))
         except (AuthorizationScopeError, UsageContextViolation):
             raise Pending("approval_scope_not_dev_paper")
+        # Re-verify the envelope approval as of loader verification time (deploy_authority.py:465,651).
+        approved(envelope, as_of=verified_exact, persona_id=self.persona, capital_pool_id=ids.capital_pool_id,
+                 proposal_id=f"persona-pool-publish-pool-{ids.token}-v{pool['pool_version']}")
         previous = published["previous"]
         # What deploy_authority.py read from the publication plan and capital owner when it admitted the load.
         match(attestation, tenant_id=self.tenant, deployment_plan_current_stage="paper",
@@ -514,7 +556,11 @@ class Member:
         require(instant(parent["effective_at"]) <= instant(parent["retired_at"]), "retired_before_effective")
         require(not validate_binding(RuntimeBinding.from_dict(parent)), "invalid_runtime_binding")
         own_binding(parent, self.tenant, self.persona)
-        return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
+        require(parent.get("strategy_id") in (None, ids.strategy_id), "foreign_binding")
+        binding_metadata(parent, artifact_id=previous["artifact_id"], strategy_id=ids.strategy_id,
+                         capital_pool_id=ids.capital_pool_id,
+                         persona_capital_binding_id=ids.persona_capital_binding_id, runtime_id=runtime_id)
+        return dict(runtime_id=runtime_id, capital_pool_id=ids.capital_pool_id)
 
 
 def _segment(judge):
