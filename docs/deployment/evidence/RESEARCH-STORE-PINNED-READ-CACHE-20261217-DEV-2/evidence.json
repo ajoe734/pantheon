@@ -1,0 +1,59 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-2",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "818214cbc7e9865affeed21fee0e3952a51450c4",
+  "candidate_code_sha": "8b8a2fe7864d2f2a1e2588c448ad55cbdfaefc7e",
+  "source_ingestion_tree": "900f1de1819c5bf25f88a79fa6eb33c0af1e9126",
+  "offline_comparison": {
+    "base": "Local origin/dev contains the #9035 merge. Research readers and their marker handling stay unchanged.",
+    "publisher": "Compared #9036 at d18702f2377668caccba346fac098e6b2c9cb117 and rechecked its review-approved candidate 90d538c1b2cf9ff39499862fc1289fbdab7829e7. Its manifest.object_name uses the same lowercase SHA-256 fanout. The publisher adds no materialize.py or corresponding test. The two source changes have no common files.",
+    "composition_check": "git merge-tree --write-tree 8b8a2fe786 90d538c1b2 exited 0 with tree 882f4adf685c73d847090d4f3c72ea001693b50d. Tests ran on the standalone candidate.",
+    "reviewer": "Antigravity2 remains assigned. Local supervisor account and endpoint health were healthy at 2026-12-17T15:46:04Z. The branch contains only Codex implementation commits. Exact PR head review and remote CI remain pending."
+  },
+  "local_contract": {
+    "verify_cached_object": "Given the trusted root and expected digest, open canonical path components without following symlinks. Require a regular 0444 file and rehash its contents, including warm reads.",
+    "pin_version": "Acquire the shared version directory flock under the root lock, update the directory mtime for LRU and keep the pin through the entire reader lifetime. A pin does not validate version completeness.",
+    "evict_cache": "Serialize changes with an exclusive cache root flock. Remove unlinked payloads first, count st_size once per device and inode, then take nonblocking exclusive directory locks in ascending mtime and name order. Reclaim a payload only when its canonical name is its last link. Check within_cap and locked when no further version can be evicted.",
+    "reproduction": "Before implementation the regression established three links to the 5-byte object and a 2-byte private object with the older version locked by a spawned process. The import failed with ModuleNotFoundError on the base (1 failed, exit 1). After implementation a 7-byte cap retains both versions, 5 evicts the unlocked version and 0 reports a 5-byte shortfall until release. After release 0 reclaims the remaining object."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir under a mktemp directory with PIP_NO_INDEX=1. PostgreSQL 16.16 from the local postgres:16-alpine image via scripts/disposable_container.py, --network none, SOURCE_INGEST_TEST_POSTGRES_DSN over a Unix socket. Temporary database and socket directories under TMPDIR. Container stopped on exit.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_materialize.py",
+      "passed": 17,
+      "skipped": 0,
+      "exit": 0
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300",
+      "collected": 4451,
+      "junit_cases": 4451,
+      "passed": 4441,
+      "skipped": 10,
+      "failed": 0,
+      "shards_seconds": 1381,
+      "exit": 0,
+      "skips": "Three optional PostgreSQL benchmarks, native RSS fixture, separate embed-state DSN, sequential close, live Taiwan smoke, unsupported tenant case, compaction benchmark and retention scale run. All 17 cache tests passed in shard 0."
+    },
+    "market_budget_tests": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_market_data_budget.py",
+      "first_attempt": "90-second wrapper timed out (124). Counts below come from the full rerun with a 600-second wrapper.",
+      "passed": 21,
+      "subtests_passed": 2,
+      "skipped": 0,
+      "exit": 0
+    },
+    "market_budget": {
+      "command": "python3 scripts/check_market_data_budget.py --output $WORK/market-data-budget-report.json",
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0
+    },
+    "additional_check": "An inline offline Python check with seed 9035 compared 100 temporary hard-link graphs against set-union payload sums and expected unlocked LRU order. Seven versions per trial, duplicate links within versions, varied pins and caps. All 100 passed, 0 skipped."
+  },
+  "runtime_budget": "No enabled writer, job or emitter. Hosted cadence, added objects and bytes per day are zero. Tests use temporary roots cleaned by the worker. The helper default is 10737418240 payload bytes with RESEARCH_STORE_CACHE_MAX_BYTES or an explicit cap override.",
+  "parent_integration": "In services/source_ingestion/research_store/materialize.py the parent must validate manifest paths and completeness, hold the root directory lock exclusively while installing and verifying objects and linking versions, and release that lock before calling pin_version or evict_cache. Recheck completion under the pin and retry if evicted before pinning. Keep the pin while trimming and through use. The parent owns publisher integration, writer registration and growth budget, actual dataset checks, cold/warm measurements and external acceptance.",
+  "residual_findings": []
+}
