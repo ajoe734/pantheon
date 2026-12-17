@@ -4,16 +4,23 @@
   "origin_card": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
   "origin_card_reentry": "After merge, the origin card's PR (#9022, task/RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-9) must be re-verified by the origin card on the workflow version it actually loads (a pull_request run uses the merge of head and current dev, so it needs a branch update or new run after this lands). This card does not touch the origin card, its candidate, or its still-running runs.",
   "dev_sync": {
-    "synced_dev_sha": "166777c6cf37af7dbe0b7ce7203c199042209641",
-    "synced_dev_pr": 9029,
-    "synced_dev_task": "DEV-FIX-81D5BB27079B2D47",
-    "synced_dev_merged_at": "2026-12-17T05:45:16Z",
+    "synced_dev_sha": "b4d5141bc3e988f44b376f11a197eb899f55e9f9",
+    "synced_dev_pr": 9031,
+    "synced_dev_task": "DEV-FIX-C7408A7B940247F9",
+    "synced_dev_merged_at": "2026-12-17T07:25:19Z",
+    "previous_synced_dev": {
+      "sha": "166777c6cf37af7dbe0b7ce7203c199042209641",
+      "pr": 9029,
+      "task": "DEV-FIX-81D5BB27079B2D47",
+      "merged_at": "2026-12-17T05:45:16Z",
+      "merge_head": "1224c1440f1e1e31270b00f125de69db863f1110"
+    },
     "includes_retention_fix": "11e40b0922565f545438180e84e9aa2fcfe2d454",
     "retention_fix_pr": 9027,
     "retention_fix_task": "DEV-FIX-449ECB9ED73EB315",
     "retention_fix_merged_at": "2026-12-16T23:41:00Z",
-    "merge_head": "1224c1440f1e1e31270b00f125de69db863f1110",
-    "artifact_diff_from_dec38de082": "empty across .github/workflows/branch-ci.yml, scripts/test_branch_ci_postgres_images.py, and docs/deployment/evidence/DEV-FIX-D855C1DF71D28867/evidence.json"
+    "merge_head": "7cfda1594841ced472dcf06e62793b56f0a2bada",
+    "artifact_diff_from_dec38de082": "empty across .github/workflows/branch-ci.yml and scripts/test_branch_ci_postgres_images.py (byte-identical across dec38de082, 1224c1440f, e9a751a9f9, and 7cfda15948; only docs/deployment/evidence/DEV-FIX-D855C1DF71D28867/evidence.json updated)"
   },
   "failure_records": {
     "runs": {
@@ -81,7 +88,8 @@
       "Both images pulled anonymously (empty DOCKER_CONFIG), started with the workflow env and health options, reached healthy; databases created in the 16-alpine container; digests as above.",
       "services/trade_journey/test_signal_snapshot_query_plan.py with PROBE_TEST_POSTGRES_DSN against a local 16-alpine container: 11 passed.",
       "2026-12-17 (on 1224c1440f after dev sync 166777c6cf): workflow regression pytest (scripts/test_branch_ci_postgres_images.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_runtime_suite_bounds.py scripts/test_ci_docs_only_change.py scripts/test_agora_workshop_restart_persistence_smoke.py scripts/test_ci_test_inventory.py) 169 passed, 10 subtests passed in 70.34s; scripts/ci_test_inventory.py check ok; scripts/test_migrate_ingest_receipts.py 17 passed in 7.29s; git diff --check origin/dev...HEAD and scripts/git/diff_budget.py --base origin/dev --head HEAD exit 0 (production +5 (+7/-2), test +97, docs/evidence +110).",
-      "2026-12-17 local shard 0 (scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 600 under worker umask 0077): 499 passed, 2 failed, wall 1498s (108 batches). scripts/test_migrate_ingest_receipts.py passed (17 passed). Isolated reruns: (umask 0022 && pytest -q scripts/test_fetch_dev_artifact_evidence.py) 119 passed in 3.49s (umask 0077 artifact); acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed locally with CardAdmissionError: card_identity_artifact_id_mismatch at services/research/alpha_replication/admission.py:594 (from PR #9029 / 166777c6cf), whereas CI Test sweep (shard 0) job 154094612603 passed 501 passed, 0 failed."
+      "2026-12-17 local shard 0 (scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 600 under worker umask 0077): 499 passed, 2 failed, wall 1498s (108 batches). scripts/test_migrate_ingest_receipts.py passed (17 passed). Isolated reruns: (umask 0022 && pytest -q scripts/test_fetch_dev_artifact_evidence.py) 119 passed in 3.49s (umask 0077 artifact); acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed locally with CardAdmissionError: card_identity_artifact_id_mismatch at services/research/alpha_replication/admission.py:594 (from PR #9029 / 166777c6cf), whereas CI Test sweep (shard 0) job 154094612603 passed 501 passed, 0 failed.",
+      "2026-12-17 (on 7cfda15948 after dev sync b4d5141bc3 / PR #9031): workflow regression pytest (scripts/test_branch_ci_postgres_images.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_runtime_suite_bounds.py scripts/test_ci_docs_only_change.py scripts/test_agora_workshop_restart_persistence_smoke.py scripts/test_ci_test_inventory.py) 169 passed, 10 subtests passed in 55.87s; scripts/ci_test_inventory.py check ok."
     ],
     "pre_existing_unrelated": "scripts/test_auto_deploy_dev_pair.py reader-inventory tests fail identically on unmodified dev (acceptance/intraday_hosted.py readers); the Smoke step for it is continue-on-error.",
     "actions_run_first_head": {
@@ -140,13 +148,37 @@
         "Test sweep (shard 0)": "success (job 154094612603, 14m29s; 501 passed, 0 failed, wall 828s, 108 batches; scripts/test_migrate_ingest_receipts.py 17 passed)",
         "Service suites": "success (job 154102921454, 3s; LEG_RESULTS all 8 legs success, docs_only=false)"
       }
+    },
+    "actions_run_e9a751a9f9": {
+      "run": 49997596383,
+      "head": "e9a751a9f936fd808f5899d476df04118b51f61b",
+      "status": "completed",
+      "conclusion": "success",
+      "completed_at": "2026-12-17T07:52:26Z",
+      "note": "All 14/14 Branch CI Gate jobs succeeded on e9a751a9f9 (exact same .github/workflows/branch-ci.yml and scripts/test_branch_ci_postgres_images.py bytes as final candidate; only origin/dev merge b4d5141bc3 and this evidence update follow).",
+      "results": {
+        "Runtime mirror guard": "success (job 154115849474, 07:05:45Z -> 07:06:13Z)",
+        "Classify docs-only change": "success (job 154115849858, 07:05:45Z -> 07:06:00Z)",
+        "Commit trailers": "success (job 154115849945, 07:05:46Z -> 07:06:06Z)",
+        "Python packaging provision": "success (job 154115995443, 07:06:03Z -> 07:06:41Z)",
+        "Test inventory guard": "success (job 154115995518, 07:06:03Z -> 07:06:44Z)",
+        "Smoke acceptance": "success (job 154116104138, 07:06:16Z -> 07:52:25Z; Initialize containers and Stop containers success)",
+        "Service suites (postgres)": "success (job 154116104299, 07:06:16Z -> 07:13:50Z; Initialize containers, Create isolated test databases, Run postgres service tests, Stop containers all success)",
+        "Service suites (misc)": "success (job 154116104156, 07:06:16Z -> 07:12:34Z)",
+        "Service suites (runtime)": "success (job 154116104099, 07:06:16Z -> 07:12:43Z)",
+        "Service suites (heavy installs)": "success (job 154116104330, 07:06:16Z -> 07:10:48Z)",
+        "Research suite": "success (job 154116104292, 07:06:16Z -> 07:24:55Z)",
+        "Test sweep (shard 0)": "success (job 154116104179, 07:06:16Z -> 07:27:15Z)",
+        "Test sweep (shard 1)": "success (job 154116104181, 07:06:16Z -> 07:17:29Z)",
+        "Service suites": "success (job 154126474919, 07:27:18Z -> 07:27:23Z; Require every leg to succeed success)"
+      }
     }
   },
   "remaining_gap": {
     "summary": "The Docker Hub fixture pulls below are intermittent, not constant: in run 49912363433 (head 44204822709e223925edba0e381fafac87d8dd5c) and run 49990977883 (head 1224c1440f1e1e31270b00f125de69db863f1110) Service suites (misc) and Test sweep (shard 1) succeeded, while in run 49904323313 both failed. They remain exposed to the same Docker Hub failure until the fixtures stop pulling from it directly. Both are outside this card's scoped artifacts and were deliberately not widened or worked around.",
     "needed": [
       "services/trade_journey/test_hosted_lifecycle_probe.py signal_pg_dsn fixture (used by the misc execution suite, which has no PostgreSQL service; pull failure inferred, daemon stderr not captured): tracked separately under DEV-FIX-9A3336D32F423D60 (PR #9026, head bd7f12d022c9c76187d9eacfb00ce1981a60c29f, not modified here).",
-      "scripts/test_disposable_container.py IMAGE redis:7-alpine (Test sweep shard 1) and the same-reason reaper test: needs an anonymous equivalent for redis or a runner-side fix of the failing Docker Hub credential ('unauthorized: incorrect username or password' suggests the runner has a bad stored login); separate and outside scope.",
+      "scripts/test_disposable_container.py IMAGE redis:7-alpine (Test sweep shard 1): resolved on dev by DEV-FIX-C7408A7B940247F9 (PR #9031, merge commit b4d5141bc3e988f44b376f11a197eb899f55e9f9), which moved IMAGE to public.ecr.aws/docker/library/redis:7-alpine; the runner's separate Docker Hub credential error ('unauthorized: incorrect username or password') remains outside this card.",
       "Residual local-only finding outside scope: acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed locally on 166777c6cf (PR #9029) with CardAdmissionError: card_identity_artifact_id_mismatch at services/research/alpha_replication/admission.py:594 while passing in CI Test sweep (shard 0) job 154094612603."
     ]
   },
