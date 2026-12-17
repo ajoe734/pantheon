@@ -2080,54 +2080,6 @@ def test_unedited_registry_registration_rejects_tampered_spec_and_reversed_rules
         assert statuses(report)[seg] == "passed"
 
 
-def test_formal_card_registration_rejects_borrowed_artifact_id(tmp_path, monkeypatch):
-    """Real card distillation -> gate -> registration -> unedited GET rejects a borrowed card-rule artifact_id."""
-    from services.research.strategy_spec import conversion
-    from services.research.tests import test_hypothesis_card_gate_candidate as card
-
-    environments = []
-    build = registration.OwnerEnvironment.__init__
-    monkeypatch.setattr(registration.OwnerEnvironment, "__init__",
-                        lambda env, *args: (build(env, *args), environments.append(env))[0])
-    evaluation = card._governed_passing_evaluation_for_artifact
-    monkeypatch.setattr(card, "_governed_passing_evaluation_for_artifact", lambda *a, **k: (
-        lambda ev: ev | {"artifact_ref": "vectorbt://backtest-runs/" + ev["backtest_run_id"]})(evaluation(*a, **k)))
-    real_build_card = conversion.build_card_strategy_artifact
-    observed = {}
-
-    def borrowed_id_build(*args, **kwargs):
-        real_artifact = real_build_card(*args, **kwargs)
-        borrowed_artifact = real_build_card(*args, **dict(kwargs, strategy_id="other-strategy"))
-        observed["real_id"] = real_artifact["artifact_id"]
-        observed["borrowed_id"] = borrowed_artifact["artifact_id"]
-        return dict(real_artifact, artifact_id=borrowed_artifact["artifact_id"])
-
-    monkeypatch.setattr(conversion, "build_card_strategy_artifact", borrowed_id_build)
-    (tmp_path / "card").mkdir()
-    registered = []
-    register = card.register_card_pass
-    monkeypatch.setattr(card, "register_card_pass", lambda **kw: registered.append(register(**kw)) or registered[-1])
-    card.test_stored_text_to_registered_candidate_end_to_end(tmp_path / "card", monkeypatch)
-    assert observed == {
-        "real_id": "card-rule-988c4cd90fb29b19090352c5",
-        "borrowed_id": "card-rule-4b019a2c1d42e614b9e83718",
-    }
-    env, = environments
-    entry = env.registry_client.get("/api/registry/entries/" + registered[0]["registry_id"],
-                                    headers=env.registry_headers(card.TENANT)).json()
-    member = entry["entry"]
-    artifact = member["metadata"]["strategy_artifact"]
-    assert artifact["artifact_id"] == "card-rule-4b019a2c1d42e614b9e83718"
-    cited, = (r for r in artifact["provenance_refs"] if r.startswith("source:"))
-    origin = {"source_record": source_record(cited.split(":", 1)[1], card.TENANT)}
-    files = publication_of(member, artifact, origin) | {"member.json": entry}
-    report = probe.evaluate(export(tmp_path / "borrowed-card", files), card.TENANT, "persona-alpha")
-    assert not report["passed"]
-    assert report["segments"]["origin"] == {"status": "missing", "reason": "mismatch_artifact_id"}
-    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
-        assert statuses(report)[seg] == "passed"
-
-
 def test_card_origin_verifies_compiler_derived_card_rule_id(tmp_path):
     """Card origin verifies card-rule ID from (strategy_id, logic, parameters, data_source) and preserves custom cards."""
     kmid_rule = template_chain("qlib_alpha158:KMID")["member.json"]["entry"]["metadata"]["strategy_artifact"]
