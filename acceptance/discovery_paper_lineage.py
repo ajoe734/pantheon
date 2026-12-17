@@ -434,6 +434,9 @@ class Member:
         PoolMember.model_validate(member)
         joined_at = identifier(member["joined_at"])
         require(instant(joined_at) <= instant(pool["created_at"]), "joined_after_pool_created")
+        # persona_strategy_pool.py:354-364,562 requires the member entry to be approved before entering the pool.
+        require(instant(self.entry["approved_at"]) <= instant(pool["created_at"]),
+                "member_approved_after_pool_created")
         match(member, checksum=self.checksum, baseline_ref=identifier(self.entry["approval_decision_id"]))
         if member.get("demand_ref") is not None:
             match(member, demand_ref=self.meta.get("demand_ref"))
@@ -443,19 +446,21 @@ class Member:
         require(number(pin["risk_weight"]) == float(weight), "publication_weight")
         require(not virtual and float(weight) > 0, "no_paper_risk_weight")
 
+        proposal_id = f"persona-pool-publish-pool-{self.ids.token}-v{pool['pool_version']}"
+        previous = published["previous"]
+        previous_id = identifier(previous["artifact_id"])
         envelope_entry = paper_view(self.root, "envelope.json")
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
               version=published["envelope_version"], artifact_state="approved",
               strategy_id=self.ids.strategy_id, artifact_type="execution_bundle",
-              approval_decision_id=published["approval_decision_id"])
+              approval_decision_id=published["approval_decision_id"],
+              producer_run_id=proposal_id, rollback_target=previous_id)
         # The coordinator's pool-envelope proposal (publish_pool_envelope).
         approved(envelope_entry, persona_id=self.persona, capital_pool_id=self.ids.capital_pool_id,
-                 proposal_id=f"persona-pool-publish-pool-{self.ids.token}-v{pool['pool_version']}")
+                 proposal_id=proposal_id)
         # What the coordinator registers for a pool envelope: paper only, this pool version.
         match(envelope_entry["evaluation_summary"], admission="persona_pool_envelope", execution_context="paper",
               capital_scale_pct=0.0, pool_version=pool["pool_version"])
-        previous = published["previous"]
-        previous_id = identifier(previous["artifact_id"])
         # The publication scope the coordinator stamps on the registry entry.
         match(envelope_entry["metadata"], tenant_id=self.tenant, persona_id=self.persona,
               execution_context="paper", capital_scale_pct=0.0, capital_pool_id=self.ids.capital_pool_id,
@@ -490,12 +495,15 @@ class Member:
         rows = _rows(body)
         require(rows is not None and not _surface_problem(body, "runtime_binding_list"),
                 "runtime_binding_read_unavailable")
+        require(all(isinstance(r, dict) for r in rows), "invalid_runtime_binding")
         ids = self.ids
         live = [r for r in rows if r.get("capital_pool_id") == ids.capital_pool_id
                 and r.get("status") not in TERMINAL_RUNTIME_BINDING_STATUSES]
         require(live, "published_but_not_running")
         require(len(live) == 1, "ambiguous_running_binding")
         binding = live[0]
+        binding_id = identifier(binding["binding_id"])
+        require(sum(1 for r in rows if r.get("binding_id") == binding_id) == 1, "duplicate_binding_id")
         match(binding, status=RUNNING_STATUS, artifact_id=published["envelope_artifact_id"],
               artifact_version=published["envelope_version"], deployment_mode="paper",
               persona_capital_binding_id=ids.persona_capital_binding_id,
@@ -528,7 +536,7 @@ class Member:
         attestation = binding["metadata"].get("authoritative_loader_attestation") or {}
         source_id = attestation.get("deployment_plan_binding_id")
         require(validate_authoritative_readback(
-                    saga=saga, binding=binding, expected_binding_id=identifier(binding["binding_id"]),
+                    saga=saga, binding=binding, expected_binding_id=binding_id,
                     expected_persona_capital_binding_id=ids.persona_capital_binding_id,
                     expected_sponsor_persona_id=self.persona, expected_source_binding_id=source_id) is None,
                 "load_attestation_mismatch")
@@ -566,13 +574,15 @@ class Member:
         require(not scale.get("ramp_schedule"), "capital_ramp_scheduled")
         match(attestation["deployment_plan_rollback"], target_artifact_id=previous["artifact_id"],
               target_version=previous["version"], action_type="pause_then_replace")
-        by_id = {r.get("binding_id"): r for r in rows}
+        parent_rows = [r for r in rows if r.get("binding_id") == source_id]
+        require(len(parent_rows) == 1,
+                "duplicate_binding_id" if len(parent_rows) > 1 else "replaced_binding_unverified")
         parent_id, error = verify_forward_replace_parent(
-            client=by_id, saga=saga, binding=binding,
+            client={source_id: parent_rows[0]}, saga=saga, binding=binding,
             persona_capital_binding_id=ids.persona_capital_binding_id, require_parent=True)
         require(error is None and parent_id == source_id, "replaced_binding_unverified")
         # RuntimeBindingStore.cutover retires the source it replaces.
-        parent = by_id[parent_id]
+        parent = parent_rows[0]
         match(parent, status="retired", artifact_id=previous["artifact_id"], artifact_version=previous["version"])
         parent_retired_at = instant(parent["retired_at"])
         require(instant(parent["effective_at"]) <= parent_retired_at, "retired_before_effective")

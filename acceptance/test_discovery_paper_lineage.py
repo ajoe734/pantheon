@@ -137,11 +137,11 @@ def load_proof(binding, tenant, envelope_entry, plan):
            for key in ("transition_type", "runtime_action", "scale", "rollback")})
 
 
-def envelope_approved(ids, entry):
+def envelope_approved(ids, entry, *, at="2026-01-09T10:00:00Z", expires_at="2026-01-10T10:00:00Z"):
     artifact = entry["metadata"]["strategy_artifact"]
     entry.update(lineage=Lineage.from_dict(artifact["lineage"]).__dict__,
                  storage_ref=dict(backend="inline", path="$.entry.metadata.strategy_artifact"))
-    return entry | approval(entry, at="2026-01-09T10:00:00Z", expires_at="2026-01-10T10:00:00Z",
+    return entry | approval(entry, at=at, expires_at=expires_at,
                             persona_id=entry["metadata"]["persona_id"], capital_pool_id=ids.capital_pool_id,
                             proposal_id=f"persona-pool-publish-pool-{ids.token}-v1")
 
@@ -157,6 +157,14 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
                   stage=stage, baseline_ref=entry["approval_decision_id"],
                   demand_ref=entry["metadata"]["demand_ref"], risk_weight=member_weight)
     pool, published = pool_and_publication(member, 1)
+    approved_dt = datetime.fromisoformat(entry["approved_at"].replace("Z", "+00:00")).astimezone(timezone.utc).replace(
+        microsecond=0)
+    envelope_at, envelope_expires = "2026-01-09T10:00:00Z", "2026-01-10T10:00:00Z"
+    if approved_dt > datetime(2026, 1, 9, 10, 0, 0, tzinfo=timezone.utc):
+        pool_at = _iso_utc(approved_dt)
+        pool["created_at"] = published["published_at"] = pool_at
+        envelope_at = pool_at
+        envelope_expires = _iso_utc(approved_dt + timedelta(days=1))
     pool.update(tenant_id=tenant, persona_id=persona)
     pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
     published["pool_digest"] = canonical_digest(pool)
@@ -191,6 +199,7 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
     envelope_entry_dict = envelope_approved(ids, dict(
         registry_id=envelope_id, owner_tenant=tenant, artifact_state="approved", version="1.1.0",
         strategy_id=ids.strategy_id, artifact_type="execution_bundle", approval_decision_id=approval_id,
+        producer_run_id=f"persona-pool-publish-pool-{ids.token}-v1", rollback_target="env-0",
         checksum=strategy_artifact_checksum(envelope),
         evaluation_summary=dict(admission="persona_pool_envelope", risk_level="low", execution_context="paper",
                                 capital_scale_pct=0.0, pool_version=1),
@@ -199,7 +208,8 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
             capital_scale_pct=0.0, capital_pool_id=ids.capital_pool_id,
             persona_capital_binding_id=ids.persona_capital_binding_id, pool_version=1,
             pool_digest=published["pool_digest"], previous_envelope_id="env-0",
-            previous_envelope_version="1.0.0", rollback_target_registry_id="env-0")))
+            previous_envelope_version="1.0.0", rollback_target_registry_id="env-0")),
+        at=envelope_at, expires_at=envelope_expires)
     load_proof(binding, tenant, envelope_entry_dict, dict(
         transition_type="replace", runtime_action="replace_binding",
         scale=dict(capital_scale_pct=0.0, gross_scale_pct=100.0),
@@ -941,6 +951,46 @@ def plan_rollback(**change):
         "deployment_plan_rollback"].update(change)
 
 
+def _parent_effective_after_retired(files):
+    parent = files["bindings.json"]["data"][1]
+    ret_dt = datetime.fromisoformat(parent["retired_at"].replace("Z", "+00:00")).astimezone(timezone.utc).replace(
+        microsecond=0)
+    if ret_dt + timedelta(seconds=1) <= datetime.now(timezone.utc):
+        parent["effective_at"] = _iso_utc(ret_dt + timedelta(seconds=1))
+    else:
+        parent["effective_at"] = _iso_utc(ret_dt)
+        parent["retired_at"] = _iso_utc(ret_dt - timedelta(seconds=1))
+
+
+def _verified_after_effective(files):
+    active = files["bindings.json"]["data"][0]
+    eff_dt = datetime.fromisoformat(active["effective_at"].replace("Z", "+00:00")).astimezone(timezone.utc).replace(
+        microsecond=0)
+    if eff_dt + timedelta(seconds=1) <= datetime.now(timezone.utc):
+        attested(verified_at=_iso_utc(eff_dt + timedelta(seconds=1)))(files)
+    else:
+        active["effective_at"] = _iso_utc(eff_dt - timedelta(seconds=1))
+
+
+def _duplicate_active_binding(prepend):
+    def apply(files):
+        rows = files["bindings.json"]["data"]
+        dup = deepcopy(rows[0])
+        dup["status"] = "retired"
+        dup["retired_at"] = rows[1]["retired_at"]
+        rows.insert(0, dup) if prepend else rows.append(dup)
+    return apply
+
+
+def _duplicate_parent_binding(prepend):
+    def apply(files):
+        rows = files["bindings.json"]["data"]
+        dup = deepcopy(rows[1])
+        dup["artifact_version"] = "9.9.9"
+        rows.insert(0, dup) if prepend else rows.append(dup)
+    return apply
+
+
 FOLDS = "gate_threshold_not_met:walk_forward_consistent_across_folds"
 CONTRADICTIONS = [
     *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
@@ -973,7 +1023,7 @@ CONTRADICTIONS = [
         ("rollback_parent", "other-binding"), ("rollback_action_type", "pause_then_replace"))],
     ("paper_runtime", "rollback_binding", binding(rollback_parent="other-binding", rollback_action_type="pause_then_replace")),
     ("paper_runtime", "invalid_time", replaced(effective_at="2999-01-01T00:00:00Z")),
-    ("paper_runtime", "retired_before_effective", replaced(effective_at="2026-01-10T00:00:00Z")),
+    ("paper_runtime", "retired_before_effective", _parent_effective_after_retired),
     ("paper_runtime", "mismatch_strategy_artifact_id", bound(strategy_artifact_id="env-0")),
     ("paper_runtime", "mismatch_execution_context", replaced(metadata={"execution_context": "live"})),
     ("paper_runtime", "mismatch_persona_capital_binding_id", replaced(metadata={"persona_capital_binding_id": "other"})),
@@ -986,7 +1036,7 @@ CONTRADICTIONS = [
     ("paper_runtime", "unreadable:KeyError",
      lambda f: f["bindings.json"]["data"][0]["metadata"]["authoritative_loader_attestation"].pop("verified_at")),
     ("paper_runtime", "verified_before_pool_created", attested(verified_at="2026-01-09T09:59:59Z")),
-    ("paper_runtime", "effective_before_verification", attested(verified_at="2026-01-09T10:00:02Z")),
+    ("paper_runtime", "effective_before_verification", _verified_after_effective),
     *[("oos_admission", "no_defined_sharpe_instrument", sharpe_counts(window)) for window in (
         {"out_of_sample": {"defined": 0, "excluded": {"no_trading_activity": 1}}},
         {"in_sample": {"defined": 0, "excluded": {"zero_return_variance": 1}}},
@@ -1080,6 +1130,15 @@ CONTRADICTIONS = [
     ("paper_runtime", "invalid_plan_status", attested(plan_status="executed")),
     ("paper_runtime", "parent_retired_before_replacement", replaced(retired_at="2026-01-09T10:00:00Z")),
     ("paper_runtime", "invalid_time", replaced(retired_at="2999-01-01T00:00:00Z")),
+    ("paper_runtime", "duplicate_binding_id", _duplicate_active_binding(False)),
+    ("paper_runtime", "duplicate_binding_id", _duplicate_active_binding(True)),
+    ("paper_runtime", "duplicate_binding_id", _duplicate_parent_binding(True)),
+    ("paper_runtime", "duplicate_binding_id", _duplicate_parent_binding(False)),
+    ("pool_publication", "mismatch_producer_run_id",
+     lambda f: outer(producer_run_id=envelope_entry(f)["producer_run_id"].replace("-v1", "-v2"))(f)),
+    ("pool_publication", "mismatch_producer_run_id", lambda f: envelope_entry(f).pop("producer_run_id")),
+    ("pool_publication", "mismatch_rollback_target", outer(rollback_target="different-envelope")),
+    ("pool_publication", "mismatch_rollback_target", lambda f: envelope_entry(f).pop("rollback_target")),
 ]
 
 
@@ -1543,3 +1602,134 @@ def test_real_publisher_checks_forward_plan_status_and_cutover_retirement_order(
     _binding_by_status(same_second_sub, "retired")["retired_at"] = (
         sub_sec + timedelta(microseconds=200000)).isoformat()
     assert evaluate_world(tmp_path / "same-second-sub", same_second_sub)["passed"]
+
+
+def test_real_publisher_rejects_duplicate_active_or_parent_binding_ids_in_either_order(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    assert evaluate_world(tmp_path / "baseline", files)["passed"]
+
+    extra_distinct = deepcopy(files)
+    unrelated = deepcopy(_binding_by_status(extra_distinct, "retired"))
+    unrelated["binding_id"] = "binding-unrelated"
+    extra_distinct["bindings.json"]["data"].append(unrelated)
+    assert evaluate_world(tmp_path / "extra-distinct", extra_distinct)["passed"]
+
+    for name, prepend in (("active-dup-append", False), ("active-dup-prepend", True)):
+        edited = deepcopy(files)
+        active = _binding_by_status(edited, "active")
+        dup = deepcopy(active)
+        dup["status"] = "retired"
+        dup["retired_at"] = _binding_by_status(edited, "retired")["retired_at"]
+        rows = edited["bindings.json"]["data"]
+        rows.insert(0, dup) if prepend else rows.append(dup)
+        report = evaluate_world(tmp_path / name, edited)
+        assert not report["passed"]
+        assert report["segments"]["paper_runtime"]["reason"] == "duplicate_binding_id"
+
+    for name, prepend in (("parent-dup-prepend", True), ("parent-dup-append", False)):
+        edited = deepcopy(files)
+        dup = deepcopy(_binding_by_status(edited, "retired"))
+        dup["artifact_version"] = "9.9.9"
+        rows = edited["bindings.json"]["data"]
+        rows.insert(0, dup) if prepend else rows.append(dup)
+        report = evaluate_world(tmp_path / name, edited)
+        assert not report["passed"]
+        assert report["segments"]["paper_runtime"]["reason"] == "duplicate_binding_id"
+
+
+def test_real_publisher_checks_member_approved_before_pool_created(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    env_entry = files["envelope.json"]["entry"]
+    base = datetime.fromisoformat(env_entry["approved_at"].replace("Z", "+00:00")).replace(
+        microsecond=0) - timedelta(seconds=10)
+    pool = files["pool.json"]
+    pool["created_at"] = _iso_utc(base)
+    pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
+    pub = files["history.json"]["data"]["published"]["1"]
+    pub["pool_digest"] = canonical_digest(pool)
+    pub["published_at"] = _iso_utc(base)
+    env_entry["approved_at"] = _iso_utc(base)
+    env_entry["approval_evidence"].update(decided_at=_iso_utc(base), recorded_at=_iso_utc(base))
+    env_entry["metadata"]["pool_digest"] = pub["pool_digest"]
+    env_entry["metadata"]["strategy_artifact"]["parameters"]["pool_digest"] = pub["pool_digest"]
+    rehash_envelope(files)
+    active = _binding_by_status(files, "active")
+    active["effective_at"] = _iso_utc(base)
+    active["metadata"]["authoritative_loader_attestation"]["verified_at"] = _iso_utc(base)
+    retired = _binding_by_status(files, "retired")
+    retired["effective_at"] = _iso_utc(base - timedelta(seconds=10))
+    retired["retired_at"] = _iso_utc(base)
+    assert evaluate_world(tmp_path / "baseline", files)["passed"]
+
+    for name, offset in (("two-seconds-late", 2), ("one-second-late", 1)):
+        edited = deepcopy(files)
+        member = edited["member.json"]["entry"]
+        later = base + timedelta(seconds=offset)
+        member.update(approval(member, at=_iso_utc(later), expires_at=_iso_utc(later + timedelta(hours=1))))
+        report = evaluate_world(tmp_path / name, edited)
+        assert not report["passed"]
+        assert statuses(report)["oos_admission"] == "passed"
+        assert report["segments"]["pool_publication"]["reason"] == "member_approved_after_pool_created"
+
+    # Second-precision positive: pool created at T+200ms and member approved at T+800ms (same second).
+    same_sec = deepcopy(files)
+    same_sec["pool.json"]["created_at"] = (base + timedelta(microseconds=200000)).isoformat()
+    same_sec["pool.json"]["digest"] = canonical_digest({k: v for k, v in same_sec["pool.json"].items() if k != "digest"})
+    pub_sp = same_sec["history.json"]["data"]["published"]["1"]
+    pub_sp["pool_digest"] = canonical_digest(same_sec["pool.json"])
+    env_sp = same_sec["envelope.json"]["entry"]
+    env_sp["metadata"]["pool_digest"] = pub_sp["pool_digest"]
+    env_sp["metadata"]["strategy_artifact"]["parameters"]["pool_digest"] = pub_sp["pool_digest"]
+    rehash_envelope(same_sec)
+    same_sec_at = (base + timedelta(microseconds=800000)).isoformat()
+    same_sec["member.json"]["entry"].update(
+        approval(same_sec["member.json"]["entry"], at=same_sec_at, expires_at=_iso_utc(base + timedelta(hours=1))))
+    assert evaluate_world(tmp_path / "same-second", same_sec)["passed"]
+
+    # Member approval valid at approved_at (and pool entry) stays valid after its expiry passes.
+    expired_later = deepcopy(files)
+    member_exp = expired_later["member.json"]["entry"]
+    member_exp.update(approval(member_exp, at=_iso_utc(base - timedelta(seconds=10)),
+                               expires_at=_iso_utc(base - timedelta(seconds=5))))
+    assert evaluate_world(tmp_path / "expired-after-approval", expired_later)["passed"]
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+def test_synthetic_member_approved_after_pool_created_is_rejected(tmp_path, build):
+    files = build()
+    member = files["member.json"]["entry"]
+    member.update(approval(member, at="2026-01-09T10:00:01Z", expires_at="2026-01-10T10:00:01Z"))
+    report = run(tmp_path, files)
+    assert not report["passed"]
+    assert statuses(report)["oos_admission"] == "passed"
+    assert report["segments"]["pool_publication"]["reason"] == "member_approved_after_pool_created"
+
+
+def test_real_publisher_checks_envelope_producer_run_id_and_rollback_target(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    assert evaluate_world(tmp_path / "baseline", files)["passed"]
+
+    bad_run_id = deepcopy(files)
+    bad_run_id["envelope.json"]["entry"]["producer_run_id"] = (
+        bad_run_id["envelope.json"]["entry"]["producer_run_id"].replace("-v1", "-v2"))
+    r_run = evaluate_world(tmp_path / "bad-producer-run-id", bad_run_id)
+    assert not r_run["passed"]
+    assert r_run["segments"]["pool_publication"]["reason"] == "mismatch_producer_run_id"
+
+    missing_run_id = deepcopy(files)
+    missing_run_id["envelope.json"]["entry"].pop("producer_run_id")
+    r_missing_run = evaluate_world(tmp_path / "missing-producer-run-id", missing_run_id)
+    assert not r_missing_run["passed"]
+    assert r_missing_run["segments"]["pool_publication"]["reason"] == "mismatch_producer_run_id"
+
+    bad_rollback = deepcopy(files)
+    bad_rollback["envelope.json"]["entry"]["rollback_target"] = "different-envelope"
+    r_rb = evaluate_world(tmp_path / "bad-rollback-target", bad_rollback)
+    assert not r_rb["passed"]
+    assert r_rb["segments"]["pool_publication"]["reason"] == "mismatch_rollback_target"
+
+    missing_rollback = deepcopy(files)
+    missing_rollback["envelope.json"]["entry"].pop("rollback_target")
+    r_missing_rb = evaluate_world(tmp_path / "missing-rollback-target", missing_rollback)
+    assert not r_missing_rb["passed"]
+    assert r_missing_rb["segments"]["pool_publication"]["reason"] == "mismatch_rollback_target"
