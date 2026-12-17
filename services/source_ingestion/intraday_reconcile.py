@@ -270,7 +270,7 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
 
 
 _RUN_FILE_SYMBOL_KEYS = ("symbol", "symbol_canonical")
-_RUN_FILE_DATE_KEYS = ("date", "trade_date", "session_date", "event_time")
+_RUN_FILE_DATE_KEYS = ("date", "trade_date", "as_of_date", "session_date", "event_time")
 _RUN_FILE_MARKET_KEYS = ("market", "venue", "exchange")
 
 
@@ -342,37 +342,83 @@ def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target
     return not _mapping_for_other_symbol(mapping, target_bare) and not _mapping_for_other_day(mapping, target_day)
 
 
-def _extract_run_file_markets(sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
-    """Collect explicit exchange/venue claims from structured fields of a run file record.
+def _has_ts_value(value: Any) -> bool:
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
+def _mapping_market_claims(
+    mapping: Mapping[str, Any],
+    target_bare: str,
+    *,
+    include_symbol: bool = True,
+) -> tuple[str, ...]:
+    keys = _RUN_FILE_SYMBOL_KEYS if include_symbol else ("symbol_canonical",)
+    symbols = [
+        cand for key in keys
+        if _same_bare_symbol((cand := mapping.get(key)), target_bare)
+    ]
+    markets = [mapping.get(k) for k in _RUN_FILE_MARKET_KEYS]
+    return _collect_market_claims(symbols=symbols, markets=markets)
+
+
+def _extract_run_file_market_evidence(
+    sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]
+) -> tuple[tuple[str, ...], datetime | None]:
+    """Collect explicit exchange/venue claims and effective ``available_time`` from a run file record.
 
     Inspects symbol suffixes (only when the candidate matches ``sym``'s bare code) and
     market/venue/exchange fields on ``body``, ``meta``, and ``meta['normalized_row']``;
-    never borrows from another stock or another session date, never parses opaque
-    ``source_id`` strings, and never guesses coarse ``TW``.
+    never borrows from another stock or another session date (including ``as_of_date``),
+    never parses opaque ``source_id`` strings, and never guesses coarse ``TW``.
+    Any adopted market-evidence mapping constrains the row's ``available_time`` so market
+    identity cannot be read before the evidence proving it is available.
     """
     target_bare = _bare(sym)
-    symbols: list[Any] = [sym]
-    markets: list[Any] = []
+    body_claims: set[str] = set(_collect_market_claims(symbols=(sym,)))
     if _mapping_matches_target(body, target_bare, day):
-        cand = body.get("symbol_canonical")
-        if _same_bare_symbol(cand, target_bare):
-            symbols.append(cand)
-        markets.extend(body.get(k) for k in _RUN_FILE_MARKET_KEYS)
+        body_claims.update(_mapping_market_claims(body, target_bare, include_symbol=False))
+
     meta_ok = _mapping_matches_target(meta, target_bare, day)
-    if meta_ok:
-        for key in _RUN_FILE_SYMBOL_KEYS:
-            cand = meta.get(key)
-            if _same_bare_symbol(cand, target_bare):
-                symbols.append(cand)
-        markets.extend(meta.get(k) for k in _RUN_FILE_MARKET_KEYS)
+    meta_claims = _mapping_market_claims(meta, target_bare) if meta_ok else ()
+
     norm = meta.get("normalized_row")
-    if isinstance(norm, Mapping) and norm is not body and meta_ok and _mapping_matches_target(norm, target_bare, day):
-        for key in _RUN_FILE_SYMBOL_KEYS:
-            cand = norm.get(key)
-            if _same_bare_symbol(cand, target_bare):
-                symbols.append(cand)
-        markets.extend(norm.get(k) for k in _RUN_FILE_MARKET_KEYS)
-    return _collect_market_claims(symbols=symbols, markets=markets)
+    norm_ok = (
+        isinstance(norm, Mapping)
+        and norm is not body
+        and meta_ok
+        and _mapping_matches_target(norm, target_bare, day)
+    )
+    norm_claims = _mapping_market_claims(norm, target_bare) if norm_ok else ()
+
+    claims = tuple(sorted(body_claims | set(meta_claims) | set(norm_claims)))
+
+    raw_body_avail = body.get("available_time")
+    raw_meta_avail = meta.get("available_time")
+    base_raw = raw_body_avail if _has_ts_value(raw_body_avail) else raw_meta_avail
+    avail = _parse_ts(base_raw) if _has_ts_value(base_raw) else None
+
+    if avail is not None:
+        evidence_raws: list[Any] = []
+        if meta_claims and _has_ts_value(raw_meta_avail):
+            evidence_raws.append(raw_meta_avail)
+        if norm_claims:
+            raw_norm_avail = norm.get("available_time")
+            if _has_ts_value(raw_norm_avail):
+                evidence_raws.append(raw_norm_avail)
+            elif _has_ts_value(raw_meta_avail):
+                evidence_raws.append(raw_meta_avail)
+        for raw in evidence_raws:
+            parsed = _parse_ts(raw)
+            if parsed is None:
+                avail = None
+                break
+            if parsed > avail:
+                avail = parsed
+    return claims, avail
+
+
+def _extract_run_file_markets(sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any]) -> tuple[str, ...]:
+    return _extract_run_file_market_evidence(sym, day, body, meta)[0]
 
 
 def _bare(symbol: str) -> str:
@@ -463,7 +509,7 @@ def _skipped_identity(rec: Any, body: Any = None) -> tuple[str, str] | None:
         return None
     date_candidates = candidates + ([cc] if cc is not None else [])
     for src in date_candidates:
-        for key in ("date", "trade_date", "event_time"):
+        for key in ("date", "trade_date", "as_of_date", "event_time"):
             val = src.get(key)
             if isinstance(val, str):
                 text = val.strip()[:10]
@@ -837,8 +883,7 @@ class OfficialDaily:
                     continue
                 if report is not None and (day not in report.rows or _bare(sym) not in report.symbols):
                     continue
-                avail = _parse_ts(body.get("available_time") or meta.get("available_time"))
-                claims = _extract_run_file_markets(sym, day, body, meta)
+                claims, avail = _extract_run_file_market_evidence(sym, day, body, meta)
                 bucket = rows if report is None else report.rows[day]
                 bucket.append(OfficialRow(
                     sym, day, *vals, avail,
