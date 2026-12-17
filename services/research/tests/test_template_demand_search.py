@@ -2185,3 +2185,34 @@ def test_history_captured_on_one_day_is_point_in_time_visible_after_restamp(tmp_
     assert seen(after, f'{day}T14:29:59+08:00')[-1] == old_days[2]  # not before its 14:30 publication
     assert seen(after, f'{day}T14:30:00+08:00')[-1] == day
     assert stored(store, day)['2330.TWSE']['available_time'] == utc(f'{day}T06:30:00Z')
+
+
+def _versioned(context, version):
+    context['dataset'] = {**context['dataset'], 'store_version_id': version}
+
+
+def test_new_and_reused_receipts_carry_this_runs_store_version_not_the_old_receipts(tmp_path):
+    """RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV: identity names the store read now; a reused receipt that
+    carries an older version (or none) never overrides it."""
+    search, store, first_demand, context = setup_search(tmp_path)
+    _versioned(context, 'v-old')
+    first = search.run(first_demand)['discovery']['template_search']['attempts']
+    assert first and {a['store_version_id'] for a in first.values()} == {'v-old'}
+    second_demand = store.open('tenant-a', {**BODY, 'persona_id': 'persona-template-2'})
+    _versioned(context, 'v-new')
+    second = search.run(second_demand)['discovery']['template_search']['attempts']
+    reused = [a for a in second.values() if 'reused_from' in a]
+    assert reused and {a['store_version_id'] for a in reused} == {'v-new'}
+    assert {a['dataset_id'] for a in reused} == {a['dataset_id'] for a in first.values()}
+    # an old receipt that itself carries a version cannot win the merge
+    import services.research.template_demand_search as mod
+    real = mod._reusable_attempts
+    third_demand = store.open('tenant-a', {**BODY, 'persona_id': 'persona-template-3'})
+    mod._reusable_attempts = lambda *a, **k: {key: {**v, 'store_version_id': 'v-stale'} for key, v in real(*a, **k).items()}
+    try:
+        _versioned(context, 'v-third')
+        third = search.run(third_demand)['discovery']['template_search']['attempts']
+    finally:
+        mod._reusable_attempts = real
+    assert third and all('reused_from' in a for a in third.values())
+    assert {a['store_version_id'] for a in third.values()} == {'v-third'}
