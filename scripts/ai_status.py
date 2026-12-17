@@ -7325,22 +7325,11 @@ def resume_dispatch_dependency(state: dict[str, Any], task_id: str) -> str:
     task.pop("waiting_for")
     message = f"Canonical dependency {dep} satisfied. Resume the original development contract."
     task.update(generation=previous + 1, last_update=timestamp, next=message)
-    # A settled historical reopen intent would be stale at the new generation.
-    # Replace it with a fresh one through the same builder as reopen so the
-    # supervisor materializes exactly one dispatch; no intent means no change.
-    requeue = None
-    if REVIEW_REQUEUE_INTENT_KEY in task:
-        requeue = new_review_requeue_intent(
-            task_id, previous + 1, task["owner"], task["reviewer"],
-            current_actor(), message, timestamp,
-        )
-        task[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(requeue)
     mark_blockers_resolved(state, task_id)
     append_log({
         "ts": timestamp, "type": "dispatch_dependency_resumed", "task_id": task_id,
         "agent": current_actor(), "dependency_id": dep, "message": message,
         "old_generation": previous, "new_generation": previous + 1,
-        **({REVIEW_REQUEUE_INTENT_KEY: deepcopy(requeue)} if requeue else {}),
     })
     return dep
 

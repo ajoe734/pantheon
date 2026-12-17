@@ -889,3 +889,29 @@ def test_original_materialization_readback_is_still_strict(sandbox, monkeypatch)
 def test_registered_slash_alias_still_conflicts(sandbox):
     journal = sandbox(row("a"), row("other", artifacts=["pantheon/src/other.py"]))
     refused(journal, {"artifacts": ["src/other.py"]})
+
+
+def test_settled_return_same_generation_reopen_mints_one_intent(blocked_return, monkeypatch):
+    """Engineering blocker (no blocker_kind/dependency_id) after a materialized return.
+
+    The in-repo transaction (command_reopen -> task_machine reopen) accepts it at
+    the same generation and mints exactly one fresh pending intent; refusal, if
+    any, is outside this repo (check_dev_resume is not present here).
+    """
+    before = store.load_snapshot(blocked_return)["state"]
+    blocker, = before["blockers"]
+    assert "blocker_kind" not in blocker and "dependency_id" not in blocker
+    history = before["tasks"][0]["review_requeue_intent"]
+    args = ["returned", "Resume after engineering block"]
+    monkeypatch.setenv("AI_NAME", "Codex2")
+    preflight = api.prepare_external_mutation_preflight("reopen", before["tasks"][0], args)
+    with api.bound_external_mutation_preflight(preflight), transaction() as (state, _):
+        api.command_reopen(state, args)
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(blocked_return)["state"]
+    task = saved["tasks"][0]
+    intent = api.task_review_requeue_record(task)
+    assert task["status"] == "in_progress" and "waiting_for" not in task
+    assert intent["status"] == "pending" and intent["intent_id"] != history["intent_id"]
+    assert (task["owner"], task["reviewer"]) == ("Codex2", "Claude")
+    assert saved["blockers"][0]["status"] == "resolved"
