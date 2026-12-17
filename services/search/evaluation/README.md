@@ -1,8 +1,8 @@
 # Real-query retrieval evaluation
 
 `run_retrieval_eval.py` scores queries that the live Search path recorded in
-`retrieval_query_log`, using labels from `retrieval_query_labels` and owner
-receipts. It writes to no store and generates no query set. The five-mode
+`retrieval_query_log`, using labels verified against owner receipts.
+It writes to no store and generates no query set. The five-mode
 comparison comes from `replay_rankings.py`, which re-ranks the same labelled
 batch read-only using the signed `replay_context` receipts persisted in
 `retrieval_query_log` (or an explicit `--replay-contexts` JSON file); without
@@ -21,10 +21,32 @@ python -m services.search.evaluation.run_retrieval_eval \
 
 ## Labels and scope
 
-A label is a returned source that the deciding owner cited, that a delivered
-usefulness outcome marked helpful, or that already exists in
-`retrieval_query_labels`. A source that was never returned cannot be labelled.
-Persona-private rows are read only under an explicit `--persona` scope with RLS.
+Inventory and evaluation count a source only when the deciding owner cited it
+or a verified Memory usefulness receipt marked it `helped`. The tenant, authorized
+persona, caller, unique event and exact request must match. The source must
+also appear in that request’s results. Retries for the same event are excluded,
+including duplicates visible beyond the read limit. A public log row without
+the subject persona cannot establish ownership. The request ID must match
+the one derived from the caller and event, and any search request ID recorded
+in the case file must agree.
+
+Persona outcome receipts and Memory usefulness marks must each carry a
+nonempty `decision_id` that exactly matches their map key. The evaluator
+also checks that Persona could have generated that ID from the query's
+tenant, persona, deciding packet and a decision index.
+For a Memory usefulness mark, only the first entry in `evidence_refs`
+identifies the deciding packet. Later snapshots cannot fill a missing
+or blank first entry.
+
+The log pairs hit IDs with source event IDs by position. A missing value
+cannot shift a citation to a neighboring hit. If the two arrays differ in
+length, only direct source event matches count. A reference that resolves
+to multiple sources disqualifies the request.
+
+The evaluator leaves manual annotations in `retrieval_query_labels` untouched
+and never reads them. A signed replay context establishes access for replay.
+It cannot establish relevance. Persona-private rows require an explicit
+`--persona` scope under RLS.
 
 ## Read-only cohort inventory
 
