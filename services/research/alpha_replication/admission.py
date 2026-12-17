@@ -484,6 +484,118 @@ def load_card_evaluation(data_dir: str | Path, run_id: str) -> dict[str, Any] | 
     return dict(row) if isinstance(row, dict) else None
 
 
+def _nonempty_str_list(value: Any) -> list[str] | None:
+    """Return a copy of ``value`` iff it is a non-empty sequence of trimmed non-blank strings."""
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    if not all(isinstance(item, str) and item.strip() and item == item.strip() for item in value):
+        return None
+    return list(value)
+
+
+def _canonical_card_json(value: Any) -> str:
+    """Type-sensitive canonical JSON serialization (e.g. 10 and 10.0 differ)."""
+    try:
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise CardAdmissionError("card_identity_artifact_source_mismatch") from exc
+
+
+def verify_card_artifact_identity(entry: Mapping[str, Any], artifact: Mapping[str, Any]) -> None:
+    """Reject a card artifact whose identity is not the compiler's derivation for this entry.
+
+    Digest consistency alone is not enough: artifact_id, strategy_id,
+    lineage.source_strategy_spec_id, governed binding symbols/refs, and the full
+    type-sensitive canonical JSON of the compiler-derived artifact must match.
+    """
+    raw_sid = entry.get("strategy_id")
+    if not isinstance(raw_sid, str) or not raw_sid.strip() or raw_sid != raw_sid.strip():
+        raise CardAdmissionError("card_identity_strategy_id_missing")
+    strategy_id = raw_sid
+    spec = (entry.get("metadata") or {}).get("strategy_spec") or {}
+    spec_sid = spec.get("strategy_id") if isinstance(spec, Mapping) else None
+    if not isinstance(spec_sid, str) or not spec_sid.strip():
+        raise CardAdmissionError("card_identity_spec_strategy_id_missing")
+    if spec_sid != strategy_id:
+        raise CardAdmissionError("card_identity_spec_strategy_mismatch")
+    if artifact.get("strategy_id") != strategy_id:
+        raise CardAdmissionError("card_identity_strategy_id_mismatch")
+    lineage = artifact.get("lineage")
+    if not isinstance(lineage, Mapping) or lineage.get("source_strategy_spec_id") != strategy_id:
+        raise CardAdmissionError("card_identity_source_strategy_spec_mismatch")
+    logic, params = artifact.get("strategy_logic"), artifact.get("parameters")
+    data_source = params.get("data_source") if isinstance(params, Mapping) else None
+    if (
+        not isinstance(logic, Mapping)
+        or not isinstance(params, Mapping)
+        or not isinstance(data_source, str)
+        or not data_source.strip()
+    ):
+        raise CardAdmissionError("card_identity_inputs_missing")
+    spec_meta = spec.get("metadata") if isinstance(spec, Mapping) else None
+    rule = spec_meta.get("factor_rule_v1") if isinstance(spec_meta, Mapping) else None
+    binding = spec_meta.get("backtest_dataset") if isinstance(spec_meta, Mapping) else None
+    dataset_id = binding.get("dataset_id") if isinstance(binding, Mapping) else None
+    if (
+        not isinstance(rule, Mapping)
+        or not isinstance(binding, Mapping)
+        or not isinstance(dataset_id, str)
+        or not dataset_id.strip()
+    ):
+        raise CardAdmissionError("card_identity_source_rule_missing")
+    if dataset_id != data_source:
+        raise CardAdmissionError("card_identity_dataset_mismatch")
+    symbols = _nonempty_str_list(binding.get("symbols"))
+    if symbols is None:
+        raise CardAdmissionError("card_identity_binding_symbols_missing")
+    boundary = binding.get("market_boundary")
+    if isinstance(boundary, Mapping) and "bound_symbols" in boundary:
+        if type(boundary["bound_symbols"]) is not int or boundary["bound_symbols"] != len(symbols):
+            raise CardAdmissionError("card_identity_binding_symbols_mismatch")
+    source_dataset_refs = _nonempty_str_list(binding.get("source_dataset_refs"))
+    if source_dataset_refs is None:
+        raise CardAdmissionError("card_identity_source_dataset_refs_missing")
+    bar_frequency = binding.get("bar_frequency")
+    if bar_frequency is not None and (not isinstance(bar_frequency, str) or not bar_frequency.strip()):
+        raise CardAdmissionError("card_identity_source_rule_invalid")
+    provenance = spec.get("provenance") if isinstance(spec, Mapping) else None
+    raw_source_refs = provenance.get("source_refs") if isinstance(provenance, Mapping) else None
+    source_ids = tuple(raw_source_refs) if isinstance(raw_source_refs, (list, tuple)) else ()
+    # Re-derive the expected artifact from the registered source rule and governed binding
+    # with the compiler's own function; the submitted artifact must match it.
+    from services.research.strategy_spec.conversion import (
+        build_card_strategy_artifact,
+        card_rule_artifact_id,
+        card_rule_identity,
+    )
+
+    try:
+        expected = build_card_strategy_artifact(
+            rule,
+            strategy_id=strategy_id,
+            dataset_binding={
+                "dataset_id": dataset_id,
+                "symbols": symbols,
+                "bar_frequency": bar_frequency,
+                "source_dataset_refs": source_dataset_refs,
+            },
+            source_ids=source_ids,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CardAdmissionError("card_identity_source_rule_invalid") from exc
+    submitted_id = card_rule_artifact_id(card_rule_identity(strategy_id, logic, params, data_source))
+    if artifact.get("artifact_id") != expected["artifact_id"] or submitted_id != expected["artifact_id"]:
+        raise CardAdmissionError("card_identity_artifact_id_mismatch")
+    if _canonical_card_json(artifact) != _canonical_card_json(expected):
+        raise CardAdmissionError("card_identity_artifact_source_mismatch")
+
+
 def register_card_pass(*, registrar: Any, entry: Mapping[str, Any], demand: Mapping[str, Any],
                        run_metadata: Mapping[str, Any]) -> dict[str, Any]:
     """Register a gate-passed card candidate through the template path's function.
@@ -497,6 +609,7 @@ def register_card_pass(*, registrar: Any, entry: Mapping[str, Any], demand: Mapp
     artifact = meta.get("strategy_artifact")
     if not isinstance(gate, Mapping) or not isinstance(artifact, Mapping):
         raise CardAdmissionError("gate_proof_or_artifact_missing")
+    verify_card_artifact_identity(entry, artifact)
     inputs = (artifact.get("strategy_logic") or {}).get("inputs") or []
     family = str(gate.get("family_id") or (run_metadata.get("backtest_summary") or {}).get("family_id")
                  or f"card:{entry['strategy_id']}")
@@ -557,4 +670,4 @@ __all__ = ["CardAdmissionError", "CardSpecAdmissionOwner", "ReplicationAdmission
            "card_fundamental_coverage_gaps", "card_fundamental_coverage_reason",
            "card_run_registered", "card_unserved_datasets", "discard_card_evaluation",
            "evaluate_template_candidate", "load_card_evaluation", "needs_data_missing_datasets",
-           "persist_card_evaluation", "register_card_pass"]
+           "persist_card_evaluation", "register_card_pass", "verify_card_artifact_identity"]
