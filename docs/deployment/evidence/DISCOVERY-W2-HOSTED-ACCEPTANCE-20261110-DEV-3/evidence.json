@@ -1,0 +1,60 @@
+{
+  "task_id": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110-DEV-3",
+  "development_for": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "evidence_kind": "local_synthetic_regression",
+  "hosted_evidence": false,
+  "base_commit": "a56da9345b9807487617066e58031d3b4b838579",
+  "previous_delivery_merge": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+  "tested_source_commit": "426fc69213ed053c201cc82da2fb172bc075e700",
+  "tested_git_blobs": {
+    "acceptance/discovery_source_citations.py": "130e909b8716ed4764b50d7fd007c788b100b528",
+    "acceptance/test_discovery_theme_post_identity.py": "b3417cb8ed0e1acf0e3827b16882dc111b54e0ea"
+  },
+  "reproduction_before": {
+    "setup": "Use acceptance.test_discovery_source_citations.snapshots, add PAPER, and change only source_records[0].post_id to 'different' on _theme('2026-11-18', '2026-11-18T09:00:00Z', '2026-11-18T09:05:00Z'). Enqueue through DistillationJobQueue and persist the card with its new digest through ExtractionLedger.",
+    "observed": "The old check returned passed with 1 verified community card, 1 verified paper and no errors.",
+    "command": "timeout 40 python3 -m pytest -q acceptance/test_discovery_theme_post_identity.py --tb=no",
+    "failed": 10,
+    "passed": 5,
+    "exit": 1
+  },
+  "contract": [
+    "community_theme_rows_from_ledger counts selected posts in the first header before body clipping. community_theme_rows_to_records exposes only included posts in source_records and selected_post_count. Require 1 to 8 included records and a body of at most 4000 characters, using the collector constants.",
+    "After the two v1 headers, compare every line in order against its one-based ordinal, complete post_id and Taipei event date. The first date separator ends the identity. Markers inside collapsed excerpts cannot substitute for a row. Keep the existing event, availability, tenant, digest and citation checks.",
+    "This verifies consistency within the retained source version. It cannot independently recover the raw social posts or establish hosted coverage."
+  ],
+  "offline": {
+    "environment": "python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)/venv\" --print-python supplied python3 for the commands.",
+    "validation": [
+      {
+        "command": "timeout 60 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py acceptance/test_discovery_theme_post_identity.py",
+        "passed": 74,
+        "exit": 0
+      },
+      {
+        "command": "timeout 150 python3 -m pytest -q -ra acceptance/test_discovery_pipeline_day.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_hypothesis_extraction.py -k 'discovery_pipeline_day or weekly_community_theme' --maxfail=2",
+        "passed": 119,
+        "deselected": 363,
+        "warnings": "Two jsonschema.RefResolver deprecation warnings from services/research/strategy_spec/normalizer.py",
+        "exit": 0
+      }
+    ],
+    "cli": {
+      "command": "python3 -m acceptance.discovery_source_citations --ledger \"$LEDGER\" --queue \"$QUEUE\" --tenant-id tenant-a --since 100",
+      "setup": "Fresh snapshots per invocation. Add PAPER and either the single _theme from the reproduction or _digest(3) from test_discovery_theme_post_identity. Replace the single ID as above, or reverse, pop or append in the three-record list. For pop and append also update selected_post_count. Enqueue at 100 after changes.",
+      "positive": {"cases": ["single", "multi"], "exit": 0, "verified_cards": {"paper": 1, "community_theme": 1}, "errors": {}},
+      "negative": {"cases": ["replace", "reverse", "missing", "extra"], "exit": 1, "verified_cards": {"paper": 1, "community_theme": 0}, "errors": {"invalid_weekly_theme": 1}},
+      "all_six_snapshot_file_sets_and_bytes_unchanged": true
+    }
+  },
+  "runtime_budget": "Manual read-only probe, no new job or writer. One bounded digest per inspected weekly card. No persistent files or daily storage growth. Tests use disposable directories.",
+  "hosted": {
+    "status": "not_run",
+    "owner_task": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+    "reentry": "After merge, resume the original W2 natural paper and community citation check on a matched pair of standalone checkpointed snapshots with retained source versions. Record release and snapshot identities and the requested window there. Preserve the original daily pipeline, cap and history criteria.",
+    "command": "python3 -m acceptance.discovery_source_citations --ledger \"$LEDGER_SNAPSHOT\" --queue \"$QUEUE_SNAPSHOT\" --tenant-id \"$TENANT_ID\" --since \"$SINCE_EPOCH\""
+  },
+  "residual_findings": []
+}

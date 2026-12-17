@@ -19,7 +19,13 @@ from pathlib import Path
 from jsonschema import Draft7Validator
 
 from services.source_ingestion.connectors.base import SourceRecord
-from services.source_ingestion.connectors.collector_bundle import _TAIPEI_TZ, _feature_time, _theme_week_bounds
+from services.source_ingestion.connectors.collector_bundle import (
+    COMMUNITY_THEME_MAX_BODY_CHARS,
+    COMMUNITY_THEME_MAX_POSTS,
+    _TAIPEI_TZ,
+    _feature_time,
+    _theme_week_bounds,
+)
 from services.source_ingestion.distillation_worker import (
     PRUNED_PAYLOAD_JSON,
     source_version_digest_matches,
@@ -50,7 +56,17 @@ def _weekly_theme(source: SourceRecord) -> bool:
     theme = meta.get("community_theme")
     posts = meta.get("source_records")
     body = meta.get("body")
-    if not isinstance(theme, dict) or not isinstance(body, str) or not body.strip():
+    if not isinstance(theme, dict) or not isinstance(body, str) or len(body) > COMMUNITY_THEME_MAX_BODY_CHARS:
+        return False
+    if not isinstance(posts, list) or not 1 <= len(posts) <= COMMUNITY_THEME_MAX_POSTS:
+        return False
+    # The header counts selected posts before clipping. Only included posts
+    # get a source record and one line after the two v1 header lines.
+    included = theme.get("selected_post_count")
+    lines = body.split("\n")
+    if type(included) is not int or included != len(posts) or len(lines) != included + 2:
+        return False
+    if not lines[0].startswith("Weekly community theme digest | ") or not lines[1].startswith("Summary signals: "):
         return False
     week = theme.get("iso_week")
     platform = theme.get("platform")
@@ -65,9 +81,7 @@ def _weekly_theme(source: SourceRecord) -> bool:
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     start, end, close = _theme_week_bounds(week)
     available = datetime.fromisoformat(meta["available_time"])
-    if not isinstance(posts, list) or not posts or theme.get("selected_post_count") != len(posts):
-        return False
-    for post in posts:
+    for index, (line, post) in enumerate(zip(lines[2:], posts), start=1):
         if not isinstance(post, dict):
             return False
         if not all(isinstance(post.get(key), str) and post[key].strip() for key in ("source_id", "post_id")):
@@ -75,9 +89,14 @@ def _weekly_theme(source: SourceRecord) -> bool:
         # The collector groups by local event day. Late arrivals can become
         # available after week close, up to the digest's availability time.
         event = _feature_time(post["event_time"])
-        if not start <= event.astimezone(_TAIPEI_TZ).date() <= end:
+        day = event.astimezone(_TAIPEI_TZ).date()
+        if not start <= day <= end:
             return False
         if not event <= _feature_time(post["available_time"]) <= available:
+            return False
+        # Excerpts can quote the row syntax. Bind only the leading fields.
+        identity, _, details = line.partition(" | date=")
+        if identity != f"[{index}] post_id={post['post_id']}" or not details.startswith(f"{day} | engagement="):
             return False
     return (
         source.source_id in identities
