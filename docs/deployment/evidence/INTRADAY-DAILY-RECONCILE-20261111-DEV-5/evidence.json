@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "cf8cbd8f7940661505e015f0917fd04ae6f41337",
-  "tested_source_commit": "5090f779795d1dceb5bd2aceaff3ee111feaac07",
+  "tested_source_commit": "58e43547ffa5e51e371244454ab0f8e3423c8228",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -164,12 +164,17 @@
         "reopen_ee1a2f957e": "Separate meta/norm evaluation let DailyBarsStore write 2 rows on DAY (official_row_conflict / 0 bars) while run_files dropped both markets and passed build_report, initial reconcile, 09:30Z refetch/10:00Z readmit, and prior pass/readmitted reruns (271 bars); single-row TWSE components failed same-day and borrowed prev-day 11-09 TWSE when outer event_time was 11-10.",
         "candidate_5090f77979": "_extract_run_file_market_evidence composes (normalized_row, meta) symbol/trade_date in DailyBarsStore.extract_rows precedence and enforces meta/norm available_time: both TWSE/TPEx orders and both outer symbol keys quarantine with official_row_conflict (0 bars) across daily_bars, build_report, initial reconcile, readmit, and prior pass/readmitted reruns; same-day TWSE components pass (271 bars) across daily_bars/run_files while 11-09 norm.date fails closed (0 bars) and foreign norm.symbol=6488 / future available_time never borrow or bypass."
       },
+      "session_date_vs_formal_date_precedence_repro": {
+        "scenario": "norm=_quote(sym, market='TW', session_date='2026-11-09') with norm['date'] deleted and formal event_time='2026-11-10T06:30:00Z' (or outer meta event_time/date=DAY) across both TWSE/TPEx orders; single-row future available_time=2099-01-01T06:30:00Z; bidirectional single-row TWSE + _twse_components (session_date=11-09/event_time=DAY pass vs session_date=DAY/event_time=11-09 fail); plus session_date-only and malformed trade_date=20261109 + session_date=DAY guards.",
+        "reopen_6ad2b75232": "_resolve_envelope_day ranked session_date ahead of event_time and outer formal date keys: DailyBarsStore wrote DAY (official_row_conflict / 0 bars, or pending_official on 2099, or only 11-09 on reverse), while run_files dropped markets and passed build_report, initial reconcile, 09:30Z refetch/10:00Z readmit, and prior pass/readmitted reruns (271 bars) and borrowed reverse-day TWSE on DAY.",
+        "candidate_58e43547ff": "_resolve_envelope_day resolves formal DailyBarsStore keys (trade_date, as_of_date, date, event_time) across (normalized_row, meta) before falling back to session_date only when no formal date key exists: both TWSE/TPEx orders quarantine with official_row_conflict and exact refs (0 bars) across daily_bars, build_report, initial reconcile, readmit, and prior pass/readmitted reruns; 2099 available_time holds pending_official (0 bars); forward components pass (271 bars) while reverse 11-09 event_time, session_date-only 11-09, and malformed trade_date=20261109 fail closed (0 bars)."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with both official refs and zero writes.",
         "Refetch readmission (readmit_after_refetch) rejects fresh bars with official_row_conflict / conflicting_official_markets and keeps readable_bars == 0.",
         "metadata.symbol cross-market conflicts (two-row both orders and single-line body.symbol vs metadata.symbol) reject across build_report, initial reconcile, and readmit_after_refetch with preserved source_refs and 0 readable bars.",
-        "Foreign-symbol suffixes, mismatched explicit/event_time dates (aligned with DailyBarsStore), self-identified normalized_row under outer event_time, and composed (normalized_row date, outer metadata symbol/symbol_canonical) envelopes enforce DailyBarsStore precedence, target bare-symbol/date identity, and meta/norm available_time across build_report, initial reconcile, readmit, and prior pass/readmitted reruns.",
+        "Foreign-symbol suffixes, formal DailyBarsStore date keys (trade_date/as_of_date/date/event_time) prioritized across (normalized_row, meta) ahead of session_date-only cross-day fallback, self-identified normalized_row under outer event_time, and composed (normalized_row, outer metadata) envelopes enforce DailyBarsStore precedence, target bare-symbol/date identity, and meta/norm available_time across build_report, initial reconcile, readmit, and prior pass/readmitted reruns.",
         "Adopted market-evidence available_time (normalized_row/metadata) gates OfficialDaily._read_snapshot across initial reconcile, readmit_after_refetch, build_report, and prior reconciled/readmitted reruns (including malformed evidence failing closed and foreign/other-day records not contaminating valid body timestamps).",
         "daily_bars reader (full snapshot, post-close session_date+symbols scope, and build_report) discovers actually-stored mixed-case spellings via row-group-pruned symbol-column inspection without list_symbols(), honors stored available_time (falling back to 06:30Z on v1/null rows) across initial reconcile, prior pass/readmitted reuse, build_report, and readmit_after_refetch, and rejects mixed-case cross-market conflicts with reader='daily_bars' refs.",
         "Proven exchange/venue normalization aligned with taiwan_official._canonical_venue accepts TSE->TWSE and TWO/OTC/GTSM/GRETAI->TPEX across rows and components, serializes canonical TWSE/TPEX component markets in source_refs.volume_basis.components with preserved original ref (validated by acceptance.intraday_hosted.day_rows across initial, readmit, and reuse), rejects UNKNOWN/TAIWAN/coarse TW, and quarantines cross-market alias conflicts.",
@@ -183,7 +188,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 174,
+      "passed": 190,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -196,8 +201,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 174 + reconcile 88 + remaining 6 files 89)",
-      "passed": 351,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 190 + reconcile 88 + remaining 6 files 89)",
+      "passed": 367,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
