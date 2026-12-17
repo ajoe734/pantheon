@@ -1,0 +1,76 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-5",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "56b35187c0be8b4203ba273ccc4286d0eaf3b1ac",
+  "candidate_code_sha": "d376f16c7a6facf73b3882f113f03a54bf188725",
+  "source_ingestion_tree": "f5c234d8eb108b5e6e693caaf73f386d35eb962e",
+  "scope": "Fetched dev and checked #9042. DEV-4 already pins a selected materialization and exposes the CLI. Its selector compared names only. DEV-5 adds a read-only verification step after DEV-3 object checks and reads record candidates in that same selector. No hosted access, Google traffic, real data, deployment changes or backend writer.",
+  "reproduction": {
+    "base": "56b35187c0be8b4203ba273ccc4286d0eaf3b1ac",
+    "procedure": "Write 30 synthetic make_rows rows for 2026-11-10 with DailyBarsStore.write_day. Replace the day manifest content_digest with 64 zeros before publish to LocalDirBackend. Run check_version_objects and materialize daily_bars by explicit id. Assert both stored digests agree and differ from DailyBarsStore.day_digest of the pinned rows.",
+    "version": "dv-20261217T202630Z-tw-market-e20fafcdb6f3",
+    "objects_checked": 3,
+    "row_digest": "5e83c09650e8711a7143bad56755bff42726a271ab957cc8ae0701b41cf5e66a",
+    "exit": 0,
+    "regression": "test_matching_stored_digests_do_not_prove_row_content reproduces the valid object hashes and now requires check_version to reject the daily digest."
+  },
+  "contract": {
+    "entry": "services.source_ingestion.research_store.verify.check_version(backend, family, version_id, cache_root, cap_bytes=None) returns VersionObjectCheck after all object and daily checks. It uses an explicit published version and the existing materialize context. Only daily_bars is materialized. Other datasets still participate in the whole-version object checks.",
+    "checks": "Require a nonempty daily_bars digest map, exactly the materialized manifest dates, matching row dates and day_digest for each day. Both the day and version claims must match. The digest uses the store's key and content_hash semantics. A zero-cap eviction in the digest callback confirms the shared pin, and eviction succeeds after return or mismatch.",
+    "selection": "SD sections 4 and 6.1 name records under verified/<family>/<version_id>.json. Both API and CLI check candidates in descending id order, require an existing publication, read a nonempty JSON object and reject contradictory family or dataset_version_id when present. The existing manifest and selected file validation still applies. An explicit id bypasses record selection.",
+    "fixtures": "Three local publications one hour apart, two isolated record samples and a newer unverified version. API and CLI select the middle id. Malformed JSON, non-object or empty records, inconsistent identity, unrelated names and missing publications cannot supply a selection. Without usable records the API raises ManifestError and CLI exits 1 before cache creation. Samples live only in test directories and carry no production verification authority."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 via python3 scripts/dev/provision_python_distribution.py --venv-dir \"$WORK/venv\" under mktemp -d in TMPDIR. Offline test commands used bwrap --bind / / --dev /dev --unshare-net --die-with-parent. Service tests used a disposable PostgreSQL 16.16 container from the local postgres:16-alpine image via scripts/disposable_container.py with --network none and SOURCE_INGEST_TEST_POSTGRES_DSN over a Unix socket.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py",
+      "passed": 113,
+      "new": 13,
+      "skipped": 0,
+      "exit": 0
+    },
+    "mixed_rows": "Synthetic local check with 22500 rows in three parts on one day and one traded plus one not_traded row in two parts on the next day. The publisher produced dv-20261217T203240Z-tw-market-3b73f4408232. Cold and warm check_version each checked 9 distinct objects across 2 datasets, 1099214 logical bytes. Backend.get calls fell from 12 to 5. put_if_absent was forbidden during checks. No records appeared and evict_cache(cache, 0) left zero bytes and no locks. Exit 0.",
+    "storage_manifest": {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest && python3 scripts/check_storage_manifest.py --output \"$WORK/storage.json\"",
+      "passed_tests": 11,
+      "entries": 397,
+      "failures": 0,
+      "exit": 0
+    },
+    "market_data_budget": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_market_data_budget.py && python3 scripts/check_market_data_budget.py --output \"$WORK/budget.json\"",
+      "passed_tests": 21,
+      "subtests_passed": 2,
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$WORK/service.json\"",
+      "collected": 4547,
+      "junit_cases": 4547,
+      "passed": 4537,
+      "skipped": 10,
+      "failed": 0,
+      "exit": 0,
+      "shard_exits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "shards_seconds": 1195.2,
+      "slowest_seconds": 211.911,
+      "skips": "Two opt-in admission benchmarks, change-shape comparison, private native RSS pack, separate embed-state DSN, retention scale, sequential close, unsupported tenant case, compaction reproduction and live TWSE/TPEx. All 113 research store cases passed.",
+      "identity": "The four shards ran on candidate_code_sha. The final evidence-only commit preserves the source_ingestion tree, branch-ci.yml and shard runner. The PostgreSQL container stopped at batch exit."
+    }
+  },
+  "runtime_budget": "On demand only, zero new persistent writers or scheduled operations and zero additional records per day. Each record read reuses the existing temporary manifest download, removed on context exit. Daily verification uses DEV-4's cache with one link per file and a default 10 GiB unique payload cap. The SD estimates about 341 MB for daily bars plus keyed flow and 1 to 3 MB new content per trading day across the store. LRU eviction skips pinned versions. Metadata and transient staging remain outside the payload cap.",
+  "parent_integration": "Call verify.check_version before the parent's create-only verified/<family>/<version_id>.json write. Reuse the returned object totals and version manifest. Register cache and hourly verification record budgets in the storage manifest. After RESEARCH-STORE-CONTENT-DIGESTS-20261217 merges, run keyed summary reuse and gmd- parity regressions. Full research replay and external acceptance stay with the parent.",
+  "residual_findings": [
+    "The SD specifies counts and verifier identity but no complete record body schema. The reader checks the named JSON record and available DatasetVersion identity only. The parent must finalize count and verifier validation with its writer and exercise genuine records before activation."
+  ],
+  "review": "The governed handoff binds this evidence blob and the final PR head to Antigravity2. Independent review and required GitHub checks are separate from local test results."
+}
