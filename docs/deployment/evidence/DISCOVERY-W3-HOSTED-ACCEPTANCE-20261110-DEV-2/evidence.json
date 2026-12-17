@@ -64,8 +64,8 @@
   "The checker does not rerun the backtest. The full evaluation is not an owner readback, so its protocol and benchmark prerequisites, and the figures themselves, rest on the registry owner's verification at registration (owner_verified_binding). Recorded transaction costs, fold counts and profit share are rechecked from the recorded details."
  ],
  "verification": {
-  "acceptance/test_discovery_paper_lineage.py": "343 passed",
-  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "511 passed",
+  "acceptance/test_discovery_paper_lineage.py": "369 passed",
+  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "537 passed",
   "scripts/ci_test_inventory.py check": "ok",
   "git diff --check": "clean"
  },
@@ -137,5 +137,13 @@
   "regression": "the current test file run against the reopened checker: 59 failed, 284 passed; against the fixed checker: 343 passed",
   "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 511 passed; ci_test_inventory ok; git diff --check clean",
   "limit": "only the daily gate is recomputed: an intraday or non-1d recorded run is reported not_daily_backtest (fail closed). A screened artifact that is neither the default screen nor entry-only and lacks screen_contribution is reported screen_not_compared."
+ },
+ "review_rework_11": {
+  "reopened_head": "2dc6d47b290367599602a7ba98a95928fafe600c",
+  "findings": "three false passes: loader approval_authorization_scope (live stage) and replaced binding execution_mode=live unchecked; card path skipped candidate_id; screen_contribution boundary_symbols empty or control_artifact_checksum of another control unchecked",
+  "reused_logic": "enforce_authorization_scope with ApprovalUsageContext(dev, paper, 0) on the loader scope, which must equal the envelope approval_evidence scope; RuntimeBinding.from_dict and validate_binding on the replaced binding; card gate run identity (revalidation_worker candidate_id=run_id, backtest_run_id=bt-<run_id>); ReplicationGate._whole_boundary_control_artifact rebuilt from this artifact and the recorded sorted non-empty boundary",
+  "positive_fixtures": "card chain carries candidate_id erun-alpha-1 and backtest bt-erun-alpha-1; test_formal_card_registration_keeps_its_run_identity runs the real stored-text card path and the unedited Registry GET; screen comparison fixtures carry the rebuilt control checksum; no-comparison exemptions unchanged",
+  "regression": "the current test file run against the reopened checker: 24 failed, 345 passed; against the fixed checker: 369 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 537 passed; ci_test_inventory ok; git diff --check clean"
  }
 }

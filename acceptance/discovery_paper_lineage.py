@@ -36,7 +36,9 @@ from services.control_plane.persona.pool_policy import trial_publication
 from services.deployment.runtime_manager_dispatch_adapter import (
     validate_authoritative_readback, verify_forward_replace_parent)
 from services.governance.approval_authority import ApprovalEvidence, ApprovalInvalid
-from services.governance.paper_approval_scope import DEV_PAPER_ENVIRONMENT, ApprovalUsageContext
+from services.governance.paper_approval_scope import (
+    DEV_PAPER_ENVIRONMENT, ApprovalUsageContext, AuthorizationScopeError, UsageContextViolation,
+    enforce_authorization_scope)
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.models import BUILTIN_TENANT, ArtifactType, Lineage, StorageBackend
 from services.registry.portfolio_envelope import is_portfolio
@@ -182,7 +184,9 @@ class Member:
         # The registry gate derives these from one evaluation; the shared resolver does not recheck them.
         recorded = self.entry["replication_proof"]
         # A template run's gate names the artifact and the demand. Card registration (the artifact
-        # is its own template) runs the gate on the card's StrategySpec, which names neither.
+        # is its own template) runs the gate on the card's StrategySpec, under the revalidation
+        # run whose backtest is bt-<run id> (AlphaRevalidationWorker).
+        card = self.meta["template_id"] == self.ref
         if self.meta["template_id"] != self.ref:
             match(recorded, candidate_id=self.ref)
             match(recorded["metadata"], source_task_id=self.meta["demand_ref"])
@@ -190,6 +194,8 @@ class Member:
         require(re.fullmatch(r"sha256:[0-9a-f]{64}", recorded["owner_verified_binding"]["evaluation_digest"]),
                 "invalid_evaluation_digest")
         details = self.gate_details(recorded)
+        if card:
+            match(details, backtest_run_id="bt-" + identifier(recorded["candidate_id"]))
         self.mechanism_check(recorded)
         match(verdict, admission_status="admitted", verdict_digest=real_backtest_verdict_digest(details),
               **{key: details[key] for key in ("family_id", "trial_count", "mandate_max_drawdown")})
@@ -326,6 +332,12 @@ class Member:
               control_backtest_run_id=run + "-entry-only", required_sharpe_improvement=required,
               screened_oos_sharpe=details["out_of_sample_sharpe_ratio"],
               screened_oos_total_return=details["out_of_sample_total_return"])
+        # The control the gate ran: this artifact's rules over every symbol of a non-empty market.
+        boundary = screen["boundary_symbols"]
+        require(isinstance(boundary, list) and bool(boundary)
+                and boundary == sorted({identifier(s) for s in boundary}), "screen_boundary_invalid")
+        control = ReplicationGate._whole_boundary_control_artifact(self.artifact, list(boundary))
+        match(screen, control_artifact_checksum=strategy_artifact_checksum(control))
         # An undefined control Sharpe falls back to after-cost total return, as the gate does.
         by_sharpe = screen["control_oos_sharpe"] is not None
         metric = "sharpe" if by_sharpe else "total_return"
@@ -445,6 +457,13 @@ class Member:
                     expected_persona_capital_binding_id=ids.persona_capital_binding_id,
                     expected_sponsor_persona_id=self.persona, expected_source_binding_id=source_id) is None,
                 "load_attestation_mismatch")
+        # The loader admitted this load under the envelope decision's own scope, which must admit dev paper.
+        scope = attestation.get("approval_authorization_scope")
+        require(scope == envelope["approval_evidence"].get("authorization_scope"), "approval_scope_mismatch")
+        try:
+            enforce_authorization_scope(scope, ApprovalUsageContext(DEV_PAPER_ENVIRONMENT, "paper", 0.0))
+        except (AuthorizationScopeError, UsageContextViolation):
+            raise Pending("approval_scope_not_dev_paper")
         previous = published["previous"]
         # What deploy_authority.py read from the publication plan and capital owner when it admitted the load.
         match(attestation, tenant_id=self.tenant, deployment_plan_current_stage="paper",
@@ -467,6 +486,7 @@ class Member:
         parent = by_id[parent_id]
         match(parent, status="retired", artifact_id=previous["artifact_id"], artifact_version=previous["version"])
         instant(parent["retired_at"])
+        require(not validate_binding(RuntimeBinding.from_dict(parent)), "invalid_runtime_binding")
         own_binding(parent, self.tenant, self.persona)
         return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
 

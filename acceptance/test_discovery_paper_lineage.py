@@ -19,6 +19,7 @@ from services.registry.models import Lineage
 from services.registry.portfolio_envelope import build_portfolio_envelope
 from services.registry.promotion.gate import real_backtest_verdict_digest
 from services.registry.strategy_artifact import strategy_artifact_checksum
+from services.research.replication.gate import ReplicationGate
 from services.research.replication.gate_config import GateConfig
 from services.research.strategy_spec.conversion import build_card_strategy_artifact
 from services.research.template_demand_search import compile_template
@@ -222,8 +223,10 @@ def card_chain():
     artifact = build_card_strategy_artifact(
         dict(rule, rule_fingerprint="rule-1"), strategy_id="card-strategy", dataset_binding=DATASET,
         source_ids=["src-1"])
-    return chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"],
-                 family=artifact["strategy_id"])
+    files = chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"],
+                  family=artifact["strategy_id"], backtest="bt-erun-alpha-1")
+    files["member.json"]["entry"]["replication_proof"]["candidate_id"] = "erun-alpha-1"
+    return files
 
 
 def run(tmp_path, files):
@@ -758,18 +761,25 @@ def member_checksum(files):
     attested(artifact_checksum=member_entry(files)["checksum"])(files)
 
 
+def control_checksum(artifact, boundary):
+    return strategy_artifact_checksum(ReplicationGate._whole_boundary_control_artifact(artifact, list(boundary)))
+
+
 def screen(gap=1.0, **change):
     """A recorded screen comparison of the judged run, with the control ``gap`` Sharpe below the screened run."""
-    def edit(d):
+    def edit(d, artifact):
+        boundary = change.get("boundary_symbols", ["2317.TW", "2330.TW"])
         sharpe, total, run = (d[key] for key in ("out_of_sample_sharpe_ratio", "out_of_sample_total_return",
                                                  "backtest_run_id"))
         d["screen_contribution"] = dict(
             status="contributes", screened_backtest_run_id=run, control_backtest_run_id=run + "-entry-only",
             required_sharpe_improvement=GateConfig().min_screen_oos_sharpe_improvement, screened_oos_sharpe=sharpe,
             screened_oos_total_return=total, control_oos_sharpe=sharpe - gap, control_oos_total_return=total,
-            comparison_metric="oos_sharpe", oos_improvement=sharpe - (sharpe - gap), oos_sharpe_improvement=sharpe - (sharpe - gap))
+            comparison_metric="oos_sharpe", oos_improvement=sharpe - (sharpe - gap),
+            oos_sharpe_improvement=sharpe - (sharpe - gap), boundary_symbols=boundary,
+            control_artifact_checksum=control_checksum(artifact, boundary))
         d["screen_contribution"].update(change)
-    return recorded(edit)
+    return lambda f: recorded(lambda d: edit(d, member_entry(f)["metadata"]["strategy_artifact"]))(f)
 
 
 def stages(name, **change):
@@ -878,6 +888,14 @@ CONTRADICTIONS = [
     ("paper_runtime", "load_attestation_mismatch", bound(replacement_kind="rollback")),
     *[("paper_runtime", "replaced_binding_unverified", replaced(**{key: "other"}))
       for key in ("binding_id", "runtime_id", "capital_pool_id", "persona_capital_binding_id", "deployment_mode")],
+    *[("paper_runtime", reason, attested(approval_authorization_scope=scope)) for reason, scope in (
+        ("approval_scope_mismatch", dict(environment="dev", allowed_target_stages=["live"], max_capital_scale_pct=0)),
+        ("approval_scope_mismatch", dict(environment="dev", allowed_target_stages=["paper"], max_capital_scale_pct=0)))],
+    ("paper_runtime", "unreadable:RuntimeBindingError", replaced(execution_mode="live")),
+    ("paper_runtime", "invalid_runtime_binding", replaced(plan_id="")),
+    *[("oos_admission", "screen_boundary_invalid", screen(boundary_symbols=v))
+      for v in ([], ["2330.TW", "2317.TW"], ["2330.TW", "2330.TW"])],
+    ("oos_admission", "mismatch_control_artifact_checksum", screen(control_artifact_checksum="sha256:other")),
     ("paper_runtime", "mismatch_artifact_id", replaced(artifact_id="other")),
     ("paper_runtime", "mismatch_artifact_version", replaced(artifact_version="9.0.0")),
     ("origin", "mismatch_family_id", other_family),
@@ -993,3 +1011,69 @@ def test_screen_without_a_comparison_needs_the_gate_exemption(tmp_path, monkeypa
     report = run(tmp_path, build())
     assert report["passed"] is passed
     assert passed or report["segments"]["oos_admission"]["reason"] == "screen_not_compared"
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+@pytest.mark.parametrize("change,passed", [
+    ({}, True), ({"environment": "prod"}, False), ({"allowed_target_stages": ["live"]}, False),
+])
+def test_loader_and_envelope_approval_scope_must_admit_dev_paper(tmp_path, build, change, passed):
+    """Both records state the same scope, so only the scope itself can be refused."""
+    files = build()
+    scope = dict(environment="dev", allowed_target_stages=["paper"], max_capital_scale_pct=0) | change
+    decision(envelope_entry, authorization_scope=scope)(files)
+    attested(approval_authorization_scope=scope)(files)
+    report = run(tmp_path, files)
+    assert report["passed"] is passed
+    assert passed or report["segments"]["paper_runtime"]["reason"] == "approval_scope_not_dev_paper"
+
+
+def test_scoped_envelope_decision_needs_the_loader_scope(tmp_path):
+    files = template_chain()
+    decision(envelope_entry, authorization_scope=dict(
+        environment="dev", allowed_target_stages=["paper"], max_capital_scale_pct=0))(files)
+    assert run(tmp_path, files)["segments"]["paper_runtime"]["reason"] == "approval_scope_mismatch"
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+def test_card_and_template_gate_candidate_must_be_the_judged_run(tmp_path, build):
+    files = build()
+    proof_of(files)["candidate_id"] = "erun-alpha-2"
+    reason = run(tmp_path, files)["segments"]["oos_admission"]["reason"]
+    assert reason in ("mismatch_backtest_run_id", "mismatch_candidate_id")
+
+
+def test_formal_card_registration_keeps_its_run_identity(tmp_path, monkeypatch):
+    """The real card path (stored text to registered candidate): GET unedited, then another run's id."""
+    from services.research.tests import test_hypothesis_card_gate_candidate as card
+
+    environments = []
+    build = registration.OwnerEnvironment.__init__
+    monkeypatch.setattr(registration.OwnerEnvironment, "__init__",
+                        lambda env, *args: (build(env, *args), environments.append(env))[0])
+    # The shared helper renames the recorded run but keeps the recorded native ref.
+    evaluation = card._governed_passing_evaluation_for_artifact
+    monkeypatch.setattr(card, "_governed_passing_evaluation_for_artifact", lambda *a, **k: (
+        lambda ev: ev | {"artifact_ref": "vectorbt://backtest-runs/" + ev["backtest_run_id"]})(evaluation(*a, **k)))
+    (tmp_path / "card").mkdir()
+    registered = []
+    register = card.register_card_pass
+    monkeypatch.setattr(card, "register_card_pass", lambda **kw: registered.append(register(**kw)) or registered[-1])
+    card.test_stored_text_to_registered_candidate_end_to_end(tmp_path / "card", monkeypatch)
+    env, = environments
+    entry = env.registry_client.get("/api/registry/entries/" + registered[0]["registry_id"],
+                                    headers=env.registry_headers(card.TENANT)).json()
+    member = entry["entry"]
+    artifact = member["metadata"]["strategy_artifact"]
+    cited, = (r for r in artifact["provenance_refs"] if r.startswith("source:"))
+    origin = {"source_record": source_record(cited.split(":", 1)[1], card.TENANT)}
+    files = publication_of(member, artifact, origin) | {"member.json": entry}
+
+    def verdict(name, change):
+        edited = deepcopy(files)
+        change(edited)
+        return probe.evaluate(export(tmp_path / name, edited), card.TENANT, "persona-alpha")
+
+    assert verdict("formal", lambda f: None)["passed"]
+    other = lambda f: proof_of(f).update(candidate_id="erun-alpha-other")  # noqa: E731
+    assert verdict("other", other)["segments"]["oos_admission"]["reason"] == "mismatch_backtest_run_id"
