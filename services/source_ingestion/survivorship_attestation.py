@@ -79,7 +79,7 @@ def _memo_size(value: Any) -> int:
     return size
 
 
-def _file_signature(path: Path) -> tuple[int, int, int] | None:
+def _memo_signature(path: Path) -> tuple[int, int, int] | None:
     try:
         st = path.stat()
     except FileNotFoundError:
@@ -104,6 +104,7 @@ def _window_evidence(
     When an auxiliary dataset has keyed manifests, only the keyed manifests and
     keyed partitions are tracked (never scanning legacy run files).
     """
+    from .daily_bars_store import LEGACY_KEYED_SUMMARY, file_content_signature, upgrade_keyed_manifest
     from .candidate_pool_market_feed import (
         _aux_keyed_manifest_paths,
         _aux_uses_keyed,
@@ -117,10 +118,10 @@ def _window_evidence(
     manifests = []
     for session in sorted(stored | set(window)):
         path = manifest_dir / f"date={session}.json"
-        signature = _file_signature(path)
-        lineage = _file_signature(root / "lineage" / f"date={session}.json")
+        lineage_path = root / "lineage" / f"date={session}.json"
         if not manifest_contents:
-            manifests.append((session, signature, lineage))
+            # Only the in-process memo/race guard sees filesystem timestamps.
+            manifests.append((session, _memo_signature(path), _memo_signature(lineage_path)))
             continue
         try:
             raw = path.read_bytes()
@@ -135,7 +136,8 @@ def _window_evidence(
             raise ValueError(f"day manifest has no content_digest for {session}")
         if parsed_manifests is not None:
             parsed_manifests[session] = manifest
-        manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
+        lineage = file_content_signature(lineage_path, manifest.get("lineage_file"))
+        manifests.append((session, digest, len(raw), hashlib.sha256(raw).hexdigest(), lineage))
     prefix = str(root).rstrip("/") + "/"
     paths: dict[str, list[Path]] = {}
     dataset_sigs: dict[str, Any] = {}
@@ -147,33 +149,48 @@ def _window_evidence(
             if not manifest_contents:
                 dataset_sigs[dataset] = {
                     "mode": "keyed",
-                    "manifests": [(str(p).removeprefix(prefix), _file_signature(p)) for p in mpaths],
-                    "parts": [(str(p).removeprefix(prefix), _file_signature(p)) for p in ppaths],
+                    "manifests": [(str(p).removeprefix(prefix), _memo_signature(p)) for p in mpaths],
+                    "parts": [(str(p).removeprefix(prefix), _memo_signature(p)) for p in ppaths],
                 }
             else:
                 aux_parsed: dict[str, dict[str, Any]] = {}
                 aux_entries = []
+                recorded = {}
+                base = root / "keyed" / dataset
                 for mpath in mpaths:
                     part = mpath.name[5:-5]
-                    msig = _file_signature(mpath)
                     raw = mpath.read_bytes()
                     mobj = json.loads(raw)
                     cdigest = mobj.get("content_digest")
                     if not isinstance(cdigest, str) or not cdigest:
                         raise ValueError(f"keyed manifest has no content_digest for {dataset} {part}")
+                    # Attestation is read-only. Normalize authenticated v1 summaries
+                    # in memory so the old stat binding never enters the evidence.
+                    summary = mobj.get("survivorship_summary")
+                    if isinstance(summary, dict) and summary.get("schema_version") == LEGACY_KEYED_SUMMARY:
+                        upgraded = upgrade_keyed_manifest(mobj, base)
+                        if upgraded is None:
+                            mobj.pop("survivorship_summary")
+                        else:
+                            mobj = upgraded
+                        raw = json.dumps(mobj, sort_keys=True, separators=(",", ":")).encode()
+                    for entry in mobj["files"]:
+                        recorded[base / entry["path"]] = entry
                     aux_parsed[part] = mobj
-                    aux_entries.append((part, cdigest, hashlib.sha256(raw).hexdigest(), msig))
+                    aux_entries.append((part, cdigest, len(raw), hashlib.sha256(raw).hexdigest()))
                 if parsed_aux_manifests is not None:
                     parsed_aux_manifests[dataset] = aux_parsed
                 dataset_sigs[dataset] = {
                     "mode": "keyed",
                     "manifests": aux_entries,
-                    "parts": [(str(p).removeprefix(prefix), _file_signature(p)) for p in ppaths],
+                    "parts": [(str(p).removeprefix(prefix), file_content_signature(p, recorded.get(p)))
+                              for p in ppaths],
                 }
         else:
             ps = _run_file_partitions(root, dataset)
             paths[dataset] = ps
-            dataset_sigs[dataset] = [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps]
+            signature = file_content_signature if manifest_contents else _memo_signature
+            dataset_sigs[dataset] = [(str(p).removeprefix(prefix), signature(p)) for p in ps]
     signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
                  "datasets": dataset_sigs}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
