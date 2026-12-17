@@ -458,8 +458,8 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[tuple[tuple[str, str], .
     return result, True
 
 
-# Process-lifetime count of run files (and their bytes) actually opened by the authority scan; tests and the
-# startup stage line read it to show how much stored data a cold start re-read.
+# Process-lifetime count of run files (and bytes) decoded by the authority scan. The streaming
+# content checks of normalized files without a dataset manifest do not decode JSON.
 _INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0}
 _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v2"
 _INSTRUMENT_AUTHORITY_SUMMARY_PATHS: dict[str, Path] = {}
@@ -499,7 +499,7 @@ class _InstrumentAuthoritySummary:
     One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: the directory's run-file
     signatures ``(name, size, SHA-256)`` and the canonical symbols found in it, as indices into one shared
     symbol table.  A cold start reuses an entry only when the directory's files are exactly the recorded ones, so
-    only directories that gained or changed files since the last write are re-read; the result is the same union a
+    only changed directories require JSON decoding after the streaming hash pass; the result is the same union a
     full read gives.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
     Cadence: rewritten atomically (temp file + rename) after a scan that read at least one directory or saw one
     disappear.  Cap: one entry per date directory present in the store; directories that are gone are dropped on

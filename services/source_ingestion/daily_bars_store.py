@@ -95,7 +95,7 @@ def file_content_signature(path: Path | None, recorded: Mapping[str, Any] | None
         return None
     try:
         size = path.stat().st_size
-        if recorded and size == recorded.get("bytes") and recorded.get("sha256"):
+        if isinstance(recorded, dict) and size == recorded.get("bytes") and recorded.get("sha256"):
             return size, recorded["sha256"]
         return size, file_sha256(path)
     except FileNotFoundError:
@@ -2185,8 +2185,16 @@ def valid_keyed_survivorship_summary(
     upgrade: bool = True,
 ) -> dict[str, Any] | None:
     """Authenticate before upgrading v1. Read-only diagnostics pass upgrade=False."""
-    if not isinstance(manifest, Mapping):
+    summary = manifest.get("survivorship_summary") if isinstance(manifest, Mapping) else None
+    if not isinstance(summary, Mapping):
         return None
+    if upgrade and base_dir is not None and summary.get("schema_version") == LEGACY_KEYED_SUMMARY:
+        upgraded = upgrade_keyed_manifest(manifest, base_dir, persist=True)
+        return upgraded["survivorship_summary"] if upgraded else None
+    return _validated_summary(manifest, base_dir)
+
+
+def _validated_summary(manifest: Mapping[str, Any], base_dir: Path | None) -> dict[str, Any] | None:
     dataset = str(manifest.get("dataset") or "")
     if dataset not in SURVIVORSHIP_AUX_KEYED_DATASETS:
         return None
@@ -2215,9 +2223,6 @@ def valid_keyed_survivorship_summary(
     elif dataset == "tw_market_status_capture":
         if not isinstance(summary.get("observations"), list):
             return None
-    if legacy and upgrade:
-        upgraded = upgrade_keyed_manifest(manifest, base_dir, persist=True)
-        return upgraded["survivorship_summary"] if upgraded else None
     return dict(summary)
 
 
@@ -2225,10 +2230,10 @@ def upgrade_keyed_manifest(
     manifest: Mapping[str, Any], base_dir: Path, *, persist: bool = False,
 ) -> dict[str, Any] | None:
     """Rebind authenticated v1 data without decoding rows. Never replace a newer generation."""
-    summary = valid_keyed_survivorship_summary(manifest, base_dir=base_dir, upgrade=False)
+    summary = _validated_summary(manifest, base_dir)
     if not summary or summary["schema_version"] != LEGACY_KEYED_SUMMARY:
         return None
-    partition = _partition_value(manifest["partition"])
+    partition = _partition_value(manifest.get("partition"))
     dataset = summary["dataset"]
     if not partition or partition != manifest["partition"] or dataset != base_dir.name:
         return None
@@ -2245,7 +2250,7 @@ def upgrade_keyed_manifest(
         **summary, "schema_version": KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION,
         "binding_digest": keyed_survivorship_summary_binding(updated, base_dir=base_dir),
     }
-    if valid_keyed_survivorship_summary(manifest, base_dir=base_dir, upgrade=False) is None:
+    if updated["survivorship_summary"]["binding_digest"] is None or _validated_summary(manifest, base_dir) is None:
         return None
     if persist:
         try:
@@ -2254,7 +2259,7 @@ def upgrade_keyed_manifest(
             with (store.manifest_dir / ".lock").open("rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if (store.read_manifest(partition) == manifest and
-                        valid_keyed_survivorship_summary(manifest, base_dir=base_dir, upgrade=False)):
+                        _validated_summary(manifest, base_dir)):
                     store._write_manifest_atomic(partition, updated)
         except OSError:
             pass
@@ -2548,10 +2553,8 @@ class KeyedDatasetStore:
                         merged[key] = item
                 digest = _sha(sorted([list(k), v["_hash"]] for k, v in merged.items()))
                 if manifest and manifest.get("content_digest") == digest and manifest.get("key_fields") == list(decl.key_fields):
-                    if not wants_summary or (
-                        (manifest.get("survivorship_summary") or {}).get("schema_version") == KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION
-                        and valid_keyed_survivorship_summary(manifest, base_dir=self.base, upgrade=False) is not None
-                    ):
+                    summary = _validated_summary(manifest, self.base) if wants_summary else None
+                    if not wants_summary or (summary and summary["schema_version"] == KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION):
                         self.counters["days_unchanged"] += 1
                         return False, self._partition_ref(manifest)
                     # Content unchanged but summary missing/stale: refresh manifest atomically under lock.
