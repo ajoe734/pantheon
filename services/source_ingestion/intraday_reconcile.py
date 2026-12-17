@@ -270,8 +270,7 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
 
 
 _RUN_FILE_SYMBOL_KEYS = ("symbol", "symbol_canonical")
-_RUN_FILE_EXPLICIT_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date")
-_RUN_FILE_DATE_KEYS = (*_RUN_FILE_EXPLICIT_DATE_KEYS, "event_time")
+_RUN_FILE_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date", "event_time")
 _RUN_FILE_MARKET_KEYS = ("market", "venue", "exchange")
 
 
@@ -306,45 +305,51 @@ def _mapping_for_other_symbol(mapping: Mapping[str, Any], target_bare: str) -> b
     return False
 
 
-def _mapping_day_matches(value: Any, target_day: str) -> bool:
+def _extract_iso_day(value: Any) -> str | None:
     if isinstance(value, datetime):
-        return value.date().isoformat() == target_day
+        return value.date().isoformat()
     if isinstance(value, date):
-        return value.isoformat() == target_day
+        return value.isoformat()
     if not isinstance(value, str):
-        return False
+        return None
     text = value.strip()
     if not text:
-        return True
+        return None
     if len(text) == 10:
         try:
             date.fromisoformat(text)
         except ValueError:
-            return False
-        return text == target_day
+            return None
+        return text
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
-        return False
-    return text[:10] == dt.date().isoformat() == target_day
+        return None
+    iso = dt.date().isoformat()
+    return iso if text[:10] == iso else None
+
+
+def _resolve_envelope_day(sources: Sequence[Mapping[str, Any]]) -> tuple[bool, str | None, int | None]:
+    """Resolve the effective trade date across ``sources`` in ``DailyBarsStore`` field precedence."""
+    saw_date_key = False
+    for idx, src in enumerate(sources):
+        for key in _RUN_FILE_DATE_KEYS:
+            val = src.get(key)
+            if not _has_present_value(val):
+                continue
+            saw_date_key = True
+            iso_day = _extract_iso_day(val)
+            if iso_day is not None:
+                return True, iso_day, idx
+            break
+    return saw_date_key, None, None
 
 
 def _mapping_for_other_day(mapping: Mapping[str, Any], target_day: str) -> bool:
     if not target_day:
         return False
-    has_explicit = False
-    for key in _RUN_FILE_EXPLICIT_DATE_KEYS:
-        val = mapping.get(key)
-        if not _has_present_value(val):
-            continue
-        has_explicit = True
-        if not _mapping_day_matches(val, target_day):
-            return True
-    if not has_explicit:
-        val = mapping.get("event_time")
-        if _has_present_value(val) and not _mapping_day_matches(val, target_day):
-            return True
-    return False
+    saw_date_key, resolved_day, _ = _resolve_envelope_day((mapping,))
+    return saw_date_key and resolved_day != target_day
 
 
 def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target_day: str) -> bool:
@@ -373,8 +378,10 @@ def _extract_run_file_market_evidence(
 
     Inspects symbol suffixes (only when the candidate matches ``sym``'s bare code) and
     market/venue/exchange fields on ``body``, ``meta``, and ``meta['normalized_row']``;
-    never borrows from another stock or another session date (including ``as_of_date``),
-    never parses opaque ``source_id`` strings, and never guesses coarse ``TW``.
+    composes ``(normalized_row, meta)`` symbol and trade-date identity according to
+    ``DailyBarsStore.extract_rows`` precedence, never borrows from another stock or
+    another session date (including ``as_of_date``), never parses opaque ``source_id``
+    strings, and never guesses coarse ``TW``.
     Any adopted market-evidence mapping constrains the row's ``available_time`` so market
     identity cannot be read before the evidence proving it is available.
     """
@@ -383,25 +390,25 @@ def _extract_run_file_market_evidence(
     if _mapping_matches_target(body, target_bare, day):
         body_claims.update(_mapping_market_claims(body, target_bare, include_symbol=False))
 
-    meta_ok = _mapping_matches_target(meta, target_bare, day)
-    meta_claims = _mapping_market_claims(meta, target_bare) if meta_ok else ()
+    raw_norm = meta.get("normalized_row")
+    norm = raw_norm if isinstance(raw_norm, Mapping) else None
+    norm_distinct = norm is not None and norm is not body
 
-    norm = meta.get("normalized_row")
-    if isinstance(norm, Mapping) and norm is not body:
-        norm_symbol_ok = (
-            not _mapping_for_other_symbol(norm, target_bare)
-            if _mapping_has_any_key(norm, _RUN_FILE_SYMBOL_KEYS)
-            else not _mapping_for_other_symbol(meta, target_bare)
-        )
-        norm_date_ok = (
-            not _mapping_for_other_day(norm, day)
-            if _mapping_has_any_key(norm, _RUN_FILE_DATE_KEYS)
-            else not _mapping_for_other_day(meta, day)
-        )
-        norm_ok = norm_symbol_ok and norm_date_ok
-    else:
-        norm_ok = False
+    envelope_sources: tuple[Mapping[str, Any], ...] = (norm, meta) if norm is not None else (meta,)
+    saw_date_key, resolved_day, date_source_idx = _resolve_envelope_day(envelope_sources)
+    envelope_day_ok = (not saw_date_key) or (not day) or (resolved_day == day)
+
+    norm_has_symbol = norm is not None and _mapping_has_any_key(norm, _RUN_FILE_SYMBOL_KEYS)
+    norm_other_symbol = _mapping_for_other_symbol(norm, target_bare) if norm_has_symbol else False
+    meta_other_symbol = _mapping_for_other_symbol(meta, target_bare)
+    norm_symbol_ok = (not norm_other_symbol) if norm_has_symbol else (not meta_other_symbol)
+    meta_symbol_ok = (not meta_other_symbol) and (not norm_other_symbol)
+
+    norm_ok = norm_distinct and envelope_day_ok and norm_symbol_ok
+    meta_ok = envelope_day_ok and meta_symbol_ok
+
     norm_claims = _mapping_market_claims(norm, target_bare) if norm_ok else ()
+    meta_claims = _mapping_market_claims(meta, target_bare) if meta_ok else ()
 
     claims = tuple(sorted(body_claims | set(meta_claims) | set(norm_claims)))
 
@@ -411,8 +418,12 @@ def _extract_run_file_market_evidence(
     avail = _parse_ts(base_raw) if _has_present_value(base_raw) else None
 
     if avail is not None:
+        meta_supplied_norm_identity = norm_ok and (
+            (not norm_has_symbol and _mapping_has_any_key(meta, _RUN_FILE_SYMBOL_KEYS))
+            or (date_source_idx == 1)
+        )
         evidence_raws: list[Any] = []
-        if meta_claims and _has_present_value(raw_meta_avail):
+        if (meta_claims or (norm_claims and meta_supplied_norm_identity)) and _has_present_value(raw_meta_avail):
             evidence_raws.append(raw_meta_avail)
         if norm_ok:
             raw_norm_avail = norm.get("available_time")
