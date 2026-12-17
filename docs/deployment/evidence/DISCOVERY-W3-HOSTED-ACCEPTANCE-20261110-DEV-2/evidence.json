@@ -2,7 +2,7 @@
  "schema_version": "task_evidence.v1",
  "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV-2",
  "development_for": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
- "owner": "Claude2",
+ "owner": "Antigravity2",
  "reviewer": "Codex",
  "start_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
  "scope": "source evidence only; offline replay of owner readbacks. No hosted operation, no write, no trade, no natural event. The original W3 card keeps its hosted run and its real-browser check; no candidate of it is touched.",
@@ -64,8 +64,8 @@
   "The checker does not rerun the backtest. The full evaluation is not an owner readback, so its protocol and benchmark prerequisites, and the figures themselves, rest on the registry owner's verification at registration (owner_verified_binding). Recorded transaction costs, fold counts and profit share are rechecked from the recorded details."
  ],
  "verification": {
-  "acceptance/test_discovery_paper_lineage.py": "394 passed",
-  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "562 passed",
+  "acceptance/test_discovery_paper_lineage.py": "398 passed",
+  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "566 passed (398 + 168)",
   "scripts/ci_test_inventory.py check": "ok",
   "git diff --check": "clean"
  },
@@ -148,8 +148,9 @@
  },
  "review_rework_latest": {
   "reopened_head": "69a43b9d1160f8bc48bf46ac85bd70be81f48fb9",
+  "continued_by": "Antigravity2 (continued from Claude2 commit 17a18c7a83 / c259d5f25f after lease loss)",
   "findings": "three false passes: source record coerced by from_dict instead of judged against source_record.schema.json; explicit zero defined Sharpe instruments accepted; rollback lineage on the active binding and a replaced binding effective after its retirement accepted",
-  "fixes": "raw source record validated with Draft7Validator against services/source_ingestion/source_record.schema.json plus a zone-aware non-future created_at; any sharpe_instruments window (in_sample, out_of_sample, walk_forward folds) stating defined=0 is rejected as no_defined_sharpe_instrument, an unstated count still passes; active binding must have null rollback_parent and rollback_action_type (rollback_binding); replaced binding effective_at must not be later than retired_at (retired_before_effective)",
-  "regression": "the new cases run against the reopened checker: 23 failed, 12 passed; against the fixed checker all pass"
+  "fixes": "raw source record validated with pre-compiled Draft7Validator against services/source_ingestion/source_record.schema.json plus a zone-aware non-future created_at; collision-free and fail-closed sharpe_instruments validation rejecting any stated window (in_sample, out_of_sample, walk_forward folds) with defined=0 as no_defined_sharpe_instrument while preserving unstated counts; active binding must have null rollback_parent and rollback_action_type (rollback_binding); replaced binding effective_at must not be later than retired_at (retired_before_effective)",
+  "regression": "added negative cases for source_record schema coercion, explicit zero defined Sharpe instruments (including walk_forward_folds key collision and formal card snapshot), simultaneous rollback_parent/rollback_action_type, and replaced binding effective_at after retired_at; 398 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (566 total)"
  }
 }

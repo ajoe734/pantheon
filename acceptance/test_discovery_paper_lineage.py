@@ -853,12 +853,14 @@ CONTRADICTIONS = [
     ("paper_runtime", "binding_retired", binding(retired_at="soon")),
     *[("paper_runtime", "rollback_binding", binding(**{key: value})) for key, value in (
         ("rollback_parent", "other-binding"), ("rollback_action_type", "pause_then_replace"))],
+    ("paper_runtime", "rollback_binding", binding(rollback_parent="other-binding", rollback_action_type="pause_then_replace")),
     ("paper_runtime", "invalid_time", replaced(effective_at="2999-01-01T00:00:00Z")),
     ("paper_runtime", "retired_before_effective", replaced(effective_at="2026-01-02T00:00:00Z")),
     *[("oos_admission", "no_defined_sharpe_instrument", sharpe_counts(window)) for window in (
         {"out_of_sample": {"defined": 0, "excluded": {"no_trading_activity": 1}}},
         {"in_sample": {"defined": 0, "excluded": {"zero_return_variance": 1}}},
-        {"walk_forward_folds": {"fold_1": {"defined": 0, "excluded": {"no_trading_activity": 1}}}})],
+        {"walk_forward_folds": {"fold_1": {"defined": 0, "excluded": {"no_trading_activity": 1}}}},
+        {"out_of_sample": {"defined": 0, "excluded": {"no_trading_activity": 1}}, "walk_forward_folds": {"out_of_sample": {"defined": 1}}})],
     *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
       for key in ("persona_id", "proposal_id")],
     *[("pool_publication", "mismatch_" + key, decision(envelope_entry, **{key: "other"}))
@@ -1111,5 +1113,15 @@ def test_formal_card_registration_keeps_its_run_identity(tmp_path, monkeypatch):
         return probe.evaluate(export(tmp_path / name, edited), card.TENANT, "persona-alpha")
 
     assert verdict("formal", lambda f: None)["passed"]
+    assert verdict("formal-missing-status", lambda f: f["origin.json"]["source_record"].pop("status"))[
+        "segments"]["origin"]["reason"] == "source_record_schema_invalid"
+    assert verdict("formal-null-ref", lambda f: f["origin.json"]["source_record"].update(content_ref=None))[
+        "segments"]["origin"]["reason"] == "source_record_schema_invalid"
+    assert verdict("formal-zero-sharpe", sharpe_counts({"out_of_sample": {"defined": 0, "excluded": {"no_trading_activity": 1}}}))[
+        "segments"]["oos_admission"]["reason"] == "no_defined_sharpe_instrument"
+    assert verdict("formal-rollback", binding(rollback_parent="other-binding", rollback_action_type="pause_then_replace"))[
+        "segments"]["paper_runtime"]["reason"] == "rollback_binding"
+    assert verdict("formal-future-effective", replaced(effective_at="2999-01-01T00:00:00Z"))[
+        "segments"]["paper_runtime"]["reason"] == "invalid_time"
     other = lambda f: proof_of(f).update(candidate_id="erun-alpha-other")  # noqa: E731
     assert verdict("other", other)["segments"]["oos_admission"]["reason"] == "mismatch_backtest_run_id"

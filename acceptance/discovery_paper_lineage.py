@@ -59,6 +59,7 @@ SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper
 
 # The stored record contract; SourceRecord.from_dict alone defaults or stringifies what it rejects.
 SOURCE_RECORD_SCHEMA = Path(__file__).resolve().parents[1] / "services/source_ingestion/source_record.schema.json"
+_SOURCE_RECORD_VALIDATOR = Draft7Validator(json.loads(SOURCE_RECORD_SCHEMA.read_text(encoding="utf-8")))
 # Registry deployment stages deploy_authority.py admits for a paper RuntimeBinding.
 PAPER_REGISTRY_STAGES = ("none", "paper")
 
@@ -151,8 +152,7 @@ class Member:
         demand = identifier(self.meta["demand_ref"])
         if "source_record" in body:
             raw = body["source_record"]
-            require(Draft7Validator(json.loads(SOURCE_RECORD_SCHEMA.read_text())).is_valid(raw),
-                    "source_record_schema_invalid")
+            require(_SOURCE_RECORD_VALIDATOR.is_valid(raw), "source_record_schema_invalid")
             # The schema's date-time format is only an annotation to the validator.
             instant(raw["created_at"])
             record = SourceRecord.from_dict(raw)
@@ -288,11 +288,16 @@ class Member:
         # A passed daily run has no undefined Sharpe and no failed check.
         require(details.get("undefined_sharpe") in (None, {}), "undefined_sharpe_recorded")
         # Per-window instrument counts are optional, but a finite Sharpe needs at least one instrument.
-        windows = dict(details.get("sharpe_instruments", {}))
-        windows.update(windows.pop("walk_forward_folds", {}))
-        for window in windows.values():
-            defined = window.get("defined")
-            require(defined is None or (type(defined) is int and defined > 0), "no_defined_sharpe_instrument")
+        raw_counts = details.get("sharpe_instruments")
+        if raw_counts is not None:
+            require(isinstance(raw_counts, dict), "no_defined_sharpe_instrument")
+            fold_counts = raw_counts.get("walk_forward_folds")
+            require(fold_counts is None or isinstance(fold_counts, dict), "no_defined_sharpe_instrument")
+            windows = [v for k, v in raw_counts.items() if k != "walk_forward_folds"] + list((fold_counts or {}).values())
+            for window in windows:
+                require(isinstance(window, dict), "no_defined_sharpe_instrument")
+                defined = window.get("defined")
+                require(defined is None or (type(defined) is int and defined > 0), "no_defined_sharpe_instrument")
         run = identifier(details["backtest_run_id"])
         self.screen_check(details, run)
         require(details["artifact_ref"] in (
