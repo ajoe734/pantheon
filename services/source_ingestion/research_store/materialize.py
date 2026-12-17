@@ -41,8 +41,12 @@ def verify_cached_object(cache_root: Path, sha256: str) -> Path:
     """Verify one canonical object under the caller's cache lock or version pin."""
     if not _SHA256.fullmatch(sha256):
         raise ValueError("invalid sha256")
-    with (_directory(cache_root) as root, _directory("objects", root) as objects,
-          _directory("sha256", objects) as store, _directory(sha256[:2], store) as shard):
+    with (
+        _directory(cache_root) as root,
+        _directory("objects", root) as objects,
+        _directory("sha256", objects) as store,
+        _directory(sha256[:2], store) as shard,
+    ):
         _regular(shard, sha256)
         fd = os.open(sha256, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=shard)
         with os.fdopen(fd, "rb") as stream:
@@ -116,6 +120,38 @@ def _clear_version(directory: int) -> Iterator[tuple[int, int]]:
                 yield info.st_dev, info.st_ino
 
 
+def _lru_order(versions: int) -> list[str]:
+    order = []
+    for name in os.listdir(versions):
+        if _VERSION.fullmatch(name):
+            with _directory(name, versions) as version:
+                order.append((os.fstat(version).st_mtime_ns, name))
+    return [name for _, name in sorted(order)]
+
+
+def _evict_version(
+    versions: int, name: str, store: int, linked: dict[tuple[int, int], tuple[str, int]]
+) -> int | None:
+    """Return bytes reclaimed, or None when a reader holds the version."""
+    with _directory(name, versions) as version:
+        try:
+            fcntl.flock(version, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        reclaimed = 0
+        for key in _clear_version(version):
+            if key not in linked:
+                continue
+            digest, size = linked[key]
+            with _directory(digest[:2], store) as shard:
+                info = _regular(shard, digest)
+                if (info.st_dev, info.st_ino) == key and info.st_nlink == 1:
+                    os.unlink(digest, dir_fd=shard)
+                    reclaimed += size
+        os.rmdir(name, dir_fd=versions)
+        return reclaimed
+
+
 def evict_cache(cache_root: Path, cap_bytes: int | None = None) -> EvictionResult:
     """Trim existing objects by payload bytes. Report any shortfall without waiting on pins."""
     if cap_bytes is None:
@@ -133,28 +169,13 @@ def evict_cache(cache_root: Path, cap_bytes: int | None = None) -> EvictionResul
             if used <= cap_bytes or "versions" not in os.listdir(root):
                 return EvictionResult(used, cap_bytes, (), ())
             with _directory("versions", root) as versions:
-                order = []
-                for name in os.listdir(versions):
-                    if _VERSION.fullmatch(name):
-                        with _directory(name, versions) as version:
-                            order.append((os.fstat(version).st_mtime_ns, name))
-                for _, name in sorted(order):
-                    with _directory(name, versions) as version:
-                        try:
-                            fcntl.flock(version, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            locked.append(name)
-                            continue
-                        for key in _clear_version(version):
-                            if key not in linked:
-                                continue
-                            digest, size = linked[key]
-                            with _directory(digest[:2], store) as shard:
-                                if _regular(shard, digest).st_nlink == 1:
-                                    os.unlink(digest, dir_fd=shard)
-                                    used -= size
-                        os.rmdir(name, dir_fd=versions)
-                        evicted.append(name)
+                for name in _lru_order(versions):
+                    reclaimed = _evict_version(versions, name, store, linked)
+                    if reclaimed is None:
+                        locked.append(name)
+                        continue
+                    evicted.append(name)
+                    used -= reclaimed
                     if used <= cap_bytes:
                         break
     return EvictionResult(used, cap_bytes, tuple(evicted), tuple(locked))
