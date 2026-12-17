@@ -137,7 +137,7 @@ def resolved(node, params):
         return node
     if "const_param" in node:
         require(node["const_param"] in params, "undeclared_rule_constant")
-        return {"const": params[node["const_param"]]}
+        return {"const": number(params[node["const_param"]])}
     return {key: resolved(value, params) for key, value in node.items()}
 
 
@@ -216,6 +216,8 @@ class Member:
             require(template_id == self.artifact["artifact_id"], "card_registration_mismatch")
             # A card's gate counts trials under its own strategy (ReplicationGate._resolve_family_id).
             match(self.meta, family_id=self.artifact["strategy_id"])
+            # build_card_strategy_artifact binds source_strategy_spec_id to strategy_id (strategy_spec/conversion.py:354).
+            match(self.artifact["lineage"], source_strategy_spec_id=self.artifact["strategy_id"])
             return dict(kind="source_record", ref=ref)
         template_entry = body["entry"]
         require(body.get("deployment_stage") in (None, *PAPER_REGISTRY_STAGES), "not_paper_deployment_stage")
@@ -226,6 +228,8 @@ class Member:
         match(template, template_id=template_id)
         # compile_template binds strategy_id to (tenant_id, template_id) (template_demand_search.py:911).
         match(self.artifact, strategy_id=template_strategy_id(self.tenant, template_id))
+        # compile_template binds source_strategy_spec_id to artifact_id (template_demand_search.py:910,933).
+        match(self.artifact["lineage"], source_strategy_spec_id=self.artifact["artifact_id"])
         # Trials are counted per source family (template_demand_search); no other family's count applies.
         match(self.meta, family_id=f"template:{template['origin']['library']}:{template['family']}")
         match(template_entry, artifact_type="alpha_template", checksum=alpha_template_definition_checksum(template))
@@ -235,6 +239,16 @@ class Member:
         logic = self.artifact["strategy_logic"]
         require(resolved(logic["signal"], params) == resolved(template["expression"], template["parameters"]),
                 "rule_differs_from_template")
+        # compile_template fixes the positive-signal trading boundary (template_demand_search.py:923-929).
+        positive = {"op": "gt", "args": [{"ref": "signal"}, {"const": 0.0}]}
+        require(
+            resolved(logic["entry"], params) == {"long_when": positive, "short_when": None}
+            and resolved(logic["exit"], params) == {"max_holding_bars": None,
+                                                    "flat_when": {"op": "not", "args": [positive]}}
+            and resolved(logic["strength"], params) == {
+                "op": "clip01", "args": [{"op": "abs", "args": [{"ref": "signal"}]}]},
+            "rule_differs_from_template",
+        )
         require(all(item in logic["inputs"] for item in template["inputs"]), "rule_inputs_differ_from_template")
         require(demand in self.artifact["lineage"]["source_run_ids"]
                 and "research-demand:" + demand in self.artifact["provenance_refs"], "unbound_discovery_demand")

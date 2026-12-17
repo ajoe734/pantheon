@@ -1308,6 +1308,7 @@ def test_formal_card_registration_keeps_its_run_identity(tmp_path, monkeypatch):
                                     headers=env.registry_headers(card.TENANT)).json()
     member = entry["entry"]
     artifact = member["metadata"]["strategy_artifact"]
+    assert artifact["lineage"]["source_strategy_spec_id"] == artifact["strategy_id"]
     cited, = (r for r in artifact["provenance_refs"] if r.startswith("source:"))
     origin = {"source_record": source_record(cited.split(":", 1)[1], card.TENANT)}
     files = publication_of(member, artifact, origin) | {"member.json": entry}
@@ -1805,3 +1806,250 @@ def test_template_origin_requires_tenant_and_template_derived_strategy_id_while_
     assert card["member.json"]["entry"]["strategy_id"] == "card-strategy"
     card_report = probe.evaluate(export(tmp_path / "card", card), TENANT, PERSONA)
     assert card_report["passed"], card_report
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("positive", None),
+    ("klen_spec", "mismatch_source_strategy_spec_id"),
+    ("hardcoded_klen_spec", "mismatch_source_strategy_spec_id"),
+    ("missing_spec", "mismatch_source_strategy_spec_id"),
+    ("klen_artifact_id", "mismatch_source_strategy_spec_id"),
+])
+def test_real_publisher_checks_template_source_strategy_spec_id(world, tmp_path, monkeypatch, case, reason):
+    klen_id = compiled(template_entry("qlib_alpha158:KLEN"), "demand", publish_route.TENANT)["artifact_id"]
+    real_compiled = compiled
+
+    def tampered_compiled(template, demand="demand", tenant=TENANT):
+        artifact = real_compiled(template, demand, tenant)
+        if case == "klen_spec":
+            artifact["lineage"]["source_strategy_spec_id"] = klen_id
+        elif case == "hardcoded_klen_spec":
+            artifact["lineage"]["source_strategy_spec_id"] = "template-demand-0716e29e1715699221df3750"
+        elif case == "missing_spec":
+            artifact["lineage"].pop("source_strategy_spec_id")
+        elif case == "klen_artifact_id":
+            artifact["artifact_id"] = klen_id
+        return artifact
+
+    monkeypatch.setitem(globals(), "compiled", tampered_compiled)
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    report = evaluate_world(tmp_path / case, files)
+    if reason is None:
+        assert report["passed"], report
+        member = files["member.json"]["entry"]
+        assert member["lineage"]["source_strategy_spec_id"] == member["registry_id"]
+        return
+    assert not report["passed"]
+    assert report["segments"]["origin"] == {"status": "missing", "reason": reason}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(report)[seg] == "passed"
+
+
+@pytest.mark.parametrize("tamper", [
+    "positive",
+    "reversed_direction",
+    "lt_entry_only",
+    "lt_exit_only",
+    "nonzero_zero_threshold",
+    "non_null_short_when",
+    "non_null_max_holding_bars",
+    "altered_strength",
+])
+def test_real_publisher_checks_template_trading_boundary(world, tmp_path, monkeypatch, tamper):
+    real_compiled = compiled
+
+    def tampered_compiled(template, demand="demand", tenant=TENANT):
+        artifact = real_compiled(template, demand, tenant)
+        logic = artifact["strategy_logic"]
+        if tamper == "reversed_direction":
+            logic["entry"]["long_when"]["op"] = "lt"
+            logic["exit"]["flat_when"]["args"][0]["op"] = "lt"
+        elif tamper == "lt_entry_only":
+            logic["entry"]["long_when"]["op"] = "lt"
+        elif tamper == "lt_exit_only":
+            logic["exit"]["flat_when"]["args"][0]["op"] = "lt"
+        elif tamper == "nonzero_zero_threshold":
+            artifact["parameters"]["demand_zero"] = 0.5
+            for ctrl in artifact["mutation_surface"]["controls"]:
+                if ctrl["parameter_key"] == "demand_zero":
+                    ctrl["current_value"] = 0.5
+                    ctrl["allowed_range"] = {"min": 0.5, "max": 0.5}
+        elif tamper == "non_null_short_when":
+            logic["entry"]["short_when"] = {"op": "lt", "args": [{"ref": "signal"}, {"const_param": "demand_zero"}]}
+        elif tamper == "non_null_max_holding_bars":
+            artifact["parameters"]["max_hold"] = 5
+            artifact["mutation_surface"]["controls"].append({
+                "parameter_key": "max_hold",
+                "value_type": "integer",
+                "current_value": 5,
+                "allowed_range": {"min": 5, "max": 5},
+                "step": 1,
+            })
+            logic["exit"]["max_holding_bars"] = {"const_param": "max_hold"}
+        elif tamper == "altered_strength":
+            logic["strength"] = {"op": "clip01", "args": [{"ref": "signal"}]}
+        return artifact
+
+    monkeypatch.setitem(globals(), "compiled", tampered_compiled)
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    report = evaluate_world(tmp_path / tamper, files)
+    if tamper == "positive":
+        assert report["passed"], report
+        return
+    assert not report["passed"]
+    assert report["segments"]["origin"] == {"status": "missing", "reason": "rule_differs_from_template"}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(report)[seg] == "passed"
+
+
+def test_template_resolved_rejects_bool_zero_threshold():
+    with pytest.raises(probe.Pending, match="invalid_metric"):
+        probe.resolved({"const_param": "demand_zero"}, {"demand_zero": False})
+
+
+def test_card_origin_checks_source_strategy_spec_id_and_preserves_custom_rules(tmp_path):
+    base_rule = template_chain()["member.json"]["entry"]["metadata"]["strategy_artifact"]
+
+    def eval_card(name, *, source_strategy_spec_id=..., custom_rule=False):
+        rule = deepcopy(base_rule)
+        if custom_rule:
+            rule["strategy_logic"]["entry"]["long_when"]["op"] = "lt"
+            rule["strategy_logic"]["exit"]["flat_when"]["args"][0]["op"] = "lt"
+            rule["strategy_logic"]["exit"]["max_holding_bars"] = {"const_param": "max_hold"}
+            rule["parameters"]["max_hold"] = 5
+            rule["mutation_surface"]["controls"].append({
+                "parameter_key": "max_hold",
+                "value_type": "integer",
+                "current_value": 5,
+                "allowed_range": {"min": 5, "max": 5},
+                "step": 1,
+            })
+            rule["parameters"]["demand_zero"] = 0.25
+            for ctrl in rule["mutation_surface"]["controls"]:
+                if ctrl["parameter_key"] == "demand_zero":
+                    ctrl["current_value"] = 0.25
+                    ctrl["allowed_range"] = {"min": 0.25, "max": 0.25}
+        artifact = build_card_strategy_artifact(
+            dict(rule, rule_fingerprint="rule-1"), strategy_id="card-strategy",
+            dataset_binding=DATASET, source_ids=["src-1"])
+        if source_strategy_spec_id is None:
+            artifact["lineage"].pop("source_strategy_spec_id")
+        elif source_strategy_spec_id is not ...:
+            artifact["lineage"]["source_strategy_spec_id"] = source_strategy_spec_id
+        files = chain(artifact, {"source_record": source_record()}, template_id=artifact["artifact_id"],
+                      family=artifact["strategy_id"], backtest="bt-erun-alpha-1")
+        files["member.json"]["entry"]["replication_proof"]["candidate_id"] = "erun-alpha-1"
+        return probe.evaluate(export(tmp_path / name, files), TENANT, PERSONA)
+
+    assert eval_card("custom-positive", custom_rule=True)["passed"]
+    for name, bad_spec in (("other-spec", "other-strategy"), ("missing-spec", None)):
+        rejected = eval_card(name, source_strategy_spec_id=bad_spec)
+        assert not rejected["passed"]
+        assert rejected["segments"]["origin"] == {"status": "missing", "reason": "mismatch_source_strategy_spec_id"}
+        for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+            assert statuses(rejected)[seg] == "passed"
+
+
+@pytest.mark.parametrize("mode,expected_reason", [
+    ("positive", None),
+    ("wrong_spec", "mismatch_source_strategy_spec_id"),
+    ("reversed_rules", "rule_differs_from_template"),
+])
+def test_unedited_registry_registration_rejects_tampered_spec_and_reversed_rules(
+    tmp_path, monkeypatch, mode, expected_reason
+):
+    """Real local registration + unedited Registry GET + publication_of rejects wrong spec and reversed rules."""
+    from services.research import template_demand_search as search_module
+
+    env = registration.OwnerEnvironment(tmp_path, monkeypatch)
+    dataset = registration._recorded_dataset()
+    tpl_views = registration._template_entries("qlib_alpha158:KMID")
+    template_view = tpl_views[0]
+    template = template_view["entry"]["metadata"]["alpha_template"]
+    demand = env.research.research_demand_store.open(registration.TENANT, {
+        "persona_id": "persona-alpha", "mandate": "TW equity", "missing_datasets": [],
+        "tried_families": [], "short_measure": "effective_bets", "pool_version": 0,
+    })
+    klen_view = registration._template_entries("qlib_alpha158:KLEN")[0]
+    klen_id = search_module.compile_template(
+        klen_view["entry"]["metadata"]["alpha_template"], universe=["2330"], demand=demand,
+        source_ref="registry:" + klen_view["entry"]["registry_id"], dataset=dataset,
+    )["artifact_id"]
+
+    real_compile = search_module.compile_template
+
+    def patched_compile(*args, **kwargs):
+        artifact = real_compile(*args, **kwargs)
+        if mode == "wrong_spec":
+            artifact["lineage"]["source_strategy_spec_id"] = klen_id
+        elif mode == "reversed_rules":
+            artifact["strategy_logic"]["entry"]["long_when"]["op"] = "lt"
+            artifact["strategy_logic"]["exit"]["flat_when"]["args"][0]["op"] = "lt"
+        return artifact
+
+    monkeypatch.setattr(search_module, "compile_template", patched_compile)
+    compiled_artifact = search_module.compile_template(
+        template, universe=["2330"], demand=demand,
+        source_ref="registry:" + template_view["entry"]["registry_id"], dataset=dataset,
+    )
+    passing_eval = registration._governed_passing_evaluation_for_artifact(compiled_artifact, dataset)
+    passing_eval["artifact_ref"] = "vectorbt://backtest-runs/" + passing_eval["backtest_run_id"]
+
+    bt_store = registration.SharedBacktestRunStore(env.data_dir / "backtest_runs.json")
+    raw_gate = registration.SharedReplicationGate(
+        trial_counter_path=tmp_path / "trials.json", backtest_run_store=bt_store)
+
+    class _PreRecordedGate:
+        def __init__(self, inner):
+            self._inner = inner
+            self.backtest_run_store = inner.backtest_run_store
+
+        def get_family_trial_count(self, family):
+            return self._inner.get_family_trial_count(family)
+
+        def get_family_total_trial_count(self, family):
+            return self._inner.get_family_total_trial_count(family)
+
+        def record_family_trial(self, family):
+            return self._inner.record_family_trial(family)
+
+        def evaluate_candidate(self, request):
+            self.backtest_run_store.record(passing_eval)
+            request.backtest_evaluation = deepcopy(passing_eval)
+            return self._inner.evaluate_candidate(request)
+
+    registrar = registration.TemplateCandidateRegistrar(
+        data_dir=env.data_dir, owner_call=env.owner_call,
+        admission_store=env.research.alpha_replication_admission_store,
+        queue_store=env.research.alpha_replication_queue, backtest_run_store=bt_store)
+    search = registration.TemplateDemandSearch(
+        store=env.research.research_demand_store, gate=_PreRecordedGate(raw_gate),
+        context_loader=lambda _d: {"dataset": dataset, "universe": ["2330"], "templates": tpl_views},
+        lock_path=env.data_dir / "template_search.lock", registrar=registrar, run_budget=1)
+    updated = search.run(demand)
+    receipt = updated["discovery"]["template_search"]["attempts"][compiled_artifact["artifact_id"]]
+    assert receipt["status"] == "admitted"
+    reg = receipt["registration"]
+    assert reg["status"] == "approved"
+    if mode == "wrong_spec":
+        assert reg["source_strategy_spec_id"] != compiled_artifact["artifact_id"]
+    else:
+        assert reg["source_strategy_spec_id"] == compiled_artifact["artifact_id"]
+
+    response = env.registry_client.get(
+        "/api/registry/entries/" + receipt["registry_id"],
+        headers=env.registry_headers(registration.TENANT),
+    )
+    assert response.status_code == 200, response.text
+    member = response.json()["entry"]
+    files = publication_of(member, member["metadata"]["strategy_artifact"], template_view) | {
+        "member.json": response.json(),
+    }
+    report = probe.evaluate(export(tmp_path / "snapshot", files), registration.TENANT, "persona-alpha")
+    if expected_reason is None:
+        assert report["passed"], report
+        return
+    assert not report["passed"]
+    assert report["segments"]["origin"] == {"status": "missing", "reason": expected_reason}
+    for seg in ("factor_rule", "oos_admission", "pool_publication", "paper_runtime"):
+        assert statuses(report)[seg] == "passed"
