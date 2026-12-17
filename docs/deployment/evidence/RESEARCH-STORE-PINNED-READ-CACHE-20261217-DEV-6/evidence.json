@@ -1,0 +1,123 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "b6211ba793ca0ec4febf08ce3710ef4945441fa8",
+  "candidate_code_sha": "b0850ae7a85ee46d2f8b358072e1f5a9d53e1a32",
+  "source_ingestion_tree": "9d2b7b1a9dee010ec8bdd19c019f66194d5879a3",
+  "scope": "Offline synthetic publications and a Python verification API. No scheduler, cloud operations, hosted access, deployment, trading, daily value or threshold changes. At start only DEV-6 was in progress among live tasks declaring storage-manifest.json. The parent remains separate.",
+  "baseline": {
+    "procedure": "On the base, use DailyBarsStore.write_day with make_rows(3, day), ingest_run_id synthetic and connector_id c for 2026-11-10 and 11. After each day publish to LocalDirBackend with writer service synthetic, at 12 and 13 UTC on 2026-12-17. Run check_version on both explicit ids. Each returned VersionObjectCheck and left backend.list('verified/') empty.",
+    "results": [
+      {
+        "version": "dv-20261217T120000Z-tw-market-86697c8567d4",
+        "datasets": 2,
+        "files": 3,
+        "bytes": 5930,
+        "objects_checked": 3,
+        "records": 0
+      },
+      {
+        "version": "dv-20261217T130000Z-tw-market-91c94ed7a842",
+        "datasets": 2,
+        "files": 6,
+        "bytes": 11860,
+        "objects_checked": 6,
+        "records": 0
+      }
+    ],
+    "exit": 0
+  },
+  "contract": {
+    "api": "services.source_ingestion.research_store.verify.verify(backend, family, version_id, cache_root, verifier=identity, cap_bytes=None) checks every attempt using check_version. It stages canonical JSON plus LF and calls Backend.put_if_absent with sha256_hex of the exact bytes. True means created, False means identical retry. Different bytes raise BackendConflict.",
+    "records": "verified/<family>/<version_id>.json contains dataset_version_id, family, a caller-supplied nonblank verifier string and counts for datasets, files, bytes and objects_checked. No clock or host-dependent fields. The reader accepts the existing minimal verifier and objects_checked fixtures, rejects invalid counts and checks repeated identity against the name.",
+    "selection": "Three hourly local publications. Verify second then first. API and CLI use separate cold caches and both select the second via latest-verified. Existing DEV-5 fixture regressions remain unchanged.",
+    "failures": "Tests cover a missing non-daily object on first attempt and after success, inconsistent daily digest with valid object hashes, absent identity, invalid preexisting records, different verifier, and synchronized same-identity and conflicting creators. A failed check cannot create a record or replace an earlier success.",
+    "additional_experiment": "On the first synthetic publication cap_bytes=0 failed before put. Injecting OSError at put removed staging and left no record. With a shared cache, 16 calls on eight threads alternating two verifier strings gave 1 create, 7 identical retries and 8 conflicts. One backend record remained and evict_cache(cache, 0) evicted the released version. Exit 0."
+  },
+  "runtime_budget": {
+    "procedure": "Repeat the baseline for three days using the new test's _publish helper. After each publish call verify twice with verifier offline-ci, assert True then False, and measure the final object bytes including LF. Exit 0.",
+    "local_records": [
+      {
+        "version": "dv-20261217T120000Z-tw-market-86697c8567d4",
+        "bytes": 180,
+        "sha256": "bd0974fc8b0fb8ab4b411582f2ef24f546193fc8e128de3859058bc3f7bb9566"
+      },
+      {
+        "version": "dv-20261217T130000Z-tw-market-91c94ed7a842",
+        "bytes": 181,
+        "sha256": "62a3195f98ba30346eb81a9e4400f9f88dc6633e5194b4d53a36dd4c843d6bf2"
+      },
+      {
+        "version": "dv-20261217T140000Z-tw-market-e93f1795c073",
+        "bytes": 181,
+        "sha256": "fcfb1a0ba707132c1f1aa56c1e3adc26c70d283f62f443a9b71817421fac3bcd"
+      }
+    ],
+    "scale": "Explicit calls only, zero scheduled. One record per verified version. Using the third id and offline-ci with modeled totals of 45 datasets, 59747 files, 18870000000 bytes and 59747 distinct objects gives 196 bytes encoded. Hourly changed publications yield 24 records and 4704 bytes/day at that size. Identity and count widths affect size.",
+    "retention": "One immutable record per name. Planned minimum 2555 days, no aggregate cap or automated deletion. Staging is temporary. Daily verification reuses the existing materializer cache with the default 10 GiB LRU payload cap and pin protection."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 provisioned by scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. Tests ran with bwrap --bind / / --dev /dev --unshare-net --die-with-parent. Disposable PostgreSQL 16.16 via scripts/disposable_container.py using local postgres:16-alpine with --network none and a Unix socket for SOURCE_INGEST_TEST_POSTGRES_DSN.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py",
+      "passed": 127,
+      "new": 14,
+      "skipped": 0,
+      "exit": 0
+    },
+    "storage_manifest": {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest && python3 scripts/check_storage_manifest.py --output $W/storage.json",
+      "passed_tests": 11,
+      "skipped": 0,
+      "entries": 397,
+      "failures": 0,
+      "exit": 0,
+      "preservation": "Removing only the new runtime_budgets item in memory reproduced the entire base JSON including all 77 prior runtime budgets."
+    },
+    "market_data_budget": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_market_data_budget.py && python3 scripts/check_market_data_budget.py --output $W/budget.json",
+      "passed_tests": 21,
+      "subtests_passed": 2,
+      "skipped": 0,
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report $W/service.json",
+      "collected": 4561,
+      "junit_cases": 4561,
+      "passed": 4551,
+      "skipped": 10,
+      "failed": 0,
+      "research_store_passed": 127,
+      "exit": 0,
+      "shard_exits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "shards_seconds": 1595.4,
+      "slowest_seconds": 179.1,
+      "skips": [
+        "test_admission_hosted_shape_matches_legacy",
+        "test_admission_projection_scaling_budget",
+        "test_change_reader_hosted_mix_and_jsonl_parity",
+        "test_native_recorded_rss_bundle_exact_bytes_replay_through_verified_reader",
+        "test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_snapshot_io",
+        "test_real_postgres_list_state_parity_and_three_select_bound",
+        "test_taiwan_official_live_read_only_smoke_for_one_twse_and_tpex_symbol",
+        "test_full_size_close_through_controller_main_with_persistence[sequential]",
+        "test_same_id_cross_tenant_writes_dedupe_like_the_replay[dict_key_and_tenant-evidence]",
+        "test_repro_unbounded_growth_and_append_latency"
+      ],
+      "identity": "Ran against candidate_code_sha. Subsequent documentation and evidence preserve the source_ingestion tree and CI runner. The disposable database stopped on exit."
+    }
+  },
+  "parent_integration": "After a changed publish, pass its concrete version_id to verify with a stable identity. Read latest-verified through materialize. Keyed summary reuse, gmd- parity, research integration, end-to-end measurements and external acceptance stay with the parent.",
+  "residual_findings": [],
+  "review": "Antigravity2 to check the frozen PR head, evidence, create-only conflicts, failed checks and API/CLI resolution. Independent review and GitHub checks are tracked separately."
+}
