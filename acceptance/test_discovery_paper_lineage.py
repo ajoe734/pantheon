@@ -592,6 +592,30 @@ def test_source_record_must_be_complete_and_not_rejected(tmp_path, change):
     assert statuses(run(tmp_path, files))["origin"] == "missing"
 
 
+@pytest.mark.parametrize("key,value", [
+    *[(key, ...) for key in ("status", "created_at", "trace_id")],
+    *[(key, None) for key in ("content_ref", "title", "connector_id")],
+    ("created_at", "soon"), ("created_at", "2999-01-01T00:00:00Z"), ("unknown_field", "x"),
+])
+def test_source_record_is_judged_as_stored_not_as_coerced(tmp_path, key, value):
+    files = card_chain()
+    record = files["origin.json"]["source_record"]
+    if value is ...:
+        del record[key]
+    else:
+        record[key] = value
+    report = run(tmp_path, files)
+    assert not report["passed"] and report["segments"]["origin"]["status"] == "missing"
+
+
+@pytest.mark.parametrize("build", [template_chain, card_chain])
+def test_defined_sharpe_instrument_counts_pass(tmp_path, build):
+    files = build()
+    counted = {"defined": 1, "excluded": {"no_trading_activity": 1}}
+    sharpe_counts({"in_sample": counted, "out_of_sample": counted, "walk_forward_folds": {"fold_1": counted}})(files)
+    assert run(tmp_path, files)["passed"]
+
+
 def rewrite_admission(files, change):
     """Change the recorded evidence consistently: summary, proof, binding, details and verdict digest."""
     entry = files["member.json"]["entry"]
@@ -699,6 +723,10 @@ def recorded(change):
         proof["metadata"]["backtest_summary"] = deepcopy(details)
         proof["owner_verified_binding"]["gate_verdict"]["verdict_digest"] = real_backtest_verdict_digest(details)
     return apply
+
+
+def sharpe_counts(windows):
+    return recorded(lambda d: d.update(sharpe_instruments=deepcopy(windows)))
 
 
 def binding(**change):
@@ -823,6 +851,14 @@ CONTRADICTIONS = [
     ("paper_runtime", "unreadable:ValueError", binding(effective_at="soon")),
     ("paper_runtime", "binding_retired", binding(retired_at="2026-01-02T00:00:00Z")),
     ("paper_runtime", "binding_retired", binding(retired_at="soon")),
+    *[("paper_runtime", "rollback_binding", binding(**{key: value})) for key, value in (
+        ("rollback_parent", "other-binding"), ("rollback_action_type", "pause_then_replace"))],
+    ("paper_runtime", "invalid_time", replaced(effective_at="2999-01-01T00:00:00Z")),
+    ("paper_runtime", "retired_before_effective", replaced(effective_at="2026-01-02T00:00:00Z")),
+    *[("oos_admission", "no_defined_sharpe_instrument", sharpe_counts(window)) for window in (
+        {"out_of_sample": {"defined": 0, "excluded": {"no_trading_activity": 1}}},
+        {"in_sample": {"defined": 0, "excluded": {"zero_return_variance": 1}}},
+        {"walk_forward_folds": {"fold_1": {"defined": 0, "excluded": {"no_trading_activity": 1}}}})],
     *[("oos_admission", "mismatch_" + key, decision(member_entry, **{key: "other"}))
       for key in ("persona_id", "proposal_id")],
     *[("pool_publication", "mismatch_" + key, decision(envelope_entry, **{key: "other"}))

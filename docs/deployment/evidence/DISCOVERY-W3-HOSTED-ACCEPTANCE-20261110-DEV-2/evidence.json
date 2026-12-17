@@ -64,8 +64,8 @@
   "The checker does not rerun the backtest. The full evaluation is not an owner readback, so its protocol and benchmark prerequisites, and the figures themselves, rest on the registry owner's verification at registration (owner_verified_binding). Recorded transaction costs, fold counts and profit share are rechecked from the recorded details."
  ],
  "verification": {
-  "acceptance/test_discovery_paper_lineage.py": "369 passed",
-  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "537 passed",
+  "acceptance/test_discovery_paper_lineage.py": "394 passed",
+  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "562 passed",
   "scripts/ci_test_inventory.py check": "ok",
   "git diff --check": "clean"
  },
@@ -145,5 +145,11 @@
   "positive_fixtures": "card chain carries candidate_id erun-alpha-1 and backtest bt-erun-alpha-1; test_formal_card_registration_keeps_its_run_identity runs the real stored-text card path and the unedited Registry GET; screen comparison fixtures carry the rebuilt control checksum; no-comparison exemptions unchanged",
   "regression": "the current test file run against the reopened checker: 24 failed, 345 passed; against the fixed checker: 369 passed",
   "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 537 passed; ci_test_inventory ok; git diff --check clean"
+ },
+ "review_rework_latest": {
+  "reopened_head": "69a43b9d1160f8bc48bf46ac85bd70be81f48fb9",
+  "findings": "three false passes: source record coerced by from_dict instead of judged against source_record.schema.json; explicit zero defined Sharpe instruments accepted; rollback lineage on the active binding and a replaced binding effective after its retirement accepted",
+  "fixes": "raw source record validated with Draft7Validator against services/source_ingestion/source_record.schema.json plus a zone-aware non-future created_at; any sharpe_instruments window (in_sample, out_of_sample, walk_forward folds) stating defined=0 is rejected as no_defined_sharpe_instrument, an unstated count still passes; active binding must have null rollback_parent and rollback_action_type (rollback_binding); replaced binding effective_at must not be later than retired_at (retired_before_effective)",
+  "regression": "the new cases run against the reopened checker: 23 failed, 12 passed; against the fixed checker all pass"
  }
 }

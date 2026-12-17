@@ -25,6 +25,8 @@ import json
 import re
 from pathlib import Path
 
+from jsonschema import Draft7Validator
+
 from acceptance.discovery_evolution import (
     Pending, baseline, identifier, instant, match, number, publication, read, require)
 from acceptance.persona_pool_refill_day import RUNNING_STATUS, _rows, _surface_problem
@@ -55,6 +57,8 @@ from services.source_ingestion.connectors.base import SourceRecord
 SEGMENTS = ("factor_rule", "origin", "oos_admission", "pool_publication", "paper_runtime")
 
 
+# The stored record contract; SourceRecord.from_dict alone defaults or stringifies what it rejects.
+SOURCE_RECORD_SCHEMA = Path(__file__).resolve().parents[1] / "services/source_ingestion/source_record.schema.json"
 # Registry deployment stages deploy_authority.py admits for a paper RuntimeBinding.
 PAPER_REGISTRY_STAGES = ("none", "paper")
 
@@ -146,7 +150,12 @@ class Member:
         template_id = identifier(self.meta["template_id"])
         demand = identifier(self.meta["demand_ref"])
         if "source_record" in body:
-            record = SourceRecord.from_dict(body["source_record"])
+            raw = body["source_record"]
+            require(Draft7Validator(json.loads(SOURCE_RECORD_SCHEMA.read_text())).is_valid(raw),
+                    "source_record_schema_invalid")
+            # The schema's date-time format is only an annotation to the validator.
+            instant(raw["created_at"])
+            record = SourceRecord.from_dict(raw)
             ref = "source:" + record.source_id
             require(ref in cited, "source_record_not_cited")
             require(not record.is_rejected, "source_record_rejected")
@@ -278,6 +287,12 @@ class Member:
                 "not_daily_backtest")
         # A passed daily run has no undefined Sharpe and no failed check.
         require(details.get("undefined_sharpe") in (None, {}), "undefined_sharpe_recorded")
+        # Per-window instrument counts are optional, but a finite Sharpe needs at least one instrument.
+        windows = dict(details.get("sharpe_instruments", {}))
+        windows.update(windows.pop("walk_forward_folds", {}))
+        for window in windows.values():
+            defined = window.get("defined")
+            require(defined is None or (type(defined) is int and defined > 0), "no_defined_sharpe_instrument")
         run = identifier(details["backtest_run_id"])
         self.screen_check(details, run)
         require(details["artifact_ref"] in (
@@ -435,6 +450,9 @@ class Member:
         # Running now: already in effect, and never retired.
         instant(binding["effective_at"])
         require(binding.get("retired_at") is None, "binding_retired")
+        # A forward replacement carries no rollback lineage (RuntimeManagerService.forward_replace drops both).
+        require(all(binding.get(key) is None for key in ("rollback_parent", "rollback_action_type")),
+                "rollback_binding")
         # The publication plan's scope, as runtime-manager persisted it on the binding.
         match(binding["metadata"], strategy_id=ids.strategy_id, tenant_id=self.tenant, persona_id=self.persona,
               execution_context="paper", pool_version=pool["pool_version"],
@@ -485,7 +503,7 @@ class Member:
         # RuntimeBindingStore.cutover retires the source it replaces.
         parent = by_id[parent_id]
         match(parent, status="retired", artifact_id=previous["artifact_id"], artifact_version=previous["version"])
-        instant(parent["retired_at"])
+        require(instant(parent["effective_at"]) <= instant(parent["retired_at"]), "retired_before_effective")
         require(not validate_binding(RuntimeBinding.from_dict(parent)), "invalid_runtime_binding")
         own_binding(parent, self.tenant, self.persona)
         return dict(runtime_id=identifier(binding["runtime_id"]), capital_pool_id=ids.capital_pool_id)
