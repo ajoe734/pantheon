@@ -1,4 +1,5 @@
 """Portable store identity, legacy admission and read-only inventory."""
+import gzip
 import hashlib
 import json
 import os
@@ -167,3 +168,12 @@ def test_record_order_and_industry_version_ignore_file_times(tmp_path):
     assert _store_version(base, "date=*/*.jsonl") == version
     path.write_text(path.read_text().replace('"22"', '"23"'))
     assert _store_version(base, "date=*/*.jsonl") != version
+
+
+def test_authority_hashes_compressed_bytes_during_scan(tmp_path):
+    path = tmp_path / "run.jsonl.gz"
+    payload = gzip.compress(b'{"metadata":{"symbol_canonical":"2330.TWSE"}}\n', mtime=0)
+    path.write_bytes(payload)
+    pairs, digest = runtime._scan_run_file_symbols_checked(path)
+    assert pairs == (("2330", "2330.TWSE"),)
+    assert digest == hashlib.sha256(payload).hexdigest()

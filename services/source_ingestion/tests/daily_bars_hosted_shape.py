@@ -54,7 +54,8 @@ def build_hosted_shaped(root: Path, dates: Sequence[str], symbols: int = HOSTED_
             column = pa.repeat(pa.scalar(d, type=pa.string()), part.num_rows)
             pq.write_table(part.set_column(date_index, "trade_date", column), path, compression="zstd",
                            row_group_size=dbs.ROW_GROUP_ROWS)
-            files.append({**entry, "path": entry["path"].replace(d0, d), "bytes": path.stat().st_size})
+            files.append({**entry, "path": entry["path"].replace(d0, d), "bytes": path.stat().st_size,
+                          "sha256": dbs.file_sha256(path)})
         manifest = {**template, "trade_date": d, "files": files, "bytes": sum(f["bytes"] for f in files),
                     "content_digest": hashlib.sha256(digest_text.replace(d0, d).encode("utf-8")).hexdigest()}
         # the survivorship summary is bound to the manifest's digest/files, so recompute it for this date as write_day does

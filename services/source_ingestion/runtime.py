@@ -10,6 +10,7 @@ import atexit
 import fcntl
 import gzip
 import hmac
+import io
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ import re
 import threading
 import time
 import urllib.parse
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -408,7 +410,8 @@ class _StatCachedConnectorScheduleStore(JsonlConnectorScheduleStore):
 
 _INSTRUMENT_AUTHORITY_LOCK = threading.RLock()
 _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX = 16384
-_INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int], tuple[tuple[str, str], ...]] = {}
+_RunPairs = tuple[tuple[str, str], ...]
+_INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int], tuple[_RunPairs, str]] = {}
 _INSTRUMENT_AUTHORITY_ROOT_CACHE: dict[tuple[str, bool], tuple[Any, dict[str, tuple[str, ...]]]] = {}
 _RunSignature = tuple[str, int, str]  # relative name, byte count, SHA-256
 # Keep stat hints process-local. Only content signatures reach the persisted summary.
@@ -421,26 +424,44 @@ def _scan_run_file_symbols(path: Path) -> tuple[tuple[str, str], ...]:
     return _scan_run_file_symbols_checked(path)[0]
 
 
-def _scan_run_file_symbols_checked(path: Path) -> tuple[tuple[tuple[str, str], ...], bool]:
-    """Symbols of one run file and whether the file was read completely (a failed read is never persisted)."""
-    import gzip
+class _DigestReader(io.RawIOBase):
+    """Hash the stored bytes as the JSONL or gzip decoder consumes them."""
 
+    def __init__(self, raw: io.BufferedReader) -> None:
+        self.raw = raw
+        self.digest = sha256()
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: bytearray) -> int:
+        count = self.raw.readinto(buffer)
+        self.digest.update(memoryview(buffer)[:count])
+        return count
+
+
+def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
+    """Return symbols and the digest from the same read. Partial reads have no digest."""
     try:
         st = path.stat()
     except OSError:
-        return (), False
+        return (), None
     cache_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
     with _INSTRUMENT_AUTHORITY_LOCK:
         cached = _INSTRUMENT_AUTHORITY_FILE_CACHE.get(cache_key)
         if cached is not None:
-            return cached, True
-    opener = gzip.open if path.suffix == ".gz" else Path.open
+            return cached
     pairs: set[tuple[str, str]] = set()
     _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] += 1
     _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] += st.st_size
     try:
-        with opener(path, "rt", encoding="utf-8") as handle:  # type: ignore[operator]
-            for line in handle:
+        with ExitStack() as stack:
+            raw = stack.enter_context(path.open("rb"))
+            reader = _DigestReader(raw)
+            lines = stack.enter_context(io.BufferedReader(reader))
+            if path.suffix == ".gz":
+                lines = stack.enter_context(gzip.GzipFile(fileobj=lines, mode="rb"))
+            for line in lines:
                 if not line.strip():
                     continue
                 meta = (json.loads(line) or {}).get("metadata") or {}
@@ -448,14 +469,14 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[tuple[tuple[str, str], .
                 canonical = str(meta.get("symbol_canonical") or nrow.get("symbol_canonical") or "").upper()
                 if "." in canonical:
                     pairs.add((canonical.rsplit(".", 1)[0], canonical))
-    except (OSError, ValueError):
-        return (), False
-    result = tuple(sorted(pairs))
+    except (OSError, ValueError, EOFError):
+        return (), None
+    result = tuple(sorted(pairs)), reader.digest.hexdigest()
     with _INSTRUMENT_AUTHORITY_LOCK:
         if len(_INSTRUMENT_AUTHORITY_FILE_CACHE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
             _INSTRUMENT_AUTHORITY_FILE_CACHE.clear()
         _INSTRUMENT_AUTHORITY_FILE_CACHE[cache_key] = result
-    return result, True
+    return result
 
 
 # Process-lifetime count of run files (and bytes) decoded by the authority scan. The streaming
@@ -712,42 +733,45 @@ def _scan_dirs_with_summary(
     summary: "_InstrumentAuthoritySummary | None",
     found_run: dict[str, set[str]],
 ) -> int:
-    """Union the symbols of ``scan_dirs`` into ``found_run``, reading only directories the summary cannot answer."""
+    """Verify a saved date by hash. A new date is hashed during the symbol scan."""
+    from .daily_bars_store import file_sha256
+
     summary_hits = 0
     for name, dir_files in scan_dirs:
+        hints = tuple(sig for _, sig in dir_files)
+        canonicals = None
         persisted_files = None
-        if summary is not None:
-            from .daily_bars_store import file_sha256
-
-            key = (summary.root, name)
-            hints = tuple(sig for _, sig in dir_files)
+        if summary is not None and name in summary.dates:
             with _INSTRUMENT_AUTHORITY_LOCK:
-                previous = _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.get(key)
+                previous = _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.get((summary.root, name))
             if previous and previous[0] == hints:
                 persisted_files = previous[1]
             else:
                 try:
                     persisted_files = tuple((p.name, sig[3], file_sha256(p)) for p, sig in dir_files)
                 except OSError:
-                    pass  # A partial directory must never be persisted.
-                else:
-                    with _INSTRUMENT_AUTHORITY_LOCK:
-                        if len(_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
-                            _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.clear()
-                        _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[key] = (hints, persisted_files)
-        canonicals = summary.lookup(name, persisted_files) if summary and persisted_files else None
+                    pass
+            if persisted_files:
+                canonicals = summary.lookup(name, persisted_files)
         if canonicals is not None:
             summary_hits += 1
         else:
             found: set[str] = set()
-            complete = True
-            for p, _ in dir_files:
-                pairs, ok = _scan_run_file_symbols_checked(p)
-                complete = complete and ok
+            signatures = []
+            for p, sig in dir_files:
+                pairs, digest = _scan_run_file_symbols_checked(p)
+                if digest is not None:
+                    signatures.append((p.name, sig[3], digest))
                 found.update(canonical for _, canonical in pairs)
             canonicals = frozenset(found)
-            if summary is not None and complete and persisted_files:
+            persisted_files = tuple(signatures) if len(signatures) == len(dir_files) else None
+            if summary and persisted_files:
                 summary.put(name, persisted_files, canonicals)
+        if summary and persisted_files:
+            with _INSTRUMENT_AUTHORITY_LOCK:
+                if len(_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
+                    _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.clear()
+                _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[(summary.root, name)] = (hints, persisted_files)
         for canonical in canonicals:
             found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
     return summary_hits
