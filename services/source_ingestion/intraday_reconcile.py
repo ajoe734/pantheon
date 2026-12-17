@@ -33,6 +33,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from .daily_bars_store import _DATE_KEYS as _DAILY_BARS_DATE_KEYS, validate_trade_date
 from .intraday_store import (
     STATUS_ACCEPTED,
     STATUS_QUARANTINED,
@@ -270,7 +271,6 @@ def _collect_market_claims(*, symbols: Iterable[Any] = (), markets: Iterable[Any
 
 
 _RUN_FILE_SYMBOL_KEYS = ("symbol", "symbol_canonical")
-_RUN_FILE_DATE_KEYS = ("trade_date", "as_of_date", "date", "event_time")
 _RUN_FILE_FALLBACK_DATE_KEYS = ("session_date",)
 _RUN_FILE_MARKET_KEYS = ("market", "venue", "exchange")
 
@@ -306,46 +306,24 @@ def _mapping_for_other_symbol(mapping: Mapping[str, Any], target_bare: str) -> b
     return False
 
 
-def _extract_iso_day(value: Any) -> str | None:
-    if isinstance(value, datetime):
-        return value.date().isoformat()
-    if isinstance(value, date):
-        return value.isoformat()
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if len(text) == 10:
-        try:
-            date.fromisoformat(text)
-        except ValueError:
-            return None
-        return text
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    iso = dt.date().isoformat()
-    return iso if text[:10] == iso else None
-
-
 def _resolve_envelope_day(sources: Sequence[Mapping[str, Any]]) -> tuple[bool, str | None, int | None]:
-    """Resolve the effective trade date across ``sources`` in ``DailyBarsStore`` field precedence.
+    """Resolve the effective trade date across ``sources`` using ``DailyBarsStore`` normalization and precedence.
 
-    Checks the official ``DailyBarsStore`` date keys (``trade_date``, ``as_of_date``, ``date``,
-    ``event_time``) across all ``sources`` first. Only when none of those keys are present
-    anywhere in ``sources`` does it fall back to ``session_date`` to preserve cross-day protection.
+    Shares ``daily_bars_store._DATE_KEYS`` (``trade_date``, ``as_of_date``, ``date``, ``event_time``)
+    and ``daily_bars_store.validate_trade_date`` across all ``sources`` first, matching
+    ``DailyBarsStore.extract_rows`` exact key/fallback behavior. Only when none of those keys are
+    present anywhere in ``sources`` does it fall back to ``session_date`` to preserve cross-day
+    protection.
     """
-    for key_group in (_RUN_FILE_DATE_KEYS, _RUN_FILE_FALLBACK_DATE_KEYS):
+    for key_group in (_DAILY_BARS_DATE_KEYS, _RUN_FILE_FALLBACK_DATE_KEYS):
         saw_date_key = False
         for idx, src in enumerate(sources):
             for key in key_group:
                 val = src.get(key)
-                if not _has_present_value(val):
+                if val in (None, ""):
                     continue
                 saw_date_key = True
-                iso_day = _extract_iso_day(val)
+                iso_day = validate_trade_date(val)
                 if iso_day is not None:
                     return True, iso_day, idx
                 break
@@ -545,13 +523,9 @@ def _skipped_identity(rec: Any, body: Any = None) -> tuple[str, str] | None:
         for key in ("date", "trade_date", "as_of_date", "event_time"):
             val = src.get(key)
             if isinstance(val, str):
-                text = val.strip()[:10]
-                if len(text) == 10:
-                    try:
-                        date.fromisoformat(text)
-                    except ValueError:
-                        continue
-                    return _bare(sym), text
+                iso_day = validate_trade_date(val)
+                if iso_day is not None:
+                    return _bare(sym), iso_day
     return None
 
 
@@ -1351,6 +1325,9 @@ def _pending(store: IntradayStore, res: ReconciliationResult, write: bool, reaso
 
 
 # ---------------------------------------------------------------- reconcile
+MAX_OFFICIAL_ROW_REFS = 8
+
+
 @dataclass(frozen=True)
 class _OfficialResolution:
     row: OfficialRow | None
@@ -1413,7 +1390,11 @@ def _resolve_official_row(sym: str, off_rows: Sequence[OfficialRow]) -> _Officia
         chosen = replace(chosen, market=resolved_market, available_at=effective_available_at)
     refs: dict[str, Any] = {"official": dict(chosen.ref)}
     if len(off_rows) > 1:
-        refs["official_rows"] = [dict(o.ref) for o in off_rows]
+        all_refs = [dict(o.ref) for o in off_rows]
+        refs["official_rows"] = all_refs[:MAX_OFFICIAL_ROW_REFS]
+        if len(all_refs) > MAX_OFFICIAL_ROW_REFS:
+            refs["official_rows_total"] = len(all_refs)
+            refs["official_rows_sha256"] = _sha256(_canonical(all_refs))
     return _OfficialResolution(row=chosen, source_refs=refs)
 
 
@@ -1505,6 +1486,8 @@ def reconcile_symbol_day(
             and prior_reconciled is not None and prior_reconciled >= row.available_at
             and prior_refs.get("official") == json.loads(_canonical(res.source_refs["official"]))
             and prior_refs.get("official_rows") == json.loads(_canonical(res.source_refs.get("official_rows")))
+            and prior_refs.get("official_rows_total") == res.source_refs.get("official_rows_total")
+            and prior_refs.get("official_rows_sha256") == res.source_refs.get("official_rows_sha256")
             and prior_refs.get("volume_basis") == json.loads(_canonical(_basis_ref(basis)))
             and prior.get("config_hash") == cfg.config_hash):
         res.outcome, res.unchanged = OUTCOME_PASS, True
