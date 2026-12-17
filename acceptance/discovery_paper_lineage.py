@@ -34,7 +34,7 @@ from services.control_plane.bff.persona_provisioning_coordinator import (
     TERMINAL_RUNTIME_BINDING_STATUSES, deterministic_provisioning_ids)
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
 from services.control_plane.persona.persona_strategy_pool import PoolMember
-from services.control_plane.persona.pool_policy import trial_publication
+from services.control_plane.persona.pool_policy import load_policy, trial_publication
 from services.deployment.runtime_manager_dispatch_adapter import (
     validate_authoritative_readback, verify_forward_replace_parent)
 from services.governance.approval_authority import ApprovalEvidence, ApprovalInvalid
@@ -387,14 +387,16 @@ class Member:
         member = live[0]
         # The owner contract admits only trial, active and (excluded above) removed members.
         PoolMember.model_validate(member)
+        joined_at = identifier(member["joined_at"])
+        require(instant(joined_at) <= instant(pool["created_at"]), "joined_after_pool_created")
         match(member, checksum=self.checksum, baseline_ref=identifier(self.entry["approval_decision_id"]))
         if member.get("demand_ref") is not None:
             match(member, demand_ref=self.meta.get("demand_ref"))
         pin = next(p for p in published["members"] if p["artifact_ref"] == self.ref)
-        match(pin, version=self.entry["version"], virtual_only=False)
-        require(pin["risk_weight"] > 0, "no_paper_risk_weight")
-        # Active members publish their own weight; a trial may be capped below it, never raised.
-        require(trial_publication(member, pin["risk_weight"])[0] == pin["risk_weight"], "publication_weight")
+        weight, virtual = trial_publication(member, float(load_policy().trial_risk_cap))
+        match(pin, version=self.entry["version"], virtual_only=virtual, joined_at=joined_at)
+        require(number(pin["risk_weight"]) == float(weight), "publication_weight")
+        require(not virtual and float(weight) > 0, "no_paper_risk_weight")
 
         envelope_entry = paper_view(self.root, "envelope.json")
         match(envelope_entry, registry_id=published["envelope_artifact_id"], owner_tenant=self.tenant,
@@ -427,8 +429,9 @@ class Member:
         pinned = [m for m in envelope["strategy_logic"]["members"] if m["member_id"] == self.ref]
         require(len(pinned) == 1, "member_not_in_envelope")
         # Envelope validation already ties checksum and version to the embedded artifact.
-        match(pinned[0], checksum=self.checksum, version=self.entry["version"], virtual_only=False,
-              risk_weight=pin["risk_weight"])
+        match(pinned[0], checksum=self.checksum, version=self.entry["version"], virtual_only=virtual,
+              joined_at=joined_at)
+        require(number(pinned[0]["risk_weight"]) == float(weight), "publication_weight")
         return dict(pool_version=pool["pool_version"], stage=member["stage"],
                     envelope_artifact_id=published["envelope_artifact_id"],
                     envelope_version=published["envelope_version"])

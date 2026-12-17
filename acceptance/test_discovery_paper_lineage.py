@@ -71,7 +71,7 @@ def approval(entry, **scope):
 
 
 def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
-          family="family", stage="active", member_weight=1.0, weight=1.0):
+          family="family", stage="active", member_weight=1.0, weight=1.0, virtual_only=False):
     """The six readbacks of one strategy, admitted, published and bound to the persona paper pool."""
     admitted = dict(demand_ref=demand, template_id=template_id, family_id=family)
     entry = registry(artifact, backtest, persona_id=PERSONA, **admitted)
@@ -117,7 +117,8 @@ def chain(artifact, origin, *, template_id, demand="demand", backtest="bt-1",
     proof["replication_results"] += [dict(criterion_id=c.criterion_id, passed=True) for c in gate.get_all_criteria()
                                      if c.criterion_id != "real_backtest_validation"]
     proof["metadata"] = dict(backtest_summary=deepcopy(details))
-    return publication_of(entry, artifact, origin, stage=stage, member_weight=member_weight, weight=weight)
+    return publication_of(entry, artifact, origin, stage=stage, member_weight=member_weight, weight=weight,
+                          virtual_only=virtual_only)
 
 
 def load_proof(binding, tenant, envelope, plan):
@@ -137,7 +138,7 @@ def envelope_approved(ids, entry):
                             proposal_id=f"persona-pool-publish-pool-{ids.token}-v1")
 
 
-def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0, weight=1.0):
+def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0, weight=1.0, virtual_only=False):
     """The pool, envelope and running binding of an admitted member entry, in its tenant and persona."""
     ref, tenant, persona = entry["registry_id"], entry["owner_tenant"], entry["metadata"]["persona_id"]
     ids = deterministic_provisioning_ids(ProvisioningRecord(
@@ -151,7 +152,7 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
     pool.update(tenant_id=tenant, persona_id=persona)
     pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
     published["pool_digest"] = canonical_digest(pool)
-    published["members"][0].update(version=entry["version"], risk_weight=weight)
+    published["members"][0].update(version=entry["version"], risk_weight=weight, virtual_only=virtual_only)
     # The publisher's own plan and approval for this pool version, not the bootstrap ones.
     plan_id, approval_id = (f"{kind}-persona-pool-{ids.token}-v1" for kind in ("plan", "apv"))
     published.update(deployment_plan_id=plan_id, approval_decision_id=approval_id,
@@ -159,7 +160,8 @@ def publication_of(entry, artifact, origin, *, stage="active", member_weight=1.0
     envelope = build_portfolio_envelope(
         artifact_id=envelope_id, strategy_id=ids.strategy_id, version="1.1.0", parent_envelope_id="env-0",
         pool_snapshot=dict(pool_version=1, pool_digest=published["pool_digest"]),
-        members=[dict(member_id=ref, artifact=deepcopy(artifact), risk_weight=weight, virtual_only=False)])
+        members=[dict(member_id=ref, artifact=deepcopy(artifact), risk_weight=weight, virtual_only=virtual_only,
+                      joined_at=member["joined_at"])])
     binding = RuntimeBinding(
         binding_id="binding-1", runtime_id="rt-1", status="active", artifact_id=envelope_id, artifact_version="1.1.0",
         capital_pool_id=ids.capital_pool_id, deployment_mode="paper", effective_at="2026-01-01T00:00:00Z",
@@ -373,10 +375,14 @@ def test_rechecksummed_envelope_member_must_match_the_publication(tmp_path, key,
     assert statuses(run(tmp_path, files))["pool_publication"] == "missing"
 
 
-def test_trial_capped_weight_passes_and_cannot_exceed_the_member_weight(tmp_path):
+def test_trial_capped_weight_passes_and_must_match_policy_cap(tmp_path):
     assert run(tmp_path, template_chain(stage="trial", member_weight=0.5, weight=0.1))["passed"]
-    raised = run(tmp_path, template_chain(stage="trial", member_weight=0.1, weight=0.5))
-    assert raised["segments"]["pool_publication"]["reason"] == "publication_weight"
+    assert run(tmp_path, template_chain(stage="trial", member_weight=0.05, weight=0.05))["passed"]
+    for bad_weight in (0.4, 0.05):
+        rejected = run(tmp_path, template_chain(stage="trial", member_weight=0.5, weight=bad_weight))
+        assert rejected["segments"]["pool_publication"]["reason"] == "publication_weight"
+    virtual = run(tmp_path, template_chain(stage="trial", member_weight=0.0, weight=0, virtual_only=True))
+    assert virtual["segments"]["pool_publication"]["reason"] == "no_paper_risk_weight"
 
 
 def test_retired_binding_is_ignored_but_two_live_bindings_are_not(tmp_path):
@@ -442,7 +448,7 @@ def test_contradictory_admission_record_is_rejected(tmp_path, target, key, value
     assert run(tmp_path, files)["segments"]["oos_admission"]["reason"] == reason
 
 
-def publisher_files(world):
+def publisher_files(world, *, stage="active", risk_weight=1.0, policy=False):
     """The envelope, history and binding written by the production publisher and coordinator."""
     source = template_chain()
     member = source["member.json"]["entry"]
@@ -454,9 +460,9 @@ def publisher_files(world):
     world.entries[ref] = member
     world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{ref}")] = {
         "entry": deepcopy(member), "deployment_stage": "none"}
-    pooled = PoolMember(artifact_ref=ref, checksum=member["checksum"], stage="active", risk_weight=1.0,
+    pooled = PoolMember(artifact_ref=ref, checksum=member["checksum"], stage=stage, risk_weight=risk_weight,
                         baseline_ref=member["approval_decision_id"], joined_at="2026-07-15T00:00:00Z")
-    world.append([pooled], 0)
+    world.append([pooled], 0, policy=policy)
     world.publisher.publish(tenant_id=publish_route.TENANT, persona_id=publish_route.PERSONA, requested_by="test")
     history = world.publisher.history(publish_route.TENANT, publish_route.PERSONA)
     published = history["published"]["1"]
@@ -491,6 +497,18 @@ def publisher_files(world):
     return deepcopy(files), pooled
 
 
+def rehash_envelope(files):
+    """Recompute envelope checksum, approval candidate_digest and loader artifact_checksum."""
+    entry = files["envelope.json"]["entry"]
+    envelope = entry["metadata"]["strategy_artifact"]
+    checksum = strategy_artifact_checksum(envelope)
+    entry["checksum"] = checksum
+    entry["approval_evidence"]["candidate_digest"] = checksum
+    for binding in files["bindings.json"]["data"]:
+        if binding.get("status") == "active":
+            binding["metadata"]["authoritative_loader_attestation"]["artifact_checksum"] = checksum
+
+
 def evaluate_world(tmp_path, files):
     return probe.evaluate(export(tmp_path, files), publish_route.TENANT, publish_route.PERSONA)
 
@@ -499,6 +517,90 @@ def test_real_publisher_output_passes_every_segment(world, tmp_path):
     files, _ = publisher_files(world)
     report = evaluate_world(tmp_path / "snapshot", files)
     assert report["passed"], {k: v.get("reason") for k, v in report["segments"].items() if "reason" in v}
+
+
+def test_real_publisher_trial_uses_policy_cap_and_rejects_rehashed_over_cap(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.5, policy=True)
+    pin = files["history.json"]["data"]["published"]["1"]["members"][0]
+    pinned = files["envelope.json"]["entry"]["metadata"]["strategy_artifact"]["strategy_logic"]["members"][0]
+    assert pin["risk_weight"] == pinned["risk_weight"] == 0.1
+    assert pin["virtual_only"] is pinned["virtual_only"] is False
+    report = evaluate_world(tmp_path / "valid-trial", files)
+    assert report["passed"], {k: v.get("reason") for k, v in report["segments"].items() if "reason" in v}
+
+    both_over = deepcopy(files)
+    both_over["history.json"]["data"]["published"]["1"]["members"][0]["risk_weight"] = 0.4
+    both_over["envelope.json"]["entry"]["metadata"]["strategy_artifact"]["strategy_logic"]["members"][0][
+        "risk_weight"] = 0.4
+    rehash_envelope(both_over)
+    rejected_both = evaluate_world(tmp_path / "both-over-cap", both_over)
+    assert not rejected_both["passed"]
+    assert rejected_both["segments"]["pool_publication"]["reason"] == "publication_weight"
+    assert statuses(rejected_both)["paper_runtime"] == "passed"
+
+    env_only_over = deepcopy(files)
+    env_only_over["envelope.json"]["entry"]["metadata"]["strategy_artifact"]["strategy_logic"]["members"][0][
+        "risk_weight"] = 0.4
+    rehash_envelope(env_only_over)
+    rejected_env = evaluate_world(tmp_path / "env-over-cap", env_only_over)
+    assert not rejected_env["passed"]
+    assert rejected_env["segments"]["pool_publication"]["reason"] == "publication_weight"
+    assert statuses(rejected_env)["paper_runtime"] == "passed"
+
+
+def test_real_publisher_zero_weight_trial_is_rejected_even_if_virtual_flag_forged(world, tmp_path):
+    files, _ = publisher_files(world, stage="trial", risk_weight=0.0, policy=True)
+    report = evaluate_world(tmp_path / "zero-trial", files)
+    assert not report["passed"]
+    assert report["segments"]["pool_publication"]["reason"] == "no_paper_risk_weight"
+
+    forged = deepcopy(files)
+    forged["history.json"]["data"]["published"]["1"]["members"][0]["virtual_only"] = False
+    forged["envelope.json"]["entry"]["metadata"]["strategy_artifact"]["strategy_logic"]["members"][0][
+        "virtual_only"] = False
+    rehash_envelope(forged)
+    rejected = evaluate_world(tmp_path / "forged-virtual", forged)
+    assert not rejected["passed"]
+    assert rejected["segments"]["pool_publication"]["reason"] == "mismatch_virtual_only"
+    assert statuses(rejected)["paper_runtime"] == "passed"
+
+
+@pytest.mark.parametrize("bad_joined_at", ["2999-01-01T00:00:00Z", "2026-01-01T00:00:00Z", None])
+def test_real_publisher_rejects_rehashed_envelope_member_joined_at_drift(world, tmp_path, bad_joined_at):
+    files, _ = publisher_files(world)
+    pinned = files["envelope.json"]["entry"]["metadata"]["strategy_artifact"]["strategy_logic"]["members"][0]
+    if bad_joined_at is None:
+        pinned.pop("joined_at")
+    else:
+        pinned["joined_at"] = bad_joined_at
+    rehash_envelope(files)
+    report = evaluate_world(tmp_path / "drift-joined", files)
+    assert not report["passed"]
+    assert report["segments"]["pool_publication"]["reason"] == "mismatch_joined_at"
+    assert statuses(report)["paper_runtime"] == "passed"
+
+
+@pytest.mark.parametrize("bad_joined_at,reason", [
+    ("2999-01-01T00:00:00Z", "invalid_time"),
+    ("2026-01-01T00:00:00", "invalid_time"),
+    ("soon", "unreadable:ValueError"),
+    ("2026-01-10T00:00:00Z", "joined_after_pool_created"),
+])
+def test_consistent_invalid_joined_at_across_pool_history_and_envelope_is_rejected(tmp_path, bad_joined_at, reason):
+    files = template_chain()
+    pool = files["pool.json"]
+    history = files["history.json"]["data"]["published"]["1"]
+    pool["members"][0]["joined_at"] = history["members"][0]["joined_at"] = bad_joined_at
+    pool["digest"] = canonical_digest({k: v for k, v in pool.items() if k != "digest"})
+    history["pool_digest"] = canonical_digest(pool)
+    entry = files["envelope.json"]["entry"]
+    envelope = entry["metadata"]["strategy_artifact"]
+    envelope["parameters"]["pool_digest"] = entry["metadata"]["pool_digest"] = history["pool_digest"]
+    envelope["strategy_logic"]["members"][0]["joined_at"] = bad_joined_at
+    rehash_envelope(files)
+    report = run(tmp_path, files)
+    assert not report["passed"]
+    assert report["segments"]["pool_publication"]["reason"] == reason
 
 
 def test_superseded_publication_cannot_be_reported_as_running(world, tmp_path):
