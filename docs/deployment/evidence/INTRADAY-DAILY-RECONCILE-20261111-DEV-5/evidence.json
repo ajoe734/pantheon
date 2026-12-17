@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "cf8cbd8f7940661505e015f0917fd04ae6f41337",
-  "tested_source_commit": "6fc3391943bc217ed1abe1a281ea9dcd6d489a76",
+  "tested_source_commit": "cbef25ffe62d87c4af40b74bd07c5ea52fc673eb",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -174,15 +174,22 @@
         "reopen_d23cfc3756": "_extract_iso_day rejected space-separated UTC timestamps and ISO week dates while DailyBarsStore.validate_trade_date accepted them: daily_bars quarantined/pending/isolated 11-09 while run_files dropped markets, passed conflict orders/2099/prior-day TWSE across build_report, initial reconcile, and readmit (271 bars); uncapped source_refs.official_rows grew persisted records from 1628 B (1 row) to 1918 B (2 rows) and 15338 B (100 rows).",
         "candidate_6fc3391943": "_resolve_envelope_day and _skipped_identity share daily_bars_store._DATE_KEYS and validate_trade_date (parity on UTC-space and ISO week dates across daily_bars, run_files, build_report, initial reconcile, readmit, and reruns); MAX_OFFICIAL_ROW_REFS=8 + official_rows_total + official_rows_sha256 caps persisted records at 1628/1918/2734/2848/2850 B for 1/2/8/9/100 rows while detecting tail mutations, additions, and late available_time."
       },
+      "run_files_day_norm_and_conflict_cap_repro": {
+        "scenario": "P1: DAY=2026-11-10 run_files _line(json.dumps(b), normalized_row=dict(b, symbol_canonical=sym, trade_date=DAY)) with b=_quote('2330', day=d, market='TW', available_time=AVAIL) across d in ('2026-W46-2', '2026-W46-2T06:30:00Z', '2026-11-10 06:30:00 UTC', ' 2026-11-10 ') for both TWSE/TPEX orders, same-market TWSE 2099-01-01T06:30:00Z / 10:00:00Z availability gates, invalid body.date fail-closed shapes, and 2026-W46-2 component date. P2: n-1 _line(_quote('2330.TWSE')) + tail _line(_quote('2330.TPEX')) (plus reversed head, tail OHLCV-only, and combined OHLCV+market) for n in (2, 8, 9, 100, 1000).",
+        "reopen_29c735a122": "P1: OfficialDaily._read_snapshot sliced str(raw_day)[:10] before date normalization, splitting 2026-11-10 and 2026-W46-2 so run_files scoped missed the second market, build_report(days=10) double-counted 2 passes, initial/readmit passed 271 bars, and 2099 TWSE passed instead of pending_official while daily_bars rejected/pending. P2: _resolve_official_row conflict branch persisted unbounded official.rows and source_refs.official, growing quarantine JSON to 1,087 / 18,035 / 174,636 B for n=2/100/1000.",
+        "candidate_cbef25ffe6": "P1: OfficialDaily._read_snapshot and _component_from_body normalize dates via validate_trade_date before report.observe, dates_present, selection, and indexing while failing closed on invalid non-empty dates (parse_failed) and blank/null dates (missing_required_field); daily_bars, run_files (scoped/full), build_report, initial reconcile, readmit, and prior pass/readmitted reruns all match (official_row_conflict or pending_official with 0 bars). P2: _select_conflict_indices + _resolve_official_row cap conflict official.rows and source_refs.official at MAX_OFFICIAL_ROW_REFS=8 while retaining all conflicting market/OHLCV witnesses (including tail rows) plus rows_total/rows_sha256 and official_rows_total/official_rows_sha256, bounding quarantine JSON to 1,087 / 2,119 / 2,329 / 2,335 / 2,338 B for n=2/8/9/100/1000."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
-        "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with both official refs and zero writes.",
+        "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
         "Refetch readmission (readmit_after_refetch) rejects fresh bars with official_row_conflict / conflicting_official_markets and keeps readable_bars == 0.",
         "metadata.symbol cross-market conflicts (two-row both orders and single-line body.symbol vs metadata.symbol) reject across build_report, initial reconcile, and readmit_after_refetch with preserved source_refs and 0 readable bars.",
+        "run_files main-row and component dates normalize via validate_trade_date before report.observe, selection, and indexing (matching DailyBarsStore across ISO week dates and UTC-space timestamps) while failing closed on invalid non-empty dates (parse_failed) and blank/null dates (missing_required_field).",
         "Foreign-symbol suffixes, formal DailyBarsStore date keys (trade_date/as_of_date/date/event_time) prioritized across (normalized_row, meta) ahead of session_date-only cross-day fallback, self-identified normalized_row under outer event_time, and composed (normalized_row, outer metadata) envelopes enforce DailyBarsStore precedence, target bare-symbol/date identity, and meta/norm available_time across build_report, initial reconcile, readmit, and prior pass/readmitted reruns.",
         "Adopted market-evidence available_time (normalized_row/metadata) gates OfficialDaily._read_snapshot across initial reconcile, readmit_after_refetch, build_report, and prior reconciled/readmitted reruns (including malformed evidence failing closed and foreign/other-day records not contaminating valid body timestamps).",
         "daily_bars reader (full snapshot, post-close session_date+symbols scope, and build_report) discovers actually-stored mixed-case spellings via row-group-pruned symbol-column inspection without list_symbols(), honors stored available_time (falling back to 06:30Z on v1/null rows) across initial reconcile, prior pass/readmitted reuse, build_report, and readmit_after_refetch, and rejects mixed-case cross-market conflicts with reader='daily_bars' refs.",
         "Proven exchange/venue normalization aligned with taiwan_official._canonical_venue accepts TSE->TWSE and TWO/OTC/GTSM/GRETAI->TPEX across rows and components, serializes canonical TWSE/TPEX component markets in source_refs.volume_basis.components with preserved original ref (validated by acceptance.intraday_hosted.day_rows across initial, readmit, and reuse), rejects UNKNOWN/TAIWAN/coarse TW, and quarantines cross-market alias conflicts.",
+        "Conflict official.rows and source_refs.official cap at MAX_OFFICIAL_ROW_REFS=8 via _select_conflict_indices while retaining witnesses for every conflicting market/OHLCV (including tail rows) plus rows_total/rows_sha256 and official_rows_total/official_rows_sha256 when >8 rows.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -193,7 +200,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 203,
+      "passed": 226,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -206,8 +213,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 203 + reconcile 88 + remaining 6 files 89)",
-      "passed": 380,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short (run across focused 226 + reconcile 88 + remaining 6 files 89)",
+      "passed": 403,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
@@ -230,9 +237,9 @@
   "runtime_budget": {
     "existing_writer": "Zero new recurring jobs, emitters, or persistent writers; reuses the existing K3 reconciliation writer in docs/operations/storage-manifest.json (task INTRADAY-EXISTING-OWNER-WRITER-20261204): normalized/tw_price_1m_reconciled/<session_date>/<SYMBOL>.json and normalized/tw_price_1m_quarantine/<session_date>/<SYMBOL>.json.",
     "cadence": "At most once per governed TW trading session after 15:50 Asia/Taipei via intraday_backfill.run_post_close_session -> reconcile_day, plus operator/recovery readmit_after_refetch; 0 B written on unchanged reruns and read-only build_report(write=False).",
-    "size_and_count_at_hosted_scale": "<=200 symbols/session (DEFAULT_UNIVERSE_SIZE=200, INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION=200). Measured persisted tw_price_1m_reconciliation.v1 JSON (2330, 2026-11-10, source_id='s'): 1 row = 1,628 B (+0 B vs fdbf31585b base 1,628 B); 2 rows = 1,918 B (+290 B); 8 rows = 2,734 B (+1,106 B); 9 rows = 2,848 B (+1,220 B); 100 rows = 2,850 B (+1,222 B vs uncapped 15,338 B). Conflict quarantine JSON = 1,087 B (official.markets <= 27 B).",
-    "growth_per_day": "0 B/day delta for single-row symbols; at 200 symbols/session: +58,000 B/day (~56.6 KiB/day, ~27.1 MiB over 490 sessions) for 2-row alias symbols, hard ceiling +244,400 B/day (~238.7 KiB/day, ~114.2 MiB over 490 sessions) at >=9 duplicate rows/symbol on top of the existing ~557 KiB/day (~266.5 MiB over 490 sessions) reconciled JSON baseline in storage-manifest.json.",
-    "cap": "MAX_OFFICIAL_ROW_REFS = 8 with official_rows_total and 64-hex official_rows_sha256 caps incremental source_refs overhead to <= ~1,222 B/record regardless of duplicate count; <=200 symbols/session; atomic in-place overwrite per (symbol, session_date); existing DISK_FLOOR_BYTES = 20 GiB.",
+    "size_and_count_at_hosted_scale": "<=200 symbols/session (DEFAULT_UNIVERSE_SIZE=200, INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION=200). Measured persisted tw_price_1m_reconciliation.v1 JSON (2330, 2026-11-10, source_id='s'): 1 row = 1,628 B (+0 B vs fdbf31585b base 1,628 B); 2 rows = 1,918 B (+290 B); 8 rows = 2,734 B (+1,106 B); 9 rows = 2,848 B (+1,220 B); 100 rows = 2,850 B (+1,222 B vs uncapped 15,338 B). Measured conflict quarantine JSON (n-1 TWSE + tail TPEX): n=2 = 1,087 B; n=8 = 2,119 B; n=9 = 2,329 B; n=100 = 2,335 B (vs 18,035 B uncapped); n=1000 = 2,338 B (vs 174,636 B uncapped).",
+    "growth_per_day": "0 B/day delta for single-row symbols; at 200 symbols/session: +58,000 B/day (~56.6 KiB/day, ~27.1 MiB over 490 sessions) for 2-row alias symbols, hard ceiling +244,400 B/day (~238.7 KiB/day, ~114.2 MiB over 490 sessions) at >=9 duplicate rows/symbol on top of the existing ~557 KiB/day (~266.5 MiB over 490 sessions) reconciled JSON baseline in storage-manifest.json; conflict quarantine JSON capped at <=2,338 B/record (~456.6 KiB/day at 200 conflicted symbols/session vs ~33.3 MiB/day uncapped at n=1000).",
+    "cap": "MAX_OFFICIAL_ROW_REFS = 8 with official_rows_total and 64-hex official_rows_sha256 (plus rows_total and 64-hex rows_sha256 on conflicts) caps incremental source_refs overhead to <= ~1,222 B/reconciled record and <= 2,338 B/quarantine record regardless of duplicate count; <=200 symbols/session; atomic in-place overwrite per (symbol, session_date); existing DISK_FLOOR_BYTES = 20 GiB.",
     "cleanup": "Atomic in-place overwrite per symbol-day; unlinked on _pending/_quarantine; 90-day resolved quarantine expiry via IntradayStore.prune() (QUARANTINE_RESOLVED_EXPIRY_DAYS = 90). Per storage-manifest.json, IntradayStore.prune() does not yet prune normalized/tw_price_1m_reconciled/ (existing RC3 retention follow-up, unchanged by this task). Synthetic stores and provisioned Python environments used $TMPDIR temporary directories removed on exit."
   },
   "residual_findings": [
