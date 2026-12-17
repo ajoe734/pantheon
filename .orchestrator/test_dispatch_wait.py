@@ -156,3 +156,44 @@ def test_resume_rechecks_facts_inside_transaction(held, case, monkeypatch):
     with pytest.raises(SystemExit):
         api.resume_dispatch_dependency(held, "C")
     assert held == before
+
+
+def settled_intent(task, generation=None):
+    return dict(
+        schema_version=api.REVIEW_REQUEUE_INTENT_SCHEMA_VERSION, intent_id="review-requeue-" + "a" * 64,
+        status="materialized", task_id=task["id"], task_generation=generation or task["generation"],
+        owner=task["owner"], reviewer=task["reviewer"], reopened_at="2026-12-15T11:50:46Z",
+        reopened_by="Human/Ops", reason="CI failed", queue_event_id="evt", event_key="key",
+        materialized_at="2026-12-15T11:51:16Z",
+    )
+
+
+@pytest.mark.parametrize("offset", [0, -1])
+def test_native_resume_replaces_settled_requeue_intent(held, offset):
+    _, child, _ = held["tasks"]
+    history = settled_intent(child, child["generation"] + offset)
+    child["review_requeue_intent"] = deepcopy(history)
+    assert dp.inspect_dispatch_wait(CONFIG, held, child)["dependency_resume"] == "D"
+    assert api.resume_dispatch_dependency(held, "C") == "D"
+    intent = child["review_requeue_intent"]
+    assert intent["status"] == "pending" and intent["task_generation"] == child["generation"] == 4
+    assert intent["intent_id"] != history["intent_id"]
+    assert (intent["owner"], intent["reviewer"]) == ("Codex", "Claude")
+    assert dp.task_review_requeue_record(child) == intent
+    assert api.append_log.call_args.args[0]["review_requeue_intent"] == intent
+    with pytest.raises(SystemExit):
+        api.resume_dispatch_dependency(held, "C")
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "pending"}, {"task_generation": 9}, {"task_id": "other"}, {"owner": "Claude"},
+    {"queue_event_id": ""}, {"extra": 1},
+])
+def test_native_resume_refuses_unsettled_requeue_intent(held, change):
+    _, child, _ = held["tasks"]
+    child["review_requeue_intent"] = settled_intent(child) | change
+    assert not dp.inspect_dispatch_wait(CONFIG, held, child)["dependency_resume"]
+    before = deepcopy(held)
+    with pytest.raises(SystemExit):
+        api.resume_dispatch_dependency(held, "C")
+    assert held == before

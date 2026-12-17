@@ -500,6 +500,21 @@ def _open_waits(status: Mapping[str, Any], key: str, task_id: str) -> list[Mappi
     ]
 
 
+def _settled_requeue_history(task: Mapping[str, Any]) -> bool:
+    """True only for a completed, exact reopen record from this or an earlier generation.
+
+    Pending, malformed, foreign or future-generation records stay fenced.
+    """
+    raw = task.get("review_requeue_intent")
+    generation = task.get("generation", 1)
+    if not isinstance(raw, Mapping) or raw.get("status") != "materialized":
+        return False
+    recorded = raw.get("task_generation")
+    if type(recorded) is not int or type(generation) is not int or not 1 <= recorded <= generation:
+        return False
+    return task_review_requeue_record({**task, "generation": recorded}) is not None
+
+
 def _ready_dependency(
     status: Mapping[str, Any], task: Mapping[str, Any], blocker: Mapping[str, Any],
 ) -> str | None:
@@ -521,10 +536,12 @@ def _ready_dependency(
         or not blocker.get("message") or blocker["message"] != task.get("next")
         or any(task.get(k) for k in (
             "review_binding", "delivery_binding", "github_review_bridge", "operator_acceptance",
-            "review_decision_intent", "review_requeue_intent", "integration_receipt",
+            "review_decision_intent", "integration_receipt",
             "finalize_intent", "execution_resources", "external_gate", "dev_bridge",
         ))
     ):
+        return None
+    if "review_requeue_intent" in task and not _settled_requeue_history(task):
         return None
     recovery = task.get("worker_recovery")
     if recovery is not None and (

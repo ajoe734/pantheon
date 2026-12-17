@@ -1,0 +1,9 @@
+{
+  "task_id": "DEV-FIX-3C2C4582CBEEEC88",
+  "source_card": "DEV-FIX-9A3336D32F423D60",
+  "rejection_entry": ".orchestrator/dispatch_policy.py::_ready_dependency (any review_requeue_intent fenced native resume); task_machine.transition itself already allows blocked --reopen--> in_progress",
+  "change": "resume_dispatch_dependency now mints a fresh pending intent via shared new_review_requeue_intent (also used by command_reopen) when a settled materialized historical intent exists; pending/malformed/foreign/future-generation intents still refuse",
+  "unchanged": ["roles", "approvals", "lease admission (validate_reassignment_runtime_admission)", "human holds", "external acceptance", "no new writers or schedules"],
+  "tests": "test_dispatch_wait.py (same/earlier generation positive, unsettled negatives, idempotent replay); rewrite/test_dev_plan.py unchanged and passing; 114 selected requeue/reopen/dependency tests pass",
+  "post_integration_followup": "recheck DEV-FIX-9A3336D32F423D60 for one real dispatch, lease and new result"
+}

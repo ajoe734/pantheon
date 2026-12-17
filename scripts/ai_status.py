@@ -6497,6 +6497,34 @@ def command_artifact_contract(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
+def new_review_requeue_intent(
+    task_id: str,
+    generation: int,
+    owner: str,
+    reviewer: str,
+    actor: str,
+    message: str,
+    timestamp: str,
+) -> dict[str, Any]:
+    """Build the one pending dispatch intent shared by reopen and native resume."""
+
+    return {
+        "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+        "task_id": task_id,
+        "task_generation": generation,
+        "owner": owner,
+        "reviewer": reviewer,
+        "reopened_at": timestamp,
+        "reopened_by": actor,
+        "reason": message,
+        # Timestamp/task content can repeat within one second after an earlier
+        # reopen completes. A fresh cryptographic nonce prevents an old durable
+        # queue row from becoming indistinguishable from this new intent.
+        "intent_id": "review-requeue-" + os.urandom(32).hex(),
+        "status": "pending",
+    }
+
+
 def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: reopen <task-id> <message>")
@@ -6538,24 +6566,9 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     landed = integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
     if landed is not None and landed["task_generation"] == generation:
         generation += 1
-    requeue_basis = {
-        "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
-        "task_id": task_id,
-        "task_generation": generation,
-        "owner": owner,
-        "reviewer": reviewer,
-        "reopened_at": timestamp,
-        "reopened_by": actor,
-        "reason": message,
-    }
-    requeue_intent = {
-        **requeue_basis,
-        # Timestamp/task content can repeat within one second after an earlier
-        # reopen completes. A fresh cryptographic nonce prevents an old durable
-        # queue row from becoming indistinguishable from this new intent.
-        "intent_id": "review-requeue-" + os.urandom(32).hex(),
-        "status": "pending",
-    }
+    requeue_intent = new_review_requeue_intent(
+        task_id, generation, owner, reviewer, actor, message, timestamp
+    )
     # The canonical task row and its activity outbox are committed by the same
     # TaskStore transaction in ``main``.  The supervisor materializes this
     # immutable intent into the runtime queue with the intent id as its
@@ -7312,11 +7325,22 @@ def resume_dispatch_dependency(state: dict[str, Any], task_id: str) -> str:
     task.pop("waiting_for")
     message = f"Canonical dependency {dep} satisfied. Resume the original development contract."
     task.update(generation=previous + 1, last_update=timestamp, next=message)
+    # A settled historical reopen intent would be stale at the new generation.
+    # Replace it with a fresh one through the same builder as reopen so the
+    # supervisor materializes exactly one dispatch; no intent means no change.
+    requeue = None
+    if REVIEW_REQUEUE_INTENT_KEY in task:
+        requeue = new_review_requeue_intent(
+            task_id, previous + 1, task["owner"], task["reviewer"],
+            current_actor(), message, timestamp,
+        )
+        task[REVIEW_REQUEUE_INTENT_KEY] = deepcopy(requeue)
     mark_blockers_resolved(state, task_id)
     append_log({
         "ts": timestamp, "type": "dispatch_dependency_resumed", "task_id": task_id,
         "agent": current_actor(), "dependency_id": dep, "message": message,
         "old_generation": previous, "new_generation": previous + 1,
+        **({REVIEW_REQUEUE_INTENT_KEY: deepcopy(requeue)} if requeue else {}),
     })
     return dep
 
