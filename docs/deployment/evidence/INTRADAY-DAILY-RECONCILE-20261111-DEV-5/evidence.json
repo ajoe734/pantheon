@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "166777c6cf37af7dbe0b7ce7203c199042209641",
-  "tested_source_commit": "35a559b6427d383376deb312beaf2cd2f1d73253",
+  "tested_source_commit": "0693f193099945e4c80dee292583459462b082da",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -219,6 +219,11 @@
         "reopen_4edd2a17cc": "P1-1: _mapping_symbol_state only flagged canonical_raw_conflict when symbol_canonical matched target_bare, so the 2330 bucket dropped TPEX with identity_conflict=False and passed both orders (271 bars) while only 6488 saw identity_conflict=True. P1-2: _resolve_run_file_formal_identity and _formal_daily_bars_ohlcv borrowed close/volume from foreign-symbol or other-day outer metadata (passing at 06:30Z instead of base no_official_row/0), and _resolve_same_day_formal_row_details skipped outer available_time when norm carried volume_shares alongside key-first outer volume.",
         "candidate_35a559b642": "P1-1: symmetric _mapping_symbol_state canonical_raw_conflict, _extract_run_file_market_evidence, and emit_formal_row (_raw_conflict_symbol) mark raw-side symbol contradictions with identity_conflict=True while retaining only the raw symbol's explicit venue (never borrowing foreign market/venue/exchange or symbol_canonical suffix) and preserving both refs across full/scoped run_files, build_report, initial reconcile, readmit_after_refetch, and reruns (conflicting_official_markets_and_symbol_identity / conflicting_official_symbol_identity, 0 bars). P1-2: _resolve_run_file_formal_identity checks target symbol and explicit trade-date compatibility before borrowing close, volume, or date from outer metadata/body (returning no_official_row/0 on foreign/other-day supplementation) and tracks meta_contributed_ohlcv/meta_contributed_identity/body_contributed_ohlcv so key-first outer volume and close enforce supplying-source available_time (pending_official on 2099 and 09:00Z/10:00Z, passing at 12:00Z, failing on volume_shares=26000000 without outer volume)."
       },
+      "unified_body_formal_identity_time_repro": {
+        "scenario": "P1-1: DAY=2026-11-10 same-OHLCV _line(_quote('2330.TWSE')) paired with _line(json.dumps(_quote('2330.TPEX')), normalized_row=_quote('6488.TWSE'|'2330.TPEX', day='2026-11-09', market='TW')) (both orders + solo/2026-11-09 no-certify controls). P1-2: n=_quote('2330', market='TW', trade_date=DAY, volume=REGULAR+sum(CATS.values())) (with/without n['date']) in _line(None, normalized_row=n, date|trade_date|as_of_date|session_date='2026-11-09', symbol_canonical|symbol='2330.TWSE'|market='TWSE'|venue='TWSE') + _twse_components('2330') plus same-day/outer-event_time/malformed-date controls. P1-3: n=_quote('2330.TWSE', market='TW', trade_date=DAY) with del n['close'] in _line(json.dumps(_quote('2330.TWSE')), normalized_row=n, close=104, available_time='2099-01-01T06:30:00Z'|11:00Z|naive|malformed) (with/without outer event_time) + volume_lots/outer-volume, AVAIL, close=105, body=None, and foreign/other-day controls.",
+        "reopen_f164534452": "Across build_report, full/scoped run_files, 09:00Z initial reconcile, 09:30Z refetch/10:00Z readmit_after_refetch, and prior pass/readmitted reruns: P1-1 other_day_formal erased same-day body TPEX claim and passed (271 bars); P1-2 meta_ok ignored explicit other-day outer date and borrowed TWSE (271 bars); P1-3 same-value formal fallback skipped meta_contributed_ohlcv available_time and passed at 06:30Z (271 bars).",
+        "candidate_0693f19309": "P1-1: _extract_run_file_market_evidence preserves same-day body_claims on other_day_formal and marks body_identity_conflict when explicit body claims or contradictory body day exist while keeping OfficialRow.market=None, quarantining both orders/norm symbols as conflicting_official_markets_and_symbol_identity (0 bars, both refs preserved). P1-2: meta_day_ok gates outer metadata borrowing across _extract_run_file_market_evidence, _resolve_same_day_canonical_symbol, _resolve_run_file_formal_identity, and _resolve_same_day_formal_row_details so other-day/malformed outer dates fail closed (0 bars) while same-day/outer-event_time controls pass (271 bars). P1-3: OfficialDaily._read_snapshot unifies complete-body and same-value formal fallback checks via _resolve_same_day_formal_row_details, holding 2099/11:00Z/malformed pending_official (0 bars, passing at 12:00Z) across all 6 paths while keeping AVAIL pass, close=105 conflict, and foreign/other-day isolation."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -241,6 +246,7 @@
         "Dateless/unparsed body formal fallback in OfficialDaily._read_snapshot evaluates _resolve_run_file_formal_identity before skipping non-provisional lines lacking body['date'] (body-missing-date+norm, meta-only _line(None,**b), trade_date-only norm, blank/invalid/text body+norm) via shared emit_formal_row while keeping provisional, cross-day, foreign-body, and truly missing-field skips intact.",
         "Outer-date/outer-market/dateless-body formal parity: body is norm retains outer-date formal market claims and meta-supplied available_time, adopted outer market evidence (meta_contributed_market) enforces outer/volume-supplying available_time on no-date and volume_shares rows, and emit_formal_row compares separate dateless formal body OHLCV against normalized_row via _resolve_body_formal_identity.",
         "Symmetric raw-symbol-side canonical contradiction isolation and verified formal fallback provenance: raw-symbol-matching symbol vs foreign symbol_canonical contradictions quarantine on the raw symbol side with explicit raw venue only (never borrowing foreign market) across full/scoped run_files, build_report, initial reconcile, readmit_after_refetch, and reruns; _resolve_run_file_formal_identity rejects foreign/other-explicit-day outer close/volume supplementation and enforces supplying-source available_time across key-first outer volume and close fallbacks.",
+        "Unified body/formal identity and availability verification: other_day_formal preserves same-day body conflict claims and marks contradictory identity without certifying cross-day markets, meta_day_ok enforces explicit outer trade-date parity before borrowing outer market/identity, and OfficialDaily._read_snapshot applies _resolve_same_day_formal_row_details to same-value formal fallbacks alongside complete bodies across build_report, initial reconcile, readmit_after_refetch, and reruns.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -251,7 +257,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 327,
+      "passed": 371,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -264,8 +270,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (327 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 504,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (371 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 548,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
