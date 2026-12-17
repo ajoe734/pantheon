@@ -1,0 +1,23 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "582a677dd31f7605f5d07a36059440d186381770",
+  "candidate_code_sha": "4d67e9805cfabca0d2d3f11e8835d6a5e5d210f6",
+  "changes": {
+    "governed_market_dataset.py": "read_store_version_id(root): marker .research_store_version.json; missing -> working:<hostname>; unreadable/malformed/empty marker -> GovernedMarketDatasetError store_version_marker_invalid. Both dataset constructions (dataset_for, symbol-session resolve) add store_version_id read from the root actually read.",
+    "card_production_wiring.py": "unchanged: resolved/current dicts spread the dataset, so store_version_id is carried beside compiled_dataset_ref; covered by tests",
+    "template_demand_search.py": "identity gets store_version_id; reuse merge is {**sources[key], **identity} so this run's identity wins over an old receipt"
+  },
+  "tests": {
+    "targeted_new": "10 governed_market_dataset, 3 card_production_wiring (6 params), 1 template_demand_search new tests pass",
+    "full_suite": "python -m pytest -q -n 4 --dist=loadfile services/research: 1764 passed, 117 skipped, 10 subtests passed in 1366.89s (exit 0), local venv built per branch-ci.yml research-suite recipe",
+    "earlier_attempt": "first full run hit my local 1500s timeout at ~91% (no failures seen); rerun completed"
+  },
+  "assumptions_and_findings": [
+    "Marker JSON schema assumed {\"store_version_id\": \"<str>\"}; no existing writer in repo, so parent card must confirm the publisher writes this key.",
+    "Reproduction of the loss was by absence: before the change no store_version_id key existed on any dataset or receipt; new tests assert it and would KeyError on the old code.",
+    "card_production_wiring.py needed no edit; no test asserts reuse path across a real second search beyond the new template test.",
+    "Not done (parent card): real materializer/publisher end-to-end, hosted/GCS, branch-ci/PR/CI integration to dev."
+  ],
+  "reviewer": "Codex"
+}
