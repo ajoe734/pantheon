@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "e068252129799489dcc575f655af6c38fd89a32d",
-  "tested_source_commit": "b20ffa7f488e105ba4ea68aa02b9c9587fafa8b8",
+  "tested_source_commit": "7414cea5415ba2d710771f0f6852f7e7c15ffc4b",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -301,6 +301,11 @@
         "reopen_ae37fa023c": "intraday_reconcile.py:459,787,824 checked validate_trade_date(event_time) == target_day even when an explicit trade_date/date/as_of_date already established target_day, dropping body_formal at :2875-2890 and missing _equivalent_alt_not_traded at :599-604 whenever equivalent event_time used Z or +01:00 (passing 271 bars on run_files/report/initial/readmit instead of official_row_conflict or pending_official/contradictory_status).",
         "candidate_b20ffa7f48": "_formal_event_time_for_day accepts aware event_time when _mapping_explicit_formal_day matches target_day (while keeping validate_trade_date(val) == target_day for event_time-only sources), _mapping_for_other_day and _mapping_has_other_parsed_day compare aware instants without literal date prefix equality, and _inner_establishes_formal_day/_resolve_merged_formal_identity resolve unmerged source event_times to prevent self-comparison: all 9 (Z/+01:00/+08:00 x trade_date/date/as_of_date) variants of P1-1 and P1-2 pass across run_files, DailyBarsStore, build_report, initial, and readmit while preserving event_time-only attribution and all isolation guards."
       },
+      "unparseable_outer_date_repro": {
+        "scenario": "DAY=2026-11-10 a=_line(_quote('2330.TWSE',market='TW')) paired in BOTH orders with b=_line(json.dumps(_quote('2330',market='TW')), normalized_row={'symbol':'2330.TPEX','session_date':DAY}, date='N/A') (plus trade_date/as_of_date/session_date='N/A', date='not-a-date', no_sess, body event_time DAY/next-day), and 2330.TW variants with close=107, volume=50000, available_time='2099-11-10T06:30:00Z'|DAY+'T11:00:00Z', and trading_status='not_traded', plus legal same-market TWSE controls and invalid-outer-meta/proven-other-day/foreign/coarse/provisional guards.",
+        "reopen_c90fdce51c": "_body_supplies_explicit_trade_day:976, _norm_supplies_explicit_trade_day:1026, and _resolve_merged_formal_identity:1807 called _mapping_has_other_explicit_day(meta, ...) which treated unparseable outer date='N/A' as another day and discarded self-sufficient inner body + normalized_row evidence: DailyBarsStore wrote 2 rows (conflicting_official_markets/conflicting_official_rows/pending_official, 0 bars), while run_files dropped norm/merged claims and passed build_report, initial, readmit, and reruns (271 bars).",
+        "candidate_7414cea541": "_mapping_has_proven_other_explicit_day isolates unparseable outer date tokens without discarding same-stock, same-day inner body + normalized_row evidence across _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, and _resolve_merged_formal_identity while keeping _mapping_has_other_explicit_day strict wherever outer meta supplies values: both orders and all variants match DailyBarsStore (conflicting_official_markets, conflicting_official_rows, pending_official, or contradictory_status, 0 bars) across full/scoped run_files, zero-write build_report, initial, readmit, and reruns while legal same-market TWSE controls pass (271 bars) and all outer-leak/other-day/foreign/coarse/provisional guards hold."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -342,6 +347,7 @@
         "Dateless body_formal equivalent-instant re-projection (_body_formal_suppressed_by_not_traded, _mapping_session_date_compatible, OfficialDaily._read_snapshot) preserves body OHLCV conflict detection on the winning composed trading day, enforces equivalent-instant normalized_row/outer not_traded status precedence before standalone body fallback (blocking both calendar days), and allows matching session_date=DAY to compose cleanly while isolating contradictory/malformed session_date and non-equivalent instants.",
         "Explicit trade_date/date/as_of_date with equivalent-instant event_time (_formal_event_time_for_day, _equivalent_alt_not_traded, OfficialDaily._read_snapshot) keeps same-day body market claims and OHLCV conflict checks across both orders and enforces equivalent-instant not_traded precedence before prior-day body fallback while preserving real other-day, foreign-stock, and non-equivalent instant isolation.",
         "Timezone-agnostic aware-instant comparison under explicit formal dates (_formal_event_time_for_day, _mapping_for_other_day, _mapping_has_other_parsed_day, unmerged event-time lookup in _inner_establishes_formal_day and _resolve_merged_formal_identity) ensures Z, +01:00, and +08:00 equivalent timestamps match identically across trade_date/date/as_of_date without rewriting event_time-only calendar attribution or suppressing no_norm_evt/naive/date-only isolation guards.",
+        "Unparseable outer date isolation (_mapping_has_proven_other_explicit_day in _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, and _resolve_merged_formal_identity) preserves self-sufficient same-stock, same-day inner body + normalized_row claims, OHLCV overrides, available_time, and not_traded status under outer date='N/A'|'not-a-date' while keeping _mapping_has_other_explicit_day strict whenever outer metadata supplies fields and preserving proven other-day, foreign, coarse, and provisional guards.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -350,11 +356,11 @@
   },
   "verification": {
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
-    "focused": {"command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (7 bounded slices via xargs -d '\\n': 115+115+115+115+115+115+95, plus targeted -k equivalent_event_time 24 passed)", "passed": 785, "skipped": 0, "failed": 0, "exit": 0},
+    "focused": {"command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (7 bounded slices via xargs -d '\\n': 115+115+115+115+115+115+101, plus targeted -k 'test_p1_merged_date_precedence_isolation_and_no_borrow_guards or unparseable_outer_date' 7 passed)", "passed": 791, "skipped": 0, "failed": 0, "exit": 0},
     "acceptance_compat": {"command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short", "passed": 348, "skipped": 0, "failed": 0, "exit": 0},
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (785 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 962,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (791 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 968,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
@@ -376,6 +382,7 @@
   "residual_findings": [
     "Out-of-scope CI finding observed on PR #9025 job 153863745697 (Test sweep shard 0): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day failed with 'assert None is not None'; untouched by this task and flagged for coordinator classification.",
     "Out-of-scope CI finding observed on PR #9025 job 154882865027 (Test sweep shard 1): scripts/test_verify_evolution_owner_recount.py:4967,5001 (test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps) fails because hardcoded future_ts='2026-12-18T03:00:00Z' is no longer in the future; fixed on origin/dev (3565db14a6, PR #9055) and merged into this branch.",
-    "Out-of-scope CI finding observed on PR #9025 job 155143305608 (Branch CI Gate run 50297505071 Smoke acceptance): ECR postgres:16 pull hit toomanyrequests before tests started (unrelated to source_ingestion); flagged for coordinator tracking and re-verification on the new PR head."
+    "Out-of-scope CI finding observed on PR #9025 job 155143305608 (Branch CI Gate run 50297505071 Smoke acceptance): ECR postgres:16 pull hit toomanyrequests before tests started (unrelated to source_ingestion); flagged for coordinator tracking and re-verification on the new PR head.",
+    "Out-of-scope CI finding observed on PR #9025 job 155243288398 (Branch CI Gate run 50326509531 Test sweep shard 1): scripts/test_dev_remote_watchdog.py::TestDevRemoteWatchdog::test_runtime_pause_still_triggers_at_pause_after_launch failed (AssertionError: 75 != 0), unrelated to source_ingestion; flagged for coordinator tracking."
   ]
 }
