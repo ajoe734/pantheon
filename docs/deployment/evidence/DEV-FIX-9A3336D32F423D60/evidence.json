@@ -17,7 +17,9 @@
     "pr_9027_merge_commit": "11e40b0922565f545438180e84e9aa2fcfe2d454",
     "pr_9027_status": "MERGED at 2026-12-16T23:41:00Z; verified ancestor of origin/dev (1280d650dd9d9ce6bf6519dc5f37945621f7543b).",
     "pr_9023_merge_commit": "582a677dd31f7605f5d07a36059440d186381770",
-    "pr_9023_status": "MERGED at 2026-12-17T09:15:16Z; verified ancestor of origin/dev (1280d650dd9d9ce6bf6519dc5f37945621f7543b)."
+    "pr_9023_status": "MERGED at 2026-12-17T09:15:16Z; verified ancestor of origin/dev (1280d650dd9d9ce6bf6519dc5f37945621f7543b).",
+    "latest_synced_origin_dev_sha": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+    "latest_resync_merge_commit": "7e877e5a79db79b8375121d52ff16c607410209c"
   },
   "prior_review_and_return_history": {
     "prior_head_sha": "bd7f12d022c9c76187d9eacfb00ce1981a60c29f",
@@ -215,6 +217,22 @@
       },
       "jobs_in_progress_at_evidence_capture": [
         "Smoke acceptance (154857334084)"
+      ]
+    },
+    "pre_resync_ci_run_50214362384": {
+      "run_id": 50214362384,
+      "head_sha": "22f62315afa5b6f00dd9d9f286ea199ce34cd3e5",
+      "note": "Superseded by latest origin/dev resync (b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c); 9/13 Branch CI Gate jobs completed green with 0 failures before resyncing.",
+      "jobs_completed_success": [
+        "Runtime mirror guard",
+        "Commit trailers",
+        "Classify docs-only change",
+        "Python packaging provision",
+        "Test inventory guard",
+        "Service suites (runtime)",
+        "Service suites (heavy installs)",
+        "Service suites (misc)",
+        "Service suites (postgres)"
       ]
     }
   },
