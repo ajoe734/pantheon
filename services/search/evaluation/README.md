@@ -85,6 +85,19 @@ for signature checks, replay and scoring. Its `keyword_terms` refusals still app
 
 ## Report
 
+Every formal report carries `task_id=RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`
+and `accepted=false`, including refusals and the `report_write_failed` message
+on stdout. Exit 0 still requires independent review. The aggregate
+`--inventory-only` output omits both fields.
+
+**Exposure bias.** Each complete or incomplete comparison includes
+`comparison.label_bias`. Only sources the original request returned can earn
+a label through an owner citation or a verified `helped` mark. A source that
+only appears during replay has unknown relevance and earns no credit, even
+if it would have helped. Recall@10 and nDCG@10 can therefore favor modes
+that reproduce the served ranking. Replaying the same queries across all
+five modes does not remove this bias.
+
 | Field | Meaning |
 | --- | --- |
 | `group_diagnostics` | recall@10, nDCG@10 and p95 per (model, logged mode). Each group covers its own queries, so groups are not comparable with each other. |
@@ -251,6 +264,11 @@ and the keep or switch decision remain with
 Offline tests are wiring checks, not retrieval-quality or hosted evidence.
 
 ### Tests
+
+`services/search/tests/test_retrieval_eval_report_identity.py` checks the
+formal CLI's task ID, acceptance flag and bias disclosure using isolated
+owner citations. It covers complete and incomplete comparisons, missing DSN,
+failed report writes and the separate inventory format.
 
 `services/search/tests/test_retrieval_replay_context.py` checks the domain
 objects, signed JSON, `query_log_id` requirement, the existing `prepare` entry

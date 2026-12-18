@@ -66,12 +66,43 @@ def _weekly_theme(source: SourceRecord) -> bool:
     lines = body.split("\n")
     if type(included) is not int or included != len(posts) or len(lines) != included + 2:
         return False
-    if not lines[0].startswith("Weekly community theme digest | ") or not lines[1].startswith("Summary signals: "):
-        return False
     week = theme.get("iso_week")
     platform = theme.get("platform")
     collector = theme.get("collector_source_id")
-    if not all(isinstance(v, str) and v.strip() for v in (week, platform, collector)):
+    if not all(isinstance(v, str) and v.strip() == v and v for v in (week, platform, collector)):
+        return False
+    start, end, close = _theme_week_bounds(week)
+    iso_year, iso_week, _ = start.isocalendar()
+    if week != f"{iso_year:04d}-W{iso_week:02d}":
+        return False
+    # Match the exact v1 header segments; keep pre-clipping selected count
+    # distinct from selected_post_count (actual included rows).
+    header = lines[0].split(" | ")
+    candidate_count = theme.get("candidate_post_count")
+    unique_authors = theme.get("unique_authors")
+    downweighted = theme.get("author_dominance_downweighted")
+    if (
+        len(header) != 6
+        or header[0] != "Weekly community theme digest"
+        or header[1] != f"platform={platform}"
+        or header[2] != f"week={week} ({start.isoformat()}..{end.isoformat()} Asia/Taipei)"
+        or not header[3].startswith("selected=")
+        or type(candidate_count) is not int
+        or type(unique_authors) is not int
+        or unique_authors < 0
+        or type(downweighted) is not bool
+        or header[4] != f"unique_authors={unique_authors}"
+        or header[5] != f"author_dominance_downweighted={'true' if downweighted else 'false'}"
+        or not lines[1].startswith("Summary signals: ")
+    ):
+        return False
+    pre_selected, slash, candidates = header[3].removeprefix("selected=").partition("/")
+    if (
+        not slash
+        or not (pre_selected.isascii() and pre_selected.isdigit() and pre_selected == str(int(pre_selected)))
+        or candidates != str(candidate_count)
+        or not included <= int(pre_selected) <= min(COMMUNITY_THEME_MAX_POSTS, candidate_count)
+    ):
         return False
     # The collector may receive its tenant stamp during normalization.
     suffix = f"{collector}:{platform}:{week}"
@@ -79,7 +110,6 @@ def _weekly_theme(source: SourceRecord) -> bool:
     # The queue digest binds the entire record, including any inconsistent
     # fields. Check the collector's own body hash and references independently.
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    start, end, close = _theme_week_bounds(week)
     available = datetime.fromisoformat(meta["available_time"])
     for index, (line, post) in enumerate(zip(lines[2:], posts), start=1):
         if not isinstance(post, dict):
@@ -105,6 +135,7 @@ def _weekly_theme(source: SourceRecord) -> bool:
         and meta.get("record_kind") == meta.get("origin") == "community_theme"
         and meta.get("kind") == "theme_digest"
         and theme.get("schema_version") == "community_theme_digest.v1"
+        and theme.get("timezone") == "Asia/Taipei"
         and platform == meta.get("platform")
         and theme.get("week_start") == start.isoformat()
         and theme.get("week_end") == end.isoformat()
