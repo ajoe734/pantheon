@@ -13447,9 +13447,9 @@ def _assert_merged_pair_cross_path(
     rf_dir = _write_run_files(root / f"rf_{tag}", lines)
     rep_min = root / f"rep_min_{tag}"
     _store(rep_min).put_symbol_day("2330", DAY, base_bars)
-    before = _snapshot(rf_dir)
+    before = _snapshot(rf_dir), _snapshot(rep_min)
     rep = report.build_report(rep_min, rf_dir, None, 10, ["2330"])
-    assert _snapshot(rf_dir) == before
+    assert (_snapshot(rf_dir), _snapshot(rep_min)) == before
     expected_report_outcome = "pass" if later_pass_clock is not None else expected_outcome
     assert rep["summary"]["outcome_counts"] == {expected_report_outcome: 1}
     if expected_report_outcome == "official_row_conflict":
@@ -13472,8 +13472,6 @@ def _assert_merged_pair_cross_path(
         assert len(read_reconciled_rows(st, "2330", DAY)) == expected_bars
         if expected_outcome == "pass":
             assert {r["line_sha256"] for r in res.source_refs["official_rows"]} == expected_hashes
-        elif expected_outcome == "official_row_conflict":
-            assert {r["line_sha256"] for r in res.source_refs["official"]} == expected_hashes
         if later_pass_clock is not None:
             late = reconcile_symbol_day(st, off_view, "2330", DAY, CFG, clock=lambda: later_pass_clock)
             assert late.outcome == "pass"
@@ -13505,6 +13503,16 @@ def _assert_merged_pair_cross_path(
         assert rp_rerun.outcome == expected_outcome
         assert rp_rerun.unchanged is False
         assert len(read_reconciled_rows(rp_st, "2330", DAY)) == expected_bars
+        if expected_outcome == "official_row_conflict":
+            expected_refs = {
+                (f"{DAY}/a.jsonl", i, hashlib.sha256(line.encode()).hexdigest())
+                for i, line in enumerate(lines, 1)
+            }
+            for result in (res, rm, rerun, rp_rerun):
+                assert {
+                    (ref["path"], ref["line"], ref["line_sha256"])
+                    for ref in result.source_refs["official"]
+                } == expected_refs
 
 
 def test_p1_merged_date_precedence_unparseable_lower_norm_date_repro(
@@ -15551,3 +15559,39 @@ def test_inner_overrides_under_stale_outer_day(
         expected_avail=norm.get("available_time"),
         later_pass_clock=boundary if override == "boundary" else None,
     )
+
+
+@pytest.mark.parametrize("outer_key", ["date", "trade_date", "as_of_date", "session_date"])
+def test_stale_outer_day_cannot_supply_inner_fields(tmp_path: Path, outer_key: str) -> None:
+    body = _quote("2330.TW", market="TW")
+    volume = body.pop("volume")
+    norm = {"session_date": DAY, "volume": volume, "symbol": "2330.TWSE"}
+    stale = {
+        outer_key: "2026-11-09", "symbol": "2330.TPEX", "market": "TPEX",
+        "volume": 50000, "close": 107,
+        "available_time": "2099-01-01T06:30:00Z",
+    }
+
+    def read(tag, quote, partial, **extra):
+        line = _line(json.dumps(quote), normalized_row=partial, **stale, **extra)
+        off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / tag, [line]), reader="run_files")
+        return off.rows_for("2330", DAY)
+
+    for symbol, claims in (("2330.TWSE", ("TWSE",)), ("2330.TW", ())):
+        (row,) = read(symbol, body, dict(norm, symbol=symbol), trading_status="not_traded")
+        assert row.market_claims == claims
+        assert (row.close, row.volume) == (104, volume)
+        assert row.available_at == datetime(2026, 11, 10, 6, 30, tzinfo=timezone.utc)
+
+    assert not read("missing_volume", body, {"session_date": DAY, "symbol": "2330.TWSE"})
+    assert not read("missing_close", {k: v for k, v in body.items() if k != "close"}, norm)
+    assert not read(
+        "missing_symbol", {k: v for k, v in body.items() if k != "symbol"},
+        {"session_date": DAY, "volume": volume},
+    )
+    assert not read("foreign", body, dict(norm, symbol="6488.TWSE"))
+    assert not read("other_session", body, dict(norm, session_date="2026-11-09"))
+    assert not read("other_trade", body, dict(norm, trade_date="2026-11-09"))
+    assert not read("invalid", body, dict(norm, session_date="invalid"))
+    assert not read("not_traded", body, dict(norm, trading_status="not_traded"))
+    assert not read("provisional", body, norm, collector_close={"provisional": True})
