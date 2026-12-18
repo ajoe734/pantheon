@@ -20,6 +20,8 @@ from services.evolution.dispatch_outbox import immutable_decision_fingerprint
 from services.evolution.pool_evolution_scheduler import VARIANTS, proposal
 
 WORKER = "evolution-dispatch-worker"
+# Matches evolution_search.run_mutation_decision default max_version_retries used by execute_mutate.
+VERSION_CONFLICT_RETRIES = 3
 
 
 class Pending(ValueError):
@@ -34,6 +36,14 @@ def require(condition, reason):
 def identifier(value):
     require(isinstance(value, str) and value.strip() and value == value.strip(), "missing_identifier")
     return value
+
+
+def semver(value, reason="invalid_child_version"):
+    text = identifier(value)
+    parts = text.split(".")
+    require(len(parts) == 3 and all(p.isascii() and p.isdigit() and (p == "0" or not p.startswith("0")) for p in parts),
+            reason)
+    return tuple(int(p) for p in parts)
 
 
 def number(value):
@@ -319,15 +329,34 @@ class Snapshot:
         children = result["children"]
         # A short batch cannot stand in for a complete 50-variant search.
         require(isinstance(children, list) and len(children) == VARIANTS, "incomplete_mutation_search")
-        built = []
+        built, versions = [], set()
+        previous = semver(self.entry["version"], "invalid_parent_version")
         for i, child in enumerate(children):
+            require(isinstance(child, dict), "malformed_child_entry")
             match(child, index=i)
+            require("built" in child and type(child["built"]) is bool, "mismatch_built")
             if child["built"] is False:
-                identifier(child["error"])
+                error = identifier(child["error"])
+                require(set(child) == {"index", "built", "error"}, "contradictory_unbuilt_child")
+                if error == "family_tried":
+                    require(i == len(children) - 1, "family_tried_not_terminal")
+                elif error == "version_allocation_conflict":
+                    previous = (previous[0], previous[1] + VERSION_CONFLICT_RETRIES, 0)
                 continue
+            require("error" not in child, "contradictory_built_child")
+            if "mutation" in child:
+                require(isinstance(child["mutation"], dict) and child["mutation"].get("kind") == "mutate",
+                        "invalid_mutation_descriptor")
             verdict = child["verdict"]
-            match(child, built=True, registered=verdict["passed"])
-            built.append((verdict, identifier(child["version"])))
+            require(isinstance(verdict, dict) and type(verdict["passed"]) is bool, "missing_verdict")
+            match(child, registered=verdict["passed"])
+            version = identifier(child["version"])
+            parsed = semver(version)
+            require(version != self.entry["version"] and version not in versions, "duplicate_child_version")
+            require(parsed[2] == 0 and parsed[1] >= 1 and parsed[:2] > previous[:2], "invalid_child_version")
+            versions.add(version)
+            previous = parsed
+            built.append((verdict, version))
         require(built, "no_child_built")
         match(result, passed=[v["child_artifact_id"] for v, _ in built if v["passed"]])
         return built
