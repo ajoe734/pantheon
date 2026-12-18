@@ -12,7 +12,7 @@ Persona D (Delta: suspended) is excluded by the persona registry health gate.
 After health gate enforcement:
   - Three persona proposals (A/B/C) are ingested into the proposal store.
   - Synthesis produces one AllocationPolicyArtifact from the three proposals.
-  - A full evidence packet is written to support/evidence/MPOS-P1-PER-002/.
+  - A full evidence packet is written to the test's temporary directory.
 
 Acceptance gates (per MPOS_GAP_ASSESSMENT_AND_DISPATCH_2026-06-09.md §6 MPOS-P1-PER-002):
   - Persona A/B/C each produce a StrategySpecSeed from a real EvidenceBundle.
@@ -20,7 +20,7 @@ Acceptance gates (per MPOS_GAP_ASSESSMENT_AND_DISPATCH_2026-06-09.md §6 MPOS-P1
   - Each PersonaAllocationProposal.evidence_refs points back to its seed + orient ref.
   - Persona D (suspended) is excluded by the registry health gate.
   - Synthesis produces a valid AllocationPolicyArtifact from three proposals.
-  - Evidence packet written to canonical evidence path.
+  - All acceptance gates pass after reading back full_packet.json.
 """
 
 from __future__ import annotations
@@ -55,8 +55,6 @@ from services.source_ingestion.connectors.base import SourceRecord  # noqa: E402
 from services.source_ingestion.strategy_seed_builder import StrategySpecSeedBuilder  # noqa: E402
 
 
-EVIDENCE_DIR = REPO_ROOT / "support" / "evidence" / "MPOS-P1-PER-002"
-FULL_PACKET_PATH = EVIDENCE_DIR / "full_packet.json"
 GENERATED_AT = "2026-06-10T00:00:00Z"
 PACKET_ID = "mpos-p1-per-002-full-e2e-packet"
 CAPITAL_POOL_ID = "pool-paper"
@@ -597,11 +595,11 @@ def test_persona_abc_ooda_evidence_chain(tmp_path: Path) -> None:
         },
     }
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    FULL_PACKET_PATH.write_text(json.dumps(full_packet, indent=2, ensure_ascii=False))
+    packet_path = tmp_path / "full_packet.json"
+    packet_path.write_text(json.dumps(full_packet, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Final gate assertions
-    written = json.loads(FULL_PACKET_PATH.read_text())
+    written = json.loads(packet_path.read_text(encoding="utf-8"))
     gates = written["acceptance_gates"]
     for gate_name, value in gates.items():
         assert value is True, f"Acceptance gate {gate_name!r} must be True, got {value!r}"
