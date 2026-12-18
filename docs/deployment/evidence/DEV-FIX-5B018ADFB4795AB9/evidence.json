@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-5B018ADFB4795AB9",
+  "problem": "RC1 / settled-return-after-scope-revision",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "base": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
+  "includes_pr": 9053,
+  "command_runtime": "d49873671ca41726206f2d10a70e9f3e86a57f44",
+  "comparison": "At the base, dev_plan, ai_status, task_machine, task_state_store, supervisor, dispatch_policy, watch_events and runtime_state match the command runtime. The dev tests include #9053.",
+  "tested_source_blobs": {
+    ".orchestrator/rewrite/dev_plan.py": "2e05d435588a6a7c5f39cec5f9a3b7ec5dec1eb0",
+    ".orchestrator/rewrite/test_dev_plan.py": "b81da91b87c99be0923c4e8ce4e3b6b5dcd539cf"
+  },
+  "adapter": {
+    "version": "d29554df0eef",
+    "board_sha256": "dc867ccbf4772448a2d0ea684b828b45656165c61934139790eb080057056f7d",
+    "plan_sha256": "2e3e34ff0563517be32aadb20232132465b670fa12ec2861bcc1a723c057f84b",
+    "recovery_evidence_sha256": "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6"
+  },
+  "reproduction": {
+    "setup": "Export AI_NAME=Codex and PYTHONDONTWRITEBYTECODE=1. Use scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. Set py to the provisioned Python, d to the installed development-supervisor directory and target to .orchestrator/rewrite/test_dev_plan.py. All state, activity, leases and queues are isolated fixtures.",
+    "runtime_control": "Extract scripts and .orchestrator with git archive at the command runtime SHA in a fresh temporary directory. Run the original test_settled_return_scope_revision and test_settled_return_dispatch_after_resume there. Both passed, exit 0. The original command_reopen replaces the old record during explicit authorized reopen. It does not exercise the shared board resume.",
+    "baseline_command": "Copy only the PR test module into the extracted tree. Run DEV_PLAN_BOARD_DIR=\"$d/d29554df0eef\" timeout 60 \"$py\" -m pytest -q -s --tb=short \"$target::test_external_board_resumes_after_scope_revision\" \"$target::test_external_board_resumes_once\" \"$target::test_external_board_refuses_unsafe_resume\"",
+    "baseline_exit": 1,
+    "controls_passed": 14,
+    "failed": 1,
+    "first_failure": "Generation 1 reservation and reconciliation materialized a return for Codex. The owner blocked after delivery. The first board.commit added the heartbeat test and advanced to generation 2. _editable had validated generation 1 correctly, but _prepare copied its receipt into generation 2. The second board.commit failed at board.py:455, recovery_evidence.bind_return:41 with 'retain active or unverified return'. historical could no longer validate the original generation. The failure preceded the resume transition.",
+    "fix": "After strict same-generation validation, owner blocker chronology, handoff and runtime checks, the native plan removes the consumed offset from the prospective row before validation and digesting. dev_plan_revised records [original receipt, null], generation and scope changes with both row hashes. The transaction preserves the blocker, review history and assignment. A later verified resume uses ordinary generation 2 dispatch. No new nonce, relaxed mismatch rule, activity scan or extra dispatcher."
+  },
+  "validation": [
+    {
+      "command": "DEV_PLAN_BOARD_DIR=\"$d/d29554df0eef\" timeout 165 \"$py\" -m pytest -q -s --tb=short .orchestrator/rewrite/test_dev_plan.py .orchestrator/test_dispatch_wait.py .orchestrator/rewrite/test_task_machine.py -k 'not legacy_board'",
+      "exit": 0,
+      "passed": 308,
+      "subtests": 50,
+      "deselected": 3
+    },
+    {
+      "command": "DEV_PLAN_LEGACY_BOARD_DIR=\"$d/a2841d8cb1ce\" timeout 70 \"$py\" -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py -k legacy_board",
+      "exit": 0,
+      "passed": 3,
+      "deselected": 241
+    },
+    {
+      "command": "timeout 175 \"$py\" -m pytest -q --tb=short .orchestrator/test_supervisor.py::ReviewRequeueBatchTests .orchestrator/test_supervisor.py::DurableQueueContractTests .orchestrator/test_supervisor.py::DurableWorkerRecoveryTests::test_materialized_review_requeue_outbox_retries_on_next_cycle .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_review_reopen_redispatches_owner_once_via_intent .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_review_reopen_identity_is_canonical_intent_not_activity_history scripts/test_ai_status.py::EngineeringResumeWorktreeTests scripts/test_ai_status.py::DependencyContractBatchTests",
+      "exit": 0,
+      "passed": 70,
+      "subtests": 119
+    }
+  ],
+  "isolated_worker": {
+    "test": "test_external_board_resumes_after_scope_revision",
+    "output": [
+      4501,
+      "evt-20261218T054624Z-a70f0849",
+      "scope-revision",
+      2,
+      "Verify the original candidate"
+    ],
+    "lease_owner": "test-4501",
+    "checks": "Matched the original reservation to the materialization and revision audit. The previous completed queue entry survived. The new event carried services/research/tests/test_card_gate_evaluation_ready.py. Repeated stale board edits, stale resume, V2 reload, reservation replay and two process_queue passes produced one new event, a matching lease from 09:00 to 09:05 UTC on the fixed clock and one child.",
+    "limits": "The planner, reservation, reconciliation, board and queue consumer are native. The initial queue completion uses the supervisor finalizer in the fixture. Workspace preparation, tree checks and dispatch status sync are stubbed. A local Python subprocess replaces the provider and reads the isolated task projection."
+  },
+  "negative_controls": "Unaudited generation mismatch, identity mismatch, pending or malformed receipt, missing or inconsistent blocker, receipt at or after blocker time, outstanding handoff, review decision, manual hold, active or borrowed workspace, worker, queue and reservation remain fenced. Stale or absent clearance is rejected. Same-generation resume and explicit reopen remain covered.",
+  "runtime_budget": "Existing dev_plan_revised activity only, once per governed edit. The existing 1 MiB event limit applies including the archived receipt. No new persistent writer, cadence, retention rule or schedule.",
+  "source_reentry": {
+    "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-8",
+    "pr": 9054,
+    "candidate": "ce75a8c24760b8548d4300a6f4797b89c7c3446e",
+    "scope": "services/research/tests/test_card_gate_evaluation_ready.py",
+    "action": "The source owner retains the original candidate, heartbeat scope, Test sweep (shard 1), Research suite, fresh review and external acceptance. Confirm the exact formal scope event, original receipt and open blocker resolution before using the existing authorized reopen for an already revised blocked row. No source task, candidate or live runtime change was made.",
+    "residual": "Existing generation 2 rows retaining generation 1 receipts are not rewritten on merge or runtime promotion. A direct shared-board retry still refuses that mismatch. No migration or external manager edit is included."
+  },
+  "delivery": "Independent review, CI, merge and command-runtime activation require separate evidence. The supervisor capacity read at 2026-12-18T05:42:29Z reported Antigravity2 free=0, state=capacity. Wait for native admission.",
+  "ci_return": {
+    "head": "39fe700fd5d1ed677ba63607b1d6f0e0982b6c7a",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50234445378/job/154932056915",
+    "issue": "Test inventory guard rejected the lease assertion against datetime.now. Owner reopened before editing. Only the test clock and evidence changed.",
+    "recheck": "Use a fixed clock around process_queue and assert acquisition and expiry for a configured 300-second lease. Both adapter batches reran on this test blob. The 70 supervisor and status tests exercise unchanged code.",
+    "commands": [
+      "set -e; timeout 75 \"$py\" -m pytest -q scripts/test_ci_test_inventory.py; timeout 75 \"$py\" scripts/ci_test_inventory.py check; timeout 75 \"$py\" -m pytest -q scripts/test_check_test_wall_clock.py; timeout 120 \"$py\" scripts/check_test_wall_clock.py check"
+    ],
+    "results": "20 inventory tests and 24 wall-clock tests passed. Both repository checks returned ok. Exit 0."
+  }
+}
