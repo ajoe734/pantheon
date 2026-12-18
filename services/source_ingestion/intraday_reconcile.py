@@ -580,6 +580,15 @@ _EXPLICIT_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date")
 _EXPLICIT_FORMAL_DATE_KEYS = ("trade_date", "as_of_date", "date")
 
 
+def _mapping_explicit_formal_day(mapping: Mapping[str, Any]) -> tuple[bool, str | None]:
+    for key in _EXPLICIT_FORMAL_DATE_KEYS:
+        val = mapping.get(key)
+        if val in (None, ""):
+            continue
+        return True, validate_trade_date(val)
+    return False, None
+
+
 def _mapping_explicit_day(mapping: Mapping[str, Any]) -> tuple[bool, str | None]:
     for key in _EXPLICIT_DATE_KEYS:
         val = mapping.get(key)
@@ -678,17 +687,19 @@ def _standalone_other_event_day_norm_on_complete_body(
     body: Mapping[str, Any],
     norm: Mapping[str, Any] | None,
     target_day: str,
+    *,
+    meta: Mapping[str, Any] | None = None,
 ) -> bool:
     """True when ``body`` is already a complete formal row on ``target_day`` and ``norm`` is a
     complete standalone row whose only date is an ``event_time`` on a different calendar day."""
     if norm is None or not body or body is norm or not target_day:
         return False
-    if _mapping_explicit_day(norm)[0]:
+    if _mapping_explicit_formal_day(norm)[0]:
         return False
-    norm_day = _resolve_formal_daily_bars_day((norm,))
+    norm_day = _resolve_formal_daily_bars_day((norm, meta) if meta is not None else (norm,))
     if norm_day is None or norm_day == target_day:
         return False
-    if not _norm_has_standalone_event_day(norm):
+    if _first_valid_symbol((norm,)) is None or _formal_daily_bars_ohlcv_with_sources(norm, None, None) is None:
         return False
     body_formal = _resolve_body_formal_identity(body)
     return body_formal is not None and body_formal.day == target_day
@@ -709,16 +720,18 @@ def _body_supplies_explicit_trade_day(
     """
     if norm is None or not body or body is norm:
         return None
-    norm_has_explicit_date, _ = _mapping_explicit_day(norm)
-    if norm_has_explicit_date:
+    norm_has_formal_explicit, _ = _mapping_explicit_formal_day(norm)
+    if norm_has_formal_explicit:
         return None
-    saw_body_explicit, body_day = _mapping_explicit_day(body)
+    saw_body_explicit, body_day = _mapping_explicit_formal_day(body)
     if (
         not saw_body_explicit
         or body_day is None
         or _resolve_formal_daily_bars_day((body,)) != body_day
         or _mapping_for_other_day(body, body_day)
     ):
+        return None
+    if _mapping_has_other_explicit_day(norm, body_day):
         return None
     if _mapping_has_other_explicit_day(meta, body_day):
         return None
@@ -750,21 +763,18 @@ def _norm_supplies_explicit_trade_day(
     """Return ``norm``'s explicit formal trade date when a dateless ``body`` composes with it."""
     if norm is None or not body or body is norm:
         return None
-    body_has_explicit_date, _ = _mapping_explicit_day(body)
-    if body_has_explicit_date:
+    body_has_formal_explicit, _ = _mapping_explicit_formal_day(body)
+    if body_has_formal_explicit:
         return None
-    norm_day: str | None = None
-    for key in _EXPLICIT_FORMAL_DATE_KEYS:
-        val = norm.get(key)
-        if val in (None, ""):
-            continue
-        norm_day = validate_trade_date(val)
-        break
+    saw_norm_explicit, norm_day = _mapping_explicit_formal_day(norm)
     if (
-        norm_day is None
+        not saw_norm_explicit
+        or norm_day is None
         or _resolve_formal_daily_bars_day((norm,)) != norm_day
         or _mapping_for_other_day(norm, norm_day)
     ):
+        return None
+    if _mapping_has_other_explicit_day(body, norm_day):
         return None
     if _mapping_has_other_explicit_day(meta, norm_day):
         return None
@@ -963,7 +973,7 @@ def _extract_run_file_market_evidence_state(
                 norm_raw_claims.add(venue)
 
     standalone_other_event_norm = used_body_day and _standalone_other_event_day_norm_on_complete_body(
-        body, norm, day
+        body, norm, day, meta=meta
     )
     if standalone_other_event_norm:
         certified = body_claims | set(meta_claims) | norm_raw_claims
@@ -1272,7 +1282,7 @@ def _resolve_envelope_formal_identity(
     meta_contributed_market = False
     standalone_other_event_norm = (
         body_day == env_day
-    ) and _standalone_other_event_day_norm_on_complete_body(body, norm, env_day)
+    ) and _standalone_other_event_day_norm_on_complete_body(body, norm, env_day, meta=meta)
     if norm is not None:
         norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, formal_bare)
         meta_has_sym, meta_all_ok, meta_conflict = _mapping_symbol_state(meta, formal_bare)
@@ -1536,7 +1546,7 @@ def _resolve_merged_formal_identity(
     conflict_claims: set[str] = set()
     meta_contributed_market = False
     standalone_other_event_norm = used_body_day and _standalone_other_event_day_norm_on_complete_body(
-        body, norm, env_day
+        body, norm, env_day, meta=meta
     )
     if not symbol_conflict:
         norm_claims = (
@@ -2321,9 +2331,13 @@ class OfficialDaily:
                     )
                     normal_candidates.append((merged_formal, other_day_exists))
 
+            for cand, _ in normal_candidates:
+                observe_day(cand.day)
+            for cand in other_day_conflicts:
+                observe_day(cand.day)
+
             merged_normal: dict[tuple[str, str, tuple[Decimal, ...]], dict[str, Any]] = {}
             for cand, cand_other_day in normal_candidates:
-                observe_day(cand.day)
                 if not is_selected(cand.symbol, cand.day):
                     continue
                 f_claims, f_conflict_claims, f_avail, f_bad, f_id_conflict = _resolve_same_day_formal_row_details_state(
@@ -2404,6 +2418,8 @@ class OfficialDaily:
                         _record_secondary_conflict(canon_sym, cand.day, tuple(cand.vals))
 
             for (row_day, row_bare, row_vals), entry in merged_normal.items():
+                if not is_selected(row_bare, row_day):
+                    continue
                 claims_t = tuple(sorted(entry["claims"]))
                 conflict_t = tuple(sorted(entry["conflict_claims"] - entry["claims"]))
                 avail_t = None if entry["avail_state"][1] else entry["avail_state"][0]
