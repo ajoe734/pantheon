@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "d54ccbb5443b2615d1b0f3126240d8366f3b2da0",
-  "tested_source_commit": "c9febe9df44bafecfa00378c3919563603ed8317",
+  "tested_source_commit": "13854b1cfffe1148bd7703dfe82f9c2bf859b728",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -299,6 +299,11 @@
         "reopen_712133e2a1": "_resolve_merged_formal_identity:1538-1544 vetoed resolved inner merged trade_day via _mapping_for_other_day(meta, env_day) whenever normalized_row lacked its own parseable formal day, and _body_supplies_explicit_trade_day/_norm_supplies_explicit_trade_day/_inner_establishes_formal_day rejected lower-rank unparseable norm dates: DailyBarsStore wrote 2 rows (conflicting_official_markets / 0 bars) while run_files dropped TPEX to bare code in (1) and dropped the entire row in (2), passing report, initial, readmit, reruns, and same-market 2099/close=130/volume=555 controls with 271 bars.",
         "candidate_c9febe9df4": "_first_explicit_formal_date_rank + updated _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, _inner_establishes_formal_day, and _resolve_merged_formal_identity honor DailyBarsStore merged date precedence without letting outer event_time veto an inner resolved trade date while keeping explicit other-day metadata, higher-rank unparseable norm overrides, bare-body no-borrow, and foreign-symbol guards intact: both P1 cases and orders quarantine conflicting_official_markets (0 bars) across daily_bars, full/scoped run_files, zero-write build_report, initial, readmit, and reruns, and same-market close=130, volume=555, available_time=2099/11:00Z/malformed, and not_traded controls reject or hold pending consistently."
       },
+      "equivalent_event_time_merged_repro": {
+        "scenario": "DAY=2026-11-10 a=_line(_quote('2330.TWSE',market='TW')) paired in BOTH orders with b=_quote('2330',market='TW',event_time='2026-11-09T16:00:00Z') minus symbol and date via _line(json.dumps(b),normalized_row={'symbol':'2330.TPEX','event_time':'2026-11-10T00:00:00+08:00'}) (plus dict-body, symbol_canonical, outer-meta symbol, body-keeps-bare-symbol, reverse-tz-offset, space-UTC, ISO-week, and outer next-day event_time + popped volume); 2330.TW + body.available_time='2099-11-10T06:30:00Z' / 11:00Z / malformed; same-market dual-ref positive controls; OHLCV close=130/volume=555 and not_traded controls; and non-equivalent instant, naive, date-only, explicit other-day, foreign-symbol, and reverse-day isolation guards.",
+        "reopen_2b80be5324": "_mapping_has_other_parsed_day rejected body.event_time='2026-11-09T16:00:00Z' solely on its ISO date prefix after merged.event_time='2026-11-10T00:00:00+08:00' resolved DAY, recording missing_required_field=1 in run_files and passing report, initial, readmit, reruns, and 2099-available_time 2330.TW (271 bars) while effective_metadata->DailyBarsStore->daily_bars wrote 2 rows and quarantined/held pending.",
+        "candidate_13854b1cff": "_parse_aware_event_instant, _equivalent_event_instant, and _formal_event_time_for_day propagate winning_event_time through _FormalRunFileRow, _mapping_for_other_day, _mapping_has_other_parsed_day, _inner_establishes_formal_day, _effective_trading_status_is_not_traded, _extract_run_file_market_evidence_state, _resolve_*_formal_identity, _resolve_*_details_state, and OfficialDaily._read_snapshot: both orders and all 9 cross-market shapes quarantine conflicting_official_markets (0 bars, missing_required_field=0) across daily_bars, full/scoped run_files, zero-write build_report, initial, readmit, and reruns; 2099/11:00Z/malformed body.available_time holds pending_official (0 bars, passing at 12:00Z for 11:00Z); same-market dual-ref controls pass (271 bars, dates_present=={DAY}); and genuinely different instants, naive/date-only timestamps, explicit other-day dates, foreign symbols, and reverse-day merges stay strictly isolated."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -336,6 +341,7 @@
         "Matching fallback session_date=DAY no longer blocks compatible explicit formal trade dates (trade_date/as_of_date/date) from resolving ahead of next-day event_time in either direction (_mapping_explicit_formal_day) while preserving foreign/other-day session_date guards; emit_formal_pair observes all candidate days before selection and rechecks is_selected on flush so bounded read-only report windows never raise KeyError on window eviction.",
         "Unparseable raw formal date keys (e.g. date/trade_date/as_of_date/event_time='N/A') whose formal trade date resolves via effective_metadata + DailyBarsStore merge/fallback retain their rows, market claims, available_time, and trading_status across _mapping_has_other_parsed_day, _resolve_merged_formal_identity, _resolve_same_day_formal_row_details_state, _effective_trading_status_is_not_traded (unified primary_source across all callers), _resolve_envelope_formal_identity, and _extract_run_file_market_evidence_state (even when normalized_row carries bare/coarse symbol '2330'|'2330.TW') while preserving real other-day, foreign-symbol, no-valid-date, session_date, provisional, and not_traded guards.",
         "Merged formal date precedence (_first_explicit_formal_date_rank, _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, _inner_establishes_formal_day, and _resolve_merged_formal_identity) preserves body higher-rank trade_date over lower-rank unparseable norm date and body.event_time + outer metadata volume + partial norm under outer next-day event_time across daily_bars, run_files, build_report, initial reconcile, readmit, and reruns while preserving explicit other-day, higher-rank unparseable norm override, foreign-symbol, and bare-body no-borrow guards.",
+        "Timezone-equivalent event_time instant resolution (_parse_aware_event_instant, _equivalent_event_instant, _formal_event_time_for_day, and winning_event_time across formal resolution, details, trading_status, and dateless fallback) preserves merged OHLCV, market claims, and strict body/outer available_time when an explicit timezone-aware event_time overrides an equivalent UTC instant on another calendar date prefix without ever borrowing across non-equivalent instants, naive/date-only timestamps, explicit other-day dates, or foreign symbols.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -345,8 +351,8 @@
   "verification": {
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (5 bounded batches: 160+160+160+160+121)",
-      "passed": 761,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (5 bounded batches: 160+160+160+160+124)",
+      "passed": 764,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -359,8 +365,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (761 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 938,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (764 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 941,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
