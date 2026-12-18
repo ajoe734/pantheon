@@ -434,7 +434,7 @@ def _effective_trading_status_is_not_traded(
     *,
     explicit_day_from_body: bool | None = None,
     explicit_day_from_norm: bool | None = None,
-    allow_unparseable_formal: bool = False,
+    primary_source: Mapping[str, Any] | None = None,
 ) -> bool:
     """Unified ``trading_status == 'not_traded'`` check across compatible ``(norm, body, meta)`` sources.
 
@@ -464,7 +464,9 @@ def _effective_trading_status_is_not_traded(
         )
 
     sources: list[Mapping[str, Any]] = []
-    if norm_map is not None and (not target_bare or not _mapping_for_other_symbol(norm_map, target_bare)):
+    if norm_map is not None and (
+        norm_map is primary_source or not target_bare or not _mapping_for_other_symbol(norm_map, target_bare)
+    ):
         norm_event_overridden = (
             explicit_day_from_body
             or (
@@ -473,26 +475,26 @@ def _effective_trading_status_is_not_traded(
                 and not _norm_has_standalone_event_day(norm_map)
             )
         )
-        norm_day_ok = (
+        norm_day_ok = (norm_map is primary_source) or (
             not _mapping_has_other_parsed_day(norm_map, target_day, allow_event_time_override=norm_event_overridden)
-            if allow_unparseable_formal
-            else (
-                not _mapping_has_other_explicit_day(norm_map, target_day)
-                if norm_event_overridden
-                else not _mapping_for_other_day(norm_map, target_day)
-            )
         )
         if norm_day_ok:
             sources.append(norm_map)
 
-    if body_map and body_map is not norm_map and (not target_bare or not _mapping_for_other_symbol(body_map, target_bare)):
-        body_day_ok = (
-            not _mapping_has_other_parsed_day(body_map, target_day, allow_event_time_override=bool(explicit_day_from_norm))
-            if allow_unparseable_formal
-            else (
-                not _mapping_has_other_explicit_day(body_map, target_day)
-                if explicit_day_from_norm
-                else not _mapping_for_other_day(body_map, target_day)
+    if body_map and body_map is not norm_map and (
+        body_map is primary_source or not target_bare or not _mapping_for_other_symbol(body_map, target_bare)
+    ):
+        body_event_overridden = (
+            bool(explicit_day_from_norm)
+            or (
+                meta_map is not None
+                and _mapping_has_same_explicit_day(meta_map, target_day)
+                and _resolve_body_formal_identity(body_map) is None
+            )
+        )
+        body_day_ok = (body_map is primary_source) or (
+            not _mapping_has_other_parsed_day(
+                body_map, target_day, allow_event_time_override=body_event_overridden
             )
         )
         if body_day_ok:
@@ -502,13 +504,13 @@ def _effective_trading_status_is_not_traded(
         meta_map
         and meta_map is not body_map
         and meta_map is not norm_map
-        and (not target_bare or not _mapping_for_other_symbol(meta_map, target_bare))
+        and (meta_map is primary_source or not target_bare or not _mapping_for_other_symbol(meta_map, target_bare))
     ):
         meta_only_sym = (
             (body_map is None or _first_valid_symbol((body_map,)) is None)
             and (norm_map is None or _first_valid_symbol((norm_map,)) is None)
         )
-        meta_day_ok = _outer_meta_fields_day_compatible(
+        meta_day_ok = (meta_map is primary_source) or _outer_meta_fields_day_compatible(
             body_map,
             norm_map,
             meta_map,
@@ -635,25 +637,28 @@ def _mapping_has_other_parsed_day(
     allow_event_time_override: bool = False,
 ) -> bool:
     """Return True when ``mapping`` carries a conflicting day (another parsed formal trade date
-    or a non-matching/malformed ``session_date``), while allowing an unparseable formal date key
-    (such as ``date='N/A'``) whose effective trade date was resolved by formal
-    ``effective_metadata`` + ``DailyBarsStore`` merge/fallback rules.
+    or a non-matching/malformed ``session_date`` when no formal date matched), while allowing an
+    unparseable formal date key (such as ``date='N/A'``) whose effective trade date was resolved
+    by formal ``effective_metadata`` + ``DailyBarsStore`` merge/fallback rules.
     """
     if not target_day:
         return False
     raw_session = mapping.get("session_date")
-    if raw_session not in (None, "") and validate_trade_date(raw_session) != target_day:
-        return True
+    bad_session = raw_session not in (None, "") and validate_trade_date(raw_session) != target_day
     saw_explicit, explicit_day = _mapping_explicit_formal_day(mapping)
     if saw_explicit:
-        return explicit_day is not None and explicit_day != target_day
+        if explicit_day is not None:
+            return explicit_day != target_day
+        return bad_session
     raw_evt = mapping.get("event_time")
     if raw_evt not in (None, ""):
         if allow_event_time_override:
-            return False
+            return bad_session
         evt_day = validate_trade_date(raw_evt)
-        return evt_day is not None and evt_day != target_day
-    return False
+        if evt_day is not None:
+            return evt_day != target_day
+        return bad_session
+    return bad_session
 
 
 def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target_day: str) -> bool:
@@ -936,6 +941,9 @@ def _extract_run_file_market_evidence_state(
             and _resolve_formal_daily_bars_day((meta,)) == day
         ):
             body_day_resolved_by_merged = True
+    if body_day_resolved_by_merged and (not body_claims):
+        if (not body_has_sym) or body_all_ok:
+            body_claims.update(_mapping_market_claims(body, target_bare, include_symbol=True))
     body_day_resolved_by_envelope = ((body is norm) and envelope_day_ok) or body_day_resolved_by_merged
     body_identity_conflict = (
         (not body_day_ok and not body_day_resolved_by_envelope)
@@ -1317,17 +1325,18 @@ def _resolve_envelope_formal_identity(
         env_day,
         explicit_day_from_body=(body_day == env_day),
         explicit_day_from_norm=used_norm_day,
+        primary_source=formal_row,
     ):
         return None
     meta_for_ohlcv = meta if (norm is not None and meta_symbol_compatible and meta_fields_day_compatible) else None
+    meta_explicit_same_day = meta_contributed_day and (_mapping_explicit_formal_day(meta) == (True, env_day))
+    body_allow_event_override = used_norm_day or (
+        meta_explicit_same_day and _resolve_body_formal_identity(body) is None
+    )
     body_eligible = (
         (body is not formal_row)
         and (not _mapping_for_other_symbol(body, formal_bare))
-        and (
-            not _mapping_has_other_explicit_day(body, env_day)
-            if used_norm_day
-            else not _mapping_for_other_day(body, env_day)
-        )
+        and (not _mapping_has_other_parsed_day(body, env_day, allow_event_time_override=body_allow_event_override))
     )
     body_for_ohlcv = body if body_eligible else None
     ohlcv_res = _formal_daily_bars_ohlcv_with_sources(formal_row, body_for_ohlcv, meta_for_ohlcv, check_status=False)
@@ -1421,7 +1430,9 @@ def _resolve_meta_formal_identity(
         and _body_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) != meta_day
     ):
         return None
-    if _effective_trading_status_is_not_traded(body, norm, meta, formal_bare, meta_day):
+    if _effective_trading_status_is_not_traded(
+        body, norm, meta, formal_bare, meta_day, primary_source=meta
+    ):
         return None
     body_for_ohlcv = (
         body
@@ -1556,7 +1567,6 @@ def _resolve_merged_formal_identity(
         env_day,
         explicit_day_from_body=used_body_day,
         explicit_day_from_norm=used_norm_day,
-        allow_unparseable_formal=True,
     ):
         return None
     meta_for_ohlcv = meta if (meta_symbol_compatible and meta_fields_day_compatible) else None
@@ -1620,7 +1630,7 @@ def _resolve_merged_formal_identity(
         merged_claims = _mapping_market_claims(merged, formal_bare)
         if not body_has_sym or body_all_ok:
             body_claims = _mapping_market_claims(body, formal_bare)
-            if _mapping_for_other_day(body, env_day):
+            if _mapping_has_other_parsed_day(body, env_day, allow_event_time_override=False):
                 if norm_claims or merged_claims:
                     claims.update(body_claims)
                     claims.update(merged_claims)
@@ -1714,7 +1724,9 @@ def _resolve_same_day_formal_row_details_state(
     claims_set = set(formal.market_claims)
     if (not id_conflict) and body_target_ok:
         body_claims = _mapping_market_claims(body, formal_bare, include_symbol=True)
-        if (used_norm_day or formal.from_merged_body) and _mapping_for_other_day(body, day):
+        if (used_norm_day or formal.from_merged_body) and _mapping_has_other_parsed_day(
+            body, day, allow_event_time_override=False
+        ):
             if claims_set:
                 claims_set.update(body_claims)
         else:
@@ -2578,7 +2590,8 @@ class OfficialDaily:
                         else _resolve_body_formal_identity(formal_body)
                     )
                     if body_formal is not None and _effective_trading_status_is_not_traded(
-                        formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day
+                        formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day,
+                        primary_source=formal_body,
                     ):
                         body_formal = None
                     meta_formal = None if provisional else _resolve_meta_formal_identity(formal_body, norm, meta)
@@ -2621,7 +2634,8 @@ class OfficialDaily:
                     else None
                 )
                 if body_formal is not None and _effective_trading_status_is_not_traded(
-                    formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day
+                    formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day,
+                    primary_source=formal_body,
                 ):
                     body_formal = None
                 meta_formal = _resolve_meta_formal_identity(formal_body, norm, meta)
@@ -2654,7 +2668,7 @@ class OfficialDaily:
                 sym_ok = _valid_symbol_value(raw_sym)
                 sym = str(raw_sym).strip().upper() if sym_ok else ""
                 body_not_traded = _effective_trading_status_is_not_traded(
-                    body, norm, meta, _bare(sym) if sym_ok else "", day
+                    body, norm, meta, _bare(sym) if sym_ok else "", day, primary_source=body
                 )
                 vals = [_dec(body.get(k)) for k in PRICE_FIELDS]
                 body_vol = _official_volume_shares(body)
