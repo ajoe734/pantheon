@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1881,8 +1881,14 @@ def _make_live_http_requester(
     snap: Mapping[str, Any],
     *,
     overrides: Optional[Mapping[str, Any]] = None,
+    clock: Optional[Callable[[], datetime]] = None,
 ):
-    live_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    raw_dt = clock() if clock is not None else datetime.now(timezone.utc)
+    if raw_dt.tzinfo is None:
+        raw_dt = raw_dt.replace(tzinfo=timezone.utc)
+    else:
+        raw_dt = raw_dt.astimezone(timezone.utc)
+    live_dt = raw_dt.replace(microsecond=0)
     live_now = live_dt.isoformat().replace("+00:00", "Z")
     live_eval = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
 
@@ -4964,20 +4970,65 @@ def test_round11_finding3_journal_termination_proof_and_meta_offset_checks(tmp_p
 
 
 def test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps(tmp_path: Path) -> None:
-    future_ts = "2026-12-18T03:00:00Z"
-    future_fresh_obs = {
-        "runtime_id": "rt-1",
-        "latest_evaluation_id": "eval-1",
-        "latest_evaluated_at": future_ts,
-        "latest_governed_threshold_breached": True,
-    }
+    def _iso_utc(dt: datetime) -> str:
+        return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-    # 1a: Future criteria[3] (fresh_evidence).observed.latest_evaluated_at in both reports -> MUST FAIL
-    snap_1a = _positive_snapshot()
-    snap_1a["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(future_fresh_obs)
-    snap_1a["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(future_fresh_obs)
+    def _fresh_obs(ts: str) -> Dict[str, Any]:
+        return {
+            "runtime_id": "rt-1",
+            "latest_evaluation_id": "eval-1",
+            "latest_evaluated_at": ts,
+            "latest_governed_threshold_breached": True,
+        }
 
-    rc_1a, out_1a = _run_cli_snapshot(tmp_path, "r12_f1_qual_fresh_future", snap_1a)
+    def _verify_http_at(snap: Mapping[str, Any], obs_clock: Callable[[], datetime]) -> Dict[str, Any]:
+        return verifier.verify_http(
+            bff_url="http://bff.local",
+            evolution_url="http://evolution.local",
+            postmortems_url="http://postmortems.local",
+            tenant_id=TENANT,
+            page_size=4,
+            requester=_make_live_http_requester(snap, clock=obs_clock),
+            clock=obs_clock,
+        )
+
+    def _with_qual_fresh_obs(snap: Mapping[str, Any], ts: str) -> Dict[str, Any]:
+        out = copy.deepcopy(dict(snap))
+        obs = _fresh_obs(ts)
+        out["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(obs)
+        out["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(obs)
+        return out
+
+    def _with_program_qual_fresh_obs(snap: Mapping[str, Any], ts: str) -> Dict[str, Any]:
+        out = copy.deepcopy(dict(snap))
+        prog_crit = _criteria(failing=None)
+        prog_crit[3]["observed"] = _fresh_obs(ts)
+        for prog in (out["owner_programs"][0], out["bff_programs_pages"][0]["items"][0]):
+            prog["qualification"] = {
+                "policy_version": "2026-11-05.1",
+                "evaluated_at": EVAL_AT_STR,
+                "decision_id": "dec-qual-1",
+                "target_id": "artifact-strat-01",
+                "metric_name": "rolling_drawdown_multiple",
+                "criteria": copy.deepcopy(prog_crit),
+            }
+        return out
+
+    cli_obs_dt = verifier._parse_rfc3339(NOW_STR)
+    assert cli_obs_dt is not None
+    cli_before_ts = _iso_utc(cli_obs_dt - timedelta(seconds=45))
+    cli_boundary_ts = _iso_utc(cli_obs_dt)
+    cli_after_ts = _iso_utc(cli_obs_dt + timedelta(seconds=1))
+
+    http_obs_dt = datetime(2026, 12, 18, 2, 0, 0, tzinfo=timezone.utc)
+    http_clock = lambda: http_obs_dt  # noqa: E731
+    http_before_ts = _iso_utc(http_obs_dt - timedelta(seconds=30))
+    http_boundary_ts = _iso_utc(http_obs_dt)
+    http_after_ts = _iso_utc(http_obs_dt + timedelta(seconds=1))
+
+    # 1a: After-window criteria[3] (fresh_evidence).observed.latest_evaluated_at in both reports -> MUST FAIL
+    snap_1a_cli = _with_qual_fresh_obs(_positive_snapshot(), cli_after_ts)
+    rc_1a, out_1a = _run_cli_snapshot(tmp_path, "r12_f1_qual_fresh_after", snap_1a_cli)
     assert rc_1a == 1
     assert out_1a["passed"] is False
     assert (
@@ -4990,14 +5041,8 @@ def test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestam
     )
     _assert_links_unverifiable(out_1a)
 
-    http_1a = verifier.verify_http(
-        bff_url="http://bff.local",
-        evolution_url="http://evolution.local",
-        postmortems_url="http://postmortems.local",
-        tenant_id=TENANT,
-        page_size=4,
-        requester=_make_live_http_requester(snap_1a),
-    )
+    snap_1a_http = _with_qual_fresh_obs(_positive_snapshot(), http_after_ts)
+    http_1a = _verify_http_at(snap_1a_http, http_clock)
     assert http_1a["passed"] is False
     assert (
         "window_drift:owner_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
@@ -5009,21 +5054,9 @@ def test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestam
     )
     _assert_links_unverifiable(http_1a)
 
-    # 1b: Future fresh_evidence.observed.latest_evaluated_at inside owner/BFF program.qualification.criteria -> MUST FAIL
-    snap_1b = _positive_snapshot()
-    prog_crit = _criteria(failing=None)
-    prog_crit[3]["observed"] = dict(future_fresh_obs)
-    for prog in (snap_1b["owner_programs"][0], snap_1b["bff_programs_pages"][0]["items"][0]):
-        prog["qualification"] = {
-            "policy_version": "2026-11-05.1",
-            "evaluated_at": EVAL_AT_STR,
-            "decision_id": "dec-qual-1",
-            "target_id": "artifact-strat-01",
-            "metric_name": "rolling_drawdown_multiple",
-            "criteria": copy.deepcopy(prog_crit),
-        }
-
-    rc_1b, out_1b = _run_cli_snapshot(tmp_path, "r12_f1_prog_fresh_future", snap_1b)
+    # 1b: After-window fresh_evidence.observed.latest_evaluated_at inside owner/BFF program.qualification.criteria -> MUST FAIL
+    snap_1b_cli = _with_program_qual_fresh_obs(_positive_snapshot(), cli_after_ts)
+    rc_1b, out_1b = _run_cli_snapshot(tmp_path, "r12_f1_prog_fresh_after", snap_1b_cli)
     assert rc_1b == 1
     assert out_1b["passed"] is False
     assert (
@@ -5036,122 +5069,113 @@ def test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestam
     )
     _assert_links_unverifiable(out_1b)
 
-    http_1b = verifier.verify_http(
-        bff_url="http://bff.local",
-        evolution_url="http://evolution.local",
-        postmortems_url="http://postmortems.local",
-        tenant_id=TENANT,
-        page_size=4,
-        requester=_make_live_http_requester(snap_1b),
-    )
+    snap_1b_http = _with_program_qual_fresh_obs(_positive_snapshot(), http_after_ts)
+    http_1b = _verify_http_at(snap_1b_http, http_clock)
     assert http_1b["passed"] is False
     assert (
         "window_drift:owner_program_prog-auto-1_qualification_criteria_3_observed_latest_evaluated_at_after_observation_window"
         in http_1b["failures"]
     )
+    assert (
+        "window_drift:bff_program_prog-auto-1_qualification_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in http_1b["failures"]
+    )
     _assert_links_unverifiable(http_1b)
 
-    # 1c: Future incidents["inc-infra-99"].created_at only -> MUST FAIL
-    snap_1c = _positive_snapshot()
-    snap_1c["incidents"]["inc-infra-99"]["created_at"] = future_ts
-
-    rc_1c, out_1c = _run_cli_snapshot(tmp_path, "r12_f1_incident_future", snap_1c)
+    # 1c: After-window incidents["inc-infra-99"].created_at only -> MUST FAIL
+    snap_1c_cli = _positive_snapshot()
+    snap_1c_cli["incidents"]["inc-infra-99"]["created_at"] = cli_after_ts
+    rc_1c, out_1c = _run_cli_snapshot(tmp_path, "r12_f1_incident_after", snap_1c_cli)
     assert rc_1c == 1
     assert out_1c["passed"] is False
     assert "window_drift:incident_inc-infra-99_created_at_after_observation_window" in out_1c["failures"]
     _assert_links_unverifiable(out_1c)
 
-    http_1c = verifier.verify_http(
-        bff_url="http://bff.local",
-        evolution_url="http://evolution.local",
-        postmortems_url="http://postmortems.local",
-        tenant_id=TENANT,
-        page_size=4,
-        requester=_make_live_http_requester(snap_1c),
-    )
+    snap_1c_http = _positive_snapshot()
+    snap_1c_http["incidents"]["inc-infra-99"]["created_at"] = http_after_ts
+    http_1c = _verify_http_at(snap_1c_http, http_clock)
     assert http_1c["passed"] is False
     assert "window_drift:incident_inc-infra-99_created_at_after_observation_window" in http_1c["failures"]
     _assert_links_unverifiable(http_1c)
 
-    # 1d: Future bff_journal.data.summary.latest_at -> MUST FAIL
-    snap_1d = _positive_snapshot()
-    snap_1d["bff_journal"]["data"]["summary"]["latest_at"] = future_ts
-
-    rc_1d, out_1d = _run_cli_snapshot(tmp_path, "r12_f1_journal_latest_at_future", snap_1d)
+    # 1d: After-window bff_journal.data.summary.latest_at -> MUST FAIL
+    snap_1d_cli = _positive_snapshot()
+    snap_1d_cli["bff_journal"]["data"]["summary"]["latest_at"] = cli_after_ts
+    rc_1d, out_1d = _run_cli_snapshot(tmp_path, "r12_f1_journal_latest_at_after", snap_1d_cli)
     assert rc_1d == 1
     assert out_1d["passed"] is False
     assert "window_drift:bff_journal_summary_latest_at_after_observation_window" in out_1d["failures"]
     _assert_links_unverifiable(out_1d)
 
-    http_1d = verifier.verify_http(
-        bff_url="http://bff.local",
-        evolution_url="http://evolution.local",
-        postmortems_url="http://postmortems.local",
-        tenant_id=TENANT,
-        page_size=4,
-        requester=_make_live_http_requester(snap_1d),
-    )
+    snap_1d_http = _positive_snapshot()
+    snap_1d_http["bff_journal"]["data"]["summary"]["latest_at"] = http_after_ts
+    http_1d = _verify_http_at(snap_1d_http, http_clock)
     assert http_1d["passed"] is False
     assert "window_drift:bff_journal_summary_latest_at_after_observation_window" in http_1d["failures"]
     _assert_links_unverifiable(http_1d)
 
-    # 1e: Positive companion: historical incident created_at, legal post-sweep-start latest_evaluated_at (<= page/window cutoff),
-    # and in-window Journal summary.latest_at -> PASSES
-    snap_1e = _positive_snapshot()
-    legal_fresh_obs = {
-        "runtime_id": "rt-1",
-        "latest_evaluation_id": "eval-1",
-        "latest_evaluated_at": "2026-12-14T01:59:15Z",
-        "latest_governed_threshold_breached": True,
-    }
-    snap_1e["incidents"]["inc-infra-99"]["created_at"] = "2026-12-01T00:00:00Z"
-    snap_1e["bff_journal"]["data"]["summary"]["latest_at"] = DEC_CREATED_STR
-    snap_1e["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(legal_fresh_obs)
-    snap_1e["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(legal_fresh_obs)
-    ok_crit = _criteria(failing=None)
-    ok_crit[3]["observed"] = dict(legal_fresh_obs)
-    for prog in (snap_1e["owner_programs"][0], snap_1e["bff_programs_pages"][0]["items"][0]):
-        prog["qualification"] = {
-            "policy_version": "2026-11-05.1",
-            "evaluated_at": EVAL_AT_STR,
-            "decision_id": "dec-qual-1",
-            "target_id": "artifact-strat-01",
-            "metric_name": "rolling_drawdown_multiple",
-            "criteria": copy.deepcopy(ok_crit),
-        }
-
-    rc_1e, out_1e = _run_cli_snapshot(tmp_path, "r12_f1_positive", snap_1e)
+    # 1e: Positive companion (before observation window): historical incident created_at, legal post-sweep-start
+    # latest_evaluated_at (< observation cutoff), and in-window Journal summary.latest_at -> PASSES
+    snap_1e_cli = _with_program_qual_fresh_obs(_with_qual_fresh_obs(_positive_snapshot(), cli_before_ts), cli_before_ts)
+    snap_1e_cli["incidents"]["inc-infra-99"]["created_at"] = "2026-12-01T00:00:00Z"
+    snap_1e_cli["bff_journal"]["data"]["summary"]["latest_at"] = DEC_CREATED_STR
+    rc_1e, out_1e = _run_cli_snapshot(tmp_path, "r12_f1_positive_before", snap_1e_cli)
     assert rc_1e == 0, out_1e["failures"]
     assert out_1e["passed"] is True
     assert out_1e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
 
-    base_req_1e = _make_live_http_requester(snap_1e)
-    live_now_str = base_req_1e("bff", "/bff/management/evolution-journal")["meta"]["snapshot_at"]
-    live_dt = verifier._parse_rfc3339(live_now_str)
-    assert live_dt is not None
-    live_fresh_str = (live_dt - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
-    live_eval_str = (live_dt - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
-    snap_1e_http = copy.deepcopy(snap_1e)
-    live_fresh_obs = {**legal_fresh_obs, "latest_evaluated_at": live_fresh_str}
-    snap_1e_http["owner_qualification_pages"][0]["items"][0]["criteria"][3]["observed"] = dict(live_fresh_obs)
-    snap_1e_http["bff_qualification_pages"][0]["data"]["items"][0]["criteria"][3]["observed"] = dict(live_fresh_obs)
-    ok_crit_http = _criteria(failing=None)
-    ok_crit_http[3]["observed"] = dict(live_fresh_obs)
-    for prog in (snap_1e_http["owner_programs"][0], snap_1e_http["bff_programs_pages"][0]["items"][0]):
-        prog["qualification"]["evaluated_at"] = EVAL_AT_STR
-        prog["qualification"]["criteria"] = copy.deepcopy(ok_crit_http)
-
-    http_1e = verifier.verify_http(
-        bff_url="http://bff.local",
-        evolution_url="http://evolution.local",
-        postmortems_url="http://postmortems.local",
-        tenant_id=TENANT,
-        page_size=4,
-        requester=_make_live_http_requester(snap_1e_http),
-        clock=lambda: live_dt,
-    )
+    snap_1e_http = _with_program_qual_fresh_obs(_with_qual_fresh_obs(_positive_snapshot(), http_before_ts), http_before_ts)
+    snap_1e_http["incidents"]["inc-infra-99"]["created_at"] = "2026-12-01T00:00:00Z"
+    snap_1e_http["bff_journal"]["data"]["summary"]["latest_at"] = DEC_CREATED_STR
+    http_1e = _verify_http_at(snap_1e_http, http_clock)
     assert http_1e["passed"] is True, http_1e["failures"]
     assert http_1e["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    # 1f: Positive boundary companion (== observation window cutoff across all 4 surfaces) -> PASSES
+    snap_1f_cli = _with_program_qual_fresh_obs(
+        _with_qual_fresh_obs(_positive_snapshot(), cli_boundary_ts), cli_boundary_ts
+    )
+    snap_1f_cli["incidents"]["inc-infra-99"]["created_at"] = cli_boundary_ts
+    snap_1f_cli["bff_journal"]["data"]["summary"]["latest_at"] = cli_boundary_ts
+    rc_1f, out_1f = _run_cli_snapshot(tmp_path, "r12_f1_positive_boundary", snap_1f_cli)
+    assert rc_1f == 0, out_1f["failures"]
+    assert out_1f["passed"] is True
+    assert out_1f["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    snap_1f_http = _with_program_qual_fresh_obs(
+        _with_qual_fresh_obs(_positive_snapshot(), http_boundary_ts), http_boundary_ts
+    )
+    snap_1f_http["incidents"]["inc-infra-99"]["created_at"] = http_boundary_ts
+    snap_1f_http["bff_journal"]["data"]["summary"]["latest_at"] = http_boundary_ts
+    http_1f = _verify_http_at(snap_1f_http, http_clock)
+    assert http_1f["passed"] is True, http_1f["failures"]
+    assert http_1f["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    # 1g: Same fixed sample verified at explicit observation clocks before/at/after sample timestamp -> deterministic
+    fixed_sample_snap = _with_qual_fresh_obs(_positive_snapshot(), "2026-12-18T03:00:00Z")
+    clock_before_sample = lambda: datetime(2026, 12, 18, 2, 0, 0, tzinfo=timezone.utc)  # noqa: E731
+    clock_at_sample = lambda: datetime(2026, 12, 18, 3, 0, 0, tzinfo=timezone.utc)  # noqa: E731
+    clock_after_sample = lambda: datetime(2026, 12, 18, 4, 0, 0, tzinfo=timezone.utc)  # noqa: E731
+
+    http_1g_before = _verify_http_at(fixed_sample_snap, clock_before_sample)
+    assert http_1g_before["passed"] is False
+    assert (
+        "window_drift:owner_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in http_1g_before["failures"]
+    )
+    assert (
+        "window_drift:bff_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        in http_1g_before["failures"]
+    )
+    _assert_links_unverifiable(http_1g_before)
+
+    http_1g_boundary = _verify_http_at(fixed_sample_snap, clock_at_sample)
+    assert http_1g_boundary["passed"] is True, http_1g_boundary["failures"]
+    assert http_1g_boundary["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+    http_1g_after = _verify_http_at(fixed_sample_snap, clock_after_sample)
+    assert http_1g_after["passed"] is True, http_1g_after["failures"]
+    assert http_1g_after["forbidden_program_links"]["zero_forbidden_links_verified"] is True
 
 
 def test_round12_finding2_http_capture_clock_skew_covers_owner_and_final_reads(
