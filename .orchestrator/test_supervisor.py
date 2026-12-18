@@ -73,6 +73,24 @@ def tearDownModule() -> None:
     os.environ.update(_OLD_ENV)
 
 
+class RosterReviewTests(unittest.TestCase):
+    def test_roster_excludes_zero_capacity_and_respects_operator_scope(self):
+        config = {"agents": {
+            "claude": {"display_name": "Claude"},
+            "codex": {"display_name": "Codex"},
+            "antigravity": {"display_name": "Antigravity"},
+            "claude2": {"display_name": "Claude2"},
+        }}
+        order = supervisor.reassignment_candidate_order
+        mapping = {"Claude": ["Codex"], "Codex": ["Claude"]}
+        params = dict(roots=["Claude"], exclude={"Claude"})
+        with unittest.mock.patch.object(supervisor, "agent_dispatch_capacity",
+                                        side_effect=lambda c, k: int(k != "claude2")):
+            self.assertEqual(order(config, mapping, **params), ["Codex"])
+            self.assertEqual(order(config, {}, **params), [])
+            self.assertEqual(order(config, None, **params), ["Codex", "Antigravity"])
+
+
 class V2StartupCacheTests(unittest.TestCase):
     def test_archive_result_does_not_refresh_derived_views_on_supervisor_cycle(self) -> None:
         config = config_fixture()
@@ -24377,89 +24395,32 @@ class QueueRecordReconciliationUnsettledWorkerTests(unittest.TestCase):
 
 
 class ShippedReviewerFallbackPolicyTests(unittest.TestCase):
-    """Guard the shipped reviewer-fallback policy the whole fleet plans from.
+    """Exercise actual discovery, including independent accounts beyond the old graph."""
 
-    ``plan_task_assignment_pair`` will not assign a task without a reviewer, so
-    ``reviewer_fallbacks`` is the list that decides whether any work can be
-    dispatched at all.  When every lane listed only ``Codex``/``Codex2`` and
-    both Codex accounts went ``quota_terminal``, no open task could be paired
-    and the fleet sat at zero dispatch for hours with a healthy supervisor --
-    the outage looked like a scheduler fault because nothing reported that the
-    reviewer side of every candidate pair was simply unreachable.
-    """
+    def setUp(self):
+        self.config = json.loads(Path(__file__).with_name("config.json").read_text())
+        self.assertNotIn("reviewer_fallbacks", self.config["worker_reassignment"])
+        roster = supervisor.reassignment_candidate_order(self.config, None, roots=[])
+        self.assertTrue(roster)
+        self.account_of = {
+            name: supervisor.agent_account_id(self.config, supervisor.normalize_agent_id(name))
+            for name in roster
+        }
+        self.fallbacks = {
+            name: supervisor.reassignment_candidate_order(
+                self.config, None, roots=[name], exclude={name},
+            ) for name in roster
+        }
 
-    CODEX_ACCOUNTS = frozenset({"codex1", "codex2"})
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        config_path = Path(__file__).resolve().parent / "config.json"
-        cls.config = json.loads(config_path.read_text(encoding="utf-8"))
-        cls.fallbacks = cls.config["worker_reassignment"]["reviewer_fallbacks"]
-        providers = cls.config.get("providers") or {}
-        cls.account_of = {}
-        for agent in (cls.config.get("agents") or {}).values():
-            lane = str(agent.get("display_name") or "")
-            provider = providers.get(str(agent.get("provider") or "")) or {}
-            account = str(provider.get("account") or "")
-            if lane and account:
-                cls.account_of.setdefault(lane, account)
-
-    def test_every_lane_offers_a_reviewer_outside_the_codex_accounts(self) -> None:
-        # The regression itself: a Codex-only chain makes the two Codex
-        # accounts a single point of failure for the entire fleet.
+    def test_each_lane_has_capacity_and_an_alternative_family(self):
         for lane, chain in self.fallbacks.items():
-            with self.subTest(lane=lane):
-                outside = [
-                    name
-                    for name in chain
-                    if self.account_of.get(name) not in self.CODEX_ACCOUNTS
-                ]
-                self.assertTrue(
-                    outside,
-                    f"lane {lane} can only be reviewed by the Codex accounts; "
-                    "a Codex quota exhaustion would stop all dispatch",
-                )
-
-    def test_codex_reviewer_fallbacks_have_capacity_and_come_last(self) -> None:
-        # The operator stopped the Codex lanes on 2026-10-06, restored them on
-        # 2026-10-24 as last-resort reviewers, and on 2026-11-11 opened them for
-        # owner work at full capacity. They stay last in every reviewer chain,
-        # and a zero-capacity reviewer in a chain is only reassigned away again.
-        review_only = set(self.config["worker_reassignment"]["review_only_agents"])
-        self.assertFalse({"Codex", "Codex2"} & review_only)
-        capacity: dict[str, int] = {}
-        for agent in (self.config.get("agents") or {}).values():
-            lane = str(agent.get("display_name") or "")
-            capacity[lane] = max(capacity.get(lane, 0), int(agent.get("max_parallel") or 0))
-        for lane, chain in self.fallbacks.items():
-            if self.account_of.get(lane) in self.CODEX_ACCOUNTS:
-                continue
-            for name in {"Codex", "Codex2"} & set(chain):
-                with self.subTest(lane=lane, reviewer=name):
-                    self.assertGreater(
-                        capacity.get(name, 0),
-                        0,
-                        f"lane {lane} falls back to a stopped Codex reviewer",
-                    )
-                    self.assertEqual(
-                        chain[-2:],
-                        ["Codex", "Codex2"],
-                        f"lane {lane} must try its other reviewers before Codex",
-                    )
-
-    def test_every_fallback_reviewer_has_its_own_chain(self) -> None:
-        # Replacing an unavailable reviewer reads only that reviewer's own
-        # chain. PiAstra was listed as a fallback reviewer without one, so
-        # once the operator stopped it on 2026-10-07 its reviews sat
-        # unassigned for hours.
-        named = {name for chain in self.fallbacks.values() for name in chain}
-        for name in sorted(named):
-            with self.subTest(reviewer=name):
-                self.assertIn(
-                    name,
-                    self.fallbacks,
-                    f"reviewer {name} has no fallback chain of its own",
-                )
+            self.assertTrue(any(supervisor.agent_family(name) != supervisor.agent_family(lane)
+                                for name in chain))
+            self.assertEqual(len(chain), len(set(chain)))
+            for name in chain:
+                self.assertGreater(supervisor.agent_dispatch_capacity(
+                    self.config, supervisor.normalize_agent_id(name)), 0)
+                self.assertIn(name, self.fallbacks)
 
     def test_no_lane_falls_back_to_a_reviewer_on_its_own_account(self) -> None:
         # Independence here is about upstream account, not display name:
