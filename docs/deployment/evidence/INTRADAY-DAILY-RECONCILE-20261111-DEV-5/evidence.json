@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "d333c797ee4727bf766e0727a8f8bf3befd564cf",
-  "tested_source_commit": "b02f81ee260f9e76ce023b1e226821e19d85645d",
+  "tested_source_commit": "e43da1b081826c8ffd353a0c05f43a1bf75514a9",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -279,6 +279,11 @@
         "reopen_4e2f280530": "emit_formal_pair dropped merged_formal as redundant by (day, bare, vals, alt_vals) after env_formal emitted () claims, so daily_bars quarantined official_row_conflict/0 bars while run_files (full/scoped), build_report, initial reconcile, readmit_after_refetch, and reruns passed 271 bars.",
         "candidate_b02f81ee26": "OfficialDaily._read_snapshot (emit_formal_pair, emit_other_day_conflicts, and body_row_ok branch) merges compatible same-line formal evidence before deduplication (claims, conflict_market_claims, strict available_time, identity_conflict, primary-market suppression, and secondary symbol-conflict propagation): both shapes/orders quarantine as conflicting_official_markets (0 bars, 2 refs) across daily_bars, run_files (full/scoped), build_report, initial, readmit, and reruns while strict availability, positive aliases, and no-borrow guards hold."
       },
+      "same_day_session_date_and_report_eviction_repro": {
+        "scenario": "P1: DAY=2026-11-10 evt='2026-11-11T06:30:00Z' a=_line(_quote('2330.TWSE',market='TW')) paired in BOTH orders with (1) _line({'symbol_canonical':'2330.TPEX','event_time':evt,'session_date':DAY},normalized_row=_quote('2330',market='TW')) and (2) popped-volume _line(q,normalized_row={'volume':v,'session_date':DAY},event_time=evt), plus bare-2330 + 2330.TWSE available_time='2099-01-01T06:30:00Z'/11:00Z/malformed late-alias, positive TWSE, and foreign/other-day session_date guards. P2: only_line=_line(None,normalized_row=n_tpex_trade_date_DAY,**_quote('2330.TWSE',day='2026-11-09',market='TW')) with build_report(empty_store,off,None,1,['2330']) and stored [11-06,11-12] limit=2.",
+        "reopen_657aaf82df": "P1: _body_supplies_explicit_trade_day/_norm_supplies_explicit_trade_day called _mapping_explicit_day (which includes session_date), so matching session_date=DAY disabled explicit formal date precedence over next-day event_time (run_files lost TPEX or skipped missing_required_field and passed report/initial/readmit/reruns/2099-alias with 271 bars while daily_bars quarantined/pending). P2: emit_formal_pair observed cand.day inside the loop and evicted '2026-11-10' before flush, raising KeyError('2026-11-10').",
+        "candidate_e43da1b081": "P1: _mapping_explicit_formal_day isolates formal trade dates (trade_date/as_of_date/date) from fallback session_date across _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, and _standalone_other_event_day_norm_on_complete_body while keeping mismatched/malformed session_date and foreign-symbol guards intact: both P1 shapes/orders quarantine conflicting_official_markets (0 bars, missing_required_field=0) and late-alias 2099/11:00Z hold pending_official across daily_bars, run_files (full/scoped), build_report, initial, readmit, and reruns. P2: emit_formal_pair observes all normal_candidates and other_day_conflicts days before selection and rechecks is_selected on flush, returning zero-write windows ['2026-11-09'] (limit=1) and ['2026-11-06','2026-11-09'] (limit=2)."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -313,6 +318,7 @@
         "Compatible body explicit trade dates (trade_date/as_of_date/date) take precedence over dateless standalone event_time normalized_row entries across daily_bars and run_files while keeping certified market_claims separate from conflict_market_claims so complete-body conflicts reject without cross-day market borrowing.",
         "Outer metadata fallback fields (volume, close, trading_status) apply when compatible inner body/norm establishes an explicit formal trade date even if outer meta carries a different-day event_time (_inner_establishes_formal_day + _outer_meta_fields_day_compatible), while keeping outer market borrowing (meta_market_day_compatible) gated and preserving cross-stock, explicit-other-day, session_date, and supplying available_time restrictions.",
         "Compatible same-line formal candidates (env_formal, body_formal, meta_formal, merged_formal) merge market_claims, conflict_market_claims, strict available_time, and identity_conflict before deduplication in OfficialDaily._read_snapshot (emit_formal_pair, emit_other_day_conflicts, body_row_ok) without borrowing across foreign stocks, explicit other dates, or overwritten body symbols.",
+        "Matching fallback session_date=DAY no longer blocks compatible explicit formal trade dates (trade_date/as_of_date/date) from resolving ahead of next-day event_time in either direction (_mapping_explicit_formal_day) while preserving foreign/other-day session_date guards; emit_formal_pair observes all candidate days before selection and rechecks is_selected on flush so bounded read-only report windows never raise KeyError on window eviction.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -323,7 +329,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 753,
+      "passed": 755,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -336,8 +342,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (753 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 930,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (755 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 932,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
