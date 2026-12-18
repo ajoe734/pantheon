@@ -984,26 +984,8 @@ def test_probe_skips_naming_missing_variables():
     assert done.returncode == 77 and "ACCEPTANCE_BFF_URL" in done.stdout
 
 
-def test_probe_runs_in_clean_stdlib_only_interpreter_without_site_packages(server):
-    from datetime import timedelta
-
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("ACCEPTANCE_") and k not in ("PYTHONPATH", "PYTHONHOME")
-    }
-    skip_done = subprocess.run(
-        [sys.executable, "-S", str(PROBE)],
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert skip_done.returncode == 77, skip_done.stdout + skip_done.stderr
-    assert "ACCEPTANCE_BFF_URL" in skip_done.stdout
-    assert "ModuleNotFoundError" not in (skip_done.stdout + skip_done.stderr)
-
-    now_utc = datetime.now(timezone.utc)
+def fresh_world(now_utc):
+    """Date the synthetic board and loop health for a real-clock probe subprocess."""
     iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     today_str = now_utc.strftime("%Y-%m-%d")
     switch_iso = iso(now_utc - timedelta(hours=3))
@@ -1024,7 +1006,28 @@ def test_probe_runs_in_clean_stdlib_only_interpreter_without_site_packages(serve
     live_health = good_health()
     live_health["data"]["last_success"]["at"] = recent_iso
     live_health["data"]["downstream_actual_state"]["checked_at"] = recent_iso
+    return live_board, live_health
 
+
+def test_probe_runs_in_clean_stdlib_only_interpreter_without_site_packages(server):
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ACCEPTANCE_") and k not in ("PYTHONPATH", "PYTHONHOME")
+    }
+    skip_done = subprocess.run(
+        [sys.executable, "-S", str(PROBE)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert skip_done.returncode == 77, skip_done.stdout + skip_done.stderr
+    assert "ACCEPTANCE_BFF_URL" in skip_done.stdout
+    assert "ModuleNotFoundError" not in (skip_done.stdout + skip_done.stderr)
+
+    live_board, live_health = fresh_world(datetime.now(timezone.utc))
+    recent_iso = live_health["data"]["last_success"]["at"]
     Handler.board = live_board
     Handler.health = live_health
     run_env = {
