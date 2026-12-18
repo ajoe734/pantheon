@@ -8421,6 +8421,27 @@
    "measured": "docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6/evidence.json"
   },
   {
+   "name": "research store pinned read cache under cache_root (objects/sha256 and versions/)",
+   "kind": "local_hardlink_cache",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-8",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/materialize.py materialize() installs one selection per version through _install()",
+   "bound_status": "unbounded",
+   "cadence": "On demand through Python, CLI or verification. No scheduled fetch or cleanup.",
+   "growth_driver": "Each missing SHA-256 adds one payload. Each new version adds one hard link per selected path, directories, .research_store_version.json and an empty .complete. An exact hit refreshes LRU without adding files.",
+   "count_at_hosted_scale": "SD sections 6.2 and 8 report 59,747 paths across about 45 datasets. A selection of N paths adds N links per version and at most N new objects per cache root.",
+   "size": "Hosted estimate for daily_bars and keyed/tw_institutional_flow together is 341 MB. The full 18.87 GB logical store exceeds the default payload budget. DEV-4 measured 8,000 synthetic paths, 2,163,764,448 cold payload bytes, 199 description bytes and zero additional bytes on a warm hit.",
+   "growth_per_day": "0 automatic bytes/day. SD estimates 1 to 3 MB new content per trading day across the store. If 24 new versions each reuse the cached DEV-4 selection unchanged, estimate 0 new payload bytes, 192,000 links, 24 descriptions (4,776 bytes) and 24 empty markers plus directory metadata per day.",
+   "cap": "10 GiB (10737418240 bytes) per root by default. Explicit cap_bytes overrides RESEARCH_STORE_CACHE_MAX_BYTES. _inventory counts each linked payload inode once. No aggregate limit on version count, links, descriptions or filesystem metadata. Allow extra space for temporary manifests, lists, staging and incoming objects before eviction.",
+   "cleanup": "materialize rejects oversized selections before installation. evict_cache removes orphan objects and trims unlocked versions in LRU order under payload pressure. Pinned versions can prevent trimming. Release pins and retry. evict_cache(root, 0) targets zero payload bytes and can leave metadata. The next install removes abandoned staging trees. Remove the dedicated cache only after all readers and writers exit.",
+   "readers": [
+    "services/source_ingestion/research_store/verify.py check_version() reads pinned daily_bars",
+    "services/source_ingestion/research_store/materialize.py CLI and Python callers including DailyBarsReader over a pinned root"
+   ],
+   "measured": "Offline only. See docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-4/evidence.json for scale and docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-8/evidence.json for shared versions."
+  },
+  {
    "name": "research store publisher local hash cache (optional file given with --hash-cache)",
    "kind": "local_hash_cache",
    "owner": "market-data domain cb4f6795 / source_ingestion research_store",
