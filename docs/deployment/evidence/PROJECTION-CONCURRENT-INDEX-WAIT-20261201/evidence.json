@@ -1,0 +1,143 @@
+{
+  "task_id": "PROJECTION-CONCURRENT-INDEX-WAIT-20261201",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "recorded_at": "2026-12-01",
+  "outcome": "blocked_acceptance_contract",
+  "source_base": "3c769d958718d5a1fdd1bed1535aa5d251840a2a",
+  "scope": "Read-only diagnosis of product migration runner plus isolated disposable local PostgreSQL reproduction. No runtime implementation or deploy changes.",
+  "register_class": "RC6 / WP6.3 / TRADE-JOURNEY-LIST-EVENT-ORDER-20261201; register unchanged",
+  "recorded_incident": {
+    "source": "Supervisor task-scoped brief; hosted logs were not independently accessed.",
+    "run": "46706110527",
+    "time_utc": "2026-12-01T18:41:16Z",
+    "statement": "CREATE INDEX CONCURRENTLY idx_journeys_tenant_env_last_occurred_journey",
+    "error": "psycopg.errors.LockNotAvailable: canceling statement due to lock timeout",
+    "lock_timeout_seconds": 30,
+    "statement_timeout_seconds": 300,
+    "reported_remaining_index_state": {
+      "indisvalid": false,
+      "indisready": true
+    },
+    "explanation": "The concurrent connection inherits the transactional 30-second lock_timeout. PostgreSQL concurrent builds wait for writers before building and validating, then wait for old snapshots. These virtual-transaction lock waits count against lock_timeout. REINDEX CONCURRENTLY additionally waits for readers before marking the old index dead and dropping it; failed REINDEX can leave _ccnew indexes. The exact hosted blocking transaction was not identified."
+  },
+  "blocker": {
+    "acceptance_items": [
+      3,
+      5
+    ],
+    "exact_conflict": "The contract requires both a finite bound for the entire concurrent step and no remaining INVALID index after every failed attempt. An old snapshot on journeys can remain open past both the CREATE deadline and any cleanup deadline. CREATE INDEX CONCURRENTLY has already committed its INVALID index before waiting for that snapshot. DROP INDEX CONCURRENTLY then also waits for that transaction and cannot finish within a finite deadline. Ordinary DROP also waits for its table lock. No allowed migration-runner-only change can guarantee both properties for this case without control over the blocker.",
+    "hard_rule_followed": "Task brief: if an item here is wrong, block with the exact reason instead of working around it.",
+    "required_correction": "Coordinator/operator must clarify failure semantics: permit a named INVALID index to remain after bounded cleanup fails, with an explicit diagnostic and repair on next bootstrap, or authorize a different availability/transaction-control policy. The worker does not choose or implement that policy.",
+    "implementation_status": "Not implemented; other acceptance items and hosted acceptance are not claimed as passed."
+  },
+  "verification": {
+    "command": ".venv-pantheon/bin/python3 /tmp/projection-index-wait-contract-probe.py postgresql://postgres:postgres@127.0.0.1:<disposable-local-port>/postgres",
+    "exit_status": 0,
+    "purpose": "Confirm the acceptance contradiction, not validate a repair.",
+    "fixture": "Full journeys schema from the committed 001 migration, exact first 004 index definition, and 158131 generated rows matching the reported hosted count. Values are synthetic and are not claimed to be hosted row contents. The lock behavior depends on the real table/index definition and open snapshot, not payload values.",
+    "timeout_settings": {
+      "statement_timeout_ms": 1000,
+      "lock_timeout_ms": 0
+    },
+    "transaction": "Separate REPEATABLE READ session reads journeys and remains open through all three attempts.",
+    "index_state_columns": [
+      "relname",
+      "indisvalid",
+      "indisready",
+      "indislive"
+    ],
+    "result": {
+      "row_count": 158131,
+      "schema": "contract_probe",
+      "index": "idx_journeys_tenant_env_last_occurred_journey",
+      "steps": [
+        {
+          "label": "create_with_old_snapshot_open",
+          "sql": "CREATE INDEX CONCURRENTLY idx_journeys_tenant_env_last_occurred_journey ON contract_probe.journeys (tenant_id, environment, last_occurred_at DESC, journey_id DESC)",
+          "observed_wait": [
+            "Lock",
+            "virtualxid",
+            "waiting for old snapshots"
+          ],
+          "outcome": "error",
+          "error_type": "QueryCanceled",
+          "sqlstate": "57014",
+          "error": "canceling statement due to statement timeout",
+          "elapsed_seconds": 1.001,
+          "index_state": [
+            [
+              "idx_journeys_tenant_env_last_occurred_journey",
+              false,
+              true,
+              true
+            ]
+          ]
+        },
+        {
+          "label": "concurrent_cleanup_with_same_snapshot_open",
+          "sql": "DROP INDEX CONCURRENTLY IF EXISTS contract_probe.idx_journeys_tenant_env_last_occurred_journey",
+          "observed_wait": [
+            "Lock",
+            "virtualxid",
+            null
+          ],
+          "outcome": "error",
+          "error_type": "QueryCanceled",
+          "sqlstate": "57014",
+          "error": "canceling statement due to statement timeout",
+          "elapsed_seconds": 1.001,
+          "index_state": [
+            [
+              "idx_journeys_tenant_env_last_occurred_journey",
+              false,
+              true,
+              true
+            ]
+          ]
+        },
+        {
+          "label": "ordinary_cleanup_with_same_snapshot_open",
+          "sql": "DROP INDEX IF EXISTS contract_probe.idx_journeys_tenant_env_last_occurred_journey",
+          "observed_wait": [
+            "Lock",
+            "relation",
+            null
+          ],
+          "outcome": "error",
+          "error_type": "QueryCanceled",
+          "sqlstate": "57014",
+          "error": "canceling statement due to statement timeout",
+          "elapsed_seconds": 1.001,
+          "index_state": [
+            [
+              "idx_journeys_tenant_env_last_occurred_journey",
+              false,
+              true,
+              true
+            ]
+          ]
+        }
+      ],
+      "server_version": "PostgreSQL 16.15 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+      "blocker_pid": 82,
+      "cleanup_after_blocker_release_seconds": 0.006,
+      "rows_after_probe": 158131
+    },
+    "reproduction_python": "import json\nimport sys\nimport time\nimport threading\nfrom pathlib import Path\n\nimport psycopg\n\nfrom services.trade_journey.projection_store import (\n    DEFAULT_PROJECTION_SCHEMA, INITIAL_MIGRATION_PATH, ProjectionStore,\n)\n\ndsn = sys.argv[1]\nschema = \"contract_probe\"\nname = \"idx_journeys_tenant_env_last_occurred_journey\"\nresult = {\"row_count\": 158131, \"schema\": schema, \"index\": name, \"steps\": []}\n\nwith psycopg.connect(dsn, autocommit=True) as admin:\n    admin.execute(f\"DROP SCHEMA IF EXISTS {schema} CASCADE\")\n    result[\"server_version\"] = admin.execute(\"SELECT version()\").fetchone()[0]\n    admin.execute(INITIAL_MIGRATION_PATH.read_text().replace(DEFAULT_PROJECTION_SCHEMA, schema))\n    admin.execute(f\"\"\"\n        INSERT INTO {schema}.journeys\n          (tenant_id, environment, journey_id, status, first_occurred_at,\n           last_occurred_at, first_ingested_seq, last_ingested_seq,\n           current_identity_summary, evidence_summary, diagnostic_summary)\n        SELECT 'default', 'paper', 'contract-probe-' || n,\n          CASE WHEN n % 2 = 0 THEN 'no_order' ELSE 'open' END,\n          '2026-11-16T00:00:00Z'::timestamptz,\n          '2026-11-18T00:00:00Z'::timestamptz + n * interval '1 second',\n          n, n, '{{\"identifiers\": {{\"journey_id\": \"contract-probe\"}}}}'::jsonb,\n          '{{}}'::jsonb, '{{}}'::jsonb\n        FROM generate_series(1, 158131) n\n    \"\"\")\n    with psycopg.connect(dsn) as blocker:\n        blocker.execute(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\")\n        blocker.execute(f\"SELECT count(*) FROM {schema}.journeys\").fetchone()\n        result[\"blocker_pid\"] = blocker.info.backend_pid\n        with psycopg.connect(dsn, autocommit=True,\n                             options=\"-c statement_timeout=1000 -c lock_timeout=0\") as migration:\n            for label, query in [\n                (\"create_with_old_snapshot_open\", f\"CREATE INDEX CONCURRENTLY {name} ON {schema}.journeys (tenant_id, environment, last_occurred_at DESC, journey_id DESC)\"),\n                (\"concurrent_cleanup_with_same_snapshot_open\", f\"DROP INDEX CONCURRENTLY IF EXISTS {schema}.{name}\"),\n                (\"ordinary_cleanup_with_same_snapshot_open\", f\"DROP INDEX IF EXISTS {schema}.{name}\"),\n            ]:\n                started = time.monotonic()\n                step = {\"label\": label, \"sql\": query}\n                def observe():\n                    time.sleep(0.5)\n                    with psycopg.connect(dsn, autocommit=True, options=\"-c statement_timeout=1000\") as monitor:\n                        step[\"observed_wait\"] = monitor.execute(\n                            \"SELECT a.wait_event_type, a.wait_event, p.phase \"\n                            \"FROM pg_stat_activity a LEFT JOIN pg_stat_progress_create_index p USING (pid) \"\n                            \"WHERE a.pid=%s\", (migration.info.backend_pid,)\n                        ).fetchone()\n                observer = threading.Thread(target=observe)\n                observer.start()\n                try:\n                    migration.execute(query)\n                    step[\"outcome\"] = \"success\"\n                except psycopg.Error as exc:\n                    step.update(outcome=\"error\", error_type=type(exc).__name__, sqlstate=exc.sqlstate, error=str(exc))\n                step[\"elapsed_seconds\"] = round(time.monotonic() - started, 3)\n                observer.join(timeout=3)\n                assert not observer.is_alive()\n                step[\"index_state\"] = admin.execute(\n                    \"SELECT c.relname, i.indisvalid, i.indisready, i.indislive \"\n                    \"FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid \"\n                    \"JOIN pg_namespace n ON n.oid=c.relnamespace \"\n                    \"WHERE n.nspname=%s AND c.relname=%s\", (schema, name)\n                ).fetchall()\n                result[\"steps\"].append(step)\n        blocker.rollback()\n    assert all(step[\"sqlstate\"] == \"57014\" for step in result[\"steps\"])\n    assert all(step[\"index_state\"] == [(name, False, True, True)] for step in result[\"steps\"])\n    assert result[\"steps\"][0][\"observed_wait\"] == (\"Lock\", \"virtualxid\", \"waiting for old snapshots\")\n    assert result[\"steps\"][1][\"observed_wait\"][:2] == (\"Lock\", \"virtualxid\")\n    assert result[\"steps\"][2][\"observed_wait\"][:2] == (\"Lock\", \"relation\")\n    started = time.monotonic()\n    admin.execute(f\"DROP INDEX CONCURRENTLY IF EXISTS {schema}.{name}\")\n    result[\"cleanup_after_blocker_release_seconds\"] = round(time.monotonic() - started, 3)\n    result[\"rows_after_probe\"] = admin.execute(f\"SELECT count(*) FROM {schema}.journeys\").fetchone()[0]\n    assert result[\"rows_after_probe\"] == 158131\n    admin.execute(f\"DROP SCHEMA {schema} CASCADE\")\n\nPath(\"/tmp/projection-index-wait-contract-probe-result.json\").write_text(json.dumps(result, indent=2) + \"\\n\")\nprint(json.dumps(result, indent=2))\n",
+    "cleanup": "Snapshot transaction rolled back, concurrent DROP completed in 0.006 seconds, all 158131 rows remained, disposable schema dropped. Disposable Docker container removed separately."
+  },
+  "references": [
+    "https://www.postgresql.org/docs/16/sql-createindex.html",
+    "https://www.postgresql.org/docs/16/sql-reindex.html",
+    "https://www.postgresql.org/docs/16/sql-dropindex.html",
+    "https://www.postgresql.org/docs/16/progress-reporting.html"
+  ],
+  "existing_tests": "No existing tests changed, weakened or deleted. Product suites not run because no implementation was attempted after the acceptance contradiction was confirmed.",
+  "hosted": {
+    "status": "not_run",
+    "reason": "VM/SSH prohibited by task contract; hosted acceptance belongs to coordinator/operator after a future release."
+  },
+  "runtime_budget": "No recurring job, emitter or persistent runtime writer changed. Probe used one disposable local database, one schema, 158131 generated rows, a fixed set of indexes and bounded statements; removed after diagnosis.",
+  "residual_findings": []
+}
