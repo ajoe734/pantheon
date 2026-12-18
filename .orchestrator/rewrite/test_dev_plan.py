@@ -240,6 +240,119 @@ def owner_blocker(**changes):
                 created_at="2026-12-15T11:52:00Z", message="Missing test") | changes
 
 
+@pytest.fixture
+def historical_return():
+    """Portable audit inputs for negative controls without the installed manager."""
+    import supervisor
+
+    blocker = owner_blocker()
+    source = returned_task() | dict(status="blocked", waiting_for="Claude", next=blocker["message"],
+                                    last_update=blocker["created_at"], previous_delivery={"head": "a" * 40})
+    record = source["review_requeue_intent"]
+    ack = supervisor._review_requeue_activity(record, supervisor._ReviewRequeueReceipt(
+        source["id"], record["intent_id"], source["generation"], record["queue_event_id"],
+        record["event_key"], record["materialized_at"]))
+    report = dict(type="blocker", agent=source["owner"], ts=blocker["created_at"], task_id=source["id"],
+                  message="Blocked on Claude: Missing test")
+    current = deepcopy(source) | dict(generation=3, last_update="2026-12-15T11:53:00Z",
+                                      artifacts=source["artifacts"] + [MISSING_TEST], next="Verify test")
+    edit = dict(type="dev_plan_revised", agent="Orchestrator", ts=current["last_update"],
+                task_id=source["id"], message="Add test", expected_sha256=api.task_mutation_cas_digest(source),
+                result_sha256=api.task_mutation_cas_digest(current),
+                changes={k: [v, current[k]] for k, v in source.items() if current[k] != v})
+    return current, blocker, [ack, report, edit]
+
+
+@pytest.mark.parametrize("supplement", [False, True])
+def test_historical_return_archived_without_resume(sandbox, historical_return, supplement):
+    task, blocker, history = historical_return
+    if supplement:
+        original = task["brief"]
+        task["brief"] += "\n\n[Dev engineering supplement]\nCheck the added test."
+        history[-1]["changes"]["brief"] = [original, task["brief"]]
+        history[-1]["result_sha256"] = api.task_mutation_cas_digest(task)
+    journal = sandbox(task, blockers=[blocker])
+    for entry in history:
+        api.append_log(entry)
+    prior = api.load_logs()
+    refused(journal, {"next": "Only a note"})
+    refused(journal, {"artifacts": task["artifacts"][:-1]})
+    with transaction() as (state, events):
+        revise(state, {"brief": "Verify the omitted test on the existing branch."})
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    revised, = saved["tasks"]
+    assert saved["blockers"] == [blocker] and revised["status"] == "blocked"
+    assert revised["previous_delivery"] == task["previous_delivery"]
+    assert revised["generation"] == 4 and "review_requeue_intent" not in revised
+    event, = events
+    assert api.load_logs() == prior + [event]
+    assert event["expected_sha256"] == history[-1]["result_sha256"]
+    assert event["result_sha256"] == api.task_mutation_cas_digest(revised)
+    assert event["changes"]["review_requeue_intent"] == [task["review_requeue_intent"], None]
+
+
+@pytest.mark.parametrize("deny", [
+    "missing_delivery", "missing_report", "missing_revision", "duplicate", "order", "late", "wrong_queue",
+    "event_id", "expected_sha256", "result_sha256", "actor", "extra_field", "after", "before", "generation",
+    "owner", "reviewer", "previous_delivery", "blocker", "pending", "manual_hold", "review_decision_intent",
+    "lease", "worker", "queue", "brief_rewrite", "brief_truncated", "brief_marker", "brief_blank",
+])
+def test_historical_return_refuses_incomplete_proof(sandbox, historical_return, deny):
+    task, blocker, history = historical_return
+    ack, report, edit = history
+    runtime = {}
+    if deny.startswith("missing_"):
+        history.remove({"missing_delivery": ack, "missing_report": report, "missing_revision": edit}[deny])
+    elif deny == "duplicate":
+        history.append(edit)
+    elif deny == "order":
+        history.reverse()
+    elif deny == "late":
+        ack["ts"] = edit["ts"]
+    elif deny == "wrong_queue":
+        ack["queue_event_id"] = "different"
+    elif deny in {"event_id", "expected_sha256", "result_sha256"}:
+        edit[deny] = "0" * 64
+    elif deny == "actor":
+        edit["agent"] = "Codex"
+    elif deny == "extra_field":
+        edit["changes"]["reviewer"] = ["Antigravity", task["reviewer"]]
+    elif deny.startswith("brief_"):
+        original = task["brief"]
+        marker = "\n\n[Dev engineering supplement]\n"
+        task["brief"] = {
+            "brief_rewrite": "New goal." + marker + "Check test",
+            "brief_truncated": original.rstrip() + marker + "Check test",
+            "brief_marker": original + "\n\nCheck test",
+            "brief_blank": original + marker + " \n",
+        }[deny]
+        edit["changes"]["brief"] = [original, task["brief"]]
+        edit["result_sha256"] = api.task_mutation_cas_digest(task)
+    elif deny in {"before", "after"}:
+        edit["changes"]["artifacts"][int(deny == "after")] = ["other.py"]
+    elif deny == "generation":
+        task["generation"] += 1
+    elif deny in {"owner", "reviewer", "previous_delivery"}:
+        task[deny] = "Codex" if deny != "previous_delivery" else {"head": "b" * 40}
+    elif deny == "blocker":
+        blocker["message"] = "Different wait"
+    elif deny == "pending":
+        task["review_requeue_intent"]["status"] = "pending"
+    elif deny in {"manual_hold", "review_decision_intent"}:
+        task[deny] = True
+    elif deny == "lease":
+        runtime["worker_worktrees"] = {"leases": {"returned": {"task_id": "returned", "active": True}}}
+    elif deny == "worker":
+        runtime["workers"] = {"run": dict(task_id="returned", status="running")}
+    elif deny == "queue":
+        runtime["queue"] = {"events": {"e": dict(status="queued", intent=dict(task_id="returned"))}}
+    journal = sandbox(task, blockers=[blocker], runtime=runtime)
+    for entry in history:
+        api.append_log(entry)
+    refused(journal, {"brief": "Verify the omitted test on the existing branch."})
+
+
 @pytest.mark.parametrize("change", [
     {"task_generation": 1}, {"task_generation": 3}, {"task_generation": "2"}, {"task_id": "other"},
     {"materialized_at": "2026-12-15T11:52:00Z"}, {"materialized_at": "2026-12-15T11:52:01Z"},
@@ -1087,9 +1200,19 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
     return journal, commit
 
 
-def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path):
+@pytest.mark.parametrize("case", ["current", "pre9057", "dev8", "legacy_missing_keys"])
+def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path, case):
+    historical = case != "current"
+    if historical:
+        # In a disposable archive, place #9057's first-parent dev_plan.py
+        # beside the current editor as pre_9057.py. Only the first edit uses it.
+        previous = pytest.importorskip("rewrite.pre_9057")
+        from rewrite import dev_plan
+
     task = row("scope-revision", generation=1, status="in_progress", owner="Codex", reviewer="Antigravity2",
                previous_delivery="previous-card", review_notes_zh=["Retain CI findings"])
+    if case == "legacy_missing_keys":
+        del task["brief"], task["generation"]
     task["review_requeue_intent"] = api.new_review_requeue_intent(
         task["id"], 1, task["owner"], task["reviewer"], "Human/Ops", "CI failed", "2026-12-17T07:58:00Z")
     journal = sandbox(task)
@@ -1101,7 +1224,13 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
     expected = {key: revision(before, key)}
     heartbeat = "services/research/tests/test_card_gate_evaluation_ready.py"
     edit = dict(id=key, next="Run the heartbeat test", reason="Admit omitted test", include=[heartbeat])
-    revised = board.commit(cfg, expected, [edit])[key]
+    if case in {"dev8", "legacy_missing_keys"}:
+        edit["brief"] = "Include the heartbeat test in the candidate."
+    with monkeypatch.context() as first:
+        if historical:
+            first.setattr(dev_plan, "apply_dev_plan", previous.apply_dev_plan)
+            first.setattr(api, "iso_now", lambda: "2026-12-17T08:01:00Z")
+        revised = board.commit(cfg, expected, [edit])[key]
     with pytest.raises(ValueError, match="stale plan"):
         board.commit(cfg, expected, [edit])
     updated = store.load_snapshot(journal)["state"]
@@ -1113,23 +1242,62 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
     proof = {"1-" + digest(updated["blockers"][0])[:12]: "Heartbeat test added to scope"}
     resume = dict(id=key, next="Verify the original candidate", reason="Resume engineering",
                   resume=True, cleared=proof)
+    blocked, = before["tasks"]
+    receipt = blocked["review_requeue_intent"]
+    if historical:
+        assert revised["review_requeue_intent"] == receipt and receipt["task_generation"] == 1
+        assert api.task_review_requeue_record(revised) is None
+        history = api.load_logs()
+        first_edit, = [e for e in history if e["type"] == "dev_plan_revised"]
+        assert first_edit["expected_sha256"] == api.task_mutation_cas_digest(blocked)
+        assert first_edit["result_sha256"] == api.task_mutation_cas_digest(revised)
+        assert first_edit["changes"]["generation"] == [task.get("generation"), 2]
+        if "brief" in edit:
+            expected_brief = task.get("brief", "") + "\n\n[Dev engineering supplement]\n" + edit["brief"]
+            assert first_edit["changes"]["brief"] == [task.get("brief"), expected_brief]
+            assert revised["brief"] == expected_brief
+        assert "review_requeue_intent" not in first_edit["changes"]
+        with pytest.raises(ValueError, match="retain active or unverified return") as denial:
+            board.commit(cfg, current, [resume])
+        frames = [frame.name for frame in denial.traceback]
+        assert "bind_return" in frames and "apply_dev_plan" not in frames
+        assert store.load_snapshot(journal)["state"] == updated and api.load_logs() == history
+
+        # A real engineering supplement enters apply_contract without resuming.
+        supplement = dict(id=key, next="Verify the existing branch", reason="Clarify CI coverage",
+                          brief="Rerun Research suite and shard 1 before independent review.")
+        blocked = revised
+        revised = board.commit(cfg, current, [supplement])[key]
+        assert revised["brief"] == blocked["brief"] + "\n\n[Dev engineering supplement]\n" + supplement["brief"]
+        assert revised["generation"] == 3 and revised["status"] == "blocked"
+        assert "review_requeue_intent" not in revised
+        with pytest.raises(ValueError, match="stale plan"):
+            board.commit(cfg, current, [supplement])
+        updated = store.load_snapshot(journal)["state"]
+        assert updated["blockers"] == before["blockers"] and updated["tasks"] == [revised]
+        current = {key: revision(updated, key)}
+        with pytest.raises(ValueError, match="each current blocker"):
+            board.commit(cfg, current, [resume | {"cleared": {"1-stale": "old blocker"}}])
+        assert api.load_logs()[:len(history)] == history
+
     saved = board.commit(cfg, current, [resume])[key]
     after = store.load_snapshot(journal)
     assert after["state"]["tasks"] == [saved] and after["state"]["blockers"][0]["status"] == "resolved"
-    assert saved["generation"] == 2 and saved["status"] == "in_progress"
+    assert saved["generation"] == revised["generation"] and saved["status"] == "in_progress"
     assert "waiting_for" not in saved and "review_requeue_intent" not in saved
     for field in ("owner", "reviewer", "previous_delivery", "review_notes_zh", "acceptance"):
         assert saved[field] == revised[field] == task[field]
     logs = api.load_logs()
-    native, = [e for e in logs if e["type"] == "dev_plan_revised"]
-    receipt, = [e["review_requeue_intent"] for e in logs if e["type"] == "review_requeue_materialized"]
+    edits = [e for e in logs if e["type"] == "dev_plan_revised"]
+    assert len(edits) == (2 if historical else 1)
+    native = edits[-1]
+    assert [e["review_requeue_intent"] for e in logs if e["type"] == "review_requeue_materialized"] == [receipt]
     assert receipt["status"] == "materialized" and receipt["intent_id"] == task["review_requeue_intent"]["intent_id"]
     assert receipt["queue_event_id"] == original["event_id"] and receipt["event_key"] == original["event_key"]
-    blocked, = before["tasks"]
     assert blocked["review_requeue_intent"] == receipt and "review_requeue_intent" not in revised
     assert native["expected_sha256"] == api.task_mutation_cas_digest(blocked)
     assert native["changes"]["review_requeue_intent"] == [receipt, None]
-    assert native["changes"]["generation"] == [receipt["task_generation"], 2]
+    assert native["changes"]["generation"] == [blocked["generation"], revised["generation"]]
     assert native["result_sha256"] == api.task_mutation_cas_digest(revised)
     resumed, = [e for e in logs if e["type"] == "supervisor_plan_revised" and e.get("cleared")]
     assert resumed["cleared"] == proof and resumed["changes"]["status"] == ["blocked", "in_progress"]
