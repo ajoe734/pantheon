@@ -1,0 +1,119 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-4",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "646b8d9b1aeb61d8ef001a94075e2f2e087bb230",
+  "candidate_code_sha": "845c9200fcec868f08f7858548dfe039fd774879",
+  "source_ingestion_tree": "a4245c1e3fc333a74e9393c9382fd693e5562dd7",
+  "composition": "Fetched dev and checked the merged diffs. #9035 reads store_version_id. #9036 publishes through LocalDirBackend with two-level manifests. #9038 supplies verify_cached_object, pin_version and evict_cache. #9040 supplies verify._read_manifest and check_version_objects. The latter inspects all datasets and stays on the whole-version verification path. A selective read uses the shared manifest download and parsers, then checks actual bytes for only the requested lists and payloads.",
+  "reproduction": "At 646b8d9b1a the publisher produced two versions from daily_bars and keyed/tw_institutional_flow with one changed file. Both publications reported two datasets and two files. Calling cache.materialize on the second raised AttributeError (exit 1).",
+  "contract": {
+    "entry": "with materialize(version, backend, cache_root, datasets, cap_bytes) as path",
+    "isolation": "One selection per version. A matching hit rechecks manifest, selected lists, SHA-256, size, 0444 mode and link identity. A different selection is rebuilt alongside the destination. The writer obtains a nonblocking exclusive version lock before replacement. The root lock transfers to a shared pin before eviction. Another process can read the same selection concurrently. The CLI releases its pin on exit.",
+    "publication": "The sibling tree receives payload hard links, .research_store_version.json and finally .complete before rename. A first integration run exposed EACCES for a cross-parent rename of a 0555 directory. The final implementation uses sibling renames. Tests interrupt marker creation, rebuild an incomplete version and retain the prior view after a missing or corrupt download.",
+    "latest_verified": "The SD defines eligibility by a record name in verified/tw-market/. No record exists in these publications. The real CLI refused latest-verified and a selector-only unit test checked ordering using names. No record was created or represented as valid verification evidence. An end-to-end positive case awaits the parent writer."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir under mktemp in TMPDIR. Offline tests, examples and measurements ran under bwrap --bind / / --dev /dev --unshare-net --die-with-parent. PostgreSQL 16.16 from the existing postgres:16-alpine image via scripts/disposable_container.py with --network none and SOURCE_INGEST_TEST_POSTGRES_DSN over a Unix socket. No hosted or Google operations.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py",
+      "passed": 100,
+      "new": 19,
+      "skipped": 0,
+      "exit": 0
+    },
+    "examples": "Both shell examples extracted from SD section 6.1 executed against the local 6000-file publication, exit 0. The CLI printed the selected directory. The pinned Python subprocess read the same id and a daily_bars-only selection.",
+    "reader_smoke": "Used test_research_store_publish.build_store, published the store and selected daily_bars and keyed/tw_institutional_flow. read_store_version_id matched the explicit id. DailyBarsReader returned all four days for 1000.TW and 1001.TW with identical results to the working store, exit 0.",
+    "storage_manifest": {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest && python3 scripts/check_storage_manifest.py --output \"$WORK/storage.json\"",
+      "passed_tests": 11,
+      "entries": 397,
+      "failures": 0,
+      "exit": 0,
+      "scope": "The static inventory does not discover this SHA-addressed payload cache. Parent registration remains open."
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$WORK/service.json\"",
+      "collected": 4534,
+      "junit_cases": 4534,
+      "passed": 4524,
+      "skipped": 10,
+      "failed": 0,
+      "exit": 0,
+      "shards_seconds": 1249.3,
+      "slowest_seconds": 172.226,
+      "skips": "Three opt-in admission or change benchmarks, native RSS bundle, separate embed-state DSN, sequential close, live TWSE/TPEx, unsupported tenant case, compaction benchmark and retention scale. All 100 research store tests passed.",
+      "identity": "The service run started at candidate_code_sha. git diff --exit-code 845c9200fc HEAD -- services/source_ingestion scripts/ci_source_ingestion_test_shards.py .github/workflows/branch-ci.yml matched after the SD update at f2799508cad2d81bc4ded4fe18d369e4e3e535c9. Only this evidence file follows."
+    },
+    "market_data_budget": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_market_data_budget.py && python3 scripts/check_market_data_budget.py --output \"$WORK/budget.json\"",
+      "tests_passed": 21,
+      "subtests_passed": 2,
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0
+    }
+  },
+  "measurement": {
+    "scope": "Local synthetic I/O with source ingestion tests running on the same machine. Each timing covers a fresh CLI process including backend reads, checksum checks, pin, eviction and exit. Cold means empty application cache. OS page cache was left intact. Fixture generation and publication are excluded. These are single samples.",
+    "command": "/usr/bin/time -f 'wall_s=%e maxrss_KiB=%M exit=%x' python3 -m services.source_ingestion.research_store.materialize --backend local:$PUBLISHED --cache $CACHE --version $VERSION --dataset daily_bars --dataset keyed/tw_institutional_flow",
+    "fixture": "NumPy 2.4.6 default_rng(20261217), 2000 consecutive dates from 2021-01-01. Per date, PyArrow 26.0.1 wrote a Zstandard Parquet part without dictionaries containing 22500 symbols, trade date and six uniform float64 fields. Keyed flow used gzip level 1 JSONL with 6000 symbols, trade date and integer net flow. Each part had a separate _manifest/date=*.json naming it and its size. Data exercise I/O only. publish() created two datasets in LocalDirBackend. Added one date and published a second version. Verified 0444 files, 0555 directories, link inodes and reuse of all original object inodes.",
+    "scale": "8000 / 59747 files (13.39%) and 2163764448 / 18870000000 bytes (11.47%) against the full hosted scope documented in SD section 8. 4000 files each for daily_bars (2062711968 bytes) and keyed/tw_institutional_flow (101052480 bytes).",
+    "first": "dv-20261217T192048Z-tw-market-7076384dfecd",
+    "second": "dv-20261217T192206Z-tw-market-fc5ee720ffd7",
+    "runs": [
+      {
+        "selection": "first cold",
+        "seconds": 57.59,
+        "peak_rss_KiB": 52560,
+        "new_payload_bytes": 2163764448,
+        "new_objects": 8000,
+        "new_links": 8000,
+        "new_marker_bytes": 199,
+        "temporary_manifest_and_list_bytes": 361894,
+        "versions": 1,
+        "objects": 8000,
+        "exit": 0
+      },
+      {
+        "selection": "first warm",
+        "seconds": 5.94,
+        "peak_rss_KiB": 52972,
+        "new_payload_bytes": 0,
+        "new_objects": 0,
+        "new_links": 0,
+        "new_marker_bytes": 0,
+        "temporary_manifest_and_list_bytes": 361894,
+        "versions": 1,
+        "objects": 8000,
+        "exit": 0
+      },
+      {
+        "selection": "second incremental",
+        "seconds": 5.43,
+        "peak_rss_KiB": 53224,
+        "new_payload_bytes": 1081888,
+        "new_objects": 4,
+        "new_links": 8004,
+        "new_marker_bytes": 199,
+        "temporary_manifest_and_list_bytes": 362117,
+        "versions": 2,
+        "objects": 8004,
+        "exit": 0
+      }
+    ],
+    "cleanup": "After both versions, 2164846336 distinct bytes and 16004 links. evict_cache(cache, 0) removed both versions, left zero payload bytes and reported no locks. Measurement batch exit 0."
+  },
+  "runtime_budget": {
+    "cadence": "On demand only. No recurring process, hosted writes or verification records enabled. With no calls, zero growth per day.",
+    "hosted_estimate": "The two target datasets total about 341 MB in the SD. The entire 18.87 GB publication exceeds the default cap. One view adds one link per file, one description and an empty completion marker. Each new digest adds one payload. Estimate 1 to 3 MB new content per trading day across the store. In the synthetic sample, one new day added 4 objects and 1081888 bytes plus 8004 links and 199 marker bytes. New versions add directory entries even for unchanged paths.",
+    "cap": "10 GiB (10737418240 bytes) by default, RESEARCH_STORE_CACHE_MAX_BYTES or explicit cap_bytes. Count unique linked payload sizes only. Filesystem metadata, descriptions, directory entries, manifest downloads and transient staging are outside the cap. Allow space for a new selection before trimming. The cap does not bound the count of versions that share identical payloads.",
+    "cleanup": "Reject a selection exceeding the cap. On admission evict_cache sweeps orphans and trims unlocked versions by LRU. Retry after pin release on capacity contention. Temporary manifest files are removed per fetch. Writer cleanup removes staged trees on exit and the next install handles crash remnants. For full cleanup remove the disposable cache only after all readers exit."
+  },
+  "parent_integration": "In verify.py call check_version_objects then materialize the explicit daily_bars selection, recompute daily content digests and compare dataset_digests. Only after success write verified/<family>/<version_id>.json create-only with counts and verifier identity. Exercise positive latest-verified with real records. The parent retains storage-manifest.json registration, verification-record budget, content-digest prerequisite, read-only keyed summary reuse, gmd- parity, complete research run and external acceptance.",
+  "residual_findings": [
+    "DEV-3 has no verification record writer or dedicated record reader. The selector uses the SD record naming contract. There is no successful locally verified publication to consume yet."
+  ],
+  "review": "The governed handoff binds the evidence blob and exact final PR head to Antigravity2. Independent review and GitHub CI are separate from local validation."
+}

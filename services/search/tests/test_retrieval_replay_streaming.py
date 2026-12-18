@@ -26,6 +26,7 @@ from services.search.evaluation.replay_context import build_replay_context
 from services.search.filters import SearchAccessContext, SearchRequest
 from services.search.index_pipeline import _knowledge_object_to_retrieval_record
 from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
+from services.search.tests.test_retrieval_eval_minimum_cohort import _install_meetings, _meeting_request
 from services.source_ingestion.connectors import SourceRecord
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -893,52 +894,79 @@ def test_pg_streaming_cli_150_queries_2001_raw_objects_read_only(pg_streaming_en
     context = SearchAccessContext(
         tenant_id=tenant, persona_id="owner", workspace_id="w1", access_scopes=("research",),
     )
-    entries = {}
-    hit = SimpleNamespace(id="ko-long", metadata={}, evidence_item_id="evi-long")
-    for i, query in enumerate(QUERIES):
-        req = SearchRequest(
-            request_id=f"r-{i}", query=query, retrieval_mode="hybrid",
-            persona_id=context.persona_id, workspace_id=context.workspace_id,
-        )
-        qid = backend.record_query(
-            context=context, request_id=req.request_id, query=query,
-            retrieval_mode=req.retrieval_mode, hits=[hit], latency_ms=3.0,
-        )
-        entry = build_replay_context(
-            req, context, query_log_id=qid, signing_key=KEY, query_text=query
-        )
-        entries[qid] = entry
-        backend.record_label(
-            tenant_id=tenant, query_log_id=qid, source_event_id="evi-long",
-            labelled_by="reviewer", persona_id="owner",
-        )
-
-    contexts_path = tmp_path / "contexts.json"
-    contexts_path.write_text(json.dumps(entries), encoding="utf-8")
-    report_path = tmp_path / "report.json"
-    bad_report_path = tmp_path / "report_bad.json"
-
     try:
         monkeypatch.setenv("SEARCH_EVIDENCE_BACKEND", "postgres")
         monkeypatch.setenv("SEARCH_EVIDENCE_LOAD_MODE", "streaming")
         monkeypatch.setenv("SEARCH_EVIDENCE_DSN", dsn)
         monkeypatch.setenv("SEARCH_EVIDENCE_TABLE", table)
 
+        entries = {}
+        for i, query in enumerate(QUERIES):
+            caller = _meeting_request(i)
+            req = SearchRequest(
+                request_id=caller["request_id"], query=query, retrieval_mode="hybrid",
+                persona_id=context.persona_id, workspace_id=context.workspace_id,
+            )
+            hits = backend.search(query, context=context, mode=req.retrieval_mode, top_k=req.top_k)
+            assert any(h.id == "ko-long" and h.evidence_item_id == "evi-long" for h in hits)
+            qid = backend.record_query(
+                context=context, query=query, retrieval_mode=req.retrieval_mode,
+                hits=hits, latency_ms=3.0, **caller,
+            )
+            entries[qid] = build_replay_context(
+                req, context, query_log_id=qid, signing_key=KEY, query_text=query,
+            )
+
+        contexts_path = tmp_path / "contexts.json"
+        contexts_path.write_text(json.dumps(entries), encoding="utf-8")
+        meetings = _install_meetings(
+            monkeypatch, {i: {"ko-long"} for i in range(len(QUERIES))},
+            tenant=tenant, persona=context.persona_id,
+        )
         logged_before = backend.list_query_log(context)
         assert len(logged_before) == 150
+        assert runner.load_recorded(dsn, tenant, [context.persona_id])[1] == {
+            qid: {"evi-long"} for qid in entries
+        }
 
-        code = runner.main([
-            "--dsn", dsn, "--tenant", tenant, "--persona", "owner",
-            "--replay-contexts", str(contexts_path), "--report", str(report_path),
-        ])
-        assert code == 0
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        def run_cli(filename, expected_code):
+            report_path = tmp_path / filename
+            code = runner.main([
+                "--dsn", dsn, "--tenant", tenant, "--persona", context.persona_id,
+                "--replay-contexts", str(contexts_path), "--report", str(report_path),
+            ])
+            assert code == expected_code
+            assert backend.list_query_log(context) == logged_before
+            return json.loads(report_path.read_text(encoding="utf-8"))
+
+        report = run_cli("report.json", 0)
         assert report["status"] == "comparison_complete_pending_independent_review"
+        assert report["label_recovery"]["totals"]["labelled_from_owner_citation"] == 150
         assert report["comparison"]["status"] == "complete"
         assert [m["mode"] for m in report["comparison"]["metrics"]] == list(MODES)
         assert len(report["replay"]) == 750
+        assert {(r["query_log_id"], r["mode"]) for r in report["replay"]} == {
+            (qid, mode) for qid in entries for mode in MODES
+        }
         assert all(r["candidate_count"] == 3 for r in report["replay"])
-        assert len(backend.list_query_log(context)) == 150
+        assert all(set(r["returned_source_event_ids"]) == READABLE for r in report["replay"])
+
+        # A manual label for the same hit cannot replace a missing owner citation.
+        first = _meeting_request(0)
+        first_row = next(row for row in logged_before if row["request_id"] == first["request_id"])
+        backend.record_label(
+            tenant_id=tenant, query_log_id=str(first_row["query_log_id"]), source_event_id="evi-long",
+            labelled_by="reviewer", persona_id=context.persona_id,
+        )
+        with monkeypatch.context() as missing:
+            missing.setitem(meetings[first["source_event_id"]], "synthesis", {})
+            partial = run_cli("report_partial.json", 2)
+        assert partial["label_recovery"]["by_caller_path"]["meeting"]["excluded_by_reason"] == {
+            "no_owner_citation": 1,
+        }
+        assert partial["comparison"]["batch_queries"] == 149
+        assert any(m["reason"] == "batch_below_threshold" for m in partial["comparison"]["missing"])
+        assert partial["replay"] == [] and partial["comparison"]["metrics"] == []
 
         # Altering an index row makes the formal CLI reject the comparison with no metrics.
         with psycopg.connect(dsn) as conn:
@@ -947,12 +975,8 @@ def test_pg_streaming_cli_150_queries_2001_raw_objects_read_only(pg_streaming_en
                 (tenant,),
             )
             conn.commit()
-        bad_code = runner.main([
-            "--dsn", dsn, "--tenant", tenant, "--persona", "owner",
-            "--replay-contexts", str(contexts_path), "--report", str(bad_report_path),
-        ])
-        assert bad_code == 2
-        bad_report = json.loads(bad_report_path.read_text(encoding="utf-8"))
+        bad_report = run_cli("report_bad.json", 2)
+        assert bad_report["comparison"]["batch_queries"] == 150
         assert bad_report["comparison"]["status"] == "incomplete"
         assert bad_report["comparison"]["metrics"] == []
         assert any(m["reason"] == "candidate_scope_mismatch" for m in bad_report["comparison"]["missing"])

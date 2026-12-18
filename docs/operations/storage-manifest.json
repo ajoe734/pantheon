@@ -6736,6 +6736,44 @@
     "contains": "DATA_NEEDS_ROW_CAP = 50_000"
    },
    "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV"
+  },
+  {
+   "kind": "sqlite_connect",
+   "name": "services/source_ingestion/research_store/publish.py",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "growth_driver": "optional local hash cache of the research store publisher (--hash-cache); not created unless the flag is given, and nothing schedules the publisher yet",
+   "growth_per_day": "0 until the publisher is scheduled (planned: one row per in-scope file, about 59,747 rows plus about 500 a day with growth of the store)",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows (about 242 bytes each, measured 1.46 MB for 6,025 rows, about 48 MB at the cap)",
+   "cleanup": "HashCache.close(prune=True) after a complete run drops rows not seen in it and enforces the cap oldest first; the file is only a cache and may be deleted at any time",
+   "readers": [
+    "services/source_ingestion/research_store/publish.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/research_store/publish.py",
+    "contains": "CACHE_ENTRY_CAP = 200_000"
+   }
+  },
+  {
+   "kind": "table",
+   "name": "research_store_hash_cache",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "growth_driver": "one row per file the publisher hashed (path, size, mtime_ns, inode, sha256, seen)",
+   "growth_per_day": "0 until scheduled; planned about 500 new rows a day (new run and part files)",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows, enforced in HashCache.close",
+   "cleanup": "pruned of unseen rows after each complete run; capped oldest first; deletable",
+   "readers": [
+    "services/source_ingestion/research_store/publish.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/research_store/publish.py",
+    "contains": "ORDER BY seen ASC LIMIT"
+   }
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -8342,6 +8380,63 @@
     "file": "scripts/dev_release_artifacts.py",
     "contains": "RESTORE_ENV_MAX_BYTES = 512 * 1024"
    }
+  },
+  {
+   "name": "research store bucket (planned): objects/, versions/, verified/",
+   "kind": "planned_gcs_bucket",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/publish.py publish(), through GcsBackend; not wired to any scheduler, compose or hosted job in this task; the bucket does not exist (operator decision, phase P1)",
+   "bound_status": "planned",
+   "cadence": "planned: at most one publish per hour and only when content changed; an unchanged store writes nothing",
+   "count_at_hosted_scale": "first import about 60,000 objects (59,747 files measured on hosted 2026-12-17, plus about 45 dataset lists and 1 version manifest) and 18.87 GB",
+   "size": "per publish: one version manifest of a few KB plus the dataset lists of the datasets that changed (daily_bars list about 0.2 MB, gzip); content objects only for new files",
+   "growth_per_day": "about 1 to 3 MB and a few hundred objects of new day partitions, plus under 1 MB of lists and manifests per changed publish (at most 24 a day)",
+   "cap": "no code cap on objects; the bucket retention policy is 2,555 days (unlocked at first; locking is an operator decision); about 21 GiB, about US$0.42 a month at US$0.02 per GiB-month (asia-east1 Standard)",
+   "cleanup": "none by design: create-only, no delete or overwrite method exists in the backend and the writer identity has roles/storage.objectCreator only; an error is fixed by publishing a new version",
+   "readers": [
+    "planned: the materializer of RESEARCH-STORE-PINNED-READ-CACHE-20261217"
+   ],
+   "measured": "synthetic local run at 10% scale, evidence docs/deployment/evidence/RESEARCH-STORE-PUBLISH-VERSIONS-20261217/evidence.json"
+  },
+  {
+   "name": "research store verification records: verified/<family>/<version_id>.json",
+   "kind": "create_only_object",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/verify.py verify() through Backend.put_if_absent",
+   "bound_status": "unbounded",
+   "cadence": "explicit verification only, no schedule or hosted wiring",
+   "growth_driver": "one successful first verification per changed publication, within the planned research store bucket above",
+   "count_at_hosted_scale": "one record per verified family and version, 24 per day if content changes and verification succeeds hourly",
+   "size": "180, 181 and 181 bytes measured locally with verifier offline-ci. The same encoding takes 196 bytes for 45 datasets, 59,747 files, 18,870,000,000 logical bytes and 59,747 distinct objects. Size varies with verifier and counts.",
+   "growth_per_day": "0 scheduled today. At hourly publication, 24 x 196 = 4,704 bytes/day at modeled scale. Identical retries add zero.",
+   "cap": "one immutable record per version. No aggregate cap. Planned 2,555-day minimum retention under SD section 4.",
+   "cleanup": "no backend deletion or overwrite. Corrections publish a new version. Temporary record staging is removed on context exit. Daily bars reuse the materializer cache (10 GiB default payload limit, LRU skips pins).",
+   "readers": [
+    "services/source_ingestion/research_store/materialize.py latest-verified via has_verification_record"
+   ],
+   "measured": "docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6/evidence.json"
+  },
+  {
+   "name": "research store publisher local hash cache (optional file given with --hash-cache)",
+   "kind": "local_hash_cache",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/publish.py HashCache; created only when --hash-cache is passed; no scheduler wiring in this task",
+   "bound_status": "planned",
+   "cadence": "read and updated once per publish (at most hourly once scheduled)",
+   "count_at_hosted_scale": "one sqlite file; one row per in-scope file, about 59,747 rows at first",
+   "size": "about 242 bytes per row (measured 1,458,176 bytes for 6,025 rows), about 14.5 MB at 59,747 rows",
+   "growth_per_day": "about 500 rows (about 0.1 MB) a day",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows, about 48 MB; a row is cached only when the file is older than 2 s at hash time",
+   "cleanup": "rows not seen in a complete run are deleted after it; over the cap the oldest rows are deleted; the file may be deleted at any time and costs only the re-hash time",
+   "readers": [
+    "services/source_ingestion/research_store/publish.py"
+   ]
   }
  ]
 }

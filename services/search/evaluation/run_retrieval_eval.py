@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Score retrieval from the recorded query log; never generate or load query sets.
 
-Reads only retrieval_query_log (rows written by the live search request path),
-retrieval_query_labels (human source_event_id labels) from retrieval-postgres,
+Reads only retrieval_query_log (rows written by the live search request path)
 and canonical owner read-only receipts (case-file decisions and Memory
 usefulness outcomes) to recover evaluation labels for genuine live queries.
 Persona-private rows are read only through an explicit, repeatable --persona
@@ -118,7 +117,15 @@ def _shape(query: str) -> str:
     return re.sub(r"\d+", "#", re.sub(r"[A-Za-z]+", "a", query.strip().lower()))
 
 
-class _CohortRefusal(ValueError):
+class _EvaluationRefusal(ValueError):
+    """Only evaluator-authored diagnostics, never messages from dependencies."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.public_message = message
+
+
+class _CohortRefusal(_EvaluationRefusal):
     """Keep the formal diagnostic and a stable, aggregate-only inventory reason."""
 
     def __init__(self, reason: str, message: str):
@@ -158,7 +165,7 @@ def _case_decision_id(tenant_id: str, persona_id: str, packet_id: str, index: in
 
 
 def _decision_id_matches_event(decision_id: str, tenant_id: str, persona_id: str, packet_id: str) -> bool:
-    if not (decision_id and tenant_id and persona_id and packet_id):
+    if not isinstance(decision_id, str) or not (tenant_id and persona_id and packet_id):
         return False
     if not decision_id.startswith("case-decision-"):
         return False
@@ -349,14 +356,16 @@ def _bounded_owner_get_json(
             raw = response.read(budget.max_response_bytes + 1)
     except urllib.error.HTTPError as exc:
         budget.owner_reads_failed += 1
-        raise _OwnerReadError(owner, f"http_{exc.code}") from None
+        code = exc.code
+        reason = f"http_{code}" if type(code) is int and 100 <= code <= 599 else "owner_unreachable"
+        raise _OwnerReadError(owner, reason) from None
     except Exception as exc:  # noqa: BLE001
         budget.owner_reads_failed += 1
         if isinstance(exc, TimeoutError) or (
             isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError)
         ):
             raise _OwnerReadError(owner, f"owner_timeout:{budget.timeout_seconds:g}s") from None
-        raise _OwnerReadError(owner, f"owner_unreachable:{type(exc).__name__}") from None
+        raise _OwnerReadError(owner, "owner_unreachable") from None
 
     if len(raw) > budget.max_response_bytes:
         budget.owner_reads_failed += 1
@@ -472,7 +481,7 @@ class OwnerReceiptReader:
         try:
             raw_bytes = path.read_bytes()
             if len(raw_bytes) > self.budget.max_response_bytes:
-                raise ValueError("owner_response_budget_exceeded")
+                raise _OwnerReadError("ooda_packets", "owner_response_budget_exceeded")
             self.budget.owner_bytes_read += len(raw_bytes)
             text = raw_bytes.decode("utf-8").strip()
             packets: dict[str, dict[str, Any]] = {}
@@ -511,7 +520,7 @@ class OwnerReceiptReader:
             return packets, None
         except Exception as exc:  # noqa: BLE001
             self.budget.owner_reads_failed += 1
-            reason = str(exc) if str(exc) == "owner_response_budget_exceeded" else f"store_read_error:{type(exc).__name__}"
+            reason = exc.reason if isinstance(exc, _OwnerReadError) else "store_read_error"
             self._note_unavailable("ooda_packets", reason)
             self._cache[key] = (False, reason)
             return None, reason
@@ -642,7 +651,7 @@ class OwnerReceiptReader:
         try:
             raw_bytes = path.read_bytes()
             if len(raw_bytes) > self.budget.max_response_bytes:
-                raise ValueError("owner_response_budget_exceeded")
+                raise _OwnerReadError("memory_persona_store", "owner_response_budget_exceeded")
             self.budget.owner_bytes_read += len(raw_bytes)
             parsed = json.loads(raw_bytes.decode("utf-8") or "[]")
             if isinstance(parsed, Mapping) and isinstance(parsed.get("entries"), list):
@@ -650,7 +659,7 @@ class OwnerReceiptReader:
             elif isinstance(parsed, list):
                 rows = [e for e in parsed if isinstance(e, Mapping)]
             else:
-                raise ValueError("owner_invalid_payload")
+                raise _OwnerReadError("memory_persona_store", "owner_invalid_payload")
             self.budget.owner_reads_succeeded += 1
             if len(rows) > MAX_LOCAL_STORE_RECORDS:
                 self.budget.owner_reads_truncated = True
@@ -659,7 +668,7 @@ class OwnerReceiptReader:
             return rows[:MAX_LOCAL_STORE_RECORDS], None
         except Exception as exc:  # noqa: BLE001
             self.budget.owner_reads_failed += 1
-            reason = str(exc) if str(exc) in {"owner_response_budget_exceeded", "owner_invalid_payload"} else f"store_read_error:{type(exc).__name__}"
+            reason = exc.reason if isinstance(exc, _OwnerReadError) else "store_read_error"
             self._note_unavailable("memory_persona_store", reason)
             self._cache[key] = (False, reason)
             return None, reason
@@ -671,14 +680,13 @@ def load_recorded_cohort(
     personas: list[str] | None = None,
     *,
     max_queries: int = DEFAULT_MAX_QUERIES,
-) -> tuple[list[dict[str, Any]], dict[str, set[str]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load a bounded read-only RLS-scoped cohort from retrieval-postgres."""
     import psycopg
     from psycopg.rows import dict_row
 
     bound = _clamp_bound(max_queries, default=DEFAULT_MAX_QUERIES, ceiling=MAX_QUERIES_CEILING)
     rows: dict[str, dict[str, Any]] = {}
-    labels: dict[str, set[str]] = defaultdict(set)
     duplicate_events: set[str] = set()
     truncated = False
 
@@ -702,23 +710,13 @@ def load_recorded_cohort(
                 if len(fetched) > bound:
                     truncated = True
                     fetched = fetched[:bound]
-                scope_qids: list[str] = []
                 scope_events: set[str] = set()
                 for r in fetched:
                     qid = str(r["query_log_id"])
                     rows[qid] = dict(r)
-                    scope_qids.append(qid)
                     ev = str(r.get("source_event_id") or "").strip()
                     if ev:
                         scope_events.add(ev)
-                if scope_qids:
-                    cur.execute(
-                        "SELECT query_log_id, source_event_id FROM retrieval_query_labels "
-                        "WHERE query_log_id = ANY(%s::uuid[])",
-                        (scope_qids,),
-                    )
-                    for lab in cur.fetchall():
-                        labels[str(lab["query_log_id"])].add(str(lab["source_event_id"]))
                 if scope_events:
                     # Detect retries / duplicate live requests for the same event even beyond LIMIT.
                     cur.execute(
@@ -738,8 +736,6 @@ def load_recorded_cohort(
     if len(ordered) > bound:
         truncated = True
         ordered = ordered[:bound]
-    kept_qids = {str(r["query_log_id"]) for r in ordered}
-    trimmed_labels = defaultdict(set, {k: v for k, v in labels.items() if k in kept_qids})
     meta = {
         "max_queries": bound,
         "queries_scanned": len(ordered),
@@ -749,7 +745,7 @@ def load_recorded_cohort(
         "read_only": True,
         "role": "pantheon_retrieval",
     }
-    return ordered, trimmed_labels, meta
+    return ordered, meta
 
 
 def load_recorded(
@@ -757,26 +753,36 @@ def load_recorded(
     tenant_id: str,
     personas: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, set[str]]]:
-    """Preserved public loader returning (rows, labels) under per-persona RLS."""
-    rows, labels, _meta = load_recorded_cohort(dsn, tenant_id, personas)
+    """Return RLS-scoped log rows and only labels verified against owner receipts."""
+    rows, meta = load_recorded_cohort(dsn, tenant_id, personas)
+    labels, _ = recover_owner_labels(
+        rows, tenant_id=tenant_id, personas=personas,
+        duplicate_source_event_ids=meta["duplicate_source_event_ids"],
+    )
     return rows, labels
 
 
-def _build_returned_resolver(row: Mapping[str, Any]) -> tuple[set[str], dict[str, set[str]]]:
-    """Map actual returned_source_event_ids and returned_ids for one served request."""
-    returned_source_events = [str(s).strip() for s in (row.get("returned_source_event_ids") or []) if str(s or "").strip()]
-    returned_ids = [str(s).strip() for s in (row.get("returned_ids") or []) if str(s or "").strip()]
-    direct = set(returned_source_events)
-    id_to_source_events: dict[str, set[str]] = defaultdict(set)
-    if returned_ids and len(returned_ids) == len(returned_source_events):
-        for rid, rseid in zip(returned_ids, returned_source_events):
-            id_to_source_events[rid].add(rseid)
-    return direct, id_to_source_events
+def _build_returned_resolver(row: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Resolve source IDs and hit IDs together so conflicting aliases stay ambiguous."""
+    sources = row.get("returned_source_event_ids") or []
+    hits = row.get("returned_ids") or []
+    aligned = len(hits) == len(sources)
+    by_ref: dict[str, set[str]] = defaultdict(set)
+    for index, raw_source in enumerate(sources):
+        source = str(raw_source or "").strip()
+        if not source:
+            continue
+        by_ref[source].add(source)
+        # The logger writes both arrays in hit order. Never compact them separately.
+        if aligned:
+            hit = str(hits[index] or "").strip()
+            if hit:
+                by_ref[hit].add(source)
+    return by_ref
 
 
 def _resolve_candidate_refs_to_returned(
     candidate_refs: Sequence[str],
-    direct_source_events: set[str],
     id_to_source_events: Mapping[str, set[str]],
 ) -> tuple[set[str], bool]:
     """Match owner-cited/helped refs strictly against actual returned items of this request.
@@ -789,9 +795,6 @@ def _resolve_candidate_refs_to_returned(
     for raw in candidate_refs:
         ref = str(raw or "").strip()
         if not ref:
-            continue
-        if ref in direct_source_events:
-            matched.add(ref)
             continue
         mapped = id_to_source_events.get(ref)
         if mapped:
@@ -876,10 +879,20 @@ def _refs_from_case_file_items(
     return list(dict.fromkeys(resolved))
 
 
+def _case_file_request_matches(case_file: Mapping[str, Any], request_id: str) -> bool:
+    """Some owner projections omit the search request. Reject a conflicting recorded one."""
+    groups = case_file.get("groups")
+    evidence = groups.get("evidence") if isinstance(groups, Mapping) else None
+    if not isinstance(evidence, Mapping) or "search_request_id" not in evidence:
+        return True
+    return str(evidence["search_request_id"] or "").strip() == request_id.strip()
+
+
 def _verify_raw_case_file(
     case_file: Any,
     *,
     expected_tenant: str,
+    request_id: str,
     expected_persona: str | None,
     expected_decision_type: str | None = None,
     expected_case_file_id: str | None = None,
@@ -888,6 +901,8 @@ def _verify_raw_case_file(
 ) -> tuple[Mapping[str, Any] | None, str | None]:
     if not isinstance(case_file, Mapping):
         return None, "case_file_missing"
+    if not _case_file_request_matches(case_file, request_id):
+        return None, "unverified_request_binding"
     subject = case_file.get("subject")
     if not isinstance(subject, Mapping):
         return None, "unverified_scope"
@@ -915,6 +930,7 @@ def _verify_projected_case_file(
     *,
     packet_tenant: str,
     expected_tenant: str,
+    request_id: str,
     expected_persona: str | None,
     expected_decision_type: str | None = None,
     expected_case_file_id: str | None = None,
@@ -929,6 +945,8 @@ def _verify_projected_case_file(
     """
     if not isinstance(case_file, Mapping):
         return None, "case_file_missing"
+    if not _case_file_request_matches(case_file, request_id):
+        return None, "unverified_request_binding"
     if not isinstance(case_file.get("groups"), Mapping):
         return None, "case_file_binding_invalid"
     if not packet_tenant or packet_tenant != expected_tenant:
@@ -1026,6 +1044,7 @@ def _recover_for_persona_cycle(
                         verified_cf, cf_err = _verify_raw_case_file(
                             raw_cases[cf_id],
                             expected_tenant=tenant_id,
+                            request_id=row["request_id"],
                             expected_persona=persona_id or None,
                             expected_decision_type=decision_type,
                             expected_case_file_id=cf_id,
@@ -1045,6 +1064,7 @@ def _recover_for_persona_cycle(
                             projected_cases[cf_id],
                             packet_tenant=pkt_tenant,
                             expected_tenant=tenant_id,
+                            request_id=row["request_id"],
                             expected_persona=persona_id or None,
                             expected_decision_type=decision_type,
                             expected_case_file_id=cf_id,
@@ -1067,7 +1087,6 @@ def _recover_for_persona_cycle(
                         saw_binding_error = True
 
     # 2. Read Persona owner metadata.case_file_outcomes (existing GET /api/personas/{persona_id}).
-    verified_outcome_decisions: dict[str, Mapping[str, Any]] = {}
     if persona_id:
         persona_doc, p_err = reader.get_persona(persona_id)
         if p_err:
@@ -1095,10 +1114,13 @@ def _recover_for_persona_cycle(
                         saw_scope_error = True
                         continue
                     checks = list(dec_row.get("checks") or [])
-                    if "case_file_binding_invalid" in checks:
+                    if (
+                        dec_row.get("decision_id") != dec_id
+                        or not _decision_id_matches_event(dec_id, tenant_id, persona_id, packet_id)
+                        or "case_file_binding_invalid" in checks
+                    ):
                         saw_binding_error = True
                         continue
-                    verified_outcome_decisions[str(dec_id)] = dec_row
                     for item_id in dec_row.get("cited_item_ids") or []:
                         sid = _extract_source_id_from_item_id(str(item_id))
                         if sid:
@@ -1164,21 +1186,17 @@ def _recover_for_persona_cycle(
         for dec_id, mark in marks.items():
             if not isinstance(mark, Mapping):
                 continue
-            ev_refs = [str(x).strip() for x in (mark.get("evidence_refs") or []) if str(x or "").strip()]
-            # evidence_refs[0] is the deciding packet_id (never match snapshot packet at index >= 1).
-            if not ev_refs or ev_refs[0] != packet_id:
+            # Only slot zero identifies the decision. Never shift a snapshot into a blank slot.
+            ev_refs = mark.get("evidence_refs")
+            if not isinstance(ev_refs, list) or not ev_refs or ev_refs[0] != packet_id:
                 continue
             saw_owner_record = True
-            mark_dec_id = str(mark.get("decision_id") or dec_id or "").strip()
-            if mark_dec_id != str(dec_id).strip():
+            mark_dec_id = mark.get("decision_id")
+            if not isinstance(mark_dec_id, str) or not mark_dec_id.strip() or mark_dec_id != dec_id:
                 saw_binding_error = True
                 continue
             # Prove exact tenant + persona + packet binding for the decision_id.
-            persona_bound = bool(
-                mark_dec_id in verified_outcome_decisions
-                or (persona_id and _decision_id_matches_event(mark_dec_id, tenant_id, persona_id, packet_id))
-            )
-            if not persona_bound:
+            if not _decision_id_matches_event(mark_dec_id, tenant_id, persona_id, packet_id):
                 saw_scope_error = True
                 continue
             if mark.get("outcome") != "helped":
@@ -1239,9 +1257,9 @@ def _recover_for_meeting(
         ).strip()
         if meeting_persona != persona_id:
             return [], "unverified_scope"
-    ev_group = ((case_file.get("groups") or {}).get("evidence") or {}) if isinstance(case_file.get("groups"), Mapping) else {}
-    recorded_req_id = str(ev_group.get("search_request_id") or "").strip()
-    if recorded_req_id and recorded_req_id != str(row.get("request_id") or "").strip():
+    if str(subject.get("decision_type") or "").strip() != "consult":
+        return [], "decision_type_mismatch"
+    if not _case_file_request_matches(case_file, row["request_id"]):
         return [], "unverified_request_binding"
 
     case_items = _case_file_item_index(case_file)
@@ -1325,6 +1343,7 @@ def _recover_for_panel(
     verified_cf, cf_err = _verify_raw_case_file(
         content.get("case_file"),
         expected_tenant=tenant_id,
+        request_id=row["request_id"],
         expected_persona=persona_id or None,
         expected_decision_type=decision_type,
         expected_case_file_id=str(content.get("case_file_id") or "").strip() or None,
@@ -1392,6 +1411,7 @@ def _recover_for_research_demand(
     verified_cf, cf_err = _verify_raw_case_file(
         demand.get("case_file"),
         expected_tenant=tenant_id,
+        request_id=row["request_id"],
         expected_persona=persona_id or None,
         expected_decision_type="research_demand",
         expected_case_file_id=str(demand.get("case_file_id") or "").strip() or None,
@@ -1466,6 +1486,7 @@ def _recover_for_evolution_child(
     verified_cf, cf_err = _verify_raw_case_file(
         run.get("evolution_case_file"),
         expected_tenant=tenant_id,
+        request_id=row["request_id"],
         expected_persona=persona_id or None,
         expected_decision_type="evolution_proposal",
         expected_case_file_id=str(child_ctx.get("case_file_id") or "").strip() or None,
@@ -1518,7 +1539,6 @@ def recover_owner_labels(
     *,
     tenant_id: str,
     personas: Sequence[str] | None = None,
-    db_labels: Mapping[str, set[str]] | None = None,
     owner_config: OwnerEvidenceConfig | None = None,
     budget: ReadBudget | None = None,
     http_get: Callable[..., Any] | None = None,
@@ -1556,7 +1576,6 @@ def recover_owner_labels(
     }
 
     combined_labels: dict[str, set[str]] = defaultdict(set)
-    labelled_from_db = 0
     labelled_from_citation = 0
     labelled_from_helped = 0
 
@@ -1579,22 +1598,7 @@ def recover_owner_labels(
         req_id = str(row.get("request_id") or "").strip()
         source_event_id = str(row.get("source_event_id") or "").strip()
 
-        # 4. Existing explicit DB label (already RLS-filtered by load_recorded_cohort), intersected with returned items.
-        direct_returned, id_to_returned = _build_returned_resolver(row)
-        existing_db = set((db_labels or {}).get(qid) or ())
-        if existing_db and direct_returned:
-            verified_db, db_ambig = _resolve_candidate_refs_to_returned(
-                sorted(existing_db), direct_returned, id_to_returned
-            )
-            if verified_db and not db_ambig:
-                combined_labels[qid].update(verified_db)
-                bucket["eligible"] += 1
-                bucket["labelled"] += 1
-                bucket["support_kinds"]["retrieval_query_labels"] += 1
-                labelled_from_db += 1
-                continue
-
-        # 5. Attribution & caller-path admission.
+        # 4. Attribution & caller-path admission.
         if path == "unattributed":
             _exclude("missing_attribution")
             continue
@@ -1602,23 +1606,30 @@ def recover_owner_labels(
             _exclude("unknown_caller_path")
             continue
 
-        # 6. Duplicate requests for the same durable event fail closed (ambiguous retry refusal).
+        # Each case-file request carries the subject persona. A public log
+        # row without that identity cannot prove an owner receipt belongs to it.
+        if not str(row.get("persona_id") or "").strip():
+            _exclude("unverified_scope")
+            continue
+
+        # 5. Duplicate requests for the same durable event fail closed (ambiguous retry refusal).
         if event_counts[(row_tenant, source_event_id)] > 1 or source_event_id in external_dups:
             _exclude("duplicate_requests_for_event")
             continue
 
-        # 7. Exact served request binding.
+        # 6. Exact served request binding.
         exp_req_id = expected_request_id(path, source_event_id)
         if not exp_req_id or req_id != exp_req_id:
             _exclude("unverified_request_binding")
             continue
 
-        # 8. Actual returned results must exist on this served request.
-        if not direct_returned:
+        # 7. Actual returned results must exist on this served request.
+        returned = _build_returned_resolver(row)
+        if not returned:
             _exclude("no_returned_results")
             continue
 
-        # 9. Join to canonical owner receipt for this caller path.
+        # 8. Join to canonical owner receipt for this caller path.
         citation_refs: list[str] = []
         helped_refs: list[str] = []
         fail_reason: str | None = None
@@ -1642,13 +1653,9 @@ def recover_owner_labels(
             _exclude(fail_reason)
             continue
 
-        # 10. Intersect verified owner citation/helped refs strictly against THIS request's returned sources.
-        matched_citation, ambig_cit = _resolve_candidate_refs_to_returned(
-            citation_refs, direct_returned, id_to_returned
-        )
-        matched_helped, ambig_help = _resolve_candidate_refs_to_returned(
-            helped_refs, direct_returned, id_to_returned
-        )
+        # 9. Intersect verified owner citation/helped refs strictly against THIS request's returned sources.
+        matched_citation, ambig_cit = _resolve_candidate_refs_to_returned(citation_refs, returned)
+        matched_helped, ambig_help = _resolve_candidate_refs_to_returned(helped_refs, returned)
         if ambig_cit or ambig_help:
             _exclude("ambiguous_returned_source_mapping")
             continue
@@ -1694,7 +1701,6 @@ def recover_owner_labels(
             "scanned": sum(b["scanned"] for b in by_path.values()),
             "eligible": sum(b["eligible"] for b in by_path.values()),
             "labelled": len(combined_labels),
-            "labelled_from_db": labelled_from_db,
             "labelled_from_owner_citation": labelled_from_citation,
             "labelled_from_memory_helped": labelled_from_helped,
             "excluded": sum(b["excluded"] for b in by_path.values()),
@@ -1796,12 +1802,17 @@ def assess_comparison(
         missing.append(item)
 
     refused: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
-    for refusal in refusals:
-        ids, details = refused.setdefault(
-            (str(refusal["reason"]), str(refusal.get("mode") or "")), (set(), set()))
-        ids.update(refusal["query_log_ids"])
-        if refusal.get("detail"):
-            details.add(str(refusal["detail"]))
+    if refusals:
+        from services.search.evaluation.replay_rankings import PUBLIC_REPLAY_DETAILS
+
+        for refusal in refusals:
+            ids, details = refused.setdefault(
+                (str(refusal["reason"]), str(refusal.get("mode") or "")), (set(), set()))
+            ids.update(refusal["query_log_ids"])
+            # Callers can supply refusals directly, including arbitrary error text.
+            detail = refusal.get("detail")
+            if isinstance(detail, str) and detail in PUBLIC_REPLAY_DETAILS:
+                details.add(detail)
     for (reason, mode), (ids, details) in sorted(refused.items()):
         _miss(reason, mode or None, [{"query_log_id": i} for i in ids],
               rows=len(ids), **({"detail": sorted(details)[:3]} if details else {}))
@@ -1843,6 +1854,12 @@ def assess_comparison(
 
     assessment = {
         "status": "incomplete" if missing else "complete",
+        "label_bias": (
+            "Only sources returned for the original request and either cited by the owner "
+            "or marked 'helped' in a verified Memory receipt can receive labels. "
+            "Relevance of unexposed sources remains unjudged. This exposure bias can favor "
+            "modes that reproduce the served ranking over modes that surface new relevant sources."
+        ),
         "required_modes": list(COMPARISON_MODES),
         "batch_queries": len(batch),
         "modes": modes,
@@ -1972,6 +1989,8 @@ def replay_batch(
                 {str(r.get("query_log_id") or "") for group in batch.values() for r in group}
             )
             return [], [{"reason": exc.reason, "detail": exc.detail, "query_log_ids": refused_ids}]
+        except (OSError, ValueError):
+            raise _EvaluationRefusal("access_context_unavailable") from None
     key = replay_context.configured_signing_key()
     # Every recorded context is traced to its request before any document is opened.
     prepared, refusals = replay_rankings.prepare(batch, contexts, key)
@@ -1981,7 +2000,7 @@ def replay_batch(
 
     if os.getenv("SEARCH_EVIDENCE_BACKEND", "jsonl").strip().lower() != "postgres":
         if evidence_store is None or not evidence_store.is_file():
-            raise ValueError("--evidence-store must name the existing evidence JSONL used by the index")
+            raise _EvaluationRefusal("--evidence-store must name the existing evidence JSONL used by the index")
     ranked, refusals = replay_rankings._replay_prepared(
         batch, prepared, backend=replay_rankings.ReplayReadOnlyBackend(dsn),
         repository=build_search_evidence_repository(evidence_store or Path("unused")),
@@ -2016,30 +2035,35 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         try:
             args.report.write_text(raw, encoding="utf-8")
-        except OSError:
-            if not args.inventory_only:
-                raise
-            print(json.dumps({"status": "unavailable", "reasons": ["report_write_failed"]}))
-            return 2
+        except (OSError, ValueError):
+            if args.inventory_only:
+                report = {"status": "unavailable", "reasons": ["report_write_failed"]}
+            else:
+                report = {"task_id": report["task_id"], "accepted": False,
+                          "status": "unavailable", "reason": "report_write_failed"}
+            raw = json.dumps(report) + "\n"
+            code = 2
     print(raw, end="")
     return code
 
 
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    report: dict[str, Any] = {"task_id": "RETRIEVAL-BACKEND-ACTIVATION-R2-20261113", "accepted": False}
+    report: dict[str, Any] = {"task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113", "accepted": False}
+    failure_reason = "cohort_read_unavailable"
     try:
         if not args.dsn:
-            raise ValueError("No retrieval database DSN configured")
+            raise _EvaluationRefusal("No retrieval database DSN configured")
         max_queries = _clamp_bound(args.max_queries, default=DEFAULT_MAX_QUERIES, ceiling=MAX_QUERIES_CEILING)
         max_owner_reads = _clamp_bound(
             args.max_owner_reads, default=DEFAULT_MAX_OWNER_READS, ceiling=MAX_OWNER_READS_CEILING
         )
         budget = ReadBudget(max_queries=max_queries, max_owner_reads=max_owner_reads)
-        rows, db_labels, cohort_meta = load_recorded_cohort(
+        rows, cohort_meta = load_recorded_cohort(
             args.dsn, args.tenant, args.persona, max_queries=max_queries
         )
         budget.queries_scanned = cohort_meta["queries_scanned"]
         budget.queries_truncated = cohort_meta["queries_truncated"]
+        failure_reason = "label_recovery_unavailable"
         owner_config = OwnerEvidenceConfig.from_env(
             ooda_packet_store=args.ooda_packet_store,
             persona_memory_store=args.persona_memory_store,
@@ -2048,7 +2072,6 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             rows,
             tenant_id=args.tenant,
             personas=args.persona,
-            db_labels=db_labels,
             owner_config=owner_config,
             budget=budget,
             duplicate_source_event_ids=cohort_meta["duplicate_source_event_ids"],
@@ -2060,10 +2083,12 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         rows = [r for r in rows if not _ineligible_reason(r, recovery["tenant_id"], personas)]
         if args.inventory_only:
             return _cohort_inventory(rows, labels, budget, recovery)
+        failure_reason = "cohort_validation_unavailable"
         # Listed even when the replay or the scoring is refused.
         report["comparison"] = assess_comparison(rows, labels, cohort_truncated=truncated)[0]
         report["replay"] = []
         validate_qualified_cohort(rows, labels)
+        failure_reason = "replay_unavailable"
         ranked, refusals = replay_batch(
             rows, labels, dsn=args.dsn, contexts_path=args.replay_contexts,
             evidence_store=args.evidence_store)
@@ -2075,6 +2100,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ]
         report["comparison"] = assess_comparison(
             rows, labels, ranked, refusals=refusals, cohort_truncated=truncated)[0]
+        failure_reason = "scoring_unavailable"
         report.update(score(rows, labels, ranked, refusals=refusals, cohort_truncated=truncated))
         if report["comparison"]["status"] == "complete":
             report["status"] = "comparison_complete_pending_independent_review"
@@ -2087,10 +2113,11 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         if args.inventory_only:
             # Database/owner exceptions may contain DSNs, paths or request data.
             return {"status": "unavailable", "reasons": ["inventory_unavailable"]}, 2
-        report.update(status="unavailable", reason=str(exc))
+        reason = exc.public_message if isinstance(exc, _EvaluationRefusal) else failure_reason
+        report.update(status="unavailable", reason=reason)
         if "comparison" in report:  # coverage alone is not a comparison without scores
             report["comparison"]["status"] = "incomplete"
-            report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": str(exc)})
+            report["comparison"]["missing"].append({"reason": "scoring_unavailable", "detail": reason})
         code = 2
     return report, code
 
