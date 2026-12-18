@@ -1,0 +1,143 @@
+{
+  "task_id": "DEV-FIX-3389937FFDF6D04E",
+  "problem": "RC1 WP1.4 / evolution-recount-observation-clock",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "source_card": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+  "return_path": "After independent review, required CI checks, and merge to dev, notify DEV-FIX-9A3336D32F423D60 to sync and re-verify PR #9026 on its branch, then hand back to PR #9024 for DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2. Original card retains external delivery and hosted acceptance.",
+  "baseline": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+  "command_runtime": "d49873671ca41726206f2d10a70e9f3e86a57f44",
+  "tested_file_blob": "96468eda1247fc3e1caf97394b5255e4b89c8b9c",
+  "scope": "Test fixture and verification evidence only (scripts/test_verify_evolution_owner_recount.py and docs/deployment/evidence/DEV-FIX-3389937FFDF6D04E/evidence.json). No changes to scripts/verify_evolution_owner_recount.py, observation-window policy, CI workflows, other candidates, or hosted services.",
+  "runtime_budget": "Test-only. Adds zero recurring jobs, emitters, scheduled tasks, or persistent writers.",
+  "reproduction": {
+    "baseline_pytest": {
+      "command": "\"$PANTHEON_PY\" -m pytest -q scripts/test_verify_evolution_owner_recount.py -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps",
+      "exit_code": 1,
+      "failed_line": 5001,
+      "assertion": "AssertionError: assert True is False",
+      "summary": "1 failed, 85 deselected, 1 warning in 3.91s",
+      "full_file_baseline_summary": "1 failed, 85 passed, 1 warning in 66.38s"
+    },
+    "clock_divergence_same_fixed_sample": {
+      "sample_latest_evaluated_at": "2026-12-18T03:00:00Z",
+      "at_2026_12_18T02_00_00Z": {
+        "observation_clock": "2026-12-18T02:00:00Z",
+        "passed": false,
+        "failures": [
+          "window_drift:owner_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window",
+          "window_drift:bff_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_page_snapshot:bff_qualification[0]",
+          "window_drift:bff_qualification_dec-qual-1_criteria_3_observed_latest_evaluated_at_after_observation_window"
+        ],
+        "snapshot_timestamps_checked": 28,
+        "snapshot_skew_seconds": 0.0
+      },
+      "at_2026_12_18T04_00_00Z": {
+        "observation_clock": "2026-12-18T04:00:00Z",
+        "passed": true,
+        "failures": [],
+        "snapshot_timestamps_checked": 28,
+        "snapshot_skew_seconds": 0.0
+      }
+    }
+  },
+  "changes": [
+    "Added optional clock: Optional[Callable[[], datetime]] = None parameter to _make_live_http_requester so simulated live HTTP snapshots share the same explicit observation clock as verifier.verify_http(..., clock=...).",
+    "Removed wall-clock-dependent future_ts = '2026-12-18T03:00:00Z' calendar assumption in test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps.",
+    "Kept CLI checks anchored to _positive_snapshot()'s formal NOW_STR snapshot window (2026-12-14T02:00:00Z) and HTTP checks anchored to an explicit shared observation clock (2026-12-18T02:00:00Z) across cases 1a-1f.",
+    "Covered before-window (1e), exact cutoff boundary == (1f across all 4 timestamp surfaces), and after-window +1s (1a-1d) for both CLI and HTTP while preserving every per-item window_drift failure assertion and zero_forbidden_links_verified / _assert_links_unverifiable checks.",
+    "Added deterministic clock-comparison check (1g) verifying one fixed sample ('2026-12-18T03:00:00Z') fails at 2026-12-18T02:00:00Z and passes at both 2026-12-18T03:00:00Z (boundary) and 2026-12-18T04:00:00Z."
+  ],
+  "validation": {
+    "setup": "Provisioned temporary checkout-scoped interpreter via scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)\" backed by $PANTHEON_DEPENDENCY_PYTHON.",
+    "runs": [
+      {
+        "name": "target_test",
+        "command": "\"$PANTHEON_PY\" -m pytest -q scripts/test_verify_evolution_owner_recount.py -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps",
+        "exit_code": 0,
+        "passed": 1,
+        "deselected": 85,
+        "duration": "4.92s"
+      },
+      {
+        "name": "full_test_file",
+        "command": "\"$PANTHEON_PY\" -m pytest -q scripts/test_verify_evolution_owner_recount.py",
+        "exit_code": 0,
+        "passed": 86,
+        "failed": 0,
+        "duration": "73.83s"
+      },
+      {
+        "name": "ci_test_inventory_check",
+        "command": "\"$PANTHEON_PY\" scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "output": "test inventory ok"
+      },
+      {
+        "name": "test_wall_clock_check",
+        "command": "\"$PANTHEON_PY\" scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "output": "test wall-clock check: ok"
+      },
+      {
+        "name": "test_check_test_wall_clock",
+        "command": "\"$PANTHEON_PY\" -m pytest -q scripts/test_check_test_wall_clock.py",
+        "exit_code": 0,
+        "passed": 24,
+        "duration": "1.19s"
+      }
+    ],
+    "shard_1": {
+      "command": "\"$PANTHEON_PY\" scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600 --results \"$TMPDIR/shard1-results.json\"",
+      "exit_code": 1,
+      "total_files": 468,
+      "passed_files": 467,
+      "failed_files": 1,
+      "batches": 100,
+      "wall_seconds": 1290,
+      "target_file_result": {
+        "file": "scripts/test_verify_evolution_owner_recount.py",
+        "rc": 0,
+        "ok": true,
+        "secs": 69.2,
+        "summary": "86 passed (batched/10 in 112.4s)",
+        "failed": [],
+        "batched": true
+      },
+      "batch_isolation_warnings": 1,
+      "batch_isolation_note": "services/control-plane/bff/tests 10-file batch fell back to per-file execution and all 10 files passed individually.",
+      "unrelated_preexisting_failures": [
+        {
+          "file": "scripts/test_cleanup_market_run_files.py",
+          "rc": 1,
+          "summary": "5 failed, 53 passed in 7.63s",
+          "failed": [
+            "scripts/test_cleanup_market_run_files.py::test_known_readers_list_matches_the_code",
+            "scripts/test_cleanup_market_run_files.py::test_every_run_file_reader_in_the_code_is_listed",
+            "scripts/test_cleanup_market_run_files.py::test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write[tw_market_status_capture]",
+            "scripts/test_cleanup_market_run_files.py::test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write[tw_trading_holidays]",
+            "scripts/test_cleanup_market_run_files.py::test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write[tw_trading_suspension]"
+          ]
+        }
+      ]
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "shard1-cleanup-market-run-files-drift",
+      "severity": "medium",
+      "scope": "outside DEV-FIX-3389937FFDF6D04E",
+      "file": "scripts/test_cleanup_market_run_files.py",
+      "baseline": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+      "summary": "Pre-existing baseline failure on origin/dev during Test sweep (shard 1): 5 failed, 53 passed in 7.63s (test_known_readers_list_matches_the_code on services/source_ingestion/candidate_pool_market_feed.py, test_every_run_file_reader_in_the_code_is_listed with 5 unlisted readers under services/research/ and services/source_ingestion/, and 3 test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write cases for tw_market_status_capture, tw_trading_holidays, and tw_trading_suspension). Needs attachment to its owning source-ingestion register class and may fail required PR check Test sweep (shard 1) until resolved on dev."
+    },
+    {
+      "id": "shard1-mpo-003-v2-in-place-mutation",
+      "severity": "low",
+      "scope": "outside DEV-FIX-3389937FFDF6D04E",
+      "file": "tests/e2e/test_multi_persona_ooda_packet.py",
+      "summary": "Rewrites tracked repository file support/evidence/MPO-003-V2/full_packet.json in place with fresh UUIDs and wall-clock timestamp during shard 1 execution; restored via git checkout before commit and noted for test isolation cleanup under its owning test class."
+    }
+  ],
+  "delivery_state": "handoff_for_review"
+}
