@@ -889,3 +889,80 @@ def test_original_materialization_readback_is_still_strict(sandbox, monkeypatch)
 def test_registered_slash_alias_still_conflicts(sandbox):
     journal = sandbox(row("a"), row("other", artifacts=["pantheon/src/other.py"]))
     refused(journal, {"artifacts": ["src/other.py"]})
+
+
+def test_settled_return_same_generation_reopen_mints_one_intent(blocked_return, monkeypatch):
+    """Engineering blocker (no blocker_kind/dependency_id) after a materialized return.
+
+    The in-repo transaction (command_reopen -> task_machine reopen) accepts it at
+    the same generation and mints exactly one fresh pending intent; refusal, if
+    any, is outside this repo (check_dev_resume is not present here).
+    """
+    before = store.load_snapshot(blocked_return)["state"]
+    blocker, = before["blockers"]
+    assert "blocker_kind" not in blocker and "dependency_id" not in blocker
+    history = before["tasks"][0]["review_requeue_intent"]
+    args = ["returned", "Resume after engineering block"]
+    monkeypatch.setenv("AI_NAME", "Codex2")
+    preflight = api.prepare_external_mutation_preflight("reopen", before["tasks"][0], args)
+    with api.bound_external_mutation_preflight(preflight), transaction() as (state, _):
+        api.command_reopen(state, args)
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(blocked_return)["state"]
+    task = saved["tasks"][0]
+    intent = api.task_review_requeue_record(task)
+    assert task["status"] == "in_progress" and "waiting_for" not in task
+    assert intent["status"] == "pending" and intent["intent_id"] != history["intent_id"]
+    assert (task["owner"], task["reviewer"]) == ("Codex2", "Claude")
+    assert saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("include", [None, [MISSING_TEST]])
+def test_external_native_resume_refused_by_historical_intent(sandbox, monkeypatch, tmp_path, include):
+    """Minimal repro of the refusal outside this repo (installed board/plan adapter).
+
+    Entry: board.commit -> plan.prepare -> check_dev_resume refuses a resume while
+    ``review_requeue_intent`` is non-empty ("retain explicit holds, admission and
+    delivery history"). The refusal precedes validation and writes nothing. The
+    control omits only the historical intent and resumes. This documents the
+    external behavior; nothing here changes the external manager or the source card.
+    """
+    directory = os.getenv("DEV_PLAN_BOARD_DIR")
+    if not directory:
+        pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
+    monkeypatch.syspath_prepend(directory)
+    import board
+    from plan import digest, revision
+
+    def blocked(task):
+        journal = sandbox(task)
+        with monkeypatch.context() as owner, transaction() as (state, _):
+            owner.setenv("AI_NAME", "Codex2")
+            api.command_blocker(state, ["returned", "Test missing from scope", "Claude"])
+            api.sync_all(state, refresh_views=False)
+        return journal
+
+    def commit(journal):
+        cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+                   live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
+                   scope="artifacts", work=str(api.STATUS_ROOT))
+        state = store.load_snapshot(journal)["state"]
+        proof = "owner added the missing test to the engineering scope"
+        plan = dict(id="returned", next="Resume", reason="engineering resume", resume=True,
+                    cleared={"1-" + digest(state["blockers"][0])[:12]: proof})
+        if include:
+            plan["include"] = include
+        return board.commit(cfg, {"returned": revision(api.load_state(), "returned")}, [plan])
+
+    journal = blocked(returned_task())
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE, api.LOG_FILE)
+    initial = [p.read_bytes() for p in files]
+    with pytest.raises((ValueError, SystemExit), match="retain explicit holds"):
+        commit(journal)
+    assert [p.read_bytes() for p in files] == initial
+
+    control = returned_task()
+    del control["review_requeue_intent"]
+    journal = blocked(control)
+    result = commit(journal)
+    assert result["returned"]["status"] == "in_progress"

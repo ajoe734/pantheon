@@ -1182,10 +1182,13 @@ class TemplateDemandSearch:
                                _COMPILE_CONVENTION, gate_digest])
                 identity = {"template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
                             "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
+                if dataset.get("store_version_id") is not None:
+                    identity["store_version_id"] = dataset["store_version_id"]
                 if key in sources:
                     aid = "reuse-" + _digest([demand["demand_id"], key])[:24]
                     seen.add(tid)
-                    record["attempts"][aid] = {**identity, **sources[key]}
+                    # This run's identity (incl. store_version_id) wins over anything an old receipt carried.
+                    record["attempts"][aid] = {**sources[key], **identity}
                     continue
                 if new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
