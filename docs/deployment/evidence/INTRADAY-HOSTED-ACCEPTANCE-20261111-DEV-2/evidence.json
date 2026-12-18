@@ -175,39 +175,44 @@
   "review_round_25_hardening": {
     "1_volume_basis_component_line_sha256_identity_and_content_consistency": "Extended _check_component_ref in acceptance/intraday_hosted.py to validate allowed keys {path, line, line_sha256, source_id}, strict .jsonl non-daily_bars relative paths, positive int line when present, and non-empty trimmed source_id when present, returning (line_sha256, source_id). Updated check_unavailable_volume_basis and check_volume_basis to include ref.source_id in component signatures (preserving legacy path-less fixtures intra-record while verifying ref.source_id and emitting structured claims via out_source_refs). Unified day_rows, check_quarantine_originals, check_sessions (including unresolved reconciliation_fail volume_basis.components), and evaluate to enforce intra-day and receipt-wide line_sha256 uniqueness across official and volume_basis component claims (distinguishing unattributable component lines, rejecting official-vs-component collisions with official_source_ref_conflict and cross-day/symbol component collisions with volume_basis_source_ref_conflict, while preserving legal component revisions, re-emitted byte-identical lines for the same symbol/day/source_id, and omitted/None source_id on both sides)."
   },
+  "review_round_26_hardening": {
+    "1_release_binding_effective_at_validation": "Updated check_release_binding in acceptance/intraday_hosted.py to strictly parse release_binding.effective_at and release_binding.metadata.effective_at via ts(text(..., 'invalid_or_missing_time')) when present, enforce effective_at <= graded_at (failing closed with release_binding_effective_after_grading), and reject top-vs-metadata effective_at mismatches (release_binding_conflict), while preserving omitted optional effective_at, == retired_at, UTC equivalents, pre-cutover deploy(), and == graded_at."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
       "exit_code": 1,
-      "summary": "23 failed, 14 passed in 28.03s (37 collected at initial base 6946c32ac); Round 25 pre-fix reproducer test_round25_volume_basis_component_line_sha256_identity_consistency_cli failed 1/1 in 7.90s reproducing Codex repro #1 (mutating sidecar components[1].ref.source_id -> 'other-source' exited 0 passed)"
+      "summary": "23 failed, 14 passed at initial base 6946c32ac; Round 26 pre-fix reproducer test_round26_release_binding_effective_at_lifecycle_cli failed 1/1 in 4.83s reproducing Codex AC1/5 finding (2099-01-01T00:00:00+08:00 effective_at exited 0 passed)"
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 100,
+      "total_collected": 101,
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
       "exit_code": 0,
-      "duration": "102.70s",
-      "summary": "100 passed / 100 collected in single foreground run (0 failed, 0 skipped; test_round25 1/1 in 13.18s; pyarrow-blocked round23 also verified: 1 passed, 1 skipped in 8.12s)"
+      "duration": "160.72s",
+      "summary": "101 passed / 101 collected in single foreground run (0 failed, 0 skipped; test_round26 1/1 in 6.27s; pyarrow-blocked round23 also verified: 1 passed, 1 skipped in 13.07s)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (test functions/assertions unmodified; test-speed harness optimized)",
       "total_collected": 348,
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted.py",
       "exit_code": 0,
-      "duration": "52.73s",
+      "duration": "86.89s",
       "summary": "348 passed / 348 collected in single foreground run (exit 0; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 2.18s (exit 0)"
+      "summary": "22 passed in 3.11s (exit 0)"
     },
     "post_fix_intraday_reconcile_and_bounds_suites": {
       "files": [
-        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified) + services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 94 passed (88 + 6), 1 warning in 40.82s (exit 0)"
+        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified: 88 passed, 1 warning in 36.31s) + services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified: 6 passed in 18.68s) = 94 passed (exit 0)"
       ]
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round26_release_binding_effective_at": "subprocess python3 -m acceptance.intraday_hosted exit 0, verdict=passed, sessions=21, chain:c1=passed, live_intraday=passed, files 95->95 unchanged for effective_at=2026-11-11T09:30:00+08:00 (plus CLI suite coverage for omitted effective_at, UTC equiv, pre-cutover deploy(), and == graded_at)",
+      "negative_round26_release_binding_effective_at": "subprocess python3 -m acceptance.intraday_hosted exit 1, verdict=unproven, sessions=21, chain:c1=unproven, live_intraday=live_observation_not_traceable, files 95->95 unchanged for 2099-01-01T00:00:00+08:00 (-> release_binding_effective_after_grading) and not-a-timestamp (-> invalid_or_missing_time); plus CLI suite coverage for 1s after graded_at, None/empty/blank/padded/naive/date-only/int/bool, metadata.effective_at, top-vs-meta conflict (-> release_binding_conflict), and multi-chain isolation",
       "positive_round25_volume_basis_component_line_sha256_consistency": "subprocess python3 -m acceptance.intraday_hosted exit 0, verdict=passed, sessions=20, rejected=[], files 166->166; preserves ok/unavailable readmit with revised component line_sha256 & source_id, re-emitted byte-identical component line on different path/line, omitted source_id=None on both sides, and shared unattributable component line across two days",
       "negative_round25_volume_basis_component_line_sha256_conflicts": "subprocess python3 -m acceptance.intraday_hosted exit 1, verdict=unproven: Codex repro #1 sidecar components[1].ref.source_id='other-source' (sessions=19, readmit_quarantine_binding_mismatch, files 166->166) and Codex repro #2 components[1].ref.line_sha256=2330/2026-11-11 official sha (sessions=18, both days + chain:c1 official_source_ref_conflict, files 166->166); plus ok/unavailable source_id=None/deleted/qrec mismatches (readmit_quarantine_binding_mismatch), same-day official vs component collision (official_source_ref_conflict), cross-day & cross-symbol component reuse (volume_basis_source_ref_conflict), unresolved 2317 quarantine component borrowing official/component sha (official_source_ref_conflict / volume_basis_source_ref_conflict), and malformed ref keys/paths/source_id",
       "positive_round24_run_files_line_sha256_consistency": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains 2026-11-13: built 2026-11-12 normal pass and 2026-11-13 minute-close-120 fail -> 09:30Z refetch -> 10:00Z readmit_after_refetch from 2026-11-16/run-01.jsonl (source_id=src-rf-1); preserves same-day different-hash revision on 2026-11-17/run-02.jsonl (source_id=src-rf-2, close=104.2), re-emitted byte-identical JSONL line for same (symbol, day, source_id) on different path/line, run_files reconciliation_official_row_conflict -> readmit_after_refetch, and optional source_id=None on both sides",

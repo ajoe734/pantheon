@@ -2261,6 +2261,16 @@ def check_release_binding(settled, binding, tenant, decision, pending, chain, pl
              "release_binding_other_capital_pool")
     need(rel_pool == want_pool, "release_binding_other_capital_pool")
     need(ts(settled["retired_at"]) <= graded_at, "retired_after_grading")  # a retirement cannot post-date the grade citing it
+    rel_eff = None
+    if "effective_at" in release:
+        rel_eff = ts(text(release["effective_at"], "invalid_or_missing_time"))
+        need(rel_eff <= graded_at, "release_binding_effective_after_grading")
+    rel_meta = meta_of(release)
+    if "effective_at" in rel_meta:
+        meta_eff = ts(text(rel_meta["effective_at"], "invalid_or_missing_time"))
+        need(meta_eff <= graded_at, "release_binding_effective_after_grading")
+        if rel_eff is not None:
+            need(meta_eff == rel_eff, "release_binding_conflict")
     return have_persona[0] if have_persona else None
 
 

@@ -7132,3 +7132,93 @@ def test_round25_volume_basis_component_line_sha256_identity_consistency_cli(tmp
         cx, rx = _run_cli(cdir)
         assert cx == 1 and rx["verdict"] == "unproven", (label, rx)
         assert rx["checks"]["sessions"]["session_count"] == 19, (label, rx["checks"]["sessions"])
+
+
+# ------------------------------------------------------------------ Review Round 26 CLI Regressions
+def test_round26_release_binding_effective_at_lifecycle_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+    from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer
+
+    base_dir = tmp_path / "r26_base"
+    build(base_dir)
+    make_pcb_only(base_dir)
+    rebind_native_lifecycle(base_dir, release_persona_top=None, release_persona_meta="persona-A")
+    edit(
+        base_dir / "live_intraday.json",
+        observation={**LIVE_OBS, "persona_id": "persona-A", "persona_capital_binding_id": "pcb-A"},
+    )
+
+    def _run_with_release(tag, *, mutator=None, with_c2=False):
+        case_dir = tmp_path / f"r26_{tag}"
+        shutil.copytree(base_dir, case_dir)
+        if with_c2:
+            _add_native_pcb_only_chain(case_dir, "c2", binding_id="bind-9", pcb_id="pcb-Z", persona_id="persona-Z")
+        if mutator is not None:
+            def _update_settlement(s):
+                rel = PaperSignalProducer._lifecycle_binding(s["release_binding"])
+                mutator(rel)
+                s["release_binding"] = rel
+            chain_edit(case_dir, "settlement.json", _update_settlement)
+        return _run_cli(case_dir)
+
+    # Positive cases: optional effective_at omitted or <= graded_at (2026-11-11T18:00:00+08:00)
+    pos_cases = [
+        ("pos_omitted", None),
+        ("pos_eq_retired", lambda r: r.__setitem__("effective_at", "2026-11-11T09:30:00+08:00")),
+        ("pos_utc_equiv", lambda r: r.__setitem__("effective_at", "2026-11-11T01:30:00Z")),
+        ("pos_before_cutover", lambda r: r.__setitem__("effective_at", "2026-11-11T09:29:59+08:00")),
+        ("pos_eq_graded", lambda r: r.__setitem__("effective_at", "2026-11-11T18:00:00+08:00")),
+    ]
+    for tag, mut in pos_cases:
+        code, rep = _run_with_release(tag, mutator=mut)
+        assert code == 0 and rep["verdict"] == "passed", (tag, rep)
+        assert rep["checks"]["sessions"]["session_count"] >= 20, (tag, rep["checks"]["sessions"])
+        assert rep["checks"]["chain:c1"]["status"] == "passed", (tag, rep["checks"]["chain:c1"])
+        assert rep["checks"]["live_intraday"]["status"] == "passed", (tag, rep["checks"]["live_intraday"])
+
+    # Negative cases: future/after-grading, invalid formats, metadata conflict, and multi-chain isolation
+    neg_cases = [
+        ("neg_2099", lambda r: r.__setitem__("effective_at", "2099-01-01T00:00:00+08:00"), "release_binding_effective_after_grading"),
+        ("neg_1s_after_graded", lambda r: r.__setitem__("effective_at", "2026-11-11T18:00:01+08:00"), "release_binding_effective_after_grading"),
+        ("neg_not_ts", lambda r: r.__setitem__("effective_at", "not-a-timestamp"), "invalid_or_missing_time"),
+        ("neg_none", lambda r: r.__setitem__("effective_at", None), "invalid_or_missing_time"),
+        ("neg_empty", lambda r: r.__setitem__("effective_at", ""), "invalid_or_missing_time"),
+        ("neg_blank", lambda r: r.__setitem__("effective_at", "   "), "invalid_or_missing_time"),
+        ("neg_padded", lambda r: r.__setitem__("effective_at", " 2026-11-11T09:30:00+08:00 "), "invalid_or_missing_time"),
+        ("neg_naive", lambda r: r.__setitem__("effective_at", "2026-11-11T09:30:00"), "invalid_or_missing_time"),
+        ("neg_date_only", lambda r: r.__setitem__("effective_at", "2026-11-11"), "invalid_or_missing_time"),
+        ("neg_int", lambda r: r.__setitem__("effective_at", 12345), "invalid_or_missing_time"),
+        ("neg_bool", lambda r: r.__setitem__("effective_at", True), "invalid_or_missing_time"),
+        ("neg_meta_2099", lambda r: r["metadata"].__setitem__("effective_at", "2099-01-01T00:00:00+08:00"), "release_binding_effective_after_grading"),
+        ("neg_meta_invalid", lambda r: r["metadata"].__setitem__("effective_at", "not-a-timestamp"), "invalid_or_missing_time"),
+        (
+            "neg_top_meta_conflict",
+            lambda r: (
+                r.__setitem__("effective_at", "2026-11-11T09:30:00+08:00"),
+                r["metadata"].__setitem__("effective_at", "2026-11-11T09:31:00+08:00"),
+            ),
+            "release_binding_conflict",
+        ),
+    ]
+    for tag, mut, want_reason in neg_cases:
+        code, rep = _run_with_release(tag, mutator=mut)
+        assert code == 1 and rep["verdict"] == "unproven", (tag, rep)
+        assert rep["checks"]["chain:c1"]["status"] == "unproven", (tag, rep["checks"]["chain:c1"])
+        assert rep["checks"]["chain:c1"]["reason"] == want_reason, (tag, rep["checks"]["chain:c1"])
+        assert rep["checks"]["chain"]["status"] == "unproven", (tag, rep["checks"]["chain"])
+        assert rep["checks"]["live_intraday"]["status"] == "unproven", (tag, rep["checks"]["live_intraday"])
+        assert rep["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable", (tag, rep["checks"]["live_intraday"])
+
+    # Multi-chain isolation: unrelated passing c2 cannot let failed c1 supply live traceability
+    code, rep = _run_with_release(
+        "neg_multichain_isolation",
+        mutator=lambda r: r.__setitem__("effective_at", "2099-01-01T00:00:00+08:00"),
+        with_c2=True,
+    )
+    assert code == 1 and rep["verdict"] == "unproven", rep
+    assert rep["checks"]["chain:c2"]["status"] == "passed", rep["checks"]["chain:c2"]
+    assert rep["checks"]["chain:c1"]["status"] == "unproven", rep["checks"]["chain:c1"]
+    assert rep["checks"]["chain:c1"]["reason"] == "release_binding_effective_after_grading", rep["checks"]["chain:c1"]
+    assert rep["checks"]["live_intraday"]["status"] == "unproven", rep["checks"]["live_intraday"]
+    assert rep["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable", rep["checks"]["live_intraday"]
