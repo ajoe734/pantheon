@@ -4,8 +4,8 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "base_commit": "c5a75df884d1d220310d1685da8adb2d4d0b176d",
-  "tested_source_commit": "163152d2db25b18afccd56446f4d6406ed719903",
+  "base_commit": "d333c797ee4727bf766e0727a8f8bf3befd564cf",
+  "tested_source_commit": "92d19423971159c6758e743fd321c0a47db7b10d",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -269,6 +269,11 @@
         "reopen_bc85f02525": "_norm_has_standalone_event_day in _body_supplies_explicit_trade_day excluded compatible body explicit trade dates when normalized_row carried complete OHLCV + event_time: DailyBarsStore wrote 2 rows on DAY (daily_bars official_row_conflict / 0 bars), while run_files shifted b to 2026-11-11 and passed report (+2026-11-11 minute_missing), 09:00Z initial, 09:30Z/10:00Z readmit, and prior pass/readmitted reruns (unchanged=True, 271 bars), and likewise misrouted close=105 and available_time=2099-11-10T11:00:00Z.",
         "candidate_163152d2db": "_body_supplies_explicit_trade_day removes _norm_has_standalone_event_day exclusion (with meta fallback symbol lookup) so compatible body explicit trade dates take precedence over dateless norm.event_time across daily_bars and run_files, while _standalone_other_event_day_norm_on_complete_body + OfficialRow.conflict_market_claims + _row_conflict_markets preserve cross-market conflict detection on complete-body + standalone other-day norm without ever certifying or borrowing markets for bare/coarse or reverse-day bodies."
       },
+      "outer_event_time_meta_fallback_and_not_traded_repro": {
+        "scenario": "DAY=2026-11-10 a=_line(_quote('2330.TWSE',market='TW')) paired with b=_quote('2330.TPEX',market='TW') with volume/close popped to outer metadata + event_time='2026-11-11T06:30:00Z' across date/trade_date/as_of_date x volume/close x None/{}/partial normalized_row x dict/JSON (36 combos, both orders); 2330.TW body with volume_shares=27100000 + outer volume=26000000 + event_time; dateless norm missing volume/close + outer fallback; single 2330.TWSE + outer trading_status='not_traded' + event_time; supplying outer available_time (2099/11:00Z/malformed); positive TWSE; and foreign/explicit-other-day/no-market-borrow guards.",
+        "reopen_c221f9a1c6": "_resolve_merged_formal_identity/_resolve_envelope_formal_identity gated outer metadata fallback fields (volume, close) with meta_day_compatible -> not _mapping_for_other_day(meta, env_day) under outer event_time='2026-11-11T06:30:00Z', dropping popped volume/close across all 36 combos and key-first outer volume=26000000 over body.volume_shares=27100000, while _effective_trading_status_is_not_traded ignored outer trading_status='not_traded' (daily_bars rejected/conflicted 0 bars while run_files report/initial/readmit/reruns passed 271 bars).",
+        "candidate_92d1942397": "_inner_establishes_formal_day + _outer_meta_fields_day_compatible separate outer metadata fallback applicability (meta_fields_day_compatible for volume, close, trading_status) from outer market borrowing (meta_market_day_compatible) across _effective_trading_status_is_not_traded, _resolve_envelope_formal_identity, and _resolve_merged_formal_identity: all 36 outer-fallback combos, volume_shares vs outer volume, dateless norm fallback, outer not_traded (contradictory_status / 0 rows), and supplying outer available_time match daily_bars across report, full/scoped run_files, initial, readmit, and reruns while keeping foreign, explicit-other-day, session_date, and no-market-borrow guards intact."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -301,6 +306,7 @@
         "Outer-only symbol/symbol_canonical under outer event_time is preserved when composed body/merged supplies trade date without masking explicit other-day/bare/foreign guards, and trading_status == 'not_traded' eligibility (plus close > 0 before volume_shares) is unified across date and formal branches while preserving valid volume_shares and precedence/isolation controls.",
         "Dateless/symbolless body with event_time composes with explicit normalized_row trade_date (_norm_supplies_explicit_trade_day), OfficialDaily._read_snapshot and _load_components read both .jsonl and .jsonl.gz with exact path/line/line_sha256 provenance, and _effective_trading_status_is_not_traded prevents outer meta from resurrecting normalized_row trading_status == 'not_traded' rows.",
         "Compatible body explicit trade dates (trade_date/as_of_date/date) take precedence over dateless standalone event_time normalized_row entries across daily_bars and run_files while keeping certified market_claims separate from conflict_market_claims so complete-body conflicts reject without cross-day market borrowing.",
+        "Outer metadata fallback fields (volume, close, trading_status) apply when compatible inner body/norm establishes an explicit formal trade date even if outer meta carries a different-day event_time (_inner_establishes_formal_day + _outer_meta_fields_day_compatible), while keeping outer market borrowing (meta_market_day_compatible) gated and preserving cross-stock, explicit-other-day, session_date, and supplying available_time restrictions.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -311,7 +317,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 748,
+      "passed": 752,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -324,8 +330,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (748 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 925,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (752 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 929,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
