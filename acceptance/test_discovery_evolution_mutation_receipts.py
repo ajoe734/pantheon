@@ -123,6 +123,7 @@ def _assemble_generated_mutation_receipts(
     family_versions=None,
     conflict_attempts_by_slot=None,
     parent_version="1.0.0",
+    initial_total_trials=0,
 ):
     parent = _factor_parent()
     parent["version"] = parent_version
@@ -203,12 +204,15 @@ def _assemble_generated_mutation_receipts(
     class GeneratorGate:
         def __init__(self):
             self.counts = {}
+            self.initial_total_trials = initial_total_trials
 
         def get_family_trial_count(self, fam):
             return self.counts.get(fam, 0)
 
         def get_family_total_trial_count(self, fam):
-            return sum(v for k, v in self.counts.items() if k == fam or k.startswith(fam + "@"))
+            return self.initial_total_trials + sum(
+                v for k, v in self.counts.items() if k == fam or k.startswith(fam + "@")
+            )
 
         def evaluate_candidate(self, req):
             fam = req["family"]
@@ -893,3 +897,153 @@ def test_non_conflict_build_error_preserves_version_floor(tmp_path):
         "status": "pending",
         "reason": "invalid_child_version",
     }
+
+
+def test_real_generator_early_family_tried_short_batches_rejected_by_cli(tmp_path):
+    retire = sample("retire")
+
+    leading = _assemble_generated_mutation_receipts(
+        pass_slots={0}, fail_slots=set(), initial_total_trials=500
+    )
+    leading_result = leading["run.json"]["evolution_result"]
+    assert leading_result["children"] == [{"index": 0, "built": False, "error": "family_tried"}]
+    assert leading_result["passed"] == []
+    rc_lead, rep_lead = _run_cli(tmp_path / "early_leading", leading, retire)
+    assert rc_lead == 1
+    assert rep_lead["child_oos"] == {"status": "pending", "reason": "incomplete_mutation_search"}
+    assert rep_lead["retirement"]["status"] == "passed"
+
+    mid = _assemble_generated_mutation_receipts(
+        pass_slots={0}, fail_slots=set(), initial_total_trials=499
+    )
+    mid_rows = mid["run.json"]["evolution_result"]["children"]
+    assert len(mid_rows) == 2
+    assert mid_rows[0]["built"] is True
+    assert mid_rows[1] == {"index": 1, "built": False, "error": "family_tried"}
+    rc_mid, rep_mid = _run_cli(tmp_path / "early_mid", mid, retire)
+    assert rc_mid == 1
+    assert rep_mid["child_oos"] == {"status": "pending", "reason": "incomplete_mutation_search"}
+    assert rep_mid["retirement"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("pass_slots,fail_slots", [({1}, set()), (set(), {1})])
+def test_cli_rejects_leading_family_tried_with_subsequent_rows(tmp_path, pass_slots, fail_slots):
+    files = _assemble_generated_mutation_receipts(pass_slots=pass_slots, fail_slots=fail_slots)
+    files["run.json"]["evolution_result"]["children"][0]["error"] = "family_tried"
+    rc, report = _run_cli(tmp_path, files, sample("retire"))
+    assert rc == 1
+    assert report["child_oos"] == {"status": "pending", "reason": "family_tried_not_terminal"}
+    assert report["retirement"]["status"] == "passed"
+
+
+def test_cli_rejects_mid_batch_family_tried_followed_by_built_or_unbuilt_rows(tmp_path):
+    retire = sample("retire")
+
+    mid_fail = _assemble_generated_mutation_receipts(pass_slots={0}, fail_slots={2})
+    mid_fail["run.json"]["evolution_result"]["children"][1]["error"] = "family_tried"
+    rc_fail, rep_fail = _run_cli(tmp_path / "mid_fail", mid_fail, retire)
+    assert rc_fail == 1
+    assert rep_fail["child_oos"] == {"status": "pending", "reason": "family_tried_not_terminal"}
+    assert rep_fail["retirement"]["status"] == "passed"
+
+    mid_pass = _assemble_generated_mutation_receipts(pass_slots={2}, fail_slots={0})
+    mid_pass["run.json"]["evolution_result"]["children"][1]["error"] = "family_tried"
+    rc_pass, rep_pass = _run_cli(tmp_path / "mid_pass", mid_pass, retire)
+    assert rc_pass == 1
+    assert rep_pass["child_oos"] == {"status": "pending", "reason": "family_tried_not_terminal"}
+    assert rep_pass["retirement"]["status"] == "passed"
+
+    for passed in (False, True):
+        unbuilt_tail = sample("mutate", passed)
+        unbuilt_tail["run.json"]["evolution_result"]["children"][1]["error"] = "family_tried"
+        rc_tail, rep_tail = _run_cli(tmp_path / f"unbuilt_tail_{passed}", unbuilt_tail, retire)
+        assert rc_tail == 1
+        assert rep_tail["child_oos"] == {"status": "pending", "reason": "family_tried_not_terminal"}
+        assert rep_tail["retirement"]["status"] == "passed"
+
+    penultimate = sample("mutate", True)
+    penultimate_rows = penultimate["run.json"]["evolution_result"]["children"]
+    penultimate_rows[48]["error"] = "family_tried"
+    penultimate_rows[49]["error"] = "family_tried"
+    rc_pen, rep_pen = _run_cli(tmp_path / "penultimate", penultimate, retire)
+    assert rc_pen == 1
+    assert rep_pen["child_oos"] == {"status": "pending", "reason": "family_tried_not_terminal"}
+    assert rep_pen["retirement"]["status"] == "passed"
+
+
+def test_cli_accepts_terminal_family_tried_at_last_slot_and_rejects_all_unbuilt(tmp_path):
+    retire = sample("retire")
+
+    pass_term = _assemble_generated_mutation_receipts(
+        pass_slots={0}, fail_slots=set(), initial_total_trials=355
+    )
+    pass_rows = pass_term["run.json"]["evolution_result"]["children"]
+    assert len(pass_rows) == 50
+    assert pass_rows[0]["built"] is True and pass_rows[0]["registered"] is True
+    assert pass_rows[49] == {"index": 49, "built": False, "error": "family_tried"}
+    rc_p, rep_p = _run_cli(tmp_path / "pass_term", pass_term, retire)
+    assert rc_p == 0
+    assert rep_p["child_oos"]["status"] == "passed"
+    assert rep_p["child_oos"]["judged"] == 1
+    assert rep_p["child_oos"]["gate_passed"] == 1
+    assert rep_p["retirement"]["status"] == "passed"
+
+    fail_term = _assemble_generated_mutation_receipts(
+        pass_slots=set(), fail_slots={0}, initial_total_trials=355
+    )
+    fail_rows = fail_term["run.json"]["evolution_result"]["children"]
+    assert len(fail_rows) == 50
+    assert fail_rows[0]["built"] is True and fail_rows[0]["registered"] is False
+    assert fail_rows[49] == {"index": 49, "built": False, "error": "family_tried"}
+    rc_f, rep_f = _run_cli(tmp_path / "fail_term", fail_term, retire)
+    assert rc_f == 0
+    assert rep_f["child_oos"]["status"] == "passed"
+    assert rep_f["child_oos"]["judged"] == 1
+    assert rep_f["child_oos"]["gate_passed"] == 0
+    assert rep_f["retirement"]["status"] == "passed"
+
+    all_unbuilt = sample("mutate", False)
+    all_unbuilt_rows = all_unbuilt["run.json"]["evolution_result"]["children"]
+    all_unbuilt_rows[0] = {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    all_unbuilt_rows[49] = {"index": 49, "built": False, "error": "family_tried"}
+    rc_u, rep_u = _run_cli(tmp_path / "all_unbuilt_term", all_unbuilt, retire)
+    assert rc_u == 1
+    assert rep_u["child_oos"] == {"status": "pending", "reason": "no_child_built"}
+    assert rep_u["retirement"]["status"] == "passed"
+
+
+def test_cli_accepts_general_build_error_version_conflict_and_terminal_family_tried(tmp_path):
+    retire = sample("retire")
+
+    rejected = _assemble_generated_mutation_receipts(
+        pass_slots=set(), fail_slots={2}, initial_total_trials=355
+    )
+    r_rows = rejected["run.json"]["evolution_result"]["children"]
+    assert len(r_rows) == 50
+    assert r_rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    assert r_rows[1] == {"index": 1, "built": False, "error": "version_allocation_conflict"}
+    assert r_rows[2]["built"] is True and r_rows[2]["version"] == "1.7.0"
+    assert r_rows[49] == {"index": 49, "built": False, "error": "family_tried"}
+
+    r_rows[1]["error"] = "structural child failed artifact validation: bad"
+    r_rows[2]["version"] = "1.4.0"
+    rc_r, rep_r = _run_cli(tmp_path / "rejected_mixed", rejected, retire)
+    assert rc_r == 0
+    assert rep_r["child_oos"]["status"] == "passed"
+    assert rep_r["child_oos"]["judged"] == 1
+    assert rep_r["child_oos"]["gate_passed"] == 0
+    assert rep_r["retirement"]["status"] == "passed"
+
+    passing = _assemble_generated_mutation_receipts(
+        pass_slots={2}, fail_slots=set(), initial_total_trials=355
+    )
+    p_rows = passing["run.json"]["evolution_result"]["children"]
+    assert len(p_rows) == 50
+    assert p_rows[49] == {"index": 49, "built": False, "error": "family_tried"}
+    p_rows[1]["error"] = "structural child failed artifact validation: bad"
+    rc_p, rep_p = _run_cli(tmp_path / "passing_mixed", passing, retire)
+    assert rc_p == 0
+    assert rep_p["child_oos"]["status"] == "passed"
+    assert rep_p["child_oos"]["judged"] == 1
+    assert rep_p["child_oos"]["gate_passed"] == 1
+    assert rep_p["retirement"]["status"] == "passed"

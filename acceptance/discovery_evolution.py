@@ -338,7 +338,9 @@ class Snapshot:
             if child["built"] is False:
                 error = identifier(child["error"])
                 require(set(child) == {"index", "built", "error"}, "contradictory_unbuilt_child")
-                if error == "version_allocation_conflict":
+                if error == "family_tried":
+                    require(i == len(children) - 1, "family_tried_not_terminal")
+                elif error == "version_allocation_conflict":
                     previous = (previous[0], previous[1] + VERSION_CONFLICT_RETRIES, 0)
                 continue
             require("error" not in child, "contradictory_built_child")
