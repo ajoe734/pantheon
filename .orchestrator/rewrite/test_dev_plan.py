@@ -1087,7 +1087,14 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
     return journal, commit
 
 
-def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path):
+@pytest.mark.parametrize("historical", [False, True], ids=["current", "pre9057"])
+def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path, historical):
+    if historical:
+        # In a disposable archive, place #9057's first-parent dev_plan.py
+        # beside the current editor as pre_9057.py. Only the first edit uses it.
+        previous = pytest.importorskip("rewrite.pre_9057")
+        from rewrite import dev_plan
+
     task = row("scope-revision", generation=1, status="in_progress", owner="Codex", reviewer="Antigravity2",
                previous_delivery="previous-card", review_notes_zh=["Retain CI findings"])
     task["review_requeue_intent"] = api.new_review_requeue_intent(
@@ -1101,7 +1108,10 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
     expected = {key: revision(before, key)}
     heartbeat = "services/research/tests/test_card_gate_evaluation_ready.py"
     edit = dict(id=key, next="Run the heartbeat test", reason="Admit omitted test", include=[heartbeat])
-    revised = board.commit(cfg, expected, [edit])[key]
+    with monkeypatch.context() as first:
+        if historical:
+            first.setattr(dev_plan, "apply_dev_plan", previous.apply_dev_plan)
+        revised = board.commit(cfg, expected, [edit])[key]
     with pytest.raises(ValueError, match="stale plan"):
         board.commit(cfg, expected, [edit])
     updated = store.load_snapshot(journal)["state"]
@@ -1113,23 +1123,58 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
     proof = {"1-" + digest(updated["blockers"][0])[:12]: "Heartbeat test added to scope"}
     resume = dict(id=key, next="Verify the original candidate", reason="Resume engineering",
                   resume=True, cleared=proof)
+    blocked, = before["tasks"]
+    receipt = blocked["review_requeue_intent"]
+    if historical:
+        assert revised["review_requeue_intent"] == receipt and receipt["task_generation"] == 1
+        assert api.task_review_requeue_record(revised) is None
+        history = api.load_logs()
+        first_edit, = [e for e in history if e["type"] == "dev_plan_revised"]
+        assert first_edit["expected_sha256"] == api.task_mutation_cas_digest(blocked)
+        assert first_edit["result_sha256"] == api.task_mutation_cas_digest(revised)
+        assert first_edit["changes"]["generation"] == [1, 2]
+        assert "review_requeue_intent" not in first_edit["changes"]
+        with pytest.raises(ValueError, match="retain active or unverified return") as denial:
+            board.commit(cfg, current, [resume])
+        frames = [frame.name for frame in denial.traceback]
+        assert "bind_return" in frames and "apply_dev_plan" not in frames
+        assert store.load_snapshot(journal)["state"] == updated and api.load_logs() == history
+
+        # A real engineering supplement enters apply_contract without resuming.
+        supplement = dict(id=key, next="Verify the existing branch", reason="Clarify CI coverage",
+                          brief="Rerun Research suite and shard 1 before independent review.")
+        blocked = revised
+        revised = board.commit(cfg, current, [supplement])[key]
+        assert revised["brief"].endswith(supplement["brief"])
+        assert revised["generation"] == 3 and revised["status"] == "blocked"
+        assert "review_requeue_intent" not in revised
+        with pytest.raises(ValueError, match="stale plan"):
+            board.commit(cfg, current, [supplement])
+        updated = store.load_snapshot(journal)["state"]
+        assert updated["blockers"] == before["blockers"] and updated["tasks"] == [revised]
+        current = {key: revision(updated, key)}
+        with pytest.raises(ValueError, match="each current blocker"):
+            board.commit(cfg, current, [resume | {"cleared": {"1-stale": "old blocker"}}])
+        assert api.load_logs()[:len(history)] == history
+
     saved = board.commit(cfg, current, [resume])[key]
     after = store.load_snapshot(journal)
     assert after["state"]["tasks"] == [saved] and after["state"]["blockers"][0]["status"] == "resolved"
-    assert saved["generation"] == 2 and saved["status"] == "in_progress"
+    assert saved["generation"] == revised["generation"] and saved["status"] == "in_progress"
     assert "waiting_for" not in saved and "review_requeue_intent" not in saved
     for field in ("owner", "reviewer", "previous_delivery", "review_notes_zh", "acceptance"):
         assert saved[field] == revised[field] == task[field]
     logs = api.load_logs()
-    native, = [e for e in logs if e["type"] == "dev_plan_revised"]
-    receipt, = [e["review_requeue_intent"] for e in logs if e["type"] == "review_requeue_materialized"]
+    edits = [e for e in logs if e["type"] == "dev_plan_revised"]
+    assert len(edits) == (2 if historical else 1)
+    native = edits[-1]
+    assert [e["review_requeue_intent"] for e in logs if e["type"] == "review_requeue_materialized"] == [receipt]
     assert receipt["status"] == "materialized" and receipt["intent_id"] == task["review_requeue_intent"]["intent_id"]
     assert receipt["queue_event_id"] == original["event_id"] and receipt["event_key"] == original["event_key"]
-    blocked, = before["tasks"]
     assert blocked["review_requeue_intent"] == receipt and "review_requeue_intent" not in revised
     assert native["expected_sha256"] == api.task_mutation_cas_digest(blocked)
     assert native["changes"]["review_requeue_intent"] == [receipt, None]
-    assert native["changes"]["generation"] == [receipt["task_generation"], 2]
+    assert native["changes"]["generation"] == [blocked["generation"], revised["generation"]]
     assert native["result_sha256"] == api.task_mutation_cas_digest(revised)
     resumed, = [e for e in logs if e["type"] == "supervisor_plan_revised" and e.get("cleared")]
     assert resumed["cleared"] == proof and resumed["changes"]["status"] == ["blocked", "in_progress"]
