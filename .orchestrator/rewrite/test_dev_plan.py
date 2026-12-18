@@ -263,8 +263,14 @@ def historical_return():
     return current, blocker, [ack, report, edit]
 
 
-def test_historical_return_archived_without_resume(sandbox, historical_return):
+@pytest.mark.parametrize("supplement", [False, True])
+def test_historical_return_archived_without_resume(sandbox, historical_return, supplement):
     task, blocker, history = historical_return
+    if supplement:
+        original = task["brief"]
+        task["brief"] += "\n\n[Dev engineering supplement]\nCheck the added test."
+        history[-1]["changes"]["brief"] = [original, task["brief"]]
+        history[-1]["result_sha256"] = api.task_mutation_cas_digest(task)
     journal = sandbox(task, blockers=[blocker])
     for entry in history:
         api.append_log(entry)
@@ -290,7 +296,7 @@ def test_historical_return_archived_without_resume(sandbox, historical_return):
     "missing_delivery", "missing_report", "missing_revision", "duplicate", "order", "late", "wrong_queue",
     "event_id", "expected_sha256", "result_sha256", "actor", "extra_field", "after", "before", "generation",
     "owner", "reviewer", "previous_delivery", "blocker", "pending", "manual_hold", "review_decision_intent",
-    "lease", "worker", "queue",
+    "lease", "worker", "queue", "brief_rewrite", "brief_truncated", "brief_marker", "brief_blank",
 ])
 def test_historical_return_refuses_incomplete_proof(sandbox, historical_return, deny):
     task, blocker, history = historical_return
@@ -312,6 +318,17 @@ def test_historical_return_refuses_incomplete_proof(sandbox, historical_return, 
         edit["agent"] = "Codex"
     elif deny == "extra_field":
         edit["changes"]["reviewer"] = ["Antigravity", task["reviewer"]]
+    elif deny.startswith("brief_"):
+        original = task["brief"]
+        marker = "\n\n[Dev engineering supplement]\n"
+        task["brief"] = {
+            "brief_rewrite": "New goal." + marker + "Check test",
+            "brief_truncated": original.rstrip() + marker + "Check test",
+            "brief_marker": original + "\n\nCheck test",
+            "brief_blank": original + marker + " \n",
+        }[deny]
+        edit["changes"]["brief"] = [original, task["brief"]]
+        edit["result_sha256"] = api.task_mutation_cas_digest(task)
     elif deny in {"before", "after"}:
         edit["changes"]["artifacts"][int(deny == "after")] = ["other.py"]
     elif deny == "generation":
@@ -1183,8 +1200,9 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
     return journal, commit
 
 
-@pytest.mark.parametrize("historical", [False, True], ids=["current", "pre9057"])
-def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path, historical):
+@pytest.mark.parametrize("case", ["current", "pre9057", "dev8", "legacy_missing_keys"])
+def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path, case):
+    historical = case != "current"
     if historical:
         # In a disposable archive, place #9057's first-parent dev_plan.py
         # beside the current editor as pre_9057.py. Only the first edit uses it.
@@ -1193,6 +1211,8 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
 
     task = row("scope-revision", generation=1, status="in_progress", owner="Codex", reviewer="Antigravity2",
                previous_delivery="previous-card", review_notes_zh=["Retain CI findings"])
+    if case == "legacy_missing_keys":
+        del task["brief"], task["generation"]
     task["review_requeue_intent"] = api.new_review_requeue_intent(
         task["id"], 1, task["owner"], task["reviewer"], "Human/Ops", "CI failed", "2026-12-17T07:58:00Z")
     journal = sandbox(task)
@@ -1204,6 +1224,8 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
     expected = {key: revision(before, key)}
     heartbeat = "services/research/tests/test_card_gate_evaluation_ready.py"
     edit = dict(id=key, next="Run the heartbeat test", reason="Admit omitted test", include=[heartbeat])
+    if case in {"dev8", "legacy_missing_keys"}:
+        edit["brief"] = "Include the heartbeat test in the candidate."
     with monkeypatch.context() as first:
         if historical:
             first.setattr(dev_plan, "apply_dev_plan", previous.apply_dev_plan)
@@ -1229,7 +1251,11 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
         first_edit, = [e for e in history if e["type"] == "dev_plan_revised"]
         assert first_edit["expected_sha256"] == api.task_mutation_cas_digest(blocked)
         assert first_edit["result_sha256"] == api.task_mutation_cas_digest(revised)
-        assert first_edit["changes"]["generation"] == [1, 2]
+        assert first_edit["changes"]["generation"] == [task.get("generation"), 2]
+        if "brief" in edit:
+            expected_brief = task.get("brief", "") + "\n\n[Dev engineering supplement]\n" + edit["brief"]
+            assert first_edit["changes"]["brief"] == [task.get("brief"), expected_brief]
+            assert revised["brief"] == expected_brief
         assert "review_requeue_intent" not in first_edit["changes"]
         with pytest.raises(ValueError, match="retain active or unverified return") as denial:
             board.commit(cfg, current, [resume])
@@ -1242,7 +1268,7 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
                           brief="Rerun Research suite and shard 1 before independent review.")
         blocked = revised
         revised = board.commit(cfg, current, [supplement])[key]
-        assert revised["brief"].endswith(supplement["brief"])
+        assert revised["brief"] == blocked["brief"] + "\n\n[Dev engineering supplement]\n" + supplement["brief"]
         assert revised["generation"] == 3 and revised["status"] == "blocked"
         assert "review_requeue_intent" not in revised
         with pytest.raises(ValueError, match="stale plan"):
