@@ -46,7 +46,33 @@
     "local_file": {"command": "python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600 --files-from <list containing only scripts/test_cleanup_market_run_files.py>", "exit": 0, "passed": 44, "skipped": 16},
     "local_batch": {"command": "Same runner with the 10-file batch selected by plan_batches and an outer timeout of 180 seconds", "exit": 124, "result": "Timed out during test_dev_acceptance_stage.py. No pass claimed. Full shard and required checks belong to Branch CI on the PR head."}
   },
+  "ci_return": {
+    "pr": 9056,
+    "previous_head": "21bbff0c0a16e272df766d0b64d320eeb5959a63",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50228709673/job/154913575460",
+    "shard_1": {"exit": 1, "files_passed": 467, "files_failed": 1, "batches": 100, "cleanup_passed": 44, "cleanup_skipped": 16, "recount_passed": 85, "recount_failed": 1},
+    "reproduction": {
+      "command": "python -m pytest -q --tb=short scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps",
+      "exit": 1,
+      "result": "Reproduced the only failing file at line 5001. The HTTP test expected a future observation, but 2026-12-18T03:00:00Z had already passed on the runner."
+    },
+    "sync": "Merged dev 3565db14a68c8d7e63f4f937addaefb0d05bffa8 at 75be8158e767962fc30c672c59d0b630dbb9675d. PR #9055 (DEV-FIX-3389937FFDF6D04E) pins the clock. Both cleanup blobs above are unchanged.",
+    "after_sync": {
+      "worker": {"command": "python -m pytest -q -rs --tb=short scripts/test_cleanup_market_run_files.py scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps", "exit": 0, "passed": 61, "skipped": 0},
+      "related": {"command": "Repeat validation.related.command", "exit": 0, "passed": 3, "skipped": 0},
+      "inventory": {"command": "python scripts/ci_test_inventory.py check", "exit": 0, "shard": 1, "files": 468, "batches": 100},
+      "local_sweep": {
+        "command": "python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600 --files-from <two files below>",
+        "environment": "Isolated branch-ci.yml sweep dependencies, Python 3.12.3, pytest 9.2.0, no PyArrow",
+        "exit": 0,
+        "scripts/test_cleanup_market_run_files.py": {"passed": 44, "skipped": 16},
+        "scripts/test_verify_evolution_owner_recount.py": {"passed": 86, "skipped": 0}
+      }
+    },
+    "handoff": "Antigravity2 must review the new PR head. Collect the full Branch CI result on that head for DEV-FIX-9A3336D32F423D60 before revalidating its original candidate."
+  },
   "residual_findings": [
+    "The previous shard logged a BFF batch isolation warning at 05:10:11Z. All ten files from test_cockpit_pnl_today_reasons.py through test_deployments_list_bounded_stage_truth.py passed individually. Track separately if repeated.",
     "The sweep dependency set omits PyArrow. Its 16 Parquet cases still need the provisioned worker environment for full coverage.",
     "The research publisher also enumerates normalized copies of keyed datasets while present, including tw_institutional_flow. Confirm version retention with the research-store owner before any hosted retirement. No research-store source or keyed cleanup policy changed here."
   ]
