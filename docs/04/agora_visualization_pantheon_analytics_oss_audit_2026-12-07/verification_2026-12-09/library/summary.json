@@ -1,0 +1,329 @@
+{
+  "source_pin": "341f2bc0f49400f1801c65a185bb80eef155e925",
+  "audit_date": "2026-12-09 Asia/Taipei",
+  "existing_unique_counts": {
+    "passed": 203,
+    "failed": 1,
+    "skipped": 0,
+    "total": 204
+  },
+  "new_unique_counts": {
+    "passed": 3,
+    "failed": 6,
+    "skipped": 0,
+    "total": 9
+  },
+  "duplicate_run": "canonical_vega_recheck repeats L-VEGA-21, not another unique case",
+  "observational_passes": [
+    "L-INGRESS",
+    "L-SEARCH-260K"
+  ],
+  "new_case_ids": [
+    "L-INGRESS",
+    "L-SEARCH-260K",
+    "L-ENTITLEMENT",
+    "L-VEGA-21",
+    "L-REPLAY-META-library_asset",
+    "L-REPLAY-META-workspace_proposal",
+    "L-REPLAY-QUOTA-user_bytes",
+    "L-REPLAY-QUOTA-tenant_bytes",
+    "L-REPLAY-QUOTA-daily_payload_writes"
+  ],
+  "product_files_changed": false,
+  "hosted_writes": false,
+  "taskstore_writes": false,
+  "private_pg_stopped": true,
+  "runs": [
+    {
+      "label": "trading_room",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "1",
+        "skipped": "0",
+        "tests": "192",
+        "time": "97.052",
+        "timestamp": "2026-12-09T20:54:26.532937+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_migration_creates_ten_library_tables_and_is_idempotent",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "failed"
+        },
+        {
+          "name": "test_pg16_audit_case_1_crash_before_commit_rolls_back_workspace_and_library",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_2_crash_after_commit_replays_exact_immutable_response_across_restart",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_3_concurrent_identical_retries_serialize_and_execute_once",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_4_idempotency_key_reuse_with_different_payload_or_if_match_returns_409",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_5_concurrent_workspace_edits_same_if_match_one_wins_one_412",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_6_concurrent_initial_create_accepts_one_workspace_one_412",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_7_validation_auth_cas_failure_never_poisons_idempotency_key",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_pg16_audit_case_8_cross_tenant_and_cross_user_isolation_zero_writes",
+          "classname": "services.control-plane.bff.agora.trading_room.test_library_normalized_pg",
+          "status": "passed"
+        },
+        {
+          "name": "test_same_instance_concurrent_writes_and_reads_lose_nothing",
+          "classname": "services.control-plane.bff.agora.trading_room.test_postgres_store",
+          "status": "passed"
+        },
+        {
+          "name": "test_uncommitted_write_is_invisible_to_other_requests_and_rolls_back_cleanly",
+          "classname": "services.control-plane.bff.agora.trading_room.test_postgres_store",
+          "status": "passed"
+        }
+      ],
+      "metadata": "trading_room.run.json",
+      "log": "trading_room.log",
+      "junit": "trading_room.junit.xml"
+    },
+    {
+      "label": "runtime_status",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "tests": "12",
+        "time": "2.534",
+        "timestamp": "2026-12-09T20:56:37.074242+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_manifest_canonical_digest_and_dependency_sensitivity",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_manifest_rejects_invalid_shapes_and_limits",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_memory_records_lifecycle_and_emergency_revocation_bypasses_ordinary_quota",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_memory_records_prune_preserves_revocation_tombstones",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_storage_manifest_registers_plugin_records_bounded_with_exact_migration_digest",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_http_post_and_get_authorized_allow_unchanged_and_120s_lease",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_http_auth_context_masking_revision_conflict_validation_and_oversize",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_http_plugin_revocation_and_deprecation_invalidate_known_revision",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_http_library_tombstone_vs_unlisted_and_library_preview_context",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_http_widget_revision_proposal_and_real_registry_v2_mismatch_and_host_api",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_http_fail_closed_on_missing_authority_backend_error_and_rate_limit",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        },
+        {
+          "name": "test_postgres_migration_002_idempotent_lifecycle_quota_and_http_e2e",
+          "classname": "services.control-plane.bff.agora.test_widget_runtime_status",
+          "status": "passed"
+        }
+      ],
+      "metadata": "runtime_status.run.json",
+      "log": "runtime_status.log",
+      "junit": "runtime_status.junit.xml"
+    },
+    {
+      "label": "audit_probes",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "tests": "2",
+        "time": "6.021",
+        "timestamp": "2026-12-09T20:58:03.299151+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_observation_dependency_metadata_http_ingress",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "passed"
+        },
+        {
+          "name": "test_observation_search_260k_plan",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "passed"
+        }
+      ],
+      "metadata": "audit_probes.run.json",
+      "log": "audit_probes.log",
+      "junit": "audit_probes.junit.xml"
+    },
+    {
+      "label": "admission_controls",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "1",
+        "skipped": "0",
+        "tests": "2",
+        "time": "2.385",
+        "timestamp": "2026-12-09T20:59:37.182598+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_observation_canonical_vega_to_library_boundary",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        },
+        {
+          "name": "test_governed_entitlement_http_positive_negative_and_recheck",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "passed"
+        }
+      ],
+      "metadata": "admission_controls.run.json",
+      "log": "admission_controls.log",
+      "junit": "admission_controls.junit.xml"
+    },
+    {
+      "label": "canonical_vega_recheck",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "1",
+        "skipped": "0",
+        "tests": "1",
+        "time": "1.140",
+        "timestamp": "2026-12-09T21:00:32.634163+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_observation_canonical_vega_to_library_boundary",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        }
+      ],
+      "metadata": "canonical_vega_recheck.run.json",
+      "log": "canonical_vega_recheck.log",
+      "junit": "canonical_vega_recheck.junit.xml"
+    },
+    {
+      "label": "replay_metadata",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "2",
+        "skipped": "0",
+        "tests": "2",
+        "time": "1.600",
+        "timestamp": "2026-12-09T21:02:26.161930+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_exact_envelope_replay_when_clock_advances[library_asset]",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        },
+        {
+          "name": "test_exact_envelope_replay_when_clock_advances[workspace_proposal]",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        }
+      ],
+      "metadata": "replay_metadata.run.json",
+      "log": "replay_metadata.log",
+      "junit": "replay_metadata.junit.xml"
+    },
+    {
+      "label": "replay_quota",
+      "counts": {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "3",
+        "skipped": "0",
+        "tests": "3",
+        "time": "3.252",
+        "timestamp": "2026-12-09T21:04:51.988411+08:00",
+        "hostname": "7395fa9860f5"
+      },
+      "cases": [
+        {
+          "name": "test_library_apply_replay_payload_respects_shared_budget[user_bytes]",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        },
+        {
+          "name": "test_library_apply_replay_payload_respects_shared_budget[tenant_bytes]",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        },
+        {
+          "name": "test_library_apply_replay_payload_respects_shared_budget[daily_payload_writes]",
+          "classname": "audit5_evidence.library.test_audit_probes",
+          "status": "failed"
+        }
+      ],
+      "metadata": "replay_quota.run.json",
+      "log": "replay_quota.log",
+      "junit": "replay_quota.junit.xml"
+    }
+  ]
+}

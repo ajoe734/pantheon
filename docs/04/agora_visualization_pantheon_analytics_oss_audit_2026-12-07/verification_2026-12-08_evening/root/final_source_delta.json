@@ -1,0 +1,20 @@
+{
+  "tested_backend": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "latest_backend_observed_at_2026_12_08T21_37_51_Taipei": "b864513c185a599a4561b424e6699aa509060f92",
+  "frontend_unchanged": "1f228445b71639d45729e6420c54a040d8726f6b",
+  "paths_compared": [
+    "services/control-plane/bff/agora",
+    "services/control-plane/bff/core/app_factory.py",
+    "services/control-plane/specs/agora",
+    "services/registry",
+    "integrations/openclaw/skills/agora/trading_room_workspace",
+    "deploy/caddy",
+    "deploy/Caddyfile",
+    "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+    "scripts/acceptance/agora-viz-v22-hosted-acceptance",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07"
+  ],
+  "relevant_source_diff": "",
+  "all_changed_files": "M\tdocs/operations/problem-register.md\n",
+  "claim": "No additional full test run at newer HEAD; scoped source comparison only."
+}

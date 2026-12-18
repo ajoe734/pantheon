@@ -1,0 +1,29 @@
+{
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "command": [
+    "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+    "/workspace/scratch/cf851ce4a273/verify3_evidence/data/extra_probes.py",
+    "--benchmark-child"
+  ],
+  "timeout_seconds": 15,
+  "returncode": 0,
+  "subprocess_wall_seconds": 0.9656921920013701,
+  "result": {
+    "operation": "single ts_corr node, first evaluation in fresh subprocess",
+    "input_count_per_feature": 5503,
+    "feature_count": 2,
+    "rolling_window": 504,
+    "finite_output_bars": 5000,
+    "warmup_count": 503,
+    "total_points": 5503,
+    "ast_depth": 2,
+    "ast_nodes": 4,
+    "wall_seconds": 0.6814909259992419,
+    "cpu_seconds": 0.681516413,
+    "max_rss_kib": 42932,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "logical_cpu_count_visible": 9,
+    "limitations": "One local cold calculation, no concurrency, hosted access, deadline/SLO or production DoS inference. The 15-second subprocess timeout belongs to this audit harness, not the product."
+  }
+}

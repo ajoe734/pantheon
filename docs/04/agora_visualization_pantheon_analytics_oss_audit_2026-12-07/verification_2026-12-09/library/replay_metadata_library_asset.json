@@ -1,0 +1,76 @@
+{
+  "case_id": "L-REPLAY-META-library_asset",
+  "url": "/bff/agora/library/assets",
+  "first_status": 201,
+  "replay_status": 201,
+  "first_body": {
+    "data": {
+      "asset": {
+        "assetId": "liba_18135487de53",
+        "assetKind": "widget",
+        "visibility": "private",
+        "status": "draft",
+        "title": "clock advance",
+        "description": "",
+        "categories": [],
+        "tags": [],
+        "latestReleaseId": null,
+        "latestReleaseNumber": 0,
+        "sensitivity": "user_private",
+        "canExport": false,
+        "originType": "authored",
+        "originRef": null,
+        "attributionVerified": false,
+        "publisherUserId": "u1",
+        "createdAt": "2026-06-22T10:00:00Z",
+        "updatedAt": "2026-06-22T10:00:00Z",
+        "etag": "\"lib-asset:liba_18135487de53:v1:1f11fa2d\"",
+        "currentDraftRevisionId": "librev_ccd4d2b15941",
+        "releases": []
+      }
+    },
+    "meta": {
+      "snapshot_at": "2026-06-22T10:00:00Z",
+      "capability": "agora.library.v1",
+      "etag": "\"lib-asset:liba_18135487de53:v1:1f11fa2d\""
+    }
+  },
+  "replay_body": {
+    "data": {
+      "asset": {
+        "etag": "\"lib-asset:liba_18135487de53:v1:1f11fa2d\"",
+        "tags": [],
+        "title": "clock advance",
+        "status": "draft",
+        "assetId": "liba_18135487de53",
+        "releases": [],
+        "assetKind": "widget",
+        "canExport": false,
+        "createdAt": "2026-06-22T10:00:00Z",
+        "originRef": null,
+        "updatedAt": "2026-06-22T10:00:00Z",
+        "categories": [],
+        "originType": "authored",
+        "visibility": "private",
+        "description": "",
+        "sensitivity": "user_private",
+        "latestReleaseId": null,
+        "publisherUserId": "u1",
+        "attributionVerified": false,
+        "latestReleaseNumber": 0,
+        "currentDraftRevisionId": "librev_ccd4d2b15941"
+      }
+    },
+    "meta": {
+      "snapshot_at": "2026-06-22T10:00:01Z",
+      "capability": "agora.library.v1",
+      "etag": "\"lib-asset:liba_18135487de53:v1:1f11fa2d\""
+    }
+  },
+  "first_etag": "\"lib-asset:liba_18135487de53:v1:1f11fa2d\"",
+  "replay_etag": "\"lib-asset:liba_18135487de53:v1:1f11fa2d\"",
+  "idempotency_replayed": "true",
+  "data_unchanged": true,
+  "entire_envelope_unchanged": false,
+  "spec_reference": "SD_FREEZE_LIBRARY_PERSISTENCE §1.6, line 230: persist original response metadata; never substitute a new clock value"
+}

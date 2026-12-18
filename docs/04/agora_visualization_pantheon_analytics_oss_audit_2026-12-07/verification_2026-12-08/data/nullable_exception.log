@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "/workspace/scratch/cf851ce4a273/verify3_evidence/data/extra_probes.py", line 67, in main
+    fr.evaluate_factor_series({'ref': 'close'}, {'close': [None, 2]}, {}, ['2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z'])
+  File "/workspace/scratch/cf851ce4a273/verify3_data/services/registry/factor_rule.py", line 2021, in evaluate_factor_series
+    tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+                                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/scratch/cf851ce4a273/verify3_data/services/registry/factor_rule.py", line 2021, in <genexpr>
+    tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+                                                               ^^^^^^^^
+TypeError: float() argument must be a string or a real number, not 'NoneType'

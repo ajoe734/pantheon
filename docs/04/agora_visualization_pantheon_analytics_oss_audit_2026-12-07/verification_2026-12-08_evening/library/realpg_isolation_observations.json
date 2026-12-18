@@ -1,0 +1,29 @@
+{
+  "sequential_http_control": {
+    "mutation_status": 201,
+    "fresh_instance_status": 200,
+    "durable_asset": true
+  },
+  "same_instance_lost_successful_write": {
+    "mutation_status": 201,
+    "fresh_read_status": 404,
+    "durable_asset": false,
+    "source_schema": "verify4_http_3080b55f84f2",
+    "driver": "psycopg",
+    "real_postgresql": true
+  },
+  "same_instance_dirty_read_before_rollback": {
+    "direct_database_title_during": "original",
+    "http_title_during": "uncommitted",
+    "http_title_after": "original",
+    "durable_rollback_preserved": true,
+    "real_postgresql": true
+  },
+  "two_instances_cas_control": {
+    "status_codes": [
+      200,
+      412
+    ],
+    "real_postgresql": true
+  }
+}

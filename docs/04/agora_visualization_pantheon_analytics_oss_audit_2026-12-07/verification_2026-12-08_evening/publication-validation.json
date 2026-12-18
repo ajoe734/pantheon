@@ -1,0 +1,13 @@
+{
+  "status": "pass",
+  "original_evidence_files_verified": 92,
+  "authored_documents_checked": 7,
+  "local_links_checked": 76,
+  "product_cases": 776,
+  "passed": 741,
+  "failed": 35,
+  "existing": 703,
+  "extra": 73,
+  "validator_cases_separate": 29,
+  "product_tracked_diff_clean": true
+}

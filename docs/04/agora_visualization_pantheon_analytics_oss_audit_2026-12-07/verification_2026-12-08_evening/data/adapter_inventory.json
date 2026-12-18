@@ -1,0 +1,121 @@
+{
+  "source_sha": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "registry_version": "widget_registry.v2",
+  "registry_entries": 43,
+  "registered_adapters": 8,
+  "same_widget_type_matches": 5,
+  "matching_widget_types": [
+    "candidate_funnel",
+    "candidate_ranking_table",
+    "evidence_trace",
+    "factor_series",
+    "signal_decision_queue"
+  ],
+  "store_bound_matching_types": [
+    "candidate_funnel",
+    "candidate_ranking_table",
+    "evidence_trace",
+    "signal_decision_queue"
+  ],
+  "matching_but_unwired_factor": true,
+  "unmatched_registry_type_count": 38,
+  "unmatched_registry_types": [
+    "backtest_summary",
+    "branch_accumulation_heatmap",
+    "branch_flow_price_overlay",
+    "branch_migration_sankey",
+    "branch_profitability_table",
+    "breakout_candidate_queue",
+    "candlestick_setup",
+    "catalyst_timeline",
+    "cointegration_stability",
+    "confidence_decomposition",
+    "event_lead_distribution",
+    "event_lead_timeline",
+    "execution_schedule",
+    "expected_value_distribution",
+    "greeks_risk_grid",
+    "insider_branch_probability_graph",
+    "liquidity_capacity",
+    "peer_laggard_scatter",
+    "performance_attribution",
+    "position_action_queue",
+    "position_pyramid_plan",
+    "regime_probability",
+    "related_branch_network",
+    "relative_return_matrix",
+    "research_progress",
+    "risk_invalidation_panel",
+    "servant_assessment",
+    "shadow_scoreboard",
+    "slippage_impact",
+    "spread_zscore",
+    "strategy_completeness_map",
+    "strategy_status_summary",
+    "supply_chain_graph",
+    "version_comparison",
+    "volatility_regime",
+    "volatility_surface",
+    "winner_branch_score_breakdown",
+    "winner_branch_scoreboard"
+  ],
+  "adapters": [
+    {
+      "widget_type": "strategy_performance",
+      "source_name": "agora.trading_data.strategy_performance",
+      "registry_type_present": false,
+      "source_allowed_by_registry": false,
+      "production_source_binding": "data_provider remains None in default service registration"
+    },
+    {
+      "widget_type": "account_positions",
+      "source_name": "agora.trading_data.account_positions",
+      "registry_type_present": false,
+      "source_allowed_by_registry": false,
+      "production_source_binding": "data_provider remains None in default service registration"
+    },
+    {
+      "widget_type": "risk_metrics",
+      "source_name": "agora.trading_data.risk_metrics",
+      "registry_type_present": false,
+      "source_allowed_by_registry": false,
+      "production_source_binding": "data_provider remains None in default service registration"
+    },
+    {
+      "widget_type": "signal_decision_queue",
+      "source_name": "agora.trading.events",
+      "registry_type_present": true,
+      "source_allowed_by_registry": true,
+      "production_source_binding": "create_agora_router -> make_trading_room_store -> TradingDataService.trading_room_store -> list_decision_events(scope, strategy_id)"
+    },
+    {
+      "widget_type": "candidate_funnel",
+      "source_name": "agora.candidate.members",
+      "registry_type_present": true,
+      "source_allowed_by_registry": true,
+      "production_source_binding": "create_agora_router -> create_research_router.store -> TradingDataService.research_store -> list_candidate_pools(tenant_id,user_id,strategy_id)"
+    },
+    {
+      "widget_type": "candidate_ranking_table",
+      "source_name": "agora.candidate.members",
+      "registry_type_present": true,
+      "source_allowed_by_registry": true,
+      "production_source_binding": "create_agora_router -> create_research_router.store -> TradingDataService.research_store -> list_candidate_pools(tenant_id,user_id,strategy_id)"
+    },
+    {
+      "widget_type": "evidence_trace",
+      "source_name": "agora.research.evidence_refs",
+      "registry_type_present": true,
+      "source_allowed_by_registry": true,
+      "production_source_binding": "create_agora_router -> create_research_router.store -> TradingDataService.research_store -> _read_scoped_plans"
+    },
+    {
+      "widget_type": "factor_series",
+      "source_name": "agora.factor.series",
+      "registry_type_present": true,
+      "source_allowed_by_registry": true,
+      "production_source_binding": "Factor rule/dataset/entitlement hooks are not passed by production app_factory"
+    }
+  ],
+  "coverage_limit": "These are source-level registrations and default factory bindings, not hosted availability or an assertion that every unmatched widget has no other supported data path. No 43-widget authorized journey has run."
+}

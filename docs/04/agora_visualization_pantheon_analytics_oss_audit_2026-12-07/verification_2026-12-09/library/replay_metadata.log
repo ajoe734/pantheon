@@ -1,0 +1,91 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+________ test_exact_envelope_replay_when_clock_advances[library_asset] _________
+
+surface = 'library_asset'
+
+    @pytest.mark.parametrize('surface', ['library_asset', 'workspace_proposal'])
+    def test_exact_envelope_replay_when_clock_advances(surface):
+        """L-REPLAY-META: §1.6 freezes original metadata, not only data and ETag."""
+        store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_replay_' + uuid.uuid4().hex[:10])
+        clock=Clock()
+        client=make_app(store,clock)
+        if surface=='library_asset':
+            ws=make_workspace(client)
+            url='/bff/agora/library/assets'
+            body={'assetKind':'widget','title':'clock advance','payload':sample_widget(ws['workspace'])}
+        else:
+            url='/bff/agora/strategies/clock-check/trading-room/proposals'
+            body={'strategyVersion':'V4'}
+        headers=h(**{'Idempotency-Key':idem()})
+        first=client.post(url,headers=headers,json=body)
+        assert first.status_code==201,first.text
+        clock.iso='2026-06-22T10:00:01Z'
+        replay=client.post(url,headers=headers,json=body)
+        assert replay.status_code==201,replay.text
+        report={'case_id':'L-REPLAY-META-'+surface,'url':url,'first_status':first.status_code,'replay_status':replay.status_code,
+                'first_body':first.json(),'replay_body':replay.json(),
+                'first_etag':first.headers.get('etag'),'replay_etag':replay.headers.get('etag'),
+                'idempotency_replayed':replay.headers.get('idempotency-replayed'),
+                'data_unchanged':first.json()['data']==replay.json()['data'],
+                'entire_envelope_unchanged':first.json()==replay.json(),
+                'spec_reference':'SD_FREEZE_LIBRARY_PERSISTENCE §1.6, line 230: persist original response metadata; never substitute a new clock value'}
+        (OUT/f'replay_metadata_{surface}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+        assert report['data_unchanged'] and report['first_etag']==report['replay_etag']
+>       assert report['entire_envelope_unchanged'], 'Idempotent replay substituted current meta.snapshot_at'
+E       AssertionError: Idempotent replay substituted current meta.snapshot_at
+E       assert False
+
+../audit5_evidence/library/test_audit_probes.py:226: AssertionError
+______ test_exact_envelope_replay_when_clock_advances[workspace_proposal] ______
+
+surface = 'workspace_proposal'
+
+    @pytest.mark.parametrize('surface', ['library_asset', 'workspace_proposal'])
+    def test_exact_envelope_replay_when_clock_advances(surface):
+        """L-REPLAY-META: §1.6 freezes original metadata, not only data and ETag."""
+        store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_replay_' + uuid.uuid4().hex[:10])
+        clock=Clock()
+        client=make_app(store,clock)
+        if surface=='library_asset':
+            ws=make_workspace(client)
+            url='/bff/agora/library/assets'
+            body={'assetKind':'widget','title':'clock advance','payload':sample_widget(ws['workspace'])}
+        else:
+            url='/bff/agora/strategies/clock-check/trading-room/proposals'
+            body={'strategyVersion':'V4'}
+        headers=h(**{'Idempotency-Key':idem()})
+        first=client.post(url,headers=headers,json=body)
+        assert first.status_code==201,first.text
+        clock.iso='2026-06-22T10:00:01Z'
+        replay=client.post(url,headers=headers,json=body)
+        assert replay.status_code==201,replay.text
+        report={'case_id':'L-REPLAY-META-'+surface,'url':url,'first_status':first.status_code,'replay_status':replay.status_code,
+                'first_body':first.json(),'replay_body':replay.json(),
+                'first_etag':first.headers.get('etag'),'replay_etag':replay.headers.get('etag'),
+                'idempotency_replayed':replay.headers.get('idempotency-replayed'),
+                'data_unchanged':first.json()['data']==replay.json()['data'],
+                'entire_envelope_unchanged':first.json()==replay.json(),
+                'spec_reference':'SD_FREEZE_LIBRARY_PERSISTENCE §1.6, line 230: persist original response metadata; never substitute a new clock value'}
+        (OUT/f'replay_metadata_{surface}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+        assert report['data_unchanged'] and report['first_etag']==report['replay_etag']
+>       assert report['entire_envelope_unchanged'], 'Idempotent replay substituted current meta.snapshot_at'
+E       AssertionError: Idempotent replay substituted current meta.snapshot_at
+E       assert False
+
+../audit5_evidence/library/test_audit_probes.py:226: AssertionError
+=============================== warnings summary ===============================
+../audit5_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /workspace/scratch/cf851ce4a273/audit5_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+audit5_evidence/library/test_audit_probes.py::test_exact_envelope_replay_when_clock_advances[library_asset]
+audit5_evidence/library/test_audit_probes.py::test_exact_envelope_replay_when_clock_advances[library_asset]
+  /workspace/scratch/cf851ce4a273/audit5_be/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ../audit5_evidence/library/test_audit_probes.py::test_exact_envelope_replay_when_clock_advances[library_asset]
+FAILED ../audit5_evidence/library/test_audit_probes.py::test_exact_envelope_replay_when_clock_advances[workspace_proposal]
+2 failed, 4 deselected, 3 warnings in 1.60s

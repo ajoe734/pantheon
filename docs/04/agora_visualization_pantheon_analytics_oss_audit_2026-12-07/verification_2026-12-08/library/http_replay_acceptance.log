@@ -1,0 +1,170 @@
+/workspace/scratch/cf851ce4a273/verify3_venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+..FFFF                                                                   [100%]
+=================================== FAILURES ===================================
+__ test_workspace_replay_after_later_write_preserves_original_result[memory] ___
+
+backend = 'memory'
+
+    @pytest.mark.parametrize('backend', ['memory', 'postgres'])
+    def test_workspace_replay_after_later_write_preserves_original_result(backend):
+        client, store, ws = context(backend)
+        url = f"/bff/agora/trading-room/workspaces/{ws['workspace']['id']}/layout"
+        first_headers = h(**{'If-Match': ws['etag'], 'Idempotency-Key': idem()})
+        first_body = move_body(ws['workspace'], 1)
+        first = client.patch(url, headers=first_headers, json=first_body)
+        assert first.status_code == 200, first.text
+        later = client.patch(url, headers=h(**{'If-Match': first.headers['etag'], 'Idempotency-Key': idem()}),
+                             json=move_body(ws['workspace'], 2))
+        assert later.status_code == 200, later.text
+        replay = client.patch(url, headers=first_headers, json=first_body)
+        assert replay.status_code == 200, replay.text
+        record('workspace_after_later_write.' + backend, first_version=first.json()['data']['dashboardVersion'],
+               later_version=later.json()['data']['dashboardVersion'], replay_version=replay.json()['data']['dashboardVersion'],
+               replay_header=replay.headers.get('Idempotency-Replayed'), first_etag=first.headers['etag'],
+               later_etag=later.headers['etag'], replay_etag=replay.headers['etag'],
+               data_equal=first.json()['data'] == replay.json()['data'])
+>       assert replay.json()['data'] == first.json()['data'], 'replay returned later Workspace state under the original ETag'
+E       AssertionError: replay returned later Workspace state under the original ETag
+E       assert {'id': 'trw_9...n': 'V4', ...} == {'id': 'trw_9...n': 'V4', ...}
+E         
+E         Omitting 10 identical items, use -vv to show
+E         Differing items:
+E         {'dashboardVersion': 3} != {'dashboardVersion': 2}
+E         Use -v to get more diff
+
+../verify3_evidence/library/test_http_replay.py:81: AssertionError
+_ test_workspace_replay_after_later_write_preserves_original_result[postgres] __
+
+backend = 'postgres'
+
+    @pytest.mark.parametrize('backend', ['memory', 'postgres'])
+    def test_workspace_replay_after_later_write_preserves_original_result(backend):
+        client, store, ws = context(backend)
+        url = f"/bff/agora/trading-room/workspaces/{ws['workspace']['id']}/layout"
+        first_headers = h(**{'If-Match': ws['etag'], 'Idempotency-Key': idem()})
+        first_body = move_body(ws['workspace'], 1)
+        first = client.patch(url, headers=first_headers, json=first_body)
+        assert first.status_code == 200, first.text
+        later = client.patch(url, headers=h(**{'If-Match': first.headers['etag'], 'Idempotency-Key': idem()}),
+                             json=move_body(ws['workspace'], 2))
+        assert later.status_code == 200, later.text
+        replay = client.patch(url, headers=first_headers, json=first_body)
+        assert replay.status_code == 200, replay.text
+        record('workspace_after_later_write.' + backend, first_version=first.json()['data']['dashboardVersion'],
+               later_version=later.json()['data']['dashboardVersion'], replay_version=replay.json()['data']['dashboardVersion'],
+               replay_header=replay.headers.get('Idempotency-Replayed'), first_etag=first.headers['etag'],
+               later_etag=later.headers['etag'], replay_etag=replay.headers['etag'],
+               data_equal=first.json()['data'] == replay.json()['data'])
+>       assert replay.json()['data'] == first.json()['data'], 'replay returned later Workspace state under the original ETag'
+E       AssertionError: replay returned later Workspace state under the original ETag
+E       assert {'id': 'trw_b...d': 'u1', ...} == {'id': 'trw_b...d': 'u1', ...}
+E         
+E         Omitting 10 identical items, use -vv to show
+E         Differing items:
+E         {'dashboardVersion': 3} != {'dashboardVersion': 2}
+E         Use -v to get more diff
+
+../verify3_evidence/library/test_http_replay.py:81: AssertionError
+_ test_large_library_create_replay_preserves_original_result_after_edit[memory] _
+
+backend = 'memory'
+
+    @pytest.mark.parametrize('backend', ['memory', 'postgres'])
+    def test_large_library_create_replay_preserves_original_result_after_edit(backend):
+        client, store, ws = context(backend)
+        url = '/bff/agora/library/assets'
+        key = idem()
+        body = {'assetKind': 'widget', 'title': 'original', 'description': '測' * 1250,
+                'payload': sample_widget(ws['workspace'])}
+        first = client.post(url, headers=h(**{'Idempotency-Key': key}), json=body)
+        assert first.status_code == 201, first.text
+        asset_id = first.json()['data']['asset']['assetId']
+        first_bytes = len(json.dumps(first.json()['data'], ensure_ascii=False).encode('utf-8'))
+        assert first_bytes > 4096
+        receipt = next(v for k, v in store._lib_receipts.items() if key in k)
+        assert receipt['response_body'].get('_truncated') is True
+        later = client.patch(f'{url}/{asset_id}', headers=h(**{'Idempotency-Key': idem(), 'If-Match': first.headers['etag']}),
+                             json={'title': 'later edit'})
+        assert later.status_code == 200, later.text
+        replay = client.post(url, headers=h(**{'Idempotency-Key': key}), json=body)
+        assert replay.status_code == 201, replay.text
+        record('library_large_response_after_edit.' + backend, response_bytes=first_bytes, receipt_truncated=True,
+               first_title=first.json()['data']['asset']['title'], later_title=later.json()['data']['asset']['title'],
+               replay_title=replay.json()['data']['asset']['title'], replay_header=replay.headers.get('Idempotency-Replayed'),
+               first_etag=first.headers['etag'], later_etag=later.headers['etag'], replay_etag=replay.headers['etag'],
+               replay_body_etag=replay.json()['data']['asset']['etag'],
+               data_equal=first.json()['data'] == replay.json()['data'])
+>       assert replay.json()['data'] == first.json()['data'], 'large-response replay reread the current asset instead of immutable original result'
+E       AssertionError: large-response replay reread the current asset instead of immutable original result
+E       assert {'asset': {'a...'draft', ...}} == {'asset': {'a...'draft', ...}}
+E         
+E         Differing items:
+E         {'asset': {'assetId': 'liba_978ae9b09cb5', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}} != {'asset': {'assetId': 'liba_978ae9b09cb5', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}}
+E         Use -v to get more diff
+
+../verify3_evidence/library/test_http_replay.py:109: AssertionError
+_ test_large_library_create_replay_preserves_original_result_after_edit[postgres] _
+
+backend = 'postgres'
+
+    @pytest.mark.parametrize('backend', ['memory', 'postgres'])
+    def test_large_library_create_replay_preserves_original_result_after_edit(backend):
+        client, store, ws = context(backend)
+        url = '/bff/agora/library/assets'
+        key = idem()
+        body = {'assetKind': 'widget', 'title': 'original', 'description': '測' * 1250,
+                'payload': sample_widget(ws['workspace'])}
+        first = client.post(url, headers=h(**{'Idempotency-Key': key}), json=body)
+        assert first.status_code == 201, first.text
+        asset_id = first.json()['data']['asset']['assetId']
+        first_bytes = len(json.dumps(first.json()['data'], ensure_ascii=False).encode('utf-8'))
+        assert first_bytes > 4096
+        receipt = next(v for k, v in store._lib_receipts.items() if key in k)
+        assert receipt['response_body'].get('_truncated') is True
+        later = client.patch(f'{url}/{asset_id}', headers=h(**{'Idempotency-Key': idem(), 'If-Match': first.headers['etag']}),
+                             json={'title': 'later edit'})
+        assert later.status_code == 200, later.text
+        replay = client.post(url, headers=h(**{'Idempotency-Key': key}), json=body)
+        assert replay.status_code == 201, replay.text
+        record('library_large_response_after_edit.' + backend, response_bytes=first_bytes, receipt_truncated=True,
+               first_title=first.json()['data']['asset']['title'], later_title=later.json()['data']['asset']['title'],
+               replay_title=replay.json()['data']['asset']['title'], replay_header=replay.headers.get('Idempotency-Replayed'),
+               first_etag=first.headers['etag'], later_etag=later.headers['etag'], replay_etag=replay.headers['etag'],
+               replay_body_etag=replay.json()['data']['asset']['etag'],
+               data_equal=first.json()['data'] == replay.json()['data'])
+>       assert replay.json()['data'] == first.json()['data'], 'large-response replay reread the current asset instead of immutable original result'
+E       AssertionError: large-response replay reread the current asset instead of immutable original result
+E       assert {'asset': {'a...'draft', ...}} == {'asset': {'a...'draft', ...}}
+E         
+E         Differing items:
+E         {'asset': {'assetId': 'liba_b3dda9a62067', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}} != {'asset': {'assetId': 'liba_b3dda9a62067', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}}
+E         Use -v to get more diff
+
+../verify3_evidence/library/test_http_replay.py:109: AssertionError
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+verify3_evidence/library/test_http_replay.py::test_workspace_immediate_replay_preserves_committed_data[memory]
+verify3_evidence/library/test_http_replay.py::test_workspace_immediate_replay_preserves_committed_data[memory]
+  /workspace/scratch/cf851ce4a273/verify3_library/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ../verify3_evidence/library/test_http_replay.py::test_workspace_replay_after_later_write_preserves_original_result[memory]
+FAILED ../verify3_evidence/library/test_http_replay.py::test_workspace_replay_after_later_write_preserves_original_result[postgres]
+FAILED ../verify3_evidence/library/test_http_replay.py::test_large_library_create_replay_preserves_original_result_after_edit[memory]
+FAILED ../verify3_evidence/library/test_http_replay.py::test_large_library_create_replay_preserves_original_result_after_edit[postgres]
+4 failed, 2 passed, 4 warnings in 3.09s

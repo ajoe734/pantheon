@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="4" time="3.932" timestamp="2026-12-08T21:30:35.362346+08:00" hostname="966837936ca0"><testcase classname="audit4_evidence.library.test_receipt_and_entitlement" name="test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal[memory]" time="0.531"><failure message="AssertionError: Same operation key created two durable proposals when receipt transaction failed after mutation&#10;assert 2 == 1&#10; +  where 2 = len(['trp_28c539e4dbd2', 'trp_54e810175f11'])">backend = 'memory'
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x7f5df0e85f10&gt;
+
+    @pytest.mark.parametrize('backend',['memory','postgres'])
+    def test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal(backend,monkeypatch):
+        client,store,_ws=context(backend)
+        initial=proposals(store,backend)
+        key=idem()
+        headers=h(**{'Idempotency-Key':key})
+        url='/bff/agora/strategies/strat-wb/trading-room/proposals'
+        body={'strategyVersion':'V4'}
+        original=TradingRoomStore.record_idempotency_receipt
+        def fail_receipt(self,tenant_id,user_id,ctx,**kwargs):
+            if ctx.operation_id=='trading_room.workspace_proposal.create':
+                raise RuntimeError('audit fault before receipt write')
+            return original(self,tenant_id,user_id,ctx,**kwargs)
+        with monkeypatch.context() as m:
+            m.setattr(TradingRoomStore,'record_idempotency_receipt',fail_receipt)
+            with pytest.raises(RuntimeError,match='audit fault before receipt write'):
+                client.post(url,headers=headers,json=body)
+        after_failure=proposals(store,backend)
+        retry=client.post(url,headers=headers,json=body)
+        assert retry.status_code==201,retry.text
+        after_retry=proposals(store,backend)
+        first_ids=sorted(set(after_failure)-set(initial))
+        all_ids=sorted(set(after_retry)-set(initial))
+        record('receipt_crash_window.'+backend,committed_after_failure=first_ids,committed_after_retry=all_ids,retry_id=retry.json()['data']['proposalId'],retry_status=retry.status_code,mutation_count=len(all_ids),real_postgresql=backend=='postgres')
+&gt;       assert len(all_ids)==1, 'Same operation key created two durable proposals when receipt transaction failed after mutation'
+E       AssertionError: Same operation key created two durable proposals when receipt transaction failed after mutation
+E       assert 2 == 1
+E        +  where 2 = len(['trp_28c539e4dbd2', 'trp_54e810175f11'])
+
+../audit4_evidence/library/test_receipt_and_entitlement.py:59: AssertionError</failure></testcase><testcase classname="audit4_evidence.library.test_receipt_and_entitlement" name="test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal[postgres]" time="0.868"><failure message="AssertionError: Same operation key created two durable proposals when receipt transaction failed after mutation&#10;assert 2 == 1&#10; +  where 2 = len(['trp_4b34a0f10964', 'trp_a859180c85c4'])">backend = 'postgres'
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x7f5df0015df0&gt;
+
+    @pytest.mark.parametrize('backend',['memory','postgres'])
+    def test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal(backend,monkeypatch):
+        client,store,_ws=context(backend)
+        initial=proposals(store,backend)
+        key=idem()
+        headers=h(**{'Idempotency-Key':key})
+        url='/bff/agora/strategies/strat-wb/trading-room/proposals'
+        body={'strategyVersion':'V4'}
+        original=TradingRoomStore.record_idempotency_receipt
+        def fail_receipt(self,tenant_id,user_id,ctx,**kwargs):
+            if ctx.operation_id=='trading_room.workspace_proposal.create':
+                raise RuntimeError('audit fault before receipt write')
+            return original(self,tenant_id,user_id,ctx,**kwargs)
+        with monkeypatch.context() as m:
+            m.setattr(TradingRoomStore,'record_idempotency_receipt',fail_receipt)
+            with pytest.raises(RuntimeError,match='audit fault before receipt write'):
+                client.post(url,headers=headers,json=body)
+        after_failure=proposals(store,backend)
+        retry=client.post(url,headers=headers,json=body)
+        assert retry.status_code==201,retry.text
+        after_retry=proposals(store,backend)
+        first_ids=sorted(set(after_failure)-set(initial))
+        all_ids=sorted(set(after_retry)-set(initial))
+        record('receipt_crash_window.'+backend,committed_after_failure=first_ids,committed_after_retry=all_ids,retry_id=retry.json()['data']['proposalId'],retry_status=retry.status_code,mutation_count=len(all_ids),real_postgresql=backend=='postgres')
+&gt;       assert len(all_ids)==1, 'Same operation key created two durable proposals when receipt transaction failed after mutation'
+E       AssertionError: Same operation key created two durable proposals when receipt transaction failed after mutation
+E       assert 2 == 1
+E        +  where 2 = len(['trp_4b34a0f10964', 'trp_a859180c85c4'])
+
+../audit4_evidence/library/test_receipt_and_entitlement.py:59: AssertionError</failure></testcase><testcase classname="audit4_evidence.library.test_receipt_and_entitlement" name="test_real_library_install_preview_entitlement_wiring_control[False]" time="0.416" /><testcase classname="audit4_evidence.library.test_receipt_and_entitlement" name="test_real_library_install_preview_entitlement_wiring_control[True]" time="0.333" /></testsuite></testsuites>

@@ -1,0 +1,110 @@
+.FF.                                                                     [100%]
+=================================== FAILURES ===================================
+_ test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write _
+
+    def test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write():
+        client, store, ws = context('postgres')
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+    
+        def slow_read(tx):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('test reader timed out')
+            return None
+    
+        def reader():
+            try:
+                store.library_read(slow_read)
+            except Exception as exc:
+                errors.append(repr(exc))
+    
+        thread = threading.Thread(target=reader)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            response = create(client, ws, 'concurrent write')
+        finally:
+            release.set()
+            thread.join(10)
+        assert not errors and not thread.is_alive(), errors
+        assert response.status_code == 201, response.text
+        asset_id = response.json()['data']['asset']['assetId']
+        fresh = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+        saved = durable(store)
+        record('same_instance_lost_successful_write', mutation_status=response.status_code,
+               fresh_read_status=fresh.status_code, durable_asset=asset_id in saved.get('_lib_assets', {}),
+               source_schema=store.schema, driver='psycopg', real_postgresql=True)
+>       assert fresh.status_code == 200 and asset_id in saved.get('_lib_assets', {}), 'HTTP 201 succeeded but actual PostgreSQL has no asset'
+E       AssertionError: HTTP 201 succeeded but actual PostgreSQL has no asset
+E       assert (404 == 200)
+E        +  where 404 = <Response [404 Not Found]>.status_code
+
+../audit4_evidence/library/test_realpg_isolation.py:93: AssertionError
+________ test_realpg_http_reader_does_not_observe_a_rolled_back_change _________
+
+    def test_realpg_http_reader_does_not_observe_a_rolled_back_change():
+        client, store, ws = context('postgres')
+        seed = create(client, ws)
+        assert seed.status_code == 201, seed.text
+        asset_id = seed.json()['data']['asset']['assetId']
+        before = durable(store)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+    
+        def mutation(tx):
+            tx.assets[asset_id]['title'] = 'uncommitted'
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('test writer timed out')
+            raise RuntimeError('intentional rollback')
+    
+        def writer():
+            try:
+                store.library_commit(tenant_id='t1', user_id='u1', operation_id='audit.rollback', operation_type='update',
+                                     now='2026-06-22T10:00:00Z', correlation_id='audit', idempotency=None, fn=mutation)
+            except RuntimeError as exc:
+                errors.append(str(exc))
+    
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            separate_connection = durable(store)
+            during = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive() and errors == ['intentional rollback'], errors
+        assert during.status_code == 200, during.text
+        after = durable(store)
+        final = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+        original_title = separate_connection['_lib_assets'][asset_id]['title']
+        observed_title = during.json()['data']['asset']['title']
+        record('same_instance_dirty_read_before_rollback', direct_database_title_during=original_title,
+               http_title_during=observed_title, http_title_after=final.json()['data']['asset']['title'],
+               durable_rollback_preserved=before == after, real_postgresql=True)
+        assert before == after and final.json()['data']['asset']['title'] == 'original'
+>       assert observed_title == original_title, 'HTTP exposed state that PostgreSQL never committed'
+E       AssertionError: HTTP exposed state that PostgreSQL never committed
+E       assert 'uncommitted' == 'original'
+E         
+E         - original
+E         + uncommitted
+
+../audit4_evidence/library/test_realpg_isolation.py:138: AssertionError
+=============================== warnings summary ===============================
+../audit4_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /workspace/scratch/cf851ce4a273/audit4_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+audit4_evidence/library/test_realpg_isolation.py::test_realpg_sequential_http_write_survives_new_instance
+audit4_evidence/library/test_realpg_isolation.py::test_realpg_sequential_http_write_survives_new_instance
+  /workspace/scratch/cf851ce4a273/audit4_be/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ../audit4_evidence/library/test_realpg_isolation.py::test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write
+FAILED ../audit4_evidence/library/test_realpg_isolation.py::test_realpg_http_reader_does_not_observe_a_rolled_back_change
+2 failed, 2 passed, 3 warnings in 2.81s

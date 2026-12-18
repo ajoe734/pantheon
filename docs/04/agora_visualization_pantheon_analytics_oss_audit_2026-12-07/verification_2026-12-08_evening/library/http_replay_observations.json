@@ -1,0 +1,62 @@
+{
+  "workspace_immediate_control.memory": {
+    "first_version": 2,
+    "replay_version": 2,
+    "replay_header": "true",
+    "data_equal": true,
+    "etag_equal": true
+  },
+  "workspace_immediate_control.postgres": {
+    "first_version": 2,
+    "replay_version": 2,
+    "replay_header": "true",
+    "data_equal": true,
+    "etag_equal": true
+  },
+  "workspace_after_later_write.memory": {
+    "first_version": 2,
+    "later_version": 3,
+    "replay_version": 3,
+    "replay_header": "true",
+    "first_etag": "\"tr-workspace:trw_a26d02e051c2:v2:cb643471\"",
+    "later_etag": "\"tr-workspace:trw_a26d02e051c2:v3:8fd38e94\"",
+    "replay_etag": "\"tr-workspace:trw_a26d02e051c2:v2:cb643471\"",
+    "data_equal": false
+  },
+  "workspace_after_later_write.postgres": {
+    "first_version": 2,
+    "later_version": 3,
+    "replay_version": 3,
+    "replay_header": "true",
+    "first_etag": "\"tr-workspace:trw_59c5d4b4d486:v2:9fea175a\"",
+    "later_etag": "\"tr-workspace:trw_59c5d4b4d486:v3:13490e9c\"",
+    "replay_etag": "\"tr-workspace:trw_59c5d4b4d486:v2:9fea175a\"",
+    "data_equal": false
+  },
+  "library_large_response_after_edit.memory": {
+    "response_bytes": 4326,
+    "receipt_truncated": true,
+    "first_title": "original",
+    "later_title": "later edit",
+    "replay_title": "later edit",
+    "replay_header": "true",
+    "first_etag": "\"lib-asset:liba_a10d1d6c23b4:v1:94d97ce7\"",
+    "later_etag": "\"lib-asset:liba_a10d1d6c23b4:v2:cf50306d\"",
+    "replay_etag": "\"lib-asset:liba_a10d1d6c23b4:v1:94d97ce7\"",
+    "replay_body_etag": "\"lib-asset:liba_a10d1d6c23b4:v2:cf50306d\"",
+    "data_equal": false
+  },
+  "library_large_response_after_edit.postgres": {
+    "response_bytes": 4326,
+    "receipt_truncated": true,
+    "first_title": "original",
+    "later_title": "later edit",
+    "replay_title": "later edit",
+    "replay_header": "true",
+    "first_etag": "\"lib-asset:liba_cab698fced5b:v1:5c574639\"",
+    "later_etag": "\"lib-asset:liba_cab698fced5b:v2:5b39a7e9\"",
+    "replay_etag": "\"lib-asset:liba_cab698fced5b:v1:5c574639\"",
+    "replay_body_etag": "\"lib-asset:liba_cab698fced5b:v2:5b39a7e9\"",
+    "data_equal": false
+  }
+}

@@ -1,0 +1,141 @@
+{
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "source_status_before": "",
+  "postgres_data_directory": "/workspace/scratch/cf851ce4a273/verify3_pg/cluster-integrated-41725lo0",
+  "listen_address": "127.0.0.1",
+  "port": 51021,
+  "postgres_binary_version": "postgres (PostgreSQL) 16.2",
+  "psycopg_version": "3.3.9",
+  "pytest_version": "9.2.0",
+  "commands": [
+    [
+      "/workspace/scratch/cf851ce4a273/verify3_pg/root/pgserver/pginstall/bin/initdb",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/verify3_pg/cluster-integrated-41725lo0",
+      "-U",
+      "verify3_library",
+      "-A",
+      "trust",
+      "--no-locale",
+      "--encoding=UTF8"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/verify3_pg/root/pgserver/pginstall/bin/pg_ctl",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/verify3_pg/cluster-integrated-41725lo0",
+      "-l",
+      "/workspace/scratch/cf851ce4a273/verify3_evidence/library/integrated-postgres.log",
+      "-o",
+      "-h 127.0.0.1 -p 51021 -c unix_socket_directories='' -c max_connections=20 -c shared_buffers=32MB",
+      "-w",
+      "-t",
+      "20",
+      "start"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+      "-m",
+      "pytest",
+      "services/control-plane/bff/agora/trading_room",
+      "-q",
+      "--timeout=45",
+      "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/library/repository_trading_room_suite.xml"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+      "-m",
+      "pytest",
+      "/workspace/scratch/cf851ce4a273/verify3_evidence/library/test_http_replay.py",
+      "-q",
+      "--timeout=45",
+      "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/library/http_replay_acceptance.xml"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+      "-m",
+      "pytest",
+      "/workspace/scratch/cf851ce4a273/verify3_evidence/library/test_realpg_isolation.py",
+      "-q",
+      "--timeout=45",
+      "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/library/realpg_isolation_acceptance.xml"
+    ],
+    [
+      "/workspace/scratch/cf851ce4a273/verify3_pg/root/pgserver/pginstall/bin/pg_ctl",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/verify3_pg/cluster-integrated-41725lo0",
+      "-m",
+      "fast",
+      "-w",
+      "-t",
+      "20",
+      "stop"
+    ]
+  ],
+  "runs": [
+    {
+      "command": [
+        "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+        "-m",
+        "pytest",
+        "services/control-plane/bff/agora/trading_room",
+        "-q",
+        "--timeout=45",
+        "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/library/repository_trading_room_suite.xml"
+      ],
+      "log": "repository_trading_room_suite.log",
+      "exit_code": 0,
+      "seconds": 60.023,
+      "name": "repository_trading_room_suite"
+    },
+    {
+      "command": [
+        "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+        "-m",
+        "pytest",
+        "/workspace/scratch/cf851ce4a273/verify3_evidence/library/test_http_replay.py",
+        "-q",
+        "--timeout=45",
+        "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/library/http_replay_acceptance.xml"
+      ],
+      "log": "http_replay_acceptance.log",
+      "exit_code": 1,
+      "seconds": 3.678,
+      "name": "http_replay_acceptance"
+    },
+    {
+      "command": [
+        "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+        "-m",
+        "pytest",
+        "/workspace/scratch/cf851ce4a273/verify3_evidence/library/test_realpg_isolation.py",
+        "-q",
+        "--timeout=45",
+        "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/library/realpg_isolation_acceptance.xml"
+      ],
+      "log": "realpg_isolation_acceptance.log",
+      "exit_code": 1,
+      "seconds": 3.279,
+      "name": "realpg_isolation_acceptance"
+    }
+  ],
+  "database_server_version": "PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit",
+  "database_fsync": "on",
+  "database_unix_socket_directories": "",
+  "postgres_shutdown": {
+    "command": [
+      "/workspace/scratch/cf851ce4a273/verify3_pg/root/pgserver/pginstall/bin/pg_ctl",
+      "-D",
+      "/workspace/scratch/cf851ce4a273/verify3_pg/cluster-integrated-41725lo0",
+      "-m",
+      "fast",
+      "-w",
+      "-t",
+      "20",
+      "stop"
+    ],
+    "log": "integrated-pg-stop.log",
+    "exit_code": 0,
+    "seconds": 0.114
+  },
+  "source_status_after": ""
+}

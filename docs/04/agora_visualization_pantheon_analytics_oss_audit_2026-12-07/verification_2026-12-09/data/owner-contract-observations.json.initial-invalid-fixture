@@ -1,0 +1,61 @@
+{
+  "O01": {
+    "status": 200,
+    "body": {
+      "schema_version": "source_ingest_latest_market_snapshot.v1",
+      "snapshot_id": "mss-e70ed0c64b62267fa7b6728e",
+      "symbol": "2330",
+      "event_time": "2026-11-04T05:30:00Z",
+      "observed_at": "2026-11-04T05:31:00Z",
+      "closes": [
+        102.0,
+        103.0,
+        104.0
+      ],
+      "lineage": {
+        "source_ids": [
+          "audit-official"
+        ],
+        "connector_ids": [
+          "audit-source"
+        ],
+        "content_refs": [
+          "audit://2",
+          "audit://3",
+          "audit://4"
+        ],
+        "ingest_run_ids": [
+          "audit-local"
+        ]
+      },
+      "source_ref": "source-ingest://snapshots/mss-e70ed0c64b62267fa7b6728e",
+      "market": "TW"
+    }
+  },
+  "O02": {
+    "default_reader_result": null,
+    "expected": "governed dated Factor dataset"
+  },
+  "O03": {
+    "requested": {
+      "dataset_ref": "tw_price_1d",
+      "start": "2026-11-01T00:00:00Z",
+      "end": "2026-11-04T05:30:00Z",
+      "cutoff": "2026-11-04T06:00:00Z",
+      "warmup_bars": 3
+    },
+    "requested_limit": 5504,
+    "actual_owner_path": "/api/source-ingest/snapshots/latest?symbol=2330&frequency=1d&min_closes=504",
+    "query": {
+      "symbol": [
+        "2330"
+      ],
+      "frequency": [
+        "1d"
+      ],
+      "min_closes": [
+        "504"
+      ]
+    }
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "observation_only": true,
+  "meaning": "The baseline is accepted. New helper metadata is rejected at the current HTTP ingress; helper success alone is not end-to-end delivery.",
+  "baseline_widget_type": "candidate_funnel",
+  "baseline_chart_spec_version": null,
+  "not_a_2_2_fixture": true,
+  "helper_lock_from_identical_metadata": {
+    "chart_spec_version": "2.1",
+    "adapter_contract_version": "1.0.0",
+    "release_build_manifest_ref": "vega-lite@5.21.0+vega@5.30.0"
+  },
+  "observations": [
+    {
+      "case_id": "L-INGRESS-baseline_current_workspace_widget",
+      "status": 201,
+      "body": {
+        "data": {
+          "asset": {
+            "assetId": "liba_2af2034df29f",
+            "assetKind": "widget",
+            "visibility": "private",
+            "status": "draft",
+            "title": "baseline_current_workspace_widget",
+            "description": "",
+            "categories": [],
+            "tags": [],
+            "latestReleaseId": null,
+            "latestReleaseNumber": 0,
+            "sensitivity": "user_private",
+            "canExport": false,
+            "originType": "authored",
+            "originRef": null,
+            "attributionVerified": false,
+            "publisherUserId": "u1",
+            "createdAt": "2026-06-22T10:00:00Z",
+            "updatedAt": "2026-06-22T10:00:00Z",
+            "etag": "\"lib-asset:liba_2af2034df29f:v1:fd6dbf9e\"",
+            "currentDraftRevisionId": "librev_096da891ca4a",
+            "releases": []
+          }
+        },
+        "meta": {
+          "snapshot_at": "2026-06-22T10:00:00Z",
+          "capability": "agora.library.v1",
+          "etag": "\"lib-asset:liba_2af2034df29f:v1:fd6dbf9e\""
+        }
+      }
+    },
+    {
+      "case_id": "L-INGRESS-vega_adapter_used_by_new_lock_helper",
+      "status": 422,
+      "body": {
+        "detail": {
+          "code": "VALIDATION_FAILED",
+          "message": "payload has unsupported fields: ['rendererAdapter']",
+          "reason": "library_schema_or_registry_incompatible",
+          "details_extra": {
+            "retryable": false,
+            "errors": [
+              "payload has unsupported fields: ['rendererAdapter']"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "case_id": "L-INGRESS-vega_pins_used_by_new_lock_helper",
+      "status": 422,
+      "body": {
+        "detail": {
+          "code": "VALIDATION_FAILED",
+          "message": "payload has unsupported fields: ['dependencyPins']",
+          "reason": "library_schema_or_registry_incompatible",
+          "details_extra": {
+            "retryable": false,
+            "errors": [
+              "payload has unsupported fields: ['dependencyPins']"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "case_id": "L-INGRESS-plugin_pin_used_by_new_lock_helper",
+      "status": 422,
+      "body": {
+        "detail": {
+          "code": "VALIDATION_FAILED",
+          "message": "payload has unsupported fields: ['plugin']",
+          "reason": "library_schema_or_registry_incompatible",
+          "details_extra": {
+            "retryable": false,
+            "errors": [
+              "payload has unsupported fields: ['plugin']"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

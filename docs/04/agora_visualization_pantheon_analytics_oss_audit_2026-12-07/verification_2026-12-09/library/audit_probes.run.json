@@ -1,0 +1,30 @@
+{
+  "label": "audit_probes",
+  "source_pin": "341f2bc0f49400f1801c65a185bb80eef155e925",
+  "python": "3.12.16 (main, Oct 26 2026, 14:08:45) [Clang 23.1.3 ]",
+  "server_pid": "8",
+  "started_at": 1796821082.889234,
+  "transport": "private IPv4 loopback; Unix socket disabled because runtime denies AF_UNIX",
+  "postgres": "PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit",
+  "settings": {
+    "fsync": "on",
+    "listen_addresses": "127.0.0.1",
+    "max_connections": "100",
+    "port": "52595",
+    "synchronous_commit": "on"
+  },
+  "command": [
+    "/workspace/scratch/cf851ce4a273/audit5_library_venv/bin/python",
+    "-m",
+    "pytest",
+    "-q",
+    "-ra",
+    "/workspace/scratch/cf851ce4a273/audit5_evidence/library/test_audit_probes.py",
+    "--junitxml=/workspace/scratch/cf851ce4a273/audit5_evidence/library/audit_probes.junit.xml"
+  ],
+  "cwd": "/workspace/scratch/cf851ce4a273/audit5_be",
+  "exit_code": 0,
+  "ended_at": 1796821089.8514156,
+  "shutdown_requested": true,
+  "postmaster_pid_exists_after_cleanup": false
+}

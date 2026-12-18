@@ -1,0 +1,371 @@
+{
+  "schema": "agora.audit_publication.v1",
+  "backend_source_sha": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "frontend_source_sha": "1f228445b71639d45729e6420c54a040d8726f6b",
+  "later_backend_scope_compared": "b864513c185a599a4561b424e6699aa509060f92",
+  "parent_audit_commit": "e29c669e3f64019df9f674d7e827f9d8205a0e03",
+  "task_reference": "AGORA-VIZ-AUDIT-DOCS-20261208",
+  "canonical_task_state": "not read or modified",
+  "companion": {
+    "repository": "ajoe734/execute-plans",
+    "commit": "e397b16c97ff4c111a4618bb3656f46961700bbb",
+    "pr": 1206,
+    "path": "docs/verification/agora_2026-12-08_evening"
+  },
+  "counts": {
+    "existing": 703,
+    "additional": 73,
+    "total": 776,
+    "passed": 741,
+    "failed": 35,
+    "acceptance_validator_separate": 29
+  },
+  "files": [
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/00_INDEX.md",
+      "bytes": 10823,
+      "sha256": "0d79cb0550d5c0ead33582990b75da3c158cdcfdf922ecfce00da99076a7989d"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/README.md",
+      "bytes": 8202,
+      "sha256": "b9011dbba291494471522c43e2b85d5a505c4188ed279c225f1842e96c599587"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/11_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-08.md",
+      "bytes": 34415,
+      "sha256": "cdd866ff9edaa784bcf39746d6835936b2b00acdaaa62b80acf28db832afd431"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/README.md",
+      "bytes": 5964,
+      "sha256": "34e62f27e041c67cf95f89d5ec336f204a5045d9ccebf838b7bc329371f58d8d"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/ARCHIVE.md",
+      "bytes": 2561,
+      "sha256": "58ccefe79821037fb608c3cba981a6fc18cc8a8bc9bbd73434122b9309b5ca71"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/README.md",
+      "bytes": 10362,
+      "sha256": "f865d05231e5f14169b0a6d93746b76bcb7999fc9697e1167b380f23820c48bb"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/adapter_inventory.json",
+      "bytes": 4546,
+      "sha256": "59d617ff65d3b9ae33fc2d28b5278b31c7be3ca4cbfbe2e3ba0a08dadb63e452"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/archive-manifest.json",
+      "bytes": 6623,
+      "sha256": "ef1b4d2383b852f9d326c431a332392b762ffa14eb6bc0386d060df341f8603e"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/environment.txt",
+      "bytes": 988,
+      "sha256": "6eee7570c7d004b5f227db4b071ac693a707839883c5a1eef918d6905c7d3f7f"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/existing.log",
+      "bytes": 273,
+      "sha256": "429ec5dd8ee51fa0e351f378d2dec7fe2fe4654ad487730ef3de96b24e838852"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/existing.xml",
+      "bytes": 28181,
+      "sha256": "e653e28ed2c401d75fadd7676002c10842cf21ea0a64cad0d86a7cff4cc0ce86"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/factor_latest.log",
+      "bytes": 5371,
+      "sha256": "3c942100ce4ed8ab201cfbcc1220d0b6492c7b6abcf12965aa1b88da0db9599b"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/factor_latest.xml",
+      "bytes": 8686,
+      "sha256": "d6f2aae4d0af16ab1302f2b1313ed866182f7157a4603f5d9b7584410c8c2598"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/factor_latest_observations.jsonl",
+      "bytes": 22280,
+      "sha256": "26aa793e2ec868345b67dacac9077380b424f5dae5c92bcfdd6096c32d180487"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/http_observations.jsonl",
+      "bytes": 12305,
+      "sha256": "a2c3d49ed88fba7c2e522ff63aeedd3ab7fb8b51f9a2926adccc9eb9fcce2201"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/http_semantics.log",
+      "bytes": 9538,
+      "sha256": "ecaaabaffa633d65779dca748b06038a43f0a09b62af316eee1607b58df34faf"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/http_semantics.xml",
+      "bytes": 16143,
+      "sha256": "b8cb954c1c7961a6497a0f0015b834501be7a9a79f6114cf63c30ae1169a6d1e"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/registry_finding_review.json",
+      "bytes": 779,
+      "sha256": "de95f78e7b2d0d569ac3a94663273c767d0b089fa69d63b5955988963a9c0d91"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/summary.json",
+      "bytes": 16061,
+      "sha256": "37d62b22b2d4f9abbf2b994c5f2e2f1b032ad9fb3804a423419a1b0c157e56d2"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/test_factor_latest.py.txt",
+      "bytes": 10041,
+      "sha256": "e23e63d8f9b8f1a46017d93d334b8bda0d244e65e71c7854257250da46d80eb9"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/data/test_http_semantics.py.txt",
+      "bytes": 15033,
+      "sha256": "d7fb6702c61428331d70ec6402c73d510ee845f6166c1115424aadcf1a7e2434"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/ARCHIVE.md",
+      "bytes": 2719,
+      "sha256": "77c7c7d301053f1e7de18252a1d4bfc1e6642bad7bc2434c8b2a22511f4e3ca2"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/archive-manifest.json",
+      "bytes": 12206,
+      "sha256": "4d6b0d04603db636503c35b26a3555fd68c4e19d5d80bfad19b6e2f097589d59"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/extra-initdb.log",
+      "bytes": 1025,
+      "sha256": "477aa142880a236930a879aaaf45e9fc566070e5c9621e9921cd375569be8776"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/extra-pg-start.log",
+      "bytes": 52,
+      "sha256": "66afd0411ccc09366e99fdd99b85f21899c8d2d064f5835126859618802153ad"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/extra-pg-stop.log",
+      "bytes": 56,
+      "sha256": "ca19178a35ab4153b75b494963b66ce8243e1b94c173107c87b44d09db23652d"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/extra-postgres.log",
+      "bytes": 1182,
+      "sha256": "8057b56826babba3f8bba4705a0d5f31c9d32a0548611cc819a90501e66880ed"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/findings.md",
+      "bytes": 9432,
+      "sha256": "06899ba884d2093a7f0c76ef1749b2fbc592dba903aacc320213e75d7de4ec32"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/http_replay_acceptance.log",
+      "bytes": 11606,
+      "sha256": "b6a2f8836f0ed22f0e470b2b8097def116f8a1f324633ba0ade9fae8cacd9de6"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/http_replay_acceptance.xml",
+      "bytes": 12134,
+      "sha256": "d30f3ca6a3b490063321369d979581b74be0ebde13551ff9f6d31b139806a543"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/http_replay_observations.json",
+      "bytes": 2163,
+      "sha256": "faa8930dfc694e1c40a76317b0db3072ae0899aa70e1bc2938a45059e385e3c8"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/integrated-initdb.log",
+      "bytes": 1035,
+      "sha256": "071eca4712aa77b79a99b1e6f9e9b957fb2b4357978ba578a640c153fa1270f4"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/integrated-pg-start.log",
+      "bytes": 52,
+      "sha256": "66afd0411ccc09366e99fdd99b85f21899c8d2d064f5835126859618802153ad"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/integrated-pg-stop.log",
+      "bytes": 56,
+      "sha256": "ca19178a35ab4153b75b494963b66ce8243e1b94c173107c87b44d09db23652d"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/integrated-postgres.log",
+      "bytes": 1187,
+      "sha256": "b5a2dac4878ea1195a57da551ab1d184fdde1eb1201a70d5bb48763a1fc72baa"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/probe_adaptation.json",
+      "bytes": 1269,
+      "sha256": "4a159db67471ca421d3b66c2bd49d4866e9141afb07ce44d60cd59834e2814d7"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/realpg_isolation_acceptance.log",
+      "bytes": 6244,
+      "sha256": "e415f8ab6c91c10fdbb268a29a62f817d23e93af5cd54ba579672bb9e05245e2"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/realpg_isolation_acceptance.xml",
+      "bytes": 5500,
+      "sha256": "fcb8be4aa375a90be3a6d28c1f158e0446e102bf18f0c3c352554ba3ba350647"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/realpg_isolation_observations.json",
+      "bytes": 725,
+      "sha256": "e087e856ddf22d3c6954ba8df07b7fed5c46e17803874a3a304a1c5087fc9d77"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/receipt_and_entitlement.log",
+      "bytes": 6158,
+      "sha256": "3c8b07cb1c1ff128f0c1ab8c258c56c0c03855b394a3af06f28ac8b85e5ef410"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/receipt_and_entitlement.xml",
+      "bytes": 5635,
+      "sha256": "f91dacd3986dc13fd7e45790ca8966c8c1c7b75af65524a150ab7bddfeb3adf2"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/receipt_and_entitlement_observations.json",
+      "bytes": 1106,
+      "sha256": "dd165ba2c13c1c40a34998034c0d078c61ab09926623df92eecd28f13fea426e"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/repository_trading_room_suite.log",
+      "bytes": 1453,
+      "sha256": "f59988e9ec42ac59a06e67a3bb226a9ab8faaa85ee894245548278408564469a"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/repository_trading_room_suite.xml",
+      "bytes": 27550,
+      "sha256": "1c5f8eaded6443bf575228a70580c09f44188605d868b509b88c66ad168c7150"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/run_extra_verification.py",
+      "bytes": 4233,
+      "sha256": "98b955efff8d349553e4bca95b1ee2d59825af0345d26bdda5eb638e79017895"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/run_realpg_verification.py",
+      "bytes": 4421,
+      "sha256": "c19e757a5117de61340ac3c1ad5db0d30e0f05d3f5ce50bd9b31ea2ddf415a6e"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/summary.json",
+      "bytes": 6882,
+      "sha256": "022d65ed2c5ee4de1bb9658fad35eb5e9a0ea09d992c302207414a4e80829212"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/test_http_replay.py.txt",
+      "bytes": 5995,
+      "sha256": "e58b21f5b55def4be32b029777f411c6d45b448db4192aa224a3869fe85bb5d7"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/test_realpg_isolation.py.txt",
+      "bytes": 6992,
+      "sha256": "b1ab64b7a89637f34f7c860e049260f086a4e12931345168d008d4846f79cfd3"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/test_receipt_and_entitlement.py.txt",
+      "bytes": 4013,
+      "sha256": "34cd71eb9824027cc5e6ec5c0f26aa1b1dc1d2808424f48a70eef6a938afe47b"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/verification-report-extra.json",
+      "bytes": 3128,
+      "sha256": "3ae4e85bdbc694f4f7e6879ea8997413c06977d474557d6ef962562590090775"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/library/verification-report.json",
+      "bytes": 4970,
+      "sha256": "cacad2fa13cac35bde901f242c5b8b5a92d59a999d696d02bc2ade845230be9c"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/publication-review.json",
+      "bytes": 1088,
+      "sha256": "43e17b516919d5aa0a996e0a2edb9aa0989de2597f36bcce59568bcd991c7746"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/publication-validation.json",
+      "bytes": 292,
+      "sha256": "1f0233109a03e8a066fc2feda66caf9acbc710cc7929e534a322a82eff5fb36b"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/acceptance_validator.log",
+      "bytes": 99,
+      "sha256": "31cfc9401446c267efa213d660a5fc51bd4f91c9ebfde9328a0c8ff17e41011d"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/acceptance_validator.xml",
+      "bytes": 4386,
+      "sha256": "30d676594e0b513edde69eacd65c887f7135896f81f01067baa506d17ab92950"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/archive-manifest.json",
+      "bytes": 3474,
+      "sha256": "1c1601f5f265aebb28c2786130b5186d7d3b25954394edf151ae0a24b4520e08"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/ci_and_deployment_snapshot.json",
+      "bytes": 6332,
+      "sha256": "0ad3e96b2edf01d00b89457a71ebc9a4586e9be09a17c4d48b3909167a89c0d1"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/final_source_delta.json",
+      "bytes": 909,
+      "sha256": "8f7798fe8145f2b263db77e7602c58eb420ed20284bdc3bf851291f9737c92e1"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/github_snapshot_initial.json",
+      "bytes": 11703,
+      "sha256": "f19e85a8df04faf58512b3b8b35590ba5c9165d436673bc7c331f0b0c8e336da"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/hosted_ci_final.json",
+      "bytes": 24928,
+      "sha256": "eb393425e61fe2f24c213f83182c22a04abe431bdd4f3017ff756b98790983d0"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/hosted_readback_initial.json",
+      "bytes": 12956,
+      "sha256": "c0469078d1edd0c231edd25f7bc0e26433303b62d8737390bd0161756a561875"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/program_acceptance_probe.log",
+      "bytes": 385,
+      "sha256": "f46932bb04a41542c867465cb96d01bf8c48734fdc3d32893a8b7a058289e1f0"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/program_acceptance_probe_command.json",
+      "bytes": 728,
+      "sha256": "5be061d626fdc1d1ecee235de82885a7367583fdb447e9c5f6484979c58af4ad"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/proposal_and_boundary.log",
+      "bytes": 111,
+      "sha256": "fbfc190f2a375cb466d0c69d799a456dd75c5131671988cfa15ea1d2b5f455ef"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/proposal_and_boundary.xml",
+      "bytes": 5366,
+      "sha256": "c95aee1829cfc8bf7986871bcce51888f1ccf672878f06dd064305a8e2ed806a"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/registry_pin_revalidation.json",
+      "bytes": 947,
+      "sha256": "fe846d689a3a675221d3c023f30fea11a71ed6d642966dc20ade70ae0893a4bf"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/registry_publication_comparison.json",
+      "bytes": 17653,
+      "sha256": "ad744307b79de941e83e1b1552df5996257b40fe788198e994a19ed78f5398cb"
+    },
+    {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08_evening/root/release_controller_accepted_summary.json",
+      "bytes": 7693,
+      "sha256": "be33b5b2d9d6140ab8474c4c99c79d77ee2fb3b4ab4065ca034d637adb5f9907"
+    }
+  ],
+  "self_hash_excluded": true
+}

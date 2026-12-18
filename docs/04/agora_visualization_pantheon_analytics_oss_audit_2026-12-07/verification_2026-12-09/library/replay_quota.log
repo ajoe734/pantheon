@@ -1,0 +1,162 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+_____ test_library_apply_replay_payload_respects_shared_budget[user_bytes] _____
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f39f6f69e20>
+budget = 'user_bytes'
+
+    @pytest.mark.parametrize('budget', ['user_bytes', 'tenant_bytes', 'daily_payload_writes'])
+    def test_library_apply_replay_payload_respects_shared_budget(monkeypatch, budget):
+        """L-REPLAY-QUOTA: controlled small budget makes the real SQL admission boundary observable."""
+        from services.control_plane.bff.agora.trading_room import library_budgets as B
+        from services.control_plane.bff.agora.trading_room.test_library_persistence import published, install, apply
+        schema='audit_quota_'+uuid.uuid4().hex[:10]
+        store=PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'],schema=schema)
+        client=make_app(store,Clock())
+        ws=make_workspace(client)
+        _, rel, _ = published(client,ws)
+        preview=install(client,rel['releaseId'],ws).json()['data']
+        repo=PostgresLibraryRepository(schema,connect=store._connect)
+        def snapshot():
+            with store._connect() as conn:
+                artifacts=conn.execute(f'SELECT count(*),COALESCE(sum(payload_bytes),0) FROM "{schema}".trading_room_idempotency_payloads').fetchone()
+                counts=conn.execute(f'SELECT daily_mutations_count,daily_payload_writes_count FROM "{schema}".library_quota_usage WHERE scope_key=%s',('user:t1:u1',)).fetchone()
+                installations=conn.execute(f'SELECT count(*) FROM "{schema}".library_installations').fetchone()[0]
+            return {'user_bytes':repo.user_retained_payload_bytes('t1','u1'), 'tenant_bytes':repo.tenant_retained_bytes('t1'),
+                    'artifact_count':artifacts[0], 'artifact_payload_bytes':artifacts[1],
+                    'daily_mutations':counts[0],'daily_payload_writes':counts[1],'installations':installations}
+        before=snapshot()
+        if budget=='user_bytes':
+            limit=before['user_bytes']+1
+            monkeypatch.setattr(B,'LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER',limit)
+        elif budget=='tenant_bytes':
+            limit=before['tenant_bytes']+1
+            monkeypatch.setattr(B,'LIBRARY_TENANT_AGGREGATE_CAP_BYTES',limit)
+        else:
+            limit=before['daily_payload_writes']
+            monkeypatch.setattr(B,'LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER',limit)
+        r=apply(client,preview['previewId'],ws['etag'])
+        after=snapshot()
+        report={'case_id':'L-REPLAY-QUOTA-'+budget,'budget':budget,'controlled_limit':limit,
+                'before':before,'after':after,'http_status':r.status_code,'body':r.json(),
+                'meaning':'Only the in-process test budget is changed. SQL data and actual HTTP Library apply path are real. A new immutable replay artifact must be admitted under shared retained-byte and daily payload-write limits.',
+                'expected_http_status':429}
+        (OUT/f'replay_quota_{budget}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+>       assert r.status_code==429, f'Library apply created a replay artifact beyond {budget} shared budget: {report["before"]} -> {report["after"]}'
+E       AssertionError: Library apply created a replay artifact beyond user_bytes shared budget: {'user_bytes': 123623, 'tenant_bytes': 125163, 'artifact_count': 2, 'artifact_payload_bytes': 116673, 'daily_mutations': 3, 'daily_payload_writes': 2, 'installations': 0} -> {'user_bytes': 200675, 'tenant_bytes': 204149, 'artifact_count': 3, 'artifact_payload_bytes': 193120, 'daily_mutations': 4, 'daily_payload_writes': 2, 'installations': 1}
+E       assert 200 == 429
+E        +  where 200 = <Response [200 OK]>.status_code
+
+../audit5_evidence/library/test_audit_probes.py:266: AssertionError
+____ test_library_apply_replay_payload_respects_shared_budget[tenant_bytes] ____
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f39f6c622d0>
+budget = 'tenant_bytes'
+
+    @pytest.mark.parametrize('budget', ['user_bytes', 'tenant_bytes', 'daily_payload_writes'])
+    def test_library_apply_replay_payload_respects_shared_budget(monkeypatch, budget):
+        """L-REPLAY-QUOTA: controlled small budget makes the real SQL admission boundary observable."""
+        from services.control_plane.bff.agora.trading_room import library_budgets as B
+        from services.control_plane.bff.agora.trading_room.test_library_persistence import published, install, apply
+        schema='audit_quota_'+uuid.uuid4().hex[:10]
+        store=PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'],schema=schema)
+        client=make_app(store,Clock())
+        ws=make_workspace(client)
+        _, rel, _ = published(client,ws)
+        preview=install(client,rel['releaseId'],ws).json()['data']
+        repo=PostgresLibraryRepository(schema,connect=store._connect)
+        def snapshot():
+            with store._connect() as conn:
+                artifacts=conn.execute(f'SELECT count(*),COALESCE(sum(payload_bytes),0) FROM "{schema}".trading_room_idempotency_payloads').fetchone()
+                counts=conn.execute(f'SELECT daily_mutations_count,daily_payload_writes_count FROM "{schema}".library_quota_usage WHERE scope_key=%s',('user:t1:u1',)).fetchone()
+                installations=conn.execute(f'SELECT count(*) FROM "{schema}".library_installations').fetchone()[0]
+            return {'user_bytes':repo.user_retained_payload_bytes('t1','u1'), 'tenant_bytes':repo.tenant_retained_bytes('t1'),
+                    'artifact_count':artifacts[0], 'artifact_payload_bytes':artifacts[1],
+                    'daily_mutations':counts[0],'daily_payload_writes':counts[1],'installations':installations}
+        before=snapshot()
+        if budget=='user_bytes':
+            limit=before['user_bytes']+1
+            monkeypatch.setattr(B,'LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER',limit)
+        elif budget=='tenant_bytes':
+            limit=before['tenant_bytes']+1
+            monkeypatch.setattr(B,'LIBRARY_TENANT_AGGREGATE_CAP_BYTES',limit)
+        else:
+            limit=before['daily_payload_writes']
+            monkeypatch.setattr(B,'LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER',limit)
+        r=apply(client,preview['previewId'],ws['etag'])
+        after=snapshot()
+        report={'case_id':'L-REPLAY-QUOTA-'+budget,'budget':budget,'controlled_limit':limit,
+                'before':before,'after':after,'http_status':r.status_code,'body':r.json(),
+                'meaning':'Only the in-process test budget is changed. SQL data and actual HTTP Library apply path are real. A new immutable replay artifact must be admitted under shared retained-byte and daily payload-write limits.',
+                'expected_http_status':429}
+        (OUT/f'replay_quota_{budget}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+>       assert r.status_code==429, f'Library apply created a replay artifact beyond {budget} shared budget: {report["before"]} -> {report["after"]}'
+E       AssertionError: Library apply created a replay artifact beyond tenant_bytes shared budget: {'user_bytes': 123623, 'tenant_bytes': 125163, 'artifact_count': 2, 'artifact_payload_bytes': 116673, 'daily_mutations': 3, 'daily_payload_writes': 2, 'installations': 0} -> {'user_bytes': 200675, 'tenant_bytes': 204149, 'artifact_count': 3, 'artifact_payload_bytes': 193120, 'daily_mutations': 4, 'daily_payload_writes': 2, 'installations': 1}
+E       assert 200 == 429
+E        +  where 200 = <Response [200 OK]>.status_code
+
+../audit5_evidence/library/test_audit_probes.py:266: AssertionError
+_ test_library_apply_replay_payload_respects_shared_budget[daily_payload_writes] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f39f6d37c20>
+budget = 'daily_payload_writes'
+
+    @pytest.mark.parametrize('budget', ['user_bytes', 'tenant_bytes', 'daily_payload_writes'])
+    def test_library_apply_replay_payload_respects_shared_budget(monkeypatch, budget):
+        """L-REPLAY-QUOTA: controlled small budget makes the real SQL admission boundary observable."""
+        from services.control_plane.bff.agora.trading_room import library_budgets as B
+        from services.control_plane.bff.agora.trading_room.test_library_persistence import published, install, apply
+        schema='audit_quota_'+uuid.uuid4().hex[:10]
+        store=PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'],schema=schema)
+        client=make_app(store,Clock())
+        ws=make_workspace(client)
+        _, rel, _ = published(client,ws)
+        preview=install(client,rel['releaseId'],ws).json()['data']
+        repo=PostgresLibraryRepository(schema,connect=store._connect)
+        def snapshot():
+            with store._connect() as conn:
+                artifacts=conn.execute(f'SELECT count(*),COALESCE(sum(payload_bytes),0) FROM "{schema}".trading_room_idempotency_payloads').fetchone()
+                counts=conn.execute(f'SELECT daily_mutations_count,daily_payload_writes_count FROM "{schema}".library_quota_usage WHERE scope_key=%s',('user:t1:u1',)).fetchone()
+                installations=conn.execute(f'SELECT count(*) FROM "{schema}".library_installations').fetchone()[0]
+            return {'user_bytes':repo.user_retained_payload_bytes('t1','u1'), 'tenant_bytes':repo.tenant_retained_bytes('t1'),
+                    'artifact_count':artifacts[0], 'artifact_payload_bytes':artifacts[1],
+                    'daily_mutations':counts[0],'daily_payload_writes':counts[1],'installations':installations}
+        before=snapshot()
+        if budget=='user_bytes':
+            limit=before['user_bytes']+1
+            monkeypatch.setattr(B,'LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER',limit)
+        elif budget=='tenant_bytes':
+            limit=before['tenant_bytes']+1
+            monkeypatch.setattr(B,'LIBRARY_TENANT_AGGREGATE_CAP_BYTES',limit)
+        else:
+            limit=before['daily_payload_writes']
+            monkeypatch.setattr(B,'LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER',limit)
+        r=apply(client,preview['previewId'],ws['etag'])
+        after=snapshot()
+        report={'case_id':'L-REPLAY-QUOTA-'+budget,'budget':budget,'controlled_limit':limit,
+                'before':before,'after':after,'http_status':r.status_code,'body':r.json(),
+                'meaning':'Only the in-process test budget is changed. SQL data and actual HTTP Library apply path are real. A new immutable replay artifact must be admitted under shared retained-byte and daily payload-write limits.',
+                'expected_http_status':429}
+        (OUT/f'replay_quota_{budget}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+>       assert r.status_code==429, f'Library apply created a replay artifact beyond {budget} shared budget: {report["before"]} -> {report["after"]}'
+E       AssertionError: Library apply created a replay artifact beyond daily_payload_writes shared budget: {'user_bytes': 123623, 'tenant_bytes': 125163, 'artifact_count': 2, 'artifact_payload_bytes': 116673, 'daily_mutations': 3, 'daily_payload_writes': 2, 'installations': 0} -> {'user_bytes': 200675, 'tenant_bytes': 204149, 'artifact_count': 3, 'artifact_payload_bytes': 193120, 'daily_mutations': 4, 'daily_payload_writes': 2, 'installations': 1}
+E       assert 200 == 429
+E        +  where 200 = <Response [200 OK]>.status_code
+
+../audit5_evidence/library/test_audit_probes.py:266: AssertionError
+=============================== warnings summary ===============================
+../audit5_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /workspace/scratch/cf851ce4a273/audit5_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+audit5_evidence/library/test_audit_probes.py::test_library_apply_replay_payload_respects_shared_budget[user_bytes]
+audit5_evidence/library/test_audit_probes.py::test_library_apply_replay_payload_respects_shared_budget[user_bytes]
+  /workspace/scratch/cf851ce4a273/audit5_be/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ../audit5_evidence/library/test_audit_probes.py::test_library_apply_replay_payload_respects_shared_budget[user_bytes]
+FAILED ../audit5_evidence/library/test_audit_probes.py::test_library_apply_replay_payload_respects_shared_budget[tenant_bytes]
+FAILED ../audit5_evidence/library/test_audit_probes.py::test_library_apply_replay_payload_respects_shared_budget[daily_payload_writes]
+3 failed, 6 deselected, 3 warnings in 3.25s

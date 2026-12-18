@@ -1,0 +1,115 @@
+"""Local-only audit probes. No hosted transport or product source changes.
+
+Assertions express published new-write and identity requirements. This file is
+archived evidence, not installed into the product CI test inventory.
+"""
+import copy
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path('/workspace/scratch/cf851ce4a273')
+BE = ROOT / 'audit5_be'
+FE = ROOT / 'audit5_fe'
+sys.path[:0] = [str(BE), str(BE / 'scripts'), str(BE / 'services/control-plane/bff/tests')]
+from services.control_plane.bff.agora import widget_registry as wr
+import test_agora_widget_contracts_v2_1 as old
+import test_verify_agora_viz_v22_hosted_acceptance as fixtures
+import verify_agora_viz_v22_hosted_acceptance as verifier
+
+OBSERVATIONS = {}
+
+
+def _record(name, value):
+    OBSERVATIONS[name] = value
+    (ROOT / 'audit5_evidence/root/contract_and_acceptance_observations.json').write_text(
+        json.dumps(OBSERVATIONS, indent=2) + '\n')
+
+
+def successor_widget():
+    widget = old._widget(wr.DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS)
+    entries, checksum = wr.load_registry('widget_registry.v3')
+    widget.update(spec_version='2.2', registry_version='widget_registry.v3',
+                  registry_checksum=checksum, query={'limit': 100})
+    widget['dependency_pins']['registry'] = {'version': 'widget_registry.v3', 'checksum': checksum}
+    widget['chart_spec']['spec_version'] = '2.1'
+    for item in widget['interactions'] + widget['chart_spec']['interactions']:
+        item['params'] = item.pop('args')
+    assert widget['widget_type'] in entries
+    return widget
+
+
+def test_historical_v2_bytes_and_old_widget_remain_valid():
+    raw = BE / 'services/control-plane/specs/agora/widget_registry.v2.json'
+    digest = hashlib.sha256(raw.read_bytes()).hexdigest()
+    assert digest == 'b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225'
+    result = wr.validate_widget_spec_any(old._widget())
+    _record('old_v2_control', {'digest': digest, 'result': result})
+    assert result['valid'], result
+
+
+def test_new_widget_fixture_matches_published_successor_schema():
+    widget = successor_widget()
+    errors = wr._schema_errors('widget_v2_2', widget)
+    _record('new_widget_schema_control', {'fixture': widget, 'errors': errors})
+    assert errors == []
+
+
+def test_published_widget22_has_runtime_admission():
+    widget = successor_widget()
+    assert wr._schema_errors('widget_v2_2', widget) == []
+    result = wr.validate_widget_spec_any(widget)
+    _record('new_widget_runtime', result)
+    assert result['valid'], result
+
+
+def test_published_chart21_has_runtime_admission():
+    chart = successor_widget()['chart_spec']
+    assert wr._schema_errors('chart_v2_1', chart) == []
+    errors = wr.validate_chart_spec_v2(chart)
+    _record('new_chart_runtime', errors)
+    assert errors == [], errors
+
+
+def make_evidence_and_observed():
+    evidence = copy.deepcopy(fixtures.good())
+    tested_be = subprocess.check_output(['git','-C',str(BE),'rev-parse','HEAD^1'], text=True).strip()
+    tested_fe = subprocess.check_output(['git','-C',str(FE),'rev-parse','HEAD^1'], text=True).strip()
+    pair = evidence['exact_pair']
+    pair.update(backend_sha=tested_be, frontend_sha=tested_fe)
+    for area in evidence['areas'].values():
+        area['exact_pair'] = {k:pair[k] for k in ('backend_sha','frontend_sha','registry_release')}
+    observed = {**fixtures.OBSERVED, 'backend_sha': tested_be,
+                'bff_version_sha': tested_be, 'frontend_sha': tested_fe}
+    return evidence, observed
+
+
+def test_exact_identity_control_accepts_complete_synthetic_evidence():
+    evidence, observed = make_evidence_and_observed()
+    result = verifier.verify(evidence, observed, ancestry=verifier.make_git_ancestry(BE, FE))
+    _record('exact_identity_positive_control', result)
+    assert result['overall_status'] == 'passed'
+
+
+def test_exact_identity_control_rejects_changed_registry():
+    evidence, observed = make_evidence_and_observed()
+    observed['registry_release'] = 'different-registry'
+    result = verifier.verify(evidence, observed, ancestry=verifier.make_git_ancestry(BE, FE))
+    _record('exact_identity_registry_negative_control', result)
+    assert result['overall_status'] == 'failed'
+
+
+def test_descendant_cannot_reuse_proof_for_a_different_registry():
+    evidence, observed = make_evidence_and_observed()
+    current_be = subprocess.check_output(['git','-C',str(BE),'rev-parse','HEAD'], text=True).strip()
+    current_fe = subprocess.check_output(['git','-C',str(FE),'rev-parse','HEAD'], text=True).strip()
+    observed.update(backend_sha=current_be, bff_version_sha=current_be,
+                    frontend_sha=current_fe, registry_release='different-registry')
+    resolver = verifier.make_git_ancestry(BE, FE)
+    anchor = verifier.pair_anchor(evidence['exact_pair'], observed, resolver)
+    assert anchor['frontend_sha'] is True and anchor['backend_sha'] is True and anchor['exact'] is False
+    result = verifier.verify(evidence, observed, ancestry=resolver)
+    _record('descendant_registry_mismatch', {'anchor':anchor, 'result':result})
+    assert result['overall_status'] == 'failed', result

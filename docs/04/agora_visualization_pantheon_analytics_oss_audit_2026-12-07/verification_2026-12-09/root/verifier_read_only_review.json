@@ -1,0 +1,55 @@
+{
+  "script": "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+  "sha256": "087f46073efc24faf41d7fb7902b8bd900de29f2775ba7c2f553adf6770d8a8d",
+  "requests": [
+    {
+      "line": 114,
+      "call": "urllib.request.Request(url, headers={'Accept': 'application/json', 'Cache-Control': 'no-cache', 'User-Agent': 'pantheon-agora-viz-v22-acceptance/1'})"
+    },
+    {
+      "line": 127,
+      "call": "urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'pantheon-agora-viz-v22-acceptance/1'})"
+    }
+  ],
+  "subprocesses": [
+    {
+      "line": 139,
+      "call": "subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', tested, live], capture_output=True, timeout=30, check=False)"
+    }
+  ],
+  "functions": [
+    "_fetch_json",
+    "_fetch_raw",
+    "_git_is_ancestor",
+    "make_git_ancestry",
+    "_now",
+    "_ts",
+    "observe_deployment",
+    "pair_anchor",
+    "check_identity",
+    "delivery_states",
+    "_area_entry",
+    "_require_keys",
+    "check_areas",
+    "check_writer_budget",
+    "check_storage_manifest",
+    "check_retirement",
+    "parse_csp",
+    "check_live_csp",
+    "_asset_url",
+    "check_live_lazy_bundle",
+    "live_checks",
+    "verify",
+    "main",
+    "redirect_request",
+    "ancestry",
+    "__init__",
+    "fail",
+    "ok"
+  ],
+  "side_effect_findings": {
+    "request_data_or_non_GET": false,
+    "login_remote_psql_cleanup_or_writer_runner": false
+  },
+  "scope": "This is the merged read-only verifier. The unmerged PR8696 run_agora_viz_v23_hosted_proof.py is a different file and is NOT executed."
+}

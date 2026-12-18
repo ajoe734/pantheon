@@ -1,0 +1,218 @@
+[
+  {
+    "url": "https://app.dev.mvl-cap.tw/deployment.json",
+    "observed_at": "2026-12-08T13:27:31.898240+00:00",
+    "status": 200,
+    "headers": {
+      "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.dev.mvl-cap.tw wss://api.dev.mvl-cap.tw https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+      "content-type": "application/json",
+      "etag": "\"dnfcn1f98ia94ns\"",
+      "last-modified": "Tue, 08 Dec 2026 12:27:32 GMT",
+      "server": "envoy"
+    },
+    "body": {
+      "schemaVersion": 1,
+      "app": "execute-plans",
+      "environment": "pantheon-dev-fe",
+      "repository": "ajoe734/execute-plans",
+      "profile": "operator-live",
+      "pairId": "dc0ad8c7e3e80fce056b56aa7db5ed1f79876c12a75507add3d9f1f4724f2f35",
+      "releaseAdmission": {
+        "schemaVersion": "pantheon.dev-release-candidate-admission.v1",
+        "releaseCandidateId": "e46aaa68da9cd782d5d84e9c98dd2ede961dfb97aa6509f504f78e1e0525a2d1",
+        "compatibilityStatus": "compatible",
+        "compatibilityManifestSha256": "0a4c9a28cc421d0c1a15dffc599af2a61c77f8f7412fd7786a6f45ae11bb65e7",
+        "controller": {
+          "repository": "ajoe734/pantheon",
+          "workflow": "nonprod-deploy.yml",
+          "runId": "48039381445"
+        },
+        "backend": {
+          "repository": "ajoe734/pantheon",
+          "branch": "dev",
+          "commitSha": "468294c346e43efaa19beb8d00b2954da4873487"
+        },
+        "frontend": {
+          "repository": "ajoe734/execute-plans",
+          "branch": "dev",
+          "commitSha": "1f228445b71639d45729e6420c54a040d8726f6b"
+        }
+      },
+      "commit": "1f228445b71639d45729e6420c54a040d8726f6b",
+      "sourceBranch": "dev",
+      "sourceRef": "1f228445b71639d45729e6420c54a040d8726f6b",
+      "frontendSha": "1f228445b71639d45729e6420c54a040d8726f6b",
+      "frontend": {
+        "repository": "ajoe734/execute-plans",
+        "commitSha": "1f228445b71639d45729e6420c54a040d8726f6b"
+      },
+      "bffHost": "https://api.dev.mvl-cap.tw",
+      "bffCommit": "468294c346e43efaa19beb8d00b2954da4873487",
+      "bffSourceCommitSha": "468294c346e43efaa19beb8d00b2954da4873487",
+      "bffCommitEvidence": true,
+      "bff": {
+        "baseUrl": "https://api.dev.mvl-cap.tw",
+        "sourceCommitSha": "468294c346e43efaa19beb8d00b2954da4873487",
+        "sourceCommitKnown": true
+      },
+      "gate": {
+        "workflow": "pantheon-integration-gate.yml",
+        "runId": "48050598380",
+        "runUrl": "https://github.com/ajoe734/execute-plans/actions/runs/48050598380"
+      },
+      "integrationGateRunId": "48050598380",
+      "artifactDigest": "5e73a7b0cc2fff5dcbcd8b765cae888f313d2225f76bc3848186e27f0323acad",
+      "artifactDigestSha256": "5e73a7b0cc2fff5dcbcd8b765cae888f313d2225f76bc3848186e27f0323acad",
+      "buildMode": {
+        "VITE_BFF_MODE": "live",
+        "VITE_BFF_FALLBACK": "strict",
+        "VITE_BFF_REAL_WRITES": "true",
+        "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false",
+        "VITE_BFF_EMBEDDED_BEARER_TOKEN": "false"
+      },
+      "deploymentState": "accepted",
+      "releaseName": "20261208T122401Z-1f228445b716-gate-48050598380-48055172178-1-453467",
+      "deployedAt": "20261208T122401Z",
+      "previousCommit": "3bf4cc664485e9dd58732f770bfc4c3a6b5bf01b",
+      "previousArtifactDigest": "43920c79af7c392abb5f0fc7ea1e99b08bd53b61c67ba02f4ece411588e7c24e",
+      "previousReleaseName": "20261208T082140Z-3bf4cc664485-gate-48012021358-48014927435-1-2886985-operator-live",
+      "githubArtifactDigest": "sha256:6f2005c97de077fa1ec3aedee9a82ca472bd5b7f8617876b5b922fcd273d7473",
+      "agoraCompatibility": {
+        "schema_version": "pantheon.agora.compatibility-gate-evidence.v1",
+        "contract_family": "agora.v1.13",
+        "environment": "dev",
+        "compatibility_status": "accepted",
+        "blocking_reasons": [],
+        "manifest_sha256": "0a4c9a28cc421d0c1a15dffc599af2a61c77f8f7412fd7786a6f45ae11bb65e7",
+        "gate_controller": {
+          "repo": "ajoe734/pantheon",
+          "commit": "468294c346e43efaa19beb8d00b2954da4873487",
+          "tree": "f93b29ee40c6d4657d1cb8e4f1bf18f63e0ad47b"
+        },
+        "backend": {
+          "repo": "ajoe734/pantheon",
+          "runtime_commit": "468294c346e43efaa19beb8d00b2954da4873487",
+          "tree": "f93b29ee40c6d4657d1cb8e4f1bf18f63e0ad47b"
+        },
+        "frontend": {
+          "repo": "ajoe734/execute-plans",
+          "runtime_commit": "1f228445b71639d45729e6420c54a040d8726f6b",
+          "tree": "89bce9a49259b2b52e0821ab1a54d2e5f09cc6a1"
+        },
+        "source_handoffs": {
+          "backend": {
+            "path": "docs/contracts/agora/backend-generation-input.v1_13.json",
+            "commit": "f7ca38128755c9783fa0ce9eb62c222b6575dcd7",
+            "sha256": "5b3e4ee5ee738b141b58e376969bca3942653c1d89b4223dd7947dd55f968824"
+          },
+          "frontend": {
+            "path": "docs/contracts/agora/frontend-generation-output.v1_13.json",
+            "commit": "fa43b269e4a9e34b155ba985e1de0c037a6c76ac",
+            "sha256": "de55e899f72b5606a58abc2d12554002415789380bc094c8414f6687ea7bbd8f"
+          }
+        },
+        "hash_policy": {
+          "file_hash": "sha256-exact-git-bytes-v1",
+          "generated_types_hash": "sha256-path-tab-filehash-lf-v1"
+        },
+        "release_candidate": {
+          "schema_version": "pantheon.dev-release-candidate.v1",
+          "environment": "dev",
+          "compatibility_status": "compatible",
+          "compatibility_manifest": {
+            "contract_family": "agora.v1.13",
+            "manifest_version": "1.0",
+            "sha256": "0a4c9a28cc421d0c1a15dffc599af2a61c77f8f7412fd7786a6f45ae11bb65e7",
+            "source_status": "accepted"
+          },
+          "backend": {
+            "repository": "ajoe734/pantheon",
+            "branch": "dev",
+            "commit": "468294c346e43efaa19beb8d00b2954da4873487",
+            "tree": "f93b29ee40c6d4657d1cb8e4f1bf18f63e0ad47b"
+          },
+          "frontend": {
+            "repository": "ajoe734/execute-plans",
+            "branch": "dev",
+            "commit": "1f228445b71639d45729e6420c54a040d8726f6b",
+            "tree": "89bce9a49259b2b52e0821ab1a54d2e5f09cc6a1"
+          },
+          "release_candidate_id": "e46aaa68da9cd782d5d84e9c98dd2ede961dfb97aa6509f504f78e1e0525a2d1"
+        }
+      },
+      "deploymentProfile": "operator-live",
+      "pair": {
+        "pairId": "dc0ad8c7e3e80fce056b56aa7db5ed1f79876c12a75507add3d9f1f4724f2f35",
+        "readOnlyArtifactDigestSha256": "8a0416f8f5ebbb05d93317293f4631cbe3dedf24b1b2351a04906e004c9b5165",
+        "operatorLiveArtifactDigestSha256": "5e73a7b0cc2fff5dcbcd8b765cae888f313d2225f76bc3848186e27f0323acad",
+        "writeProofArtifactDigestSha256": "a25ef3057182b3f45df598c6bd92d01335c27e45fd24a12e86bc08ab710ec093"
+      },
+      "emergencyOverride": {
+        "enabled": false,
+        "actor": null,
+        "reasonSha256": null
+      },
+      "acceptedAt": "2026-12-08T12:27:32Z",
+      "probes": {
+        "candidatePreSwitch": "passed",
+        "postSwitch": "passed",
+        "rollbackRequired": false
+      }
+    }
+  },
+  {
+    "url": "https://api.dev.mvl-cap.tw/bff/version",
+    "observed_at": "2026-12-08T13:27:31.899498+00:00",
+    "status": 200,
+    "headers": {
+      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+      "content-type": "application/json",
+      "server": "envoy"
+    },
+    "body": {
+      "service": "operator-bff",
+      "version": "0.2.0",
+      "source_commit_sha": "468294c346e43efaa19beb8d00b2954da4873487",
+      "commit": "468294c346e43efaa19beb8d00b2954da4873487",
+      "source_commit_known": true,
+      "image_digest": "sha256:be83e0497f77bcfaea19dc3fcdca08293bb755e93206ab2433e9a984ce5d364c",
+      "build_time": "2026-12-08T10:47:09Z",
+      "environment": "dev",
+      "config_posture": {
+        "auth_stub": false,
+        "auth_mode": "strict",
+        "dev_login_enabled": true,
+        "mfa_required": false,
+        "assistant_kernel_enabled": true,
+        "trade_journey_reader_backend": "postgres",
+        "trade_journey_projection_schema": "trade_journey_projection"
+      }
+    }
+  },
+  {
+    "url": "https://app.dev.mvl-cap.tw/acceptance/latest.json",
+    "observed_at": "2026-12-08T13:27:31.903554+00:00",
+    "status": 200,
+    "headers": {
+      "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.dev.mvl-cap.tw wss://api.dev.mvl-cap.tw https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+      "content-type": "text/html; charset=utf-8",
+      "etag": "\"dnfc2pqjxjza114\"",
+      "last-modified": "Tue, 08 Dec 2026 12:00:59 GMT",
+      "server": "envoy"
+    },
+    "body_excerpt": "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n    <title>Pantheon Management Console</title>\n    <meta name=\"description\" content=\"Pantheon management frontend for live BFF-backed trading operations, Management AI, and supervisor workflows.\">\n    <meta name=\"author\" content=\"Pantheon\" />\n\n    <meta property=\"og:type\" content=\"website\" />\n    <meta property=\"og:image\" content=\"/placeholder.svg\">\n\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:image\" content=\"/placeholder.svg\">\n    <meta property=\"og:title\" content=\"Pantheon Management Console\">\n    <meta name=\"twitter:title\" content=\"Pantheon Management Console\">\n    <meta property=\"og:description\" content=\"Pantheon management frontend for live BFF-backed trading operations, Management AI, and supervisor workflows.\">\n    <meta name=\"twitter:description\" content=\"Pantheon management frontend for live BFF-backed trading operations, Management AI, and supervisor workflows.\">\n  <script type=\"module\" crossorigin src=\"/assets/index-2lhfRrC9.js\"></script>\n  <link rel=\"stylesheet\" crossorigin href=\"/assets/index-THTMoiH2.css\">\n</head>\n\n  <body>\n    <div id=\"root\"></div>\n    <script src=\"/runtime-config.js\"></script>\n  </body>\n</html>\n"
+  },
+  {
+    "url": "https://app.dev.mvl-cap.tw/",
+    "observed_at": "2026-12-08T13:27:31.907538+00:00",
+    "status": 200,
+    "headers": {
+      "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.dev.mvl-cap.tw wss://api.dev.mvl-cap.tw https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+      "content-type": "text/html; charset=utf-8",
+      "etag": "\"dnfc2pqjxjza114\"",
+      "last-modified": "Tue, 08 Dec 2026 12:00:59 GMT",
+      "server": "envoy"
+    },
+    "body_excerpt": "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n    <title>Pantheon Management Console</title>\n    <meta name=\"description\" content=\"Pantheon management frontend for live BFF-backed trading operations, Management AI, and supervisor workflows.\">\n    <meta name=\"author\" content=\"Pantheon\" />\n\n    <meta property=\"og:type\" content=\"website\" />\n    <meta property=\"og:image\" content=\"/placeholder.svg\">\n\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:image\" content=\"/placeholder.svg\">\n    <meta property=\"og:title\" content=\"Pantheon Management Console\">\n    <meta name=\"twitter:title\" content=\"Pantheon Management Console\">\n    <meta property=\"og:description\" content=\"Pantheon management frontend for live BFF-backed trading operations, Management AI, and supervisor workflows.\">\n    <meta name=\"twitter:description\" content=\"Pantheon management frontend for live BFF-backed trading operations, Management AI, and supervisor workflows.\">\n  <script type=\"module\" crossorigin src=\"/assets/index-2lhfRrC9.js\"></script>\n  <link rel=\"stylesheet\" crossorigin href=\"/assets/index-THTMoiH2.css\">\n</head>\n\n  <body>\n    <div id=\"root\"></div>\n    <script src=\"/runtime-config.js\"></script>\n  </body>\n</html>\n"
+  }
+]

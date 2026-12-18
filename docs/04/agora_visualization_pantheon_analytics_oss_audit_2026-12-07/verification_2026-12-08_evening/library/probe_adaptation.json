@@ -1,0 +1,16 @@
+[
+  {
+    "source": "/workspace/scratch/cf851ce4a273/audit4_prior_be/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/test_http_replay.py.txt",
+    "source_sha256": "95f752955b30466f9f5f99917894bac44737240e65b7ad6a7515f385679356f0",
+    "destination": "/workspace/scratch/cf851ce4a273/audit4_evidence/library/test_http_replay.py",
+    "modified_sha256": "e58b21f5b55def4be32b029777f411c6d45b448db4192aa224a3869fe85bb5d7",
+    "changes": "New default checkout/schema prefix; SQL durability observer now queries normalized library_assets instead of retired library-v1 JSONB."
+  },
+  {
+    "source": "/workspace/scratch/cf851ce4a273/audit4_prior_be/docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/library/test_realpg_isolation.py.txt",
+    "source_sha256": "eb9803c6fa5221feda71ea3a5a29c4ec144b5405524e8a1f5fca46ee5a943000",
+    "destination": "/workspace/scratch/cf851ce4a273/audit4_evidence/library/test_realpg_isolation.py",
+    "modified_sha256": "b1ab64b7a89637f34f7c860e049260f086a4e12931345168d008d4846f79cfd3",
+    "changes": "New default checkout/schema prefix; SQL durability observer now queries normalized library_assets instead of retired library-v1 JSONB."
+  }
+]

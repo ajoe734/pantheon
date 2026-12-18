@@ -1,0 +1,163 @@
+"""New acceptance coverage using real psycopg/PostgreSQL and mounted HTTP routes.
+
+Only callback scheduling is controlled; no production method/driver is mocked.
+"""
+from pathlib import Path
+import copy
+import json
+import os
+import sys
+import threading
+
+import psycopg
+from psycopg import sql
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_http_replay import context, move_body
+from bff.agora.trading_room.library_test_support import Clock, h, idem, make_app, sample_widget
+from bff.agora.trading_room.store import PostgresTradingRoomStore
+
+OUT = Path(__file__).with_name('realpg_isolation_observations.json')
+
+
+def record(name, **result):
+    current = json.loads(OUT.read_text()) if OUT.exists() else {}
+    current[name] = result
+    OUT.write_text(json.dumps(current, indent=2) + '\n')
+
+
+def durable(store):
+    with psycopg.connect(os.environ['TEST_DATABASE_URL']) as connection:
+        return connection.execute(
+            sql.SQL("SELECT payload FROM {}.trading_room_store_state WHERE state_id = 'library-v1'")
+            .format(sql.Identifier(store.schema))
+        ).fetchone()[0]
+
+
+def create(client, ws, title='original'):
+    return client.post('/bff/agora/library/assets', headers=h(**{'Idempotency-Key': idem()}),
+                       json={'assetKind': 'widget', 'title': title, 'payload': sample_widget(ws['workspace'])})
+
+
+def test_realpg_sequential_http_write_survives_new_instance():
+    client, store, ws = context('postgres')
+    response = create(client, ws)
+    assert response.status_code == 201, response.text
+    asset_id = response.json()['data']['asset']['assetId']
+    other = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema=store.schema)
+    fresh = make_app(other, Clock()).get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+    saved = durable(store)
+    record('sequential_http_control', mutation_status=response.status_code, fresh_instance_status=fresh.status_code,
+           durable_asset=asset_id in saved.get('_lib_assets', {}))
+    assert fresh.status_code == 200, fresh.text
+    assert asset_id in saved['_lib_assets']
+
+
+def test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write():
+    client, store, ws = context('postgres')
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+
+    def slow_read(tx):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError('test reader timed out')
+        return None
+
+    def reader():
+        try:
+            store.library_read(slow_read)
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        assert entered.wait(10)
+        response = create(client, ws, 'concurrent write')
+    finally:
+        release.set()
+        thread.join(10)
+    assert not errors and not thread.is_alive(), errors
+    assert response.status_code == 201, response.text
+    asset_id = response.json()['data']['asset']['assetId']
+    fresh = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+    saved = durable(store)
+    record('same_instance_lost_successful_write', mutation_status=response.status_code,
+           fresh_read_status=fresh.status_code, durable_asset=asset_id in saved.get('_lib_assets', {}),
+           source_schema=store.schema, driver='psycopg', real_postgresql=True)
+    assert fresh.status_code == 200 and asset_id in saved.get('_lib_assets', {}), 'HTTP 201 succeeded but actual PostgreSQL has no asset'
+
+
+def test_realpg_http_reader_does_not_observe_a_rolled_back_change():
+    client, store, ws = context('postgres')
+    seed = create(client, ws)
+    assert seed.status_code == 201, seed.text
+    asset_id = seed.json()['data']['asset']['assetId']
+    before = durable(store)
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+
+    def mutation(tx):
+        tx.assets[asset_id]['title'] = 'uncommitted'
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError('test writer timed out')
+        raise RuntimeError('intentional rollback')
+
+    def writer():
+        try:
+            store.library_commit(tenant_id='t1', user_id='u1', operation_id='audit.rollback', operation_type='update',
+                                 now='2026-06-22T10:00:00Z', correlation_id='audit', idempotency=None, fn=mutation)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert entered.wait(10)
+        separate_connection = durable(store)
+        during = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive() and errors == ['intentional rollback'], errors
+    assert during.status_code == 200, during.text
+    after = durable(store)
+    final = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+    original_title = separate_connection['_lib_assets'][asset_id]['title']
+    observed_title = during.json()['data']['asset']['title']
+    record('same_instance_dirty_read_before_rollback', direct_database_title_during=original_title,
+           http_title_during=observed_title, http_title_after=final.json()['data']['asset']['title'],
+           durable_rollback_preserved=before == after, real_postgresql=True)
+    assert before == after and final.json()['data']['asset']['title'] == 'original'
+    assert observed_title == original_title, 'HTTP exposed state that PostgreSQL never committed'
+
+
+def test_realpg_two_instances_same_etag_have_one_cas_winner():
+    client, store, ws = context('postgres')
+    other = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema=store.schema)
+    second = make_app(other, Clock())
+    barrier = threading.Barrier(2, timeout=10)
+    outcomes = []
+    errors = []
+    url = f"/bff/agora/trading-room/workspaces/{ws['workspace']['id']}/layout"
+
+    def edit(c, x):
+        try:
+            barrier.wait()
+            response = c.patch(url, headers=h(**{'Idempotency-Key': idem(), 'If-Match': ws['etag']}),
+                               json=move_body(ws['workspace'], x))
+            outcomes.append(response.status_code)
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=edit, args=(c, x)) for c, x in ((client, 1), (second, 2))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    assert not errors and all(not thread.is_alive() for thread in threads), errors
+    record('two_instances_cas_control', status_codes=sorted(outcomes), real_postgresql=True)
+    assert sorted(outcomes) == [200, 412]

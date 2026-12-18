@@ -13,6 +13,14 @@ For worker execution, read the [verified entrypoint and retirement map](./07_EXI
 
 Revision 2.3 starts with [the correction decisions](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md). Five `SD_FREEZE_*` files define Schema/Registry, Data/Factor, Library, [Vega-Lite](./SD_FREEZE_VEGA_LITE.md) and [Plugin Runtime](./SD_FREEZE_PLUGIN_RUNTIME.md). Their contradictory examples and unsafe frozen assumptions are corrected in place, including the two freezes added in existing PR #8587. Module and wiring work travels through real task-owned PRs and `depends_on`, not an assumed patch-request channel.
 
+## Implementation verification
+
+The latest [2026-12-09 progress recheck](./12_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-09.md) verifies Pantheon `341f2bc0` and execute-plans `38ec85d2` after 13 related BE and 4 FE merges. It credits real Repository/UoW, Data V2, numeric/PIT, process/cache, Registry and status-lease repairs, then records the remaining production-ingress, provider/grant, plugin-artifact/module, Library replay/quota/index and acceptance gaps. Verification includes real PostgreSQL 16.2, a 260,000-row search plan, actual local HTTP/ASGI paths, source-pinned frontend modules and a read-only live probe (`exit 1`, `accepted=no`). The hosted pair is still mixed and deployment stops before the switch. Source merge, local tests, deployment and acceptance are reported separately.
+
+The historical [2026-12-08 evening progress recheck](./11_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-08.md) tests Pantheon `3c188663` and execute-plans `1f228445`, including the then-newly merged Factor, normalized Library, Vega, plugin wiring and Library UI changes. It records 703 existing product cases passing and 73 additional cases producing 38 passes and 35 failures. Those failures are not asserted to persist unchanged after the 2026-12-09 repairs. These are selected fixed-source checks, not full-repository or hosted acceptance.
+
+The [2026-12-08 implementation verification](./10_IMPLEMENTATION_VERIFICATION_2026-12-08.md) publishes the fixed-source report and reproducible evidence. Read its publication note first: Factor #8605 merged after the test snapshot and Library #8606 was open at the publication readback. Historical tests do not prove the newer dev head passes.
+
 ## Approved architecture and product scope
 
 Agora owns the trader workspace, chart rendering, plugin lifecycle and Library experience. Pantheon owns governed source data, Factor Rule calculation, research/artifacts and autonomous Persona policy. OpenClaw owns agent runtime/session/tool wiring. Ordinary Widget refresh follows the existing application/BFF path to data/calculation owners.

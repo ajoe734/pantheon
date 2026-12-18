@@ -1,0 +1,55 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_____________ test_observation_canonical_vega_to_library_boundary ______________
+
+    def test_observation_canonical_vega_to_library_boundary():
+        """L-VEGA-21: use the maintained valid 2.1 fixture, never a synthetic 2.2 payload."""
+        from services.control_plane.bff.tests.test_agora_widget_contracts_v2_1 import _widget, V2
+        from services.control_plane.bff.agora import widget_registry as wr
+        canonical = _widget(V2)
+        canonical['renderer_adapter'] = 'vega_lite'
+        canonical['dependency_pins']['vega'] = {'vega_lite': '5.21.0', 'vega': '5.30.0', 'vega_interpreter': '1.1.1'}
+        positive = wr.validate_widget_spec_any(canonical)
+        assert positive['valid'], positive
+        unpinned = copy.deepcopy(canonical)
+        unpinned['dependency_pins']['vega']['vega'] = 'latest'
+        negative = wr.validate_widget_spec_any(unpinned)
+        wrong_checksum = copy.deepcopy(canonical)
+        wrong_checksum['registry_checksum'] = 'sha256:' + '0' * 64
+        checksum_negative = wr.validate_widget_spec_any(wrong_checksum)
+        assert not checksum_negative['valid']
+        store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_vega_' + uuid.uuid4().hex[:10])
+        client = make_app(store, Clock())
+        ws = make_workspace(client)
+        runtime = sample_widget(ws['workspace'])
+        runtime.update(widgetType=canonical['widget_type'], dataSource=canonical['data_source_id'],
+                       query=canonical['query'], chartSpec=canonical['chart_spec'], interactions=canonical['interactions'],
+                       sensitivity=canonical['sensitivity'], rendererAdapter=canonical['renderer_adapter'],
+                       dependencyPins=canonical['dependency_pins'])
+        r = client.post('/bff/agora/library/assets', headers=h(**{'Idempotency-Key': idem()}),
+                        json={'assetKind': 'widget', 'title': 'Canonical Vega 2.1 boundary', 'payload': runtime})
+        report = {'case_id': 'L-VEGA-21', 'canonical_contract': 'WidgetSpec 2.1 / ChartSpec 2.0 / registry.v2',
+                  'canonical_positive': positive, 'unpinned_negative': negative, 'checksum_negative': checksum_negative,
+                  'translated_workspace_widget': runtime, 'library_http_status': r.status_code, 'library_body': r.json(),
+                  'meaning': '2.1 canonical validator accepts the pinned Vega fixture, but the legacy Library Workspace-widget ingress has no supported route for these fields; this is an integration gap, not a 2.2 regression.'}
+        (OUT / 'canonical_vega_boundary.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+        assert r.status_code == 422
+>       assert not negative['valid'], 'Canonical 2.1 validator accepted the mutable Vega version latest'
+E       AssertionError: Canonical 2.1 validator accepted the mutable Vega version latest
+E       assert not True
+
+../audit5_evidence/library/test_audit_probes.py:141: AssertionError
+=============================== warnings summary ===============================
+../audit5_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /workspace/scratch/cf851ce4a273/audit5_library_venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+audit5_evidence/library/test_audit_probes.py::test_observation_canonical_vega_to_library_boundary
+audit5_evidence/library/test_audit_probes.py::test_observation_canonical_vega_to_library_boundary
+  /workspace/scratch/cf851ce4a273/audit5_be/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ../audit5_evidence/library/test_audit_probes.py::test_observation_canonical_vega_to_library_boundary
+1 failed, 3 deselected, 3 warnings in 1.14s

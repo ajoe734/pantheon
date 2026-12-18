@@ -1,0 +1,426 @@
+{
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "pr8590_final_head": "2cda7610178f8b15d43783aa6b4c2cee60b8158c",
+  "worktree": "/workspace/scratch/cf851ce4a273/verify3_data",
+  "product_worktree_status": "",
+  "runtime_diff_since_prior_review": {
+    "old_head": "01cc16c36c79bebfca6167ce1e9415d8c3a3880c",
+    "paths": [
+      "services/control-plane/bff/agora/trading_data",
+      "services/registry/factor_rule.py",
+      "services/control-plane/specs/agora/widget_registry.v2.json"
+    ],
+    "changed_files": []
+  },
+  "test_results": {
+    "existing": {
+      "tests": 160,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "passed": 160,
+      "pytest_seconds": 17.364,
+      "failed_names": [],
+      "command_record": "existing_command.json"
+    },
+    "integration": {
+      "tests": 26,
+      "failures": 11,
+      "errors": 0,
+      "skipped": 0,
+      "passed": 15,
+      "pytest_seconds": 0.906,
+      "failed_names": [
+        "test_historical_candidate_cutoff_does_not_read_future_snapshot",
+        "test_historical_evidence_cutoff_does_not_read_future_evidence",
+        "test_legacy_query_limit_is_honored_or_explicitly_rejected",
+        "test_unsupported_query_filter_is_not_silently_ignored",
+        "test_ranking_projection_contains_registry_required_fields",
+        "test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.members]",
+        "test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.score_components]",
+        "test_factor_zero_denominator_is_reasoned_null_not_zero",
+        "test_factor_nullable_input_is_controlled_not_http_500",
+        "test_factor_missing_interior_bar_never_tail_aligns",
+        "test_factor_missing_pit_availability_metadata_is_not_accepted"
+      ],
+      "command_record": "integration_command.json"
+    }
+  },
+  "grouped_findings": [
+    {
+      "id": "DATA-CUTOFF",
+      "severity": "P1",
+      "failing_cases": 2,
+      "classification": "Current ordinary-adapter correctness defect; actual memory owner and actual HTTP router.",
+      "finding": "Candidate and evidence adapters do not apply the supplied historical cutoff. They return future snapshots/evidence with status=ok while echoing the earlier cutoff in lineage.",
+      "observed": "cutoff=2026-12-02 returns candidate snapshot=2026-12-08 and evidence created_at=2026-12-08. Both HTTP200/ok.",
+      "cause": "Candidate adapter selects the first descending-snapshot pool. Evidence adapter copies every scoped reference. Neither passes cutoff to an owner read or rejects unsupported historical reads.",
+      "minimal_direction": "Use one scoped, bounded owner projection that resolves history at the requested cutoff; if the owner cannot prove history, return controlled unavailable without future rows.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/adapters.py",
+          510,
+          529
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/adapters.py",
+          595,
+          618
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/adapters.py",
+          683,
+          701
+        ],
+        [
+          "services/control-plane/bff/agora/research/store.py",
+          212,
+          265
+        ]
+      ]
+    },
+    {
+      "id": "DATA-QUERY-V1",
+      "severity": "P1",
+      "failing_cases": 2,
+      "classification": "Legacy permissive behavior persists; corrected compatibility contract is not yet implemented. Not a new feature claimed complete by PR8590.",
+      "finding": "Legacy params accepts arbitrary keys and silently ignores limit and unsupported filters instead of converting/rejecting them under a bounded canonical command.",
+      "observed": "params.limit=1 returns2 candidates. params.lifecycle_state=rejected returns shortlisted funnel2. Both HTTP200/ok.",
+      "minimal_direction": "Close v1 compatibility parser, type/normalize every supported key, reject unknown keys, and delegate to the same canonical v2 owner path.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/models.py",
+          44,
+          51
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/adapters.py",
+          595,
+          618
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          61,
+          81
+        ]
+      ]
+    },
+    {
+      "id": "DATA-RANKING",
+      "severity": "P1",
+      "failing_cases": 1,
+      "classification": "Current wired adapter returns a shape that does not satisfy the existing Registry entry.",
+      "finding": "Ranking adapter returns raw candidate-pool members, bypassing the research owner score projection and Registry field mapping.",
+      "observed": "Actual store has effective_score90/rank1 for latest-b; HTTP ranking rows contain only artifact_id/symbol/strategy_id/lifecycle_state, missing required candidate_id/instrument/effective_score.",
+      "minimal_direction": "Consume the existing scoped owner projection/score records and define the canonical candidate_id/instrument mapping; never synthesize scores or duplicate ranking logic in BFF/FE.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/adapters.py",
+          611,
+          651
+        ],
+        [
+          "services/control-plane/bff/agora/research/service.py",
+          1397,
+          1427
+        ],
+        [
+          "services/control-plane/specs/agora/widget_registry.v2.json",
+          234,
+          249
+        ]
+      ]
+    },
+    {
+      "id": "DATA-V2-NOT-DELIVERED",
+      "severity": "P1 delivery blocker",
+      "failing_cases": 2,
+      "classification": "Target contract acceptance failures, not malformed accepted v1 requests and not a regression introduced by PR8590.",
+      "finding": "Both Registry-allowed sources cannot be addressed with the corrected canonical request. Current endpoint still accepts only the unversioned body identity/widget_type/params model.",
+      "observed": "members and score_components v2 bodies both HTTP422: missing tenant_id/user_id and extra_forbidden request_version/data_source_id/query/registry_version/registry_checksum.",
+      "source_distinction": "agora.candidate.members needs its explicit projection; score_components has no inspected owner and is supposed to return explicit unavailable after valid v2 parsing, never substitute members. Rejection at the old parser is evidence that v2 delivery is absent, not evidence score_components ought to have live data.",
+      "minimal_direction": "Land generated v2 schemas, the one compatible route/parser and source dispatcher, then update FE producer and request/cache identity against the same released bytes.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/models.py",
+          44,
+          51
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/router.py",
+          29,
+          54
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          45,
+          73
+        ]
+      ]
+    },
+    {
+      "id": "FACTOR-INVALID-ZERO",
+      "severity": "P0 before Factor activation",
+      "failing_cases": 1,
+      "classification": "Existing legacy semantic defect reproduced through actual evaluator+adapter+HTTP with controlled provider fixtures. Default production provider remains unset.",
+      "finding": "Undefined division is returned as numeric0.0 with status=ok and missing_value_policy=null.",
+      "observed": "close=[1,2], expression=div(close,const_param d),d=0 -> points[0.0,0.0]. Genuine sub(close,close) ->0 was separately verified PASS.",
+      "minimal_direction": "Version the canonical evaluator semantics and propagate validity reasons; update the withdrawn legacy zero-denominator fixture as a new-chart gate without silently relabeling historical records.",
+      "sources": [
+        [
+          "services/registry/factor_rule.py",
+          1707,
+          1721
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/factor_series.py",
+          186,
+          200
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          159,
+          165
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          209,
+          224
+        ]
+      ]
+    },
+    {
+      "id": "FACTOR-NULLABLE-BOUNDARY",
+      "severity": "P1 defect / P0 activation prerequisite",
+      "failing_cases": 1,
+      "classification": "Adversarial/target-contract provider-boundary probe. Current evaluator declares Sequence[float]; no real production provider establishes a v1 nullable-input promise.",
+      "finding": "A provider nullable value is not normalized/rejected before eager float conversion. TypeError escapes the adapter and becomes actual HTTP500.",
+      "observed": "Test provider supplies close=[None,2], valid AST ref(close), valid request window/digest; HTTP500 body=\"Internal Server Error\". Direct traceback points to factor_rule.py:2021 float(None).",
+      "contract_basis": "Freeze§4.3 explicitly defines nullable source as missing_input; F10 forbids float(None) exceptions. FactorDatasetProvider currently returns Dict[str,Any], while evaluator requires Sequence[float]. No typed input model joins those contracts.",
+      "minimal_direction": "Add canonical typed nullable normalization and controlled validation before evaluation; preserve reasoned gaps and never zero-fill.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/factor_series.py",
+          44,
+          50
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/factor_series.py",
+          143,
+          156
+        ],
+        [
+          "services/registry/factor_rule.py",
+          2006,
+          2023
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          155,
+          163
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          220,
+          224
+        ]
+      ]
+    },
+    {
+      "id": "FACTOR-TIME-PIT",
+      "severity": "P0 before Factor activation",
+      "failing_cases": 2,
+      "classification": "Target semantic acceptance failures with controlled dataset fixtures; no claim of a hosted leak or current default Factor availability.",
+      "finding": "Inputs have one common timestamp axis and no feature-level event/available/lag metadata. Unequal vectors tail-align and metadata-free input is accepted.",
+      "observed": "add(a=[10,20,30,40],b=[1,3,4]) -> [null,21,33,44], HTTP200/ok. Old port cannot encode b timestamps t1,t3,t4 or know which bar is missing; it must not claim the target timestamp-join contract. A metadata-free two-value input also returns HTTP200/ok.",
+      "minimal_direction": "Provide governed timestamped inputs and use canonical per-bar PIT/lag policy; reject ambiguous axes/missing metadata until available; preserve gaps instead of positional shifts.",
+      "sources": [
+        [
+          "services/registry/factor_rule.py",
+          1591,
+          1607
+        ],
+        [
+          "services/registry/factor_rule.py",
+          2012,
+          2032
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/factor_series.py",
+          44,
+          50
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/factor_series.py",
+          143,
+          154
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          155,
+          157
+        ]
+      ]
+    }
+  ],
+  "static_findings": [
+    {
+      "id": "FACTOR-EXECUTION",
+      "severity": "P0 before activation",
+      "finding": "Synchronous def route uses FastAPI worker thread; calculation remains in BFF process and directly calls pure-Python evaluator. No dedicated bounded process/admission/deadline/termination/cancellation/result-cache/rate quota was found in this path.",
+      "not_claimed": "No direct event-loop-blocking assertion. No concurrent load test or demonstrated hosted DoS. Default factor remains unavailable.",
+      "benchmark": "benchmark.json: single cold ts_corr window504,5503inputs x2,5000finiteoutputs, wall0.681490926s CPU0.681516413s. Audit-only subprocess timeout15s is not product isolation.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/router.py",
+          29,
+          54
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/service.py",
+          38,
+          47
+        ],
+        [
+          "services/control-plane/bff/agora/trading_data/factor_series.py",
+          153,
+          156
+        ],
+        [
+          "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+          173,
+          203
+        ]
+      ]
+    },
+    {
+      "id": "RESEARCH-OWNER-PORT",
+      "severity": "P1 architecture/boundedness",
+      "finding": "Evidence adapter falls back to private _plans/_lock or Postgres _list(\"plan\"), then scopes in Python. Current returned-data tenant tests PASS, but owner encapsulation and bounded scoped store reads are not established.",
+      "not_claimed": "No cross-tenant response leakage proved; no Postgres scale benchmark in this child audit.",
+      "sources": [
+        [
+          "services/control-plane/bff/agora/trading_data/adapters.py",
+          33,
+          58
+        ],
+        [
+          "services/control-plane/bff/agora/research/store.py",
+          704,
+          717
+        ]
+      ]
+    }
+  ],
+  "versions": {
+    "python": "3.12.16",
+    "pytest": "9.2.0",
+    "pytest-asyncio": "1.5.0",
+    "pytest-timeout": "2.4.0",
+    "fastapi": "0.141.1",
+    "pydantic": "2.13.4",
+    "httpx": "0.28.1"
+  },
+  "dependency_constraints": "Repo requirements.txt permits pytest>=8,<10 and pydantic>=2; FastAPI/httpx unpinned. This venv satisfies these declared relevant constraints; no full lockfile parity claim.",
+  "positive_checks": [
+    "real extract_identity and require_read_role401/403",
+    "tenant-header denial403",
+    "body tenant/user overrides fail closed",
+    "three actual owner reads exclude other tenant/user",
+    "unknown widget, missing store and owner outage return explicit unavailable",
+    "default Factor remains unavailable",
+    "dataset denial is controlled",
+    "Factor max_points enforced",
+    "valid numeric zero preserved"
+  ],
+  "limitations": [
+    "Local actual source/router tests; not a deployment/hosted observation.",
+    "Ordinary-domain fixtures use actual MemoryResearchPlanStore and TradingRoomStore, not mocked adapters; database-backed ordinary data reads were not exercised here.",
+    "Auth uses the explicit supported stub token mode but the real identity, read-role and scope functions; no bypass/override.",
+    "Factor lacks concrete production providers, so semantic probes supply read-only controlled dataset/rule providers at that absent port.",
+    "Source nullable value is new-contract normal input; current evaluator type only promises floats. The HTTP500 probe establishes absent boundary validation, not a production nullable owner.",
+    "Timestamp mismatch probe proves ambiguous tail alignment; the old dataset port cannot express individual feature axes.",
+    "160 existing green tests still include the withdrawn legacy div_zero_denominator_is_zero_not_null acceptance fixture.",
+    "11 failures are expected new acceptance findings, deliberately not xfailed; v2 failures are undelivered target contract tests.",
+    "Initial149pass11fail attempt was only missing tracked fixture files under sparse checkout. Those files were materialized and the same existing suite reran160pass. Attempt1logs retained.",
+    "No product file, GitHub or TaskStore mutation."
+  ],
+  "artifacts": {
+    "attempt1_existing.log": {
+      "bytes": 19828,
+      "sha256": "6ef7c8350cb93f3585d1b399b8310bf4038b1ea2563b3611160f7946a4ac612e"
+    },
+    "attempt1_existing.xml": {
+      "bytes": 43674,
+      "sha256": "5b52ac14d85a887365ca175ba6a2610f0b972d22742fcb312509d1fed7885f84"
+    },
+    "attempt1_existing_command.json": {
+      "bytes": 1122,
+      "sha256": "45ce717e95a37cdc4edf4bbab4e6380e1527d29ae943dcf01c3f15e7cdd962c6"
+    },
+    "benchmark.json": {
+      "bytes": 1064,
+      "sha256": "f1bbf30ad52057fa0c746a2c992b0027a529f35eb445c69b2ce5872f7d95c557"
+    },
+    "benchmark.log": {
+      "bytes": 644,
+      "sha256": "68e4ca398fefb3de2c94515e0efd2bc1e6a84acecd45700f4ad2795ef5ebee43"
+    },
+    "build_summary.py": {
+      "bytes": 14537,
+      "sha256": "a9f45358113f0d95d390bbcec486df7a108d9f323850403cd2624b3a10ff191f"
+    },
+    "current_contracts.json": {
+      "bytes": 3296,
+      "sha256": "3f14d637a57a9aac8f2bf0debd64840def8701fa1882c4abdd76dcb7de1f6cf1"
+    },
+    "existing.log": {
+      "bytes": 983,
+      "sha256": "7ec9e7eb71d13c88480e0db0e66ac73f7d16280dfa1605f8faf7beb60f07bb4d"
+    },
+    "existing.xml": {
+      "bytes": 25548,
+      "sha256": "e4c5e4c0e21ca456109570c63361bf14a9c3faecef0b86a83a8f481cfcc4e324"
+    },
+    "existing_command.json": {
+      "bytes": 1122,
+      "sha256": "746e16985489fe18b875e657842d29b51ed744ac2ab1aff354793c62888735b3"
+    },
+    "extra_probes.py": {
+      "bytes": 4460,
+      "sha256": "3e838149851884c6803464f813c592f9daca3bf7017d8bfac5e44729396038a1"
+    },
+    "http_observations.jsonl": {
+      "bytes": 18197,
+      "sha256": "b95ac17399039c7838ee8f6a82970178f2067b51c94faecf2b60f02a2fbf49a7"
+    },
+    "integration.log": {
+      "bytes": 15523,
+      "sha256": "825ae63be12bcf79c71d6f3d02b7703c566bc3a95077ed20f5232117319cd013"
+    },
+    "integration.xml": {
+      "bytes": 24656,
+      "sha256": "08e4b4b886cba63d48f8f74fc5532d6688b6a6f4ba7543b5acb813db2e410d8e"
+    },
+    "integration_command.json": {
+      "bytes": 881,
+      "sha256": "343a8caec2416fceeb4ea1ee580658177d134beb133d89c0944634e6f67ea01f"
+    },
+    "nullable_exception.log": {
+      "bytes": 901,
+      "sha256": "85a670704d76fe0afca9de4a513485a03725da6a7281348d23d0e6ad22d9b1b3"
+    },
+    "run_checks.py": {
+      "bytes": 2467,
+      "sha256": "dcc70c4a96c3bce05c86fc890c2c0134ab054cf63222ffce8a93c92994411a87"
+    },
+    "source_evidence.txt": {
+      "bytes": 53803,
+      "sha256": "0ac5ed6170589aa1e65f086d385cc756ac543d2bc58aa282d0500015a4675768"
+    },
+    "test_http_semantics.py": {
+      "bytes": 15036,
+      "sha256": "d61782833999b723e7ac34d870dcb71d4f81b7cfc463f211199940eb9567b157"
+    }
+  }
+}

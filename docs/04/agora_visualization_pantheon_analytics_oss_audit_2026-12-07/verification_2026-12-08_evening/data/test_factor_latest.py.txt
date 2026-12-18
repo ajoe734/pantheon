@@ -1,0 +1,232 @@
+"""Actual HTTP/module checks for the v2.3 Factor acceptance boundary.
+
+Synthetic governed-owner inputs are injected only at the missing production
+provider port. The actual adapter, evaluator, router, identity and scope code run.
+These cases are not hosted claims. Desired-contract failures remain failures.
+"""
+from copy import deepcopy
+from datetime import datetime, timedelta
+from pathlib import Path
+import json
+import sys
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = Path('/workspace/scratch/cf851ce4a273/audit4_be')
+OUT = Path('/workspace/scratch/cf851ce4a273/audit4_evidence/data')
+sys.path.insert(0, str(ROOT))
+from services.registry import factor_rule as fr
+from services.control_plane.bff.auth.policy import extract_identity, require_read_role, bff_error
+from services.control_plane.bff.agora.trading_data.factor_series import FactorSeriesWidgetAdapter
+from services.control_plane.bff.agora.trading_data.factor_providers import GovernedFactorDatasetProvider
+from services.control_plane.bff.agora.trading_data.models import WidgetDataQueryRequest
+from services.control_plane.bff.agora.trading_data.adapters import WidgetAdapterRegistry
+from services.control_plane.bff.agora.trading_data.service import TradingDataService
+from services.control_plane.bff.agora.trading_data.router import create_trading_data_router
+
+NOW = '2026-12-08T12:00:00Z'
+CUT = '2026-12-08T00:00:00Z'
+STAMPS = [f'2026-12-0{i}T00:00:00Z' for i in range(1, 5)]
+HEADERS = {'Authorization': 'Bearer user-a:viewer:tenant-a'}
+URL = '/bff/agora/trading-data/query'
+OBS = OUT / 'factor_latest_observations.jsonl'
+OBS.write_text('')
+
+
+@pytest.fixture(autouse=True)
+def auth(monkeypatch):
+    monkeypatch.setenv('PANTHEON_BFF_AUTH_STUB', 'true')
+    monkeypatch.setenv('PANTHEON_BFF_AUTH_MODE', 'permissive')
+    for k in ('PANTHEON_BFF_TENANT_ID', 'PANTHEON_BFF_DEFAULT_TENANT_ID', 'PANTHEON_TENANT_ID'):
+        monkeypatch.delenv(k, raising=False)
+
+
+class Rules:
+    def __init__(self, expr, params):
+        self.expr, self.params = expr, params
+
+    def get_rule(self, **kwargs):
+        return {'rule_version': 'recorded-rule-v1', 'expression': self.expr, 'parameters': self.params}
+
+
+class Data:
+    def __init__(self, inputs=None, **extra):
+        self.doc = {'dataset_version': 'recorded-ds-v1', 'unit': 'price', 'adjustment': 'none',
+                    'as_of': CUT, 'timestamps': STAMPS, 'available_at': STAMPS,
+                    'inputs': inputs if inputs is not None else {'close': [1, 2, 3, 4]}, **extra}
+        self.entitled = True
+        self.auth_calls = self.read_calls = 0
+
+    def check(self, **kwargs):
+        self.auth_calls += 1
+        return self.entitled
+
+    def read(self, **kwargs):
+        self.read_calls += 1
+        return deepcopy(self.doc)
+
+
+def setup_case(expr=None, params=None, data=None, **adapter_kwargs):
+    expr = expr or {'ref': 'close'}
+    params = params or {}
+    data = data or Data()
+    adapter = FactorSeriesWidgetAdapter(Rules(expr, params),
+        GovernedFactorDatasetProvider(data.read, data.check), **adapter_kwargs)
+    registry = WidgetAdapterRegistry()
+    registry.register(adapter)
+    app = FastAPI()
+    app.include_router(create_trading_data_router(
+        extract_identity=extract_identity, require_read_role=require_read_role,
+        bff_error=bff_error, utc_now=lambda: NOW,
+        service=TradingDataService(registry=registry, is_live_profile=False)))
+    body = {'tenant_id': 'tenant-a', 'user_id': 'user-a', 'widget_type': 'factor_series',
+            'cutoff': CUT, 'params': {'rule_ref': 'recorded-rule',
+            'rule_digest': fr.factor_rule_digest(expr, params), 'dataset_ref': 'recorded-dataset',
+            'instrument': 'X', 'frequency': '1d', 'window': {'start': STAMPS[0], 'end': CUT}}}
+    return TestClient(app, raise_server_exceptions=False), body, data, adapter
+
+
+def query(case, label):
+    client, body, data, adapter = case
+    response = client.post(URL, headers=HEADERS, json=body)
+    payload = response.json() if response.headers.get('content-type', '').startswith('application/json') else response.text
+    with OBS.open('a') as f:
+        f.write(json.dumps({'case': label, 'http_status': response.status_code, 'body': payload,
+                            'entitlement_calls': data.auth_calls, 'reader_calls': data.read_calls}) + '\n')
+    assert response.status_code == 200, response.text
+    return payload['data']
+
+
+def values(result):
+    assert result['status'] == 'ok', result
+    return [p['value'] for p in result['data']['points']]
+
+
+def binary(op):
+    return {'op': op, 'args': [{'ref': 'close'}, {'const_param': 'd'}]}
+
+
+def test_legitimate_zero_remains_zero():
+    result = query(setup_case({'op': 'sub', 'args': [{'ref': 'close'}, {'ref': 'close'}]}), 'valid_zero')
+    assert values(result) == [0, 0, 0, 0]
+
+
+def test_nullable_inputs_are_null_without_http_500():
+    result = query(setup_case(data=Data({'close': [None, 2, 3, 4]})), 'nullable')
+    assert values(result) == [None, 2, 3, 4]
+
+
+@pytest.mark.parametrize('denominator', [0, 1e-15])
+def test_zero_and_near_zero_denominators_now_return_null(denominator):
+    result = query(setup_case(binary('div'), {'d': denominator}), f'div_null_{denominator}')
+    assert values(result) == [None] * 4
+
+
+def test_missing_interior_bar_joins_by_timestamp():
+    expr = {'op': 'add', 'args': [{'ref': 'a'}, {'ref': 'b'}]}
+    data = Data({'a': [10, 20, 30, 40], 'b': [1, 3, 4]},
+                input_timestamps={'a': STAMPS, 'b': [STAMPS[i] for i in (0, 2, 3)]})
+    result = query(setup_case(expr, data=data), 'timestamp_join')
+    assert values(result) == [11, None, 33, 44]
+
+
+def test_ambiguous_input_axis_is_rejected():
+    expr = {'op': 'add', 'args': [{'ref': 'a'}, {'ref': 'b'}]}
+    result = query(setup_case(expr, data=Data({'a': [10, 20, 30, 40], 'b': [1, 3, 4]})), 'ambiguous_axis')
+    assert result['status'] == 'unavailable'
+
+
+def test_missing_pit_metadata_is_rejected():
+    data = Data()
+    data.doc.pop('available_at')
+    result = query(setup_case(data=data), 'missing_available_at')
+    assert result['unavailable_reason'] == 'PIT_VIOLATION'
+
+
+def test_later_available_value_cannot_appear_on_earlier_bar():
+    data = Data(available_at=[STAMPS[1], STAMPS[2], STAMPS[3], STAMPS[3]])
+    result = query(setup_case(data=data), 'next_bar_availability_leak')
+    assert result['status'] == 'unavailable' or all(v is None for v in values(result)[:3]), result
+
+
+def test_governed_lag_metadata_is_not_silently_ignored():
+    data = Data(availability_lag_days={'close': 2}, lag_policy_version='recorded-lag-v1')
+    result = query(setup_case(data=data), 'lag_policy_ignored')
+    assert result['status'] == 'unavailable' or values(result)[0] is None, result
+
+
+def test_initial_entitlement_denial_fails_closed():
+    data = Data()
+    data.entitled = False
+    result = query(setup_case(data=data), 'initial_entitlement_denial')
+    assert result['unavailable_reason'] == 'DATASET_NOT_ENTITLED'
+    assert data.read_calls == 0
+
+
+def test_entitlement_revoke_is_checked_before_cache_hit():
+    clock = [0.0]
+    case = setup_case(clock=lambda: clock[0], cache_ttl_seconds=15)
+    first = query(case, 'cache_before_revoke')
+    assert values(first) == [1, 2, 3, 4]
+    case[2].entitled = False
+    revoked = query(case, 'cache_after_revoke')
+    clock[0] = 16.0
+    expired = query(case, 'cache_expired_after_revoke')
+    assert expired['unavailable_reason'] == 'DATASET_NOT_ENTITLED'
+    assert revoked['status'] == 'unavailable', revoked
+
+
+def test_arithmetic_null_has_reason_and_is_not_warmup():
+    result = query(setup_case(binary('div'), {'d': 0}), 'arithmetic_null_reason_and_warmup')
+    assert values(result) == [None] * 4
+    assert result['data']['warmup_count'] == 0, result
+    assert all(p.get('validity_reason') == 'zero_denominator' for p in result['data']['points'])
+
+
+def test_series_response_pins_evaluator_semantics():
+    result = query(setup_case(), 'semantics_version_identity')
+    assert values(result) == [1, 2, 3, 4]
+    assert result['data'].get('evaluator_semantics_version') == 'factor_rule_eval.v2', result
+
+
+@pytest.mark.parametrize('op', ['ts_corr', 'ts_rsquare'])
+def test_undefined_statistics_are_null_not_fake_zero(op):
+    args = [{'ref': 'close'}, {'const_param': 'w'}]
+    if op == 'ts_corr':
+        args.insert(1, {'ref': 'close'})
+    result = query(setup_case({'op': op, 'args': args}, {'w': 2}, Data({'close': [5, 5, 5, 5]})), 'undefined_' + op)
+    assert values(result) == [None] * 4, result
+
+
+def test_pct_change_warmup_excludes_denominator_null():
+    result = query(setup_case(binary('pct_change'), {'d': 1}, Data({'close': [0, 1, 2, 4]})), 'pct_change_warmup')
+    assert values(result) == [None, None, 1, 1]
+    assert result['data']['warmup_count'] == 1, result
+
+
+def test_cost_cap_rejects_expensive_admitted_ast():
+    result = query(setup_case({'op': 'ts_mean', 'args': [{'ref': 'close'}, {'const_param': 'w'}]},
+                             {'w': 2}, max_rolling_cost=1), 'cost_guard_control')
+    assert result['unavailable_reason'] == 'COST_CAP_EXCEEDED'
+
+
+def test_rate_limit_bounds_cold_requests():
+    case = setup_case(cache_ttl_seconds=0, rate_limit_per_minute=1)
+    first = query(case, 'rate_limit_first')
+    second = query(case, 'rate_limit_second')
+    assert first['status'] == 'ok'
+    assert second['unavailable_reason'] == 'RATE_LIMITED'
+
+
+def test_unversioned_rule_digest_does_not_separate_changed_chart_semantics():
+    expr, params = binary('div'), {'d': 0}
+    env = {'close': [1, 2, 3, 4]}
+    digest = fr.factor_rule_digest(expr, params)
+    old_scalar = fr.evaluate_factor_expression(expr, env, params)
+    new_points, _ = fr.evaluate_factor_series(expr, env, params, STAMPS)
+    with OBS.open('a') as f:
+        f.write(json.dumps({'case': 'same_digest_different_semantics', 'rule_digest': digest,
+                            'legacy_latest_value': old_scalar, 'chart_points': new_points}) + '\n')
+    assert old_scalar == 0.0 and all(v is None for _, v in new_points)

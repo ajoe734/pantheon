@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="4" time="2.816" timestamp="2026-12-08T21:28:49.812185+08:00" hostname="966837936ca0"><testcase classname="audit4_evidence.library.test_realpg_isolation" name="test_realpg_sequential_http_write_survives_new_instance" time="0.993" /><testcase classname="audit4_evidence.library.test_realpg_isolation" name="test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write" time="0.345"><failure message="AssertionError: HTTP 201 succeeded but actual PostgreSQL has no asset&#10;assert (404 == 200)&#10; +  where 404 = &lt;Response [404 Not Found]&gt;.status_code">def test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write():
+        client, store, ws = context('postgres')
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+    
+        def slow_read(tx):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('test reader timed out')
+            return None
+    
+        def reader():
+            try:
+                store.library_read(slow_read)
+            except Exception as exc:
+                errors.append(repr(exc))
+    
+        thread = threading.Thread(target=reader)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            response = create(client, ws, 'concurrent write')
+        finally:
+            release.set()
+            thread.join(10)
+        assert not errors and not thread.is_alive(), errors
+        assert response.status_code == 201, response.text
+        asset_id = response.json()['data']['asset']['assetId']
+        fresh = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+        saved = durable(store)
+        record('same_instance_lost_successful_write', mutation_status=response.status_code,
+               fresh_read_status=fresh.status_code, durable_asset=asset_id in saved.get('_lib_assets', {}),
+               source_schema=store.schema, driver='psycopg', real_postgresql=True)
+&gt;       assert fresh.status_code == 200 and asset_id in saved.get('_lib_assets', {}), 'HTTP 201 succeeded but actual PostgreSQL has no asset'
+E       AssertionError: HTTP 201 succeeded but actual PostgreSQL has no asset
+E       assert (404 == 200)
+E        +  where 404 = &lt;Response [404 Not Found]&gt;.status_code
+
+../audit4_evidence/library/test_realpg_isolation.py:93: AssertionError</failure></testcase><testcase classname="audit4_evidence.library.test_realpg_isolation" name="test_realpg_http_reader_does_not_observe_a_rolled_back_change" time="0.475"><failure message="AssertionError: HTTP exposed state that PostgreSQL never committed&#10;assert 'uncommitted' == 'original'&#10;  &#10;  - original&#10;  + uncommitted">def test_realpg_http_reader_does_not_observe_a_rolled_back_change():
+        client, store, ws = context('postgres')
+        seed = create(client, ws)
+        assert seed.status_code == 201, seed.text
+        asset_id = seed.json()['data']['asset']['assetId']
+        before = durable(store)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+    
+        def mutation(tx):
+            tx.assets[asset_id]['title'] = 'uncommitted'
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('test writer timed out')
+            raise RuntimeError('intentional rollback')
+    
+        def writer():
+            try:
+                store.library_commit(tenant_id='t1', user_id='u1', operation_id='audit.rollback', operation_type='update',
+                                     now='2026-06-22T10:00:00Z', correlation_id='audit', idempotency=None, fn=mutation)
+            except RuntimeError as exc:
+                errors.append(str(exc))
+    
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            separate_connection = durable(store)
+            during = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive() and errors == ['intentional rollback'], errors
+        assert during.status_code == 200, during.text
+        after = durable(store)
+        final = client.get(f'/bff/agora/library/assets/{asset_id}', headers=h())
+        original_title = separate_connection['_lib_assets'][asset_id]['title']
+        observed_title = during.json()['data']['asset']['title']
+        record('same_instance_dirty_read_before_rollback', direct_database_title_during=original_title,
+               http_title_during=observed_title, http_title_after=final.json()['data']['asset']['title'],
+               durable_rollback_preserved=before == after, real_postgresql=True)
+        assert before == after and final.json()['data']['asset']['title'] == 'original'
+&gt;       assert observed_title == original_title, 'HTTP exposed state that PostgreSQL never committed'
+E       AssertionError: HTTP exposed state that PostgreSQL never committed
+E       assert 'uncommitted' == 'original'
+E         
+E         - original
+E         + uncommitted
+
+../audit4_evidence/library/test_realpg_isolation.py:138: AssertionError</failure></testcase><testcase classname="audit4_evidence.library.test_realpg_isolation" name="test_realpg_two_instances_same_etag_have_one_cas_winner" time="0.675" /></testsuite></testsuites>

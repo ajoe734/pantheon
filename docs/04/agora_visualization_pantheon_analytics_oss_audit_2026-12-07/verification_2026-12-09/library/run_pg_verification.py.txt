@@ -1,0 +1,51 @@
+"""Audit harness only. Product checkout is not modified; the database is private."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import socket
+
+import psycopg
+
+ROOT = Path('/workspace/scratch/cf851ce4a273')
+EVIDENCE = ROOT / 'audit5_evidence/library'
+REPO = ROOT / 'audit5_be'
+label = sys.argv[1]
+targets = sys.argv[2:]
+pgdata = EVIDENCE / 'pgdata'
+bin_dir = ROOT / 'audit5_library_venv/lib/python3.12/site-packages/pgserver/pginstall/bin'
+if not (pgdata / 'PG_VERSION').exists():
+    subprocess.run([str(bin_dir / 'initdb'), '-D', str(pgdata), '--auth=trust', '--encoding=UTF8', '-U', 'postgres'], check=True)
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(('127.0.0.1', 0))
+    port = sock.getsockname()[1]
+subprocess.run([str(bin_dir / 'pg_ctl'), '-D', str(pgdata), '-l', str(EVIDENCE / 'postgres.log'),
+                '-w', '-o', f'-h 127.0.0.1 -p {port} -k ""', 'start'], check=True)
+dsn = f'postgresql://postgres@127.0.0.1:{port}/postgres'
+metadata = {'label': label, 'source_pin': '341f2bc0f49400f1801c65a185bb80eef155e925',
+            'python': sys.version, 'server_pid': (pgdata / 'postmaster.pid').read_text().splitlines()[0], 'started_at': time.time(),
+            'transport': 'private IPv4 loopback; Unix socket disabled because runtime denies AF_UNIX'}
+try:
+    with psycopg.connect(dsn) as conn:
+        metadata['postgres'] = conn.execute('SELECT version()').fetchone()[0]
+        metadata['settings'] = dict(conn.execute("SELECT name, setting FROM pg_settings WHERE name IN ('fsync', 'synchronous_commit', 'listen_addresses', 'port', 'max_connections')").fetchall())
+    env = dict(os.environ, TEST_DATABASE_URL=dsn, PYTHONPATH=str(REPO), PYTHONDONTWRITEBYTECODE='1')
+    cmd = [sys.executable, '-m', 'pytest', '-q', '-ra', *targets,
+           f'--junitxml={EVIDENCE / (label + ".junit.xml")}']
+    metadata['command'] = cmd
+    metadata['cwd'] = str(REPO)
+    print(json.dumps(metadata, ensure_ascii=False), flush=True)
+    with (EVIDENCE / (label + '.log')).open('w') as log:
+        result = subprocess.run(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
+    metadata['exit_code'] = result.returncode
+    print((EVIDENCE / (label + '.log')).read_text()[-16000:], flush=True)
+finally:
+    subprocess.run([str(bin_dir / 'pg_ctl'), '-D', str(pgdata), '-w', 'stop', '-m', 'fast'], check=True)
+    metadata['ended_at'] = time.time()
+    metadata['shutdown_requested'] = True
+    metadata['postmaster_pid_exists_after_cleanup'] = (EVIDENCE / 'pgdata/postmaster.pid').exists()
+    (EVIDENCE / (label + '.run.json')).write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + '\n')
+
+sys.exit(metadata.get('exit_code', 1))

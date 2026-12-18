@@ -1,0 +1,732 @@
+{
+  "be_old": {
+    "sha256": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "registry_version": "widget_registry.v2",
+    "count": 42,
+    "entries": [
+      {
+        "id": "strategy_status_summary",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary"
+        ]
+      },
+      {
+        "id": "strategy_completeness_map",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.completeness"
+        ]
+      },
+      {
+        "id": "research_progress",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.research.run_summary"
+        ]
+      },
+      {
+        "id": "candidate_funnel",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.candidate.members"
+        ]
+      },
+      {
+        "id": "candidate_ranking_table",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.candidate.members",
+          "agora.candidate.score_components"
+        ]
+      },
+      {
+        "id": "signal_decision_queue",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.trading.events"
+        ]
+      },
+      {
+        "id": "position_action_queue",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.positions.summary",
+          "agora.trading.events"
+        ]
+      },
+      {
+        "id": "risk_invalidation_panel",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary",
+          "agora.trading.events"
+        ]
+      },
+      {
+        "id": "servant_assessment",
+        "renderer": "builtin",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary",
+          "agora.research.evidence_refs"
+        ]
+      },
+      {
+        "id": "evidence_trace",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.research.evidence_refs"
+        ]
+      },
+      {
+        "id": "backtest_summary",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.research.run_summary"
+        ]
+      },
+      {
+        "id": "version_comparison",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary",
+          "agora.research.run_summary"
+        ]
+      },
+      {
+        "id": "shadow_scoreboard",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.shadow.outcomes"
+        ]
+      },
+      {
+        "id": "performance_attribution",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.shadow.outcomes",
+          "agora.interventions.history"
+        ]
+      },
+      {
+        "id": "winner_branch_scoreboard",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_profitability",
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "branch_profitability_table",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_profitability"
+        ]
+      },
+      {
+        "id": "branch_accumulation_heatmap",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_flow_daily"
+        ]
+      },
+      {
+        "id": "branch_flow_price_overlay",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_flow_daily",
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "related_branch_network",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.related_branch_flow"
+        ]
+      },
+      {
+        "id": "branch_migration_sankey",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.related_branch_flow"
+        ]
+      },
+      {
+        "id": "insider_branch_probability_graph",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.identity_probability"
+        ]
+      },
+      {
+        "id": "event_lead_timeline",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.event_lead",
+          "market.corporate_events"
+        ]
+      },
+      {
+        "id": "event_lead_distribution",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.event_lead"
+        ]
+      },
+      {
+        "id": "winner_branch_score_breakdown",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "expected_value_distribution",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "position_pyramid_plan",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary"
+        ]
+      },
+      {
+        "id": "confidence_decomposition",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "supply_chain_graph",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "industry.supply_chain"
+        ]
+      },
+      {
+        "id": "peer_laggard_scatter",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "industry.peer_metrics"
+        ]
+      },
+      {
+        "id": "relative_return_matrix",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.relative_returns"
+        ]
+      },
+      {
+        "id": "catalyst_timeline",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.news_catalysts",
+          "market.corporate_events"
+        ]
+      },
+      {
+        "id": "candlestick_setup",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "breakout_candidate_queue",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.candidate.members",
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "volatility_regime",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.regime",
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "spread_zscore",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.cointegration"
+        ]
+      },
+      {
+        "id": "cointegration_stability",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.cointegration"
+        ]
+      },
+      {
+        "id": "regime_probability",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.regime"
+        ]
+      },
+      {
+        "id": "volatility_surface",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "options.vol_surface"
+        ]
+      },
+      {
+        "id": "greeks_risk_grid",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "options.greeks"
+        ]
+      },
+      {
+        "id": "liquidity_capacity",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.liquidity",
+          "execution.slippage_capacity"
+        ]
+      },
+      {
+        "id": "slippage_impact",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "execution.slippage_capacity"
+        ]
+      },
+      {
+        "id": "execution_schedule",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "execution.slippage_capacity"
+        ]
+      }
+    ]
+  },
+  "be_new": {
+    "sha256": "a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28",
+    "registry_version": "widget_registry.v2",
+    "count": 43,
+    "entries": [
+      {
+        "id": "strategy_status_summary",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary"
+        ]
+      },
+      {
+        "id": "strategy_completeness_map",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.completeness"
+        ]
+      },
+      {
+        "id": "research_progress",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.research.run_summary"
+        ]
+      },
+      {
+        "id": "candidate_funnel",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.candidate.members"
+        ]
+      },
+      {
+        "id": "candidate_ranking_table",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.candidate.members",
+          "agora.candidate.score_components"
+        ]
+      },
+      {
+        "id": "signal_decision_queue",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.trading.events"
+        ]
+      },
+      {
+        "id": "position_action_queue",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.positions.summary",
+          "agora.trading.events"
+        ]
+      },
+      {
+        "id": "risk_invalidation_panel",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary",
+          "agora.trading.events"
+        ]
+      },
+      {
+        "id": "servant_assessment",
+        "renderer": "builtin",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary",
+          "agora.research.evidence_refs"
+        ]
+      },
+      {
+        "id": "evidence_trace",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.research.evidence_refs"
+        ]
+      },
+      {
+        "id": "backtest_summary",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.research.run_summary"
+        ]
+      },
+      {
+        "id": "version_comparison",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary",
+          "agora.research.run_summary"
+        ]
+      },
+      {
+        "id": "shadow_scoreboard",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.shadow.outcomes"
+        ]
+      },
+      {
+        "id": "performance_attribution",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.shadow.outcomes",
+          "agora.interventions.history"
+        ]
+      },
+      {
+        "id": "winner_branch_scoreboard",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_profitability",
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "branch_profitability_table",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_profitability"
+        ]
+      },
+      {
+        "id": "branch_accumulation_heatmap",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_flow_daily"
+        ]
+      },
+      {
+        "id": "branch_flow_price_overlay",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.branch_flow_daily",
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "related_branch_network",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.related_branch_flow"
+        ]
+      },
+      {
+        "id": "branch_migration_sankey",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.related_branch_flow"
+        ]
+      },
+      {
+        "id": "insider_branch_probability_graph",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.identity_probability"
+        ]
+      },
+      {
+        "id": "event_lead_timeline",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.event_lead",
+          "market.corporate_events"
+        ]
+      },
+      {
+        "id": "event_lead_distribution",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.event_lead"
+        ]
+      },
+      {
+        "id": "winner_branch_score_breakdown",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "expected_value_distribution",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "position_pyramid_plan",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.strategy.summary"
+        ]
+      },
+      {
+        "id": "confidence_decomposition",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "winner_branch.score_breakdown"
+        ]
+      },
+      {
+        "id": "supply_chain_graph",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "industry.supply_chain"
+        ]
+      },
+      {
+        "id": "peer_laggard_scatter",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "industry.peer_metrics"
+        ]
+      },
+      {
+        "id": "relative_return_matrix",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.relative_returns"
+        ]
+      },
+      {
+        "id": "catalyst_timeline",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.news_catalysts",
+          "market.corporate_events"
+        ]
+      },
+      {
+        "id": "candlestick_setup",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "breakout_candidate_queue",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.candidate.members",
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "volatility_regime",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.regime",
+          "market.ohlcv"
+        ]
+      },
+      {
+        "id": "spread_zscore",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.cointegration"
+        ]
+      },
+      {
+        "id": "cointegration_stability",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.cointegration"
+        ]
+      },
+      {
+        "id": "regime_probability",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "stats.regime"
+        ]
+      },
+      {
+        "id": "volatility_surface",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "options.vol_surface"
+        ]
+      },
+      {
+        "id": "greeks_risk_grid",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "options.greeks"
+        ]
+      },
+      {
+        "id": "liquidity_capacity",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "market.liquidity",
+          "execution.slippage_capacity"
+        ]
+      },
+      {
+        "id": "slippage_impact",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "execution.slippage_capacity"
+        ]
+      },
+      {
+        "id": "execution_schedule",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "execution.slippage_capacity"
+        ]
+      },
+      {
+        "id": "factor_series",
+        "renderer": "chart_spec",
+        "adapters": null,
+        "data_sources": [
+          "agora.factor.series"
+        ]
+      }
+    ]
+  },
+  "fe_old": {
+    "sha256": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "registry_version": "widget_registry.v2",
+    "count": 42
+  },
+  "fe_new": {
+    "sha256": "a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28",
+    "registry_version": "widget_registry.v2",
+    "count": 43
+  }
+}

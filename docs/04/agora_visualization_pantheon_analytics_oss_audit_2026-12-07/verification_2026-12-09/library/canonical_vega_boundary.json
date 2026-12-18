@@ -1,0 +1,168 @@
+{
+  "case_id": "L-VEGA-21",
+  "canonical_contract": "WidgetSpec 2.1 / ChartSpec 2.0 / registry.v2",
+  "canonical_positive": {
+    "valid": true,
+    "errors": [],
+    "warnings": [],
+    "registry_version": "widget_registry.v2",
+    "schema_hash": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+  },
+  "unpinned_negative": {
+    "valid": true,
+    "errors": [],
+    "warnings": [],
+    "registry_version": "widget_registry.v2",
+    "schema_hash": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+  },
+  "checksum_negative": {
+    "valid": false,
+    "errors": [
+      {
+        "code": "REGISTRY_CHECKSUM_MISMATCH",
+        "path": "registry_checksum",
+        "message": "registry_checksum does not match the pinned release file"
+      },
+      {
+        "code": "PIN_MISMATCH",
+        "path": "dependency_pins.registry",
+        "message": "dependency_pins.registry must equal registry_version/registry_checksum"
+      }
+    ],
+    "warnings": [],
+    "registry_version": "widget_registry.v2",
+    "schema_hash": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+  },
+  "translated_workspace_widget": {
+    "id": "overview_candidate_funnel",
+    "query": {
+      "filters": {},
+      "limit": 100
+    },
+    "title": "Candidate Funnel",
+    "maxSize": {
+      "width": 12,
+      "height": 8
+    },
+    "minSize": {
+      "width": 3,
+      "height": 2
+    },
+    "purpose": "Track new, pending, monitored, Shadow, positioned, and removed candidates.",
+    "visible": true,
+    "titleKey": "agora.tradingRoom.widgets.overview_candidate_funnel.title",
+    "chartSpec": {
+      "spec_version": "2.0",
+      "chart": {
+        "node_type": "layer",
+        "node_id": "root",
+        "children": [
+          {
+            "node_type": "leaf",
+            "node_id": "price",
+            "kind": "line",
+            "encodings": {
+              "x": {
+                "field": "trade_date",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "close",
+                "type": "quantitative"
+              }
+            }
+          },
+          {
+            "node_type": "leaf",
+            "node_id": "flow",
+            "kind": "area",
+            "encodings": {
+              "x": {
+                "field": "trade_date",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "cumulative_net_value",
+                "type": "quantitative"
+              }
+            }
+          }
+        ]
+      },
+      "selections": [
+        {
+          "selection_id": "brush",
+          "type": "interval",
+          "fields": [
+            "trade_date"
+          ],
+          "encodings": [
+            "x"
+          ],
+          "resolve": "global",
+          "group_id": "g1"
+        }
+      ],
+      "interactions": [
+        {
+          "kind": "cross_highlight",
+          "args": {
+            "group_id": "g1"
+          }
+        }
+      ]
+    },
+    "placement": {
+      "x": 0,
+      "y": 0,
+      "width": 4,
+      "height": 3,
+      "maxWidth": 12,
+      "minWidth": 3,
+      "maxHeight": 8,
+      "minHeight": 2
+    },
+    "dataSource": "winner_branch.branch_flow_daily",
+    "purposeKey": "agora.tradingRoom.widgets.overview_candidate_funnel.purpose",
+    "widgetType": "branch_flow_price_overlay",
+    "sensitivity": "user_private",
+    "whyIncluded": "V11 View A requires a candidate funnel for day-level status.",
+    "interactions": [
+      {
+        "kind": "cross_highlight",
+        "args": {
+          "group_id": "g1"
+        }
+      }
+    ],
+    "whyIncludedKey": "agora.tradingRoom.widgets.overview_candidate_funnel.whyIncluded",
+    "dataAvailability": "missing",
+    "rendererAdapter": "vega_lite",
+    "dependencyPins": {
+      "registry": {
+        "version": "widget_registry.v2",
+        "checksum": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+      },
+      "vega": {
+        "vega_lite": "5.21.0",
+        "vega": "5.30.0",
+        "vega_interpreter": "1.1.1"
+      }
+    }
+  },
+  "library_http_status": 422,
+  "library_body": {
+    "detail": {
+      "code": "VALIDATION_FAILED",
+      "message": "payload has unsupported fields: ['dependencyPins', 'rendererAdapter']",
+      "reason": "library_schema_or_registry_incompatible",
+      "details_extra": {
+        "retryable": false,
+        "errors": [
+          "payload has unsupported fields: ['dependencyPins', 'rendererAdapter']"
+        ]
+      }
+    }
+  },
+  "meaning": "2.1 canonical validator accepts the pinned Vega fixture, but the legacy Library Workspace-widget ingress has no supported route for these fields; this is an integration gap, not a 2.2 regression."
+}

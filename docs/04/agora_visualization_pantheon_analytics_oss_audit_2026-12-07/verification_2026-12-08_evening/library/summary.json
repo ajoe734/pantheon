@@ -1,0 +1,209 @@
+{
+  "source_sha": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "source_status": "",
+  "scope": "Library / Workspace backend current-source verification; no hosted access or product edits",
+  "suites": [
+    {
+      "name": "repository_trading_room_suite",
+      "tests": 161,
+      "failures": [],
+      "errors": [],
+      "skipped": [],
+      "passed": 161
+    },
+    {
+      "name": "http_replay_acceptance",
+      "tests": 6,
+      "failures": [
+        "test_workspace_replay_after_later_write_preserves_original_result[memory]",
+        "test_workspace_replay_after_later_write_preserves_original_result[postgres]",
+        "test_large_library_create_replay_preserves_original_result_after_edit[memory]",
+        "test_large_library_create_replay_preserves_original_result_after_edit[postgres]"
+      ],
+      "errors": [],
+      "skipped": [],
+      "passed": 2
+    },
+    {
+      "name": "realpg_isolation_acceptance",
+      "tests": 4,
+      "failures": [
+        "test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write",
+        "test_realpg_http_reader_does_not_observe_a_rolled_back_change"
+      ],
+      "errors": [],
+      "skipped": [],
+      "passed": 2
+    },
+    {
+      "name": "receipt_and_entitlement",
+      "tests": 4,
+      "failures": [
+        "test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal[memory]",
+        "test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal[postgres]"
+      ],
+      "errors": [],
+      "skipped": [],
+      "passed": 2
+    }
+  ],
+  "totals": {
+    "tests": 175,
+    "passed": 167,
+    "failed": 8,
+    "errors": 0,
+    "skipped": 0
+  },
+  "postgres": "16.2",
+  "psycopg": "3.3.9",
+  "fsync": "on",
+  "clusters": "two new private loopback clusters; both shut down in runner finally blocks",
+  "known_limits": [
+    "No hosted database/API acceptance, no 64 GiB / 260k search scale run.",
+    "Fault-injection receipt test raises an exception immediately before receipt persistence, after the real mutation committed; not a whole-process kill test.",
+    "Entitlement controls exercise the existing HTTP router with the actual factory wrapper; app_factory omission is confirmed by source, not hosted runtime probing.",
+    "Historical PG durability observer was updated to library_assets because library-v1 is retired. No desired contract assertion was weakened."
+  ],
+  "evidence_files": [
+    {
+      "path": "extra-initdb.log",
+      "size": 1025,
+      "sha256": "477aa142880a236930a879aaaf45e9fc566070e5c9621e9921cd375569be8776"
+    },
+    {
+      "path": "extra-pg-start.log",
+      "size": 52,
+      "sha256": "66afd0411ccc09366e99fdd99b85f21899c8d2d064f5835126859618802153ad"
+    },
+    {
+      "path": "extra-pg-stop.log",
+      "size": 56,
+      "sha256": "ca19178a35ab4153b75b494963b66ce8243e1b94c173107c87b44d09db23652d"
+    },
+    {
+      "path": "extra-postgres.log",
+      "size": 1182,
+      "sha256": "8057b56826babba3f8bba4705a0d5f31c9d32a0548611cc819a90501e66880ed"
+    },
+    {
+      "path": "findings.md",
+      "size": 9432,
+      "sha256": "06899ba884d2093a7f0c76ef1749b2fbc592dba903aacc320213e75d7de4ec32"
+    },
+    {
+      "path": "http_replay_acceptance.log",
+      "size": 11606,
+      "sha256": "b6a2f8836f0ed22f0e470b2b8097def116f8a1f324633ba0ade9fae8cacd9de6"
+    },
+    {
+      "path": "http_replay_acceptance.xml",
+      "size": 12134,
+      "sha256": "d30f3ca6a3b490063321369d979581b74be0ebde13551ff9f6d31b139806a543"
+    },
+    {
+      "path": "http_replay_observations.json",
+      "size": 2163,
+      "sha256": "faa8930dfc694e1c40a76317b0db3072ae0899aa70e1bc2938a45059e385e3c8"
+    },
+    {
+      "path": "integrated-initdb.log",
+      "size": 1035,
+      "sha256": "071eca4712aa77b79a99b1e6f9e9b957fb2b4357978ba578a640c153fa1270f4"
+    },
+    {
+      "path": "integrated-pg-start.log",
+      "size": 52,
+      "sha256": "66afd0411ccc09366e99fdd99b85f21899c8d2d064f5835126859618802153ad"
+    },
+    {
+      "path": "integrated-pg-stop.log",
+      "size": 56,
+      "sha256": "ca19178a35ab4153b75b494963b66ce8243e1b94c173107c87b44d09db23652d"
+    },
+    {
+      "path": "integrated-postgres.log",
+      "size": 1187,
+      "sha256": "b5a2dac4878ea1195a57da551ab1d184fdde1eb1201a70d5bb48763a1fc72baa"
+    },
+    {
+      "path": "probe_adaptation.json",
+      "size": 1269,
+      "sha256": "4a159db67471ca421d3b66c2bd49d4866e9141afb07ce44d60cd59834e2814d7"
+    },
+    {
+      "path": "realpg_isolation_acceptance.log",
+      "size": 6244,
+      "sha256": "e415f8ab6c91c10fdbb268a29a62f817d23e93af5cd54ba579672bb9e05245e2"
+    },
+    {
+      "path": "realpg_isolation_acceptance.xml",
+      "size": 5500,
+      "sha256": "fcb8be4aa375a90be3a6d28c1f158e0446e102bf18f0c3c352554ba3ba350647"
+    },
+    {
+      "path": "realpg_isolation_observations.json",
+      "size": 725,
+      "sha256": "e087e856ddf22d3c6954ba8df07b7fed5c46e17803874a3a304a1c5087fc9d77"
+    },
+    {
+      "path": "receipt_and_entitlement.log",
+      "size": 6158,
+      "sha256": "3c8b07cb1c1ff128f0c1ab8c258c56c0c03855b394a3af06f28ac8b85e5ef410"
+    },
+    {
+      "path": "receipt_and_entitlement.xml",
+      "size": 5635,
+      "sha256": "f91dacd3986dc13fd7e45790ca8966c8c1c7b75af65524a150ab7bddfeb3adf2"
+    },
+    {
+      "path": "receipt_and_entitlement_observations.json",
+      "size": 1106,
+      "sha256": "dd165ba2c13c1c40a34998034c0d078c61ab09926623df92eecd28f13fea426e"
+    },
+    {
+      "path": "repository_trading_room_suite.log",
+      "size": 1453,
+      "sha256": "f59988e9ec42ac59a06e67a3bb226a9ab8faaa85ee894245548278408564469a"
+    },
+    {
+      "path": "repository_trading_room_suite.xml",
+      "size": 27550,
+      "sha256": "1c5f8eaded6443bf575228a70580c09f44188605d868b509b88c66ad168c7150"
+    },
+    {
+      "path": "run_extra_verification.py",
+      "size": 4233,
+      "sha256": "98b955efff8d349553e4bca95b1ee2d59825af0345d26bdda5eb638e79017895"
+    },
+    {
+      "path": "run_realpg_verification.py",
+      "size": 4421,
+      "sha256": "c19e757a5117de61340ac3c1ad5db0d30e0f05d3f5ce50bd9b31ea2ddf415a6e"
+    },
+    {
+      "path": "test_http_replay.py",
+      "size": 5995,
+      "sha256": "e58b21f5b55def4be32b029777f411c6d45b448db4192aa224a3869fe85bb5d7"
+    },
+    {
+      "path": "test_realpg_isolation.py",
+      "size": 6992,
+      "sha256": "b1ab64b7a89637f34f7c860e049260f086a4e12931345168d008d4846f79cfd3"
+    },
+    {
+      "path": "test_receipt_and_entitlement.py",
+      "size": 4013,
+      "sha256": "34cd71eb9824027cc5e6ec5c0f26aa1b1dc1d2808424f48a70eef6a938afe47b"
+    },
+    {
+      "path": "verification-report-extra.json",
+      "size": 3128,
+      "sha256": "3ae4e85bdbc694f4f7e6879ea8997413c06977d474557d6ef962562590090775"
+    },
+    {
+      "path": "verification-report.json",
+      "size": 4970,
+      "sha256": "cacad2fa13cac35bde901f242c5b8b5a92d59a999d696d02bc2ade845230be9c"
+    }
+  ]
+}

@@ -1,0 +1,2989 @@
+{
+  "source_pins": {
+    "BE": "341f2bc0f49400f1801c65a185bb80eef155e925",
+    "FE": "38ec85d27e26dd28e8787d244fbac8c04ff3374d"
+  },
+  "baseline": {
+    "total": 692,
+    "passed": 691,
+    "failed": 1,
+    "error": 0,
+    "skipped": 0
+  },
+  "additional": {
+    "total": 43,
+    "passed": 18,
+    "failed": 25,
+    "error": 0,
+    "skipped": 0
+  },
+  "all": {
+    "total": 735,
+    "passed": 709,
+    "failed": 26,
+    "error": 0,
+    "skipped": 0
+  },
+  "duplicate_invocations_excluded": [
+    {
+      "case": "BE:audit5_evidence.library.test_audit_probes::test_observation_canonical_vega_to_library_boundary",
+      "prior": {
+        "status": "failed",
+        "source": "library/admission_controls.junit.xml"
+      },
+      "rerun": {
+        "status": "failed",
+        "source": "library/canonical_vega_recheck.junit.xml"
+      }
+    }
+  ],
+  "caveats": [
+    "Selected suites only; not whole repository or hosted acceptance.",
+    "Two Library passing probes deliberately assert observed integration gap/query plan, not feature completion.",
+    "Initial invalid fixture/harness attempts and zero-test browser-preflight attempt excluded."
+  ],
+  "baseline_case_ids": {
+    "BE:services.control-plane.bff.agora.trading_data.test_trading_data::test_widget_query_contract_and_allowlist": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_trading_data::test_unwired_widget_type_fails_closed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_trading_data::test_two_tenant_isolation_negative": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_trading_data::test_point_in_time_cutoff": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_trading_data::test_stale_and_unavailable_source": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_trading_data::test_live_profile_fixture_guard": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_signal_decision_queue_does_not_leak_across_tenants": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_signal_decision_queue_without_wired_store_returns_no_events": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_library_entitlement_fn_fail_closed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_candidate_funnel_and_ranking_read_live_store_tenant_scoped": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_evidence_trace_reads_plans_from_live_store": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_unwired_or_failing_store_is_explicit_source_unavailable_non_live": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_validate_widget_spec_any_forwards_registry_version": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_v2_members_and_score_components_dispatch_distinct_operations": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_v2_rejects_bad_pin_source_and_query_without_fallback": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_historical_cutoff_returns_true_as_of_pool_not_newer_state": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_historical_cutoff_fail_closed_when_owner_cannot_prove_state": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_decision_queue_historical_excludes_later_and_untimed_events": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_limit_one_returns_at_most_one_row_and_filter_applies": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_ranking_rows_carry_owner_score_rank_fields_sorted_by_rank": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_funnel_rows_are_status_count_not_stage_count": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_dataset_not_entitled_maps_to_denied_status_over_http": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_malformed_factor_query_is_422_not_200_unavailable": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_historical_cutoff_fails_closed_on_post_cutoff_pool_mutation": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_funnel_limit_applies_to_rows_not_counts": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_app_factory_wires_governed_factor_callbacks": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_app_factory_defaults_are_real_governed_fail_closed_callbacks": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_default_rule_lookup_maps_registry_alpha_template_entry": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_default_dataset_reader_never_synthesises_from_bare_closes": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_data_v2_factor_series_http_200_ok": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_data_v2_factor_denied_missing_and_unwired_fail_closed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_p0_wiring::test_data_v2_factor_preserves_omitted_cutoff_for_cache_bypass": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_parity_with_frozen_fixture[div_zero_denominator_is_null]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_parity_with_frozen_fixture[null_log_nonpositive]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_parity_with_frozen_fixture[real_ts_mean_3]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_parity_with_frozen_fixture[warmup_pct_change_1]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_parity_with_frozen_fixture[warmup_ts_zscore_3]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F13_all_null_zero_denominator_warmup_zero]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F1_valid_zero_div]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F2_zero_and_epsilon_denominator]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F3_pct_change_zero_base]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F4_constant_ts_zscore]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F5_constant_ts_corr_is_null]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F5_constant_ts_rsquare_is_null]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F5_legitimate_zero_ts_corr]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F5_legitimate_zero_ts_rsquare]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F5_legitimate_zero_zscore]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_v2_semantic_target_cases_through_adapter_and_subprocess[F6_missing_interior_bar_timestamp_join]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_point_cap_enforced": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_digest_mismatch_notfound_entitlement_and_bad_request": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_insufficient_history_all_null": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_requests_warmup_bars_from_owner": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_registered_default_is_fail_closed_and_creates_nothing": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_limit_honoring_provider_cannot_hide_over_limit_window": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_all_null_zero_denominator_with_history_is_ok_and_warmup_zero": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_pit_metadata_missing_or_invalid_fails_closed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_per_bar_pit_delayed_availability_and_later_history_eligibility_f8_f9_f15": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_p0_f2_entitlement_revocation_within_ttl_immediately_denies_and_purges_cache": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_p0_f2_legacy_provider_without_check_entitlement_cannot_bypass_auth_via_cache": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_cache_key_binds_all_five_immutable_dimensions_and_omitted_cutoff": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_rate_limit_and_cache_guard": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_cache_entry_and_byte_bounds_and_ttl_expiry": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_rate_limit_table_is_pruned_and_capped": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_governed_providers_fail_closed_and_entitled": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_governed_providers_fail_closed_on_backend_exceptions": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_cpu_cost_cap_and_ast_input_byte_budgets": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_cost_cap_sums_all_rolling_nodes": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_profile_validation_and_replica_partition_fairness": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_subprocess_isolation_and_provider_deadline": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_in_flight_deadline_kills_reaps_and_replaces_worker": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_in_flight_and_queued_cancellation_terminates_worker_and_releases_bytes": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_aggregate_tenant_fairness_queue_expiry_and_multi_replica_coordination": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_worker_restart_frequency_cap_fails_closed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_async_query_does_not_block_event_loop_and_propagates_cancellation": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_worst_cold_concurrency_and_ordinary_bff_read_isolation": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_data.test_factor_series::test_create_agora_router_wires_live_factor_providers_end_to_end": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_direct_factor_interpreters_cannot_ignore_a_screen": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_screen_cadence_uses_source_catalogue_dataset_and_provider_periods": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_operator_sets_match_design_9_2_and_plan_3_4": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_every_design_9_2_and_plan_3_4_operator_evaluates_correctly": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_unknown_and_cross_sectional_operators_rejected_by_evaluator": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_point_in_time_inputs_hide_future_observations": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_availability_lag_days_enforced_even_when_available_time_is_earlier": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_numeric_constants_must_be_declared_mutable_controls_and_structure_is_immutable": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_max_holding_bars_triggers_exit_after_hold_window": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_vwap_derivation_and_feature_catalogue": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_shared_evaluator_rejects_timestamp_free_catalogued_feature": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_shared_evaluator_rejects_uncatalogued_dataset": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_price_only_factor_rule_does_not_require_decision_time": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_structural_mutation_produces_valid_artifact_and_leaves_parent_untouched[change_window]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_structural_mutation_produces_valid_artifact_and_leaves_parent_untouched[swap_operator]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_structural_mutation_produces_valid_artifact_and_leaves_parent_untouched[add_filter]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_structural_mutation_produces_valid_artifact_and_leaves_parent_untouched[change_exit]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_add_filter_uses_catalogue_feature_and_declared_controls_then_remove_restores": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_remove_filter_without_added_filter_is_refused": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_unseeded_choice_is_deterministic_for_a_seed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_repeated_mutation_decisions_register_unique_family_revisions_in_the_real_registry": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_regime_index_and_breadth_features_are_governed_inputs": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_tx_daily_front_month_series_are_mirrored_with_declared_lag": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_trailing_bars_required_bounds_every_operator_exactly": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_evaluator_semantics_version_pinning_and_constant_corr_rsquare": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_evaluate_factor_rule_view_explicit_v1_vs_v2_semantics": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.test_factor_rule::test_validity_reason_enum_and_warmup_count_helper": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_series_matches_frozen_fixture[div_zero_denominator_is_null]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_series_matches_frozen_fixture[null_log_nonpositive]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_series_matches_frozen_fixture[real_ts_mean_3]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_series_matches_frozen_fixture[warmup_pct_change_1]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_series_matches_frozen_fixture[warmup_ts_zscore_3]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F13_all_null_zero_denominator_warmup_zero]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F1_valid_zero_div]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F2_zero_and_epsilon_denominator]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F3_pct_change_zero_base]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F4_constant_ts_zscore]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F5_constant_ts_corr_is_null]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F5_constant_ts_rsquare_is_null]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F5_legitimate_zero_ts_corr]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F5_legitimate_zero_ts_rsquare]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F5_legitimate_zero_zscore]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_v2_semantic_contract_fixture[F6_missing_interior_bar_timestamp_join]": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_digest_is_stable_and_parameter_sensitive": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_scalar_only_expression_broadcasts_across_timestamps": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_timestamp_join_aligns_on_utc_not_tail_index": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_unaligned_lengths_without_axis_are_rejected": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_zero_denominator_is_null_in_series_but_zero_in_live_evaluator": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_zero_denominator_live_evaluator_stays_zero": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_join_handles_none_inputs_and_rejects_non_monotonic_axes": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_rolling_cost_sums_across_ast": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_no_unversioned_contextvar_split_and_explicit_version_pin": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_f5_constant_ols_and_stats_preserve_legitimate_zeros": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_f7_equal_length_different_timestamps_join_not_positional": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_f8_and_f9_per_bar_pit_and_governed_lag_policy": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_f15_later_history_eligibility_without_rewriting_earlier_bar": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_late_revision_and_cutoff_never_leak_backward": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_f10_nullable_non_finite_and_unsupported_types": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_f11_and_f12_axis_ordering_and_pit_metadata_fail_closed": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.registry.tests.test_factor_series_contract_fixture::test_validity_reason_precedence_and_intraday_session_reset": {
+      "status": "passed",
+      "source": "data/baseline.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_agora_projections_workspace_pool_identity::test_strategy_workspace_lookup_by_strategy_and_version": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_agora_projections_workspace_pool_identity::test_candidate_pool_lookup_resolves_strategy_pool": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_agora_projections_workspace_pool_identity::test_lens_is_view_recipe_not_candidate_pool_id": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_claims_grant_only_declared_sources_and_ignore_wildcard": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_provider_positive_negative_and_fail_closed": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_workspace_route_translates_receipt_413_429": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_user_retained_payload_bytes_counts_idempotency_receipts": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_dependency_lock_populates_plugins_vega_and_factor_rules": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_vega_runtime_rejects_unpinned_versions": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_replay_snapshot_missing_translates_to_409_not_500": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_entitlement::test_library_known_sources_cover_all_registry_releases": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_migration_creates_ten_library_tables_and_is_idempotent": {
+      "status": "failed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_migration_digest_drift_fails_closed": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_library_rows_are_normalized_columns_not_a_single_cell": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_tenant_scoped_repository_queries_never_leak_other_tenants": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_tenant_cap_is_the_real_64_gib_not_a_physical_ceiling": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_legacy_receipt_replay_and_mismatch_on_former_boolean_premark_sites": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_failed_precondition_does_not_poison_idempotency_key": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_legacy_jsonb_backfill_moves_library_receipts_and_libprev_into_normalized_model": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_backfill_conflicting_legacy_library_receipt_fails_closed": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pre_receipt_fault_rolls_back_mutation_and_retry_creates_exactly_one_proposal": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_workspace_v2_replay_after_v3_returns_exact_v2_body_and_etag": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_large_response_receipt_is_exact_immutable_payload_not_a_truncation_stub": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_sql_repository_acl_filter_sort_and_keyset_pagination_match_memory_double": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_sql_repository_pushes_acl_and_limit_into_the_query_not_python": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_library_service_uses_injected_ports_and_never_touches_workspace_row": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_large_export_replay_rechecks_caller_permissions_and_serves_immutable_bytes": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_revoke_derives_revoked_blocked_without_installation_fanout_writes": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_1_crash_before_commit_rolls_back_workspace_and_library": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_2_crash_after_commit_replays_exact_immutable_response_across_restart": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_3_concurrent_identical_retries_serialize_and_execute_once": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_4_idempotency_key_reuse_with_different_payload_or_if_match_returns_409": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_5_concurrent_workspace_edits_same_if_match_one_wins_one_412": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_6_concurrent_initial_create_accepts_one_workspace_one_412": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_7_validation_auth_cas_failure_never_poisons_idempotency_key": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_normalized_pg::test_pg16_audit_case_8_cross_tenant_and_cross_user_isolation_zero_writes": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_asset_lifecycle_with_if_match_and_private_masking": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_unreferenced_asset_hard_delete_and_published_tombstone": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_metadata_budget_16kib_and_package_size": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_publish_requires_valid_confirmation_and_creates_sanitized_revision": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_publish_preview_redacts_forbidden_content": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_scanner_and_redactor_unit": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_grants_search_predicate_and_tenant_isolation": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_view_only_grant_cannot_install_and_role_grant_works": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_collections_never_grant_access_and_mask_unavailable": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_update_available_badge_is_computed_at_read_time": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_install_apply_is_atomic_cas_with_replay_and_pin": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_unlist_between_preview_and_apply_blocks_and_leaves_workspace_untouched": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_deprecated_requires_acknowledgement_and_revoke_blocks_existing": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_upgrade_rollback_and_uninstall_flow": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_template_install_recipient_binding_and_unavailable_draft": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_export_import_round_trip_and_hardening": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_import_attribution_verified_only_for_matching_local_release": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_export_permission_and_sensitivity_gates": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_view_grant_cannot_export_but_export_grant_can": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_daily_mutation_budget_and_replay_does_not_consume": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_daily_payload_write_budget": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_user_payload_cap_tenant_cap_release_cap_and_asset_cap": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_revision_cap_20_prunes_unreferenced_and_quota_cleanup": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_daily_cleanup_prunes_only_unreferenced_expired_rows": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_idempotent_library_create_replays_exact_response": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_failed_library_mutation_rolls_back_quota_receipt_and_audit": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_no_commercial_billing_surface": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_writers_registered_in_storage_manifest": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_postgres_adapter_shares_library_state_atomically_across_instances": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_postgres_adapter_cas_serializes_concurrent_writers": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_deselected_widget_is_excluded_not_installed": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_previews_ttl_cap_prune_and_tenant_bytes_cover_all_tables": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_revoked_grants_and_retired_installations_are_pruned": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_publish_metadata_is_scanned_and_import_lock_type_is_422": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_accept_after_reject_is_blocked_at_commit_lock_for_both_proposal_kinds[workspace_proposal]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_accept_after_reject_is_blocked_at_commit_lock_for_both_proposal_kinds[widget_revision_proposal]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_lifecycle_previews_load_workspace_outside_library_commit_on_fresh_postgres_instances": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_lifecycle_preview_base_etag_matches_normalized_workspace_etag": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_revoke_permission_is_mapped_centrally_in_identity_scope": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_revoke_requires_mapped_permission_not_ownership_or_group": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_real_library_payloads_validate_against_v3_1_schema": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_single_v1_15_bundle_unifies_v3_1_members_and_extends_v1_14": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_retired_whole_tenant_codec_and_library_service_port_injection": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_library_preview_view_aligns_with_canonical_versioned_workspace_proposal_validation": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_library_persistence::test_memory_large_export_replay_rechecks_caller_permissions_after_grant_change": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_factory_defaults_to_memory": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_factory_selects_postgres_without_logging_dsn": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_postgres_store_survives_new_instance_and_preserves_proof": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_mounted_readback_survives_postgres_restart[approve]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_mounted_readback_survives_postgres_restart[modify]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_same_instance_concurrent_writes_and_reads_lose_nothing": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_postgres_store::test_uncommitted_write_is_invisible_to_other_requests_and_rolls_back_cleanly": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_upsert_and_get": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_list_empty": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_list_filter_by_kind": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_list_filter_by_state": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_record_trader_decision_approve": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_record_trader_decision_reject": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_record_trader_decision_defer": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_intent_upsert_and_get": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_get_missing_returns_none": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_trading_decision_event_model": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_trading_decision_event_no_order_route_proof_is_const": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_trading_room_aggregate_model": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_confidence_and_probability_are_distinct": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_ev_gross_cost_net_downside": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_all_event_kinds_accepted": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_trader_decision_request": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_governed_intent_handoff_no_order_route_proof": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_approve_decision_persists_schema_valid_trading_intent": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decision_requires_idempotency_key": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_submit_handoff_paper_persists_request_only_record": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_canary_and_live_handoffs_are_promotion_review_request_only": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_handoff_rejects_mismatched_stage_type": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_handoff_requires_idempotency_key": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_withdraw_marks_pending_handoff_withdrawn": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_returns_complete_v11_view_set_and_schema_valid": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_preserves_generator_metadata_on_create_and_get": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_derives_widget_availability_from_scoped_sources": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_forces_missing_for_unverified_known_sources_regardless_of_caller_claim": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_no_workshop_store_reports_strategy_and_evidence_missing": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_strategy_summary_finds_ready_session_behind_non_ready_one": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_ignores_caller_forged_bff_derived_freshness": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_derives_full_from_real_scoped_workshop_session": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_forged_evidence_refs_are_ignored": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_non_ready_session_does_not_report_full_strategy_summary": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_strategy_summary_paginates_across_all_sessions": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_get_and_accept_materializes_active_workspace": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_layout_requires_etag_and_supports_remove_restore": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_layout_add_registered_widget_requires_data_availability": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_view_and_widget_mutations_are_registry_validated": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_widget_mutation_requires_and_normalizes_data_availability": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_load_normalizes_legacy_availability_for_unrelated_mutations": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_rejects_servant_direct_patch_and_code_injection": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_cross_user_read_is_forbidden": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_widget_revision_proposal_apply_preserves_before_after_and_records_version": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_widget_revision_proposal_normalizes_legacy_complete_unavailable_values": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_widget_revision_accept_normalizes_legacy_availability_elsewhere_in_view": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_widget_revision_keep_original_adds_copy_and_rollback_creates_new_version": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_version_rollback_normalizes_legacy_availability": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_model_dump_exclude_none_passes_schema": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_model_dump_without_exclude_none_emits_null_fields_that_fail_schema": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_rejects_invalid_no_order_route_proof": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_rejects_missing_no_order_route_proof": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_pagination_no_repeat_on_second_page": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_store_pagination_full_coverage_no_overlap": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_router_creation_smoke": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_accepts_cookie_session_without_authorization_header": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_projects_ready_workshop_strategy": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_projects_computed_ready_workshop_strategy": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_does_not_project_blocked_workshop_strategy": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_strategy_returns_ready_projection_detail": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_ready_workshop_projection_is_user_scoped": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_list_decision_events_accepts_cookie_session_without_authorization_header": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_rejects_request_with_no_credentials": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_get_trading_room_returns_200_for_object_identity_not_just_dict": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decide_trading_event_returns_201_for_object_identity_not_just_dict": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_trading_room_write_role_denies_read_only_user": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decision_etag_and_intent_reload[approve]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decision_etag_and_intent_reload[modify]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decision_etag_and_intent_reload[reject]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decision_etag_and_intent_reload[defer]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decisions_and_intents_hide_foreign_scope[foreign0]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decisions_and_intents_hide_foreign_scope[foreign1]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_unscoped_legacy_records_are_not_public": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_scoped_decision_pagination_and_queue_etag": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_handoff_readback_remains_request_only[paper-paper_execution_request-paper_execution]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_handoff_readback_remains_request_only[canary-promotion_review_request-promotion_review]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_handoff_readback_remains_request_only[live-promotion_review_request-promotion_review]": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_shadow_handoff_writes_declared_no_trade_decision_lock_without_handoff_queue": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_shadow_decision_and_handoff_persist_decided_state_on_copy_on_read_store": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_decision_changed_during_write_returns_412_without_orphan_intent": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_wp3_proposal_factory_supports_multiple_strategy_lenses_pinned_to_v2": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_wp3_proposal_factory_rejects_unpinned_or_drifted_registry": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_wp3_second_lens_and_installed_template_reuse_canonical_preview_accept_rollback_lifecycle": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_wp3_proposal_generation_never_mutates_active_workspace_and_blocks_denied_access": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_rejects_string_installed_template_with_400": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room::test_workspace_proposal_forwards_lens_template_and_bindings": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room_stream::test_stream_immediately_acknowledges_with_typed_scoped_event": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_trading_room_stream::test_stream_replay_and_live_delivery_are_scope_isolated": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_preview_captures_acceptance_mode_and_base": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_accept_requires_if_match_and_rejects_wildcard_and_stale": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_stale_replace_accept_after_concurrent_edit_is_412_and_atomic": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_two_concurrent_edits_with_same_if_match_exactly_one_wins": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_two_concurrent_initial_create_accepts_one_workspace": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_replay_returns_exact_status_etag_body_with_zero_new_rows": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_same_key_different_payload_or_if_match_conflicts": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_validation_and_cas_failures_do_not_poison_the_key": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_crash_before_commit_rolls_back_every_write": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_crash_after_commit_before_response_replays_exact_result": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_concurrent_identical_retries_execute_once": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_idempotency_key_format_and_receipt_scope": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_widget_revision_and_rollback_use_atomic_commit_and_replay": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_no_duplicate_mutation_wrapper_remains": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_memory_pre_receipt_fault_rolls_back_and_retry_creates_exactly_one_proposal": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.trading_room.test_workspace_atomic_cas::test_memory_large_receipt_is_exact_not_truncated_and_oversize_fails_pre_commit": {
+      "status": "passed",
+      "source": "library/trading_room.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_manifest_canonical_digest_and_dependency_sensitivity": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_manifest_rejects_invalid_shapes_and_limits": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_memory_records_lifecycle_and_emergency_revocation_bypasses_ordinary_quota": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_memory_records_prune_preserves_revocation_tombstones": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_storage_manifest_registers_plugin_records_bounded_with_exact_migration_digest": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_http_post_and_get_authorized_allow_unchanged_and_120s_lease": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_http_auth_context_masking_revision_conflict_validation_and_oversize": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_http_plugin_revocation_and_deprecation_invalidate_known_revision": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_http_library_tombstone_vs_unlisted_and_library_preview_context": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_http_widget_revision_proposal_and_real_registry_v2_mismatch_and_host_api": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_http_fail_closed_on_missing_authority_backend_error_and_rate_limit": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.agora.test_widget_runtime_status::test_postgres_migration_002_idempotent_lifecycle_quota_and_http_e2e": {
+      "status": "passed",
+      "source": "library/runtime_status.junit.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget21_positive": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget21_vega_adapter_positive_with_pins": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_unknown_top_prop_raw_vega": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_depth5": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_leaf9": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_dup_node_id": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_expression[<lambda>0]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_expression[<lambda>1]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_url_option": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_v1_params_name": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_field_not_in_registry": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_unknown_version_never_newest": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_composition_disallowed_for_non_flow_entry": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_unknown_version": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_unknown_registry_version": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_checksum_mismatch": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_pin_mismatch": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_renderer_mismatch": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_adapter_not_allowed": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_chart_version_mismatch": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_raw_vega_and_unknown_fields": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_forbidden_interaction": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_oversize": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_positive": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_neg_digest": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_neg_missing_digest": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_neg_bad_config": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_neg_chart_spec_not_declared": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_v1_registry_and_v20_reader_preserved": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_load_registry_unknown_version_raises": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_registry_v2_carries_all_v1_types_and_validates_schema": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_release_manifest_checksums_match_file_bytes": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_drift_detected_on_tampered_registry": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_schema_files_are_closed_and_have_frozen_ids": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_schema_drift_guard_pins_checksums": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_selection_requires_all_fields_encoded": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_chart_interaction_not_allowed": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_chart_neg_forbidden_interaction_with_entry": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_adapter_on_registry_v1": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_fabricated_authority_in_query_filters[tenant_id]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_fabricated_authority_in_query_filters[user_id]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_fabricated_authority_in_query_filters[role]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_fabricated_authority_in_query_filters[authority]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_fabricated_authority_in_query_filters[grant]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_fabricated_authority_in_query_filters[token]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_neg_raw_url_and_expression_in_query_filters": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_neg_config_authority_and_url": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_plugin_accepting_chart_spec_still_validates_chart": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_registry2_neg_plugin_required_iff_plugin_renderer": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_registry2_neg_plugin_without_chart_spec_must_have_no_chart_kinds": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_registry2_neg_phase_restricted_to_v1_enum": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_registry2_neg_drift_checks_enforce_invariants": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:services.control-plane.bff.tests.test_agora_widget_contracts_v2_1::test_widget_spec_21_cannot_pin_registry_v3_factor_series": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_complete_evidence_passes_with_separate_states": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_storage_manifest_in_repo_registers_library_writer": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_deployed_without_merged_is_not_accepted": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_manifest_sha_must_be_64hex": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_hosted_sha_mismatch_fails_and_is_not_deployed": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_registry_release_mismatch_fails": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[sd_closure]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[canonical_entry_points_retirement]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[parallel_integration]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[canonical_contracts]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[data_and_calculation]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[vega_lite]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[plugin_runtime]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[library_experience]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[version_lifecycle]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[workspace_lifecycle]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[product_boundaries]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[resource_operation]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_missing_area_fails_closed[delivery_truth]": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_future_and_unbound_area_evidence_fail": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_plugin_trace_gap_fails": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_single_strategy_lens_fails": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_writer_budget_over_ceiling_and_unmeasured_fail": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_ceiling_override_requires_evidence_ref": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_unregistered_library_writer_fails": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_retirement_incomplete_or_deferred_fails": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_main_pending_and_missing_evidence_skip": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_main_end_to_end_with_fetch": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_evidence_survives_unrelated_deploy_via_ancestry": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_live_csp_rejects_unsafe_and_missing_directives": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_live_checks_catch_each_regression": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_checked_in_evidence_is_pending_not_accepted": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_absent_default_evidence_is_exit_77_when_live_passes": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_main_fetches_identity_documents_once": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_lazy_chunk_missing_content_type_fails": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "BE:scripts.test_verify_agora_viz_v22_hosted_acceptance::test_real_two_repo_ancestry": {
+      "status": "passed",
+      "source": "root/existing_contract_acceptance.xml"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy never exposes a missing raw i18n key": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy keeps Trading Room proposal catalogs in zh-TW/en-US parity": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy keeps agora.shell in exact zh-TW/en-US key parity with zero dead keys and full shell string coverage": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy keeps agora.drawers in exact zh-TW/en-US key parity with zero dead keys across global drawer sources": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy fails on any missing zh-TW or en-US key used by Agora trading-room or performance code": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy detects a missing grid-editor key the way the guard scans source": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy keeps the grid-editor, live-queue, intent, candidate-review and rule-vs-human catalogs in parity": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy scans src/agora/library/ static keys and enforces zh-TW/en-US parity across LIBRARY_COPY": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/i18n.guard.test.ts::Agora locale policy rejects the mixed-language literals found by the hosted audit": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance binds actual committed output and accepts unchanged bytes in a descendant": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance refuses to bind uncommitted generated bytes to HEAD": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance rejects newly generated bytes attributed to the previous runtime even with a matching digest": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance rejects unknown, placeholder and unrelated runtime commits": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance rejects an annotated tag object even when it peels to the correct output commit": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance rejects contract, output path, algorithm and digest changes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/test/contract-generation-provenance.test.ts::contract generation Git provenance checks inherited schema bytes against the declared backend contract commit": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::catalog integrity every catalog entry's digest equals the generated loader map digest and the reviewed source bytes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::resolvePluginPin admits a reviewed, pinned, compatible plugin": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::resolvePluginPin rejects unpinned / remote-style pins": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::resolvePluginPin blocks missing, incompatible, digest-mismatched, disabled, revoked": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::resolvePluginPin host ABI identity is exact: no same-major / older-minor matching": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::loadPlugin refuses an artifact whose bytes do not match the pinned digest": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle mounts, updates, themes, resizes, forwards allowed interactions, disposes with zero listeners": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle delivers a canonical {kind, params} emit as a versioned event": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle drops interactions not allowed by the registry entry": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle leaks no listeners across repeated mount/unmount": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle error boundary: a throwing plugin is blocked locally and cleaned up": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle a mount-time throw is contained": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle revocation after mount blocks on the next lifecycle call and tears down": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle revocation landing during load never mounts the plugin": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::PluginHost lifecycle private access: denied/unavailable data is never delivered to plugin code": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::BE status freshness gate never mounts without a verified status (unverified / stale)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::BE status freshness gate stops immediately when the lease expires after mount, and remounts on revalidation": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::BE status freshness gate BE decisions: blocked_revoked is terminal; incompatible/unavailable block; allow_deprecated mounts": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::BE status freshness gate interactions are dropped once the lease has expired": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::install / reload / upgrade / rollback install \u2192 reload \u2192 upgrade \u2192 rollback, each pin loading its own digest": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes fails closed on unknown status and incomplete D1 review": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes blocks on rejected promises from async plugin methods": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes ok -> denied tears plugin DOM down; denied -> ok remounts": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes gives plugins frozen row snapshots": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes denied -> ok with overlapping update() calls mounts once and leaks nothing": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes a stale mount aborted by denial does not strand a later readable update": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes post-teardown callbacks from an old generation are inert": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginRuntime.test.ts::review fixes validates registryVersion: supported works, unsupported fails closed as incompatible": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring forwards strategyId/cutoff/params/dataSource to the resolver hook": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring a BE status revocation unmounts the running plugin and shows zh-TW copy": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring initial status failure never mounts; the 120s lease expiry stops a mounted plugin immediately": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring leaks no listeners, observers, store subscriptions or DOM across 10x mount/unmount": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring has product-safe zh-TW copy for all 11 PluginBlockReason states": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring renders zh-TW product copy for blocked states without raw reason codes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.lifecycle.test.tsx::PluginWidgetHost wiring executes under a CSP-equivalent: no eval / Function / inline-handler / inline-script": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.test.tsx::PluginWidgetHost renders the pinned plugin from resolver data": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.test.tsx::PluginWidgetHost shows product-safe copy for an unpinned widget and a revoked artifact": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.test.tsx::PluginWidgetHost never mounts without a Workspace context or without a verified status": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/PluginWidgetHost.test.tsx::PluginWidgetHost denied data shows denied copy": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/pluginManifest.test.ts::plugin build manifest generator allowlist: every catalog digest equals the reviewed source sha256 and the loader map is in sync": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/pluginManifest.test.ts::plugin build manifest generator loader map is generated, literal, and rejects hand edits": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/pluginManifest.test.ts::plugin build manifest generator retired authorities: no ?raw catalog hashing, no static manifest fallback in product code": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/pluginManifest.test.ts::plugin build manifest generator emits a canonical PluginArtifactManifestV1 per plugin covering the whole emitted graph, and checks parity": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/pluginManifest.test.ts::plugin build manifest generator chunk isolation: a reviewed plugin must be emitted alone": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) is unverified until the first authorized BE response; sends Workspace context": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) rejects a bare (un-enveloped) body and accepts a quoted ETag revision": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) initial failure (network, non-2xx, invalid body, wrong revision) never verifies": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) lease is strictly monotonic: fresh at 119_999ms, stale at 120_000ms, failures never extend it": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) a server window shorter than 120s shortens the lease; longer is clamped to 120s": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) revalidation renews the lease; `unchanged` needs a matching known revision and sends it": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) a landed revocation is surfaced and a later feed cannot silently re-allow within the lease semantic (BE is authority)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) a widget missing from the response stays unverified; new widget ids trigger an immediate re-query": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/plugins/revocationPolling.test.ts::PluginRuntimeStatusStore (BE status + 120s monotonic lease) is ref-counted: polling stops and in-flight work aborts when the last widget releases; no static feed url": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Canonical fixture parity: live Registry pins, ChartSpec 2.1 / WidgetSpec 2.2 Vega composition, Registry-approved Plugin source, Factor series, and ECharts specs": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Journey 1 & 2: Non-default strategy lens save private ECharts & Vega Widgets, collect/organize/search, publish with sanitization, manage grants, and enforce cross-account 404 denial": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Journey 3: Vega Widget recipient-binding preview/apply, 503 retry with identical Idempotency-Key, replay & 409 mismatch, and 412 CAS conflict recovery": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Journey 4: Reviewed Plugin (agora.candidate.members) install -> pinned preservation on v1.1.0 -> upgrade -> rollback -> safety revocation AND 120s status lease expiry": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Journey 5: Canonical Factor Series (factor_series / agora.factor.series) save, publish, install on non-default strategy lens, null-preserving Data V2 query, and entitlement denial": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Journey 6: Old widget_registry.v2 pin compatibility, template unlist-at-apply rejection, entitlement draft fallback, partial copied draft, and uninstall preserving unrelated widgets": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Journey 7: Portable export/import validates digests, forbidden content, >256 KiB cap, restricted sensitivity, and creates unverified private draft without mutating workspace": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/library/LibraryJourneys.test.tsx::Agora Widget & Workspace Template Library Component & Contract Journeys (WP-8 FE) Global Library drawer renders canonical Vega/Factor/Plugin/ECharts browser panel and closes cleanly": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component renders views and control strip with correct reactive states": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component renders honest empty state notice when there is no chart data": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component shows an explicit denied state and never fabricates rows when the data query is denied": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component wires events data to widgets correctly": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component re-renders the in-view decision queue when the live event feed changes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component projects widgets as ordered stacked cards below 900px without changing desktop coordinates": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component keeps the draggable grid at and above the 900px breakpoint": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component asks the trader to pick a widget when the header ask-servant button has no selection": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component opens the revision drawer for the selected widget from the header ask-servant button": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component opens directly in edit mode with zh-TW edit, version and rollback labels": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component opens the widget library dialog in edit mode and adds a registered widget": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component saves modified layout as new version calling patchTradingRoomWorkspaceLayout": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component handles rollback calling rollbackTradingRoomWorkspaceVersion": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component forwards canonical Data V2 query and record-pinned registryVersion/checksum to queryTradingData": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component extracts factor_series Data V2 params with evaluator_semantics_version and resolves record-pinned registryVersion": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::WorkspaceGridEditor component fails closed at validation with zh-TW localized reason when pinned registry version is unsupported without querying BFF (FE-1.3)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::resolveWidgetPluginPin returns the pin only for render_mode=plugin records": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::resolveWidgetPluginPin FE-1 & FE-2 direction-contract and plugin-authority probes rejects candidate_funnel with unapproved plugin config as RENDERER_MISMATCH without mounting plugin or querying BFF (FE-2.1)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::resolveWidgetPluginPin FE-1 & FE-2 direction-contract and plugin-authority probes admits factor_series pinned to widget_registry.v3, sends Data V2, and reaches renderer while rejecting v2 pin (FE-1.1)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::resolveWidgetPluginPin FE-1 & FE-2 direction-contract and plugin-authority probes admits Registry-approved Vega layer composition without top-level .kind and reaches VegaLiteChartAdapter (FE-1.2)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::resolveWidgetPluginPin FE-1 & FE-2 direction-contract and plugin-authority probes fails closed on registry checksum mismatch and maps DATASET_NOT_ENTITLED to denied state in card (FE-1.3 / FE-2.4)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::resolveWidgetPluginPin Library toolbar and save/browse integration (WP-8 FE) opens the Library modal from the workspace header and opens Save Workspace Template dialog": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::pluginInteractionToSelection (plugin interaction -> Workspace action) maps a canonical filter_workspace event to a selection in the widget's declared group": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceGridEditor.test.tsx::pluginInteractionToSelection (plugin interaction -> Workspace action) ignores retired {type,payload}, wrong versions, undeclared interactions, plugin-chosen groups and bad params": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceProposalPreview.test.tsx::WorkspaceProposalPreview renders typed proposal summary, rationale, availability and view cards": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceProposalPreview.test.tsx::WorkspaceProposalPreview wires action buttons to provided callbacks": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceProposalPreview.test.tsx::WorkspaceProposalPreview surfaces validation issues and degraded source warnings honestly": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceProposalPreview.test.tsx::WorkspaceProposalPreview renders error alert and disables accept button when busy": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceProposalPreview.test.tsx::WorkspaceProposalPreview uses pin-aware canonical validation to admit v3 factor_series & Vega layer compositions while rejecting unapproved candidate_funnel plugins": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceWidgetRevisionDrawer.test.tsx::WorkspaceWidgetRevisionDrawer renders widget context, placement, sensitivity, and quick instruction chips": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceWidgetRevisionDrawer.test.tsx::WorkspaceWidgetRevisionDrawer submits instruction to BFF and renders proposal diff and preview upon success": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceWidgetRevisionDrawer.test.tsx::WorkspaceWidgetRevisionDrawer applies accepted revision proposal with If-Match ETag and notifies parent": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceWidgetRevisionDrawer.test.tsx::WorkspaceWidgetRevisionDrawer handles keep_original_add_modified_copy acceptance action": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceWidgetRevisionDrawer.test.tsx::WorkspaceWidgetRevisionDrawer surfaces typed BffError statuses and error messages honestly": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/trading-room/WorkspaceWidgetRevisionDrawer.test.tsx::WorkspaceWidgetRevisionDrawer disables submit and shows warning when disabledReason is provided": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.plugin.test.tsx::ChartSpecRenderer plugin mode delegates to PluginWidgetHost with resolver params and ignores caller rows": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.plugin.test.tsx::ChartSpecRenderer plugin mode isolates a crashing plugin host in an error boundary without taking down siblings": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.plugin.test.tsx::ChartSpecRenderer plugin mode without a Workspace runtime context the plugin never mounts (status_unverified)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.plugin.test.tsx::ChartSpecRenderer plugin mode an unpinned plugin widget fails closed with product copy": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders migrated metric, line, area, and bar kinds through lazy ECharts (Recharts retired)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders 'network' through lazy ECharts without the vulnerable lines series": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders 'sankey' through lazy ECharts without the vulnerable lines series": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders 'candlestick' through lazy ECharts without the vulnerable lines series": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders 'gauge' through lazy ECharts without the vulnerable lines series": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders 'heatmap' through lazy ECharts without the vulnerable lines series": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders 'scatter' through lazy ECharts without the vulnerable lines series": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders table, timeline, and stacked_bar without external chart execution": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer rejects unsafe callbacks, html, scripts, and arbitrary interaction kinds": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer fires only allowlisted declarative interactions using canonical params": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer decodes legacy saved click_action.payload via bounded decoder and rejects un-decoded payload": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer enforces Registry capability for Vega-Lite, rejects retired Recharts, and routes permitted composed ChartSpec 2.0 to lazy Vega-Lite": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders honest ChartNotice and does not fabricate fake data when data is undefined": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer renders correct status details for different widgetTypes when data is missing": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/ChartSpecRenderer.test.tsx::ChartSpecRenderer admits factor_series pinned to widget_registry.v3 with exact checksum and fails closed on v2 pin or checksum mismatch": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver sends canonical Data V2 wire request with pins and passes rows verbatim without fabricated defaults (FE-1.5)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver maps BE status/reason per SD D4 including DATASET_NOT_ENTITLED -> denied (FE-2.4)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver aligns funnel rows to canonical Registry {status, count} schema and passes events/evidence/points verbatim (FE-2.5)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver isolates cache by tenant, user, entitlement, registry version, data_source_id, strategy and cutoff": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver preserves distinct data_source_id (agora.candidate.members vs agora.candidate.score_components) on wire and in cache (FE-2.3)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver clears the whole cache on identity or entitlement change": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver keeps cache across >=2 widget types under one session-level scope": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver does not let a late response from a prior identity repopulate the cache": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver clears the whole cache on TENANT_MISMATCH / FORBIDDEN / DATASET_NOT_ENTITLED (FE-2.4)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver denies without querying when identity is missing": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver rejects on abort and does not cache": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver maps thrown transport failure to unavailable with empty rows": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver sends canonical Data V2 factor_series query under v3 with evaluator_semantics_version and without strategy_id (FE-1.5)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver extracts positions and risk rows (array, nested object, and flat risk_metrics payload)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/WidgetDataResolver.test.ts::WidgetDataResolver fails closed on missing Registry entry, unsupported pin, checksum mismatch, and unapproved dataSource without querying BFF (FE-2.2)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry matches the frozen v1, restored 42-entry v2, and immutable 43-entry v3 registries verbatim": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry records exact canonical hashes for v1, restored v2, v3, release manifest, and v2.3 schemas": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry exports the ChartSpec allowlists without omissions": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry loads pinned registry releases only and rejects latest or unknown versions explicitly": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry supports pin-aware v1/v2/v3 lookup with prefixed sha256 exact-byte verification": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry preserves legacy WidgetSpec 2.0 / ChartSpec 1.0 compatibility": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry blocks chart, transform, interaction, and sensitivity deviations on WidgetSpec 2.0": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry accepts valid WidgetSpec 2.1 pinned to widget_registry.v2 and rejects mismatches/unsupported versions": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry rejects all SD_FREEZE \u00a72.1 ChartSpec 2.0 negative fixtures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry supports SD_FREEZE \u00a73 round-trip fixtures (params, legacy payload decode, v1->2.0 preview)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/registry.test.ts::Agora widget registry enforces CI byte/checksum drift guard on projected widget registry files": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/useWidgetData.test.tsx::useWidgetData uses bffSession identity (dev cookie session), sends canonical Data V2, and shares one entitlementKey across widget types": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/useWidgetData.test.tsx::useWidgetData forwards Data V2 factor_series query under v3, avoids redundant refetch on equal inline params, and refetches on param change": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/useWidgetData.test.tsx::useWidgetData fails closed without querying BFF when widgetType is missing from pinned Registry and maps DATASET_NOT_ENTITLED to denied": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) pins exact compatible Vega tuple and enforces DENY_REMOTE_LOADER across all URI schemes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) compiles all allowed kinds (including candlestick & timeline) and executes through vega-interpreter AST with zero network calls": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) rejects unsupported kinds, forbidden transforms, raw Vega keys, conflicting timeline bindings, and zone-less timestamps": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) enforces admission boundaries: 10,000-row cap, 64 facet cells, 80,000 projected marks, and Registry capability": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) evaluates closed presentation transforms (filter, sort nulls-last stable, top_k) deterministically": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) renders text-only tooltips without HTML execution and formats UTC timestamps": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) prevents linked-selection echo loops and enforces <= 10/s requery rate cap": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/agora/widgets/adapters/VegaLiteChartAdapter.test.tsx::Vega-Lite adapter security, compiler, runtime, selection sync, and i18n (SD_FREEZE_VEGA_LITE) survives 10 rapid mount/unmount cycles cleanly and surfaces localized zh-TW/EN Vega copy": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift canonical frontend path builders are reflected in OpenAPI text": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift ActionCommandStatus is a named schema and does not contain requires_* success states": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift ErrorCode runtime list is represented in OpenAPI or final docs": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift SSE channel runtime list is represented in AsyncAPI or final docs": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift Evidence capability map has a capability for every accepted evidence kind": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift Agora generated types carry the canonical v1.16 (v2.3) bundle snapshot without supplemental schema lists": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift generated v2.3 schema types (ChartSpec 2.1, WidgetSpec 2.2, Data V2, Plugin, Library, Registry v3) are usable": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::BFF v1 contract drift dynamic Trading Room generated types are usable by frontend clients": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::Evolution run outcome fields (BFF_API_CONTRACT.md retrain run outcome) passes the six structured fields through and never defaults them": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::Evolution run outcome fields (BFF_API_CONTRACT.md retrain run outcome) normalizes AlphaFactory card replay, revalidation, strategy_state, and surface fields (BFF-EVO-ALPHA-PAGE-TRUTH-20261107)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::Evolution run outcome fields (BFF_API_CONTRACT.md retrain run outcome) covers optional holdings instrument fields (instrument_id, instrument_kind/kind, contract_month, multiplier, margin_reserved, reason_code) and tolerates their absence (INSTRUMENT-AWARE-TELEMETRY-BFF-DRIFT-20261107)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/__tests__/contract-drift.test.ts::Evolution run outcome fields (BFF_API_CONTRACT.md retrain run outcome) covers optional performance attribution summary.instrument_learning and summary.instrument_breakdown fields and tolerates their absence (FE-ATTRIBUTION-INSTRUMENT-LEARNING-20261110)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) queries GET /bff/agora/library/search with all filter parameters": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) handles asset CRUD with Idempotency-Key, If-Match, ETag, and replay detection": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) handles publish preview, release publish, lifecycle actions, and sharing grants": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) handles collections and portable export/import including 256 KiB guard": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) handles installation preview/apply/list/get and upgrade/rollback/uninstall converging onto canonical workspace result": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) throws typed BffError with detail_type for unlist-at-apply (409) and cross-account masked denial (404)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/library.test.ts::Agora Library BFF client (agora.library.v1) supports non-default strategy lens installation filters, entitlement denial, CAS conflict, idempotency replay/mismatch, and old v2 pin readback": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::decideOnEvent \u2014 If-Match, Idempotency-Key, X-Request-Id forwards all three headers when provided": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::decideOnEvent \u2014 If-Match, Idempotency-Key, X-Request-Id sends X-Request-Id without If-Match when only requestId provided": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::decideOnEvent \u2014 If-Match, Idempotency-Key, X-Request-Id does NOT send mutation headers when options are omitted": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::decideOnEvent \u2014 If-Match, Idempotency-Key, X-Request-Id POSTs to the correct decisions URL with encoded event ID": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::decideOnEvent \u2014 If-Match, Idempotency-Key, X-Request-Id sends Content-Type application/json": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::listDecisionEvents \u2014 ETag in response returns items and etag from response header": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::listDecisionEvents \u2014 ETag in response returns null etag when server omits ETag header": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::listDecisionEvents \u2014 ETag in response uses GET and sends no mutation headers": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::listDecisionEvents \u2014 ETag in response appends event_kind filter to query string": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoom \u2014 read-only, no mutation headers uses GET and sends no X-Request-Id, If-Match, or Idempotency-Key": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoom \u2014 read-only, no mutation headers normalizes missing live aggregate sections to safe UI defaults": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding getTradingRoom sends Authorization and X-Tenant-Id when the auth provider has a token": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding getTradingRoom omits Authorization when the auth provider has no token": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding listDecisionEvents forwards Authorization": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding listDecisionEvents ignores a public build bearer when browser auth storage is empty": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding decideOnEvent forwards Authorization alongside If-Match/Idempotency-Key/X-Request-Id": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding createTradingRoomWorkspaceProposal forwards Authorization": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Authorization header forwarding getAuthProvider reflects the provider set via setAuthProvider": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getAgoraPerformanceAttribution (Agora owner route, not Management) reads strategy attribution through the BFF with auth headers and no mutation headers": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getAgoraPerformanceAttribution (Agora owner route, not Management) forwards page token and throws typed BffError for attribution errors": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getDecisionEvent \u2014 returns null on 404 returns null for 404": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes creates a workspace proposal with strategyVersion and Idempotency-Key": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes normalizes canonical BFF availability across proposal summaries, views, and widgets": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes gets a workspace proposal and sends no mutation headers": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes throws typed BffError when a workspace proposal is missing": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes accepts a workspace proposal real BFF envelope and returns data.workspace": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes accepts a workspace proposal with ETag and version metadata": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes forwards explicit workspace ETag as If-Match on replace and captures baseWorkspaceEtag from proposal meta": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes propagates typed 428 precondition errors on accept": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes fetches the accepted workspace by workspaceId when accept omits embedded workspace": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes gets an accepted workspace and throws typed BffError on 404": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes gets an accepted workspace with current ETag metadata": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes looks up the scoped saved workspace with exact URL encoding, ETag and session": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes rejects scoped lookup with typed BffError on 404": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes rejects scoped lookup with typed BffError on 403": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes rejects scoped lookup with typed BffError on 503": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes normalizes canonical BFF availability in accepted workspaces": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes patches workspace layout with If-Match and Idempotency-Key": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes lists workspace versions and rolls back a version with ETag metadata": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes creates a widget revision proposal with proposedSpec and Idempotency-Key": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes accepts a widget revision proposal with If-Match and keep-copy action": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 403 widget revision creation failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 404 widget revision creation failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 412 widget revision accept failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 422 widget revision validation failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes fails closed on malformed widget revision proposal envelopes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 403 proposal creation failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 409 proposal read failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 412 accept failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 422 accept validation failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes preserves typed 501 workspace load capability failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::Trading Room workspace proposal routes creates a typed fallback BffError when BFF omits an error envelope": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::error handling decideOnEvent throws on 412 with message from error envelope": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::error handling decideOnEvent throws on 409 (idempotency replay conflict)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::error handling listDecisionEvents throws on non-2xx": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::governed decision receipts preserves intent_ref in both the decision response and reloaded event": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::retains per-event ETags on queue and detail reads": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::system suggestions & shadow comparison BFF client (FE-AGORA-SYSTEM-SUGGESTIONS-20261116) filters out unvalidated and luck_or_unsupported hypotheses on the client boundary": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::system suggestions & shadow comparison BFF client (FE-AGORA-SYSTEM-SUGGESTIONS-20261116) fetches decision-event system suggestions via GET with no mutation headers": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::system suggestions & shadow comparison BFF client (FE-AGORA-SYSTEM-SUGGESTIONS-20261116) fetches query-filtered system suggestions and surfaces 503 owner outage as unavailable": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::system suggestions & shadow comparison BFF client (FE-AGORA-SYSTEM-SUGGESTIONS-20261116) fetches shadow comparisons and never classifies paper proxy as actual fill": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::system suggestions & shadow comparison BFF client (FE-AGORA-SYSTEM-SUGGESTIONS-20261116) reads decision lock and returns null on 404": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoomShadowComparison \u2014 Agora owner route reads the owner-scoped route, never the Management attribution route": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoomShadowComparison \u2014 Agora owner route maps the caller's own undecided event to a typed empty state": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoomShadowComparison \u2014 Agora owner route answers not_found for an unknown or foreign decision (identical 404)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::subscribeTradingRoomStream (SA AD-AG-06) subscribes to the authenticated stream and reports decision changes without reload": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::subscribeTradingRoomStream (SA AD-AG-06) falls back to polling at once when the stream is rejected for auth (401)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::subscribeTradingRoomStream (SA AD-AG-06) falls back to bounded polling after repeated stream failures": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoomPaperBook & getTraderImitationComparison (FE-AGORA-SERVANT-CORE-20261127) reads the caller's paper fills and positions labelled pantheon_paper_proxy with no order route": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::getTradingRoomPaperBook & getTraderImitationComparison (FE-AGORA-SERVANT-CORE-20261127) reads the owner-scoped trader imitation comparison with 1,000-resample bootstrap intervals and luck label": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::queryTradingData \u2014 POST /bff/agora/trading-data/query posts only the BE-allowed request fields and parses the AgoraEnvelope": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::queryTradingData \u2014 POST /bff/agora/trading-data/query preserves degraded status and unavailable_reason": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::queryTradingData \u2014 POST /bff/agora/trading-data/query maps 401/403 to denied/FORBIDDEN, 422 to canonical details.reason, other HTTP errors to TRANSPORT_ERROR, bad bodies to INVALID_RESPONSE": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::queryTradingData \u2014 POST /bff/agora/trading-data/query propagates AbortError from the signal": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::queryTradingData \u2014 POST /bff/agora/trading-data/query sends canonical Data V2 factor_series command and parses BE denied status (DATASET_NOT_ENTITLED)": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    },
+    "FE:src/lib/bff-v1/agora/tradingRoom.test.ts::queryTradingData \u2014 POST /bff/agora/trading-data/query preserves canonical details.reason from BE 412 workspace conflict envelopes": {
+      "status": "passed",
+      "source": "frontend/targeted-tests.json"
+    }
+  },
+  "additional_case_ids": {
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O01_actual_owner_http_serializes_real_snapshot_shape": {
+      "status": "passed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O02_default_reader_accepts_actual_source_owner_dataset_contract": {
+      "status": "failed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O03_required_source_query_identity_reaches_owner": {
+      "status": "failed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O04_bare_snapshot_is_fail_closed_not_synthesized": {
+      "status": "passed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O05_fabricated_factor_dataset_wrapper_is_accepted_control": {
+      "status": "passed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O06_unknown_dataset_and_empty_principal_are_denied_control": {
+      "status": "passed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant": {
+      "status": "failed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O08_real_grant_callback_revocation_is_enforced_control": {
+      "status": "passed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_owner_contract_probe::test_O09_provider_thread_keeps_request_authorization_context_control": {
+      "status": "passed",
+      "source": "data/owner-contract.xml"
+    },
+    "BE:audit5_evidence.data.test_http_cancel_probe::test_C01_adapter_async_cancellation_prevents_late_execution_and_cache_control": {
+      "status": "passed",
+      "source": "data/http-cancel.xml"
+    },
+    "BE:audit5_evidence.data.test_http_cancel_probe::test_C02_actual_data_v2_asgi_cancellation_prevents_late_execution_and_cache": {
+      "status": "failed",
+      "source": "data/http-cancel.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_observation_dependency_metadata_http_ingress": {
+      "status": "passed",
+      "source": "library/audit_probes.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_observation_search_260k_plan": {
+      "status": "passed",
+      "source": "library/audit_probes.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_observation_canonical_vega_to_library_boundary": {
+      "status": "failed",
+      "source": "library/canonical_vega_recheck.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_governed_entitlement_http_positive_negative_and_recheck": {
+      "status": "passed",
+      "source": "library/admission_controls.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_exact_envelope_replay_when_clock_advances[library_asset]": {
+      "status": "failed",
+      "source": "library/replay_metadata.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_exact_envelope_replay_when_clock_advances[workspace_proposal]": {
+      "status": "failed",
+      "source": "library/replay_metadata.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_library_apply_replay_payload_respects_shared_budget[user_bytes]": {
+      "status": "failed",
+      "source": "library/replay_quota.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_library_apply_replay_payload_respects_shared_budget[tenant_bytes]": {
+      "status": "failed",
+      "source": "library/replay_quota.junit.xml"
+    },
+    "BE:audit5_evidence.library.test_audit_probes::test_library_apply_replay_payload_respects_shared_budget[daily_payload_writes]": {
+      "status": "failed",
+      "source": "library/replay_quota.junit.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_historical_v2_bytes_and_old_widget_remain_valid": {
+      "status": "passed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_new_widget_fixture_matches_published_successor_schema": {
+      "status": "passed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_published_widget22_has_runtime_admission": {
+      "status": "failed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_published_chart21_has_runtime_admission": {
+      "status": "failed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_exact_identity_control_accepts_complete_synthetic_evidence": {
+      "status": "passed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_exact_identity_control_rejects_changed_registry": {
+      "status": "passed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "BE:audit5_evidence.root.test_contract_and_acceptance_probe::test_descendant_cannot_reuse_proof_for_a_different_registry": {
+      "status": "failed",
+      "source": "root/contract_and_acceptance.xml"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point control: ChartSpec 2.0 layered Vega is now admitted on Registry v3": {
+      "status": "passed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point control: ChartSpec 2.0 Factor is now admitted on Registry v3": {
+      "status": "passed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point published ChartSpec 2.1 vega reaches Workspace admission": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point published ChartSpec 2.1 factor reaches Workspace admission": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point published WidgetSpec 2.2 vega reaches canonical Registry validator": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point published WidgetSpec 2.2 factor reaches canonical Registry validator": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point negative control: Library's claimed reviewed plugin fixture is correctly rejected by the real Workspace": {
+      "status": "passed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Current Workspace admission: actual production entry point Registry v3 contains no plugin renderer descriptor": {
+      "status": "passed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Real reviewed bundled plugins, without replacing their loader or module bundled 1.0.0 renders canonical Registry status/count rows": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Real reviewed bundled plugins, without replacing their loader or module paired control: bundled 1.0.0 renders old stage rows and should deliver canonical click": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Real reviewed bundled plugins, without replacing their loader or module bundled 1.1.0 renders canonical Registry status/count rows": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Real reviewed bundled plugins, without replacing their loader or module paired control: bundled 1.1.0 renders old stage rows and should deliver canonical click": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Data V2 closed query must fail closed, not silently rewrite an invalid query 'factor_unknown_field' remains invalid instead of issuing a normalized successful request": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Data V2 closed query must fail closed, not silently rewrite an invalid query 'factor_non_string_semantics' remains invalid instead of issuing a normalized successful request": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Data V2 closed query must fail closed, not silently rewrite an invalid query 'ordinary_unknown_filter' remains invalid instead of issuing a normalized successful request": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    },
+    "FE:src/agora/audit5_current_progress.probe.test.ts::Data V2 closed query must fail closed, not silently rewrite an invalid query 'ordinary_invalid_limit' remains invalid instead of issuing a normalized successful request": {
+      "status": "failed",
+      "source": "frontend/targeted-probes.json"
+    }
+  }
+}

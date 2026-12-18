@@ -1,0 +1,80 @@
+"""Current-source fault injection and wiring controls. Product source is unchanged."""
+from pathlib import Path
+import copy
+import json
+import os
+import sys
+import pytest
+import psycopg
+from psycopg import sql
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_http_replay import context
+from bff.agora.trading_room.store import TradingRoomStore
+from bff.agora.trading_room.library_test_support import Clock, h, idem, make_app, make_workspace, sample_widget
+from bff.agora.trading_room.test_library_persistence import published, install
+from bff.agora.router import make_fail_closed_entitlement_fn
+
+OUT=Path(__file__).with_name('receipt_and_entitlement_observations.json')
+
+
+def record(name, **values):
+    rows=json.loads(OUT.read_text()) if OUT.exists() else {}
+    rows[name]=values
+    OUT.write_text(json.dumps(rows,indent=2)+'\n')
+
+
+def proposals(store, backend):
+    if backend=='postgres':
+        with psycopg.connect(os.environ['TEST_DATABASE_URL']) as conn:
+            value=conn.execute(sql.SQL("SELECT payload FROM {}.trading_room_store_state WHERE state_id='trading-room-v1'").format(sql.Identifier(store.schema))).fetchone()[0]
+            return copy.deepcopy(value.get('_workspace_proposals',{}))
+    return copy.deepcopy(store._workspace_proposals)
+
+
+@pytest.mark.parametrize('backend',['memory','postgres'])
+def test_same_key_retry_after_receipt_failure_does_not_duplicate_workspace_proposal(backend,monkeypatch):
+    client,store,_ws=context(backend)
+    initial=proposals(store,backend)
+    key=idem()
+    headers=h(**{'Idempotency-Key':key})
+    url='/bff/agora/strategies/strat-wb/trading-room/proposals'
+    body={'strategyVersion':'V4'}
+    original=TradingRoomStore.record_idempotency_receipt
+    def fail_receipt(self,tenant_id,user_id,ctx,**kwargs):
+        if ctx.operation_id=='trading_room.workspace_proposal.create':
+            raise RuntimeError('audit fault before receipt write')
+        return original(self,tenant_id,user_id,ctx,**kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(TradingRoomStore,'record_idempotency_receipt',fail_receipt)
+        with pytest.raises(RuntimeError,match='audit fault before receipt write'):
+            client.post(url,headers=headers,json=body)
+    after_failure=proposals(store,backend)
+    retry=client.post(url,headers=headers,json=body)
+    assert retry.status_code==201,retry.text
+    after_retry=proposals(store,backend)
+    first_ids=sorted(set(after_failure)-set(initial))
+    all_ids=sorted(set(after_retry)-set(initial))
+    record('receipt_crash_window.'+backend,committed_after_failure=first_ids,committed_after_retry=all_ids,retry_id=retry.json()['data']['proposalId'],retry_status=retry.status_code,mutation_count=len(all_ids),real_postgresql=backend=='postgres')
+    assert len(all_ids)==1, 'Same operation key created two durable proposals when receipt transaction failed after mutation'
+
+
+@pytest.mark.parametrize('wired',[False,True])
+def test_real_library_install_preview_entitlement_wiring_control(wired):
+    store=TradingRoomStore()
+    # The default factory passes provider=None. Supply the actual fail-closed
+    # wrapper to the existing HTTP router; configured case is a positive control.
+    provider=(lambda _t,_u: {'*'}) if wired else None
+    allowed=set()
+    entitlement=make_fail_closed_entitlement_fn((lambda _t,_u: allowed) if wired else provider)
+    client=make_app(store,Clock(),entitlement_fn=entitlement)
+    ws=make_workspace(client)
+    source=sample_widget(ws['workspace'])['dataSource']
+    allowed.add(source)
+    _asset,release,_etag=published(client,ws)
+    preview=install(client,release['releaseId'],ws)
+    assert preview.status_code==201,preview.text
+    data=preview.json()['data']
+    record('entitlement_provider.'+str(wired),provider_wired=wired,source=source,preview_status=preview.status_code,can_activate=data['canActivate'],missing=data['missingDependencies'])
+    assert data['canActivate'] is wired
+    assert bool(data['missingDependencies']) is (not wired)

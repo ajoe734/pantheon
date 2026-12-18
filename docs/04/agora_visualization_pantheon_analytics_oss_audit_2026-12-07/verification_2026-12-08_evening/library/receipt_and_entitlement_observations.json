@@ -1,0 +1,47 @@
+{
+  "receipt_crash_window.memory": {
+    "committed_after_failure": [
+      "trp_28c539e4dbd2"
+    ],
+    "committed_after_retry": [
+      "trp_28c539e4dbd2",
+      "trp_54e810175f11"
+    ],
+    "retry_id": "trp_54e810175f11",
+    "retry_status": 201,
+    "mutation_count": 2,
+    "real_postgresql": false
+  },
+  "receipt_crash_window.postgres": {
+    "committed_after_failure": [
+      "trp_a859180c85c4"
+    ],
+    "committed_after_retry": [
+      "trp_4b34a0f10964",
+      "trp_a859180c85c4"
+    ],
+    "retry_id": "trp_4b34a0f10964",
+    "retry_status": 201,
+    "mutation_count": 2,
+    "real_postgresql": true
+  },
+  "entitlement_provider.False": {
+    "provider_wired": false,
+    "source": "agora.candidate.members",
+    "preview_status": 201,
+    "can_activate": false,
+    "missing": [
+      {
+        "widgetId": "overview_candidate_funnel",
+        "reason": "library_source_entitlement_missing"
+      }
+    ]
+  },
+  "entitlement_provider.True": {
+    "provider_wired": true,
+    "source": "agora.candidate.members",
+    "preview_status": 201,
+    "can_activate": true,
+    "missing": []
+  }
+}

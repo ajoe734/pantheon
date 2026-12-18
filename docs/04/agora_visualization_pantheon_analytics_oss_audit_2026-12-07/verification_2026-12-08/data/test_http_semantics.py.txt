@@ -1,0 +1,299 @@
+"""Acceptance checks against actual HTTP router, scope policy and domain stores.
+
+Normative tests are intentionally not xfailed: their failures identify remaining
+contract defects. Test auth uses the repository's explicit stub-token mode, not
+an overridden identity or bypassed role/scope function. No production is called.
+"""
+from pathlib import Path
+import hashlib
+import json
+import os
+import sys
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = Path('/workspace/scratch/cf851ce4a273/verify3_data')
+OUT = Path('/workspace/scratch/cf851ce4a273/verify3_evidence/data')
+sys.path.insert(0, str(ROOT))
+from services.control_plane.bff.auth.policy import extract_identity, require_read_role, bff_error
+from services.control_plane.bff.agora.trading_data.router import create_trading_data_router
+from services.control_plane.bff.agora.trading_data.service import TradingDataService
+from services.control_plane.bff.agora.trading_data.adapters import WidgetAdapterRegistry
+from services.control_plane.bff.agora.trading_data.factor_series import FactorSeriesWidgetAdapter
+from services.control_plane.bff.agora.research.store import MemoryResearchPlanStore
+from services.control_plane.bff.agora.trading_room.store import TradingRoomStore
+from services.registry import factor_rule as fr
+
+NOW = '2026-12-08T12:00:00Z'
+URL = '/bff/agora/trading-data/query'
+HEADER = {'Authorization': 'Bearer user-a:viewer:tenant-a'}
+OBSERVATIONS = OUT / 'http_observations.jsonl'
+OBSERVATIONS.write_text('')
+
+
+def record(label, response):
+    try:
+        body = response.json()
+    except ValueError:
+        body = response.text[:500]
+    with OBSERVATIONS.open('a') as handle:
+        handle.write(json.dumps({'case': label, 'status': response.status_code, 'body': body}) + '\n')
+    return response
+
+
+def request(widget='candidate_funnel', **extra):
+    return {'tenant_id': 'tenant-a', 'user_id': 'user-a',
+            'widget_type': widget, 'cutoff': NOW, 'params': {}, **extra}
+
+
+def make_client(*, research=None, trading=None, service=None):
+    app = FastAPI()
+    app.include_router(create_trading_data_router(
+        extract_identity=extract_identity, require_read_role=require_read_role,
+        bff_error=bff_error, utc_now=lambda: NOW,
+        research_store=research, trading_room_store=trading, service=service,
+    ))
+    return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def stores(monkeypatch):
+    monkeypatch.setenv('PANTHEON_BFF_AUTH_STUB', 'true')
+    monkeypatch.setenv('PANTHEON_BFF_AUTH_MODE', 'permissive')
+    for name in ('PANTHEON_BFF_TENANT_ID', 'PANTHEON_BFF_DEFAULT_TENANT_ID', 'PANTHEON_TENANT_ID'):
+        monkeypatch.delenv(name, raising=False)
+    research = MemoryResearchPlanStore()
+    trading = TradingRoomStore()
+    for pool_id, date, tenant, user, candidates in (
+        ('past', '2026-12-01', 'tenant-a', 'user-a', [
+            {'artifact_id': 'past-a', 'symbol': '2330.TW', 'strategy_id': 's1', 'lifecycle_state': 'discovered'}]),
+        ('latest', '2026-12-08', 'tenant-a', 'user-a', [
+            {'artifact_id': 'latest-a', 'symbol': '2330.TW', 'strategy_id': 's1', 'lifecycle_state': 'shortlisted'},
+            {'artifact_id': 'latest-b', 'symbol': '2317.TW', 'strategy_id': 's1', 'lifecycle_state': 'shortlisted'}]),
+        ('other-tenant', '2026-12-09', 'tenant-b', 'user-a', [
+            {'artifact_id': 'secret-tenant', 'symbol': '9999.TW', 'lifecycle_state': 'rejected'}]),
+        ('other-user', '2026-12-09', 'tenant-a', 'user-b', [
+            {'artifact_id': 'secret-user', 'symbol': '8888.TW', 'lifecycle_state': 'rejected'}]),
+    ):
+        research.create_candidate_pool({'pool_id': pool_id, 'tenant_id': tenant, 'user_id': user,
+                                       'snapshot_at': date + 'T00:00:00Z', 'candidates': candidates})
+    research.replace_candidate_scores('latest', {
+        'latest-a': {'candidate_id': 'latest-a', 'effective_score': 10, 'rank': 2, 'band': 'low'},
+        'latest-b': {'candidate_id': 'latest-b', 'effective_score': 90, 'rank': 1, 'band': 'high'},
+    })
+    for suffix, tenant, user in (('a', 'tenant-a', 'user-a'), ('tenant-secret', 'tenant-b', 'user-a'), ('user-secret', 'tenant-a', 'user-b')):
+        trading.upsert_decision_event({
+            'decision_event_id': 'event-' + suffix, 'tenant_id': tenant, 'user_id': user,
+            'strategy_id': 's1', 'triggered_at': '2026-12-01T00:00:00Z',
+            'no_order_route_proof': TradingRoomStore._REQUIRED_PROOF,
+        })
+        research.create_plan({
+            'plan_id': 'plan-' + suffix, 'tenant_id': tenant, 'user_id': user,
+            'strategy_id': 's1', 'created_at': '2026-12-08T00:00:00Z',
+            'evidence_refs': [{'evidence_id': 'evidence-' + suffix,
+                               'evidence_type': 'dataset', 'status': 'ready',
+                               'created_at': '2026-12-08T00:00:00Z'}],
+        })
+    return research, trading
+
+
+@pytest.fixture
+def client(stores):
+    with make_client(research=stores[0], trading=stores[1]) as client:
+        yield client
+
+
+def post(client, label, payload=None, headers=HEADER):
+    return record(label, client.post(URL, headers=headers, json=payload or request()))
+
+
+@pytest.mark.parametrize('headers,expected', [({}, 401), ({'Authorization': 'Bearer user-a:analyst:tenant-a'}, 403)])
+def test_real_auth_and_read_role_denies(client, headers, expected):
+    response = post(client, 'auth_' + str(expected), headers=headers)
+    assert response.status_code == expected
+
+
+def test_real_scope_rejects_unentitled_header_tenant(client):
+    response = post(client, 'tenant_header', headers={**HEADER, 'X-Tenant-Id': 'tenant-b'})
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize('changed', [{'tenant_id': 'tenant-b'}, {'user_id': 'user-b'}])
+def test_body_identity_cannot_override_real_scope(client, changed):
+    response = post(client, 'body_override_' + next(iter(changed)), request(**changed))
+    assert response.status_code == 200
+    assert response.json()['data']['unavailable_reason'] == 'TENANT_MISMATCH'
+    assert response.json()['data']['data'] == {}
+
+
+@pytest.mark.parametrize('widget,collection,id_key,expected', [
+    ('signal_decision_queue', 'events', 'decision_event_id', {'event-a'}),
+    ('candidate_ranking_table', 'candidates', 'artifact_id', {'latest-a', 'latest-b'}),
+    ('evidence_trace', 'evidence_refs', 'evidence_id', {'evidence-a'}),
+])
+def test_actual_owner_reads_are_tenant_and_user_scoped(client, widget, collection, id_key, expected):
+    response = post(client, 'scoped_' + widget, request(widget))
+    assert response.status_code == 200 and response.json()['data']['status'] == 'ok'
+    assert {row[id_key] for row in response.json()['data']['data'][collection]} == expected
+
+
+def test_unknown_widget_is_explicitly_unavailable(client):
+    response = post(client, 'unknown_widget', request('unknown_widget'))
+    assert response.json()['data']['unavailable_reason'] == 'UNWIRED_WIDGET_TYPE'
+
+
+def test_unwired_store_is_explicitly_unavailable(stores):
+    with make_client() as client:
+        response = post(client, 'unwired_store')
+    assert response.json()['data']['status'] == 'unavailable'
+    assert response.json()['data']['unavailable_reason'] == 'SOURCE_UNAVAILABLE'
+
+
+def test_store_error_is_explicitly_unavailable(stores, monkeypatch):
+    def fail(**kwargs):
+        raise RuntimeError('test controlled owner outage')
+    monkeypatch.setattr(stores[0], 'list_candidate_pools', fail)
+    with make_client(research=stores[0]) as client:
+        response = post(client, 'owner_outage')
+    assert response.json()['data']['unavailable_reason'] == 'SOURCE_UNAVAILABLE'
+
+
+def test_historical_candidate_cutoff_does_not_read_future_snapshot(client):
+    cutoff = '2026-12-02T00:00:00Z'
+    response = post(client, 'candidate_cutoff', request(cutoff=cutoff))
+    data = response.json()['data']
+    assert data['status'] == 'unavailable' or data['as_of'] <= cutoff, data
+
+
+def test_historical_evidence_cutoff_does_not_read_future_evidence(client):
+    cutoff = '2026-12-02T00:00:00Z'
+    response = post(client, 'evidence_cutoff', request('evidence_trace', cutoff=cutoff))
+    data = response.json()['data']
+    assert data['status'] == 'unavailable' or all(
+        row['created_at'] <= cutoff for row in data['data'].get('evidence_refs', [])), data
+
+
+def test_legacy_query_limit_is_honored_or_explicitly_rejected(client):
+    response = post(client, 'limit', request('candidate_ranking_table', params={'limit': 1}))
+    assert response.status_code in (400, 422) or (
+        response.json()['data']['status'] == 'unavailable' or
+        len(response.json()['data']['data']['candidates']) <= 1), response.text
+
+
+def test_unsupported_query_filter_is_not_silently_ignored(client):
+    response = post(client, 'unknown_filter', request(params={'lifecycle_state': 'rejected'}))
+    assert response.status_code in (400, 422) or response.json()['data']['unavailable_reason'] == 'INVALID_REQUEST', response.text
+
+
+def test_ranking_projection_contains_registry_required_fields(client, stores):
+    assert stores[0].get_candidate_score('latest', 'latest-b')['effective_score'] == 90
+    response = post(client, 'ranking_fields', request('candidate_ranking_table'))
+    registry = json.loads((ROOT / 'services/control-plane/specs/agora/widget_registry.v2.json').read_text())
+    entry = next(item for item in registry['entries'] if item['widget_type'] == 'candidate_ranking_table')
+    required = set(entry['required_fields'])
+    assert all(required <= set(row) for row in response.json()['data']['data']['candidates']), response.text
+
+
+@pytest.mark.parametrize('source', ['agora.candidate.members', 'agora.candidate.score_components'])
+def test_two_registry_allowed_sources_have_distinct_canonical_v2_requests(client, source):
+    raw = (ROOT / 'services/control-plane/specs/agora/widget_registry.v2.json').read_bytes()
+    registry = json.loads(raw)
+    entry = next(item for item in registry['entries'] if item['widget_type'] == 'candidate_ranking_table')
+    assert source in entry['allowed_data_sources']
+    payload = {'request_version': '2.0', 'widget_type': 'candidate_ranking_table',
+               'data_source_id': source, 'query': {'limit': 10},
+               'registry_version': 'widget_registry.v2',
+               'registry_checksum': 'sha256:' + hashlib.sha256(raw).hexdigest(), 'cutoff': NOW}
+    response = post(client, 'source_v2_' + source, payload)
+    assert response.status_code == 200, response.text
+    data = response.json()['data']
+    if source.endswith('score_components'):
+        assert data['status'] == 'unavailable'  # Its owner adapter is explicitly absent.
+    else:
+        assert data['source'] == source
+
+
+def test_default_factor_provider_is_not_accidentally_activated(client):
+    response = post(client, 'factor_default', request('factor_series'))
+    assert response.json()['data']['status'] == 'unavailable'
+    assert response.json()['data']['unavailable_reason'] in ('SOURCE_UNAVAILABLE', 'LIVE_PROFILE_NO_FIXTURES')
+
+
+class RecordedRuleOwner:
+    def __init__(self, expression, parameters):
+        self.expression, self.parameters = expression, parameters
+
+    def get_rule(self, **kwargs):
+        return {'rule_version': 'v1', 'expression': self.expression, 'parameters': self.parameters}
+
+
+class RecordedDatasetOwner:
+    """Read-only bounded fixture at the missing production dataset-port boundary."""
+    def __init__(self, values, denied=False):
+        self.values, self.denied = values, denied
+
+    def get_inputs(self, **kwargs):
+        if self.denied:
+            raise PermissionError('test controlled dataset denial')
+        count = max(len(v) for v in self.values.values())
+        stamps = [f'2026-12-0{i + 1}T00:00:00Z' for i in range(count)]
+        return {'dataset_version': 'recorded-v1', 'unit': 'ratio', 'adjustment': 'none',
+                'as_of': NOW, 'timestamps': stamps, 'inputs': self.values}
+
+
+def factor_query(label, expression, values, parameters=None, denied=False, max_points=5000):
+    parameters = parameters or {}
+    registry = WidgetAdapterRegistry()
+    registry.register(FactorSeriesWidgetAdapter(
+        RecordedRuleOwner(expression, parameters), RecordedDatasetOwner(values, denied), max_points=max_points))
+    service = TradingDataService(registry=registry, is_live_profile=False)
+    params = {'rule_ref': 'recorded-rule', 'rule_digest': fr.factor_rule_digest(expression, parameters),
+              'dataset_ref': 'recorded-dataset', 'instrument': '2330.TW', 'frequency': '1d',
+              'window': {'start': '2026-12-01T00:00:00Z', 'end': '2026-12-08T00:00:00Z'}}
+    with make_client(service=service) as client:
+        return post(client, label, request('factor_series', params=params))
+
+
+def test_factor_dataset_denial_fails_closed(stores):
+    response = factor_query('factor_denied', {'ref': 'close'}, {'close': [1, 2]}, denied=True)
+    assert response.json()['data']['unavailable_reason'] == 'DATASET_NOT_ENTITLED'
+
+
+def test_factor_existing_point_cap_is_enforced(stores):
+    response = factor_query('factor_cap', {'ref': 'close'}, {'close': [1, 2]}, max_points=1)
+    assert response.json()['data']['unavailable_reason'] == 'WINDOW_TOO_LARGE'
+
+
+def test_factor_legitimate_numeric_zero_is_preserved(stores):
+    expr = {'op': 'sub', 'args': [{'ref': 'close'}, {'ref': 'close'}]}
+    response = factor_query('factor_legitimate_zero', expr, {'close': [1, 2]})
+    assert [p['value'] for p in response.json()['data']['data']['points']] == [0, 0]
+
+
+def test_factor_zero_denominator_is_reasoned_null_not_zero(stores):
+    expr = {'op': 'div', 'args': [{'ref': 'close'}, {'const_param': 'd'}]}
+    response = factor_query('factor_zero_denominator', expr, {'close': [1, 2]}, {'d': 0})
+    assert response.status_code == 200, response.text
+    points = response.json()['data']['data']['points']
+    assert all(p['value'] is None and p.get('validity_reason') == 'zero_denominator' for p in points), response.text
+
+
+def test_factor_nullable_input_is_controlled_not_http_500(stores):
+    response = factor_query('factor_nullable_input', {'ref': 'close'}, {'close': [None, 2]})
+    assert response.status_code != 500, response.text
+
+
+def test_factor_missing_interior_bar_never_tail_aligns(stores):
+    expr = {'op': 'add', 'args': [{'ref': 'a'}, {'ref': 'b'}]}
+    response = factor_query('factor_missing_bar', expr, {'a': [10, 20, 30, 40], 'b': [1, 3, 4]})
+    data = response.json()['data']
+    # The current port cannot carry each feature's timestamp axis: it must refuse
+    # ambiguous inputs until the timestamped contract can produce the target join.
+    assert data['status'] == 'unavailable' or [p['value'] for p in data['data']['points']] == [11, None, 33, 44], response.text
+
+
+def test_factor_missing_pit_availability_metadata_is_not_accepted(stores):
+    response = factor_query('factor_missing_pit', {'ref': 'close'}, {'close': [1, 2]})
+    assert response.json()['data']['status'] == 'unavailable', response.text

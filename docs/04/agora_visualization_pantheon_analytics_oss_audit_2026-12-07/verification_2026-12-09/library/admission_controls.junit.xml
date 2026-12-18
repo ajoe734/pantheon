@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="2" time="2.385" timestamp="2026-12-09T20:59:37.182598+08:00" hostname="7395fa9860f5"><testcase classname="audit5_evidence.library.test_audit_probes" name="test_observation_canonical_vega_to_library_boundary" time="0.066"><failure message="assert not True">def test_observation_canonical_vega_to_library_boundary():
+        """L-VEGA-21: use the maintained valid 2.1 fixture, never a synthetic 2.2 payload."""
+        from services.control_plane.bff.tests.test_agora_widget_contracts_v2_1 import _widget, V2
+        from services.control_plane.bff.agora import widget_registry as wr
+        canonical = _widget(V2)
+        canonical['renderer_adapter'] = 'vega_lite'
+        canonical['dependency_pins']['vega'] = {'vega_lite': '5.21.0', 'vega': '5.30.0', 'vega_interpreter': '1.1.1'}
+        positive = wr.validate_widget_spec_any(canonical)
+        assert positive['valid'], positive
+        unpinned = copy.deepcopy(canonical)
+        unpinned['dependency_pins']['vega']['vega'] = 'latest'
+        negative = wr.validate_widget_spec_any(unpinned)
+&gt;       assert not negative['valid']
+E       assert not True
+
+../audit5_evidence/library/test_audit_probes.py:121: AssertionError</failure></testcase><testcase classname="audit5_evidence.library.test_audit_probes" name="test_governed_entitlement_http_positive_negative_and_recheck" time="1.787" /></testsuite></testsuites>

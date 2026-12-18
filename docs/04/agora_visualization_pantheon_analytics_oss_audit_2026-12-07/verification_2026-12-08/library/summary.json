@@ -1,0 +1,261 @@
+{
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "product_source_changed": false,
+  "source_status_before": "",
+  "source_status_after": "",
+  "environment": {
+    "postgres_version": "PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit",
+    "psycopg_version": "3.3.9",
+    "pytest_version": "9.2.0",
+    "postgres_fsync": "on",
+    "listen_address": "127.0.0.1",
+    "unix_socket_directories": "",
+    "postgres_stopped": true
+  },
+  "suites": [
+    {
+      "name": "repository_trading_room_suite",
+      "tests": 148,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "passed": 148,
+      "seconds": 58.81,
+      "failures_detail": [],
+      "junit": "repository_trading_room_suite.xml",
+      "log": "repository_trading_room_suite.log"
+    },
+    {
+      "name": "http_replay_acceptance",
+      "tests": 6,
+      "failures": 4,
+      "errors": 0,
+      "skipped": 0,
+      "passed": 2,
+      "seconds": 3.096,
+      "failures_detail": [
+        {
+          "test": "test_workspace_replay_after_later_write_preserves_original_result[memory]",
+          "assertion": "AssertionError: replay returned later Workspace state under the original ETag\nassert {'id': 'trw_9...n': 'V4', ...} == {'id': 'trw_9...n': 'V4', ...}\n  \n  Omitting 10 identical items, use -vv to show\n  Differing items:\n  {'dashboardVersion': 3} != {'dashboardVersion': 2}\n  Use -v to get more diff"
+        },
+        {
+          "test": "test_workspace_replay_after_later_write_preserves_original_result[postgres]",
+          "assertion": "AssertionError: replay returned later Workspace state under the original ETag\nassert {'id': 'trw_b...d': 'u1', ...} == {'id': 'trw_b...d': 'u1', ...}\n  \n  Omitting 10 identical items, use -vv to show\n  Differing items:\n  {'dashboardVersion': 3} != {'dashboardVersion': 2}\n  Use -v to get more diff"
+        },
+        {
+          "test": "test_large_library_create_replay_preserves_original_result_after_edit[memory]",
+          "assertion": "AssertionError: large-response replay reread the current asset instead of immutable original result\nassert {'asset': {'a...'draft', ...}} == {'asset': {'a...'draft', ...}}\n  \n  Differing items:\n  {'asset': {'assetId': 'liba_978ae9b09cb5', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}} != {'asset': {'assetId': 'liba_978ae9b09cb5', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}}\n  Use -v to get more diff"
+        },
+        {
+          "test": "test_large_library_create_replay_preserves_original_result_after_edit[postgres]",
+          "assertion": "AssertionError: large-response replay reread the current asset instead of immutable original result\nassert {'asset': {'a...'draft', ...}} == {'asset': {'a...'draft', ...}}\n  \n  Differing items:\n  {'asset': {'assetId': 'liba_b3dda9a62067', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}} != {'asset': {'assetId': 'liba_b3dda9a62067', 'assetKind': 'widget', 'visibility': 'private', 'status': 'draft', ...}}\n  Use -v to get more diff"
+        }
+      ],
+      "junit": "http_replay_acceptance.xml",
+      "log": "http_replay_acceptance.log"
+    },
+    {
+      "name": "realpg_isolation_acceptance",
+      "tests": 4,
+      "failures": 2,
+      "errors": 0,
+      "skipped": 0,
+      "passed": 2,
+      "seconds": 2.698,
+      "failures_detail": [
+        {
+          "test": "test_realpg_same_instance_concurrent_read_does_not_lose_successful_http_write",
+          "assertion": "AssertionError: HTTP 201 succeeded but actual PostgreSQL has no asset\nassert (404 == 200)\n +  where 404 = <Response [404 Not Found]>.status_code"
+        },
+        {
+          "test": "test_realpg_http_reader_does_not_observe_a_rolled_back_change",
+          "assertion": "AssertionError: HTTP exposed state that PostgreSQL never committed\nassert 'uncommitted' == 'original'\n  \n  - original\n  + uncommitted"
+        }
+      ],
+      "junit": "realpg_isolation_acceptance.xml",
+      "log": "realpg_isolation_acceptance.log"
+    }
+  ],
+  "counts": {
+    "tests": 158,
+    "passed": 152,
+    "failures": 6,
+    "errors": 0,
+    "skipped": 0
+  },
+  "previously_skipped_tests_now_passed": [
+    {
+      "test": "test_lifecycle_previews_load_workspace_outside_library_commit_on_fresh_postgres_instances",
+      "earlier_reason": "TEST_DATABASE_URL is not set",
+      "final_result": "PASS; actual TEST_DATABASE_URL supplied"
+    },
+    {
+      "test": "test_postgres_store_survives_new_instance_and_preserves_proof",
+      "earlier_reason": "TEST_DATABASE_URL is not set",
+      "final_result": "PASS; actual TEST_DATABASE_URL supplied"
+    },
+    {
+      "test": "test_mounted_readback_survives_postgres_restart[approve]",
+      "earlier_reason": "TEST_DATABASE_URL is not set",
+      "final_result": "PASS; actual TEST_DATABASE_URL supplied"
+    },
+    {
+      "test": "test_mounted_readback_survives_postgres_restart[modify]",
+      "earlier_reason": "TEST_DATABASE_URL is not set",
+      "final_result": "PASS; actual TEST_DATABASE_URL supplied"
+    }
+  ],
+  "http_observations": {
+    "workspace_immediate_control.memory": {
+      "first_version": 2,
+      "replay_version": 2,
+      "replay_header": "true",
+      "data_equal": true,
+      "etag_equal": true
+    },
+    "workspace_immediate_control.postgres": {
+      "first_version": 2,
+      "replay_version": 2,
+      "replay_header": "true",
+      "data_equal": true,
+      "etag_equal": true
+    },
+    "workspace_after_later_write.memory": {
+      "first_version": 2,
+      "later_version": 3,
+      "replay_version": 3,
+      "replay_header": "true",
+      "first_etag": "\"tr-workspace:trw_9c640f7c9a53:v2:b62c3289\"",
+      "later_etag": "\"tr-workspace:trw_9c640f7c9a53:v3:3c49d06d\"",
+      "replay_etag": "\"tr-workspace:trw_9c640f7c9a53:v2:b62c3289\"",
+      "data_equal": false
+    },
+    "workspace_after_later_write.postgres": {
+      "first_version": 2,
+      "later_version": 3,
+      "replay_version": 3,
+      "replay_header": "true",
+      "first_etag": "\"tr-workspace:trw_b6f0aa1dc666:v2:581d266b\"",
+      "later_etag": "\"tr-workspace:trw_b6f0aa1dc666:v3:dc07f8aa\"",
+      "replay_etag": "\"tr-workspace:trw_b6f0aa1dc666:v2:581d266b\"",
+      "data_equal": false
+    },
+    "library_large_response_after_edit.memory": {
+      "response_bytes": 4326,
+      "receipt_truncated": true,
+      "first_title": "original",
+      "later_title": "later edit",
+      "replay_title": "later edit",
+      "replay_header": "true",
+      "first_etag": "\"lib-asset:liba_978ae9b09cb5:v1:51553b9b\"",
+      "later_etag": "\"lib-asset:liba_978ae9b09cb5:v2:0ff1faf4\"",
+      "replay_etag": "\"lib-asset:liba_978ae9b09cb5:v1:51553b9b\"",
+      "replay_body_etag": "\"lib-asset:liba_978ae9b09cb5:v2:0ff1faf4\"",
+      "data_equal": false
+    },
+    "library_large_response_after_edit.postgres": {
+      "response_bytes": 4326,
+      "receipt_truncated": true,
+      "first_title": "original",
+      "later_title": "later edit",
+      "replay_title": "later edit",
+      "replay_header": "true",
+      "first_etag": "\"lib-asset:liba_b3dda9a62067:v1:2d9ffa5a\"",
+      "later_etag": "\"lib-asset:liba_b3dda9a62067:v2:c0b48b1f\"",
+      "replay_etag": "\"lib-asset:liba_b3dda9a62067:v1:2d9ffa5a\"",
+      "replay_body_etag": "\"lib-asset:liba_b3dda9a62067:v2:c0b48b1f\"",
+      "data_equal": false
+    }
+  },
+  "postgres_isolation_observations": {
+    "sequential_http_control": {
+      "mutation_status": 201,
+      "fresh_instance_status": 200,
+      "durable_asset": true
+    },
+    "same_instance_lost_successful_write": {
+      "mutation_status": 201,
+      "fresh_read_status": 404,
+      "durable_asset": false,
+      "source_schema": "verify3_http_41a21f1d2618",
+      "driver": "psycopg",
+      "real_postgresql": true
+    },
+    "same_instance_dirty_read_before_rollback": {
+      "direct_database_title_during": "original",
+      "http_title_during": "uncommitted",
+      "http_title_after": "original",
+      "durable_rollback_preserved": true,
+      "real_postgresql": true
+    },
+    "two_instances_cas_control": {
+      "status_codes": [
+        200,
+        412
+      ],
+      "real_postgresql": true
+    }
+  },
+  "findings": [
+    {
+      "id": "L1",
+      "severity": "P0",
+      "title": "Same-instance dispatch bypass loses acknowledged writes and exposes rolled-back data",
+      "scenarios": 2,
+      "test_failures": 2,
+      "source_locations": [
+        "services/control-plane/bff/agora/trading_room/store.py:1017-1060",
+        "services/control-plane/bff/agora/trading_room/library_store.py:126",
+        "services/control-plane/bff/agora/trading_room/library_store.py:171-181",
+        "services/control-plane/bff/agora/trading_room/library_store.py:529-530",
+        "services/control-plane/bff/agora/trading_room/router.py:88-116",
+        "services/control-plane/bff/agora/trading_room/routes/library.py:20-23,74-94"
+      ],
+      "minimum_fix_direction": "Remove instance-wide transaction-dispatch and hydrated mutable state from concurrent request execution. Use request/transaction-scoped repository/UoW state; interim serialization must cover dispatch/load/callback/write/commit for both reads and writes, not only _atomic. A thread-local flag alone does not isolate shared dictionaries."
+    },
+    {
+      "id": "L2",
+      "severity": "P1",
+      "title": "Workspace replay mixes original ETag with later Workspace body",
+      "scenarios": 1,
+      "test_failures": 2,
+      "source_locations": [
+        "services/control-plane/bff/agora/trading_room/service.py:625-645",
+        "services/control-plane/bff/agora/trading_room/library_service.py:1885-1890"
+      ],
+      "minimum_fix_direction": "Persist immutable response snapshot or revision-addressed response representation and return that receipt-bound state on replay; ensure data, ETag and revision agree."
+    },
+    {
+      "id": "L3",
+      "severity": "P1",
+      "title": "Truncated Library receipt rereads mutable current asset",
+      "scenarios": 1,
+      "test_failures": 2,
+      "source_locations": [
+        "services/control-plane/bff/agora/trading_room/library_store.py:258-266",
+        "services/control-plane/bff/agora/trading_room/library_service.py:1491-1513",
+        "services/control-plane/bff/agora/trading_room/routes/library.py:44-52"
+      ],
+      "minimum_fix_direction": "Store immutable response content or an immutable version reference when above 4 KiB; never reconstruct original mutation response by current asset ID alone."
+    }
+  ],
+  "validation_scope": {
+    "actual_postgres": true,
+    "actual_psycopg": true,
+    "mounted_fastapi_http_routes": true,
+    "authentication": "repository fixture identity/role checks and stable fixture clock",
+    "concurrency_scheduling": "threading Events hold production library_read/library_commit callbacks at explicit overlap points; production store/driver methods are not monkeypatched",
+    "not_exercised": [
+      "hosted deployment/auth/session integration",
+      "production-sized load or 64 GiB dataset",
+      "unpushed Library repository/migration worker changes"
+    ],
+    "excluded_setup_attempts": "Earlier no-DSN, failed separate-exec PostgreSQL reachability and invalid replay fixture runs are setup experiments only; final suite counts derive exclusively from the three named JUnit artifacts."
+  },
+  "reproduce_command": "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python /workspace/scratch/cf851ce4a273/verify3_evidence/library/run_realpg_verification.py",
+  "probe_sha256": {
+    "run_realpg_verification.py": "f11a26c0fe81f69fc9bba16fabe095ac3d794729ca787717c3e42c8a268d14b5",
+    "test_http_replay.py": "95f752955b30466f9f5f99917894bac44737240e65b7ad6a7515f385679356f0",
+    "test_realpg_isolation.py": "eb9803c6fa5221feda71ea3a5a29c4ec144b5405524e8a1f5fca46ee5a943000"
+  }
+}

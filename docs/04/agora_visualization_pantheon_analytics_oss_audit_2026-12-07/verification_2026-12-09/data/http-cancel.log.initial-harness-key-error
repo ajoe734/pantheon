@@ -1,0 +1,171 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_ test_C01_adapter_async_cancellation_prevents_late_execution_and_cache_control _
+
+    def test_C01_adapter_async_cancellation_prevents_late_execution_and_cache_control():
+        async def run():
+            case, data, svc, adapter = make_service()
+            try:
+                task = asyncio.create_task(adapter.query_async(fxt._req(case), utc_now=fxt.CUT_Z))
+                await until(data.entered.is_set)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                data.release.set()
+                await until(lambda: adapter.executor.stats()["provider_in_flight"] == 0)
+                await asyncio.sleep(0.1)
+                OBS["C01"] = {"cache": adapter.cache_stats(), "executor": adapter.executor.stats()}
+                assert adapter.cache_stats()["entries"] == 0
+                assert adapter.executor.stats()["completed_count"] == 0
+            finally:
+                data.release.set()
+                adapter.close()
+>       asyncio.run(run())
+
+../audit5_evidence/data/test_http_cancel_probe.py:78: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+../audit5_evidence/data/test_http_cancel_probe.py:70: in run
+    await until(lambda: adapter.executor.stats()["provider_in_flight"] == 0)
+../audit5_evidence/data/test_http_cancel_probe.py:46: in until
+    if predicate():
+       ^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+>   await until(lambda: adapter.executor.stats()["provider_in_flight"] == 0)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   KeyError: 'provider_in_flight'
+
+../audit5_evidence/data/test_http_cancel_probe.py:70: KeyError
+_ test_C02_actual_data_v2_asgi_cancellation_prevents_late_execution_and_cache __
+
+    def test_C02_actual_data_v2_asgi_cancellation_prevents_late_execution_and_cache():
+        async def run():
+            case, data, svc, adapter = make_service()
+            app = FastAPI()
+            app.include_router(router_mod.create_trading_data_router(
+                extract_identity=lambda a: {"user_id": "u", "tenant_id": "t", "roles": ["operator"]},
+                require_read_role=lambda i: None,
+                bff_error=lambda status, code, message, reason, **kw: HTTPException(status, detail=reason),
+                utc_now=lambda: fxt.CUT_Z, service=svc,
+            ))
+            legacy = fxt._req(case)
+            payload = {
+                "request_version": "2.0", "widget_type": "factor_series", "data_source_id": "agora.factor.series",
+                "registry_version": "widget_registry.v3", "registry_checksum": wr.registry_file_checksum("widget_registry.v3"),
+                "query": legacy.params, "cutoff": legacy.cutoff,
+            }
+            body = json.dumps(payload).encode()
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                "scheme": "http", "path": "/bff/agora/trading-data/query", "raw_path": b"/bff/agora/trading-data/query",
+                "query_string": b"", "root_path": "", "server": ("audit", 80), "client": ("local", 1234),
+                "headers": [(b"authorization", b"Bearer audit-local-not-a-credential"), (b"content-type", b"application/json")],
+            }
+            messages = []
+            sent_body = False
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+            async def send(message):
+                messages.append(message)
+            try:
+                task = asyncio.create_task(app(scope, receive, send))
+                await until(data.entered.is_set)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                data.release.set()
+                await until(lambda: adapter.cache_stats()["entries"] > 0 or adapter.executor.stats()["cancelled_count"] > 0)
+                OBS["C02"] = {
+                    "asgi_request_cancelled": task.cancelled(), "response_messages": messages,
+                    "cache": adapter.cache_stats(), "executor": adapter.executor.stats(),
+                }
+                assert adapter.cache_stats()["entries"] == 0, (
+                    "cancelled real HTTP ASGI request still computed and populated the Factor result cache"
+                )
+                assert adapter.executor.stats()["completed_count"] == 0
+            finally:
+                data.release.set()
+                adapter.close()
+>       asyncio.run(run())
+
+../audit5_evidence/data/test_http_cancel_probe.py:133: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    async def run():
+        case, data, svc, adapter = make_service()
+        app = FastAPI()
+        app.include_router(router_mod.create_trading_data_router(
+            extract_identity=lambda a: {"user_id": "u", "tenant_id": "t", "roles": ["operator"]},
+            require_read_role=lambda i: None,
+            bff_error=lambda status, code, message, reason, **kw: HTTPException(status, detail=reason),
+            utc_now=lambda: fxt.CUT_Z, service=svc,
+        ))
+        legacy = fxt._req(case)
+        payload = {
+            "request_version": "2.0", "widget_type": "factor_series", "data_source_id": "agora.factor.series",
+            "registry_version": "widget_registry.v3", "registry_checksum": wr.registry_file_checksum("widget_registry.v3"),
+            "query": legacy.params, "cutoff": legacy.cutoff,
+        }
+        body = json.dumps(payload).encode()
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": "/bff/agora/trading-data/query", "raw_path": b"/bff/agora/trading-data/query",
+            "query_string": b"", "root_path": "", "server": ("audit", 80), "client": ("local", 1234),
+            "headers": [(b"authorization", b"Bearer audit-local-not-a-credential"), (b"content-type", b"application/json")],
+        }
+        messages = []
+        sent_body = False
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+        async def send(message):
+            messages.append(message)
+        try:
+            task = asyncio.create_task(app(scope, receive, send))
+            await until(data.entered.is_set)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            data.release.set()
+            await until(lambda: adapter.cache_stats()["entries"] > 0 or adapter.executor.stats()["cancelled_count"] > 0)
+            OBS["C02"] = {
+                "asgi_request_cancelled": task.cancelled(), "response_messages": messages,
+                "cache": adapter.cache_stats(), "executor": adapter.executor.stats(),
+            }
+>           assert adapter.cache_stats()["entries"] == 0, (
+                "cancelled real HTTP ASGI request still computed and populated the Factor result cache"
+            )
+E           AssertionError: cancelled real HTTP ASGI request still computed and populated the Factor result cache
+E           assert 1 == 0
+
+../audit5_evidence/data/test_http_cancel_probe.py:126: AssertionError
+=========================== short test summary info ============================
+FAILED ../audit5_evidence/data/test_http_cancel_probe.py::test_C01_adapter_async_cancellation_prevents_late_execution_and_cache_control
+FAILED ../audit5_evidence/data/test_http_cancel_probe.py::test_C02_actual_data_v2_asgi_cancellation_prevents_late_execution_and_cache
+2 failed in 0.93s

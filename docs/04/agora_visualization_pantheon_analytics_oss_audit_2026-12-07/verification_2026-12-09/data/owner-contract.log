@@ -1,0 +1,77 @@
+.FF...F..                                                                [100%]
+=================================== FAILURES ===================================
+_____ test_O02_default_reader_accepts_actual_source_owner_dataset_contract _____
+
+source_owner = (<starlette.testclient.TestClient object at 0x7f33764fbad0>, LatestMarketSnapshot(symbol='2330', points=(MarketSnapsho...st_latest_market_snapshot.v1', calendar_evidence=None, market='TW', close_reconciliation=(), dataset='tw_price_daily'))
+
+    def test_O02_default_reader_accepts_actual_source_owner_dataset_contract(source_owner):
+        """Unmet activation assertion: present production producer cannot feed its new consumer."""
+        client, _ = source_owner
+        reader = factory.make_default_factor_dataset_reader(owner_fetch(client))
+        result = reader(
+            tenant_id="audit-tenant", user_id="audit-user", dataset_ref="tw_price_daily",
+            instrument="2330", frequency="1d", limit=3,
+            start="2026-11-01T00:00:00Z", end="2026-11-04T05:30:00Z",
+            cutoff="2026-11-04T06:00:00Z", warmup_bars=0,
+        )
+        OBSERVATIONS["O02"] = {"default_reader_result": result, "expected": "governed dated Factor dataset"}
+>       assert isinstance(result, dict) and result.get("timestamps"), (
+            "actual source owner returned a valid market snapshot but default Factor reader returned None"
+        )
+E       AssertionError: actual source owner returned a valid market snapshot but default Factor reader returned None
+E       assert (False)
+E        +  where False = isinstance(None, dict)
+
+../audit5_evidence/data/test_owner_contract_probe.py:93: AssertionError
+____________ test_O03_required_source_query_identity_reaches_owner _____________
+
+    def test_O03_required_source_query_identity_reaches_owner():
+        """Unmet query-boundary assertion; isolated from missing owner response wrapper."""
+        seen = []
+        reader = factory.make_default_factor_dataset_reader(lambda path: seen.append(path) or {})
+        expected = {
+            "dataset_ref": "tw_price_daily", "start": "2026-11-01T00:00:00Z",
+            "end": "2026-11-04T05:30:00Z", "cutoff": "2026-11-04T06:00:00Z",
+            "warmup_bars": 3,
+        }
+        reader(tenant_id="t", user_id="u", instrument="2330", frequency="1d", limit=5504, **expected)
+        query = parse_qs(urlsplit(seen[0]).query)
+        OBSERVATIONS["O03"] = {"requested": expected, "requested_limit": 5504, "actual_owner_path": seen[0], "query": query}
+>       assert all(query.get(k) == [str(v)] for k, v in expected.items()), (
+            "default reader drops dataset_ref/start/end/cutoff/warmup and clamps min_closes to 504"
+        )
+E       AssertionError: default reader drops dataset_ref/start/end/cutoff/warmup and clamps min_closes to 504
+E       assert False
+E        +  where False = all(<generator object test_O03_required_source_query_identity_reaches_owner.<locals>.<genexpr> at 0x7f3378a662f0>)
+
+../audit5_evidence/data/test_owner_contract_probe.py:110: AssertionError
+_____ test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant ______
+
+    def test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant():
+        """No auth context or grant owner exists; default callback nevertheless says entitled."""
+        check, scope = factory.make_default_factor_entitlement()
+        assert owner_reads.authorization.get() is None
+        assert "tw_price_daily" in {d.dataset for d in fr.list_feature_definitions()}
+        principals = [("unprovisioned-tenant-a", "unprovisioned-user-a"), ("unprovisioned-tenant-b", "unprovisioned-user-b")]
+        results = [check(tenant_id=t, user_id=u, dataset_ref="tw_price_daily") for t, u in principals]
+        scopes = [scope(tenant_id=t, user_id=u, dataset_ref="tw_price_daily") for t, u in principals]
+        OBSERVATIONS["O07"] = {"authorization_context": None, "principals": principals, "check_results": results, "scopes": scopes}
+>       assert all(result is False for result in results), (
+            "default entitlement callback permits arbitrary nonempty tenant/user based only on global catalogue membership"
+        )
+E       AssertionError: default entitlement callback permits arbitrary nonempty tenant/user based only on global catalogue membership
+E       assert False
+E        +  where False = all(<generator object test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant.<locals>.<genexpr> at 0x7f337668f6b0>)
+
+../audit5_evidence/data/test_owner_contract_probe.py:146: AssertionError
+=============================== warnings summary ===============================
+../audit5_data_venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /workspace/scratch/cf851ce4a273/audit5_data_venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ../audit5_evidence/data/test_owner_contract_probe.py::test_O02_default_reader_accepts_actual_source_owner_dataset_contract
+FAILED ../audit5_evidence/data/test_owner_contract_probe.py::test_O03_required_source_query_identity_reaches_owner
+FAILED ../audit5_evidence/data/test_owner_contract_probe.py::test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant
+3 failed, 6 passed, 1 warning in 0.84s

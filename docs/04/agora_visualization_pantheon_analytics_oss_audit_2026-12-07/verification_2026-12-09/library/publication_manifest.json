@@ -1,0 +1,232 @@
+{
+  "allowed_filenames": [
+    "summary.md",
+    "summary.json",
+    "source_pins.json",
+    "python_dependencies.txt",
+    "run_pg_verification.py",
+    "test_audit_probes.py",
+    "dependency_ingress.json",
+    "canonical_vega_boundary.json",
+    "governed_entitlement_http.json",
+    "search_260k_plan.json",
+    "replay_metadata_library_asset.json",
+    "replay_metadata_workspace_proposal.json",
+    "replay_quota_user_bytes.json",
+    "replay_quota_tenant_bytes.json",
+    "replay_quota_daily_payload_writes.json",
+    "trading_room.run.json",
+    "trading_room.log",
+    "trading_room.junit.xml",
+    "runtime_status.run.json",
+    "runtime_status.log",
+    "runtime_status.junit.xml",
+    "audit_probes.run.json",
+    "audit_probes.log",
+    "audit_probes.junit.xml",
+    "admission_controls.run.json",
+    "admission_controls.log",
+    "admission_controls.junit.xml",
+    "canonical_vega_recheck.run.json",
+    "canonical_vega_recheck.log",
+    "canonical_vega_recheck.junit.xml",
+    "replay_metadata.run.json",
+    "replay_metadata.log",
+    "replay_metadata.junit.xml",
+    "replay_quota.run.json",
+    "replay_quota.log",
+    "replay_quota.junit.xml",
+    "publication_manifest.json"
+  ],
+  "excluded": [
+    "pgdata",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    "postgres.log",
+    "install.log",
+    "install-bff.log"
+  ],
+  "files": [
+    {
+      "path": "summary.md",
+      "bytes": 18040,
+      "sha256": "25d8dc3e72e269c78d8511649c992a632c92e232578519ada8e7384ae52ca00b"
+    },
+    {
+      "path": "summary.json",
+      "bytes": 11513,
+      "sha256": "7dd306e0cb67d92553082f32cbc600aeedf424b4c7b96c1e0493007ad116558d"
+    },
+    {
+      "path": "source_pins.json",
+      "bytes": 5378,
+      "sha256": "b05cd6f1c7a0edeb6e4010602a0f0df5769c460375d89a9f3cb789eff1caf1c4"
+    },
+    {
+      "path": "python_dependencies.txt",
+      "bytes": 1020,
+      "sha256": "5ef1b3d74f9c4fac0417b8e8ac2d4587bce7e7892b5a1ebe1e048c617d0136ff"
+    },
+    {
+      "path": "run_pg_verification.py",
+      "bytes": 2731,
+      "sha256": "f895181362ab85c74b6e40447091b05a215c0ef18c8874e2511b5242159fa155"
+    },
+    {
+      "path": "test_audit_probes.py",
+      "bytes": 17625,
+      "sha256": "bfc0da2755ab59e70445ba846379bbb6231027cbbc4883146bf35db0b4367e5c"
+    },
+    {
+      "path": "dependency_ingress.json",
+      "bytes": 3229,
+      "sha256": "ab4ec05f7e2681ec9d1d23907168c581fc2e7fab241e1d60e10dbc234da3164f"
+    },
+    {
+      "path": "canonical_vega_boundary.json",
+      "bytes": 4745,
+      "sha256": "16661250e884656f71ebda13ceeddb17ed9111d97a2b930d7c0ea1133a18a486"
+    },
+    {
+      "path": "governed_entitlement_http.json",
+      "bytes": 585,
+      "sha256": "5d358ef882f6a9992645e508204d8a628b8ffb10e19d863ef017d3b68a73c193"
+    },
+    {
+      "path": "search_260k_plan.json",
+      "bytes": 26815,
+      "sha256": "d08c1d67189011a4e1e4832fba01fc3bd13ea186809f267523ab52fb032b07e1"
+    },
+    {
+      "path": "replay_metadata_library_asset.json",
+      "bytes": 2441,
+      "sha256": "5716119aa256e6f7c44dcae4a9cafb0b2a91aaf97abc4461b838a7d5f025792f"
+    },
+    {
+      "path": "replay_metadata_workspace_proposal.json",
+      "bytes": 159241,
+      "sha256": "dde3c465c21192f90090650dda2abb5078a65dc603a22fe8998d5c49a00425ac"
+    },
+    {
+      "path": "replay_quota_user_bytes.json",
+      "bytes": 153852,
+      "sha256": "cd68d22bb7181c71495581ff2408c84f24fe3a1da664b8e3156b0fecabc9c0dd"
+    },
+    {
+      "path": "replay_quota_tenant_bytes.json",
+      "bytes": 153856,
+      "sha256": "b5167a99db34466cf3809a29da5a94cfb5223bcf140d2743bf946da64a6a2401"
+    },
+    {
+      "path": "replay_quota_daily_payload_writes.json",
+      "bytes": 153867,
+      "sha256": "3a51fd2e15f00c0df399b50adca177993c88a29ee1ce16cafea48be71687b0ce"
+    },
+    {
+      "path": "trading_room.run.json",
+      "bytes": 1059,
+      "sha256": "c743e9675ec62c94a0be6f43ffa74f6a05fa441b758615a5c7c0da88c6c51881"
+    },
+    {
+      "path": "trading_room.log",
+      "bytes": 2900,
+      "sha256": "fd48323864e26a23a2cf2e789cac674dbb3ff80655a43ff992b062a7158cac40"
+    },
+    {
+      "path": "trading_room.junit.xml",
+      "bytes": 34655,
+      "sha256": "3e44f48a3b51a3ce87fcbb4daa310c10ae8c347976196acb44ca59d0c47bd62f"
+    },
+    {
+      "path": "runtime_status.run.json",
+      "bytes": 1079,
+      "sha256": "f0751323b9e8445cadda66f3f7a12e7a48135a124c4b365faf73184272b45276"
+    },
+    {
+      "path": "runtime_status.log",
+      "bytes": 1281,
+      "sha256": "9502cf2aff5848ca20ac80383d54dfef0242cf2efa21b956c5f2a96aeccaafd8"
+    },
+    {
+      "path": "runtime_status.junit.xml",
+      "bytes": 2317,
+      "sha256": "fa8f4caa4a139ffb5010e933e02188ed3b7391e4198a652a107f4e3cdf7a41c6"
+    },
+    {
+      "path": "audit_probes.run.json",
+      "bytes": 1089,
+      "sha256": "5c6f055790a90d3e706e29eb014d44649e88538b6ecb2e91d9427d87d3715feb"
+    },
+    {
+      "path": "audit_probes.log",
+      "bytes": 1374,
+      "sha256": "e4035cd0dbf1b404c884e994c50f955f6d39dad8996fc4d82375975e2d007395"
+    },
+    {
+      "path": "audit_probes.junit.xml",
+      "bytes": 504,
+      "sha256": "19ca7ff255d675c14fb6106d9e9b28b26492e45c515c1b9071fd38565e29f0c1"
+    },
+    {
+      "path": "admission_controls.run.json",
+      "bytes": 1157,
+      "sha256": "791816d947aa75a6fdc06b5643b43d61e706c1aeee142b1b813f35fd6935a1ff"
+    },
+    {
+      "path": "admission_controls.log",
+      "bytes": 2699,
+      "sha256": "6d4239fcfe39c421f356d4ef44a432de3158b171ce14580dbb47667d1245ee93"
+    },
+    {
+      "path": "admission_controls.junit.xml",
+      "bytes": 1512,
+      "sha256": "a9094874d0c1bdac0cb9764e68697a0a5dd7f9b1f12440fb37fce9b29ab4daaa"
+    },
+    {
+      "path": "canonical_vega_recheck.run.json",
+      "bytes": 1142,
+      "sha256": "b5cd2452e853ba2345a27271fa279f2406edfdbb8862dc20cd463f3629e9153a"
+    },
+    {
+      "path": "canonical_vega_recheck.log",
+      "bytes": 4657,
+      "sha256": "2de805d99d40c493793c4f6074110884f9e7020f27bc520a1dac52d9d81429d9"
+    },
+    {
+      "path": "canonical_vega_recheck.junit.xml",
+      "bytes": 3436,
+      "sha256": "5ba55c5e9a232b3a0f503521b8c21d5ec5ca74dd5fd8d16ba3c98f1fbe4e54c3"
+    },
+    {
+      "path": "replay_metadata.run.json",
+      "bytes": 1128,
+      "sha256": "94b9cdeaa7664a6704a717d4dfd833e2c6d821f47ef847e19818aa6677e1b012"
+    },
+    {
+      "path": "replay_metadata.log",
+      "bytes": 6518,
+      "sha256": "30530f8fe4f53e21bffdd706b291c39b3ae194e0b54075fc12651bd555883d16"
+    },
+    {
+      "path": "replay_metadata.junit.xml",
+      "bytes": 5344,
+      "sha256": "fa832b4846019117141ccba39ce2825e59c1da1de33c27d85617219e83d50685"
+    },
+    {
+      "path": "replay_quota.run.json",
+      "bytes": 1128,
+      "sha256": "4f12224f0c9977b5756be1bf63d283dc8324de6f5b44f33a1d4e2a4dd016afdc"
+    },
+    {
+      "path": "replay_quota.log",
+      "bytes": 13353,
+      "sha256": "413cd9049c27063e4f88e43c88aa51a1498fa1f8dd5e945337c643d90ab6e910"
+    },
+    {
+      "path": "replay_quota.junit.xml",
+      "bytes": 13572,
+      "sha256": "b062c42272d47f5a999a11c1fc59f4bfcf4a48f5681bbcf9c72e1ba69fb1672e"
+    }
+  ]
+}

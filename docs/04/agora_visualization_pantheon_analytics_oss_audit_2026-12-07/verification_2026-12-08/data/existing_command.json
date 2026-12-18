@@ -1,0 +1,28 @@
+{
+  "mode": "existing",
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "cwd": "/workspace/scratch/cf851ce4a273/verify3_data",
+  "command": [
+    "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+    "-m",
+    "pytest",
+    "-q",
+    "--tb=short",
+    "--disable-warnings",
+    "-p",
+    "no:cacheprovider",
+    "--timeout=30",
+    "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/data/existing.xml",
+    "services/control-plane/bff/agora/trading_data",
+    "services/control-plane/bff/agora/performance/test_agora_projections_performance_widgets.py",
+    "services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py",
+    "services/registry/test_factor_rule.py",
+    "services/registry/tests/test_factor_series_contract_fixture.py",
+    "services/source_ingestion/tests/test_feature_catalogue.py"
+  ],
+  "started_utc": "2026-12-08T03:47:28.449565+00:00",
+  "duration_seconds": 21.278,
+  "returncode": 0,
+  "log": "/workspace/scratch/cf851ce4a273/verify3_evidence/data/existing.log",
+  "constraints": "Local actual source tests; memory-backed read fixtures; no hosted claim."
+}

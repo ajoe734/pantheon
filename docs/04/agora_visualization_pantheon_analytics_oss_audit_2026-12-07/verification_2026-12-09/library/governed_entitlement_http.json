@@ -1,0 +1,16 @@
+{
+  "case_id": "L-ENTITLEMENT",
+  "source": "agora.candidate.members",
+  "provider": "make_governed_library_entitlement_provider",
+  "verified": {
+    "unclaimed_preview_cannot_activate": true,
+    "unclaimed_apply_status": 422,
+    "claimed_preview_can_activate": true,
+    "claim_removed_between_preview_and_apply_status": 422,
+    "claim_restored_apply_status": 200
+  },
+  "limits": [
+    "verified-identity boundary injected in test; no real hosted JWT issuer or claim provisioning tested",
+    "same provider function wired by app_factory; no allow-all entitlement wrapper"
+  ]
+}

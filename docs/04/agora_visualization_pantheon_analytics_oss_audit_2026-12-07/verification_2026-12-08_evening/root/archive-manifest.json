@@ -1,0 +1,92 @@
+{
+  "source": "audit4_evidence/root",
+  "excluded": [
+    "cross_repo_release_48039381445.zip (curated JSON summary published instead)"
+  ],
+  "files": [
+    {
+      "original_relative_path": "acceptance_validator.log",
+      "published_path": "acceptance_validator.log",
+      "sha256": "31cfc9401446c267efa213d660a5fc51bd4f91c9ebfde9328a0c8ff17e41011d",
+      "size": 99
+    },
+    {
+      "original_relative_path": "acceptance_validator.xml",
+      "published_path": "acceptance_validator.xml",
+      "sha256": "30d676594e0b513edde69eacd65c887f7135896f81f01067baa506d17ab92950",
+      "size": 4386
+    },
+    {
+      "original_relative_path": "ci_and_deployment_snapshot.json",
+      "published_path": "ci_and_deployment_snapshot.json",
+      "sha256": "0ad3e96b2edf01d00b89457a71ebc9a4586e9be09a17c4d48b3909167a89c0d1",
+      "size": 6332
+    },
+    {
+      "original_relative_path": "final_source_delta.json",
+      "published_path": "final_source_delta.json",
+      "sha256": "8f7798fe8145f2b263db77e7602c58eb420ed20284bdc3bf851291f9737c92e1",
+      "size": 909
+    },
+    {
+      "original_relative_path": "github_snapshot_initial.json",
+      "published_path": "github_snapshot_initial.json",
+      "sha256": "f19e85a8df04faf58512b3b8b35590ba5c9165d436673bc7c331f0b0c8e336da",
+      "size": 11703
+    },
+    {
+      "original_relative_path": "hosted_ci_final.json",
+      "published_path": "hosted_ci_final.json",
+      "sha256": "eb393425e61fe2f24c213f83182c22a04abe431bdd4f3017ff756b98790983d0",
+      "size": 24928
+    },
+    {
+      "original_relative_path": "hosted_readback_initial.json",
+      "published_path": "hosted_readback_initial.json",
+      "sha256": "c0469078d1edd0c231edd25f7bc0e26433303b62d8737390bd0161756a561875",
+      "size": 12956
+    },
+    {
+      "original_relative_path": "program_acceptance_probe.log",
+      "published_path": "program_acceptance_probe.log",
+      "sha256": "f46932bb04a41542c867465cb96d01bf8c48734fdc3d32893a8b7a058289e1f0",
+      "size": 385
+    },
+    {
+      "original_relative_path": "program_acceptance_probe_command.json",
+      "published_path": "program_acceptance_probe_command.json",
+      "sha256": "5be061d626fdc1d1ecee235de82885a7367583fdb447e9c5f6484979c58af4ad",
+      "size": 728
+    },
+    {
+      "original_relative_path": "proposal_and_boundary.log",
+      "published_path": "proposal_and_boundary.log",
+      "sha256": "fbfc190f2a375cb466d0c69d799a456dd75c5131671988cfa15ea1d2b5f455ef",
+      "size": 111
+    },
+    {
+      "original_relative_path": "proposal_and_boundary.xml",
+      "published_path": "proposal_and_boundary.xml",
+      "sha256": "c95aee1829cfc8bf7986871bcce51888f1ccf672878f06dd064305a8e2ed806a",
+      "size": 5366
+    },
+    {
+      "original_relative_path": "registry_pin_revalidation.json",
+      "published_path": "registry_pin_revalidation.json",
+      "sha256": "fe846d689a3a675221d3c023f30fea11a71ed6d642966dc20ade70ae0893a4bf",
+      "size": 947
+    },
+    {
+      "original_relative_path": "registry_publication_comparison.json",
+      "published_path": "registry_publication_comparison.json",
+      "sha256": "ad744307b79de941e83e1b1552df5996257b40fe788198e994a19ed78f5398cb",
+      "size": 17653
+    },
+    {
+      "original_relative_path": "release_controller_accepted_summary.json",
+      "published_path": "release_controller_accepted_summary.json",
+      "sha256": "be33b5b2d9d6140ab8474c4c99c79d77ee2fb3b4ab4065ca034d637adb5f9907",
+      "size": 7693
+    }
+  ]
+}

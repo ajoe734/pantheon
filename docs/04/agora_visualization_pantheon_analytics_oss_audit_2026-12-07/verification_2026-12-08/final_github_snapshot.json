@@ -1,0 +1,168 @@
+{
+  "captured_asof_utc": "2026-12-08T03:56:42Z",
+  "be": {
+    "sha": "935b2a28de55184cddd5d8cd78d1a1097b49172c",
+    "commit_time": "2026-12-08T03:50:19Z"
+  },
+  "be_agora_prs": [
+    {
+      "number": 8590,
+      "title": "AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208: tenant scope, wiring",
+      "state": "closed",
+      "merged_at": "2026-12-08T03:40:19Z",
+      "updated_at": "2026-12-08T03:40:20Z",
+      "head_sha": "2cda7610178f8b15d43783aa6b4c2cee60b8158c",
+      "url": "https://github.com/ajoe734/pantheon/pull/8590"
+    },
+    {
+      "number": 8592,
+      "title": "AGORA-VIZ-ARCH-V23-DOCS-R2-20261208: deliver corrected v2.3 docs pack",
+      "state": "closed",
+      "merged_at": "2026-12-08T02:25:37Z",
+      "updated_at": "2026-12-08T02:25:38Z",
+      "head_sha": "a21a02c24dc673f67c4b82df15169f4f2fcde53b",
+      "url": "https://github.com/ajoe734/pantheon/pull/8592"
+    },
+    {
+      "number": 8591,
+      "title": "AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208: strict Caddy CSP",
+      "state": "closed",
+      "merged_at": "2026-12-08T02:10:41Z",
+      "updated_at": "2026-12-08T02:10:41Z",
+      "head_sha": "0f2a18e7b704a166fb52d6eb29aae4de396909ea",
+      "url": "https://github.com/ajoe734/pantheon/pull/8591"
+    },
+    {
+      "number": 8587,
+      "title": "AGORA-VIZ-ARCH-V23-DOCS-20261208: correct storage, Factor and delivery contracts",
+      "state": "closed",
+      "merged_at": null,
+      "updated_at": "2026-12-08T01:48:33Z",
+      "head_sha": "25bc9fab52af60006b2a2054b579e65a864a087c",
+      "url": "https://github.com/ajoe734/pantheon/pull/8587"
+    },
+    {
+      "number": 8588,
+      "title": "OPS-REMEDIATION-PROBLEM-REGISTER-20261117: record Agora v2.3 P0 gate",
+      "state": "closed",
+      "merged_at": "2026-12-08T01:15:57Z",
+      "updated_at": "2026-12-08T01:16:22Z",
+      "head_sha": "a693460fa64baa824ec2153cdde27460e3d9b038",
+      "url": "https://github.com/ajoe734/pantheon/pull/8588"
+    },
+    {
+      "number": 8576,
+      "title": "AGORA-VIZ-WP6-BOUNDARY-VERIFICATION-20261207: Servant vs Persona/OpenClaw boundary verification",
+      "state": "closed",
+      "merged_at": "2026-12-07T22:35:20Z",
+      "updated_at": "2026-12-07T22:35:20Z",
+      "head_sha": "1e78a524c85a83bed357f55809ae98e241433398",
+      "url": "https://github.com/ajoe734/pantheon/pull/8576"
+    },
+    {
+      "number": 8571,
+      "title": "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207: Library backend + atomic CAS",
+      "state": "closed",
+      "merged_at": "2026-12-07T21:30:20Z",
+      "updated_at": "2026-12-07T21:30:20Z",
+      "head_sha": "b8613235d06da2b3b167f70219734140747c5c11",
+      "url": "https://github.com/ajoe734/pantheon/pull/8571"
+    },
+    {
+      "number": 8565,
+      "title": "AGORA-VIZ-WP3-PROPOSAL-FACTORY-20261207: generalize proposal factory",
+      "state": "closed",
+      "merged_at": "2026-12-07T19:20:20Z",
+      "updated_at": "2026-12-07T19:20:20Z",
+      "head_sha": "e9f859dc848771efaeb36cd9214a8db2d847ed42",
+      "url": "https://github.com/ajoe734/pantheon/pull/8565"
+    },
+    {
+      "number": 8563,
+      "title": "AGORA-VIZ-WP4-FACTOR-SERIES-OWNER-20261207: bounded read-only factor_series read",
+      "state": "closed",
+      "merged_at": "2026-12-07T18:10:21Z",
+      "updated_at": "2026-12-07T18:10:21Z",
+      "head_sha": "5501716d1322e3ec36dbc50ecaef321dcf17c9d6",
+      "url": "https://github.com/ajoe734/pantheon/pull/8563"
+    },
+    {
+      "number": 8561,
+      "title": "AGORA-VIZ-WP2-CANONICAL-CONTRACTS-BE-20261207: v2.1 contracts",
+      "state": "closed",
+      "merged_at": "2026-12-07T18:05:20Z",
+      "updated_at": "2026-12-07T18:05:21Z",
+      "head_sha": "2f45ed1101d8daf1130c6c37eba92586e9505956",
+      "url": "https://github.com/ajoe734/pantheon/pull/8561"
+    },
+    {
+      "number": 8559,
+      "title": "AGORA-VIZ-SD-DATA-FACTOR-20261207: freeze widget data map and Factor-series contract",
+      "state": "closed",
+      "merged_at": "2026-12-07T17:20:20Z",
+      "updated_at": "2026-12-07T17:20:20Z",
+      "head_sha": "7f6f9b9afd251e0b881e1bd977b95f314312bebe",
+      "url": "https://github.com/ajoe734/pantheon/pull/8559"
+    },
+    {
+      "number": 8560,
+      "title": "AGORA-VIZ-SD-LIBRARY-PERSISTENCE-20261207: freeze Library SD",
+      "state": "closed",
+      "merged_at": "2026-12-07T17:15:24Z",
+      "updated_at": "2026-12-07T17:15:24Z",
+      "head_sha": "f915d18d166687e81315781f20f87303dac700c5",
+      "url": "https://github.com/ajoe734/pantheon/pull/8560"
+    },
+    {
+      "number": 8558,
+      "title": "AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207: freeze SD schema/registry",
+      "state": "closed",
+      "merged_at": "2026-12-07T16:50:23Z",
+      "updated_at": "2026-12-07T16:50:23Z",
+      "head_sha": "ab6639128bcb8f426b93cab5ce8a03c29a9aecca",
+      "url": "https://github.com/ajoe734/pantheon/pull/8558"
+    }
+  ],
+  "fe": {
+    "sha": "3bf4cc664485e9dd58732f770bfc4c3a6b5bf01b",
+    "commit_time": "2026-12-08T02:45:24Z"
+  },
+  "fe_agora_prs": [
+    {
+      "number": 1203,
+      "title": "AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208: If-Match, widget params/registry, generated query types",
+      "state": "closed",
+      "merged_at": "2026-12-08T02:15:19Z",
+      "updated_at": "2026-12-08T02:15:22Z",
+      "head_sha": "44d9d9f5acd8a11db1fe961111b0c963b5ec918c",
+      "url": "https://github.com/ajoe734/execute-plans/pull/1203"
+    },
+    {
+      "number": 1202,
+      "title": "AGORA-VIZ-WP7-PLUGIN-RUNTIME-20261207: digest-pinned widget plugin runtime",
+      "state": "closed",
+      "merged_at": "2026-12-08T01:50:18Z",
+      "updated_at": "2026-12-08T01:50:22Z",
+      "head_sha": "ab38c675e422a9f2f695695a45510a21e3252895",
+      "url": "https://github.com/ajoe734/execute-plans/pull/1202"
+    },
+    {
+      "number": 1201,
+      "title": "AGORA-VIZ-WP1-WIDGET-DATA-RESOLVER-20261207: WidgetDataResolver, retire getWidgetData",
+      "state": "closed",
+      "merged_at": "2026-12-08T00:45:15Z",
+      "updated_at": "2026-12-08T00:45:17Z",
+      "head_sha": "44aeec763c21f53b2cfff071ddd958a700d851d6",
+      "url": "https://github.com/ajoe734/execute-plans/pull/1201"
+    },
+    {
+      "number": 1200,
+      "title": "AGORA-VIZ-WP2-CANONICAL-CONTRACTS-FE-20261207: pin registry v2 & retire ChartSpecV1",
+      "state": "closed",
+      "merged_at": "2026-12-07T23:45:17Z",
+      "updated_at": "2026-12-07T23:45:20Z",
+      "head_sha": "6cb49e32ac1a6572abec79ad62c85801ce010add",
+      "url": "https://github.com/ajoe734/execute-plans/pull/1200"
+    }
+  ]
+}

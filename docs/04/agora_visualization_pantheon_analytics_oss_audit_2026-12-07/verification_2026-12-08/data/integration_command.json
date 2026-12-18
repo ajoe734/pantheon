@@ -1,0 +1,24 @@
+{
+  "mode": "integration",
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "cwd": "/workspace/scratch/cf851ce4a273/verify3_data",
+  "command": [
+    "/workspace/scratch/cf851ce4a273/verify3_venv/bin/python",
+    "-m",
+    "pytest",
+    "-q",
+    "--tb=short",
+    "--disable-warnings",
+    "-p",
+    "no:cacheprovider",
+    "--timeout=30",
+    "--junitxml=/workspace/scratch/cf851ce4a273/verify3_evidence/data/integration.xml",
+    "/workspace/scratch/cf851ce4a273/verify3_evidence/data/test_http_semantics.py",
+    "--confcutdir=/workspace/scratch/cf851ce4a273/verify3_evidence/data"
+  ],
+  "started_utc": "2026-12-08T03:48:25.015747+00:00",
+  "duration_seconds": 1.479,
+  "returncode": 1,
+  "log": "/workspace/scratch/cf851ce4a273/verify3_evidence/data/integration.log",
+  "constraints": "Local actual source tests; memory-backed read fixtures; no hosted claim."
+}

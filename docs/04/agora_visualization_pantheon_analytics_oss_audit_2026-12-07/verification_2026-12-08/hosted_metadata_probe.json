@@ -1,0 +1,194 @@
+{
+  "captured_utc": "2026-12-08T03:53:35.713705+00:00",
+  "scope": "Public read-only deployment metadata only; no login, task or business writes.",
+  "results": [
+    {
+      "url": "https://app.dev.mvl-cap.tw/deployment.json",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.dev.mvl-cap.tw wss://api.dev.mvl-cap.tw https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        "Date": "Tue, 08 Dec 2026 03:53:35 GMT",
+        "ETag": "\"dneujsvdeqc74nt\""
+      },
+      "json": {
+        "schemaVersion": 1,
+        "app": "execute-plans",
+        "environment": "pantheon-dev-fe",
+        "repository": "ajoe734/execute-plans",
+        "profile": "operator-live",
+        "pairId": "e7634a3a4e712a60a02ac5b0a429c58f9e9aeeb45bb366428c26532ba2a7d0eb",
+        "releaseAdmission": {
+          "schemaVersion": "pantheon.dev-release-candidate-admission.v1",
+          "releaseCandidateId": "a1aeef6402fe0c5bee453e53074058c6a7de66b09325d979292bdd5920237d1e",
+          "compatibilityStatus": "compatible",
+          "compatibilityManifestSha256": "0478303a7127b5d0e2d0f339f602dc15f5cbd113a569cdde8b5960736f68538d",
+          "controller": {
+            "repository": "ajoe734/pantheon",
+            "workflow": "nonprod-deploy.yml",
+            "runId": "47910775340"
+          },
+          "backend": {
+            "repository": "ajoe734/pantheon",
+            "branch": "dev",
+            "commitSha": "5be29c57f7471023a6233d59697e22ebf7bad465"
+          },
+          "frontend": {
+            "repository": "ajoe734/execute-plans",
+            "branch": "dev",
+            "commitSha": "d6c109ad29975d64d5227759f92c26c6888ddc14"
+          }
+        },
+        "commit": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+        "sourceBranch": "dev",
+        "sourceRef": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+        "frontendSha": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+        "frontend": {
+          "repository": "ajoe734/execute-plans",
+          "commitSha": "d6c109ad29975d64d5227759f92c26c6888ddc14"
+        },
+        "bffHost": "https://api.dev.mvl-cap.tw",
+        "bffCommit": "5be29c57f7471023a6233d59697e22ebf7bad465",
+        "bffSourceCommitSha": "5be29c57f7471023a6233d59697e22ebf7bad465",
+        "bffCommitEvidence": true,
+        "bff": {
+          "baseUrl": "https://api.dev.mvl-cap.tw",
+          "sourceCommitSha": "5be29c57f7471023a6233d59697e22ebf7bad465",
+          "sourceCommitKnown": true
+        },
+        "gate": {
+          "workflow": "pantheon-integration-gate.yml",
+          "runId": "47920662879",
+          "runUrl": "https://github.com/ajoe734/execute-plans/actions/runs/47920662879"
+        },
+        "integrationGateRunId": "47920662879",
+        "artifactDigest": "3b8903641fff2c494fa38bfe4f7ebbb56b2aa6e81b103385dfe3a64dcc91e50b",
+        "artifactDigestSha256": "3b8903641fff2c494fa38bfe4f7ebbb56b2aa6e81b103385dfe3a64dcc91e50b",
+        "buildMode": {
+          "VITE_BFF_MODE": "live",
+          "VITE_BFF_FALLBACK": "strict",
+          "VITE_BFF_REAL_WRITES": "true",
+          "VITE_BFF_ALLOW_DEV_STUB_WRITES": "false",
+          "VITE_BFF_EMBEDDED_BEARER_TOKEN": "false"
+        },
+        "deploymentState": "accepted",
+        "releaseName": "20261207T221219Z-d6c109ad2997-gate-47920662879-47927041962-1-2721390",
+        "deployedAt": "20261207T221219Z",
+        "previousCommit": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+        "previousArtifactDigest": "3b8903641fff2c494fa38bfe4f7ebbb56b2aa6e81b103385dfe3a64dcc91e50b",
+        "previousReleaseName": "20261207T191358Z-d6c109ad2997-gate-47890261391-47895201580-1-1389434-operator-live",
+        "githubArtifactDigest": "sha256:8c25a339b22c77f56605cb5a61af230e65792c6eb32b8c9a16b1b3af8c30b46d",
+        "agoraCompatibility": {
+          "schema_version": "pantheon.agora.compatibility-gate-evidence.v1",
+          "contract_family": "agora.v1.13",
+          "environment": "dev",
+          "compatibility_status": "accepted",
+          "blocking_reasons": [],
+          "manifest_sha256": "0478303a7127b5d0e2d0f339f602dc15f5cbd113a569cdde8b5960736f68538d",
+          "gate_controller": {
+            "repo": "ajoe734/pantheon",
+            "commit": "5be29c57f7471023a6233d59697e22ebf7bad465",
+            "tree": "c6be2a6b340180cf86fe0a0fcf2cd27c41481289"
+          },
+          "backend": {
+            "repo": "ajoe734/pantheon",
+            "runtime_commit": "5be29c57f7471023a6233d59697e22ebf7bad465",
+            "tree": "c6be2a6b340180cf86fe0a0fcf2cd27c41481289"
+          },
+          "frontend": {
+            "repo": "ajoe734/execute-plans",
+            "runtime_commit": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+            "tree": "f95be6c257f69700c6a16f156ceb85549a03137b"
+          },
+          "source_handoffs": {
+            "backend": {
+              "path": "docs/contracts/agora/backend-generation-input.v1_13.json",
+              "commit": "f7ca38128755c9783fa0ce9eb62c222b6575dcd7",
+              "sha256": "5b3e4ee5ee738b141b58e376969bca3942653c1d89b4223dd7947dd55f968824"
+            },
+            "frontend": {
+              "path": "docs/contracts/agora/frontend-generation-output.v1_13.json",
+              "commit": "5941a0708d445c426abd46fad986e4f7a3e9c769",
+              "sha256": "f6c696f51b8cc6c2d6343913e2a8a3de5e850947012fbc8183bc2d6a144f04fb"
+            }
+          },
+          "hash_policy": {
+            "file_hash": "sha256-exact-git-bytes-v1",
+            "generated_types_hash": "sha256-path-tab-filehash-lf-v1"
+          },
+          "release_candidate": {
+            "schema_version": "pantheon.dev-release-candidate.v1",
+            "environment": "dev",
+            "compatibility_status": "compatible",
+            "compatibility_manifest": {
+              "contract_family": "agora.v1.13",
+              "manifest_version": "1.0",
+              "sha256": "0478303a7127b5d0e2d0f339f602dc15f5cbd113a569cdde8b5960736f68538d",
+              "source_status": "accepted"
+            },
+            "backend": {
+              "repository": "ajoe734/pantheon",
+              "branch": "dev",
+              "commit": "5be29c57f7471023a6233d59697e22ebf7bad465",
+              "tree": "c6be2a6b340180cf86fe0a0fcf2cd27c41481289"
+            },
+            "frontend": {
+              "repository": "ajoe734/execute-plans",
+              "branch": "dev",
+              "commit": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+              "tree": "f95be6c257f69700c6a16f156ceb85549a03137b"
+            },
+            "release_candidate_id": "a1aeef6402fe0c5bee453e53074058c6a7de66b09325d979292bdd5920237d1e"
+          }
+        },
+        "deploymentProfile": "operator-live",
+        "pair": {
+          "pairId": "e7634a3a4e712a60a02ac5b0a429c58f9e9aeeb45bb366428c26532ba2a7d0eb",
+          "readOnlyArtifactDigestSha256": "08718b1991041d28a8448bee1fe23572d2794e58ec1cc9bbbaa6349b8f265582",
+          "operatorLiveArtifactDigestSha256": "3b8903641fff2c494fa38bfe4f7ebbb56b2aa6e81b103385dfe3a64dcc91e50b",
+          "writeProofArtifactDigestSha256": "38854c8871458c57f4a6fe8154a1b3aefedb1ae8953080c87ef0c8ebf06e7f11"
+        },
+        "emergencyOverride": {
+          "enabled": false,
+          "actor": null,
+          "reasonSha256": null
+        },
+        "acceptedAt": "2026-12-07T22:16:58Z",
+        "probes": {
+          "candidatePreSwitch": "passed",
+          "postSwitch": "passed",
+          "rollbackRequired": false
+        }
+      }
+    },
+    {
+      "url": "https://api.dev.mvl-cap.tw/bff/version",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+        "Date": "Tue, 08 Dec 2026 03:53:34 GMT",
+        "ETag": null
+      },
+      "json": {
+        "service": "operator-bff",
+        "version": "0.2.0",
+        "source_commit_sha": "b3b1ca852a429c8b85932b2b305e813ff997c4e9",
+        "commit": "b3b1ca852a429c8b85932b2b305e813ff997c4e9",
+        "source_commit_known": true,
+        "image_digest": "sha256:e55901f4a056e05146e06c83eeea8f72046f782cbe239863404a81f146d253ab",
+        "build_time": "2026-12-08T03:13:34Z",
+        "environment": "dev",
+        "config_posture": {
+          "auth_stub": false,
+          "auth_mode": "strict",
+          "dev_login_enabled": true,
+          "mfa_required": false,
+          "assistant_kernel_enabled": true,
+          "trade_journey_reader_backend": "postgres",
+          "trade_journey_projection_schema": "trade_journey_projection"
+        }
+      }
+    }
+  ]
+}

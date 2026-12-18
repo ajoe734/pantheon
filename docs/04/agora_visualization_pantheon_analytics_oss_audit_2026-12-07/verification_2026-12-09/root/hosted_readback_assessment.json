@@ -1,0 +1,20 @@
+{
+  "scope": "Offline evaluation of already captured unauthenticated GET responses. No new network, login or mutation. Not a complete hosted program probe.",
+  "observed_at": "2026-12-09T12:51:26.634671+00:00",
+  "identity_matches": false,
+  "frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+  "manifest_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+  "actual_backend_sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+  "csp_problems": [
+    "CSP script-src lacks https://apis.google.com",
+    "CSP script-src lacks https://www.gstatic.com/recaptcha/",
+    "CSP script-src lacks https://www.google.com/recaptcha/",
+    "CSP connect-src lacks https://www.googleapis.com",
+    "CSP connect-src lacks https://*.firebaseapp.com",
+    "CSP frame-src lacks https://accounts.google.com",
+    "CSP frame-src lacks https://www.google.com/recaptcha/"
+  ],
+  "program_evidence_exists": false,
+  "full_cli_attempt": "Initial attempt had a transport failure and its poll was rejected by automatic approval review. Static inspection then confirmed only unauthenticated GET and local git reads in the actual merged verifier; a subsequent permitted run completed with exit 1, accepted=no. See live_acceptance_confirmed_readonly.json.",
+  "read_only_source_review": "verifier_read_only_review.json"
+}
