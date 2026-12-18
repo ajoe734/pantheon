@@ -499,10 +499,13 @@ def _effective_trading_status_is_not_traded(
             (body_map is None or _first_valid_symbol((body_map,)) is None)
             and (norm_map is None or _first_valid_symbol((norm_map,)) is None)
         )
-        meta_day_ok = (
-            not _mapping_has_other_explicit_day(meta_map, target_day)
-            if (meta_only_sym or explicit_day_from_norm)
-            else not _mapping_for_other_day(meta_map, target_day)
+        meta_day_ok = _outer_meta_fields_day_compatible(
+            body_map,
+            norm_map,
+            meta_map,
+            target_bare,
+            target_day,
+            meta_contributed_identity=(meta_only_sym or bool(explicit_day_from_norm)),
         )
         if meta_day_ok:
             sources.append(meta_map)
@@ -609,6 +612,57 @@ def _mapping_for_other_day(mapping: Mapping[str, Any], target_day: str) -> bool:
 
 def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target_day: str) -> bool:
     return not _mapping_for_other_symbol(mapping, target_bare) and not _mapping_for_other_day(mapping, target_day)
+
+
+def _inner_establishes_formal_day(
+    body: Mapping[str, Any] | None,
+    norm: Mapping[str, Any] | None,
+    target_bare: str,
+    target_day: str,
+) -> bool:
+    """Return True when compatible ``norm``/``body`` sources already establish ``target_day`` as a formal trade date."""
+    if not target_day:
+        return False
+    compat_sources: list[Mapping[str, Any]] = []
+    for src in (norm, body):
+        if not isinstance(src, Mapping) or not src:
+            continue
+        if target_bare:
+            has_sym, all_ok, conflict = _mapping_symbol_state(src, target_bare)
+            if has_sym and not all_ok and not conflict:
+                continue
+        compat_sources.append(src)
+    other_explicit = any(_mapping_has_other_explicit_day(src, target_day) for src in compat_sources)
+    for src in compat_sources:
+        if _mapping_has_other_explicit_day(src, target_day):
+            continue
+        saw_explicit, explicit_day = _mapping_explicit_day(src)
+        if saw_explicit:
+            if explicit_day == target_day and _resolve_formal_daily_bars_day((src,)) == target_day:
+                return True
+            continue
+        if not other_explicit and _resolve_formal_daily_bars_day((src,)) == target_day:
+            return True
+    return False
+
+
+def _outer_meta_fields_day_compatible(
+    body: Mapping[str, Any] | None,
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any] | None,
+    target_bare: str,
+    target_day: str,
+    *,
+    meta_contributed_identity: bool = False,
+) -> bool:
+    """Return True when outer ``meta`` fallback fields (``volume``, ``close``, ``trading_status``) apply on ``target_day``."""
+    if meta is None or not target_day:
+        return False
+    if _mapping_has_other_explicit_day(meta, target_day):
+        return False
+    if meta_contributed_identity or _inner_establishes_formal_day(body, norm, target_bare, target_day):
+        return True
+    return not _mapping_for_other_day(meta, target_day)
 
 
 def _norm_has_standalone_event_day(norm: Mapping[str, Any]) -> bool:
@@ -1125,7 +1179,7 @@ def _resolve_envelope_formal_identity(
             if body_day is not None:
                 env_day = body_day
                 meta_contributed_day = False
-                meta_day_compatible = not _mapping_for_other_day(meta, env_day)
+                meta_market_day_compatible = not _mapping_for_other_day(meta, env_day)
             else:
                 day_sources: tuple[Mapping[str, Any], ...] = (
                     (norm, meta) if meta_symbol_compatible else (norm,)
@@ -1134,7 +1188,7 @@ def _resolve_envelope_formal_identity(
                 if env_day is None:
                     return None
                 meta_contributed_day = meta_symbol_compatible and (_resolve_formal_daily_bars_day((norm,)) is None)
-                meta_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
+                meta_market_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
             meta_contributed_symbol = False
         else:
             meta_sym = _first_valid_symbol((meta,))
@@ -1149,7 +1203,7 @@ def _resolve_envelope_formal_identity(
             if body_day is not None:
                 env_day = body_day
                 meta_contributed_day = False
-                meta_day_compatible = (
+                meta_market_day_compatible = (
                     not _mapping_has_other_explicit_day(meta, env_day)
                     if _first_valid_symbol((body,)) is None
                     else not _mapping_for_other_day(meta, env_day)
@@ -1160,8 +1214,8 @@ def _resolve_envelope_formal_identity(
                 if env_day is None:
                     return None
                 meta_contributed_day = norm_day is None
-                meta_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
-            if not meta_day_compatible:
+                meta_market_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
+            if not meta_market_day_compatible:
                 return None
             meta_contributed_symbol = True
     else:
@@ -1175,8 +1229,18 @@ def _resolve_envelope_formal_identity(
         meta_symbol_compatible = True
         meta_contributed_day = False
         meta_contributed_symbol = False
-        meta_day_compatible = True
+        meta_market_day_compatible = True
 
+    meta_fields_day_compatible = _outer_meta_fields_day_compatible(
+        body,
+        norm,
+        meta,
+        formal_bare,
+        env_day,
+        meta_contributed_identity=(
+            meta_contributed_day or (meta_contributed_symbol and meta_market_day_compatible)
+        ),
+    )
     used_norm_day = _norm_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) == env_day
     if _effective_trading_status_is_not_traded(
         body,
@@ -1188,7 +1252,7 @@ def _resolve_envelope_formal_identity(
         explicit_day_from_norm=used_norm_day,
     ):
         return None
-    meta_for_ohlcv = meta if (norm is not None and meta_symbol_compatible and meta_day_compatible) else None
+    meta_for_ohlcv = meta if (norm is not None and meta_symbol_compatible and meta_fields_day_compatible) else None
     body_eligible = (
         (body is not formal_row)
         and (not _mapping_for_other_symbol(body, formal_bare))
@@ -1232,9 +1296,9 @@ def _resolve_envelope_formal_identity(
         )
         symbol_conflict = (
             norm_conflict
-            or (meta_day_compatible and norm_canon_only and meta_raw_other)
-            or (meta_day_compatible and norm_raw_only and meta_canon_other)
-            or (not norm_has_sym and meta_day_compatible and meta_conflict)
+            or (meta_market_day_compatible and norm_canon_only and meta_raw_other)
+            or (meta_market_day_compatible and norm_raw_only and meta_canon_other)
+            or (not norm_has_sym and meta_market_day_compatible and meta_conflict)
         )
         if not symbol_conflict and (norm_all_ok if norm_has_sym else meta_all_ok):
             norm_claims = _mapping_market_claims(norm, formal_bare)
@@ -1242,7 +1306,7 @@ def _resolve_envelope_formal_identity(
                 conflict_claims.update(norm_claims)
             else:
                 claims.update(norm_claims)
-            if meta_symbol_compatible and meta_day_compatible and (not meta_has_sym or meta_all_ok):
+            if meta_symbol_compatible and meta_market_day_compatible and (not meta_has_sym or meta_all_ok):
                 meta_claims = _mapping_market_claims(meta, formal_bare)
                 if meta_claims:
                     claims.update(meta_claims)
@@ -1400,12 +1464,20 @@ def _resolve_merged_formal_identity(
         elif _mapping_for_other_day(meta, env_day):
             return None
 
-    meta_day_compatible = meta_contributed_day or (
+    meta_fields_day_compatible = _outer_meta_fields_day_compatible(
+        body,
+        norm,
+        meta,
+        formal_bare,
+        env_day,
+        meta_contributed_identity=(meta_contributed_day or meta_contributed_symbol),
+    )
+    meta_market_day_compatible = meta_contributed_day or (
         (not _mapping_has_other_explicit_day(meta, env_day))
         if (meta_contributed_symbol or (norm is not None and norm_has_formal_day and not used_body_day))
         else (not _mapping_for_other_day(meta, env_day))
     )
-    if meta_contributed_symbol and not meta_day_compatible:
+    if meta_contributed_symbol and not meta_fields_day_compatible:
         return None
 
     if _effective_trading_status_is_not_traded(
@@ -1418,7 +1490,7 @@ def _resolve_merged_formal_identity(
         explicit_day_from_norm=used_norm_day,
     ):
         return None
-    meta_for_ohlcv = meta if (meta_symbol_compatible and meta_day_compatible) else None
+    meta_for_ohlcv = meta if (meta_symbol_compatible and meta_fields_day_compatible) else None
     ohlcv_res = _formal_daily_bars_ohlcv_with_sources(merged, body, meta_for_ohlcv, check_status=False)
     if ohlcv_res is None:
         return None
@@ -1455,9 +1527,9 @@ def _resolve_merged_formal_identity(
     symbol_conflict = (
         norm_conflict
         or body_conflict
-        or (meta_day_compatible and norm_canon_only and meta_raw_other)
-        or (meta_day_compatible and (norm_raw_only or body_raw_only) and meta_canon_other)
-        or (not norm_has_sym and not body_has_sym and meta_day_compatible and meta_conflict)
+        or (meta_market_day_compatible and norm_canon_only and meta_raw_other)
+        or (meta_market_day_compatible and (norm_raw_only or body_raw_only) and meta_canon_other)
+        or (not norm_has_sym and not body_has_sym and meta_market_day_compatible and meta_conflict)
     )
 
     claims: set[str] = set()
@@ -1485,7 +1557,7 @@ def _resolve_merged_formal_identity(
                     claims.update(merged_claims)
             else:
                 claims.update(body_claims)
-        if meta_symbol_compatible and meta_day_compatible and (not meta_has_sym or meta_all_ok):
+        if meta_symbol_compatible and meta_market_day_compatible and (not meta_has_sym or meta_all_ok):
             meta_claims = _mapping_market_claims(meta, formal_bare)
             if meta_claims:
                 claims.update(meta_claims)
