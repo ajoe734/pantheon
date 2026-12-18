@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
-import sys
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from services.governance.test_approval_authority import configure_registry_unit_auth, registry_unit_headers
 from services.registry.service import app as registry_app
 from services.registry.storage import reset_store
 from services.research.strategy_spec.conversion import StrategySpecConversionService
 from services.research.strategy_spec.models import validate_strategy_spec_payload
+from services.source_ingestion.tests.test_external_source_connectors import _read_headers
 
 
 FIXTURE_PATH = Path(__file__).with_name("fixtures") / "sample_internal_research_note.md"
+TENANT = "tenant-unit"
 
 
 def test_internal_research_note_ingests_converts_and_registers_strategy_spec(tmp_path, monkeypatch) -> None:
     source_client = _source_ingest_client(tmp_path, monkeypatch)
+    headers = _read_headers(TENANT)
+    configure_registry_unit_auth(monkeypatch)
+    monkeypatch.setenv("REGISTRY_STORE_BACKEND", "memory")
+    monkeypatch.delenv("REGISTRY_STORE_DSN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     registry_client = TestClient(registry_app)
     reset_store()
 
@@ -30,12 +36,14 @@ def test_internal_research_note_ingests_converts_and_registers_strategy_spec(tmp
 
         ingest_response = source_client.post(
             "/api/source-ingest/source-records",
+            headers=headers,
             json={
                 "connector": {
                     "connector_id": "conn-ooda-e2e-internal-notes",
                     "source_type": "internal_note",
                     "provider": "Pantheon Research Ops",
                     "license_scope": "internal",
+                    "metadata": {"tenant_id": TENANT},
                 },
                 "trace_id": "trace-ooda-e2e-001-source-ingest",
                 "trigger_type": "manual",
@@ -97,23 +105,30 @@ def test_internal_research_note_ingests_converts_and_registers_strategy_spec(tmp
         assert ingest_payload["run"]["status"] == "completed"
         assert ingest_payload["evidence_refs"]["source_ids"] == [source_record_id]
 
-        readback_response = source_client.get(f"/api/source-ingest/source-records/{source_record_id}")
-        assert readback_response.status_code == 200, readback_response.text
-        source_record = readback_response.json()["source_record"]
+        def read_owned(path: str, key: str) -> dict:
+            assert source_client.get(path).status_code == 401
+            response = source_client.get(path, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()[key]
+
+        source_record = read_owned(f"/api/source-ingest/source-records/{source_record_id}", "source_record")
+        assert source_record["source_id"] == source_record_id
         assert source_record["status"] == "normalized"
         assert source_record["metadata"]["content_hash"] == expected_content_hash
 
         evidence_bundle_id = ingest_payload["evidence_refs"]["evidence_bundle_id"]
-        bundle_response = source_client.get(f"/api/source-ingest/evidence/bundles/{evidence_bundle_id}")
-        assert bundle_response.status_code == 200, bundle_response.text
-        evidence_bundle = bundle_response.json()["bundle"]
+        evidence_bundle = read_owned(f"/api/source-ingest/evidence/bundles/{evidence_bundle_id}", "bundle")
+        assert evidence_bundle["evidence_bundle_id"] == evidence_bundle_id
+        assert evidence_bundle["source_ids"] == [source_record_id]
 
         item_ids = ingest_payload["evidence_refs"]["evidence_item_ids"]
+        assert item_ids and evidence_bundle["evidence_item_ids"] == item_ids
         evidence_items = []
         for evidence_item_id in item_ids:
-            item_response = source_client.get(f"/api/source-ingest/evidence/items/{evidence_item_id}")
-            assert item_response.status_code == 200, item_response.text
-            evidence_items.append(item_response.json()["item"])
+            item = read_owned(f"/api/source-ingest/evidence/items/{evidence_item_id}", "item")
+            assert item["evidence_item_id"] == evidence_item_id
+            assert item["source_id"] == source_record_id
+            evidence_items.append(item)
 
         conversion = StrategySpecConversionService(created_by="Codex").convert_source_material(
             evidence_bundle,
@@ -137,14 +152,20 @@ def test_internal_research_note_ingests_converts_and_registers_strategy_spec(tmp
         assert {"ref": source_record_id, "kind": "source_record"} in strategy_spec["data_dependencies"]
         assert strategy_spec["metadata"]["source_record_id"] == source_record_id
         assert strategy_spec["metadata"]["source_content_hash"] == expected_content_hash
-        assert any(ref.get("source_id") == source_record_id for ref in strategy_spec["evidence_refs"])
+        refs = strategy_spec["evidence_refs"]
+        assert [(ref["ref_type"], ref["ref_id"], ref.get("source_id")) for ref in refs] == [
+            ("evidence_bundle", evidence_bundle_id, None),
+            *(("evidence_item", item_id, source_record_id) for item_id in item_ids),
+        ]
 
         lineage_edge = conversion.evidence_code_lineage_edge
         assert lineage_edge["source_ids"] == [source_record_id]
-        assert any(ref.get("source_id") == source_record_id for ref in lineage_edge["evidence_refs"])
+        assert lineage_edge["from_id"] == evidence_bundle_id
+        assert lineage_edge["evidence_refs"] == refs
 
         registry_response = registry_client.post(
             "/api/registry/strategy-specs",
+            headers=registry_unit_headers(),
             json=conversion.registry_payload,
         )
 
@@ -154,6 +175,7 @@ def test_internal_research_note_ingests_converts_and_registers_strategy_spec(tmp
         assert registry_entry["artifact_state"] == "draft"
         assert registry_entry["strategy_id"] == strategy_spec["strategy_id"]
         assert registry_entry["lineage"]["source_dataset_refs"] == [source_record_id]
+        assert registry_entry["metadata"]["strategy_spec"]["evidence_refs"] == refs
         assert registry_entry["checksum"] == conversion.registry_payload["checksum"]
         assert registry_entry["metadata"]["strategy_spec"]["metadata"]["source_content_hash"] == expected_content_hash
         assert registry_response.json()["deployment_stage"] == "none"
@@ -162,9 +184,14 @@ def test_internal_research_note_ingests_converts_and_registers_strategy_spec(tmp
 
 
 def _source_ingest_client(tmp_path: Path, monkeypatch) -> TestClient:
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "jsonl")
     monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "source-ingest"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "market-data"))
     monkeypatch.setenv("SOURCE_INGEST_MAX_RECORDS", "3")
     for key in (
+        "PANTHEON_RUNTIME_JWT_ISSUER",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE",
         "SOURCE_INGEST_STORE_PATH",
         "SOURCE_INGEST_CONNECTOR_STORE_PATH",
         "SOURCE_INGEST_EVIDENCE_STORE_PATH",
@@ -174,7 +201,6 @@ def _source_ingest_client(tmp_path: Path, monkeypatch) -> TestClient:
     ):
         monkeypatch.delenv(key, raising=False)
 
-    sys.modules.pop("services.source_ingestion.main", None)
-    module = importlib.import_module("services.source_ingestion.main")
-    module = importlib.reload(module)
-    return TestClient(module.app)
+    from services.source_ingestion.main import create_app
+
+    return TestClient(create_app())
