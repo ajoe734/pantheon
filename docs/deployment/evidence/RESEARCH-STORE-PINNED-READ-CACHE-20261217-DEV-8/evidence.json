@@ -1,0 +1,118 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-8",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "base": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+  "candidate_code_sha": "c7e2c64a4e863aecf2095928516e36142bf68fa7",
+  "source_ingestion_tree": "7a252d64159376ff2baa457efa32a002f9f5d72e",
+  "test_blob": "01f876511072042ac91569e54171ff4d76ddad9e",
+  "storage_manifest_blob": "e8cd9408c94dcb3824c7e2de4225f2c0ac846daa",
+  "composition": {
+    "dev": "Checked first-parent merge diffs on fetched dev. #9042 (56b35187c0) installs and pins selections. #9046 (ed4d79d672) verifies daily bars through the materializer and registers verification records. #9048 (bd3917f3b2) exercises pinned Research reads and search receipts.",
+    "writer_check": "DEV-8 was the only in-progress task declaring the manifest. The parent was todo. Open #8994 and #9034 were blocked and touched other entries. This change adds only one runtime_budgets item.",
+    "scope": "No runtime changes, new production writers, scheduler, hosted or cloud operations. Test data lives under temporary directories and the tests evict to zero."
+  },
+  "measurement": {
+    "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_cache_budget.py",
+    "passed": 2,
+    "skipped": 0,
+    "exit": 0,
+    "method": "publish to LocalDirBackend at consecutive UTC minutes, then materialize daily_bars by explicit version. The first three views link shared (6 bytes) and old (3). Only keyed/tw_institutional_flow changes twice. The fourth substitutes newer (5) for old. Check the version directory set, descriptor lengths, empty markers and every object link count against the visible paths. Count st_size once per (st_dev, st_ino) and compare with evict_cache.bytes_used. An additional walk including metadata at cap_bytes=14 gave 178, 347, 516, 690 and 690 logical file bytes after deduplication. These sizes exclude directory entries, block rounding and filesystem overhead.",
+    "columns": ["version", "versions", "objects", "payload_bytes", "new_payload_bytes", "new_links", "total_links", "new_description_bytes", "total_description_bytes"],
+    "rows": [
+      ["dv-20261217T000000Z-tw-market-03c4a3d98ec1", 1, 2, 9, 9, 2, 2, 169, 169],
+      ["dv-20261217T000100Z-tw-market-41de9e901686", 2, 2, 9, 0, 2, 4, 169, 338],
+      ["dv-20261217T000200Z-tw-market-8069fc84fe3c", 3, 2, 9, 0, 2, 6, 169, 507],
+      ["dv-20261217T000300Z-tw-market-968e5452766c", 4, 3, 14, 5, 2, 8, 169, 676],
+      ["dv-20261217T000300Z-tw-market-968e5452766c", 4, 3, 14, 0, 0, 8, 0, 676]
+    ],
+    "capacity": "Default 10737418240 bytes. With RESEARCH_STORE_CACHE_MAX_BYTES=9 the first three versions fit together and the 11-byte selection fails. cap_bytes=14 admits it. Trimming to the environment limit skips pinned versions 1 and 4. Removing versions 2 and 3 frees zero bytes. Retrying after releasing 4 drops its 5-byte object and retains the original 9 bytes. After releasing 1 a zero trim removes the remaining objects and views."
+  },
+  "path_count_experiment": {
+    "procedure": "Offline tmpfs with publish, LocalDirBackend and materialize, selecting daily_bars and keyed/tw_institutional_flow. Create 4000 files named 0 through 3999 in each. Each contains its global index 0 through 7999 as 8 big-endian bytes. Starting 2026-12-17 00:00 UTC, use writer service scale-test and publish hourly with features/sample/counter set to ASCII 0 through 24 in turn. For hour 25 replace daily_bars/0 with the nine bytes corrected. Use cap_bytes=64009. After each call assert unique object inodes and total bytes, sum st_nlink minus one per object, check each new description is 199 bytes, the marker is empty and the directory set matches all version IDs. Independently count the final view paths before eviction.",
+    "scope": "Synthetic path count only. Smaller payloads than DEV-4. No hosted timing or block usage inferred.",
+    "initial": {"versions": 1, "objects": 8000, "payload_bytes": 64000, "links": 8000, "description_bytes": 199},
+    "after_24_additional_versions": {"versions": 25, "objects": 8000, "payload_bytes": 64000, "links": 200000, "description_bytes": 4975},
+    "after_one_selected_change": {"versions": 26, "objects": 8001, "payload_bytes": 64009, "links": 208000, "description_bytes": 5174},
+    "cleanup": "evict_cache(root, 0) removed all 26 versions and left no files.",
+    "exit": 0
+  },
+  "prior_measurement": {
+    "source": "docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-4/evidence.json",
+    "blob": "8c24e8da4c39727ef035079ffa620c9cd042283d",
+    "scope": "Reused DEV-4 synthetic local CLI measurements. Its empty application cache and warm hit used 8000 files across daily_bars and keyed/tw_institutional_flow. OS page cache remained intact.",
+    "cold": {"seconds": 57.59, "new_payload_bytes": 2163764448, "new_links": 8000, "new_description_bytes": 199},
+    "warm": {"seconds": 5.94, "new_payload_bytes": 0, "new_links": 0, "new_description_bytes": 0},
+    "incremental": {"seconds": 5.43, "new_payload_bytes": 1081888, "new_objects": 4, "new_links": 8004, "new_description_bytes": 199}
+  },
+  "runtime_budget": {
+    "estimate": "SD sections 6.2 and 8 give about 341 MB for the two datasets and 59747 files totaling 18.87 GB for the full publication. New content across the store is estimated at 1 to 3 MB per trading day. There are zero scheduled bytes per day. If 24 distinct publications reuse all 8000 cached paths, project 192000 additional links, 4776 description bytes and 24 empty markers per day, plus directories and filesystem metadata.",
+    "limits": "materialize.py _install builds a sibling tree before eviction. Allow room for downloads and temporary manifests and lists. _inventory discards orphans and counts unique linked payload inodes. evict_cache stops at the payload limit with no independent version limit. Aggregate disk usage is unbounded. Retry trimming after pin release and remove a disposable root only when idle."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 and pytest 9.2.0 via scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. Offline commands used bwrap --bind / / --dev /dev --unshare-net --die-with-parent. OPENBLAS_NUM_THREADS and OMP_NUM_THREADS set to 1.",
+    "storage_manifest": {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest && python3 scripts/check_storage_manifest.py --output $WORK/storage.json",
+      "passed_tests": 11,
+      "skipped": 0,
+      "entries": 397,
+      "failures": 0,
+      "exit": 0,
+      "preservation": "The checker covers static entries. Removing the one new runtime budget in memory reproduced the full base JSON including all 78 earlier runtime budgets."
+    },
+    "market_data_budget": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_market_data_budget.py && python3 scripts/check_market_data_budget.py --output $WORK/market.json",
+      "passed_tests": 21,
+      "subtests_passed": 2,
+      "skipped": 0,
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$WORK/service.json\"",
+      "environment": "Test data on tmpfs. PostgreSQL 16.16 from local postgres:16-alpine via scripts/disposable_container.py with --network none and SOURCE_INGEST_TEST_POSTGRES_DSN over a Unix socket. Stopped on exit.",
+      "identity": "Started at 04ff6ed809df9c349da7cee1b4a331d8e02ffd12. git diff --exit-code against candidate_code_sha matched services/source_ingestion, scripts/ci_source_ingestion_test_shards.py and .github/workflows/branch-ci.yml.",
+      "collected": 4563,
+      "junit_cases": 4563,
+      "passed": 4553,
+      "skipped": 10,
+      "failed": 0,
+      "research_store_passed": 129,
+      "exit": 0,
+      "shard_exits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "shards_seconds": 1118.4,
+      "slowest_seconds": 201.556,
+      "skips": [
+        "test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_snapshot_io",
+        "test_full_size_close_through_controller_main_with_persistence[sequential]",
+        "test_real_postgres_list_state_parity_and_three_select_bound",
+        "test_same_id_cross_tenant_writes_dedupe_like_the_replay[dict_key_and_tenant-evidence]",
+        "test_repro_unbounded_growth_and_append_latency",
+        "test_admission_hosted_shape_matches_legacy",
+        "test_admission_projection_scaling_budget",
+        "test_change_reader_hosted_mix_and_jsonl_parity",
+        "test_native_recorded_rss_bundle_exact_bytes_replay_through_verified_reader",
+        "test_taiwan_official_live_read_only_smoke_for_one_twse_and_tpex_symbol"
+      ]
+    },
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py --tb=short -rs",
+      "passed": 129,
+      "skipped": 0,
+      "seconds": 38.89,
+      "exit": 0
+    }
+  },
+  "parent_integration": "After merge, use the materialize entry in docs/operations/storage-manifest.json alongside the existing publish and verify budgets. Keep DEV-4 cold and warm measurements and DEV-7 Research read evidence. The parent retains the content-digest prerequisite, candidate, final integration and external acceptance.",
+  "residual_findings": [],
+  "review": "Independent review by Antigravity2 and required GitHub checks are tracked against the PR head through governed handoff."
+}
