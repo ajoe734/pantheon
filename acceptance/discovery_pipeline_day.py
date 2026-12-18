@@ -79,6 +79,7 @@ SEARCH_STALE_AFTER = timedelta(hours=48)  # template search runs once a day per 
 DEMAND_GRACE = timedelta(hours=24)  # a demand opened less than a day ago may not be searched yet
 SNAPSHOT_STALE_AFTER = timedelta(days=10)  # weekly evaluation cycle over the newest trade day
 EVALUATION_STALE_AFTER = timedelta(days=14)
+TAIPEI = timezone(timedelta(hours=8))
 GATE_WINDOW = timedelta(days=7)
 DISTILLATION_TICK_STALE_AFTER = timedelta(hours=6)
 
@@ -534,14 +535,20 @@ class _EvaluationSnapshot(NamedTuple):
     window_start: Optional[str]
     history_depth: Optional[int]
 
+    def is_future(self, now: datetime) -> bool:
+        # The schedule copies daily_bars.trade_date (Asia/Taipei), not an
+        # instant. Keep UTC midnight only as the existing stale-age anchor.
+        return self.window_end.date() > now.astimezone(TAIPEI).date()
+
 
 def _governed_snapshots(board: Dict[str, Any]) -> List[_EvaluationSnapshot]:
     found = []
     for template in _list(_dict(board.get("data")).get("templates")):
         context = _dict(_dict(_dict(template).get("evaluation")).get("evaluation_context"))
         snapshot = str(context.get("governed_snapshot_id") or "").strip()
-        day = _parse_time(context.get("window_end"))
-        if snapshot and day:
+        end = context.get("window_end")
+        day = _parse_time(end)
+        if snapshot and day and end == day.date().isoformat():
             depth = _int(context.get("history_depth"))
             start = context.get("window_start")
             found.append(_EvaluationSnapshot(
@@ -604,6 +611,8 @@ def stage_governed_market_dataset(board: Dict[str, Any], now: datetime) -> Dict[
     values = {"snapshot_id": snapshot, "day": day.strftime("%Y-%m-%d")}
     if not snapshot.startswith("gmd-"):
         return _failed(name, "snapshot_not_governed_market", **values)
+    if latest.is_future(now):
+        return _failed(name, "governed_snapshot_future", **values)
     if now - day > SNAPSHOT_STALE_AFTER:
         return _failed(name, "governed_snapshot_stale", **values)
     return _stage(name, "passed", "governed_snapshot_available", **values)
@@ -687,13 +696,17 @@ def stage_templates_evaluated(board: Dict[str, Any], now: datetime) -> Dict[str,
     registered, _ = _count(board, "templates_registered")
     snapshots = _governed_snapshots(board)
     newest = snapshots[-1].window_end if snapshots else None
+    future = bool(snapshots) and snapshots[-1].is_future(now)
+    # Keep the offending day for diagnosis. Never substitute an older depth.
     values = {"evaluated": evaluated, "registered": registered,
               "newest_evaluation_day": newest.strftime("%Y-%m-%d") if newest else None,
-              **_history_depth_summary(snapshots)}
+              **_history_depth_summary([] if future else snapshots)}
     if not evaluated:
         return _failed(name, "no_template_evaluated", **values)
     if newest is None:
         return _failed(name, "evaluation_without_governed_context", **values)
+    if future:
+        return _failed(name, "evaluation_future", **values)
     if now - newest > EVALUATION_STALE_AFTER:
         return _failed(name, "evaluation_stale", **values)
     return _stage(name, "passed", "templates_evaluated", **values)

@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 import common
@@ -405,6 +406,25 @@ def _validate_writers(api, live, state, tasks, candidate, runtime):
     api._dependency_contract_runtime_fence(runtime, affected, tasks)
 
 
+def _validate_return_blockers(api, state, task):
+    """A queued return must have reached this owner before the engineering wait."""
+    record = task[api.REVIEW_REQUEUE_INTENT_KEY]
+    generation = api.task_assignment_generation(task)
+    delivered = datetime.fromisoformat(record["materialized_at"].replace("Z", "+00:00"))
+    _require(type(record["task_generation"]) is int and record["task_generation"] == generation
+             and delivered.tzinfo and not task.get("pending_review_decision"),
+             "unverified return")
+    blockers = [b for b in state.get("blockers", [])
+                if b["task_id"] == task["id"] and b["status"] != "resolved"]
+    _require(blockers and all(
+        b["status"] == "open" and b["owner"] == task["owner"]
+        and b["waiting_for"] == task["waiting_for"] and b.get("message")
+        and b.get("task_generation", generation) == generation
+        and not (b.get("operator_hold") or b.get("manual_hold"))
+        and datetime.fromisoformat(b["created_at"].replace("Z", "+00:00")) > delivered
+        for b in blockers), "missing or inconsistent owner blocker after return")
+
+
 def _prepare(api, state, task_id, expected_sha256, changes, reason):
     live, runtime = _authority(api, state)
     _require(isinstance(changes, dict) and changes and changes.keys() <= _PLAN_FIELDS,
@@ -419,15 +439,13 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
     if api.REVIEW_REQUEUE_INTENT_KEY in task:
         _require(all(h["status"] == "done" for h in state.get("handoffs", [])
                      if h["task_id"] == task_id), "outstanding handoff")
-        _require(not any(b.get("operator_hold") or b.get("manual_hold")
-                         for b in state.get("blockers", [])
-                         if b["task_id"] == task_id and b["status"] != "resolved"),
-                 "active blocker hold")
+        _validate_return_blockers(api, state, task)
         _validate_handoff_runtime(api, runtime, task_id)
     else:
         api.validate_reassignment_runtime_admission(task_id)
 
-    candidate = deepcopy(task)
+    prospective = deepcopy(state)
+    candidate = api.get_task(prospective, task_id)
     if "artifacts" in changes:
         candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"])
     if "depends_on" in changes:
@@ -448,10 +466,12 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
     _require(candidate != task, "no plan change")
     _validate_writers(api, live, state, tasks, candidate, runtime)
     candidate.update(generation=api.task_assignment_generation(task) + 1, last_update=api.iso_now())
-    prospective = deepcopy(state)
-    api.get_task(prospective, task_id).update(candidate)
+    # A materialized receipt is an offset for the old generation only.
+    # Retain it in the same audited revision, never as the new outbox.
+    candidate.pop(api.REVIEW_REQUEUE_INTENT_KEY, None)
     api.validate_state(prospective)
-    diff = {k: [task.get(k), v] for k, v in candidate.items() if task.get(k) != v}
+    diff = {k: [task.get(k), candidate.get(k)] for k in task.keys() | candidate.keys()
+            if task.get(k) != candidate.get(k)}
     event = {
         "ts": candidate["last_update"], "agent": api.current_actor(), "type": "dev_plan_revised",
         "task_id": task_id, "message": reason.strip(), "changes": diff,
@@ -468,4 +488,5 @@ def apply_dev_plan(api, state, *, task_id, expected_sha256, changes, reason):
         api.append_log(event)
     except (KeyError, AttributeError, TypeError, OSError, RuntimeError) as exc:
         raise ValueError(f"Dev plan admission failed: {exc}") from exc
+    task.clear()
     task.update(candidate)
