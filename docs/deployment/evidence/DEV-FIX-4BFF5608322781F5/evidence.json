@@ -7,8 +7,8 @@
   "base": "459e4eef3833a499064dd79e8b66be76469181f6",
   "predecessor_pr": 9057,
   "tested_source_blobs": {
-    ".orchestrator/rewrite/dev_plan.py": "abe72b5187b66031d808405272e73fa4f495bb69",
-    ".orchestrator/rewrite/test_dev_plan.py": "4c8c2bc4d39788920ff55e2a1a825c4469ecda93"
+    ".orchestrator/rewrite/dev_plan.py": "791018197c17675fd5fb3fce2e7bf152d902842f",
+    ".orchestrator/rewrite/test_dev_plan.py": "c65a02860a59b0d27dd85be31f2ee74fe65fdde1"
   },
   "reproduction": {
     "legacy_source": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
@@ -33,7 +33,7 @@
     {
       "command": "(set -eo pipefail; tree=$(mktemp -d); git archive HEAD scripts .orchestrator | tar -C \"$tree\" -xf -; cp \"$target\" .orchestrator/rewrite/dev_plan.py \"$tree/.orchestrator/rewrite/\"; git show efb6269901^:.orchestrator/rewrite/dev_plan.py > \"$tree/.orchestrator/rewrite/pre_9057.py\"; cd \"$tree\"; DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 165 \"$py\" -m pytest -q -s --tb=short \"$target\" .orchestrator/test_dispatch_wait.py .orchestrator/rewrite/test_task_machine.py -k 'not legacy_board')",
       "exit": 0,
-      "passed": 335,
+      "passed": 342,
       "subtests": 50,
       "deselected": 3
     },
@@ -41,7 +41,7 @@
       "command": "DEV_PLAN_LEGACY_BOARD_DIR=\"$d/a2841d8cb1ce\" timeout 70 \"$py\" -m pytest -q --tb=short \"$target\" -k legacy_board",
       "exit": 0,
       "passed": 3,
-      "deselected": 268
+      "deselected": 275
     },
     {
       "command": "timeout 175 \"$py\" -m pytest -q --tb=short .orchestrator/test_supervisor.py::ReviewRequeueBatchTests .orchestrator/test_supervisor.py::DurableQueueContractTests .orchestrator/test_supervisor.py::DurableWorkerRecoveryTests::test_materialized_review_requeue_outbox_retries_on_next_cycle .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_review_reopen_redispatches_owner_once_via_intent .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_review_reopen_identity_is_canonical_intent_not_activity_history scripts/test_ai_status.py::EngineeringResumeWorktreeTests scripts/test_ai_status.py::DependencyContractBatchTests",
@@ -60,15 +60,20 @@
     }
   ],
   "isolated_dispatch": {
-    "test": "test_external_board_resumes_after_scope_revision[pre9057]",
+    "test": "test_external_board_resumes_after_scope_revision[dev8]",
     "generation": 3,
     "task": "scope-revision",
-    "queue_event_id": "evt-20261218T071237Z-eb782b7f",
-    "lease_owner_and_run_id": "test-4321",
+    "queue_event_id": "evt-20261218T072818Z-cae6594f",
+    "lease_owner_and_run_id": "test-2242",
     "lease_acquired_at": "2026-12-18T09:00:00Z",
     "lease_expires_at": "2026-12-18T09:05:00Z",
     "clock": "fixed for process_queue",
-    "observation": "A stale supplement and stale blocker proof failed. A separate board.commit with fresh revision and matching clearance resumed the same owner and candidate. One new event included the heartbeat test. The previous queue entry survived reload, repeated reservation and two consumer passes. A single child read the generation 3 projection. Workspace preparation, tree checks and dispatch status sync were stubbed. A local child replaced the provider."
+    "observation": "A stale supplement and stale blocker proof failed. A separate board.commit with fresh revision and matching clearance resumed the same owner and candidate. One new event included the heartbeat test. The previous queue entry survived reload, repeated reservation and two consumer passes. A single child read the generation 3 projection. Workspace preparation, tree checks and dispatch status sync were stubbed. A local child replaced the provider.",
+    "legacy_missing_keys": {
+      "queue_event_id": "evt-20261218T072821Z-a1b8bf5c",
+      "lease_owner_and_run_id": "test-2252",
+      "generation": 3
+    }
   },
   "negative_controls": "Missing, reordered or duplicate history, changed queue identity, invalid event and row digests, wrong actor, altered diff, generation gap, changed roles, candidate or blocker, pending delivery or decision, manual hold, active lease, worker or queue, notes alone and scope removal are rejected. Same-generation reopen, unaudited mismatch rejection and replay controls passed.",
   "runtime_budget": "No new writer or schedule. One existing dev_plan_revised event per admitted edit, including the receipt, subject to the existing 1 MiB limit and activity rotation. No additional event count, retention or cleanup process. The extra audit read runs only on a historical mismatch.",
@@ -82,5 +87,28 @@
     "residual": "Direct cross-generation resume remains fenced by the shared manager. An incomplete audit, changed task or absence of a real contract revision needs manager coordination. No external manager, runtime, original task, candidate or hosted changes were made."
   },
   "initial_base": "efb626990110e72199fdb0bcd9410297e232723a",
-  "tested_commit": "2580bbe5a54b906749362243c7c585a837d03a6a"
+  "tested_commit": "c74d5fc0e67f57c4705a617cc7a5be78ee328dde",
+  "review_revision": {
+    "pr": 9060,
+    "returned_head": "2b4b7f34806db277419b7619db60e94d910c0292",
+    "red_commit": "e06cf03bdd9692bb9f7b3d181e3cb22d48e7e53e",
+    "red_command": "(set -eo pipefail; tree=$(mktemp -d); git archive e06cf03bdd scripts .orchestrator | tar -C \"$tree\" -xf -; git show efb6269901^:.orchestrator/rewrite/dev_plan.py > \"$tree/.orchestrator/rewrite/pre_9057.py\"; cd \"$tree\"; DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 165 \"$py\" -m pytest -q -s --tb=short \"$target::test_external_board_resumes_after_scope_revision\" \"$target::test_historical_return_archived_without_resume\")",
+    "red_exit": 1,
+    "red_observation": "Three controls passed. The DEV-8 shape, absent legacy keys and portable supplemented history all failed at the historical scope allowlist.",
+    "readonly_dev8": {
+      "event_id": "ai-status-event-52003952f3561d7cb06e07f784c2e6d7f89a99fa8fd3b371ff96136c2fbcba39",
+      "changes": [
+        "artifacts",
+        "brief",
+        "generation",
+        "last_update",
+        "next"
+      ],
+      "expected_sha256": "26ed3e5bcf645d37ffff33aa83573d6b22ee5f5d9669d7739b27bfa8e6d272ca",
+      "result_sha256": "c7639c7d5a90b3d78ac3440ff86ca6fd6ececf27dba345576e85c72e310c6f89",
+      "method": "Compared the governed show result for DEV-8 with the same status projection row, then ran _return_revision and _validate_return_blockers on the task and its open blocker with the native recent activity reader. The returned head failed with 'expected only a historical scope addition' (exit 1). The tested source passed (exit 0). No live plan or resume was submitted."
+    },
+    "rule": "An optional brief must preserve every original character, followed by the native separator and a nonempty trimmed supplement within the brief byte limit. Reverse null old values by removing absent keys before the digest and generation checks. A missing generation defaults to one.",
+    "controls": "The rewritten, truncated, missing marker and whitespace-only cases recompute the revised row digest and use native log event IDs. All four reject without writes. The isolated current, pre9057, dev8 and legacy_missing_keys cases all pass."
+  }
 }
