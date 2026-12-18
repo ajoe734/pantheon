@@ -23,7 +23,11 @@
     "post_9055_synced_origin_dev_sha": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
     "post_9055_resync_merge_commit": "3d376b0e78977578aae3754217f2d0a2784af5b1",
     "pr_9055_merge_commit": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
-    "pr_9055_status": "MERGED; DEV-FIX-3389937FFDF6D04E pinned observation clock in scripts/test_verify_evolution_owner_recount.py; verified ancestor of origin/dev."
+    "pr_9055_status": "MERGED; DEV-FIX-3389937FFDF6D04E pinned observation clock in scripts/test_verify_evolution_owner_recount.py; verified ancestor of origin/dev.",
+    "post_9056_synced_origin_dev_sha": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
+    "post_9056_resync_merge_commit": "99dc24848151c99f0a4d456d89b6eff292197057",
+    "pr_9056_merge_commit": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
+    "pr_9056_status": "MERGED at 2026-12-18T06:00:16Z; DEV-FIX-21F9DCB5A972B024 fixed market run file reader inventory and dual-write cleanup; verified ancestor of origin/dev without cross-task edits."
   },
   "prior_review_and_return_history": {
     "prior_head_sha": "bd7f12d022c9c76187d9eacfb00ce1981a60c29f",
@@ -284,12 +288,55 @@
         "check_test_wall_clock": "test wall-clock check: ok",
         "diff_budget": "production +0/-0, test +373/-8 (+365 net), docs/evidence +243/-0 (+243 net before this evidence update)"
       },
-      "ci_note": "Full Branch CI Gate (including Test sweep shard 1, Test sweep shard 0, Service suites misc, Service suites postgres, Service suites, Smoke acceptance, Commit trailers, and Runtime mirror guard) will be verified green on the final PR head before review handoff."
+      "ci_note": "Full Branch CI Gate (run 50232919797) completed 14/14 green on 8b60968bb2b4cf8b7a5f391129391f2bdd6a96e4; recorded in ci_run_50232919797_full_green below."
+    },
+    "ci_run_50232919797_full_green": {
+      "run_id": 50232919797,
+      "head_sha": "8b60968bb2b4cf8b7a5f391129391f2bdd6a96e4",
+      "status": "completed",
+      "conclusion": "success",
+      "jobs_passed": 14,
+      "jobs_total": 14,
+      "completed_at": "2026-12-18T06:17:07Z",
+      "jobs_completed_success": {
+        "Runtime mirror guard (154926989888)": "success",
+        "Commit trailers (154926990215)": "success",
+        "Classify docs-only change (154926990352)": "success",
+        "Python packaging provision (154927108105)": "success",
+        "Test inventory guard (154927108163)": "success",
+        "Research suite (154927233131)": "success — 1773 passed, 117 skipped, 10 subtests passed",
+        "Service suites (misc) (154927233142)": "success — services/execution: 2026 passed, 31 skipped, 180 subtests passed, 0 errors (all 5 test_retirement_release_history.py cases passed); services/persona: 934 passed, 23 skipped; services/registry: 723 passed, 65 skipped, 7 subtests passed; services/evolution: 730 passed, 3 skipped, 18 subtests passed; services/policy-learning: 145 passed, 5 skipped",
+        "Smoke acceptance (154927233190)": "success — completed 2026-12-18T06:17:07Z (44m44s)",
+        "Service suites (heavy installs) (154927233197)": "success — 139 + 67 + 36 + 14 + 9 passed",
+        "Service suites (postgres) (154927233223)": "success — services/trade_journey: 706 passed, 32 skipped, 0 errors; services/deployment: 313 passed; services/consultation: 635 passed; services/governance: 733 passed, 3 skipped",
+        "Test sweep (shard 1) (154927233234)": "success — 468 passed, 0 failed across 100 batches (scripts/test_verify_evolution_owner_recount.py: 86 passed; scripts/test_disposable_container.py: 37 passed; scripts/test_cleanup_market_run_files.py: 1 skipped)",
+        "Test sweep (shard 0) (154927233281)": "success — 503 passed, 0 failed across 109 batches (scripts/test_migrate_ingest_receipts.py: 17 passed)",
+        "Service suites (runtime) (154927233437)": "success — 877 + 877 + 508 passed",
+        "Service suites (154937462347)": "success"
+      }
+    },
+    "resync_local_post_9056": {
+      "checked_at": "2026-12-18",
+      "merge_head_sha": "99dc24848151c99f0a4d456d89b6eff292197057",
+      "code_and_test_bytes_unchanged_from_bd7f12d022_6ee6abea53_8b60968bb2": true,
+      "cleanup_market_run_files_post_9056": "pytest -q scripts/test_cleanup_market_run_files.py -> 60 passed, 0 failed, 0 skipped (10.46s)",
+      "recount_line_5001_counterexample": "pytest -v scripts/test_verify_evolution_owner_recount.py -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps -> 1 passed, 85 deselected, 0 failed, 0 skipped (5.62s)",
+      "unit_contract_tests": "pytest -q services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped (2.65s)",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history_and_signal_snapshot_query_plan": "60 passed, 0 failed, 0 skipped (49 in test_retirement_release_history.py including all 5 batch cases + 11 in test_signal_snapshot_query_plan.py; 17.18s)",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn'; 8.57s)",
+        "leaked_signal_qa_containers": 0
+      },
+      "guardrails": {
+        "ci_test_inventory": "test inventory ok",
+        "check_test_wall_clock": "test wall-clock check: ok"
+      }
     }
   },
   "residual_findings": [
     "Unrelated container test failure (observed in runs 49902233613 and 49904323313, Test sweep shard 1): scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only pulls redis:7-alpine from Docker Hub and fails with 'unauthorized: incorrect username or password'. Not touched (out of scope).",
     "Other out-of-scope postgres:16-alpine references remain in .github/workflows/persona-owner-contract.yml, scripts/disposable_container.py, scripts/run_loop_product_recovery_matrix.py, scripts/test_journal_compose_contract.py, services/telemetry/test_main_routes.py, and services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py.",
-    "Unrelated market run-file cleanup reader inventory and scan regression is tracked separately under DEV-FIX-21F9DCB5A972B024 (PR #9056; out of scope, not modified by this task)."
+    "Unrelated market run-file cleanup reader inventory and scan regression (DEV-FIX-21F9DCB5A972B024, PR #9056) merged into dev at 833d145b4e886d20a1b01c2c2d1881e3c1e1f075; verified scripts/test_cleanup_market_run_files.py passed 60/60 locally after sync without cross-task edits."
   ]
 }
