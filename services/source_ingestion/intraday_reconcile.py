@@ -591,13 +591,19 @@ _EXPLICIT_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date")
 _EXPLICIT_FORMAL_DATE_KEYS = ("trade_date", "as_of_date", "date")
 
 
-def _mapping_explicit_formal_day(mapping: Mapping[str, Any]) -> tuple[bool, str | None]:
-    for key in _EXPLICIT_FORMAL_DATE_KEYS:
+def _first_explicit_formal_date_rank(mapping: Mapping[str, Any]) -> tuple[int, str | None] | None:
+    """Return ``(rank, iso_day)`` for the highest-precedence present explicit formal date key, or ``None``."""
+    for rank, key in enumerate(_EXPLICIT_FORMAL_DATE_KEYS):
         val = mapping.get(key)
         if val in (None, ""):
             continue
-        return True, validate_trade_date(val)
-    return False, None
+        return rank, validate_trade_date(val)
+    return None
+
+
+def _mapping_explicit_formal_day(mapping: Mapping[str, Any]) -> tuple[bool, str | None]:
+    found = _first_explicit_formal_date_rank(mapping)
+    return (True, found[1]) if found is not None else (False, None)
 
 
 def _mapping_explicit_day(mapping: Mapping[str, Any]) -> tuple[bool, str | None]:
@@ -675,7 +681,9 @@ def _inner_establishes_formal_day(
     if not target_day:
         return False
     compat_sources: list[Mapping[str, Any]] = []
-    for src in (norm, body):
+    compat_body: Mapping[str, Any] | None = None
+    compat_norm: Mapping[str, Any] | None = None
+    for is_norm, src in ((True, norm), (False, body)):
         if not isinstance(src, Mapping) or not src:
             continue
         if target_bare:
@@ -683,6 +691,10 @@ def _inner_establishes_formal_day(
             if has_sym and not all_ok and not conflict:
                 continue
         compat_sources.append(src)
+        if is_norm:
+            compat_norm = src
+        else:
+            compat_body = src
     other_explicit = any(_mapping_has_other_explicit_day(src, target_day) for src in compat_sources)
     for src in compat_sources:
         if _mapping_has_other_explicit_day(src, target_day):
@@ -694,6 +706,15 @@ def _inner_establishes_formal_day(
             continue
         if not other_explicit and _resolve_formal_daily_bars_day((src,)) == target_day:
             return True
+    if (
+        compat_body is not None
+        and compat_norm is not None
+        and compat_body is not compat_norm
+        and not _mapping_has_other_parsed_day(compat_body, target_day)
+        and not _mapping_has_other_parsed_day(compat_norm, target_day)
+        and _resolve_formal_daily_bars_day(({**compat_body, **compat_norm},)) == target_day
+    ):
+        return True
     return False
 
 
@@ -762,18 +783,27 @@ def _body_supplies_explicit_trade_day(
     """
     if norm is None or not body or body is norm:
         return None
-    norm_has_formal_explicit, _ = _mapping_explicit_formal_day(norm)
-    if norm_has_formal_explicit:
+    body_explicit = _first_explicit_formal_date_rank(body)
+    if body_explicit is None:
         return None
-    saw_body_explicit, body_day = _mapping_explicit_formal_day(body)
+    body_rank, body_day = body_explicit
     if (
-        not saw_body_explicit
-        or body_day is None
+        body_day is None
         or _resolve_formal_daily_bars_day((body,)) != body_day
         or _mapping_for_other_day(body, body_day)
     ):
         return None
-    if _mapping_has_other_explicit_day(norm, body_day):
+    norm_explicit = _first_explicit_formal_date_rank(norm)
+    if norm_explicit is not None:
+        norm_rank, norm_day = norm_explicit
+        if norm_day is not None or body_rank >= norm_rank:
+            return None
+    body_key = _EXPLICIT_FORMAL_DATE_KEYS[body_rank]
+    if norm_explicit is not None or body_key in norm:
+        merged = {**body, **norm}
+        if _resolve_formal_daily_bars_day((merged,)) != body_day:
+            return None
+    if _mapping_has_other_parsed_day(norm, body_day, allow_event_time_override=True):
         return None
     if _mapping_has_other_explicit_day(meta, body_day):
         return None
@@ -805,18 +835,25 @@ def _norm_supplies_explicit_trade_day(
     """Return ``norm``'s explicit formal trade date when a dateless ``body`` composes with it."""
     if norm is None or not body or body is norm:
         return None
-    body_has_formal_explicit, _ = _mapping_explicit_formal_day(body)
-    if body_has_formal_explicit:
+    norm_explicit = _first_explicit_formal_date_rank(norm)
+    if norm_explicit is None:
         return None
-    saw_norm_explicit, norm_day = _mapping_explicit_formal_day(norm)
+    _, norm_day = norm_explicit
     if (
-        not saw_norm_explicit
-        or norm_day is None
+        norm_day is None
         or _resolve_formal_daily_bars_day((norm,)) != norm_day
         or _mapping_for_other_day(norm, norm_day)
     ):
         return None
-    if _mapping_has_other_explicit_day(body, norm_day):
+    body_explicit = _first_explicit_formal_date_rank(body)
+    if body_explicit is not None:
+        _, body_day = body_explicit
+        if body_day is not None:
+            return None
+        merged = {**body, **norm}
+        if _resolve_formal_daily_bars_day((merged,)) != norm_day:
+            return None
+    if _mapping_has_other_parsed_day(body, norm_day, allow_event_time_override=True):
         return None
     if _mapping_has_other_explicit_day(meta, norm_day):
         return None
@@ -1537,7 +1574,7 @@ def _resolve_merged_formal_identity(
         return None
     norm_has_formal_day = norm is not None and _resolve_formal_daily_bars_day((norm,)) is not None
     if norm is not None and not norm_has_formal_day:
-        if used_body_day or (not meta_contributed_day and meta_contributed_symbol):
+        if not meta_contributed_day:
             if _mapping_has_other_explicit_day(meta, env_day):
                 return None
         elif _mapping_for_other_day(meta, env_day):
