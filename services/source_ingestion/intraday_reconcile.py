@@ -777,6 +777,23 @@ def _mapping_has_proven_other_explicit_day(mapping: Mapping[str, Any], target_da
     return False
 
 
+def _outer_date_blocks_inner_day(
+    meta: Mapping[str, Any], partial: Mapping[str, Any], day: str, *, inner_has_symbol: bool
+) -> bool:
+    """Check whether the partial row must rely on the outer date for its session.
+
+    A matching session_date corroborates the other inner source's formal day.
+    It cannot establish a formal day by itself or authorize outer fallback fields.
+    A dateless partial row still belongs to the explicitly dated envelope.
+    """
+    if not inner_has_symbol:
+        return _mapping_has_other_explicit_day(meta, day)
+    return (
+        _mapping_has_proven_other_explicit_day(meta, day)
+        and validate_trade_date(partial.get("session_date")) != day
+    )
+
+
 def _mapping_has_same_explicit_day(mapping: Mapping[str, Any], target_day: str) -> bool:
     if not target_day:
         return False
@@ -993,11 +1010,7 @@ def _body_supplies_explicit_trade_day(
     if _mapping_has_other_parsed_day(norm, body_day, allow_event_time_override=True):
         return None
     inner_has_sym = (_first_valid_symbol((norm,)) is not None) or (_first_valid_symbol((body,)) is not None)
-    if (
-        _mapping_has_proven_other_explicit_day(meta, body_day)
-        if inner_has_sym
-        else _mapping_has_other_explicit_day(meta, body_day)
-    ):
+    if _outer_date_blocks_inner_day(meta, norm, body_day, inner_has_symbol=inner_has_sym):
         return None
     if require_symbol_compat:
         bare = target_bare
@@ -1052,11 +1065,7 @@ def _norm_supplies_explicit_trade_day(
     if _mapping_has_other_parsed_day(body, norm_day, allow_event_time_override=True):
         return None
     inner_has_sym = (_first_valid_symbol((norm,)) is not None) or (_first_valid_symbol((body,)) is not None)
-    if (
-        _mapping_has_proven_other_explicit_day(meta, norm_day)
-        if inner_has_sym
-        else _mapping_has_other_explicit_day(meta, norm_day)
-    ):
+    if _outer_date_blocks_inner_day(meta, body, norm_day, inner_has_symbol=inner_has_sym):
         return None
     if require_symbol_compat:
         bare = target_bare
@@ -1859,7 +1868,7 @@ def _resolve_merged_formal_identity(
     norm_has_formal_day = norm is not None and _resolve_formal_daily_bars_day((norm,)) is not None
     if norm is not None and not norm_has_formal_day:
         if not meta_contributed_day:
-            if _mapping_has_proven_other_explicit_day(meta, env_day):
+            if _outer_date_blocks_inner_day(meta, norm, env_day, inner_has_symbol=merged_sym is not None):
                 return None
         elif _mapping_for_other_day(meta, env_day, equivalent_event_time=winning_evt):
             return None

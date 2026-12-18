@@ -15508,3 +15508,46 @@ def test_p1_foreign_outer_symbol_inner_merged_controls_and_no_borrow_guards(
     prov_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "prov_rf", [prov_line]), reader="run_files")
     assert prov_off.rows_for("2330", DAY) == []
     assert prov_off.line_counts["provisional_non_official"] == 1
+
+
+@pytest.mark.parametrize("outer_key", ["date", "trade_date", "as_of_date", "session_date"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_matching_inner_session_under_stale_outer_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_key: str, reverse: bool,
+) -> None:
+    """The inner date and session agree. Neither the date nor the volume comes from metadata."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    a = _line(_quote("2330.TWSE", market="TW"))
+    body = _quote("2330.TPEX", market="TW")
+    norm = {"symbol": body["symbol"], "session_date": DAY, "volume": body.pop("volume")}
+    b = _line(json.dumps(body), normalized_row=norm, **{outer_key: "2026-11-09"})
+    _assert_merged_pair_cross_path(
+        tmp_path, "split", [b, a] if reverse else [a, b],
+        "official_row_conflict", "conflicting_official_markets", expected_markets=["TPEX", "TWSE"],
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("override", ["close", "future", "boundary"])
+def test_inner_overrides_under_stale_outer_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str, reverse: bool,
+) -> None:
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    a = _line(_quote("2330.TWSE", market="TW"))
+    body = _quote("2330.TW", market="TW")
+    norm = {"symbol": body["symbol"], "session_date": DAY}
+    boundary = datetime(2026, 11, 10, 11, tzinfo=timezone.utc)
+    if override == "close":
+        norm["close"] = 105
+        outcome, reason = "official_row_conflict", "conflicting_official_rows"
+    else:
+        norm["available_time"] = f"{DAY}T11:00:00Z" if override == "boundary" else "2099-01-01T06:30:00Z"
+        outcome, reason = "pending_official", "official_row_not_yet_available"
+    b = _line(json.dumps(body), normalized_row=norm, date="2026-11-09")
+    _assert_merged_pair_cross_path(
+        tmp_path, override, [b, a] if reverse else [a, b], outcome, reason,
+        expected_avail=norm.get("available_time"),
+        later_pass_clock=boundary if override == "boundary" else None,
+    )
