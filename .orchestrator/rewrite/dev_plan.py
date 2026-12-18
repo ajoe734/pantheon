@@ -162,10 +162,7 @@ def _editable(api, live, task):
     _require(task["owner"] != "Human/Ops" and task.get("task_class") not in {"release", "human_gate"}
              and not any(task.get(key) in _SENSITIVE_WORK for key in ("task_class", "work_class")),
              "reserved owner or work class")
-    # Keep the outbox reserved for other callers. Validate the original
-    # generation here without carrying a pending intent into the next one.
-    if api.REVIEW_REQUEUE_INTENT_KEY in task:
-        api._dependency_contract_validate_review_requeue(task["id"], task)
+    # Return admission below also needs the owner blocker and revision audit.
     for key in _RESERVED - {api.REVIEW_REQUEUE_INTENT_KEY}:
         _require(not task.get(key), f"reserved authority or delivery binding: {key}")
     if "dev_bridge" in task:
@@ -406,12 +403,76 @@ def _validate_writers(api, live, state, tasks, candidate, runtime):
     api._dependency_contract_runtime_fence(runtime, affected, tasks)
 
 
+def _return_revision(api, task, record, delivered, blocker):
+    """Bind the original delivery, owner report and revision in append order."""
+    # Use the native rotation-aware reader only on a historical mismatch.
+    # Earlier returns for this task are independent of this exact intent.
+    events = [e for e, _, _ in api.recent_logical_activity(api.LOG_FILE, not_before=delivered.timestamp())
+              if e.get("task_id") == task["id"]
+              and e.get("type") in {"review_requeue_materialized", "blocker", "dev_plan_revised"}]
+    offsets = [i for i, e in enumerate(events)
+               if e.get("review_requeue_intent_id") == record["intent_id"]]
+    _require(len(events) >= 3 and offsets == [len(events) - 3],
+             "missing or ambiguous return history")
+    ack, report, edit = events[-3:]
+    _require(ack["type"] == "review_requeue_materialized" and ack["agent"] == "Orchestrator"
+             and ack["event_id"] == "supervisor-review-requeue-materialized-" + record["intent_id"]
+             and ack["target_agent"] == task["owner"] and ack["ts"] == record["materialized_at"]
+             and ack[api.REVIEW_REQUEUE_INTENT_KEY] == record
+             and all(ack[k] == record[k] for k in ("event_key", "queue_event_id"))
+             and datetime.fromisoformat(record["reopened_at"].replace("Z", "+00:00")) <= delivered,
+             "unverified historical delivery")
+    _require(report["type"] == "blocker" and api._self_consistent_event_id_matches(report)
+             and report["agent"] == task["owner"] and report["ts"] == blocker["created_at"]
+             and report["message"] == f"Blocked on {task['waiting_for']}: {blocker['message']}",
+             "unverified historical blocker")
+    _require(edit["type"] == "dev_plan_revised" and edit["agent"] == "Orchestrator"
+             and api._self_consistent_event_id_matches(edit) and edit["message"].strip()
+             and edit["ts"] == task["last_update"]
+             and datetime.fromisoformat(edit["ts"].replace("Z", "+00:00"))
+             > datetime.fromisoformat(report["ts"].replace("Z", "+00:00"))
+             and edit["result_sha256"] == api.task_mutation_cas_digest(task),
+             "unverified historical scope revision")
+    return edit
+
+
+def _audited_return_source(api, task, record, delivered, blockers):
+    """Recover the exact blocked preimage of one pre-#9057 scope addition."""
+    generation = api.task_assignment_generation(task)
+    _require(record["task_generation"] == generation - 1 and generation > 1
+             and task["status"] == "blocked" and len(blockers) == 1,
+             "expected one adjacent blocked return")
+    blocker, = blockers
+    _require(not blocker.get("blocker_kind") and not blocker.get("dependency_id")
+             and "task_generation" not in blocker and task["waiting_for"] != "Human/Ops",
+             "expected an engineering blocker")
+    edit = _return_revision(api, task, record, delivered, blocker)
+    diff = edit["changes"]
+    _require({"generation", "artifacts", "last_update"} <= diff.keys()
+             <= {"generation", "artifacts", "last_update", "next"},
+             "expected only a historical scope addition")
+    original = dict(task)
+    for field, pair in diff.items():
+        _require(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+                 and pair[1] == task[field], "invalid historical revision diff")
+        original[field] = pair[0]
+    paths = _strings(original["artifacts"], "original artifacts")
+    revised = _strings(task["artifacts"], "revised artifacts")
+    _require(type(diff["generation"][1]) is int
+             and api.task_assignment_generation(original) == record["task_generation"]
+             and revised[:len(paths)] == paths and len(revised) > len(paths)
+             and original["last_update"] == blocker["created_at"] and original["next"] == blocker["message"]
+             and api.task_mutation_cas_digest(original) == edit["expected_sha256"],
+             "unverified historical return source")
+    return original
+
+
 def _validate_return_blockers(api, state, task):
     """A queued return must have reached this owner before the engineering wait."""
     record = task[api.REVIEW_REQUEUE_INTENT_KEY]
     generation = api.task_assignment_generation(task)
     delivered = datetime.fromisoformat(record["materialized_at"].replace("Z", "+00:00"))
-    _require(type(record["task_generation"]) is int and record["task_generation"] == generation
+    _require(type(record["task_generation"]) is int and record["status"] == "materialized"
              and delivered.tzinfo and not task.get("pending_review_decision"),
              "unverified return")
     blockers = [b for b in state.get("blockers", [])
@@ -423,6 +484,10 @@ def _validate_return_blockers(api, state, task):
         and not (b.get("operator_hold") or b.get("manual_hold"))
         and datetime.fromisoformat(b["created_at"].replace("Z", "+00:00")) > delivered
         for b in blockers), "missing or inconsistent owner blocker after return")
+    source = task
+    if record["task_generation"] != generation:
+        source = _audited_return_source(api, task, record, delivered, blockers)
+    api._dependency_contract_validate_review_requeue(task["id"], source)
 
 
 def _prepare(api, state, task_id, expected_sha256, changes, reason):
