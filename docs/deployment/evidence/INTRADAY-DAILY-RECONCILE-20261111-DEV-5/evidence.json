@@ -4,8 +4,8 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "base_commit": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
-  "tested_source_commit": "6cae5cc8d0e8726b0171b267778ff9a628f896f2",
+  "base_commit": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
+  "tested_source_commit": "a7accfd5a6fd36ed338789925f0b389edb61531a",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -18,7 +18,7 @@
       "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
       "scripts/report_intraday_reconciliation.py build_report (write=False)"
     ],
-    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c.",
+    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev 3565db14a68c8d7e63f4f937addaefb0d05bffa8.",
     "caller_check": "Searched services/, scripts/, and acceptance/ for _extract_run_file_markets, _resolve_official_row, OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
     "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
   },
@@ -239,6 +239,11 @@
         "reopen_fcf71bb4ef": "P1-1: other-day normalized_row suppressed same-day outer meta market, available_time, and close=105 (pass/271 bars); P1-2: body volume_shares with invalid higher-precedence trade_date/as_of_date skipped as missing_required_field (pass/271 bars); P1-3: run_files used volume_lots and dropped differing formal volume_shares=999 (pass/271 bars while daily_bars quarantined).",
         "candidate_6cae5cc8d0": "P1-1: _extract_run_file_market_evidence and _resolve_meta_formal_identity/_resolve_meta_formal_details evaluate self-proving same-stock/same-day outer metadata independently of other-day or foreign normalized_row (quarantining market/OHLCV conflicts and holding 2099/11:00Z pending_official before passing at 12:00Z across all 6 paths while refusing cross-day borrowing). P1-2: _skip_category and OfficialDaily._read_snapshot unify volume_shares complete-row handling so invalid higher-precedence dates quarantine as conflicting_official_symbol_identity (missing_required_field=0, 0 bars). P1-3: OfficialDaily._read_snapshot preserves differing formal body_formal volume_shares alongside volume_lots, quarantining conflicting_official_rows (0 bars) on both run_files and daily_bars while volume_shares=27100000 and lots-only controls pass (271 bars)."
       },
+      "effective_metadata_partial_norm_merge_repro": {
+        "scenario": "Repro 1: dateless 2330.TPEX body paired with partial normalized_row={'symbol':'2330.TPEX','trade_date':DAY}, coarse-TW body, norm trade_date-only, outer meta trade_date, and single-line cross-market (both orders, dict/json_str). Repro 2: partial normalized_row OHLCV overrides (close=105, volume=26000000, open=101, high=106, low=98, keep_date False/True) and available_time gates ('2099-11-10T11:00:00Z', DAY+'T11:00:00Z', naive, malformed), plus legal aliases, coarse 2330.TW no-guess, cross-stock/cross-day no-borrow, and provisional/skip controls.",
+        "reopen_df88791c5c": "run_files dropped dateless body + partial normalized_row (missing_required_field=1) and ignored partial normalized_row OHLCV/available_time overrides even on dated bodies, passing build_report, initial reconcile, readmit_after_refetch, and prior pass/readmitted reruns (271 bars) while daily_bars (effective_metadata -> DailyBarsStore) quarantined or held pending_official (0 bars).",
+        "candidate_a7accfd5a6": "_resolve_merged_formal_identity, from_merged_body, emit_formal_pair, and OfficialDaily._read_snapshot resolve compatible {**body, **normalized_row} rows in parity with effective_metadata while preserving independent body/norm/meta contradiction evidence and strict cross-stock/cross-day/envelope no-borrow guards across daily_bars, run_files (full/scoped), build_report, initial reconcile, readmit_after_refetch, and reruns."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -265,6 +270,7 @@
         "Independent body/envelope formal resolution and explicit outer-date symbol gating: _resolve_envelope_formal_identity + _resolve_body_formal_identity + emit_formal_pair resolve body and envelope independently before selection (preserving cross-market, OHLCV, and available_time evidence regardless of trade_date/as_of_date/volume_shares spelling or prior-day/foreign norm) and reject outer symbol/symbol_canonical adoption when outer explicit trade dates disagree across build_report, initial reconcile, readmit_after_refetch, and reruns.",
         "Body invalid higher-precedence date conflict isolation, bidirectional complete-body raw/canonical conflict emission (no foreign OHLCV/market borrowing), and independent outer meta validation under foreign normalized_row across build_report, full/scoped run_files, initial reconcile, readmit_after_refetch, and prior pass/readmitted reruns.",
         "Independent same-day outer meta market/OHLCV/available_time validation under other-day or foreign normalized_row (no cross-day borrow), unified volume_shares invalid higher-precedence date quarantine, and same-code volume_lots vs differing formal volume_shares conflict preservation across run_files and daily_bars.",
+        "Partial normalized_row + body merge parity (_resolve_merged_formal_identity) for cross-market, OHLCV overrides, and available_time gates per effective_metadata ({**body, **normalized_row}) without masking independent contradictions or borrowing across stocks/days.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -275,7 +281,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 501,
+      "passed": 546,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -288,8 +294,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (501 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 678,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (546 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 723,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
@@ -319,6 +325,6 @@
   },
   "residual_findings": [
     "Out-of-scope CI finding observed on PR #9025 job 153863745697 (Test sweep shard 0): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day failed with 'assert None is not None'; untouched by this task and flagged for coordinator classification.",
-    "Out-of-scope CI finding observed on PR #9025 job 154882865027 (Test sweep shard 1): scripts/test_verify_evolution_owner_recount.py:4967,5001 (test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps) fails because hardcoded future_ts='2026-12-18T03:00:00Z' is no longer in the future; untouched by this task and flagged for coordinator classification."
+    "Out-of-scope CI finding observed on PR #9025 job 154882865027 (Test sweep shard 1): scripts/test_verify_evolution_owner_recount.py:4967,5001 (test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps) fails because hardcoded future_ts='2026-12-18T03:00:00Z' is no longer in the future; fixed on origin/dev (3565db14a6, PR #9055) and merged into this branch."
   ]
 }
