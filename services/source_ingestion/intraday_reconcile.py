@@ -2195,130 +2195,72 @@ class OfficialDaily:
                 conflict_market_claims=conflict_claims,
             ))
 
-        def emit_other_day_conflict(
-            formal_row: _FormalRunFileRow,
+        def emit_other_day_conflicts(
+            candidates: Sequence[_FormalRunFileRow | None],
             formal_body: Mapping[str, Any],
             norm_map: Mapping[str, Any] | None,
             meta_map: Mapping[str, Any],
             ref: Mapping[str, Any],
         ) -> None:
-            formal_sym = formal_row.symbol
-            formal_day = formal_row.day
-            observe_day(formal_day)
-            append_conflict_row(formal_sym, formal_day, formal_row.vals, ref, claims=formal_row.market_claims)
-            if formal_row.symbol_conflict:
-                raw_conflict_sym = _raw_conflict_symbol(formal_row, formal_body, norm_map, meta_map)
-                if raw_conflict_sym is not None:
-                    raw_venue = _venue_market(raw_conflict_sym)
-                    raw_claims = (raw_venue,) if raw_venue is not None else ()
-                    append_conflict_row(raw_conflict_sym, formal_day, formal_row.vals, ref, claims=raw_claims)
-                canon_conflict_sym = _canonical_conflict_symbol(formal_row, formal_body, norm_map, meta_map)
-                if (
-                    canon_conflict_sym is not None
-                    and (raw_conflict_sym is None or _bare(canon_conflict_sym) != _bare(raw_conflict_sym))
-                ):
-                    append_conflict_row(canon_conflict_sym, formal_day, formal_row.vals, ref)
+            grouped: dict[tuple[str, str, tuple[Decimal, ...]], dict[str, Any]] = {}
 
-        def emit_formal_row(
-            formal_row: _FormalRunFileRow,
-            formal_day: str,
-            formal_body: Mapping[str, Any],
-            norm_map: Mapping[str, Any] | None,
-            meta_map: Mapping[str, Any],
-            ref: Mapping[str, Any],
-            *,
-            other_day_formal: bool = False,
-            skip_canon_bare: str | None = None,
-        ) -> None:
-            formal_sym = formal_row.symbol
-            if is_selected(formal_sym, formal_day):
-                f_claims, f_conflict_claims, f_avail, _, f_id_conflict = _resolve_same_day_formal_row_details_state(
-                    formal_row, formal_day, formal_body, norm_map, meta_map,
-                    other_day_formal=other_day_formal,
-                )
-                bucket = rows if report is None else report.rows[formal_day]
-                bucket.append(OfficialRow(
-                    _bare(formal_sym), formal_day, *formal_row.vals, f_avail,
-                    dict(ref),
-                    f_claims[0] if (len(f_claims) == 1 and not other_day_formal) else None,
-                    market_claims=f_claims,
-                    identity_conflict=f_id_conflict,
-                    conflict_market_claims=f_conflict_claims,
-                ))
-                emitted_vals: set[tuple[Decimal, ...]] = {tuple(formal_row.vals)}
-                for alt_val in formal_row.alt_vals:
-                    if alt_val not in emitted_vals:
-                        bucket.append(OfficialRow(
-                            _bare(formal_sym), formal_day, *alt_val, f_avail,
-                            dict(ref),
-                            f_claims[0] if (len(f_claims) == 1 and not other_day_formal) else None,
-                            market_claims=f_claims,
-                            identity_conflict=f_id_conflict,
-                            conflict_market_claims=f_conflict_claims,
-                        ))
-                        emitted_vals.add(alt_val)
-                if formal_row.from_envelope and formal_body is not norm_map and formal_body:
-                    body_formal = _resolve_body_formal_identity(formal_body)
+            def _add_conflict(
+                target_sym: str,
+                target_day: str,
+                row_vals: tuple[Decimal, ...],
+                claims: Iterable[str],
+                conflict_claims: Iterable[str] = (),
+            ) -> None:
+                key = (target_day, _bare(target_sym), row_vals)
+                entry = grouped.get(key)
+                if entry is None:
+                    grouped[key] = {
+                        "symbol": target_sym,
+                        "claims": set(claims),
+                        "conflict_claims": set(conflict_claims),
+                    }
+                else:
+                    entry["claims"].update(claims)
+                    entry["conflict_claims"].update(conflict_claims)
+
+            for cand in candidates:
+                if cand is None:
+                    continue
+                formal_sym = cand.symbol
+                formal_day = cand.day
+                observe_day(formal_day)
+                for cand_val in (tuple(cand.vals), *cand.alt_vals):
+                    _add_conflict(
+                        formal_sym,
+                        formal_day,
+                        cand_val,
+                        cand.market_claims,
+                        cand.conflict_market_claims,
+                    )
+                if cand.symbol_conflict:
+                    raw_conflict_sym = _raw_conflict_symbol(cand, formal_body, norm_map, meta_map)
+                    if raw_conflict_sym is not None:
+                        raw_venue = _venue_market(raw_conflict_sym)
+                        raw_claims = (raw_venue,) if raw_venue is not None else ()
+                        _add_conflict(raw_conflict_sym, formal_day, tuple(cand.vals), raw_claims)
+                    canon_conflict_sym = _canonical_conflict_symbol(cand, formal_body, norm_map, meta_map)
                     if (
-                        body_formal is not None
-                        and body_formal.day == formal_day
-                        and _bare(body_formal.symbol) == _bare(formal_sym)
-                        and not _effective_trading_status_is_not_traded(
-                            formal_body, norm_map, meta_map, _bare(body_formal.symbol), body_formal.day
-                        )
+                        canon_conflict_sym is not None
+                        and (raw_conflict_sym is None or _bare(canon_conflict_sym) != _bare(raw_conflict_sym))
                     ):
-                        b_claims = body_formal.market_claims
-                        for cand_val in (tuple(body_formal.vals), *body_formal.alt_vals):
-                            if cand_val not in emitted_vals:
-                                bucket.append(OfficialRow(
-                                    _bare(body_formal.symbol), formal_day, *cand_val, f_avail,
-                                    dict(ref),
-                                    b_claims[0] if len(b_claims) == 1 else None,
-                                    market_claims=b_claims,
-                                    identity_conflict=f_id_conflict or body_formal.symbol_conflict,
-                                ))
-                                emitted_vals.add(cand_val)
-            if formal_row.from_envelope and formal_body is not norm_map and formal_body:
-                bf = _resolve_body_formal_identity(formal_body)
-                if (
-                    bf is not None
-                    and bf.day == formal_day
-                    and _bare(bf.symbol) == _bare(formal_sym)
-                    and bf.symbol_conflict
-                    and not _effective_trading_status_is_not_traded(
-                        formal_body, norm_map, meta_map, _bare(bf.symbol), bf.day
-                    )
-                ):
-                    bf_raw_sym = _raw_conflict_symbol(bf, formal_body, norm_map, meta_map)
-                    if bf_raw_sym is not None:
-                        bf_raw_venue = _venue_market(bf_raw_sym)
-                        bf_raw_claims = (bf_raw_venue,) if bf_raw_venue is not None else ()
-                        append_conflict_row(
-                            bf_raw_sym, formal_day, bf.vals, ref,
-                            claims=bf_raw_claims, with_primary_market=True,
-                        )
-            if formal_row.symbol_conflict:
-                raw_conflict_sym = _raw_conflict_symbol(formal_row, formal_body, norm_map, meta_map)
-                if raw_conflict_sym is not None and (
-                    skip_canon_bare is None or _bare(raw_conflict_sym) != skip_canon_bare
-                ):
-                    raw_venue = _venue_market(raw_conflict_sym)
-                    raw_claims = (raw_venue,) if raw_venue is not None else ()
-                    append_conflict_row(
-                        raw_conflict_sym, formal_day, formal_row.vals, ref,
-                        claims=raw_claims, with_primary_market=True,
-                    )
-                canon_conflict_sym = _canonical_conflict_symbol(formal_row, formal_body, norm_map, meta_map)
-                if (
-                    canon_conflict_sym is not None
-                    and (raw_conflict_sym is None or _bare(canon_conflict_sym) != _bare(raw_conflict_sym))
-                    and (skip_canon_bare is None or _bare(canon_conflict_sym) != skip_canon_bare)
-                ):
-                    append_conflict_row(canon_conflict_sym, formal_day, formal_row.vals, ref)
-            if not formal_row.from_envelope:
-                canon_sym = _resolve_same_day_canonical_symbol(formal_sym, formal_day, formal_body, meta_map)
-                if canon_sym is not None and (skip_canon_bare is None or _bare(canon_sym) != skip_canon_bare):
-                    append_conflict_row(canon_sym, formal_day, formal_row.vals, ref)
+                        _add_conflict(canon_conflict_sym, formal_day, tuple(cand.vals), ())
+
+            for (target_day, _, row_vals), entry in grouped.items():
+                claims_set: set[str] = entry["claims"]
+                conflict_set: set[str] = entry["conflict_claims"] - claims_set
+                append_conflict_row(
+                    entry["symbol"],
+                    target_day,
+                    row_vals,
+                    ref,
+                    claims=tuple(sorted(claims_set)),
+                    conflict_claims=tuple(sorted(conflict_set)),
+                )
 
         def emit_formal_pair(
             env_formal: _FormalRunFileRow | None,
@@ -2335,102 +2277,158 @@ class OfficialDaily:
             if env_formal is None and merged_formal is not None:
                 env_formal = merged_formal
                 merged_formal = None
+            normal_candidates: list[tuple[_FormalRunFileRow, bool]] = []
+            other_day_conflicts: list[_FormalRunFileRow] = []
             if env_formal is not None and body_formal is not None:
                 if env_formal.day != body_formal.day:
                     if expected_day is not None and body_formal.day != expected_day:
-                        emit_other_day_conflict(env_formal, formal_body, norm_map, meta_map, ref)
-                        emit_other_day_conflict(body_formal, formal_body, norm_map, meta_map, ref)
+                        other_day_conflicts.extend((env_formal, body_formal))
                     else:
-                        observe_day(body_formal.day)
-                        emit_formal_row(
-                            body_formal, body_formal.day, formal_body, norm_map, meta_map, ref,
-                            other_day_formal=True,
-                        )
-                        emit_other_day_conflict(env_formal, formal_body, norm_map, meta_map, ref)
+                        normal_candidates.append((body_formal, True))
+                        other_day_conflicts.append(env_formal)
                 else:
                     if expected_day is not None and env_formal.day != expected_day:
-                        emit_other_day_conflict(env_formal, formal_body, norm_map, meta_map, ref)
-                        if (
-                            _bare(body_formal.symbol) != _bare(env_formal.symbol)
-                            or tuple(body_formal.vals) != tuple(env_formal.vals)
-                            or body_formal.alt_vals != env_formal.alt_vals
-                        ):
-                            emit_other_day_conflict(body_formal, formal_body, norm_map, meta_map, ref)
+                        other_day_conflicts.extend((env_formal, body_formal))
                     else:
-                        observe_day(env_formal.day)
-                        emit_formal_row(env_formal, env_formal.day, formal_body, norm_map, meta_map, ref)
-                        if _bare(env_formal.symbol) != _bare(body_formal.symbol):
-                            emit_formal_row(
-                                body_formal, body_formal.day, formal_body, norm_map, meta_map, ref,
-                                skip_canon_bare=_bare(env_formal.symbol),
-                            )
+                        normal_candidates.append((env_formal, False))
+                        normal_candidates.append((body_formal, False))
             elif env_formal is not None:
                 if expected_day is not None and env_formal.day != expected_day:
-                    emit_other_day_conflict(env_formal, formal_body, norm_map, meta_map, ref)
+                    other_day_conflicts.append(env_formal)
                 else:
-                    observe_day(env_formal.day)
-                    emit_formal_row(env_formal, env_formal.day, formal_body, norm_map, meta_map, ref)
+                    normal_candidates.append((env_formal, False))
             elif body_formal is not None:
                 if expected_day is not None and body_formal.day != expected_day:
-                    emit_other_day_conflict(body_formal, formal_body, norm_map, meta_map, ref)
+                    other_day_conflicts.append(body_formal)
                 else:
-                    observe_day(body_formal.day)
-                    emit_formal_row(body_formal, body_formal.day, formal_body, norm_map, meta_map, ref)
+                    normal_candidates.append((body_formal, False))
             if meta_formal is not None:
-                meta_sig = (meta_formal.day, _bare(meta_formal.symbol), tuple(meta_formal.vals), meta_formal.alt_vals)
-                redundant = any(
-                    f is not None and (f.day, _bare(f.symbol), tuple(f.vals), f.alt_vals) == meta_sig
-                    for f in (env_formal, body_formal)
-                )
-                if not redundant:
-                    if expected_day is not None and meta_formal.day != expected_day:
-                        emit_other_day_conflict(meta_formal, formal_body, norm_map, meta_map, ref)
-                    else:
-                        observe_day(meta_formal.day)
-                        other_day_exists = any(
-                            f is not None and f.day != meta_formal.day
-                            for f in (env_formal, body_formal)
-                        )
-                        skip_bare = (
-                            _bare(env_formal.symbol)
-                            if (env_formal is not None and env_formal.day == meta_formal.day)
-                            else None
-                        )
-                        emit_formal_row(
-                            meta_formal, meta_formal.day, formal_body, norm_map, meta_map, ref,
-                            other_day_formal=other_day_exists,
-                            skip_canon_bare=skip_bare,
-                        )
+                if expected_day is not None and meta_formal.day != expected_day:
+                    other_day_conflicts.append(meta_formal)
+                else:
+                    other_day_exists = any(
+                        f is not None and f.day != meta_formal.day
+                        for f in (env_formal, body_formal)
+                    )
+                    normal_candidates.append((meta_formal, other_day_exists))
             if merged_formal is not None:
-                merged_sig = (
-                    merged_formal.day,
-                    _bare(merged_formal.symbol),
-                    tuple(merged_formal.vals),
-                    merged_formal.alt_vals,
+                if expected_day is not None and merged_formal.day != expected_day:
+                    other_day_conflicts.append(merged_formal)
+                else:
+                    other_day_exists = any(
+                        f is not None and f.day != merged_formal.day
+                        for f in (env_formal, body_formal, meta_formal)
+                    )
+                    normal_candidates.append((merged_formal, other_day_exists))
+
+            merged_normal: dict[tuple[str, str, tuple[Decimal, ...]], dict[str, Any]] = {}
+            for cand, cand_other_day in normal_candidates:
+                observe_day(cand.day)
+                if not is_selected(cand.symbol, cand.day):
+                    continue
+                f_claims, f_conflict_claims, f_avail, f_bad, f_id_conflict = _resolve_same_day_formal_row_details_state(
+                    cand, cand.day, formal_body, norm_map, meta_map,
+                    other_day_formal=cand_other_day,
                 )
-                redundant = any(
-                    f is not None and (f.day, _bare(f.symbol), tuple(f.vals), f.alt_vals) == merged_sig
-                    for f in (env_formal, body_formal, meta_formal)
-                )
-                if not redundant:
-                    if expected_day is not None and merged_formal.day != expected_day:
-                        emit_other_day_conflict(merged_formal, formal_body, norm_map, meta_map, ref)
+                cand_bare = _bare(cand.symbol)
+                for cand_val in (tuple(cand.vals), *cand.alt_vals):
+                    key = (cand.day, cand_bare, cand_val)
+                    entry = merged_normal.get(key)
+                    if entry is None:
+                        merged_normal[key] = {
+                            "bare": cand_bare,
+                            "claims": set(f_claims),
+                            "conflict_claims": set(f_conflict_claims),
+                            "avail_state": (f_avail, f_bad),
+                            "identity_conflict": f_id_conflict,
+                            "suppress_primary_market": cand_other_day,
+                        }
                     else:
-                        observe_day(merged_formal.day)
-                        other_day_exists = any(
-                            f is not None and f.day != merged_formal.day
-                            for f in (env_formal, body_formal, meta_formal)
+                        entry["claims"].update(f_claims)
+                        entry["conflict_claims"].update(f_conflict_claims)
+                        entry["avail_state"] = _merge_avail_states(entry["avail_state"], (f_avail, f_bad))
+                        entry["identity_conflict"] = entry["identity_conflict"] or f_id_conflict
+                        entry["suppress_primary_market"] = entry["suppress_primary_market"] and cand_other_day
+
+            selected_normal_bares = {(d, b) for (d, b, _) in merged_normal}
+            secondary_conflicts: dict[tuple[str, str, tuple[Decimal, ...]], dict[str, Any]] = {}
+
+            def _record_secondary_conflict(
+                target_sym: str | None,
+                target_day: str,
+                row_vals: tuple[Decimal, ...],
+                sec_claims: tuple[str, ...] = (),
+                *,
+                with_primary_market: bool = False,
+            ) -> None:
+                if target_sym is None:
+                    return
+                sec_bare = _bare(target_sym)
+                if (target_day, sec_bare) in selected_normal_bares:
+                    for (m_day, m_bare, _), m_entry in merged_normal.items():
+                        if m_day == target_day and m_bare == sec_bare:
+                            m_entry["identity_conflict"] = True
+                            m_entry["claims"].update(sec_claims)
+                    return
+                key = (target_day, sec_bare, row_vals)
+                sec_entry = secondary_conflicts.get(key)
+                if sec_entry is None:
+                    secondary_conflicts[key] = {
+                        "symbol": target_sym,
+                        "claims": set(sec_claims),
+                        "with_primary_market": with_primary_market,
+                    }
+                else:
+                    sec_entry["claims"].update(sec_claims)
+                    sec_entry["with_primary_market"] = sec_entry["with_primary_market"] or with_primary_market
+
+            for cand, _ in normal_candidates:
+                if cand.symbol_conflict:
+                    raw_conflict_sym = _raw_conflict_symbol(cand, formal_body, norm_map, meta_map)
+                    if raw_conflict_sym is not None:
+                        raw_venue = _venue_market(raw_conflict_sym)
+                        raw_claims = (raw_venue,) if raw_venue is not None else ()
+                        _record_secondary_conflict(
+                            raw_conflict_sym, cand.day, tuple(cand.vals),
+                            raw_claims, with_primary_market=True,
                         )
-                        skip_bare = (
-                            _bare(env_formal.symbol)
-                            if (env_formal is not None and env_formal.day == merged_formal.day)
-                            else None
-                        )
-                        emit_formal_row(
-                            merged_formal, merged_formal.day, formal_body, norm_map, meta_map, ref,
-                            other_day_formal=other_day_exists,
-                            skip_canon_bare=skip_bare,
-                        )
+                    canon_conflict_sym = _canonical_conflict_symbol(cand, formal_body, norm_map, meta_map)
+                    if (
+                        canon_conflict_sym is not None
+                        and (raw_conflict_sym is None or _bare(canon_conflict_sym) != _bare(raw_conflict_sym))
+                    ):
+                        _record_secondary_conflict(canon_conflict_sym, cand.day, tuple(cand.vals))
+                if not cand.from_envelope:
+                    canon_sym = _resolve_same_day_canonical_symbol(cand.symbol, cand.day, formal_body, meta_map)
+                    if canon_sym is not None:
+                        _record_secondary_conflict(canon_sym, cand.day, tuple(cand.vals))
+
+            for (row_day, row_bare, row_vals), entry in merged_normal.items():
+                claims_t = tuple(sorted(entry["claims"]))
+                conflict_t = tuple(sorted(entry["conflict_claims"] - entry["claims"]))
+                avail_t = None if entry["avail_state"][1] else entry["avail_state"][0]
+                bucket = rows if report is None else report.rows[row_day]
+                bucket.append(OfficialRow(
+                    row_bare, row_day, *row_vals, avail_t,
+                    dict(ref),
+                    claims_t[0] if (len(claims_t) == 1 and not entry["suppress_primary_market"]) else None,
+                    market_claims=claims_t,
+                    identity_conflict=entry["identity_conflict"],
+                    conflict_market_claims=conflict_t,
+                ))
+
+            for (sec_day, _, sec_vals), sec_entry in secondary_conflicts.items():
+                append_conflict_row(
+                    sec_entry["symbol"],
+                    sec_day,
+                    sec_vals,
+                    ref,
+                    claims=tuple(sorted(sec_entry["claims"])),
+                    with_primary_market=sec_entry["with_primary_market"],
+                )
+
+            if other_day_conflicts:
+                emit_other_day_conflicts(other_day_conflicts, formal_body, norm_map, meta_map, ref)
 
         for path in _run_file_paths(base):
             for number, line in _jsonl_lines(path):
@@ -2506,6 +2504,7 @@ class OfficialDaily:
                     if (
                         body_formal is not None
                         and composed_formal is not None
+                        and body_formal.day != composed_formal.day
                         and _norm_supplies_explicit_trade_day(formal_body, norm, meta) == composed_formal.day
                     ):
                         body_formal = None
@@ -2655,33 +2654,69 @@ class OfficialDaily:
                             conflict_market_claims=conflict_claims,
                         ))
                         emitted_same_target_vals: set[tuple[Decimal, ...]] = {tuple(vals)}
-                        for cand_formal, (f_claims, f_conflict_claims, f_avail, _, f_id_conflict) in formal_results:
+                        alt_normal: dict[tuple[Decimal, ...], dict[str, Any]] = {}
+                        for cand_formal, (f_claims, f_conflict_claims, f_avail, f_bad, f_id_conflict) in formal_results:
                             for cand_val in (tuple(cand_formal.vals), *cand_formal.alt_vals):
-                                if cand_val not in emitted_same_target_vals:
-                                    bucket.append(OfficialRow(
-                                        _bare(cand_formal.symbol), day, *cand_val, f_avail,
-                                        dict(ref),
-                                        f_claims[0] if len(f_claims) == 1 else None,
-                                        market_claims=f_claims,
-                                        identity_conflict=f_id_conflict,
-                                        conflict_market_claims=f_conflict_claims,
-                                    ))
-                                    emitted_same_target_vals.add(cand_val)
+                                if cand_val in emitted_same_target_vals:
+                                    continue
+                                alt_entry = alt_normal.get(cand_val)
+                                if alt_entry is None:
+                                    alt_normal[cand_val] = {
+                                        "symbol": cand_formal.symbol,
+                                        "claims": set(f_claims),
+                                        "conflict_claims": set(f_conflict_claims),
+                                        "avail_state": (f_avail, f_bad),
+                                        "identity_conflict": f_id_conflict,
+                                    }
+                                else:
+                                    alt_entry["claims"].update(f_claims)
+                                    alt_entry["conflict_claims"].update(f_conflict_claims)
+                                    alt_entry["avail_state"] = _merge_avail_states(
+                                        alt_entry["avail_state"], (f_avail, f_bad)
+                                    )
+                                    alt_entry["identity_conflict"] = alt_entry["identity_conflict"] or f_id_conflict
                         if (
                             same_day_body_formal is not None
                             and _bare(same_day_body_formal.symbol) == _bare(sym)
                         ):
-                            b_claims = tuple(sorted(set(claims) | set(same_day_body_formal.market_claims)))
+                            b_claims_all = set(claims) | set(same_day_body_formal.market_claims)
+                            b_id_conflict = identity_conflict or same_day_body_formal.symbol_conflict
                             for cand_val in (tuple(same_day_body_formal.vals), *same_day_body_formal.alt_vals):
-                                if cand_val not in emitted_same_target_vals:
-                                    bucket.append(OfficialRow(
-                                        _bare(same_day_body_formal.symbol), day, *cand_val, avail,
-                                        dict(ref),
-                                        b_claims[0] if (len(b_claims) == 1 and not has_other_day_formal) else None,
-                                        market_claims=b_claims,
-                                        identity_conflict=identity_conflict or same_day_body_formal.symbol_conflict,
-                                    ))
-                                    emitted_same_target_vals.add(cand_val)
+                                if cand_val in emitted_same_target_vals:
+                                    continue
+                                alt_entry = alt_normal.get(cand_val)
+                                if alt_entry is None:
+                                    alt_normal[cand_val] = {
+                                        "symbol": same_day_body_formal.symbol,
+                                        "claims": set(b_claims_all),
+                                        "conflict_claims": set(),
+                                        "avail_state": (avail, avail_malformed),
+                                        "identity_conflict": b_id_conflict,
+                                        "suppress_primary_market": has_other_day_formal,
+                                    }
+                                else:
+                                    alt_entry["claims"].update(b_claims_all)
+                                    alt_entry["avail_state"] = _merge_avail_states(
+                                        alt_entry["avail_state"], (avail, avail_malformed)
+                                    )
+                                    alt_entry["identity_conflict"] = alt_entry["identity_conflict"] or b_id_conflict
+                                    if "suppress_primary_market" in alt_entry:
+                                        alt_entry["suppress_primary_market"] = (
+                                            alt_entry["suppress_primary_market"] and has_other_day_formal
+                                        )
+                        for cand_val, alt_entry in alt_normal.items():
+                            c_claims = tuple(sorted(alt_entry["claims"]))
+                            c_conflict = tuple(sorted(alt_entry["conflict_claims"] - alt_entry["claims"]))
+                            c_avail = None if alt_entry["avail_state"][1] else alt_entry["avail_state"][0]
+                            suppress = bool(alt_entry.get("suppress_primary_market", False))
+                            bucket.append(OfficialRow(
+                                _bare(alt_entry["symbol"]), day, *cand_val, c_avail,
+                                dict(ref),
+                                c_claims[0] if (len(c_claims) == 1 and not suppress) else None,
+                                market_claims=c_claims,
+                                identity_conflict=alt_entry["identity_conflict"],
+                                conflict_market_claims=c_conflict,
+                            ))
                     emitted_extra_bares: set[str] = {_bare(sym)}
 
                     def emit_extra(
@@ -2703,20 +2738,45 @@ class OfficialDaily:
                             avail_at=avail_at, claims=claims, with_primary_market=with_primary_market,
                         )
 
+                    extra_grouped: dict[tuple[str, tuple[Decimal, ...]], dict[str, Any]] = {}
                     for extra_formal in (same_day_formal, same_day_meta_formal, same_day_merged_formal):
                         if extra_formal is None:
                             continue
                         extra_bare = _bare(extra_formal.symbol)
-                        if extra_bare not in emitted_extra_bares:
-                            emitted_extra_bares.add(extra_bare)
-                            if is_selected(extra_formal.symbol, day):
-                                ef_claims, ef_conflict_claims, ef_avail, _, _ = _resolve_same_day_formal_row_details_state(
-                                    extra_formal, day, formal_body, norm, meta
+                        if extra_bare in emitted_extra_bares:
+                            continue
+                        if is_selected(extra_formal.symbol, day):
+                            ef_claims, ef_conflict_claims, ef_avail, ef_bad, _ = _resolve_same_day_formal_row_details_state(
+                                extra_formal, day, formal_body, norm, meta
+                            )
+                            key = (extra_bare, tuple(extra_formal.vals))
+                            extra_entry = extra_grouped.get(key)
+                            if extra_entry is None:
+                                extra_grouped[key] = {
+                                    "symbol": extra_formal.symbol,
+                                    "vals": extra_formal.vals,
+                                    "claims": set(ef_claims),
+                                    "conflict_claims": set(ef_conflict_claims),
+                                    "avail_state": (ef_avail, ef_bad),
+                                }
+                            else:
+                                extra_entry["claims"].update(ef_claims)
+                                extra_entry["conflict_claims"].update(ef_conflict_claims)
+                                extra_entry["avail_state"] = _merge_avail_states(
+                                    extra_entry["avail_state"], (ef_avail, ef_bad)
                                 )
-                                append_conflict_row(
-                                    extra_formal.symbol, day, extra_formal.vals, ref,
-                                    avail_at=ef_avail, claims=ef_claims, conflict_claims=ef_conflict_claims,
-                                )
+                    for (extra_bare, _), extra_entry in extra_grouped.items():
+                        emitted_extra_bares.add(extra_bare)
+                        ef_claims_t = tuple(sorted(extra_entry["claims"]))
+                        ef_conflict_t = tuple(sorted(extra_entry["conflict_claims"] - extra_entry["claims"]))
+                        ef_avail = None if extra_entry["avail_state"][1] else extra_entry["avail_state"][0]
+                        append_conflict_row(
+                            extra_entry["symbol"], day, extra_entry["vals"], ref,
+                            avail_at=ef_avail, claims=ef_claims_t, conflict_claims=ef_conflict_t,
+                        )
+                    for extra_formal in (same_day_formal, same_day_meta_formal, same_day_merged_formal):
+                        if extra_formal is None:
+                            continue
                         if extra_formal.symbol_conflict:
                             raw_conflict_sym = _raw_conflict_symbol(extra_formal, formal_body, norm, meta)
                             if raw_conflict_sym is not None:
@@ -2735,36 +2795,13 @@ class OfficialDaily:
                     if same_day_body_formal is None and other_day_body_formal is None:
                         emit_extra(_symbol_text(body.get("symbol_canonical")), vals)
                     emit_extra(_resolve_same_day_canonical_symbol(sym, day, body, meta), vals)
-                    if other_day_env_formal is not None:
-                        emit_other_day_conflict(other_day_env_formal, formal_body, norm, meta, ref)
-                    if other_day_body_formal is not None and (
-                        other_day_env_formal is None
-                        or (other_day_body_formal.day, _bare(other_day_body_formal.symbol), tuple(other_day_body_formal.vals))
-                        != (other_day_env_formal.day, _bare(other_day_env_formal.symbol), tuple(other_day_env_formal.vals))
-                    ):
-                        emit_other_day_conflict(other_day_body_formal, formal_body, norm, meta, ref)
-                    if other_day_meta_formal is not None:
-                        meta_other_sig = (
-                            other_day_meta_formal.day,
-                            _bare(other_day_meta_formal.symbol),
-                            tuple(other_day_meta_formal.vals),
-                        )
-                        if all(
-                            f is None or (f.day, _bare(f.symbol), tuple(f.vals)) != meta_other_sig
-                            for f in (other_day_env_formal, other_day_body_formal)
-                        ):
-                            emit_other_day_conflict(other_day_meta_formal, formal_body, norm, meta, ref)
-                    if other_day_merged_formal is not None:
-                        merged_other_sig = (
-                            other_day_merged_formal.day,
-                            _bare(other_day_merged_formal.symbol),
-                            tuple(other_day_merged_formal.vals),
-                        )
-                        if all(
-                            f is None or (f.day, _bare(f.symbol), tuple(f.vals)) != merged_other_sig
-                            for f in (other_day_env_formal, other_day_body_formal, other_day_meta_formal)
-                        ):
-                            emit_other_day_conflict(other_day_merged_formal, formal_body, norm, meta, ref)
+                    emit_other_day_conflicts(
+                        (other_day_env_formal, other_day_body_formal, other_day_meta_formal, other_day_merged_formal),
+                        formal_body,
+                        norm,
+                        meta,
+                        ref,
+                    )
                 else:
                     emit_formal_pair(
                         env_formal, body_formal, formal_body, norm, meta, ref,
