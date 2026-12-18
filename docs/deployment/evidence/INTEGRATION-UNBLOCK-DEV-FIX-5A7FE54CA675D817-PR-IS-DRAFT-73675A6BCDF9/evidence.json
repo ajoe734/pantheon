@@ -1,0 +1,27 @@
+{
+  "task_id": "INTEGRATION-UNBLOCK-DEV-FIX-5A7FE54CA675D817-PR-IS-DRAFT-73675A6BCDF9",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "source_task_id": "DEV-FIX-5A7FE54CA675D817",
+  "source_pr": "https://github.com/ajoe734/pantheon/pull/8936",
+  "base_sha": "bd2f7a3a503c02b354aaec4a95ae7a2cb99da3a0",
+  "approved_head": "a67ff5da7102f3e7558affef2182cee482a60281",
+  "root_cause": "GitHub event 39389417725 converted the unchanged PR to draft at 2026-12-15T03:48:23Z after Claude's review 6343993557. auto_integrator.validate_pr correctly returned pr-is-draft. Approval does not override draft status.",
+  "disposition": "GitHub event 39389886250 closed #8936 at 2026-12-15T03:55:18Z without merging. The branch has no open PR. This repair neither reopened the PR nor pushed to its branch. No change to draft handling is needed.",
+  "coordination": {
+    "class": "RC4 WP4.3",
+    "related_pr": "https://github.com/ajoe734/pantheon/pull/8934",
+    "related_head": "edacb90497cb47a8c3187a49173217a77f7caafb",
+    "conflict": "Both PRs replace the same four codex_home values in .orchestrator/config.json. #8936 preserves account assignments and limits. #8934 changes assignments and a concurrency limit. The event log does not establish why #8936 was closed.",
+    "boundary": "Account policy and changes to .orchestrator/config.json or .orchestrator/test_shared_quota_config.py are outside this repair contract."
+  },
+  "verification": [
+    "gh api repos/ajoe734/pantheon/issues/8936/events and gh pr list --state all --head task/DEV-FIX-5A7FE54CA675D817 returned the draft and closure events and one closed, unmerged PR at the approved head.",
+    "git merge-tree --write-tree --name-only edacb90497cb47a8c3187a49173217a77f7caafb a67ff5da7102f3e7558affef2182cee482a60281 exited 1 with a content conflict only in .orchestrator/config.json.",
+    "Compared the three committed configs in memory using supervisor.provider_account_id. One home per CLI and account, distinct across accounts, failed on the base and held independently on both PR heads.",
+    ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_auto_integrator.py passed 191 tests and 704 subtests."
+  ],
+  "residual_findings_outside_scope": [
+    "After GitHub closure the source task still showed review_approved. Its coordinator must reconcile the withdrawn delivery and retain the generic per-CLI account regression test obligation, which #8934 does not include. No runtime or login health was tested."
+  ]
+}
