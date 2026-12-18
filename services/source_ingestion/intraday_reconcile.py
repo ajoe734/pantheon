@@ -416,6 +416,47 @@ def _resolve_formal_daily_bars_day(sources: Sequence[Mapping[str, Any]]) -> str 
     return None
 
 
+def _trading_status_is_not_traded(sources: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True when the highest-precedence present ``trading_status`` is ``not_traded``."""
+    for src in sources:
+        val = src.get("trading_status")
+        if val not in (None, ""):
+            return val == "not_traded"
+    return False
+
+
+def _body_has_not_traded_status(
+    body: Mapping[str, Any],
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+    target_bare: str,
+    target_day: str,
+) -> bool:
+    """True when ``body`` or a compatible envelope source marks the row ``not_traded``."""
+    if body.get("trading_status") == "not_traded":
+        return True
+    sources: list[Mapping[str, Any]] = []
+    if norm is not None and norm is not body and (not target_bare or not _mapping_for_other_symbol(norm, target_bare)):
+        norm_day_ok = (
+            not _mapping_has_other_explicit_day(norm, target_day)
+            if _body_supplies_explicit_trade_day(body, norm, meta, target_bare=target_bare or None) == target_day
+            else not _mapping_for_other_day(norm, target_day)
+        )
+        if norm_day_ok:
+            sources.append(norm)
+    sources.append(body)
+    if meta is not body and (not target_bare or not _mapping_for_other_symbol(meta, target_bare)):
+        meta_only_sym = (_first_valid_symbol((body,)) is None) and (norm is None or _first_valid_symbol((norm,)) is None)
+        meta_day_ok = (
+            not _mapping_has_other_explicit_day(meta, target_day)
+            if meta_only_sym
+            else not _mapping_for_other_day(meta, target_day)
+        )
+        if meta_day_ok:
+            sources.append(meta)
+    return _trading_status_is_not_traded(sources)
+
+
 def _formal_daily_bars_ohlcv_with_sources(
     row: Mapping[str, Any],
     body: Mapping[str, Any] | None,
@@ -427,11 +468,7 @@ def _formal_daily_bars_ohlcv_with_sources(
         tagged.append(("body", body))
     if meta is not None and meta is not row and meta is not body:
         tagged.append(("meta", meta))
-    status = next(
-        (src.get("trading_status") for _, src in tagged if src.get("trading_status") not in (None, "")),
-        None,
-    )
-    if status == "not_traded":
+    if _trading_status_is_not_traded([src for _, src in tagged]):
         return None
     body_used = False
     meta_used = False
@@ -975,7 +1012,11 @@ def _resolve_envelope_formal_identity(
             if body_day is not None:
                 env_day = body_day
                 meta_contributed_day = False
-                meta_day_compatible = not _mapping_for_other_day(meta, env_day)
+                meta_day_compatible = (
+                    not _mapping_has_other_explicit_day(meta, env_day)
+                    if _first_valid_symbol((body,)) is None
+                    else not _mapping_for_other_day(meta, env_day)
+                )
             else:
                 norm_day = _resolve_formal_daily_bars_day((norm,))
                 env_day = norm_day if norm_day is not None else _resolve_formal_daily_bars_day((meta,))
@@ -1181,17 +1222,18 @@ def _resolve_merged_formal_identity(
         else _mapping_for_other_day(norm, env_day)
     ):
         return None
-    if norm is not None and _resolve_formal_daily_bars_day((norm,)) is None:
-        if used_body_day:
+    norm_has_formal_day = norm is not None and _resolve_formal_daily_bars_day((norm,)) is not None
+    if norm is not None and not norm_has_formal_day:
+        if used_body_day or (not meta_contributed_day and meta_contributed_symbol):
             if _mapping_has_other_explicit_day(meta, env_day):
                 return None
         elif _mapping_for_other_day(meta, env_day):
             return None
 
     meta_day_compatible = meta_contributed_day or (
-        (not _mapping_for_other_day(meta, env_day))
-        if (norm is None or used_body_day)
-        else (not _mapping_has_other_explicit_day(meta, env_day))
+        (not _mapping_has_other_explicit_day(meta, env_day))
+        if (meta_contributed_symbol or (norm is not None and norm_has_formal_day and not used_body_day))
+        else (not _mapping_for_other_day(meta, env_day))
     )
     if meta_contributed_symbol and not meta_day_compatible:
         return None
@@ -1912,6 +1954,9 @@ class OfficialDaily:
                         body_formal is not None
                         and body_formal.day == formal_day
                         and _bare(body_formal.symbol) == _bare(formal_sym)
+                        and not _body_has_not_traded_status(
+                            formal_body, norm_map, meta_map, _bare(body_formal.symbol), body_formal.day
+                        )
                     ):
                         b_claims = body_formal.market_claims
                         for cand_val in (tuple(body_formal.vals), *body_formal.alt_vals):
@@ -1931,6 +1976,9 @@ class OfficialDaily:
                     and bf.day == formal_day
                     and _bare(bf.symbol) == _bare(formal_sym)
                     and bf.symbol_conflict
+                    and not _body_has_not_traded_status(
+                        formal_body, norm_map, meta_map, _bare(bf.symbol), bf.day
+                    )
                 ):
                     bf_raw_sym = _raw_conflict_symbol(bf, formal_body, norm_map, meta_map)
                     if bf_raw_sym is not None:
@@ -2139,6 +2187,10 @@ class OfficialDaily:
                         if (provisional or not formal_body or formal_body is norm)
                         else _resolve_body_formal_identity(formal_body)
                     )
+                    if body_formal is not None and _body_has_not_traded_status(
+                        formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day
+                    ):
+                        body_formal = None
                     meta_formal = None if provisional else _resolve_meta_formal_identity(formal_body, norm, meta)
                     merged_formal = None if provisional else _resolve_merged_formal_identity(formal_body, norm, meta)
                     if env_formal is None and body_formal is None and meta_formal is None and merged_formal is None:
@@ -2170,6 +2222,10 @@ class OfficialDaily:
                     if (formal_body and formal_body is not norm)
                     else None
                 )
+                if body_formal is not None and _body_has_not_traded_status(
+                    formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day
+                ):
+                    body_formal = None
                 meta_formal = _resolve_meta_formal_identity(formal_body, norm, meta)
                 merged_formal = _resolve_merged_formal_identity(formal_body, norm, meta)
                 same_day_formal = env_formal if (env_formal is not None and env_formal.day == day) else None
@@ -2199,12 +2255,22 @@ class OfficialDaily:
                             raw_sym = meta["symbol"]
                 sym_ok = _valid_symbol_value(raw_sym)
                 sym = str(raw_sym).strip().upper() if sym_ok else ""
+                body_not_traded = _body_has_not_traded_status(
+                    body, norm, meta, _bare(sym) if sym_ok else "", day
+                )
                 vals = [_dec(body.get(k)) for k in PRICE_FIELDS]
                 body_vol = _official_volume_shares(body)
-                if body_vol is None and body_formal is None and not (body is norm and env_formal is not None):
+                if (
+                    body_vol is None
+                    and not body_not_traded
+                    and body_formal is None
+                    and not (body is norm and env_formal is not None)
+                    and vals[3] is not None
+                    and vals[3] > 0
+                ):
                     body_vol = _dec(body.get("volume_shares"))
                 vals.append(body_vol)
-                body_row_ok = sym_ok and all(v is not None for v in vals)
+                body_row_ok = sym_ok and (not body_not_traded) and all(v is not None for v in vals)
                 if not body_row_ok and env_formal is None and body_formal is None and meta_formal is None and merged_formal is None:
                     if not sym_ok:
                         skip(SKIP_MISSING_FIELD, _skipped_identity(rec, body))
