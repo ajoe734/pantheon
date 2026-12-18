@@ -141,11 +141,21 @@ def test_asyncpg_telemetry_source_filters_watermark_and_snapshot(monkeypatch):
 
 
 _SIGNAL_EVENT_TYPES = ("paper_order_simulated", "paper_fill_simulated", "order_rejection")
+SIGNAL_PG_FIXTURE_IMAGE = "public.ecr.aws/docker/library/postgres:16-alpine"
+SIGNAL_PG_FIXTURE_IMAGES = (
+    SIGNAL_PG_FIXTURE_IMAGE,
+    "mirror.gcr.io/library/postgres:16-alpine",
+)
+_SIGNAL_PG_PULL_RETRY_DELAYS = (3.0,)
 
 
-@pytest.fixture(scope="module")
-def signal_pg_dsn():
-    """The file's opt-in owned loopback PostgreSQL, else a disposable container."""
+def _is_transient_registry_rate_limit(detail: str) -> bool:
+    lower = detail.lower()
+    return any(token in lower for token in ("toomanyrequests", "rate exceeded", "too many requests"))
+
+
+def _signal_pg_dsn():
+    """Yield the opt-in owned loopback PostgreSQL DSN, else start a disposable container."""
     explicit = os.getenv("PROBE_TEST_POSTGRES_DSN") or os.getenv("PANTHEON_TEST_POSTGRES_DSN")
     if explicit:
         yield _validate_owned_loopback_pg_dsn(explicit.strip())
@@ -157,11 +167,33 @@ def signal_pg_dsn():
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     name = f"pantheon-signal-qa-{uuid.uuid4().hex[:10]}"
-    subprocess.run(
-        ["docker", "run", "--rm", "-d", *label_args("pantheon-signal-qa"), "--name", name,
-         "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", "postgres:16-alpine"],
-        check=True, capture_output=True,
-    )
+    failures: list[str] = []
+    container_started = False
+    for image in SIGNAL_PG_FIXTURE_IMAGES:
+        for delay in (*_SIGNAL_PG_PULL_RETRY_DELAYS, None):
+            started = subprocess.run(
+                ["docker", "run", "--rm", "-d", *label_args("pantheon-signal-qa"), "--name", name,
+                 "-e", "POSTGRES_PASSWORD=postgres", "-p", f"127.0.0.1:{port}:5432", image],
+                capture_output=True, text=True,
+            )
+            if started.returncode == 0:
+                container_started = True
+                break
+            detail = (started.stderr or started.stdout or "").strip()
+            failures.append(f"{image} (exit {started.returncode}): {detail or 'no stderr captured'}")
+            if not _is_transient_registry_rate_limit(detail):
+                raise RuntimeError(
+                    f"Failed to start disposable PostgreSQL container ({image}) "
+                    f"with exit code {started.returncode}: {detail or 'no stderr captured'}"
+                )
+            if delay is not None:
+                time.sleep(delay)
+        if container_started:
+            break
+    if not container_started:
+        raise RuntimeError(
+            f"Failed to start disposable PostgreSQL container after rate-limit retries: {'; '.join(failures)}"
+        )
     dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
 
     async def ping():
@@ -180,6 +212,12 @@ def signal_pg_dsn():
         yield dsn
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
+
+
+@pytest.fixture(scope="module")
+def signal_pg_dsn():
+    """The file's opt-in owned loopback PostgreSQL, else a disposable container."""
+    yield from _signal_pg_dsn()
 
 
 def _signal_row(event_id, event_type="paper_order_simulated", signal_id=None, metadata=None, **extra):

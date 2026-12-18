@@ -21,6 +21,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from services.knowledge.evidence.repository import _UNSCOPED
 from services.search.evaluation.replay_context import (
+    PUBLIC_CONTEXT_DETAILS,
     SIGNING_KEY_ENV as SIGNING_KEY_ENV,
     ReplayContextError as _Unreplayable,
     recorded_context as _recorded_context,
@@ -62,6 +63,16 @@ _SERVED_MODES = {
     "lexical": ("full_text", "postgres-fts-v1"),
     "dense": ("semantic", "postgres-pgvector-v1"),
     "hybrid": ("hybrid", "postgres-hybrid-rrf-v1"),
+}
+
+PUBLIC_REPLAY_DETAILS = PUBLIC_CONTEXT_DETAILS | {
+    "contexts must be a mapping", "duplicate query_log_id in batch", "batch identity",
+    "outer query_log_id key", "outer key does not match query_log_id",
+    "invalid append_id cursor", "object does not resolve to one original under the tenant",
+    f"more than {MAX_CANDIDATES}", f"more than {MAX_CANDIDATES} index rows",
+    "first-stage result absent from verified candidate scope", "keyword_terms_require_postgres_retrieval",
+    "refill_time_budget_exceeded", "refill_excluded_id_cap_reached", "refill_round_limit_reached",
+    *(f"expected {ranker}" for _, ranker in _SERVED_MODES.values()),
 }
 
 
@@ -258,7 +269,7 @@ def _iter_candidate_pages(repository: Any, tenant_id: str) -> Iterator[list[Any]
         candidates: list[Any] = []
         for append_id, knowledge_object in page:
             if isinstance(append_id, bool) or not isinstance(append_id, int):
-                raise _Unreplayable("candidate_scope_unavailable", f"invalid append_id cursor: {append_id!r}")
+                raise _Unreplayable("candidate_scope_unavailable", "invalid append_id cursor")
             if append_id <= cursor:
                 raise _Unreplayable(
                     "candidate_scope_unavailable",
@@ -349,7 +360,7 @@ def _authorized_scope(
                     or resolved.evidence_bundle_id != knowledge_object.evidence_bundle_id):
                 raise _Unreplayable(
                     "candidate_scope_mismatch",
-                    f"{object_id} does not resolve to one original under tenant {context.tenant_id}")
+                    "object does not resolve to one original under the tenant")
             authorized[object_id] = (knowledge_object, evidence_item, bundle)
             if len(authorized) > MAX_CANDIDATES:
                 raise _Unreplayable("candidate_scope_exceeds_bound", f"more than {MAX_CANDIDATES}")
@@ -434,10 +445,10 @@ def _rank(
     started = time.perf_counter()
     response = gateway.search(request, context)
     if response.results_incomplete:
-        raise _Unreplayable("ranking_incomplete", str(response.incomplete_reason))
+        raise _Unreplayable("ranking_incomplete", response.incomplete_reason or "")
     rankers = {result.ranker_version for result in response.results}
     if rankers - {expected_ranker}:
-        raise _Unreplayable("unexpected_ranker", ",".join(sorted(rankers)))
+        raise _Unreplayable("unexpected_ranker", f"expected {expected_ranker}")
     if rerank:
         ids = _bm25_rerank(bounded_repo, request.query, context.tenant_id, response.results)[:METRIC_DEPTH]
     else:
@@ -474,7 +485,7 @@ def prepare(
     if dup_batch_ids:
         refusals.append({
             "reason": "access_context_duplicate",
-            "detail": f"duplicate query_log_id in batch: {', '.join(dup_batch_ids)}",
+            "detail": "duplicate query_log_id in batch",
             "query_log_ids": dup_batch_ids,
         })
         return {}, refusals
@@ -533,7 +544,7 @@ def prepare(
             if inner_id != outer_key:
                 refusals.append({
                     "reason": "access_context_mismatch",
-                    "detail": f"outer key {outer_key} != query_log_id {inner_id}",
+                    "detail": "outer key does not match query_log_id",
                     "query_log_ids": sorted({outer_key, inner_id}),
                 })
     return ({}, refusals) if refusals else (prepared, refusals)
@@ -584,8 +595,8 @@ def _replay_prepared(
             except _Unreplayable as exc:
                 _refuse(exc, rows)
                 continue
-            except Exception as exc:  # noqa: BLE001 - reported, never a silent pass
-                _refuse(_Unreplayable("candidate_scope_unavailable", f"{type(exc).__name__}: {exc}"), rows)
+            except Exception:  # noqa: BLE001 - never report backend exception text
+                _refuse(_Unreplayable("candidate_scope_unavailable"), rows)
                 continue
             for mode in modes:
                 try:
@@ -597,8 +608,8 @@ def _replay_prepared(
                 except _Unreplayable as exc:
                     _refuse(exc, rows, mode)
                     continue
-                except Exception as exc:  # noqa: BLE001
-                    _refuse(_Unreplayable("mode_unavailable", f"{type(exc).__name__}: {exc}"), rows, mode)
+                except Exception:  # noqa: BLE001
+                    _refuse(_Unreplayable("mode_unavailable"), rows, mode)
                     continue
                 embedding = mode in ("dense", "hybrid", "hybrid_rerank")
                 ranked.setdefault(identity, []).append({

@@ -1,0 +1,208 @@
+{
+ "schema_version": "task_evidence.v1",
+ "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV-2",
+ "development_for": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+ "owner": "Antigravity2",
+ "reviewer": "Codex",
+ "start_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+ "scope": "source evidence only; offline replay of owner readbacks. No hosted operation, no write, no trade, no natural event. The original W3 card keeps its hosted run and its real-browser check; no candidate of it is touched.",
+ "delivered": {
+  "checker": "acceptance/discovery_paper_lineage.py",
+  "tests": "acceptance/test_discovery_paper_lineage.py",
+  "reused_logic": [
+   "acceptance.discovery_evolution: read/match/require, publication() (pool digest, publish history, pins), baseline()",
+   "services.evolution.approved_baselines.resolve_member_baseline (approved entry, passed real_backtest_validation, owner-verified OOS binding, round trips > 0, next-open fill)",
+   "acceptance.persona_pool_refill_day: RUNNING_STATUS, binding list surface check",
+   "services.control_plane.bff.persona_provisioning_coordinator.deterministic_provisioning_ids (the persona paper capital pool the binding must carry)",
+   "services.registry.strategy_artifact (validate and checksum), services.registry.models.BUILTIN_TENANT",
+   "services.registry.alpha_template (validate_alpha_template, alpha_template_definition_checksum)",
+   "services.control_plane.persona.pool_policy (load_policy().trial_risk_cap, trial_publication); services.registry.portfolio_envelope.is_portfolio",
+   "TERMINAL_RUNTIME_BINDING_STATUSES; test positives are built with SourceRecord.to_dict and RuntimeBinding.to_dict",
+   "services.registry.promotion.gate.real_backtest_verdict_digest",
+   "test positive for publication and runtime is also produced by the real PersonaPoolPublisher and coordinator (fixture of test_persona_pool_publish_route)",
+   "services.runtime_manager.runtime_binding: RuntimeBinding.from_dict and validate_binding on the running binding",
+   "services.research.replication.gate_config.GateConfig (required and optional criteria, mandate limit); services.source_ingestion SourceRecord.from_dict; services.registry.models ArtifactType, Lineage, StorageBackend",
+   "services.research.replication.mechanism_tests: MECHANISM_TESTED, MECHANISM_UNTESTED",
+   "services.research.template_demand_search._digest (compile_template strategy_id derivation for tenant_id + template_id)",
+   "services.research.strategy_spec.conversion.build_card_strategy_artifact (card-rule-<sha256[:24]> derivation from strategy_id, strategy_logic, parameters, data_source)",
+   "services.registry.alpha_template.build_alpha_template_registry_payload (outer strategy_id, lineage.source_dataset_refs, storage_ref, evaluation_summary)"
+  ]
+ },
+ "run_how": {
+  "command": "python3 -m acceptance.discovery_paper_lineage --snapshot <dir> --tenant <tenant_id> --persona <persona_id>",
+  "exit_codes": "0 every segment passed; 1 at least one segment missing",
+  "report": "one JSON line: passed, member, segments{factor_rule, origin, oos_admission, pool_publication, paper_runtime} each passed or missing with a fixed reason label. Readback contents never appear.",
+  "snapshot_files_and_owner_gets": {
+   "member.json": "registry GET /api/registry/entries/{artifact_ref} (the pool member)",
+   "origin.json": "the one origin the member artifact cites in provenance_refs: registry:<id> -> registry GET /api/registry/entries/<id> (alpha template); source:<id> -> source ingest GET /api/source-ingest/source-records/<id>",
+   "pool.json": "persona GET /api/personas/{persona_id}/strategy-pool/versions/{pool_version}",
+   "history.json": "BFF GET /bff/personas/{persona_id}/strategy-pool/publish-history",
+   "envelope.json": "registry GET /api/registry/entries/{envelope_artifact_id}",
+   "bindings.json": "BFF GET /api/v1/runtime-bindings"
+  },
+  "choosing_the_version": "take envelope_artifact_id and pool_version from the paper binding the persona currently runs (artifact-persona-pool-<token>-v<N>); the pool version is N.",
+  "reads_only": "GET with the tenant header and the existing read principals; the files are stored unmodified."
+ },
+ "segments_checked_on_one_member": {
+  "factor_rule": "member artifact kind factor_rule_v1 and a valid StrategyArtifact; registry entry checksum equals the recomputed artifact checksum; embedded artifact_id and version equal the registry_id and entry version (checked before every segment); the registry entry is an execution_bundle whose strategy_id, lineage (both sides read through the Registry Lineage contract, so null unset fields equal omitted ones) and inline storage_ref match the embedded artifact, as services/registry/service.py _is_strategy_artifact_view requires (checked before every segment)",
+  "origin": "the cited alpha template (same tenant or __builtin__, validated definition, registry checksum equals the definition checksum, outer strategy_id equals template_id, storage_ref matches inline alpha_template path, lineage matches source_dataset_refs [library:ref] through Lineage contract, evaluation_summary matches template_id/family/scope/status/origin/licence/evaluation_ref and any duplicate_of per alpha_template.py:290-312 while preserving extra evaluation metrics added by record_alpha_template_evaluation, time_series and not retired or rejected; artifact strategy_id equals compile_template's template-<sha256([tenant_id, template_id])[:20]> derivation per template_demand_search.py:911 and lineage.source_strategy_spec_id equals artifact_id per template_demand_search.py:910,933; template signal resolved with template parameters equals the member signal resolved with member parameters, plus compile_template's fixed positive-signal entry, exit with zero threshold, and strength boundary per template_demand_search.py:923-929 with numeric const_param checks; inputs present; discovery demand in lineage.source_run_ids and research-demand:<demand_ref> in provenance_refs) or the cited source record (source_id cited, metadata.tenant_id equals the tenant, card registration names the artifact as its template, verifies card-rule-<sha256[:24]> from [strategy_id, strategy_logic, parameters, data_source] per strategy_spec/conversion.py:341-346, keeps its own strategy_id and custom entry/exit/strength rules, and binds lineage.source_strategy_spec_id to strategy_id per strategy_spec/conversion.py:354); a source record must validate against services/source_ingestion/source_record.schema.json with a valid zone-aware non-future created_at, load through SourceRecord.from_dict (all required fields, known type and status), and not be rejected; the member family_id is the source family (template:<library>:<family>, as template_demand_search counts trials) or, for card registration, the card strategy_id",
+  "oos_admission": "same tenant, persona, approved entry, passed real backtest gate with out-of-sample metrics and round trips > 0; evaluation_summary persona_id, demand_ref, template_id and family_id equal the member scope and metadata; the owner-verified gate verdict is admitted, its verdict_digest matches the recorded real_backtest_validation details, and their out_of_sample_round_trips equal the summary; for a template run the proof candidate_id equals the member artifact and its metadata.source_task_id equals the demand (card registration keeps its own contract: its gate run names the card StrategySpec); a stated replication_status is passed; every GateConfig required criterion appears exactly once and passed; optional criteria meet the GateConfig threshold; verdict family_id, trial_count and mandate_max_drawdown equal the details; the mandate is not looser than GateConfig; the recorded history_check meets GateConfig; the seven gate checks are present, exactly, and each still holds when recomputed from the recorded figures (round trips at least the GateConfig minimum, Sharpe above zero, deflated threshold and buy-and-hold, drawdown, walk-forward folds); verdict family_id equals the registered family_id; a recorded metadata.backtest_summary equals the judged details; details fill_convention (and trial_count when the summary states it) equal the summary; the Governance decision stored in the entry approval_evidence is the one named by approval_decision_id and matches the entry tenant, target registry_entry, registry_id, version and checksum, and is valid as of the entry approved_at (decided, approved, unexpired, unrevoked, authoritative; a scoped decision must admit dev paper at zero capital); member metadata capital_scale_pct is 0.0 (checked with the paper scope before every segment); the recorded transaction_costs carry the statutory commission and tax rates, applied_on_every_fill true and citations; walk-forward fold Sharpes and returns have the same count and the recorded max_fold_profit_share equals the recomputed largest share of positive return, which must be below 1 as the gate requires; the member decision is bound to this persona and to the demand_ref as proposal_id; every decision (member and envelope) has decided_at not in the future and not after approved_at; owner_verified_binding.evaluation_digest is a full sha256 digest; the gate mechanism_stage appears exactly once, passed, with status tested or mechanism_untested, and every other stated mechanism_status agrees; the recorded out_of_sample_total_return is a number, frequency_trial_count is an integer within the family total, and deflated_sharpe_ratio equals the out-of-sample Sharpe less the derived haircut",
+  "pool_publication": "live pool member with the entry checksum and baseline_ref equal to the entry approval decision, an immutable valid zone-aware non-future joined_at not after pool.created_at, and member approved_at not after pool.created_at at second precision (persona_strategy_pool.py:354-364,562, preserving valid-at-approval positives); published pool digest and version; pin version equals the entry version, joined_at equals the member joined_at, weight and virtual_only match trial_publication(member, float(load_policy().trial_risk_cap)) with virtual_only false and weight > 0; approved envelope entry at the published version, a valid portfolio envelope whose member carries the same checksum, version, weight, virtual_only and joined_at; envelope ID and version, deployment plan ID and approval decision ID are the ones derived for this tenant, persona and pool version, and envelope producer_run_id equals proposal_id while rollback_target equals previous.artifact_id (persona_provisioning_coordinator.py:6190-6199); the envelope evaluation_summary is a paper persona_pool_envelope of this pool version with zero capital scale; registry strategy_id and artifact_type execution_bundle; metadata tenant, persona, paper context, zero capital scale, capital pool, persona capital binding, pool version and digest, previous envelope ID and version and rollback target match the publication; the previous envelope is in the lineage; the envelope approval_decision_id equals the published one; history current_envelope pool_version, artifact_id, version and plan_id are those of the judged publication; the envelope entry approval_evidence is its own decision (envelope id, version and checksum), checked like the member's; the envelope decision is bound to this persona, its capital pool and proposal_id persona-pool-publish-pool-<token>-v<N>; the envelope registry entry lineage and inline storage_ref match the embedded envelope artifact",
+  "paper_runtime": "exactly one non-terminal runtime binding on the persona paper capital pool, status active, expected persona_capital_binding_id, deployment_mode and any stated execution_mode paper, any stated tenant, persona or sponsor persona matching, published envelope artifact and version; binding list surface ok; both the active binding_id and the replaced parent binding_id are unique across the full bindings.json rows regardless of row order (rejecting duplicates even if retired or prepended); the binding plan_id equals the published deployment_plan_id (not the bootstrap plan), metadata.strategy_id (and any top-level strategy_id) equals the persona strategy, and the record passes validate_binding; any scope metadata provided on the active or retired binding (strategy_artifact_id, execution_context, persona_capital_binding_id, strategy_id, capital_pool_id, deployment_mode, execution_mode, runtime_id) matches that binding's own artifact, paper context and capital binding; the judged publication is the history current_envelope, so a superseded version is never reported as running; effective_at is a valid zone-aware time not in the future and retired_at is absent; loader verified_at is a valid zone-aware non-future timestamp with pool.created_at <= verified_at <= active.effective_at at RuntimeBinding second precision; the binding metadata tenant, persona, paper context, pool version and persona capital binding match the publication; the load attestation tenant_id and artifact_checksum are the tenant's and the published envelope's actual checksum, its approval_actor_id and approval_decision_sha256 match the envelope's ApprovalEvidence.model_validate(...).model_dump() (omitting only null authorization_scope, matching registry/split_api.py:749 and deploy_authority.py:603,636), its plan_status is approved or executing for a forward replace without rollback_parent (runtime_manager/service.py:948, deploy_authority.py:199), and its plan stage is paper; the envelope approval_evidence is re-verified at loader verified_at (deploy_authority.py:465,651) with approved_at <= verified_at, rejecting approvals expired by load time while preserving approvals valid at load time; the saga is rebuilt as the formal paper-to-paper replace_binding, so replacement_kind must be forward and replacement_parent_binding_id must equal the attestation's deployment_plan_binding_id, and that replaced binding (kept in the binding list, retired) is verified with verify_forward_replace_parent, ran the previous envelope, and has parent.effective_at <= parent.retired_at and active.effective_at <= parent.retired_at at second precision (runtime_manager/service.py:1231-1256)"
+ },
+ "reproduction": {
+  "test": "test_oos_without_running_plus_running_without_origin_is_rejected",
+  "case": "strategy A has origin and out-of-sample proof but is not in the running envelope; strategy B is the running one but cites another origin. Neither the A-proof with B-runtime nor the B-runtime with A-origin passes; each rejects the whole chain with the segment that does not belong to the member."
+ },
+ "rejected_cases": "single-field mismatches in every segment, envelope member weight or version changed with the envelope re-checksummed, template constant changed with the template re-checksummed, foreign tenant SourceRecord, trial weight raised above the member weight, two live bindings, a member outside tenant or persona or paper context, a non-factor rule, and a missing readback.",
+ "browser_comparison_identifiers": "non-sensitive, printed by the segments that passed: artifact_ref and version, origin ref (registry:<id> or source:<id>) and template_id, backtest_run_id, approval_decision_id, pool_version, envelope_artifact_id and envelope_version, runtime_id, capital_pool_id. Compare them with the pages the original card inspects.",
+ "decisions_for_reviewer": [
+  "A trial member with no risk weight is published virtual_only. It is observed on paper but sends no paper orders, so it is reported as not running; the original card needs a running strategy.",
+  "No W4 evolution decision is required. An evolution child has no template or source citation of its own, so its origin segment reports missing instead of being guessed.",
+  "A proof without a mechanism_stage result is reported missing (fail closed): the current ReplicationGate always records it, so an admission recorded before that stage existed would not pass."
+ ],
+ "limits": [
+  "The checker proves the files agree with each other and with the production verification code; it cannot prove the files came from the named GETs. The operator who collects them states the GET and the time.",
+  "A hosted real browser check and a real discovery strategy running in paper stay with the original card.",
+  "The checker does not rerun the backtest. The full evaluation is not an owner readback, so its protocol and benchmark prerequisites, and the figures themselves, rest on the registry owner's verification at registration (owner_verified_binding). Recorded transaction costs, fold counts and profit share are rechecked from the recorded details."
+ ],
+ "verification": {
+  "acceptance/test_discovery_paper_lineage.py": "490 passed",
+  "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route": "658 passed (490 + 168)",
+  "scripts/ci_test_inventory.py check": "ok",
+  "git diff --check": "clean"
+ },
+ "reconnect": "Run the command against files collected for the original card's persona; paste the one-line report and the identifiers into DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110 next to the browser observation.",
+ "review_rework": {
+  "reopened_head": "c64741304e8ba5df0005ab74dc9b27e3bef589fe",
+  "findings": "four false passes: source tenant and template definition/parameters; admission summary identity; envelope version and member weight/version; binding identity and execution mode",
+  "regression": "the current test file run against the reopened checker: 20 failed, 31 passed; against the fixed checker: 51 passed"
+ },
+ "review_rework_2": {
+  "reopened_head": "1717c1577f26d097825d16c81ccb295c2e0c6ab8",
+  "findings": "three false passes: member published under another artifact identity; envelope publication scope and version unchecked; contradictory admission status or out-of-sample trade count",
+  "regression": "the current test file run against the reopened checker: 17 failed, 52 passed; against the fixed checker: 69 passed"
+ },
+ "review_rework_3": {
+  "reopened_head": "636abfb8ddd5ca6e4a40ffbf9c7092bf726391b5",
+  "findings": "three false passes: template gate candidate and demand unchecked; envelope approval decision unchecked; running binding plan, strategy and required identifiers unchecked",
+  "positive_fixtures": "synthetic positive now uses the publisher's per-version plan and approval ids; the real publisher export now passes all five segments (effective_at is set to published_at because the fake runtime owner omits it)",
+  "regression": "the current test file run against the reopened checker: 9 failed, 69 passed; against the fixed checker: 78 passed"
+ },
+ "review_rework_4": {
+  "reopened_head": "6975b18461729e6e4ea706a48e3c29b197e3b5fb",
+  "findings": "four false passes: superseded publication reported as running; member registry entry identity unchecked; gate criteria and verdict/details/summary agreement unchecked; incomplete or rejected source record accepted",
+  "regression": "the new test cases run against the reopened checker: 31 failed, 78 passed; against the fixed checker: 109 passed"
+ },
+ "review_rework_5": {
+  "reopened_head": "985af741397741f7c5a3ac24e2dd75ad0ef5d801",
+  "findings": "one false rejection: unedited Registry HTTP lineage (null unset fields) reported mismatch_lineage. Two false passes: self-consistent admission below the gate (round trips, Sharpe, placeholder checks, family, backtest summary); publication plan, approval or envelope evaluation_summary of another version or scope",
+  "positive_fixtures": "test_unedited_registry_http_response_is_admitted runs the real gate, registrar and Registry service and feeds the GET /api/registry/entries response unchanged (factor_rule, origin, oos_admission); synthetic positives now carry 30 round trips, the seven checks, history_check and the null lineage fields",
+  "regression": "the current test file run against the reopened checker: 71 failed, 61 passed (the richer positive fixtures also change older cases); against the fixed checker: 132 passed",
+  "also_run": "test_discovery_paper_lineage, test_discovery_evolution, test_candidate_registration and test_persona_pool_publish_route together: 284 passed"
+ },
+ "review_rework_6": {
+  "reopened_head": "9fa83ce62b8bb386e05c3da133225b0bfd1e8a16",
+  "findings": "three false passes on the unedited Registry GET chain: approval_evidence never checked (member or envelope decision tenant, target, version, digest, rejected; member capital_scale_pct=10); recorded transaction_costs, fold count and profit share unchecked after re-summarising; active binding effective in the future or already retired",
+  "positive_fixtures": "test_unedited_registry_http_response_is_admitted now extends the real GET member and template into a full pool, history, envelope and binding chain (same tenant, persona, baseline_ref, recomputed digests) and requires five passed segments before each contradiction; synthetic and publisher fixtures carry approval_evidence, approved_at, transaction_costs and max_fold_profit_share",
+  "regression": "the current test file run against the reopened checker: 53 failed, 131 passed; against the fixed checker: 184 passed"
+ },
+ "review_rework_7": {
+  "reopened_head": "0bdd22ed6f6e9b20d10dca0ea6669e1533a81ed5",
+  "findings": "three false passes: approval scope (persona, proposal, capital pool) and decided_at unchecked; contradicted mechanism admitted and truncated evaluation_digest accepted; envelope outer lineage and storage_ref unchecked",
+  "positive_fixtures": "each new contradiction is replayed on the template and card chains and on the chain built from the unedited Registry GET response",
+  "regression": "the current test file run against the reopened checker: 37 failed, 183 passed; against the fixed checker: 220 passed"
+ },
+ "review_rework_8": {
+  "reopened_head": "a59f1b1ba308eac9486979fe36b6fb3e1696220e",
+  "findings": "three false passes: running binding load attestation (target_stage, artifact_version, status, approval decision, sponsor persona, or absent) unchecked; admission record (native backtest ref of another run, contradicted passed_all_required/optional_pass_rate, deflated threshold or family total trial count not those the gate derives, screen_dropped) unchecked; pool member stage outside the owner PoolMember contract (suspended)",
+  "reused_logic": "services.deployment.runtime_manager_dispatch_adapter.validate_authoritative_readback (saga rebuilt from the judged publication; paper deploy shape); PoolMember.model_validate; GateConfig.compute_deflated_sharpe_threshold",
+  "positive_fixtures": "synthetic bindings carry the publisher's loader attestation (publish route _authority_report); synthetic details carry the native backtest ref and deflation fields; test_unedited_registry_http_response_is_admitted aligns the shared helper's native run ref with its renamed run before the gate (unmodified GET kept)",
+  "regression": "the current test file run against the reopened checker: 22 failed, 221 passed; against the fixed checker: 243 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 411 passed; ci_test_inventory ok; git diff --check clean",
+  "residual_for_coordinator": "services/research/tests/test_candidate_registration.py:116 shared helper changes run_id without updating artifact_ref; outside this card's files, not changed",
+  "limit": "the admission checks require deflation fields and native ref the current gate always records; an older admission without them is reported missing (fail closed)"
+ },
+ "review_rework_9": {
+  "reopened_head": "f4842a3a72b0532c8df7b9aed48dbaa033a49247",
+  "findings": "three false passes: load attestation tenant and checksum, and binding metadata pool_version/execution_context, unchecked; replacement saga lacked current_stage paper and replace_binding so parent, kind and attestation stage were not judged; admission of another source family, missing out_of_sample_total_return, frequency_trial_count above the family total and a wrong deflated_sharpe_ratio",
+  "reused_logic": "validate_authoritative_readback with the formal saga; verify_forward_replace_parent (require_parent) over the listed bindings",
+  "positive_fixtures": "synthetic and publisher bindings are the replace of a retired previous-envelope binding, and carry the attestation tenant_id and envelope artifact_checksum the publish-route fake omits; template chains use the real template family",
+  "regression": "the current test file run against the reopened checker: 37 failed, 242 passed; against the fixed checker: 279 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 447 passed; ci_test_inventory ok; git diff --check clean",
+  "limit": "the binding list must include the retired replaced binding; a list that omits it reports replaced_binding_unverified (fail closed)"
+ },
+ "review_rework_10": {
+  "reopened_head": "a6c8c2c937ee9f4941186469c4d8159dc61ebbc0",
+  "findings": "three false passes: Registry view outer deployment_stage (member or envelope canary/live) and loader attestation registry_deployment_stage unchecked; load attestation plan runtime action, transition, capital scale, rollback target and allowed scope unchecked, and replaced parent status or tenant unchecked; admission recorded trial_frequency, undefined_sharpe, and screen_contribution comparison (another run id, negative improvement) unchecked",
+  "reused_logic": "deploy_authority.py paper contract (registry stages none/paper, plan scale/rollback/runtime action, paper scope); RuntimeBindingStore.cutover (source retired, retired_at); ReplicationGate._is_unmodified_default_screen/_is_registered_entry_only and DAILY_BAR_FREQUENCY; GateConfig.min_screen_oos_sharpe_improvement",
+  "positive_fixtures": "member and envelope readbacks carry the view deployment_stage; publisher fixture takes plan scale, rollback, transition and action from the real publisher plan, and stamps retired_at on the replaced binding the fake runtime omits; the default screen keeps its no-comparison positive (real GET chain unchanged); a full screen comparison positive covers the Sharpe and total-return fallback metrics",
+  "regression": "the current test file run against the reopened checker: 59 failed, 284 passed; against the fixed checker: 343 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 511 passed; ci_test_inventory ok; git diff --check clean",
+  "limit": "only the daily gate is recomputed: an intraday or non-1d recorded run is reported not_daily_backtest (fail closed). A screened artifact that is neither the default screen nor entry-only and lacks screen_contribution is reported screen_not_compared."
+ },
+ "review_rework_11": {
+  "reopened_head": "2dc6d47b290367599602a7ba98a95928fafe600c",
+  "findings": "three false passes: loader approval_authorization_scope (live stage) and replaced binding execution_mode=live unchecked; card path skipped candidate_id; screen_contribution boundary_symbols empty or control_artifact_checksum of another control unchecked",
+  "reused_logic": "enforce_authorization_scope with ApprovalUsageContext(dev, paper, 0) on the loader scope, which must equal the envelope approval_evidence scope; RuntimeBinding.from_dict and validate_binding on the replaced binding; card gate run identity (revalidation_worker candidate_id=run_id, backtest_run_id=bt-<run_id>); ReplicationGate._whole_boundary_control_artifact rebuilt from this artifact and the recorded sorted non-empty boundary",
+  "positive_fixtures": "card chain carries candidate_id erun-alpha-1 and backtest bt-erun-alpha-1; test_formal_card_registration_keeps_its_run_identity runs the real stored-text card path and the unedited Registry GET; screen comparison fixtures carry the rebuilt control checksum; no-comparison exemptions unchanged",
+  "regression": "the current test file run against the reopened checker: 24 failed, 345 passed; against the fixed checker: 369 passed",
+  "also_run": "with test_discovery_evolution, test_persona_pool_refill_day, test_candidate_registration, test_persona_pool_publish_route: 537 passed; ci_test_inventory ok; git diff --check clean"
+ },
+ "review_rework_12": {
+  "reopened_head": "69a43b9d1160f8bc48bf46ac85bd70be81f48fb9",
+  "continued_by": "Antigravity2 (continued from Claude2 commit 17a18c7a83 / c259d5f25f after lease loss)",
+  "findings": "three false passes: source record coerced by from_dict instead of judged against source_record.schema.json; explicit zero defined Sharpe instruments accepted; rollback lineage on the active binding and a replaced binding effective after its retirement accepted",
+  "fixes": "raw source record validated with pre-compiled Draft7Validator against services/source_ingestion/source_record.schema.json plus a zone-aware non-future created_at; collision-free and fail-closed sharpe_instruments validation rejecting any stated window (in_sample, out_of_sample, walk_forward folds) with defined=0 as no_defined_sharpe_instrument while preserving unstated counts; active binding must have null rollback_parent and rollback_action_type (rollback_binding); replaced binding effective_at must not be later than retired_at (retired_before_effective)",
+  "regression": "added negative cases for source_record schema coercion, explicit zero defined Sharpe instruments (including walk_forward_folds key collision and formal card snapshot), simultaneous rollback_parent/rollback_action_type, and replaced binding effective_at after retired_at; 398 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (566 total)"
+ },
+ "review_rework_13": {
+  "reopened_head": "d6cf03e1f5aeddc090a0a8575ea8c11f2e3b3f25",
+  "findings": "two false passes on real publisher outputs even after recomputing envelope checksum, approval candidate_digest and loader artifact_checksum: trial weight checked against pin.risk_weight instead of load_policy().trial_risk_cap; envelope member joined_at unchecked against pool and history",
+  "fixes": "recompute (weight, virtual_only) with trial_publication(member, float(load_policy().trial_risk_cap)) and enforce both on history pin and envelope member (rejecting virtual_only or zero weight); enforce valid zone-aware non-future joined_at <= pool.created_at and exact match across pool member, history pin and envelope member",
+  "regression": "added real-publisher trial 0.1 positive, rehashed over-cap (0.4 in pin+envelope and envelope-only) negatives, zero-weight/forged-virtual negatives, rehashed envelope joined_at drift negatives (2999-01-01, 2026-01-01, omitted), and consistent invalid joined_at negatives; 407 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (575 total)"
+ },
+ "review_rework_14": {
+  "reopened_head": "f4e2b0daed3508a4f2a15af252aef93d2ea39b02",
+  "findings": "three paper_runtime false passes on publisher_files(world, stage=trial, risk_weight=0.5, policy=True): active/retired binding metadata scope (strategy_artifact_id, execution_context, persona_capital_binding_id) unchecked; pool.created_at <= loader.verified_at <= active.effective_at order and verified_at validity unchecked; envelope approval only checked at approved_at rather than revalidated at loader.verified_at",
+  "reused_logic": "persona_provisioning_coordinator.py:6415 binding metadata scope; RuntimeBinding second-precision utc_now() alignment; deploy_authority.py:465,651 ApprovalEvidence.require_valid at loader verified_at",
+  "fixes": "validate any provided scope metadata keys on both active and retired bindings against each binding's own artifact_id, paper context and capital binding while preserving compact archived parents; validate non-future zone-aware loader verified_at and enforce pool.created_at <= verified_at <= active.effective_at at RuntimeBinding second precision; re-verify envelope approval_evidence at exact loader verified_at with approved_at <= verified_at while keeping approved-then-later-expired positives valid",
+  "regression": "added CONTRADICTIONS and dedicated publisher_files(trial) tests covering active/parent metadata drift, compact parent positive, early effective_at, future verified_at, verified_before_pool_created, second-precision positive, and envelope approval valid-at-load vs expired-at-load; 430 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (598 total)"
+ },
+ "review_rework_15": {
+  "reopened_head": "77c3039662dcdc00cb0e814b332d612b839aef47",
+  "findings": "three paper_runtime false passes on publisher_files(world, stage=trial, risk_weight=0.5, policy=True) with retired.effective_at=2026-01-01T00:00:00Z and loader approval_actor_id/approval_decision_sha256 populated: loader approval_actor_id and approval_decision_sha256 unchecked against envelope approval_evidence; loader plan_status=executed accepted for a forward replace without rollback_parent; parent retired_at earlier than active.effective_at (e.g. 2026-02-01T00:00:00Z) accepted",
+  "reused_logic": "services/registry/split_api.py:749 and services/runtime-manager/deploy_authority.py:603,636 ApprovalEvidence.model_validate(...).model_dump() canonical approval digest omitting only null authorization_scope; runtime_manager/service.py:948 and deploy_authority.py:199 forward-replace plan_status in (approved, executing); runtime_manager/service.py:1231-1256 cutover retires parent after child deploy",
+  "fixes": "return validated ApprovalEvidence from approved() and match loader approval_actor_id and approval_decision_sha256 via approval_decision_digest(envelope_approval) omitting only null authorization_scope; require loader plan_status in (approved, executing) for forward replace; enforce active.effective_at <= parent.retired_at at second precision while preserving same-second and later-retirement positives",
+  "regression": "updated positive fixtures (load_proof, rehash_envelope) and added CONTRADICTIONS plus dedicated publisher_files(trial) tests covering foreign approval_actor_id, another-envelope approval_decision_sha256, null-vs-scoped authorization_scope digest coverage, plan_status executing vs executed, and retired_at 2026-02-01 / -1s vs same-second / sub-second / later retirement positives; 444 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (612 total)"
+ },
+ "review_rework_16": {
+  "reopened_head": "8a796881f0338d41c9b5f3af0e65acaa3c6a2ae2",
+  "findings": "three false passes on publisher_files(world, stage=trial, risk_weight=0.5, policy=True): duplicate active/parent binding_ids in bindings.json accepted when retired or prepended with by_id overwrite; member approved_at later than pool.created_at accepted; envelope producer_run_id version drift (-v1 to -v2) and rollback_target drift accepted",
+  "reused_logic": "persona_strategy_pool.py:354-364,562 approved registry entry required before entering pool; persona_provisioning_coordinator.py:6190-6199 envelope producer_run_id equals proposal_id and rollback_target equals previous.artifact_id",
+  "fixes": "require full-list uniqueness of active binding_id and replaced parent binding_id across bindings.json in any row order (duplicate_binding_id) while allowing distinct unrelated rows; require member.approved_at <= pool.created_at at second precision (member_approved_after_pool_created) while preserving same-second sub-second and valid-at-approval positives; require envelope producer_run_id == proposal_id and rollback_target == previous.artifact_id",
+  "regression": "updated synthetic publication_of/envelope_approved and relative CONTRADICTIONS helpers; added CONTRADICTIONS and dedicated publisher_files(trial)/synthetic tests for prepended/appended duplicate active and parent binding_ids, member approved_at +1s/+2s vs same-second and post-approval-expired positives, and drifted/missing producer_run_id and rollback_target; 465 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (633 total)"
+ },
+ "review_rework_17": {
+  "reopened_head": "72061b499cf36934fadd85c69c0693da57414eec",
+  "findings": "alpha-template origin did not verify compile_template's (tenant_id, template_id) strategy_id derivation (template_demand_search.py:911) or research-demand provenance, so cross-tenant compiled artifacts (e.g. template-4c8db01964325be4dfb5 or template-1db62cdacc7eeb77131b) relabeled to tenant-a passed; publisher_files also compiled with TENANT (tenant-A) instead of publish_route.TENANT (tenant-a)",
+  "reused_logic": "services.research.template_demand_search._digest (template-<sha256([tenant_id, template_id])[:20]> and research-demand:<demand_id> provenance_refs)",
+  "fixes": "verify self.artifact strategy_id == template_strategy_id(self.tenant, template_id) and research-demand:<demand> in provenance_refs inside Member.origin() alpha_template branch while preserving card registration's own strategy_id; fix publisher_files to compile with publish_route.TENANT (template-83168c9bf18fe83e1c95)",
+  "regression": "added publisher_files(trial) target-tenant positive and cross-tenant compiled negatives (unrelated-tenant and tenant-A), plus synthetic cross-tenant, wrong-template_id, missing research-demand provenance, and card-positive tests; 469 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (637 total)"
+ },
+ "review_rework_18": {
+  "reopened_head": "3fe0707250f1e18497b692a56893d10d9e5e6915",
+  "findings": "Member.origin() did not verify lineage.source_strategy_spec_id (template artifact_id vs card strategy_id) or compile_template's fixed positive-signal entry/exit/strength rules, so borrowed/missing source_strategy_spec_id and reversed gt->lt trading rules passed even on rebuilt publisher outputs and local registration GETs",
+  "reused_logic": "compile_template lineage.source_strategy_spec_id == artifact_id and positive-signal trading boundary (template_demand_search.py:910,923-929,933); build_card_strategy_artifact lineage.source_strategy_spec_id == strategy_id (strategy_spec/conversion.py:354)",
+  "fixes": "enforce numeric const_param values via number() inside resolved(); enforce lineage.source_strategy_spec_id == strategy_id on source_record origin while keeping custom card rules; enforce lineage.source_strategy_spec_id == artifact_id and fixed positive-signal entry/exit/strength rules (including zero threshold) on alpha_template origin",
+  "regression": "added rebuilt-evidence publisher_files(trial), card, and real local registration + unedited Registry GET + publication_of tests covering KLEN/missing/swapped source_strategy_spec_id, reversed gt->lt and boundary-tampered templates, bool zero threshold, and custom-rule card positive; 487 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (655 total)"
+ },
+ "review_rework_latest": {
+  "reopened_head": "a97282335de57a9c94c61af36d64fd4b5b71232e",
+  "findings": "Member.origin() compared template_id to artifact_id without verifying the card-rule ID derived by conversion.py:341-346 (allowing a borrowed card-rule-4b019a2c1d42e614b9e83718 or KLEN card under KMID ID), and did not check alpha_template outer strategy_id, lineage.source_dataset_refs, storage_ref or evaluation_summary against the cited definition per alpha_template.py:290-312",
+  "reused_logic": "build_card_strategy_artifact card-rule-<sha256[:24]> derivation (strategy_spec/conversion.py:341-346); build_alpha_template_registry_payload outer strategy_id, lineage.source_dataset_refs, storage_ref and evaluation_summary contract (alpha_template.py:290-312, 361-401)",
+  "fixes": "add card_artifact_id() and verify artifact_id in Member.origin() source_record branch while preserving custom-rule card positives; verify outer strategy_id, storage_ref, Lineage source_dataset_refs and evaluation_summary definition fields (plus duplicate_of consistency) in Member.origin() alpha_template branch while preserving extra evaluation metrics added by record_alpha_template_evaluation",
+  "regression": "added formal card borrowed-ID registration repro, KLEN-under-KMID and tampered-input card tests (preserving custom card), evaluated template HTTP GET positive and KLEN/single-field outer-entry drift negatives, and upgraded HTTP GET origin fixtures to real Registry GET entries; 490 passed on test_discovery_paper_lineage.py and 168 passed on the 4 related suites (658 total)",
+  "residual_for_coordinator": "local registration accepts a misidentified card upstream (separate from this read-only checker)"
+ }
+}

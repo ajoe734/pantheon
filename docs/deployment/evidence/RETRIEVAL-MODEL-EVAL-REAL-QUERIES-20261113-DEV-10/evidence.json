@@ -1,0 +1,60 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-10",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "problem_class": "RC2 case-file retrieval evaluation",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "hosted_evidence": false,
+  "reproduction": {
+    "base_commit": "646b8d9b1aeb61d8ef001a94075e2f2e087bb230",
+    "probe": "Mock load_recorded_cohort to raise RuntimeError('SYNTHETIC_ONLY_731'). Call main(['--dsn', 'unused']) and repeat with --inventory-only, then repeat each with --report to a temporary file.",
+    "observed": "All four calls returned 2. Formal stdout and file contained the marker in reason. Inventory stdout and file returned inventory_unavailable without the marker.",
+    "test_commit": "8699b55eb13eb198c161dd6124ace1dfbb84778d",
+    "rebased_equivalents": "The test and initial fix commits became 23119e542118e045d25611f1e06fe8abdac6a377 and 4454356b2db554a9ab0f4e12a6daa7bddf07a974 respectively. Git diff verified unchanged services/search trees across rebase.",
+    "command": "timeout 60 python -m pytest -q -p no:cacheprovider --tb=short services/search/tests/test_retrieval_eval_report_errors.py",
+    "before": "8 failed, exit 1. The missing output directory also produced an uncaught path-bearing error.",
+    "after_initial_fix": "8 passed, exit 0 on 589260def4dd439d54d1be03d1512934a5436636. Directly supplying a mode_unavailable refusal with arbitrary detail to assess_comparison still echoed the detail. The final tests cover this boundary separately."
+  },
+  "report_contract": {
+    "read": "The shared CLI emits fixed reasons for cohort and label read errors. It never supplies invented counts. The inventory schema and the existing formal minimum and diversity messages are preserved.",
+    "replay": "Context validation, candidate scope and individual ranking errors retain stable refusal codes and affected IDs. A failed dense rank leaves four modes visible. Only known contract details reach comparison.missing.",
+    "scoring": "Even after 750 synthetic rankings, an evaluation exception returns exit 2 with accepted false, incomplete comparison and no metrics.",
+    "output": "The existing main writes the same JSON to stdout and optional --report. A failed write emits report_write_failed on stdout with exit 2. No fallback file is created.",
+    "runtime": "On demand only. Existing read bounds, read-only transactions and optional single report are unchanged. No new job, service, persistent writer or hosted storage growth."
+  },
+  "verification": [
+    {
+      "command": "timeout 580 \"$py\" -m pytest -q -rs --tb=short -p no:cacheprovider services/search/tests/test_retrieval_{eval_report_errors,label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context,replay_context,replay_streaming}.py --durations=8 --deselect=services/search/tests/test_retrieval_replay_streaming.py::test_pg_streaming_cli_150_queries_2001_raw_objects_read_only",
+      "passed": 237,
+      "deselected": 1,
+      "warnings": 17,
+      "seconds": 130.71,
+      "exit": 0,
+      "coverage": "Includes all 11 report regressions, inventory, minimum and templated cohorts, label provenance, query log, replay context and identity, served context, PostgreSQL five-mode scoring and read-only checks. The separately run streaming case is recorded below."
+    },
+    {
+      "command": "timeout 55 python -m pytest -q -p no:cacheprovider --tb=short services/search/tests/test_retrieval_activation.py services/search/tests/test_local_retrieval_isolation.py -k 'test_evaluation_ or probe_rejects_external_or_redirected_dsn'",
+      "passed": 3,
+      "deselected": 24,
+      "exit": 0
+    },
+    {
+      "command": "python scripts/ci_test_inventory.py check && python scripts/check_test_wall_clock.py check",
+      "exit": 0
+    }
+  ],
+  "parent_handoff": "After independent review and merge, resume RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 at services/search/evaluation/README.md. Verify the served version and run the authorized real cohort inventory, then the five-mode evaluation when qualified. Offline fixtures establish no hosted coverage or model acceptance. Parent task and candidates unchanged.",
+  "residual_findings": [
+    {
+      "class": "RC2 case-file retrieval attribution",
+      "command": "timeout 90 python -m pytest -q -p no:cacheprovider --tb=short services/search/tests/test_retrieval_replay_streaming.py::test_pg_streaming_cli_150_queries_2001_raw_objects_read_only",
+      "exit": 1,
+      "baseline": "The 589260def4 run of all ten files had 234 passes and one failure. The isolated failure reproduced with the three evaluator modules imported from git archive 56b35187c0 under TMPDIR and again on the final implementation. Both returned 2 instead of 0 at line 934.",
+      "finding": "The fixture writes manual record_label entries without caller attribution or owner receipts. All 150 requests have missing_attribution, so zero qualify and ranking never starts. This fixture is outside the task artifacts.",
+      "follow_up": "Coordinator to route the streaming fixture to the existing RC2 owner. Use attributed requests and matching owner citations as in test_pg_cli_five_mode_comparison_writes_nothing. Keep the production provenance gate and the streaming assertions intact."
+    }
+  ],
+  "base_commit": "56b35187c0be8b4203ba273ccc4286d0eaf3b1ac",
+  "source_commit": "93b00df79b030096afb2a406df2ad85430c16510",
+  "environment": "Temporary Python 3.12 provisioned from the worker interpreter with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 using its bundled dictionary. Synthetic fixtures and throwaway loopback pgvector/pgvector:0.8.0-pg16 only. PANTHEON_RETRIEVAL_INTEGRATION_DSN pointed to the disposable database, stopped after the batch."
+}

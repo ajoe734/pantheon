@@ -1,0 +1,23 @@
+{
+  "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV-3",
+  "parent_task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+  "scope": "isolated offline development; not hosted evidence and does not replace the parent card's hosted acceptance",
+  "reproduced": "old acceptance/test_discovery_paper_lineage.py::test_formal_card_registration_rejects_borrowed_artifact_id failed with CardAdmissionError card_identity_artifact_id_mismatch (admission.py:594)",
+  "changes": [
+    "removed the old test that expected a borrowed artifact_id to register successfully",
+    "added acceptance/test_discovery_registration_contract.py: borrowed id is injected only into distillation input; the original builder is restored before formal register_card_pass, the entry's artifact_id is asserted to be the borrowed id, and the formal entry rejects with exact card_identity_artifact_id_mismatch and zero side-effect counts",
+    "legit registration read back unedited passes the probe; an isolated copy rebinding the id yields origin mismatch_artifact_id while factor_rule, oos_admission, pool_publication, paper_runtime stay passed"
+  ],
+  "no_product_rule_changed": true,
+  "offline_results": {
+    "command": "pytest acceptance/test_discovery_paper_lineage.py acceptance/test_discovery_registration_contract.py services/research/alpha_replication/test_card_registration_identity.py services/research/tests/test_hypothesis_card_gate_candidate.py services/research/tests/test_candidate_registration.py",
+    "result": "507 passed"
+  },
+  "pending": [
+    "same-version CI receipt",
+    "independent different-family review",
+    "merge receipt",
+    "handback to parent W3"
+  ],
+  "review_rework": "AC1 return: previous test replaced the builder through formal verification too (admission.py:579), masking the check; now scoped to input only"
+}

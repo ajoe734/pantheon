@@ -1,0 +1,75 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-2",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "a56da9345b9807487617066e58031d3b4b838579",
+  "candidate_code_sha": "440b4bcb8600988081d75db5a3c1e0b5e7c66144",
+  "source_ingestion_tree": "14b2002281192730c8a70060a1c219eb23a6469b",
+  "offline_comparison": {
+    "base": "#9035 merged at 818214cbc7e9865affeed21fee0e3952a51450c4. The preserved 3355c11dac7c77552ddb017d8b91dcfdd8037387 adds only evidence to 8b8a2fe7864d2f2a1e2588c448ad55cbdfaefc7e. The cache helpers and tests remain byte-identical.",
+    "publisher": "#9036 merged 90d538c1b2cf9ff39499862fc1289fbdab7829e7 into dev at the base above. Its manifest.object_name uses the same lowercase SHA-256 fanout. No overlapping files.",
+    "composition_check": "git merge-tree --write-tree 3355c11d a56da934 produced the tested candidate tree ecf96fd820a95945d0f0502776e47f0153998831. Only this evidence file changes after the test run.",
+    "reviewer": "All task commits are authored by Codex. The supervisor reported healthy native Antigravity2 account and endpoint probes at 2026-12-17T16:58:41Z. Independent review and GitHub checks pending at evidence creation."
+  },
+  "local_contract": {
+    "verify_cached_object": "Given the trusted root and expected digest, open canonical path components without following symlinks. Require a regular 0444 file and rehash its contents, including warm reads.",
+    "pin_version": "Acquire the shared version directory flock under the root lock, update the directory mtime for LRU and keep the pin through the entire reader lifetime. A pin does not validate version completeness.",
+    "evict_cache": "Serialize changes with an exclusive cache root flock. Remove unlinked payloads first, count st_size once per device and inode, then take nonblocking exclusive directory locks in ascending mtime and name order. Reclaim a payload only when its canonical name is its last link. Check within_cap and locked when no further version can be evicted.",
+    "reproduction": "Before implementation the regression established three links to the 5-byte object and a 2-byte private object with the older version locked by a spawned process. The import failed with ModuleNotFoundError on the base (1 failed, exit 1). After implementation a 7-byte cap retains both versions, 5 evicts the unlocked version and 0 reports a 5-byte shortfall until release. After release 0 reclaims the remaining object."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir under a mktemp directory with PIP_NO_INDEX=1. PostgreSQL 16.16 from the local postgres:16-alpine image via scripts/disposable_container.py, --network none, SOURCE_INGEST_TEST_POSTGRES_DSN over a Unix socket. Temporary database and socket directories under TMPDIR. Container stopped on exit. The integrated run used bwrap --bind / / --dev /dev --unshare-net --die-with-parent, local dependencies including google-cloud-storage 3.17.3 and offline fixtures only.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_{materialize,backends,publish}.py",
+      "passed": 63,
+      "skipped": 0,
+      "exit": 0,
+      "cache_tests": 17
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$WORK/service.json\"",
+      "collected": 4497,
+      "junit_cases": 4497,
+      "passed": 4487,
+      "skipped": 10,
+      "failed": 0,
+      "shards_seconds": 1801.5,
+      "exit": 0,
+      "skips": "Three optional PostgreSQL benchmarks, native RSS fixture, separate embed-state DSN, sequential close, live Taiwan smoke, unsupported tenant case, compaction benchmark and retention scale run. All 17 cache tests passed in shard 2.",
+      "slowest_seconds": 278.242,
+      "timing": "The local wrapper allowed 1950s. Wall time exceeded the 25-minute GitHub step limit on this machine. The local result does not establish remote CI success."
+    },
+    "market_budget_tests": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_market_data_budget.py",
+      "passed": 21,
+      "subtests_passed": 2,
+      "skipped": 0,
+      "exit": 0
+    },
+    "market_budget": {
+      "command": "python3 scripts/check_market_data_budget.py --output $WORK/market-data-budget-report.json",
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0
+    },
+    "additional_check": "Two spawned readers concurrently held pin_version on a directory with two hard links to one six-byte object. Eviction with cap zero counted six bytes and skipped the directory until both readers released their locks. The next eviction reclaimed all bytes. One offline check passed, zero skipped. The earlier 100-graph check is recorded at 3355c11d.",
+    "pre_sync_rerun": "3355c11d passed 17 cache tests, 4441 service tests (10 skipped, 1339s), 21 market budget tests plus 2 subtests, both budget and storage manifest checks and 11 manifest tests. An earlier collection failed to open /dev/null in the isolated namespace. Adding --dev /dev resolved it before the full rerun.",
+    "storage_manifest": {
+      "commands": [
+        "python3 -m unittest scripts.test_check_storage_manifest",
+        "python3 scripts/check_storage_manifest.py --output \"$WORK/storage-manifest-report.json\""
+      ],
+      "passed": 11,
+      "skipped": 0,
+      "entries": 397,
+      "failures": 0,
+      "exit": 0
+    }
+  },
+  "runtime_budget": "No enabled writer, job or emitter. Hosted cadence, added objects and bytes per day are zero. Tests use temporary roots cleaned by the worker. The helper default is 10737418240 payload bytes with RESEARCH_STORE_CACHE_MAX_BYTES or an explicit cap override.",
+  "parent_integration": "In services/source_ingestion/research_store/materialize.py the parent must validate manifest paths and completeness, hold the root directory lock exclusively while installing and verifying objects and linking versions, and release that lock before calling pin_version or evict_cache. Recheck completion under the pin and retry if evicted before pinning. Keep the pin while trimming and through use. The parent owns publisher integration, writer registration and growth budget, actual dataset checks, cold/warm measurements and external acceptance.",
+  "residual_findings": [
+    "Local source ingestion shards took 1801.5 seconds after #9036. Monitor the 25-minute Smoke acceptance step on the GitHub runner. No task test exceeded the per-test limit."
+  ]
+}

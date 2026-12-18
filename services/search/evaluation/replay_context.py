@@ -26,6 +26,16 @@ SIGNING_KEY_ENV = "PANTHEON_REPLAY_CONTEXT_KEY"
 MAX_REPLAY_CONTEXT_BYTES = 8192
 _TIME_FILTERS = ("event_time_gte", "event_time_lte", "available_time_lte")
 
+# Only contract field names and fixed diagnostics may enter comparison evidence.
+PUBLIC_CONTEXT_DETAILS = frozenset({
+    *_CONTEXT_FIELDS, *(f"filters.{key}" for key in SearchFilters().to_dict()),
+    "invalid UTF-8", "missing or unexpected fields", "require_citations/filters", "unknown filter",
+    "duplicate query_log_id key in replay contexts", "duplicate JSON key in replay context entry",
+    "no signing key configured", "signature does not match the request",
+    "entry must be a mapping", "invalid recorded context or request",
+    f"exceeds {MAX_REPLAY_CONTEXT_BYTES} bytes",
+})
+
 
 def configured_signing_key(env: Mapping[str, str] | None = None) -> bytes | None:
     """Return the configured replay signing key bytes, or None when unset/blank."""
@@ -81,8 +91,7 @@ def _string_list(value: Any) -> bool:
 def _validate_fields(entry: Mapping[str, Any]) -> None:
     """Validate both sides before domain defaults or coercions can change the scope."""
     if set(entry) != _CONTEXT_FIELDS:
-        changed = ",".join(sorted(set(entry) ^ _CONTEXT_FIELDS))
-        raise ReplayContextError("access_context_invalid", f"fields: {changed}")
+        raise ReplayContextError("access_context_invalid", "missing or unexpected fields")
     for key in (*_IDENTITY_FIELDS, "environment", "purpose"):
         if not isinstance(entry[key], str) or not entry[key].strip():
             raise ReplayContextError("access_context_invalid", key)
@@ -101,7 +110,7 @@ def _validate_fields(entry: Mapping[str, Any]) -> None:
     defaults = SearchFilters().to_dict()
     for key, value in filters.items():
         if key not in defaults:
-            raise ReplayContextError("access_context_invalid", f"filters.{key}")
+            raise ReplayContextError("access_context_invalid", "unknown filter")
         if isinstance(defaults[key], list):
             valid = _string_list(value)
         elif isinstance(defaults[key], bool):
@@ -156,14 +165,13 @@ def parse_replay_contexts(raw_text: str) -> dict[str, Any]:
         dup_ids = list(dict.fromkeys(last_duplicates))
         raise ReplayContextError(
             "access_context_duplicate",
-            f"duplicate query_log_id key in replay contexts: {', '.join(dup_ids)}",
+            "duplicate query_log_id key in replay contexts",
             query_log_ids=dup_ids,
         )
     if nested_duplicates:
-        dup_keys = list(dict.fromkeys(nested_duplicates))
         raise ReplayContextError(
             "access_context_invalid",
-            f"duplicate JSON key in replay context entry: {', '.join(dup_keys)}",
+            "duplicate JSON key in replay context entry",
         )
     return parsed
 
@@ -258,6 +266,6 @@ def recorded_context(
             purpose=entry["purpose"], filters=entry["filters"], require_citations=entry["require_citations"],
             keyword_terms=entry["keyword_terms"], top_k=top_k,
         )
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ReplayContextError("access_context_invalid", str(exc)) from None
+    except (TypeError, ValueError, OverflowError):
+        raise ReplayContextError("access_context_invalid", "invalid recorded context or request") from None
     return context, request

@@ -1,8 +1,12 @@
 """Isolated fixtures built with the real store and reconciler. Nothing here is hosted evidence."""
+import atexit
+import contextlib
 import copy
+import functools
 import hashlib
 import json
 import shutil
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -106,7 +110,7 @@ LIVE_OBS = {"source_ref": "paper-signal-producer log 2026-11-11T10:00:00+08:00",
 RECDIR_REL = "store/normalized/tw_price_1m_reconciled"
 
 
-def build(root):
+def _build_fresh(root):
     store = IntradayStore(root / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
     days, day = [], date(2026, 10, 12)
     while len(days) < 20:
@@ -159,6 +163,25 @@ def build(root):
     return root
 
 
+_BUILD_TEMPLATE = None
+
+
+def build(root):
+    global _BUILD_TEMPLATE
+    root = Path(root)
+    if _BUILD_TEMPLATE is None or not _BUILD_TEMPLATE.is_dir():
+        td = Path(tempfile.mkdtemp(prefix="pantheon-intraday-base-"))
+        atexit.register(shutil.rmtree, td, True)
+        _build_fresh(td / "base")
+        _BUILD_TEMPLATE = td / "base"
+    if not SNAP.get("sha"):
+        SNAP["sha"] = json.loads(
+            (_BUILD_TEMPLATE / RECDIR_REL / D / (SYMBOL + ".json")).read_text()
+        )["source_refs"]["minute"]["shard_sha256"]
+    shutil.copytree(_BUILD_TEMPLATE, root, dirs_exist_ok=True)
+    return root
+
+
 @pytest.fixture(scope="module")
 def base(tmp_path_factory):
     return build(tmp_path_factory.mktemp("receipts"))
@@ -173,6 +196,33 @@ def root(base, tmp_path):
 
 _SESSIONS_MEMO = {}
 _real_check_sessions = probe.check_sessions
+_DAY_ROWS_MEMO = {}
+_real_day_rows = probe.day_rows
+_real_is_trading_day = probe.is_trading_day
+_ATOMIC = (str, int, float, bool, type(None))
+
+
+def _is_flat_rows(rows):
+    return isinstance(rows, list) and all(
+        isinstance(r, dict) and all(isinstance(v, _ATOMIC) for v in r.values()) for r in rows
+    )
+
+
+def _clone_rows(rows, is_flat):
+    if is_flat:
+        return [dict(r) for r in rows]
+    return copy.deepcopy(rows)
+
+
+@functools.lru_cache(maxsize=None)
+def _memo_is_trading_day_cached(day):
+    return _real_is_trading_day(day)
+
+
+def _memo_is_trading_day(day):
+    if isinstance(day, (str, date)):
+        return _memo_is_trading_day_cached(day)
+    return _real_is_trading_day(day)
 
 
 def _store_digest(store_root):
@@ -188,14 +238,89 @@ def _memo_check_sessions(store_root, now=None):
     """Test-speed only: the session check is a pure function of the store bytes and ``now``; key on both."""
     key = (_store_digest(store_root), now)
     if key not in _SESSIONS_MEMO:
-        _SESSIONS_MEMO[key] = _real_check_sessions(store_root, now)
+        with memoized_unchanged_days():
+            _SESSIONS_MEMO[key] = _real_check_sessions(store_root, now)
     return copy.deepcopy(_SESSIONS_MEMO[key])
+
+
+def _day_digest(store_root, day):
+    if not isinstance(day, str) or len(day) != 10 or "/" in day or "\\" in day or ".." in day:
+        return None
+    root = Path(store_root)
+    h = hashlib.sha256()
+    for rel_dir in (
+        f"{probe.RECONCILED_DIR}/{day}",
+        f"{probe.QUARANTINE_DIR}/{day}",
+        f"normalized/tw_price_1m/{day}",
+        f"raw/tw_price_1m/{day}",
+    ):
+        d = root / rel_dir
+        if d.is_symlink():
+            return None
+        h.update(rel_dir.encode())
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_symlink():
+                    return None
+                h.update(str(p.relative_to(root)).encode())
+                if p.is_file():
+                    h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def _memo_day_rows(store, symbol, day, now=None, *, out_official_refs=None, official_conflicts=None):
+    """Test-speed only: cache passing normal (non-quarantined, kind=='reconciled') symbol-days by exact day bytes."""
+    code = probe.native(symbol)
+    if official_conflicts and (day, code) in official_conflicts:
+        return _real_day_rows(store, symbol, day, now, out_official_refs=out_official_refs, official_conflicts=official_conflicts)
+    digest = _day_digest(store.root, day)
+    q_path = store.quarantine_path(code, day)
+    rec_path = Path(store.root) / probe.RECONCILED_DIR / day / f"{code}.json"
+    cacheable = digest is not None and not q_path.exists() and rec_path.is_file() and not rec_path.is_symlink()
+    if cacheable:
+        key = (code, day, digest)
+        hit = _DAY_ROWS_MEMO.get(key)
+        if hit is not None:
+            cached_rows, is_flat, cached_refs, cached_avail = hit
+            if now is None or cached_avail <= now:
+                if out_official_refs is not None:
+                    out_official_refs.extend(cached_refs)
+                return _clone_rows(cached_rows, is_flat)
+            return _real_day_rows(store, symbol, day, now, out_official_refs=out_official_refs, official_conflicts=official_conflicts)
+        captured = []
+        rows = _real_day_rows(store, symbol, day, now, out_official_refs=captured, official_conflicts=official_conflicts)
+        if out_official_refs is not None:
+            out_official_refs.extend(captured)
+        try:
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            if isinstance(rec, dict) and rec.get("kind") == "reconciled":
+                avail = probe.ts(rec["bar_availability_ts"])
+                is_flat = _is_flat_rows(rows)
+                _DAY_ROWS_MEMO[key] = (_clone_rows(rows, is_flat), is_flat, list(captured), avail)
+        except Exception:
+            pass
+        return rows
+    return _real_day_rows(store, symbol, day, now, out_official_refs=out_official_refs, official_conflicts=official_conflicts)
+
+
+@contextlib.contextmanager
+def memoized_unchanged_days():
+    prev_day_rows = probe.day_rows
+    prev_is_trading_day = probe.is_trading_day
+    probe.day_rows = _memo_day_rows
+    probe.is_trading_day = _memo_is_trading_day
+    try:
+        yield
+    finally:
+        probe.day_rows = prev_day_rows
+        probe.is_trading_day = prev_is_trading_day
 
 
 def run(root):
     probe.check_sessions = _memo_check_sessions
     try:
-        return probe.evaluate(root, now=NOW_TS, expected_host=HOST, expected_store_path=STORE_PATH)
+        with memoized_unchanged_days():
+            return probe.evaluate(root, now=NOW_TS, expected_host=HOST, expected_store_path=STORE_PATH)
     finally:
         probe.check_sessions = _real_check_sessions
 

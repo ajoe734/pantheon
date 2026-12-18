@@ -24,6 +24,9 @@ from services.search.evaluation import replay_rankings, run_retrieval_eval as ru
 from services.search.evaluation.replay_context import build_replay_context
 from services.search.filters import SearchAccessContext, SearchRequest
 from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
+from services.search.tests.test_retrieval_eval_minimum_cohort import (
+    _install_cited_cohort, _install_meetings, _meeting_request,
+)
 from services.source_ingestion.connectors import SourceRecord
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -222,13 +225,11 @@ def test_unsigned_edited_or_misbound_context_is_refused_before_any_read():
 
 def test_cli_checks_contexts_before_opening_the_evidence_file(tmp_path, monkeypatch, capsys):
     rows = [_row(i) for i in range(150)]
+    _install_cited_cohort(monkeypatch, rows)
     store = tmp_path / "bad.jsonl"
     store.write_text("not json\n", encoding="utf-8")
     contexts = tmp_path / "contexts.json"
     contexts.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (
-        rows, {r["query_log_id"]: {"evi-long"} for r in rows},
-        {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}))
     assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
                         "--replay-contexts", str(contexts), "--evidence-store", str(store)]) == 2
     report = json.loads(capsys.readouterr().out)
@@ -345,16 +346,14 @@ def test_unavailable_mode_is_named_and_others_still_rank(tmp_path, plain_text):
 @pytest.mark.parametrize("broken_mode,code", [(None, 0), ("full_text", 2)])
 def test_cli_replays_150_queries_through_all_five_modes(tmp_path, monkeypatch, capsys, plain_text,
                                                         broken_mode, code):
-    """CLI wiring with a stand-in index; only the database read and the PostgreSQL backend are replaced."""
+    """CLI wiring with a stand-in index; owner receipts and database reads are isolated."""
     pytest.importorskip("ranx")
     store = tmp_path / "e.jsonl"
     repository = _corpus(store)
     rows = [_row(i) for i in range(150)]
+    _install_cited_cohort(monkeypatch, rows)
     contexts = tmp_path / "contexts.json"
     contexts.write_text(json.dumps({r["query_log_id"]: _context(r) for r in rows}), encoding="utf-8")
-    meta = {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}
-    monkeypatch.setattr(runner, "load_recorded_cohort",
-                        lambda *a, **k: (rows, {r["query_log_id"]: {"evi-long"} for r in rows}, meta))
     monkeypatch.setattr(replay_rankings, "ReplayReadOnlyBackend",
                         lambda dsn: _Index(repository, broken_mode=broken_mode))
     assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
@@ -375,11 +374,9 @@ def test_cli_replays_150_queries_through_all_five_modes(tmp_path, monkeypatch, c
 
 def test_cli_refuses_a_missing_evidence_store(tmp_path, monkeypatch, capsys):
     rows = [_row(i) for i in range(150)]
+    _install_cited_cohort(monkeypatch, rows)
     contexts = tmp_path / "contexts.json"
     contexts.write_text(json.dumps({r["query_log_id"]: _context(r) for r in rows}), encoding="utf-8")
-    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (
-        rows, {r["query_log_id"]: {"evi-long"} for r in rows},
-        {"queries_scanned": 150, "queries_truncated": False, "duplicate_source_event_ids": []}))
     assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner",
                         "--replay-contexts", str(contexts)]) == 2
     report = json.loads(capsys.readouterr().out)
@@ -480,22 +477,20 @@ def test_pg_replay_session_refuses_writes(pg_corpus):
             conn.execute("DELETE FROM search_retrieval_index")
 
 
-def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path):
+def test_pg_cli_five_mode_comparison_writes_nothing(pg_corpus, tmp_path, monkeypatch):
+    _install_meetings(monkeypatch, {i: {"ko-long"} for i in range(150)}, tenant=pg_corpus.tenant)
     context = SearchAccessContext(
         tenant_id=pg_corpus.tenant, persona_id="owner", workspace_id="w1", access_scopes=("research",),
     )
     hit = SimpleNamespace(id="ko-long", metadata={}, evidence_item_id="evi-long")
     for i, query in enumerate(QUERIES):
         request = SearchRequest(
-            request_id=f"r-{i}", query=query, retrieval_mode="hybrid",
+            request_id=_meeting_request(i)["request_id"], query=query, retrieval_mode="hybrid",
             persona_id=context.persona_id, workspace_id=context.workspace_id,
         )
-        query_log_id = pg_corpus.backend.record_query(
-            context=context, request_id=request.request_id, query=query, retrieval_mode=request.retrieval_mode, hits=[hit],
+        pg_corpus.backend.record_query(
+            context=context, **_meeting_request(i), query=query, retrieval_mode=request.retrieval_mode, hits=[hit],
             latency_ms=3.0, request=request)
-        pg_corpus.backend.record_label(
-            tenant_id=pg_corpus.tenant, query_log_id=query_log_id, source_event_id="evi-long",
-            labelled_by="reviewer", persona_id="owner")
     logged = pg_corpus.backend.list_query_log(context)
     report_path = tmp_path / "report.json"
     assert runner.main([
