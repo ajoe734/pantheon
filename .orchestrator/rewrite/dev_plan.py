@@ -440,6 +440,8 @@ def _audited_return_source(api, task, record, delivered, blockers):
     """Recover the exact blocked preimage of one pre-#9057 scope addition."""
     generation = api.task_assignment_generation(task)
     _require(record["task_generation"] == generation - 1 and generation > 1
+             and record["task_id"] == task["id"] and record["owner"] == task["owner"]
+             and record["reviewer"] == task["reviewer"] and task["owner"] != task["reviewer"]
              and task["status"] == "blocked" and len(blockers) == 1,
              "expected one adjacent blocked return")
     blocker, = blockers
@@ -529,6 +531,13 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
             _require(step == task.get("next"), "preserve operator hold instructions")
         candidate["next"] = step
     _require(candidate != task, "no plan change")
+    record = task.get(api.REVIEW_REQUEUE_INTENT_KEY)
+    if record and record["task_generation"] != api.task_assignment_generation(task):
+        # board.commit routes notes separately. Only a contract revision
+        # can archive the old offset, and it cannot discard the added files.
+        _require(any(candidate.get(k) != task.get(k) for k in ("artifacts", "brief", "depends_on"))
+                 and set(task["artifacts"]) <= set(candidate["artifacts"]),
+                 "historical return requires a scope-preserving contract revision")
     _validate_writers(api, live, state, tasks, candidate, runtime)
     candidate.update(generation=api.task_assignment_generation(task) + 1, last_update=api.iso_now())
     # A materialized receipt is an offset for the old generation only.

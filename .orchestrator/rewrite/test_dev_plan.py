@@ -240,6 +240,102 @@ def owner_blocker(**changes):
                 created_at="2026-12-15T11:52:00Z", message="Missing test") | changes
 
 
+@pytest.fixture
+def historical_return():
+    """Portable audit inputs for negative controls without the installed manager."""
+    import supervisor
+
+    blocker = owner_blocker()
+    source = returned_task() | dict(status="blocked", waiting_for="Claude", next=blocker["message"],
+                                    last_update=blocker["created_at"], previous_delivery={"head": "a" * 40})
+    record = source["review_requeue_intent"]
+    ack = supervisor._review_requeue_activity(record, supervisor._ReviewRequeueReceipt(
+        source["id"], record["intent_id"], source["generation"], record["queue_event_id"],
+        record["event_key"], record["materialized_at"]))
+    report = dict(type="blocker", agent=source["owner"], ts=blocker["created_at"], task_id=source["id"],
+                  message="Blocked on Claude: Missing test")
+    current = deepcopy(source) | dict(generation=3, last_update="2026-12-15T11:53:00Z",
+                                      artifacts=source["artifacts"] + [MISSING_TEST], next="Verify test")
+    edit = dict(type="dev_plan_revised", agent="Orchestrator", ts=current["last_update"],
+                task_id=source["id"], message="Add test", expected_sha256=api.task_mutation_cas_digest(source),
+                result_sha256=api.task_mutation_cas_digest(current),
+                changes={k: [v, current[k]] for k, v in source.items() if current[k] != v})
+    return current, blocker, [ack, report, edit]
+
+
+def test_historical_return_archived_without_resume(sandbox, historical_return):
+    task, blocker, history = historical_return
+    journal = sandbox(task, blockers=[blocker])
+    for entry in history:
+        api.append_log(entry)
+    prior = api.load_logs()
+    refused(journal, {"next": "Only a note"})
+    refused(journal, {"artifacts": task["artifacts"][:-1]})
+    with transaction() as (state, events):
+        revise(state, {"brief": "Verify the omitted test on the existing branch."})
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    revised, = saved["tasks"]
+    assert saved["blockers"] == [blocker] and revised["status"] == "blocked"
+    assert revised["previous_delivery"] == task["previous_delivery"]
+    assert revised["generation"] == 4 and "review_requeue_intent" not in revised
+    event, = events
+    assert api.load_logs() == prior + [event]
+    assert event["expected_sha256"] == history[-1]["result_sha256"]
+    assert event["result_sha256"] == api.task_mutation_cas_digest(revised)
+    assert event["changes"]["review_requeue_intent"] == [task["review_requeue_intent"], None]
+
+
+@pytest.mark.parametrize("deny", [
+    "missing_delivery", "missing_report", "missing_revision", "duplicate", "order", "late", "wrong_queue",
+    "event_id", "expected_sha256", "result_sha256", "actor", "extra_field", "after", "before", "generation",
+    "owner", "reviewer", "previous_delivery", "blocker", "pending", "manual_hold", "review_decision_intent",
+    "lease", "worker", "queue",
+])
+def test_historical_return_refuses_incomplete_proof(sandbox, historical_return, deny):
+    task, blocker, history = historical_return
+    ack, report, edit = history
+    runtime = {}
+    if deny.startswith("missing_"):
+        history.remove({"missing_delivery": ack, "missing_report": report, "missing_revision": edit}[deny])
+    elif deny == "duplicate":
+        history.append(edit)
+    elif deny == "order":
+        history.reverse()
+    elif deny == "late":
+        ack["ts"] = edit["ts"]
+    elif deny == "wrong_queue":
+        ack["queue_event_id"] = "different"
+    elif deny in {"event_id", "expected_sha256", "result_sha256"}:
+        edit[deny] = "0" * 64
+    elif deny == "actor":
+        edit["agent"] = "Codex"
+    elif deny == "extra_field":
+        edit["changes"]["reviewer"] = ["Antigravity", task["reviewer"]]
+    elif deny in {"before", "after"}:
+        edit["changes"]["artifacts"][int(deny == "after")] = ["other.py"]
+    elif deny == "generation":
+        task["generation"] += 1
+    elif deny in {"owner", "reviewer", "previous_delivery"}:
+        task[deny] = "Codex" if deny != "previous_delivery" else {"head": "b" * 40}
+    elif deny == "blocker":
+        blocker["message"] = "Different wait"
+    elif deny == "pending":
+        task["review_requeue_intent"]["status"] = "pending"
+    elif deny in {"manual_hold", "review_decision_intent"}:
+        task[deny] = True
+    elif deny == "lease":
+        runtime["worker_worktrees"] = {"leases": {"returned": {"task_id": "returned", "active": True}}}
+    elif deny == "worker":
+        runtime["workers"] = {"run": dict(task_id="returned", status="running")}
+    elif deny == "queue":
+        runtime["queue"] = {"events": {"e": dict(status="queued", intent=dict(task_id="returned"))}}
+    journal = sandbox(task, blockers=[blocker], runtime=runtime)
+    for entry in history:
+        api.append_log(entry)
+    refused(journal, {"brief": "Verify the omitted test on the existing branch."})
+
+
 @pytest.mark.parametrize("change", [
     {"task_generation": 1}, {"task_generation": 3}, {"task_generation": "2"}, {"task_id": "other"},
     {"materialized_at": "2026-12-15T11:52:00Z"}, {"materialized_at": "2026-12-15T11:52:01Z"},
@@ -1111,6 +1207,7 @@ def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_p
     with monkeypatch.context() as first:
         if historical:
             first.setattr(dev_plan, "apply_dev_plan", previous.apply_dev_plan)
+            first.setattr(api, "iso_now", lambda: "2026-12-17T08:01:00Z")
         revised = board.commit(cfg, expected, [edit])[key]
     with pytest.raises(ValueError, match="stale plan"):
         board.commit(cfg, expected, [edit])
