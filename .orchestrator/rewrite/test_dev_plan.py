@@ -178,7 +178,10 @@ def test_settled_return_scope_revision(blocked_return):
         api.sync_all(state, refresh_views=False)
     after = store.load_snapshot(blocked_return)["state"]
     saved = after["tasks"][0]
-    assert saved == source | dict(artifacts=paths, generation=3, last_update=saved["last_update"])
+    expected = source | dict(artifacts=paths, generation=3, last_update=saved["last_update"])
+    assert event["changes"]["review_requeue_intent"] == [expected.pop("review_requeue_intent"), None]
+    assert saved == expected
+    assert any(e["state"]["tasks"][0] == source for e in store.load_events(blocked_return))
     assert event["result_sha256"] == api.task_mutation_cas_digest(saved)
     assert after["blockers"] == before["blockers"] and saved["status"] == "blocked"
     refused(blocked_return, {"next": "stale update"}, expected_sha256=digest)
@@ -193,10 +196,9 @@ def test_settled_return_dispatch_after_resume(blocked_return, monkeypatch):
         revise(state, {"artifacts": task["artifacts"] + [MISSING_TEST]})
         api.sync_all(state, refresh_views=False)
 
-    # Only the normal reopen command mints the next dispatch intent. A bare
-    # status transition would leave a stale prior-generation outbox record.
+    # The revision archives the old receipt. Only reopen mints the next intent.
     revised = store.load_snapshot(blocked_return)["state"]["tasks"][0]
-    assert revised["status"] == "blocked" and revised["review_requeue_intent"] == history
+    assert revised["status"] == "blocked" and "review_requeue_intent" not in revised
     args = ["returned", "Run the newly admitted test"]
     monkeypatch.setenv("AI_NAME", "Codex2")
     preflight = api.prepare_external_mutation_preflight("reopen", revised, args)
@@ -233,8 +235,15 @@ def test_settled_return_dispatch_after_resume(blocked_return, monkeypatch):
     assert any(e["state"]["tasks"][0] == revised for e in store.load_events(blocked_return))
 
 
+def owner_blocker(**changes):
+    return dict(task_id="returned", status="open", owner="Codex2", waiting_for="Claude",
+                created_at="2026-12-15T11:52:00Z", message="Missing test") | changes
+
+
 @pytest.mark.parametrize("change", [
-    {"task_generation": 1}, {"task_generation": 3}, {"task_id": "other"},
+    {"task_generation": 1}, {"task_generation": 3}, {"task_generation": "2"}, {"task_id": "other"},
+    {"materialized_at": "2026-12-15T11:52:00Z"}, {"materialized_at": "2026-12-15T11:52:01Z"},
+    {"materialized_at": "2026-12-15T11:51:16"},
     {"owner": "Codex"}, {"reviewer": "Antigravity"}, {"status": "unknown"},
     {"queue_event_id": ""}, {"event_key": ""}, {"materialized_at": ""}, {"extra": True},
     {"status": "pending"},
@@ -246,26 +255,35 @@ def test_invalid_return_record(sandbox, change):
     if record["status"] == "pending":
         for key in ("queue_event_id", "event_key", "materialized_at"):
             del record[key]
-    refused(sandbox(task), {"artifacts": task["artifacts"] + [MISSING_TEST]})
+    refused(sandbox(task, blockers=[owner_blocker()]), {"artifacts": task["artifacts"] + [MISSING_TEST]})
 
 
 @pytest.mark.parametrize("fields", [
     {"status": "todo"}, {"status": "in_progress"}, {"operator_hold": True}, {"manual_hold": True},
     {"review_binding": {"pr": 1}}, {"delivery_binding": {"pr": 1}}, {"review_decision_intent": {"nonce": "x"}},
     {"execution_authorization": {"grant": "bound"}}, {"worker_recovery": {"status": "pending"}},
-    {"review_requeue_intent": {}}, {"review_requeue_intent": False},
+    {"review_requeue_intent": {}}, {"review_requeue_intent": False}, {"pending_review_decision": True},
 ])
 def test_return_keeps_existing_fences(sandbox, fields):
     task = returned_task() | dict(status="blocked", waiting_for="Claude") | fields
-    refused(sandbox(task), {"artifacts": task["artifacts"] + [MISSING_TEST]})
+    refused(sandbox(task, blockers=[owner_blocker()]), {"artifacts": task["artifacts"] + [MISSING_TEST]})
 
 
 def test_return_requires_settled_handoff_and_writer_order(sandbox):
     task = returned_task() | dict(status="blocked", waiting_for="Claude")
     changes = {"artifacts": task["artifacts"] + [MISSING_TEST]}
-    refused(sandbox(task, handoffs=[dict(task_id="returned", status="pending", to="Claude")]), changes)
-    refused(sandbox(task, blockers=[dict(task_id="returned", status="open", manual_hold=True)]), changes)
-    refused(sandbox(task, row("peer", artifacts=[MISSING_TEST])), changes)
+    pending = dict(task_id="returned", status="pending", to="Claude")
+    refused(sandbox(task, blockers=[owner_blocker()], handoffs=[pending]), changes)
+    refused(sandbox(task, row("peer", artifacts=[MISSING_TEST]), blockers=[owner_blocker()]), changes)
+
+
+@pytest.mark.parametrize("blockers", [
+    [], [owner_blocker(manual_hold=True)], [owner_blocker(owner="Claude")],
+    [owner_blocker(task_generation=1)], [owner_blocker(), owner_blocker(waiting_for="Codex")],
+])
+def test_return_requires_current_owner_blocker(sandbox, blockers):
+    task = returned_task() | dict(status="blocked", waiting_for="Claude")
+    refused(sandbox(task, blockers=blockers), {"artifacts": task["artifacts"] + [MISSING_TEST]})
 
 
 @pytest.mark.parametrize("runtime", [
@@ -277,7 +295,8 @@ def test_return_requires_settled_handoff_and_writer_order(sandbox):
 ])
 def test_return_requires_idle_runtime(sandbox, runtime):
     task = returned_task() | dict(status="blocked", waiting_for="Claude")
-    refused(sandbox(task, runtime=runtime), {"artifacts": task["artifacts"] + [MISSING_TEST]})
+    refused(sandbox(task, runtime=runtime, blockers=[owner_blocker()]),
+            {"artifacts": task["artifacts"] + [MISSING_TEST]})
 
 
 @pytest.mark.parametrize("skip", ["runtime", "task", "exclusive", "store", "buffer"])
@@ -413,8 +432,11 @@ def test_external_board_settled_return_scope(blocked_return, monkeypatch, tmp_pa
     after = store.load_snapshot(blocked_return)["state"]
     saved = after["tasks"][0]
     assert result["returned"] == saved
-    assert saved == original | dict(generation=3, next=plan["next"], last_update=saved["last_update"],
-                                    artifacts=original["artifacts"] + [MISSING_TEST])
+    row_expected = original | dict(generation=3, next=plan["next"], last_update=saved["last_update"],
+                                   artifacts=original["artifacts"] + [MISSING_TEST])
+    event, = [e for e in api.load_logs() if e["type"] == "dev_plan_revised"]
+    assert event["changes"]["review_requeue_intent"] == [row_expected.pop("review_requeue_intent"), None]
+    assert saved == row_expected
     assert after["blockers"] == before["blockers"]
     with pytest.raises(ValueError, match="stale plan"):
         board.commit(cfg, expected, [plan])
@@ -962,7 +984,8 @@ def dispatch_fixture(journal):
                       activity_log=str(api.LOG_FILE)),
         "task_state_store": dict(mode="authoritative", event_log=str(journal)),
         "agents": {lane: dict(id=lane, display_name=owner, provider=lane, max_parallel=2)},
-        "providers": {lane: dict(delivery_mode={"Codex2": "codex", "Antigravity2": "antigravity"}[owner], account="fixture")},
+        "providers": {lane: dict(delivery_mode={"Codex": "codex", "Codex2": "codex",
+                                                "Antigravity2": "antigravity"}[owner], account="fixture")},
         "ready_dispatcher": dict(enabled=True, max_concurrent_workers=2, max_dispatches_per_tick=2,
                                  max_concurrent_per_account={"fixture": 2}, worker_os_duplicate_guard=False,
                                  active_worker_statuses=["running"], owned_statuses=["in_progress"],
@@ -1002,7 +1025,27 @@ def test_consumed_return_without_resume_evidence_stays_consumed(sandbox, monkeyp
     assert_stalled(sandbox(task), monkeypatch)
 
 
-def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, legacy=False):
+def materialize_return(journal, monkeypatch):
+    """Keep the original queue record and deduplication key across the scope change."""
+    import runtime_state
+    import supervisor
+    import watch_events
+
+    config, runtime = dispatch_fixture(journal)
+    plan = supervisor.build_dispatch_plan(config, runtime, supervisor.load_status(config), [], live_total=0)
+    with monkeypatch.context() as clock:
+        clock.setattr(watch_events, "utc_now", lambda: "2026-12-17T07:59:00Z")
+        assert supervisor.reserve_dispatch_plan(config, runtime, plan)
+    queued, = supervisor.queue_events(runtime)
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", drain_outbox)
+    assert supervisor.reconcile_review_requeue_materializations(config, runtime)
+    supervisor.finalize_queue_event_record(config, runtime, dict(queue_event_id=queued["event_id"]), "completed")
+    runtime_state.save_runtime_state(config, runtime)
+    assert not supervisor.reconcile_review_requeue_materializations(config, runtime)
+    return queued
+
+
+def engineering_board(monkeypatch, tmp_path, task, message, *, legacy=False):
     variable = "DEV_PLAN_LEGACY_BOARD_DIR" if legacy else "DEV_PLAN_BOARD_DIR"
     directory = os.getenv(variable)
     if not directory:
@@ -1013,19 +1056,26 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
     monkeypatch.syspath_prepend(directory)
     monkeypatch.syspath_prepend(str(ROOT / ".orchestrator"))
     import board
-    from plan import digest, revision
 
     key = task["id"]
-    journal = sandbox(task, runtime=runtime)
     with monkeypatch.context() as owner, transaction() as (state, _):
         owner.setenv("AI_NAME", task["owner"])
         owner.setattr(api, "iso_now", lambda: "2026-12-17T08:00:00Z")
-        api.command_blocker(state, [key, "Waiting for the CI repair", task["reviewer"]])
+        api.command_blocker(state, [key, message, task["reviewer"]])
         api.sync_all(state, refresh_views=False)
     before = api.load_state()
     cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
                scope="artifacts", work=str(api.STATUS_ROOT))
+    return board, cfg, before
+
+
+def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, legacy=False):
+    journal = sandbox(task, runtime=runtime)
+    board, cfg, before = engineering_board(monkeypatch, tmp_path, task, "Waiting for the CI repair", legacy=legacy)
+    from plan import digest, revision
+
+    key = task["id"]
     expected = {key: revision(before, key)}
     proof = {"1-" + digest(before["blockers"][0])[:12]: "CI repair merged and verified"}
     plan = dict(id=key, next="Verify the original candidate", reason="Resume engineering",
@@ -1035,6 +1085,60 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
         return board.commit(cfg, expected, [plan | changes])[key]
 
     return journal, commit
+
+
+def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path):
+    task = row("scope-revision", generation=1, status="in_progress", owner="Codex", reviewer="Antigravity2",
+               previous_delivery="previous-card", review_notes_zh=["Retain CI findings"])
+    task["review_requeue_intent"] = api.new_review_requeue_intent(
+        task["id"], 1, task["owner"], task["reviewer"], "Human/Ops", "CI failed", "2026-12-17T07:58:00Z")
+    journal = sandbox(task)
+    original = materialize_return(journal, monkeypatch)
+    board, cfg, before = engineering_board(monkeypatch, tmp_path, task, "Heartbeat test missing from scope")
+    from plan import digest, revision
+
+    key = task["id"]
+    expected = {key: revision(before, key)}
+    heartbeat = "services/research/tests/test_card_gate_evaluation_ready.py"
+    edit = dict(id=key, next="Run the heartbeat test", reason="Admit omitted test", include=[heartbeat])
+    revised = board.commit(cfg, expected, [edit])[key]
+    with pytest.raises(ValueError, match="stale plan"):
+        board.commit(cfg, expected, [edit])
+    updated = store.load_snapshot(journal)["state"]
+    assert updated["tasks"] == [revised] and updated["blockers"] == before["blockers"]
+    assert revised["generation"] == 2 and revised["status"] == "blocked"
+    assert revised["artifacts"] == task["artifacts"] + [heartbeat]
+
+    current = {key: revision(updated, key)}
+    proof = {"1-" + digest(updated["blockers"][0])[:12]: "Heartbeat test added to scope"}
+    resume = dict(id=key, next="Verify the original candidate", reason="Resume engineering",
+                  resume=True, cleared=proof)
+    saved = board.commit(cfg, current, [resume])[key]
+    after = store.load_snapshot(journal)
+    assert after["state"]["tasks"] == [saved] and after["state"]["blockers"][0]["status"] == "resolved"
+    assert saved["generation"] == 2 and saved["status"] == "in_progress"
+    assert "waiting_for" not in saved and "review_requeue_intent" not in saved
+    for field in ("owner", "reviewer", "previous_delivery", "review_notes_zh", "acceptance"):
+        assert saved[field] == revised[field] == task[field]
+    logs = api.load_logs()
+    native, = [e for e in logs if e["type"] == "dev_plan_revised"]
+    receipt, = [e["review_requeue_intent"] for e in logs if e["type"] == "review_requeue_materialized"]
+    assert receipt["status"] == "materialized" and receipt["intent_id"] == task["review_requeue_intent"]["intent_id"]
+    assert receipt["queue_event_id"] == original["event_id"] and receipt["event_key"] == original["event_key"]
+    blocked, = before["tasks"]
+    assert blocked["review_requeue_intent"] == receipt and "review_requeue_intent" not in revised
+    assert native["expected_sha256"] == api.task_mutation_cas_digest(blocked)
+    assert native["changes"]["review_requeue_intent"] == [receipt, None]
+    assert native["changes"]["generation"] == [receipt["task_generation"], 2]
+    assert native["result_sha256"] == api.task_mutation_cas_digest(revised)
+    resumed, = [e for e in logs if e["type"] == "supervisor_plan_revised" and e.get("cleared")]
+    assert resumed["cleared"] == proof and resumed["changes"]["status"] == ["blocked", "in_progress"]
+    with pytest.raises(ValueError, match="stale plan"):
+        board.commit(cfg, current, [resume])
+    assert store.load_snapshot(journal) == after
+    queued = assert_one_launch(journal, monkeypatch)
+    assert heartbeat in queued["target_files"] and not queued.get("review_requeue_intent_id")
+    assert queued["event_id"] != receipt["queue_event_id"] and queued["event_key"] != receipt["event_key"]
 
 
 @pytest.mark.parametrize("case", RETURNS)
@@ -1064,6 +1168,13 @@ def assert_one_launch(journal, monkeypatch):
     key, generation = task["id"], task["generation"]
     results = []
 
+    class LaunchClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 18, 9, 0, tzinfo=tz)
+
+    config["worker_runtime"] = {"queue_lease_seconds": 300}
+
     def launch(_config, _runtime, request, *, queue_event_id, **kwargs):
         assert request.task_id == key and request.metadata["task_generation"] == generation
         # Read back the saved task from the isolated workspace in a fresh process.
@@ -1089,8 +1200,9 @@ def assert_one_launch(journal, monkeypatch):
 
     initial = plan()
     assert len(initial["events"]) == 1
+    prior = deepcopy(runtime["queue"]["events"])
     assert supervisor.reserve_dispatch_plan(config, runtime, initial)
-    queued, = supervisor.queue_events(runtime)
+    queued, = [e for e in supervisor.queue_events(runtime) if e["event_id"] not in prior]
     assert queued["task_generation"] == generation and queued["target_display_name"] == task["owner"]
     if api.task_review_requeue_record(task):
         monkeypatch.setattr(supervisor, "sync_status_pipeline", drain_outbox)
@@ -1106,9 +1218,15 @@ def assert_one_launch(journal, monkeypatch):
         before = deepcopy(runtime["queue"])
         supervisor.reserve_dispatch_plan(config, runtime, initial)
         assert runtime["queue"] == before
-        supervisor.process_queue(config, runtime)
-        record, = runtime["queue"]["events"].values()
-        assert record["status"] == "started" and record["lease_expires_at"]
+        with monkeypatch.context() as clock:
+            clock.setattr(supervisor, "datetime", LaunchClock)
+            supervisor.process_queue(config, runtime)
+        records = runtime["queue"]["events"]
+        assert {k: v for k, v in records.items() if k != queued["event_id"]} == prior
+        record = records[queued["event_id"]]
+        assert record["status"] == "started"
+        assert record["lease_acquired_at"] == "2026-12-18T09:00:00Z"
+        assert record["lease_expires_at"] == "2026-12-18T09:05:00Z"
         result, = results
         assert result[1:] == [queued["event_id"], key, generation, task["next"]]
         assert record["run_id"] == record["lease_owner"] == f"test-{result[0]}"
