@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "1280d650dd9d9ce6bf6519dc5f37945621f7543b",
+  "base_commit": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted.py",
@@ -20,7 +20,6 @@
     "original_task_preserved": "INTRADAY-HOSTED-ACCEPTANCE-20261111 retains its original delivery and external hosted acceptance responsibility; this task neither modifies INTRADAY-HOSTED-ACCEPTANCE-20261111 nor claims hosted pass.",
     "formal_entrypoint": "python -m acceptance.intraday_hosted <receipt-dir> --host <HOSTNAME> --store-path <INTRADAY_STORE_ROOT> [--backend-sha SHA --frontend-sha SHA]",
     "untouched_surfaces": [
-      "acceptance/intraday_hosted.py (byte-identical to Codex-approved b1700df485a79bdb52a6f10e0a3036bba0b57a0e)",
       "acceptance/test_intraday_hosted.py test functions/assertions (all 348 existing tests kept unmodified as baseline regression denominator; only build()/day_rows/is_trading_day test-speed harness optimized)",
       "services/source_ingestion/intraday_reconcile.py",
       "services/source_ingestion/intraday_store.py",
@@ -173,39 +172,44 @@
   "review_round_24_hardening": {
     "1_official_line_sha256_receipt_and_quarantine_identity_consistency": "Extended verify_official_ref in acceptance/intraday_hosted.py to return (reader, line_sha256, content_digest, source_id) and wired out_official_refs + rec_official_source_id across check_official_source_ref, check_source_refs, check_quarantine_originals, check_readmitted_origin, day_rows, check_sessions, check_snapshot_origin, check_chain, and evaluate: (a) within a readmitted symbol-day, matching official line_sha256 across sidecar source_refs.official and quarantine detail.source_refs.official (reconciliation_fail and reconciliation_official_row_conflict, and within conflict item lists) must agree on explicit source_id (failing closed with readmit_quarantine_binding_mismatch); (b) across all valid reconciled/readmitted sidecars and unresolved reconciliation_fail / reconciliation_official_row_conflict quarantine details in the receipt, any shared official line_sha256 must map to a single (symbol, day, reader, source_id) identity (failing closed with official_source_ref_conflict across all conflicting sidecars, readmitted rows, unresolved quarantines, and chain day_rows), while preserving run_files legal write-date partitions, re-emitted byte-identical JSONL lines for the same (symbol, day, source_id), same-day different-hash revisions, and optional omitted/None source_id."
   },
+  "review_round_25_hardening": {
+    "1_volume_basis_component_line_sha256_identity_and_content_consistency": "Extended _check_component_ref in acceptance/intraday_hosted.py to validate allowed keys {path, line, line_sha256, source_id}, strict .jsonl non-daily_bars relative paths, positive int line when present, and non-empty trimmed source_id when present, returning (line_sha256, source_id). Updated check_unavailable_volume_basis and check_volume_basis to include ref.source_id in component signatures (preserving legacy path-less fixtures intra-record while verifying ref.source_id and emitting structured claims via out_source_refs). Unified day_rows, check_quarantine_originals, check_sessions (including unresolved reconciliation_fail volume_basis.components), and evaluate to enforce intra-day and receipt-wide line_sha256 uniqueness across official and volume_basis component claims (distinguishing unattributable component lines, rejecting official-vs-component collisions with official_source_ref_conflict and cross-day/symbol component collisions with volume_basis_source_ref_conflict, while preserving legal component revisions, re-emitted byte-identical lines for the same symbol/day/source_id, and omitted/None source_id on both sides)."
+  },
   "verification": {
     "pre_fix_reproduction": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
       "exit_code": 1,
-      "summary": "23 failed, 14 passed in 28.03s (37 collected at initial base 6946c32ac)"
+      "summary": "23 failed, 14 passed in 28.03s (37 collected at initial base 6946c32ac); Round 25 pre-fix reproducer test_round25_volume_basis_component_line_sha256_identity_consistency_cli failed 1/1 in 7.90s reproducing Codex repro #1 (mutating sidecar components[1].ref.source_id -> 'other-source' exited 0 passed)"
     },
     "post_fix_native_records_suite": {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "total_collected": 99,
+      "total_collected": 100,
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
       "exit_code": 0,
-      "duration": "105.80s",
-      "summary": "99 passed / 99 collected in single foreground run (0 failed, 0 skipped; pyarrow-blocked round23 also verified: 1 passed, 1 skipped)"
+      "duration": "102.70s",
+      "summary": "100 passed / 100 collected in single foreground run (0 failed, 0 skipped; test_round25 1/1 in 13.18s; pyarrow-blocked round23 also verified: 1 passed, 1 skipped in 8.12s)"
     },
     "post_fix_existing_probe_regression_suite": {
       "file": "acceptance/test_intraday_hosted.py (test functions/assertions unmodified; test-speed harness optimized)",
       "total_collected": 348,
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted.py",
       "exit_code": 0,
-      "duration": "59.93s",
+      "duration": "52.73s",
       "summary": "348 passed / 348 collected in single foreground run (exit 0; maintains MIN_SESSIONS=20 and natural delayed_simulated settlement requirements)"
     },
     "post_fix_native_recovery_timestamps_suite": {
       "file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py (unmodified)",
       "total_collected": 22,
-      "summary": "22 passed in 5.16s (real 6.206s, exit 0)"
+      "summary": "22 passed in 2.18s (exit 0)"
     },
     "post_fix_intraday_reconcile_and_bounds_suites": {
       "files": [
-        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified) + services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 94 passed (88 + 6) in 90.63s (real 1m32.288s, exit 0)"
+        "services/source_ingestion/tests/test_intraday_reconcile.py (unmodified) + services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py (unmodified): 94 passed (88 + 6), 1 warning in 40.82s (exit 0)"
       ]
     },
     "post_fix_formal_cli_entrypoint": {
+      "positive_round25_volume_basis_component_line_sha256_consistency": "subprocess python3 -m acceptance.intraday_hosted exit 0, verdict=passed, sessions=20, rejected=[], files 166->166; preserves ok/unavailable readmit with revised component line_sha256 & source_id, re-emitted byte-identical component line on different path/line, omitted source_id=None on both sides, and shared unattributable component line across two days",
+      "negative_round25_volume_basis_component_line_sha256_conflicts": "subprocess python3 -m acceptance.intraday_hosted exit 1, verdict=unproven: Codex repro #1 sidecar components[1].ref.source_id='other-source' (sessions=19, readmit_quarantine_binding_mismatch, files 166->166) and Codex repro #2 components[1].ref.line_sha256=2330/2026-11-11 official sha (sessions=18, both days + chain:c1 official_source_ref_conflict, files 166->166); plus ok/unavailable source_id=None/deleted/qrec mismatches (readmit_quarantine_binding_mismatch), same-day official vs component collision (official_source_ref_conflict), cross-day & cross-symbol component reuse (volume_basis_source_ref_conflict), unresolved 2317 quarantine component borrowing official/component sha (official_source_ref_conflict / volume_basis_source_ref_conflict), and malformed ref keys/paths/source_id",
       "positive_round24_run_files_line_sha256_consistency": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains 2026-11-13: built 2026-11-12 normal pass and 2026-11-13 minute-close-120 fail -> 09:30Z refetch -> 10:00Z readmit_after_refetch from 2026-11-16/run-01.jsonl (source_id=src-rf-1); preserves same-day different-hash revision on 2026-11-17/run-02.jsonl (source_id=src-rf-2, close=104.2), re-emitted byte-identical JSONL line for same (symbol, day, source_id) on different path/line, run_files reconciliation_official_row_conflict -> readmit_after_refetch, and optional source_id=None on both sides",
       "negative_round24_run_files_line_sha256_conflicts": "exit 1, verdict=unproven across all 10 negative cases: rejects 11/13 sidecar official+official_row_hash swapped to 11/12 line 1 (sessions=18, both days official_source_ref_conflict + 11/13 quarantine rejected), 11/13 sidecar/quarantine source_id='other-source'/None/omitted on shared line_sha256 (sessions=19, readmit_quarantine_binding_mismatch), line_sha256-only control (sessions=19, official_source_hash_mismatch), quarantine-detail-only 11/12 swap under revised 11/13 (sessions=18, official_source_ref_conflict), cross-symbol 2330/11/12 borrowing 2603/11/12 (official_source_ref_conflict), unresolved 2317/10/12 quarantine detail borrowing 2603/11/12 (quarantined=[] + official_source_ref_conflict), run_files reconciliation_official_row_conflict sidecar/duplicate-item source_id mismatch (readmit_quarantine_binding_mismatch), and 22-session 2603/11/12 borrowing 2330/11/11 T-day ref (chain:c1 official_source_ref_conflict)",
       "positive_round23_official_source_ref_daily_bars_and_run_files": "exit 0, verdict=passed, sessions=20, rejected=[], readmitted contains 2026-11-13: built 2026-11-10 and 2026-11-13 identical OHLCV via DailyBarsStore.write_day + OfficialDaily.from_snapshot(reader='daily_bars') across Shape A (readmit_after_refetch), Shape B (same-day revision reconcile_symbol_day), normal reconciled 2026-11-12 day, reconciliation_official_row_conflict -> readmit_after_refetch, daily_bars + 4-component volume basis, and run_files legal write-date partitions (2026-11-16/run-01.jsonl -> 2026-11-17/run-02.jsonl -> 2026-11-18/run-03.jsonl)",

@@ -597,7 +597,7 @@ def check_official_source_ref(rec, day, symbol, *, out_official_refs=None):
         stamp_ts=stamp_ts,
     )
     if out_official_refs is not None:
-        out_official_refs.append((reader, line_sha, sid))
+        out_official_refs.append((line_sha, ("official", native(symbol), day, reader, sid)))
     return refs
 
 
@@ -1125,7 +1125,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                 invalid_code="readmit_quarantine_binding_mismatch",
             )
             if out_official_refs is not None:
-                out_official_refs.append((ref_reader, ref_off_sha, ref_off_sid))
+                out_official_refs.append((ref_off_sha, ("official", code, day, ref_reader, ref_off_sid)))
             if ref_reader == "daily_bars":
                 need(checked_at >= datetime.fromisoformat(f"{day}T14:30:00+08:00"), "readmit_quarantine_binding_mismatch")
             vb = detail_refs.get("volume_basis")
@@ -1210,10 +1210,14 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             if vb["status"] == "ok":
                 comp_vol = check_volume_basis(detail, checked_at, f"{q_label}:detail",
                                               require_native_ref=True, out_components=q_comp_by_sha,
-                                              parser=recovery_ts)
+                                              parser=recovery_ts, code=code, day=day,
+                                              out_source_refs=out_official_refs)
                 basis_eval = {"status": "ok", "volume": comp_vol, "basis": vb["basis"]}
             else:
-                q_comp_by_sha.update(check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=now))
+                q_comp_by_sha.update(check_unavailable_volume_basis(
+                    vb, off_row, cfg, checked_at, now=now, code=code, day=day,
+                    out_source_refs=out_official_refs,
+                ))
                 basis_eval = {"status": "unavailable", "reason": vb["reason"], "volume": None,
                               "basis": vb["basis"]}
             expected_violations = json.loads(_canonical(evaluate_aggregate(expected_agg, off_row, cfg, basis_eval)))
@@ -1278,7 +1282,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                         invalid_code="readmit_quarantine_binding_mismatch",
                     )
                     if out_official_refs is not None:
-                        out_official_refs.append((item_reader, item_sha, item_sid))
+                        out_official_refs.append((item_sha, ("official", code, day, item_reader, item_sid)))
                     conflict_readers.add(item_reader)
                     if item_reader == "daily_bars":
                         conflict_digests.add(item_digest)
@@ -1563,6 +1567,7 @@ def _check_component_ref(comp, idx, label, *, require_native_ref=False, err_code
             raise Unproven(err_code)
         raise Unproven("missing_native_source_refs", [f"{label}:source_refs.volume_basis.components[{idx}].ref"])
     need(isinstance(ref, dict), err_code or "volume_basis_invalid")
+    need(set(ref.keys()) <= {"path", "line", "line_sha256", "source_id"}, err_code or "volume_basis_invalid")
     line_sha = ref.get("line_sha256")
     if line_sha in (None, ""):
         if err_code:
@@ -1579,18 +1584,28 @@ def _check_component_ref(comp, idx, label, *, require_native_ref=False, err_code
             raise Unproven("missing_native_source_refs",
                            [f"{label}:source_refs.volume_basis.components[{idx}].ref.path"])
         need(isinstance(path, str) and bool(path.strip()) and path == path.strip()
-             and not Path(path).is_absolute() and ".." not in Path(path).parts,
+             and not Path(path).is_absolute() and "\\" not in path and "\x00" not in path
+             and ".." not in Path(path).parts
+             and not path.startswith("daily_bars/") and "daily_bars/_manifest/" not in path
+             and path.endswith(".jsonl"),
              err_code or "volume_basis_invalid")
     elif path is not None:
         need(isinstance(path, str) and bool(path.strip()) and path == path.strip()
-             and not Path(path).is_absolute() and ".." not in Path(path).parts,
+             and not Path(path).is_absolute() and "\\" not in path and "\x00" not in path
+             and ".." not in Path(path).parts
+             and not path.startswith("daily_bars/") and "daily_bars/_manifest/" not in path
+             and path.endswith(".jsonl"),
              err_code or "volume_basis_invalid")
-    if "line" in ref and ref["line"] is not None:
+    if "line" in ref:
         need(type(ref["line"]) is int and ref["line"] >= 1, err_code or "volume_basis_invalid")
-    return line_sha
+    sid = ref.get("source_id")
+    if sid is not None:
+        need(isinstance(sid, str) and bool(sid.strip()) and sid == sid.strip(), err_code or "volume_basis_invalid")
+    return line_sha, sid
 
 
-def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None):
+def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None, *, code=None, day=None,
+                                   out_source_refs=None):
     """Verify native ``intraday_reconcile.volume_basis`` ``status='unavailable'`` structure and reason."""
     need(isinstance(vb, dict)
          and set(vb.keys()) == {"official_total_volume", "components", "basis", "status", "reason"},
@@ -1633,8 +1648,8 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None):
         need(isinstance(c["ref"], dict) and isinstance(c["category"], str) and isinstance(c["unit"], str)
              and (c["market"] is None or isinstance(c["market"], str)),
              "readmit_quarantine_binding_mismatch")
-        line_sha = _check_component_ref(c, idx, "", require_native_ref=True,
-                                        err_code="readmit_quarantine_binding_mismatch")
+        line_sha, sid = _check_component_ref(c, idx, "", require_native_ref=True,
+                                             err_code="readmit_quarantine_binding_mismatch")
         markets.add(c["market"])
         if c["shares"] is None:
             sh = None
@@ -1661,8 +1676,15 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None):
             need(avail_t <= checked_at and (now is None or avail_t <= now),
                  "readmit_quarantine_binding_mismatch")
             avail_times.append(avail_t)
-        sig = (cat, sh, c["unit"], c["market"], avail_t)
+        sig = (cat, sh, c["unit"], c["market"], avail_t, sid)
         need(comp_by_sha.setdefault(line_sha, sig) == sig, "readmit_quarantine_binding_mismatch")
+        if out_source_refs is not None:
+            if cat == "" and sh is None and c["unit"] == "" and c["market"] is None and avail_t is None:
+                out_source_refs.append((line_sha, ("unattributable_volume_component", sid)))
+            else:
+                out_source_refs.append(
+                    (line_sha, ("volume_component", code, day, cat, sh, c["unit"], c["market"], avail_t, sid))
+                )
 
     for missing_cat in sorted(need_cats - seen_cats):
         observed_problems.add(f"component_category_missing:{missing_cat}")
@@ -1689,7 +1711,8 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None):
 
 
 def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
-                       peer_components=None, out_components=None, parser=ts):
+                       peer_components=None, out_components=None, parser=ts,
+                       code=None, day=None, out_source_refs=None):
     """Mirror intraday_reconcile.volume_basis: every configured category once, a bound market and unit,
     a non-negative amount, a known availability, and the comparable volume equal to total minus components."""
     refs = rec.get("source_refs") if isinstance(rec.get("source_refs"), dict) else {}
@@ -1728,13 +1751,14 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
     amount = Decimal(0)
     comp_entries = []
     for idx, c in enumerate(comps):
-        line_sha = _check_component_ref(c, idx, label, require_native_ref=require_native_ref)
+        line_sha, sid = _check_component_ref(c, idx, label, require_native_ref=require_native_ref)
         need(c.get("unit") in ("shares", "lots"), "component_unit_or_amount_unsupported")
         shares = dec(c.get("shares"), "component_unit_or_amount_unsupported")
         need(shares >= 0, "component_negative")
         amount += shares
-        if require_native_ref:
-            comp_entries.append((line_sha, (c["category"], shares, c["unit"], c["market"], parser(c["available_at"]))))
+        sig = (c["category"], shares, c["unit"], c["market"], parser(c["available_at"]), sid)
+        has_path = isinstance(c.get("ref"), dict) and c["ref"].get("path") is not None
+        comp_entries.append((line_sha, sig, has_path, sid))
     times = [parser(c["available_at"]) for c in comps]
     need(all(t <= reconciled for t in times), "component_after_reconciled")
     need(parser(basis["component_available_at"]) == max(times), "component_available_at_mismatch")
@@ -1742,14 +1766,24 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
     need(comparable >= 0, "components_exceed_official_total")
     need(dec(basis.get("non_regular_total"), "volume_basis_invalid") == amount
          and dec(basis.get("comparable_volume"), "volume_basis_invalid") == comparable, "volume_basis_invalid")
+    seen_by_sha = {}
     if require_native_ref:
-        seen_by_sha = {}
-        for line_sha, sig in comp_entries:
+        for line_sha, sig, _has_path, _sid in comp_entries:
             need(seen_by_sha.setdefault(line_sha, sig) == sig, "readmit_quarantine_binding_mismatch")
             if peer_components is not None and line_sha in peer_components:
                 need(peer_components[line_sha] == sig, "readmit_quarantine_binding_mismatch")
         if out_components is not None:
             out_components.update(seen_by_sha)
+    else:
+        for line_sha, sig, has_path, sid in comp_entries:
+            check_sig = sig if has_path else ("legacy", sid)
+            need(seen_by_sha.setdefault(line_sha, check_sig) == check_sig, "volume_basis_invalid")
+    if out_source_refs is not None:
+        for line_sha, sig, has_path, sid in comp_entries:
+            if require_native_ref or has_path:
+                out_source_refs.append((line_sha, ("volume_component", code, day, *sig)))
+            else:
+                out_source_refs.append((line_sha, ("volume_component_legacy", code, day, sid)))
     return comparable
 
 
@@ -1828,14 +1862,15 @@ def day_rows(store, symbol, day, now=None, *, out_official_refs=None, official_c
     stamp_ts = recovery_ts if kind == "readmitted" else ts
     fetched, reconciled, available = (stamp_ts(rec[k]) for k in ("fetched_at", "reconciled_at", "bar_availability_ts"))
     q_comp_by_sha = None
+    local_refs = []
     if kind == "readmitted":
         stored, readmitted_sha, readmit_shape, q_comp_by_sha = check_readmitted_origin(
-            store, code, day, rec, fetched, reconciled, now, out_official_refs=out_official_refs)
+            store, code, day, rec, fetched, reconciled, now, out_official_refs=local_refs)
         agg = check_original_minutes(store, code, day, rec, readmitted_sha=readmitted_sha,
                                      readmit_shape=readmit_shape, stored=stored)
     else:
         entry = check_store_origin(store, code, day, fetched)
-        check_source_refs(rec, entry, day, code, out_official_refs=out_official_refs)
+        check_source_refs(rec, entry, day, code, out_official_refs=local_refs)
         # sidecar's own count and hashes must be the original's: manifest entry and the rows actually stored
         stored = shard_rows(store, code, day)
         stored_count = len(stored)
@@ -1846,14 +1881,30 @@ def day_rows(store, symbol, day, now=None, *, out_official_refs=None, official_c
              and rec["content_hash"] == entry.get("content_hash") and rec.get("shard_sha256") == entry.get("shard_sha256"),
              "minute_source_hash_mismatch")
         agg = check_original_minutes(store, code, day, rec, entry, stored=stored)
-    need(not official_conflicts or (day, code) not in official_conflicts, "official_source_ref_conflict")
+    if official_conflicts and (day, code) in official_conflicts:
+        conflict_code = (
+            official_conflicts[(day, code)]
+            if isinstance(official_conflicts, dict)
+            else "official_source_ref_conflict"
+        )
+        raise Unproven(conflict_code)
     need(fetched <= reconciled <= available, "record_time_order")
     need(now is None or available <= now, "not_yet_available_at_now")
     need(stamp_ts(rec["official_available_at"]) <= reconciled, "official_after_reconciled")
     comparable = check_volume_basis(
         rec, reconciled, f"reconciliation record {day}/{code}.json",
         require_native_ref=(kind == "readmitted"), peer_components=q_comp_by_sha, parser=stamp_ts,
+        code=code, day=day, out_source_refs=local_refs,
     )
+    seen_local = {}
+    for line_sha, claim_sig in local_refs:
+        prev_sig = seen_local.setdefault(line_sha, claim_sig)
+        if prev_sig != claim_sig:
+            if "official" in (prev_sig[0], claim_sig[0]):
+                raise Unproven("official_source_ref_conflict")
+            raise Unproven("readmit_quarantine_binding_mismatch" if kind == "readmitted" else "volume_basis_invalid")
+    if out_official_refs is not None:
+        out_official_refs.extend(local_refs)
     check_official_agreement(rec, agg, comparable, day, code)
     for row in stored:  # read_reconciled_rows overwrites both stamps: a non-empty original must agree
         if row.get("reconciled_at") not in (None, ""):
@@ -1983,7 +2034,40 @@ def check_sessions(store_root, now=None):
                             hash_code="official_source_hash_mismatch",
                             invalid_code="official_source_ref_invalid",
                         )
-                        quarantine_official_claims[(day, code)] = (path.stem, [(q_reader, q_sha, q_sid)])
+                        q_claims = [(q_sha, ("official", code, day, q_reader, q_sid))]
+                        q_vb = q_detail_refs.get("volume_basis")
+                        if isinstance(q_vb, dict) and isinstance(q_vb.get("components"), list) and q_vb["components"]:
+                            need(q_vb.get("status") in ("ok", "unavailable"), "volume_basis_invalid")
+                            for idx, comp in enumerate(q_vb["components"]):
+                                need(isinstance(comp, dict), "volume_basis_invalid")
+                                c_sha, c_sid = _check_component_ref(
+                                    comp, idx, q_lbl, require_native_ref=False, err_code="volume_basis_invalid",
+                                )
+                                cat = comp.get("category")
+                                unit = comp.get("unit")
+                                mkt = comp.get("market")
+                                need(isinstance(cat, str) and isinstance(unit, str)
+                                     and (mkt is None or isinstance(mkt, str)), "volume_basis_invalid")
+                                raw_shares = comp.get("shares")
+                                sh = None if raw_shares is None else dec(raw_shares, "volume_basis_invalid")
+                                avail = comp.get("available_at")
+                                avail_t = None if avail is None else recovery_ts(text(avail, "volume_basis_invalid"))
+                                has_path = isinstance(comp.get("ref"), dict) and comp["ref"].get("path") is not None
+                                if cat == "" and sh is None and unit == "" and mkt is None and avail_t is None:
+                                    c_sig = ("unattributable_volume_component", c_sid)
+                                elif has_path:
+                                    c_sig = ("volume_component", code, day, cat, sh, unit, mkt, avail_t, c_sid)
+                                else:
+                                    c_sig = ("volume_component_legacy", code, day, c_sid)
+                                q_claims.append((c_sha, c_sig))
+                        seen_q_local = {}
+                        for c_sha, c_sig in q_claims:
+                            prev_q_sig = seen_q_local.setdefault(c_sha, c_sig)
+                            if prev_q_sig != c_sig:
+                                if "official" in (prev_q_sig[0], c_sig[0]):
+                                    raise Unproven("official_source_ref_conflict")
+                                raise Unproven("volume_basis_invalid")
+                        quarantine_official_claims[(day, code)] = (path.stem, q_claims)
                     else:
                         off_list = q_detail_refs["official"]
                         need(isinstance(off_list, list) and len(off_list) >= 2, "official_source_ref_invalid")
@@ -2000,7 +2084,7 @@ def check_sessions(store_root, now=None):
                             )
                             prev_q_sig = seen_q_by_sha.setdefault(item_sha, (item_reader, item_sid))
                             need(prev_q_sig == (item_reader, item_sid), "official_source_ref_conflict")
-                            q_claims.append((item_reader, item_sha, item_sid))
+                            q_claims.append((item_sha, ("official", code, day, item_reader, item_sid)))
                         quarantine_official_claims[(day, code)] = (path.stem, q_claims)
             quarantined.append({"date": day, "symbol": path.stem, "reason": rec["reason"]})
         except (Unproven, OSError, ValueError, IntradayStoreError) as exc:
@@ -2009,27 +2093,32 @@ def check_sessions(store_root, now=None):
             missing.extend(as_list(getattr(exc, "missing", None)))
     by_sha = {}
     for (day, code), (sym_stem, refs_list) in sidecar_official_claims.items():
-        for reader, line_sha, sid in refs_list:
-            by_sha.setdefault(line_sha, []).append((day, code, sym_stem, "sidecar", reader, sid))
+        for line_sha, claim_sig in refs_list:
+            by_sha.setdefault(line_sha, []).append((day, code, sym_stem, "sidecar", claim_sig))
     for (day, code), (q_stem, refs_list) in quarantine_official_claims.items():
-        for reader, line_sha, sid in refs_list:
-            by_sha.setdefault(line_sha, []).append((day, code, q_stem, "quarantine", reader, sid))
+        for line_sha, claim_sig in refs_list:
+            by_sha.setdefault(line_sha, []).append((day, code, q_stem, "quarantine", claim_sig))
     conflict_sidecars = {}
     conflict_quarantines = {}
     for entries in by_sha.values():
-        sigs = {(code, day, reader, sid) for day, code, _stem, _kind, reader, sid in entries}
+        sigs = {claim_sig for _day, _code, _stem, _kind, claim_sig in entries}
         if len(sigs) > 1:
-            for day, code, sym_stem, kind, _reader, _sid in entries:
-                if kind == "sidecar":
-                    conflict_sidecars[(day, code)] = sym_stem
-                else:
-                    conflict_quarantines[(day, code)] = sym_stem
-    for (day, code), sym_stem in sorted(conflict_sidecars.items()):
+            conflict_reason = (
+                "official_source_ref_conflict"
+                if any(s[0] == "official" for s in sigs)
+                else "volume_basis_source_ref_conflict"
+            )
+            for day, code, sym_stem, kind, _claim_sig in entries:
+                target = conflict_sidecars if kind == "sidecar" else conflict_quarantines
+                prev = target.get((day, code))
+                if prev is None or conflict_reason == "official_source_ref_conflict":
+                    target[(day, code)] = (sym_stem, conflict_reason)
+    for (day, code), (sym_stem, conflict_reason) in sorted(conflict_sidecars.items()):
         if day in good:
             good[day].discard(code)
             if not good[day]:
                 del good[day]
-        bad.append({"date": day, "symbol": sym_stem, "reason": "official_source_ref_conflict"})
+        bad.append({"date": day, "symbol": sym_stem, "reason": conflict_reason})
         remaining_readmitted = []
         for r in readmitted:
             if r["date"] == day and native(r["symbol"]) == code:
@@ -2037,9 +2126,9 @@ def check_sessions(store_root, now=None):
             else:
                 remaining_readmitted.append(r)
         readmitted = remaining_readmitted
-    for (day, code), q_stem in sorted(conflict_quarantines.items()):
+    for (day, code), (q_stem, conflict_reason) in sorted(conflict_quarantines.items()):
         quarantined = [q for q in quarantined if not (q["date"] == day and native(q["symbol"]) == code)]
-        bad.append({"date": day, "symbol": q_stem, "reason": "official_source_ref_conflict", "quarantine": True})
+        bad.append({"date": day, "symbol": q_stem, "reason": conflict_reason, "quarantine": True})
     return {"sessions": sorted(good), "session_count": len(good), "symbol_days": sum(map(len, good.values())),
             "rejected_symbol_days": bad, "waived_symbol_days": waived, "quarantined": quarantined,
             "readmitted": readmitted, "missing_originals": missing}
@@ -2632,17 +2721,18 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
     section(report, "identity", check_identity, root, expected_backend, expected_frontend)
     section(report, "mount", check_mount, root, expected_host, expected_store_path, now)
     store_root = root / "store"
-    official_conflicts = set()
+    official_conflicts = {}
     if not store_root.is_dir():
         report["checks"]["sessions"] = {"status": "unproven", "reason": "missing_original"}
         report["missing"].append("store/")
     else:
         sessions = check_sessions(store_root, now)
-        official_conflicts = {
-            (b["date"], native(b["symbol"]))
-            for b in sessions["rejected_symbol_days"]
-            if b.get("reason") == "official_source_ref_conflict"
-        }
+        for b in sessions["rejected_symbol_days"]:
+            r = b.get("reason")
+            if r in ("official_source_ref_conflict", "volume_basis_source_ref_conflict"):
+                k = (b["date"], native(b["symbol"]))
+                if k not in official_conflicts or r == "official_source_ref_conflict":
+                    official_conflicts[k] = r
         enough = (sessions["session_count"] >= MIN_SESSIONS and bool(sessions["quarantined"])
                   and not sessions["missing_originals"]
                   and not any(b.get("quarantine") for b in sessions["rejected_symbol_days"]))

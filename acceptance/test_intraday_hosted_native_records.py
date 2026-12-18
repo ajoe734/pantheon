@@ -6611,3 +6611,524 @@ def test_round24_run_files_line_sha256_identity_consistency_cli(tmp_path):
     cp3, rp3 = _run_cli(pos_p3)
     assert cp3 == 0 and rp3["verdict"] == "passed" and rp3["checks"]["sessions"]["session_count"] == 20, rp3
     assert rp3["checks"]["sessions"]["rejected_symbol_days"] == []
+
+
+# ------------------------------------------------------------------ Review Round 25 CLI Regressions
+def test_round25_volume_basis_component_line_sha256_identity_consistency_cli(tmp_path):
+    import shutil
+    from acceptance.test_intraday_hosted import build
+
+    sym = "2603"
+    day12 = "2026-11-12"
+    day13 = "2026-11-13"
+    comp_avail = f"{day13}T08:00:00Z"
+    q_ts = datetime.fromisoformat(f"{day13}T09:00:00+00:00")
+    rf_ts = f"{day13}T09:30:00+00:00"
+    res_ts = datetime.fromisoformat(f"{day13}T10:00:00+00:00")
+
+    def _write_comp_lines(snap_dir, target_sym, target_day, items, avail_iso, *, include_sid=True,
+                          extra_unattributable=False):
+        comp_file = snap_dir / "normalized" / "tw_price_daily_volume_components" / f"{target_day}.jsonl"
+        comp_file.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for cat, shares, sid in items:
+            rec = {
+                "metadata": {
+                    "available_time": avail_iso,
+                    "body": {
+                        "symbol": target_sym,
+                        "date": target_day,
+                        "market": "TWSE",
+                        "category": cat,
+                        "volume": str(shares),
+                        "unit": "shares",
+                        "available_time": avail_iso,
+                    },
+                },
+            }
+            if include_sid and sid is not None:
+                rec["source_id"] = sid
+            lines.append(json.dumps(rec, sort_keys=True))
+        if extra_unattributable:
+            lines.append("{bad-json-unattributable")
+        comp_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return OfficialDaily._load_components(snap_dir)
+
+    def _official_for(target_sym, target_day):
+        base_off = official(target_sym, target_day)
+        return OfficialRow(
+            base_off.symbol, base_off.date, base_off.open, base_off.high, base_off.low, base_off.close,
+            base_off.volume, base_off.available_at, base_off.ref, market="TWSE",
+        )
+
+    def _setup_ok_baseline(name, *, include_sid=True, rev_sid="twse-intraday_odd-rev"):
+        base_dir = tmp_path / f"r25_ok_{name}"
+        build(base_dir)
+        _drop_base_sessions(base_dir)
+        store = IntradayStore(base_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        clean_rows = [{**b, "fetched_at": f"{day13}T08:00:00Z"} for b in bars(sym, day13)]
+        init_env = raw_kbar_envelope(sym, day13, fetched=f"{day13}T08:00:00Z", rows=clean_rows)
+        store.clock = lambda: q_ts
+        store.put_symbol_day(sym, day13, clean_rows, raw_envelope=init_env)
+
+        off_row = _official_for(sym, day13)
+        q_comps = _write_comp_lines(
+            tmp_path / f"r25_snap_ok_q_{name}",
+            sym,
+            day13,
+            [
+                ("intraday_odd", 5000000, "twse-intraday_odd"),
+                ("afterhours_odd", 1, "twse-afterhours_odd"),
+                ("afterhours_fixed", 1, "twse-afterhours_fixed"),
+                ("block", 1, "twse-block"),
+            ],
+            comp_avail,
+            include_sid=include_sid,
+        )
+        q_res = reconcile_symbol_day(store, OfficialDaily([off_row], [day13], q_comps), sym, day13, CFG, clock=lambda: q_ts)
+        assert q_res.outcome == "fail" and q_res.reason == "volume_outside_tolerance"
+
+        rev_comps = _write_comp_lines(
+            tmp_path / f"r25_snap_ok_rev_{name}",
+            sym,
+            day13,
+            [
+                ("intraday_odd", 1, rev_sid if include_sid else None),
+                ("afterhours_odd", 1, "twse-afterhours_odd"),
+                ("afterhours_fixed", 1, "twse-afterhours_fixed"),
+                ("block", 1, "twse-block"),
+            ],
+            comp_avail,
+            include_sid=include_sid,
+        )
+        assert rev_comps[0].ref["line_sha256"] != q_comps[0].ref["line_sha256"]
+        assert [c.ref["line_sha256"] for c in rev_comps[1:]] == [c.ref["line_sha256"] for c in q_comps[1:]]
+
+        store.clock = lambda: res_ts
+        res = readmit_after_refetch(
+            store,
+            OfficialDaily([off_row], [day13], rev_comps),
+            sym,
+            day13,
+            [{**b, "fetched_at": rf_ts} for b in bars(sym, day13)],
+            CFG,
+            raw_envelope=raw_kbar_envelope(sym, day13, fetched=rf_ts),
+            clock=lambda: res_ts,
+        )
+        assert res.outcome == "pass", res
+        return base_dir, q_comps, rev_comps
+
+    def _setup_unavail_baseline(name, *, include_sid=True, rev_sid="twse-intraday_odd", extra_unattributable=False):
+        base_dir = tmp_path / f"r25_unavail_{name}"
+        build(base_dir)
+        _drop_base_sessions(base_dir)
+        store = IntradayStore(base_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+        clean_rows = [{**b, "fetched_at": f"{day13}T08:00:00Z"} for b in bars(sym, day13)]
+        init_env = raw_kbar_envelope(sym, day13, fetched=f"{day13}T08:00:00Z", rows=clean_rows)
+        store.clock = lambda: q_ts
+        store.put_symbol_day(sym, day13, clean_rows, raw_envelope=init_env)
+
+        off_row = _official_for(sym, day13)
+        q_comps = _write_comp_lines(
+            tmp_path / f"r25_snap_u_q_{name}",
+            sym,
+            day13,
+            [
+                ("intraday_odd", 1, "twse-intraday_odd"),
+                ("afterhours_odd", 1, "twse-afterhours_odd"),
+                ("afterhours_fixed", 1, "twse-afterhours_fixed"),
+            ],
+            comp_avail,
+            include_sid=include_sid,
+            extra_unattributable=extra_unattributable,
+        )
+        q_res = reconcile_symbol_day(store, OfficialDaily([off_row], [day13], q_comps), sym, day13, CFG, clock=lambda: q_ts)
+        assert q_res.outcome == "fail"
+        qrec = json.loads(store.quarantine_path(sym, day13).read_text(encoding="utf-8"))
+        assert qrec["detail"]["source_refs"]["volume_basis"]["status"] == "unavailable"
+
+        rev_comps = _write_comp_lines(
+            tmp_path / f"r25_snap_u_rev_{name}",
+            sym,
+            day13,
+            [
+                ("intraday_odd", 1, rev_sid if include_sid else None),
+                ("afterhours_odd", 1, "twse-afterhours_odd"),
+                ("afterhours_fixed", 1, "twse-afterhours_fixed"),
+                ("block", 1, "twse-block"),
+            ],
+            comp_avail,
+            include_sid=include_sid,
+        )
+        store.clock = lambda: res_ts
+        res = readmit_after_refetch(
+            store,
+            OfficialDaily([off_row], [day13], rev_comps),
+            sym,
+            day13,
+            [{**b, "fetched_at": rf_ts} for b in bars(sym, day13)],
+            CFG,
+            raw_envelope=raw_kbar_envelope(sym, day13, fetched=rf_ts),
+            clock=lambda: res_ts,
+        )
+        assert res.outcome == "pass", res
+        return base_dir, q_comps, rev_comps
+
+    def _mutate_sidecar(case_dir, target_day, target_sym, fn):
+        spath = case_dir / RECDIR / target_day / f"{target_sym}.json"
+        rec = json.loads(spath.read_text(encoding="utf-8"))
+        fn(rec)
+        write(spath, rec)
+
+    def _mutate_qrec(case_dir, target_day, target_sym, fn):
+        qpath = case_dir / "store" / "normalized" / "tw_price_1m_quarantine" / target_day / f"{target_sym}.json"
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+        fn(qrec)
+        write(qpath, qrec)
+
+    def _run_subprocess_cli(case_dir):
+        before = sorted(str(p.relative_to(case_dir)) for p in case_dir.rglob("*"))
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, "-m", "acceptance.intraday_hosted", str(case_dir.resolve()),
+             "--host", HOST, "--store-path", STORE_PATH],
+            cwd=str(probe.Path(__file__).resolve().parents[1]),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        after = sorted(str(p.relative_to(case_dir)) for p in case_dir.rglob("*"))
+        assert before == after
+        return proc.returncode, json.loads(proc.stdout)
+
+    # P1: Baseline ok quarantine -> readmit (revised intraday_odd with new line_sha256 & source_id; others preserved)
+    base_ok, q_ok_comps, _rev_ok_comps = _setup_ok_baseline("main", include_sid=True, rev_sid="twse-intraday_odd-rev")
+    c_p1, r_p1 = _run_subprocess_cli(base_ok)
+    assert c_p1 == 0 and r_p1["verdict"] == "passed", r_p1
+    assert r_p1["checks"]["sessions"]["session_count"] == 20
+    assert r_p1["checks"]["sessions"]["rejected_symbol_days"] == []
+    assert {"date": day13, "symbol": sym, "resolution": "refetch_reconciled_pass"} in r_p1["checks"]["sessions"]["readmitted"]
+
+    # P2: Re-emitted byte-identical component JSONL line on different path/line (same line_sha256, content, source_id)
+    pos_p2 = tmp_path / "r25_pos_p2_reemitted"
+    shutil.copytree(base_ok, pos_p2)
+    _mutate_sidecar(
+        pos_p2,
+        day13,
+        sym,
+        lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].update(
+            path="2026-11-17/components.jsonl", line=9,
+        ),
+    )
+    cp2, rp2 = _run_cli(pos_p2)
+    assert cp2 == 0 and rp2["verdict"] == "passed" and rp2["checks"]["sessions"]["session_count"] == 20, rp2
+
+    # P3: Both sides omit source_id (source_id=None) on ok and unavailable baselines
+    pos_p3_ok, _, _ = _setup_ok_baseline("no_sid", include_sid=False)
+    cp3a, rp3a = _run_cli(pos_p3_ok)
+    assert cp3a == 0 and rp3a["verdict"] == "passed" and rp3a["checks"]["sessions"]["session_count"] == 20, rp3a
+
+    pos_p3_u, _, _ = _setup_unavail_baseline("no_sid", include_sid=False)
+    cp3b, rp3b = _run_cli(pos_p3_u)
+    assert cp3b == 0 and rp3b["verdict"] == "passed" and rp3b["checks"]["sessions"]["session_count"] == 20, rp3b
+
+    # P4: unavailable quarantine (missing block) -> readmit with all 4 (and revised component with new line_sha256 & source_id)
+    base_unavail, _, _ = _setup_unavail_baseline("main", include_sid=True, rev_sid="twse-intraday_odd-rev")
+    cp4, rp4 = _run_cli(base_unavail)
+    assert cp4 == 0 and rp4["verdict"] == "passed" and rp4["checks"]["sessions"]["session_count"] == 20, rp4
+    assert {"date": day13, "symbol": sym, "resolution": "refetch_reconciled_pass"} in rp4["checks"]["sessions"]["readmitted"]
+
+    # P5: Two different symbol-days hitting the exact same unattributable component line in status=unavailable quarantines
+    pos_p5 = tmp_path / "r25_pos_p5_unattributable"
+    build(pos_p5)
+    _drop_base_sessions(pos_p5, days=("2026-10-13", "2026-10-14", "2026-10-15"))
+    store_p5 = IntradayStore(pos_p5 / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=STORE_CLOCK)
+    for target_sym, target_day in ((sym, day12), (sym, day13)):
+        d_q = datetime.fromisoformat(f"{target_day}T09:00:00+00:00")
+        d_rf = f"{target_day}T09:30:00+00:00"
+        d_res = datetime.fromisoformat(f"{target_day}T10:00:00+00:00")
+        d_avail = f"{target_day}T08:00:00Z"
+        clean_rows = [{**b, "fetched_at": f"{target_day}T08:00:00Z"} for b in bars(target_sym, target_day)]
+        store_p5.clock = lambda ts=d_q: ts
+        store_p5.put_symbol_day(
+            target_sym, target_day, clean_rows,
+            raw_envelope=raw_kbar_envelope(target_sym, target_day, fetched=f"{target_day}T08:00:00Z", rows=clean_rows),
+        )
+        u_comps = _write_comp_lines(
+            tmp_path / f"r25_p5_uq_{target_day}",
+            target_sym,
+            target_day,
+            [("intraday_odd", 1, "twse-intraday_odd"), ("afterhours_odd", 1, "twse-afterhours_odd"), ("afterhours_fixed", 1, "twse-afterhours_fixed")],
+            d_avail,
+            extra_unattributable=True,
+        )
+        # Force identical unattributable line_sha256 & path across both days.
+        shared_unattr = VolumeComponent("", "", None, "", None, "", None,
+                                        {"path": "shared-bad.jsonl", "line": 1, "line_sha256": _sha256("{bad-json-unattributable")})
+        u_comps = [c for c in u_comps if c.symbol] + [shared_unattr]
+        off_row = _official_for(target_sym, target_day)
+        assert reconcile_symbol_day(store_p5, OfficialDaily([off_row], [target_day], u_comps),
+                                    target_sym, target_day, CFG, clock=lambda ts=d_q: ts).outcome == "fail"
+        ok_comps = _write_comp_lines(
+            tmp_path / f"r25_p5_ok_{target_day}",
+            target_sym,
+            target_day,
+            [("intraday_odd", 1, "twse-intraday_odd"), ("afterhours_odd", 1, "twse-afterhours_odd"),
+             ("afterhours_fixed", 1, "twse-afterhours_fixed"), ("block", 1, "twse-block")],
+            d_avail,
+        )
+        store_p5.clock = lambda ts=d_res: ts
+        assert readmit_after_refetch(
+            store_p5, OfficialDaily([off_row], [target_day], ok_comps),
+            target_sym, target_day, [{**b, "fetched_at": d_rf} for b in bars(target_sym, target_day)],
+            CFG, raw_envelope=raw_kbar_envelope(target_sym, target_day, fetched=d_rf), clock=lambda ts=d_res: ts,
+        ).outcome == "pass"
+    cp5, rp5 = _run_cli(pos_p5)
+    assert cp5 == 0 and rp5["verdict"] == "passed" and rp5["checks"]["sessions"]["session_count"] == 20, rp5
+
+    # N1 (Codex exact repro #1): mutate ONLY readmitted 2603.json components[1].ref.source_id -> "other-source"
+    neg1 = tmp_path / "r25_neg1_codex_sid"
+    shutil.copytree(base_ok, neg1)
+    _mutate_sidecar(
+        neg1, day13, sym,
+        lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", "other-source"),
+    )
+    cn1, rn1 = _run_subprocess_cli(neg1)
+    assert cn1 == 1 and rn1["verdict"] == "unproven", rn1
+    sn1 = rn1["checks"]["sessions"]
+    assert sn1["session_count"] == 19 and day13 not in sn1["sessions"], sn1
+    assert not any(x.get("date") == day13 and x.get("symbol") == sym for x in sn1["readmitted"]), sn1["readmitted"]
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+        for b in sn1["rejected_symbol_days"]
+    ), sn1["rejected_symbol_days"]
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("quarantine") is True
+        for b in sn1["rejected_symbol_days"]
+    ), sn1["rejected_symbol_days"]
+
+    # N2: ok quarantine source_id mismatch variants (None, deleted, qrec source_id variants)
+    n2_cases = [
+        ("n2_sidecar_sid_none", "sidecar", lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", None)),
+        ("n2_sidecar_sid_del", "sidecar", lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].pop("source_id", None)),
+        ("n2_qrec_sid_other", "qrec", lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", "other-source")),
+        ("n2_qrec_sid_none", "qrec", lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", None)),
+        ("n2_qrec_sid_del", "qrec", lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].pop("source_id", None)),
+    ]
+    for tag, target_kind, mut_fn in n2_cases:
+        cdir = tmp_path / f"r25_{tag}"
+        shutil.copytree(base_ok, cdir)
+        (_mutate_sidecar if target_kind == "sidecar" else _mutate_qrec)(cdir, day13, sym, mut_fn)
+        cx, rx = _run_cli(cdir)
+        assert cx == 1 and rx["verdict"] == "unproven", (tag, rx)
+        sx = rx["checks"]["sessions"]
+        assert sx["session_count"] == 19 and day13 not in sx["sessions"], (tag, sx)
+        assert any(
+            b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+            for b in sx["rejected_symbol_days"]
+        ), (tag, sx["rejected_symbol_days"])
+
+    # N3: unavailable quarantine source_id mismatches (sidecar, qrec, and intra-quarantine duplicate line_sha256)
+    n3_cases = [
+        ("n3_u_sidecar_other", "sidecar", lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", "other-source")),
+        ("n3_u_sidecar_none", "sidecar", lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", None)),
+        ("n3_u_sidecar_del", "sidecar", lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].pop("source_id", None)),
+        ("n3_u_qrec_other", "qrec", lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", "other-source")),
+        ("n3_u_qrec_none", "qrec", lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("source_id", None)),
+        ("n3_u_qrec_del", "qrec", lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].pop("source_id", None)),
+    ]
+    for tag, target_kind, mut_fn in n3_cases:
+        cdir = tmp_path / f"r25_{tag}"
+        shutil.copytree(base_unavail, cdir)
+        (_mutate_sidecar if target_kind == "sidecar" else _mutate_qrec)(cdir, day13, sym, mut_fn)
+        cx, rx = _run_cli(cdir)
+        assert cx == 1 and rx["verdict"] == "unproven", (tag, rx)
+        sx = rx["checks"]["sessions"]
+        assert sx["session_count"] == 19 and day13 not in sx["sessions"], (tag, sx)
+        assert any(
+            b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+            for b in sx["rejected_symbol_days"]
+        ), (tag, sx["rejected_symbol_days"])
+
+    # N3b: duplicate line_sha256 inside unavailable quarantine with differing source_id
+    neg3b = tmp_path / "r25_neg3b_u_dup_sha_sid"
+    shutil.copytree(base_unavail, neg3b)
+
+    def _dup_u_diff_sid(q):
+        c0 = copy.deepcopy(q["detail"]["source_refs"]["volume_basis"]["components"][0])
+        c0["ref"]["source_id"] = "other-source"
+        q["detail"]["source_refs"]["volume_basis"]["components"][1] = c0
+
+    _mutate_qrec(neg3b, day13, sym, _dup_u_diff_sid)
+    c3b, r3b = _run_cli(neg3b)
+    assert c3b == 1 and r3b["verdict"] == "unproven" and r3b["checks"]["sessions"]["session_count"] == 19, r3b
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "readmit_quarantine_binding_mismatch"
+        for b in r3b["checks"]["sessions"]["rejected_symbol_days"]
+    ), r3b["checks"]["sessions"]["rejected_symbol_days"]
+
+    # N4 (Codex exact repro #2): replace components[1].ref.line_sha256 with 2330/2026-11-11 official line_sha256
+    t_off_sha = json.loads((base_ok / RECDIR / T / f"{SYMBOL}.json").read_text(encoding="utf-8"))["source_refs"]["official"]["line_sha256"]
+    for label, src_dir, target_kind, mut_fn in [
+        ("n4a_ok_sidecar", base_ok, "sidecar",
+         lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", t_off_sha)),
+        ("n4b_ok_qrec", base_ok, "qrec",
+         lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", t_off_sha)),
+        ("n4c_unavail_qrec", base_unavail, "qrec",
+         lambda q: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", t_off_sha)),
+    ]:
+        cdir = tmp_path / f"r25_{label}"
+        shutil.copytree(src_dir, cdir)
+        (_mutate_sidecar if target_kind == "sidecar" else _mutate_qrec)(cdir, day13, sym, mut_fn)
+        runner = _run_subprocess_cli if label == "n4a_ok_sidecar" else _run_cli
+        cx, rx = runner(cdir)
+        assert cx == 1 and rx["verdict"] == "unproven", (label, rx)
+        sx = rx["checks"]["sessions"]
+        assert sx["session_count"] == 18, (label, sx)
+        assert T not in sx["sessions"] and day13 not in sx["sessions"], (label, sx["sessions"])
+        assert any(b.get("date") == T and b.get("symbol") == SYMBOL and b.get("reason") == "official_source_ref_conflict"
+                   for b in sx["rejected_symbol_days"]), (label, sx["rejected_symbol_days"])
+        assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+                   for b in sx["rejected_symbol_days"]), (label, sx["rejected_symbol_days"])
+        assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("quarantine") is True
+                   for b in sx["rejected_symbol_days"]), (label, sx["rejected_symbol_days"])
+        assert rx["checks"]["chain:c1"]["status"] == "unproven", (label, rx["checks"]["chain:c1"])
+        assert rx["checks"]["chain:c1"]["reason"] == "official_source_ref_conflict", (label, rx["checks"]["chain:c1"])
+
+    # N5: same-day official vs component collision (2603/2026-11-13 sidecar components[1] uses own official line_sha256)
+    neg5 = tmp_path / "r25_neg5_same_day_off_comp"
+    shutil.copytree(base_ok, neg5)
+    own_off_sha = json.loads((neg5 / RECDIR / day13 / f"{sym}.json").read_text(encoding="utf-8"))["source_refs"]["official"]["line_sha256"]
+    _mutate_sidecar(
+        neg5, day13, sym,
+        lambda r: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", own_off_sha),
+    )
+    cn5, rn5 = _run_cli(neg5)
+    assert cn5 == 1 and rn5["verdict"] == "unproven", rn5
+    sn5 = rn5["checks"]["sessions"]
+    assert sn5["session_count"] == 19 and day13 not in sn5["sessions"], sn5
+    assert any(
+        b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "official_source_ref_conflict"
+        for b in sn5["rejected_symbol_days"]
+    ), sn5["rejected_symbol_days"]
+
+    # N6: cross-day & cross-symbol component hash reuse -> volume_basis_source_ref_conflict
+    def _add_normal_day12(case_dir, target_sym):
+        d12_ts = datetime.fromisoformat(f"{day12}T09:00:00+00:00")
+        st12 = IntradayStore(case_dir / "store", usage_fn=lambda p: SimpleNamespace(free=10**13), clock=lambda: d12_ts)
+        rows12 = [{**b, "fetched_at": f"{day12}T08:00:00Z"} for b in bars(target_sym, day12)]
+        st12.put_symbol_day(target_sym, day12, rows12, raw_envelope=raw_kbar_envelope(target_sym, day12, fetched=f"{day12}T08:00:00Z"))
+        c12 = _write_comp_lines(
+            tmp_path / f"r25_snap12_{target_sym}_{case_dir.name}",
+            target_sym,
+            day12,
+            [(cat, 1, f"twse-{cat}") for cat in CFG.volume_component_categories],
+            f"{day12}T08:00:00Z",
+        )
+        assert reconcile_symbol_day(
+            st12, OfficialDaily([_official_for(target_sym, day12)], [day12], c12),
+            target_sym, day12, CFG, clock=lambda: d12_ts,
+        ).outcome == "pass"
+        return c12
+
+    for label, src_dir, target_kind in [
+        ("n6a_cross_day_ok_sidecar", base_ok, "sidecar"),
+        ("n6b_cross_day_ok_qrec", base_ok, "qrec"),
+        ("n6c_cross_day_unavail_qrec", base_unavail, "qrec"),
+    ]:
+        cdir = tmp_path / f"r25_{label}"
+        shutil.copytree(src_dir, cdir)
+        _drop_base_sessions(cdir, days=("2026-10-15",))
+        c12 = _add_normal_day12(cdir, sym)
+        d12_comp1_sha = c12[1].ref["line_sha256"]
+        if target_kind == "sidecar":
+            _mutate_sidecar(cdir, day13, sym,
+                            lambda r, s=d12_comp1_sha: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", s))
+        else:
+            _mutate_qrec(cdir, day13, sym,
+                         lambda q, s=d12_comp1_sha: q["detail"]["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", s))
+        cx, rx = _run_cli(cdir)
+        assert cx == 1 and rx["verdict"] == "unproven", (label, rx)
+        sx = rx["checks"]["sessions"]
+        assert sx["session_count"] == 18 and day12 not in sx["sessions"] and day13 not in sx["sessions"], (label, sx)
+        assert any(b.get("date") == day12 and b.get("symbol") == sym and b.get("reason") == "volume_basis_source_ref_conflict"
+                   for b in sx["rejected_symbol_days"]), (label, sx["rejected_symbol_days"])
+        assert any(b.get("date") == day13 and b.get("symbol") == sym and b.get("reason") == "volume_basis_source_ref_conflict"
+                   for b in sx["rejected_symbol_days"]), (label, sx["rejected_symbol_days"])
+
+    # N6d: cross-symbol component hash reuse (2330/2026-11-12 borrows 2603/2026-11-12 component line_sha256)
+    neg6d = tmp_path / "r25_n6d_cross_symbol"
+    shutil.copytree(base_ok, neg6d)
+    _drop_base_sessions(neg6d, days=("2026-10-15",))
+    c12_2603 = _add_normal_day12(neg6d, sym)
+    _add_normal_day12(neg6d, "2330")
+    _mutate_sidecar(
+        neg6d, day12, "2330",
+        lambda r, s=c12_2603[1].ref["line_sha256"]: r["source_refs"]["volume_basis"]["components"][1]["ref"].__setitem__("line_sha256", s),
+    )
+    c6d, r6d = _run_cli(neg6d)
+    assert c6d == 1 and r6d["verdict"] == "unproven", r6d
+    s6d = r6d["checks"]["sessions"]
+    assert day12 not in s6d["sessions"], s6d["sessions"]
+    assert any(b.get("date") == day12 and b.get("symbol") == "2330" and b.get("reason") == "volume_basis_source_ref_conflict"
+               for b in s6d["rejected_symbol_days"]), s6d["rejected_symbol_days"]
+    assert any(b.get("date") == day12 and b.get("symbol") == sym and b.get("reason") == "volume_basis_source_ref_conflict"
+               for b in s6d["rejected_symbol_days"]), s6d["rejected_symbol_days"]
+
+    # N7: unresolved 2317/2026-10-12 quarantine detail volume_basis borrowing official or component hash
+    comp1_sha = q_ok_comps[1].ref["line_sha256"]
+    for label, borrowed_sha, want_reason, peer_day, peer_sym in [
+        ("n7a_unres_q_official", t_off_sha, "official_source_ref_conflict", T, SYMBOL),
+        ("n7b_unres_q_component", comp1_sha, "volume_basis_source_ref_conflict", day13, sym),
+    ]:
+        cdir = tmp_path / f"r25_{label}"
+        shutil.copytree(base_ok, cdir)
+
+        def _inject_q_comp(q, s=borrowed_sha):
+            q["detail"]["source_refs"]["volume_basis"]["components"] = [{
+                "category": "afterhours_odd",
+                "shares": "1",
+                "unit": "shares",
+                "market": "TWSE",
+                "available_at": "2026-10-12T08:00:00Z",
+                "ref": {
+                    "path": "2026-10-12.jsonl",
+                    "line": 1,
+                    "line_sha256": s,
+                    "source_id": "twse-afterhours_odd",
+                },
+            }]
+
+        _mutate_qrec(cdir, "2026-10-12", "2317", _inject_q_comp)
+        cx, rx = _run_cli(cdir)
+        assert cx == 1 and rx["verdict"] == "unproven", (label, rx)
+        sx = rx["checks"]["sessions"]
+        assert not any(q.get("date") == "2026-10-12" and q.get("symbol") == "2317" for q in sx["quarantined"]), (label, sx["quarantined"])
+        assert any(
+            b.get("date") == "2026-10-12" and b.get("symbol") == "2317"
+            and b.get("reason") == want_reason and b.get("quarantine") is True
+            for b in sx["rejected_symbol_days"]
+        ), (label, sx["rejected_symbol_days"])
+        assert any(
+            b.get("date") == peer_day and b.get("symbol") == peer_sym and b.get("reason") == want_reason
+            for b in sx["rejected_symbol_days"]
+        ), (label, sx["rejected_symbol_days"])
+
+    # N8: malformed component ref (invalid source_id, extra unknown key, non-.jsonl path)
+    n8_cases = [
+        ("n8_sid_empty", lambda ref: ref.__setitem__("source_id", "")),
+        ("n8_sid_blank", lambda ref: ref.__setitem__("source_id", "   ")),
+        ("n8_sid_padded", lambda ref: ref.__setitem__("source_id", " twse-afterhours_odd ")),
+        ("n8_sid_int", lambda ref: ref.__setitem__("source_id", 123)),
+        ("n8_extra_key", lambda ref: ref.__setitem__("reader", "daily_bars")),
+        ("n8_non_jsonl", lambda ref: ref.__setitem__("path", "2026-11-13.csv")),
+    ]
+    for label, ref_mut in n8_cases:
+        cdir = tmp_path / f"r25_{label}"
+        shutil.copytree(base_ok, cdir)
+        _mutate_sidecar(cdir, day13, sym, lambda r, fn=ref_mut: fn(r["source_refs"]["volume_basis"]["components"][1]["ref"]))
+        cx, rx = _run_cli(cdir)
+        assert cx == 1 and rx["verdict"] == "unproven", (label, rx)
+        assert rx["checks"]["sessions"]["session_count"] == 19, (label, rx["checks"]["sessions"])
