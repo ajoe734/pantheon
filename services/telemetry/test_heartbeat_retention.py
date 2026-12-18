@@ -1699,9 +1699,8 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TELEMETRY-EVENTS-RETENTION-14D-20261125 AC 1, AC 2, AC 3: Prunes >14d unreferenced non-permanent rows in bounded batches while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot anchors, and projection invariance across RuntimeSummaryProjectionStore, CanonicalFillHistoryReader, and TradeEpisodeProjectionStore."""
+    """TELEMETRY-EVENTS-RETENTION-14D-20261125 AC 1, AC 2, AC 3: Prunes >14d unreferenced non-permanent rows in bounded batches while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot anchors, and projection invariance across RuntimeSummaryProjectionStore and TradeEpisodeProjectionStore (retained fill events)."""
     import asyncpg  # type: ignore[import]
-    from services.telemetry.ingest_svc import CanonicalFillHistoryReader
 
     db_dsn = asyncio.run(
         _create_migrated_db(pg_cluster, "test_telemetry_events_14d_ret", with_trade_journey=False)
@@ -2164,12 +2163,6 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
 
     partial_seq = asyncio.run(_seed_incident_refs_and_get_partial_seq())
 
-    def reject_backfill(*args, **kwargs):
-        pytest.fail("Cold rebuild must not backfill costs from fill history")
-
-    monkeypatch.setattr(
-        RuntimeSummaryProjectionStore, "backfill_open_position_costs", reject_backfill, raising=False
-    )
     replayed = []
     project_event = RuntimeSummaryProjectionStore.project_event
 
@@ -2190,10 +2183,7 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
         _strip_volatile_summary_fields(s)
         for s in before_store.list(tenant_id="tenant-dev", now=now)
     ]
-    _, binding_reader_before = build_postgres_event_reader(db_dsn)
-    fills_before = CanonicalFillHistoryReader(
-        before_episodes, binding_reader_before
-    ).retained_paper_fill_events(
+    fills_before = before_episodes.retained_paper_fill_events(
         tenant_id="tenant-dev",
         runtime_id=rid,
         binding_id=f"rb-{rid}",
@@ -2299,10 +2289,7 @@ def test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_a
         _strip_volatile_summary_fields(s)
         for s in after_store.list(tenant_id="tenant-dev", now=now)
     ]
-    _, binding_reader_after = build_postgres_event_reader(db_dsn)
-    fills_after = CanonicalFillHistoryReader(
-        after_episodes, binding_reader_after
-    ).retained_paper_fill_events(
+    fills_after = after_episodes.retained_paper_fill_events(
         tenant_id="tenant-dev",
         runtime_id=rid,
         binding_id=f"rb-{rid}",
