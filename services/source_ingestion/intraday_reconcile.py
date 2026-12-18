@@ -580,6 +580,52 @@ def _effective_trading_status_is_not_traded(
     return _trading_status_is_not_traded(sources)
 
 
+def _body_formal_suppressed_by_not_traded(
+    body_formal: _FormalRunFileRow,
+    formal_body: Mapping[str, Any],
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+) -> bool:
+    """Return True when ``body_formal`` is suppressed by ``trading_status == 'not_traded'``
+    on its own day or on an equivalent-instant composed day (matching ``effective_metadata``
+    + ``DailyBarsStore.extract_rows`` precedence before falling back to standalone ``body``)."""
+    body_bare = _bare(body_formal.symbol)
+    if _effective_trading_status_is_not_traded(
+        formal_body,
+        norm,
+        meta,
+        body_bare,
+        body_formal.day,
+        primary_source=formal_body,
+        equivalent_event_time=body_formal.winning_event_time,
+    ):
+        return True
+    if (
+        norm is not None
+        and body_formal.winning_event_time is not None
+        and not _mapping_explicit_formal_day(formal_body)[0]
+        and not _mapping_for_other_symbol(norm, body_bare)
+    ):
+        norm_day = _resolve_formal_daily_bars_day((norm,))
+        if norm_day is not None and norm_day != body_formal.day:
+            norm_evt = _formal_event_time_for_day((norm,), norm_day)
+            if (
+                norm_evt is not None
+                and _equivalent_event_instant(body_formal.winning_event_time, norm_evt)
+                and _mapping_session_date_compatible(formal_body, norm_day)
+                and _effective_trading_status_is_not_traded(
+                    formal_body,
+                    norm,
+                    meta,
+                    body_bare,
+                    norm_day,
+                    equivalent_event_time=norm_evt,
+                )
+            ):
+                return True
+    return False
+
+
 def _formal_daily_bars_ohlcv_with_sources(
     row: Mapping[str, Any],
     body: Mapping[str, Any] | None,
@@ -685,6 +731,12 @@ def _mapping_has_same_explicit_day(mapping: Mapping[str, Any], target_day: str) 
     return saw and resolved == target_day
 
 
+def _mapping_session_date_compatible(mapping: Mapping[str, Any], target_day: str) -> bool:
+    """Return True when ``mapping`` has no ``session_date`` or its ``session_date`` matches ``target_day``."""
+    raw_session = mapping.get("session_date")
+    return raw_session in (None, "") or validate_trade_date(raw_session) == target_day
+
+
 def _mapping_for_other_day(
     mapping: Mapping[str, Any],
     target_day: str,
@@ -698,7 +750,8 @@ def _mapping_for_other_day(
         return False
     if (
         equivalent_event_time is not None
-        and not _mapping_explicit_day(mapping)[0]
+        and not _mapping_explicit_formal_day(mapping)[0]
+        and _mapping_session_date_compatible(mapping, target_day)
         and validate_trade_date(equivalent_event_time) == target_day
         and _equivalent_event_instant(mapping.get("event_time"), equivalent_event_time)
     ):
@@ -720,8 +773,7 @@ def _mapping_has_other_parsed_day(
     """
     if not target_day:
         return False
-    raw_session = mapping.get("session_date")
-    bad_session = raw_session not in (None, "") and validate_trade_date(raw_session) != target_day
+    bad_session = not _mapping_session_date_compatible(mapping, target_day)
     saw_explicit, explicit_day = _mapping_explicit_formal_day(mapping)
     if saw_explicit:
         if explicit_day is not None:
@@ -2760,9 +2812,8 @@ class OfficialDaily:
                         if (provisional or not formal_body or formal_body is norm)
                         else _resolve_body_formal_identity(formal_body)
                     )
-                    if body_formal is not None and _effective_trading_status_is_not_traded(
-                        formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day,
-                        primary_source=formal_body,
+                    if body_formal is not None and _body_formal_suppressed_by_not_traded(
+                        body_formal, formal_body, norm, meta
                     ):
                         body_formal = None
                     meta_formal = None if provisional else _resolve_meta_formal_identity(formal_body, norm, meta)
@@ -2772,19 +2823,23 @@ class OfficialDaily:
                         body_formal is not None
                         and composed_formal is not None
                         and body_formal.day != composed_formal.day
-                        and (
-                            _norm_supplies_explicit_trade_day(formal_body, norm, meta) == composed_formal.day
-                            or (
-                                not _mapping_explicit_day(formal_body)[0]
-                                and composed_formal.winning_event_time is not None
-                                and _equivalent_event_instant(
-                                    formal_body.get("event_time"), composed_formal.winning_event_time
-                                )
-                                and _bare(body_formal.symbol) == _bare(composed_formal.symbol)
-                            )
-                        )
                     ):
-                        body_formal = None
+                        if _norm_supplies_explicit_trade_day(formal_body, norm, meta) == composed_formal.day:
+                            body_formal = None
+                        elif (
+                            not _mapping_explicit_formal_day(formal_body)[0]
+                            and _mapping_session_date_compatible(formal_body, composed_formal.day)
+                            and composed_formal.winning_event_time is not None
+                            and _equivalent_event_instant(
+                                formal_body.get("event_time"), composed_formal.winning_event_time
+                            )
+                            and _bare(body_formal.symbol) == _bare(composed_formal.symbol)
+                        ):
+                            body_formal = replace(
+                                body_formal,
+                                day=composed_formal.day,
+                                winning_event_time=composed_formal.winning_event_time,
+                            )
                     if env_formal is None and body_formal is None and meta_formal is None and merged_formal is None:
                         skip(fallback_cause, _skipped_identity(rec, body))
                         continue
