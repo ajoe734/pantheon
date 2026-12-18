@@ -9,7 +9,25 @@
   "root_cause_class": "RC2",
   "owner": "Antigravity2",
   "reviewer": "Claude2",
-  "dev_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "dev_base": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
+  "dev_sync": {
+    "previous_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+    "preserved_implementation_commit": "913824b0232404610397a91bd6ae7d4949e2961c",
+    "synced_dev_base": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
+    "merge_commit": "a0063c9ce6de331ad54cb5dbb45134193b3ae945",
+    "includes_prs": {
+      "9023": "582a677dd31f7605f5d07a36059440d186381770",
+      "9026": "459e4eef3833a499064dd79e8b66be76469181f6"
+    }
+  },
+  "historical_review": {
+    "reviewer": "Claude2",
+    "reviewed_head": "913824b0232404610397a91bd6ae7d4949e2961c",
+    "github_review_id": "PRR_kwDOR5tTNs8AAAABfEtkLg",
+    "submitted_at": "2026-12-16T20:57:33Z",
+    "verdict": "approved_on_prior_head_not_reused",
+    "note": "保留 Claude2 對 913824b0232404610397a91bd6ae7d4949e2961c 的歷史審查裁決，不沿用舊簽核；同步最新 origin/dev 並更新證據後須由跨家族 reviewer 對新 HEAD 同版複審。"
+  },
   "artifacts_sha256": {
     "acceptance/discovery_evolution.py": "e5e5ee7a6b91b6a0546a84a52040a959c83c7ef7cde56679610efba85fa8e2e5",
     "acceptance/test_discovery_evolution_mutation_receipts.py": "ec7bc3acf77a985bde9d42b3e003af1b7aeca63848465d71a05eab7f1b274245"
@@ -60,6 +78,21 @@
       "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0},
       "retirement": {"status": "passed", "removed": "parent", "published_version": 2}
     },
+    "baseline_mutate_true": {
+      "exit_code": 0,
+      "child_oos": {"status": "passed", "judged": 1, "gate_passed": 1},
+      "retirement": {"status": "passed", "removed": "parent", "published_version": 2}
+    },
+    "baseline_retrain_false": {
+      "exit_code": 0,
+      "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0},
+      "retirement": {"status": "passed", "removed": "parent", "published_version": 2}
+    },
+    "baseline_retrain_true": {
+      "exit_code": 0,
+      "child_oos": {"status": "passed", "judged": 1, "gate_passed": 1},
+      "retirement": {"status": "passed", "removed": "parent", "published_version": 2}
+    },
     "unbuilt_slot1_registered_true": {
       "exit_code": 1,
       "child_oos": {"status": "pending", "reason": "contradictory_unbuilt_child"},
@@ -83,33 +116,57 @@
   },
   "validation": [
     {
-      "command": "timeout 150 .venv-pantheon/bin/python -m pytest -q acceptance/test_discovery_evolution_mutation_receipts.py --disable-warnings",
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_evolution_mutation_receipts.py --disable-warnings",
       "exit": 0,
       "passed": 55,
       "warnings": 4
     },
     {
-      "command": "timeout 150 .venv-pantheon/bin/python -m pytest -q acceptance/test_discovery_evolution.py --disable-warnings",
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_evolution.py --disable-warnings",
       "exit": 0,
       "passed": 113,
       "warnings": 4
     },
     {
-      "command": "timeout 150 .venv-pantheon/bin/python -m pytest -q acceptance/test_discovery_evolution.py acceptance/test_discovery_evolution_mutation_receipts.py acceptance/test_discovery_pipeline_day.py --disable-warnings",
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_evolution.py acceptance/test_discovery_evolution_mutation_receipts.py acceptance/test_discovery_pipeline_day.py --disable-warnings",
       "exit": 0,
       "passed": 276,
       "warnings": 4
     },
     {
-      "command": "timeout 150 .venv-pantheon/bin/python -m pytest -q services/research/alpha_replication/test_evolution_search.py services/research/alpha_replication/test_evolution_executor_case_file.py services/evolution/test_auto_consumer.py --disable-warnings",
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_search.py services/research/alpha_replication/test_evolution_executor_case_file.py services/evolution/test_auto_consumer.py --disable-warnings",
       "exit": 0,
       "passed": 78,
       "warnings": 245
     },
     {
-      "command": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant isolated --persona isolated",
-      "exit": 1,
-      "expected": "both child_oos and retirement pending with reason=no_sample"
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_retirement_release_history.py -k test_cli_reads_release_signals_across_the_first_telemetry_batch --disable-warnings",
+      "exit": 0,
+      "passed": 5,
+      "deselected": 44
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_retirement_release_history.py --disable-warnings",
+      "exit": 0,
+      "passed": 49
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_signal_pg_fixture_image.py scripts/test_branch_ci_postgres_images.py --disable-warnings",
+      "exit": 0,
+      "passed": 21
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -B -m acceptance.discovery_evolution (4 positive baselines + 3 unbuilt counterexamples + empty isolated)",
+      "exit": 0,
+      "cases_verified": 8
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+      "exit": 0
     }
   ],
   "hosted": {
