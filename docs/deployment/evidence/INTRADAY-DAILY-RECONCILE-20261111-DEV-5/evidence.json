@@ -4,8 +4,8 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "base_commit": "d333c797ee4727bf766e0727a8f8bf3befd564cf",
-  "tested_source_commit": "02a15f4b9db9139584427d83401d1adf5814c3a5",
+  "base_commit": "d54ccbb5443b2615d1b0f3126240d8366f3b2da0",
+  "tested_source_commit": "c9febe9df44bafecfa00378c3919563603ed8317",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -18,7 +18,7 @@
       "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
       "scripts/report_intraday_reconciliation.py build_report (write=False)"
     ],
-    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev c5a75df884d1d220310d1685da8adb2d4d0b176d.",
+    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev d54ccbb5443b2615d1b0f3126240d8366f3b2da0.",
     "caller_check": "Searched services/, scripts/, and acceptance/ for _extract_run_file_markets, _resolve_official_row, OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
     "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
   },
@@ -294,6 +294,11 @@
         "reopen_baf0aa553d": "P1-1: _resolve_merged_formal_identity:1623/_resolve_same_day_formal_row_details_state:1717 still called _mapping_for_other_day(body,day) when body carried an unparseable date key and normalized_row carried bare/coarse symbol ('2330'|'2330.TW'), stripping TPEX claims (64/64 each) and passing report, initial, 09:30Z refetch/10:00Z readmit, and reruns with 271 bars. P1-2: _effective_trading_status_is_not_traded used allow_unparseable_formal=False in non-merged branches and excluded primary_source, so run_files ignored not_traded after formal date fallback and passed report, initial, and readmit (271 bars) while DailyBarsStore rejected contradictory_status.",
         "candidate_02a15f4b9d": "P1-1: _mapping_has_other_parsed_day, _resolve_merged_formal_identity, _resolve_same_day_formal_row_details_state, and _extract_run_file_market_evidence_state preserve same-stock body market claims when an unparseable raw date key resolves via formal merge/fallback even with bare/coarse normalized_row.symbol ('2330'|'2330.TW') or outer trade_date, quarantining conflicting_official_markets (0 bars) across both orders, all 128 matrix combos, full/scoped run_files, zero-write build_report, initial, readmit, and reruns while keeping real other-day/foreign guards intact. P1-2: _effective_trading_status_is_not_traded unifies _mapping_has_other_parsed_day and primary_source across all callers and aligns _resolve_envelope_formal_identity body_eligible so not_traded rows reject across daily_bars, run_files (full/scoped), build_report, initial, readmit, and reruns (0 bars) while preserving traded precedence and foreign/other-day isolation (271 bars)."
       },
+      "merged_date_precedence_and_outer_event_time_repro": {
+        "scenario": "DAY=2026-11-10 a=_line(_quote('2330.TWSE',market='TW')) paired in BOTH orders with b carrying outer event_time='2026-11-11T06:30:00Z' across (1) body=_quote('2330',market='TW') with date->trade_date and normalized_row={'symbol':'2330.TPEX','date':'N/A'} (plus same-market 2330.TWSE controls with close=130, volume=555, available_time='2099-01-01T06:30:00Z'/11:00Z/malformed, not_traded, and key-rank rotations) and (2) body=_quote('2330.TPEX',market='TW') without date, body.event_time=DAY+'T06:30:00Z', volume moved to outer metadata, and normalized_row={'open':100} (plus same-market controls, complete-body/cleared-NA shapes, and explicit other-day/higher-rank-NA/foreign/no-borrow guards).",
+        "reopen_712133e2a1": "_resolve_merged_formal_identity:1538-1544 vetoed resolved inner merged trade_day via _mapping_for_other_day(meta, env_day) whenever normalized_row lacked its own parseable formal day, and _body_supplies_explicit_trade_day/_norm_supplies_explicit_trade_day/_inner_establishes_formal_day rejected lower-rank unparseable norm dates: DailyBarsStore wrote 2 rows (conflicting_official_markets / 0 bars) while run_files dropped TPEX to bare code in (1) and dropped the entire row in (2), passing report, initial, readmit, reruns, and same-market 2099/close=130/volume=555 controls with 271 bars.",
+        "candidate_c9febe9df4": "_first_explicit_formal_date_rank + updated _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, _inner_establishes_formal_day, and _resolve_merged_formal_identity honor DailyBarsStore merged date precedence without letting outer event_time veto an inner resolved trade date while keeping explicit other-day metadata, higher-rank unparseable norm overrides, bare-body no-borrow, and foreign-symbol guards intact: both P1 cases and orders quarantine conflicting_official_markets (0 bars) across daily_bars, full/scoped run_files, zero-write build_report, initial, readmit, and reruns, and same-market close=130, volume=555, available_time=2099/11:00Z/malformed, and not_traded controls reject or hold pending consistently."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -330,6 +335,7 @@
         "Compatible same-line formal candidates (env_formal, body_formal, meta_formal, merged_formal) merge market_claims, conflict_market_claims, strict available_time, and identity_conflict before deduplication in OfficialDaily._read_snapshot (emit_formal_pair, emit_other_day_conflicts, body_row_ok) without borrowing across foreign stocks, explicit other dates, or overwritten body symbols.",
         "Matching fallback session_date=DAY no longer blocks compatible explicit formal trade dates (trade_date/as_of_date/date) from resolving ahead of next-day event_time in either direction (_mapping_explicit_formal_day) while preserving foreign/other-day session_date guards; emit_formal_pair observes all candidate days before selection and rechecks is_selected on flush so bounded read-only report windows never raise KeyError on window eviction.",
         "Unparseable raw formal date keys (e.g. date/trade_date/as_of_date/event_time='N/A') whose formal trade date resolves via effective_metadata + DailyBarsStore merge/fallback retain their rows, market claims, available_time, and trading_status across _mapping_has_other_parsed_day, _resolve_merged_formal_identity, _resolve_same_day_formal_row_details_state, _effective_trading_status_is_not_traded (unified primary_source across all callers), _resolve_envelope_formal_identity, and _extract_run_file_market_evidence_state (even when normalized_row carries bare/coarse symbol '2330'|'2330.TW') while preserving real other-day, foreign-symbol, no-valid-date, session_date, provisional, and not_traded guards.",
+        "Merged formal date precedence (_first_explicit_formal_date_rank, _body_supplies_explicit_trade_day, _norm_supplies_explicit_trade_day, _inner_establishes_formal_day, and _resolve_merged_formal_identity) preserves body higher-rank trade_date over lower-rank unparseable norm date and body.event_time + outer metadata volume + partial norm under outer next-day event_time across daily_bars, run_files, build_report, initial reconcile, readmit, and reruns while preserving explicit other-day, higher-rank unparseable norm override, foreign-symbol, and bare-body no-borrow guards.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -339,8 +345,8 @@
   "verification": {
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (4 bounded batches: 190+190+190+188)",
-      "passed": 758,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (5 bounded batches: 160+160+160+160+121)",
+      "passed": 761,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -353,8 +359,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (758 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 935,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (761 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 938,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
@@ -385,6 +391,7 @@
   },
   "residual_findings": [
     "Out-of-scope CI finding observed on PR #9025 job 153863745697 (Test sweep shard 0): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day failed with 'assert None is not None'; untouched by this task and flagged for coordinator classification.",
-    "Out-of-scope CI finding observed on PR #9025 job 154882865027 (Test sweep shard 1): scripts/test_verify_evolution_owner_recount.py:4967,5001 (test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps) fails because hardcoded future_ts='2026-12-18T03:00:00Z' is no longer in the future; fixed on origin/dev (3565db14a6, PR #9055) and merged into this branch."
+    "Out-of-scope CI finding observed on PR #9025 job 154882865027 (Test sweep shard 1): scripts/test_verify_evolution_owner_recount.py:4967,5001 (test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps) fails because hardcoded future_ts='2026-12-18T03:00:00Z' is no longer in the future; fixed on origin/dev (3565db14a6, PR #9055) and merged into this branch.",
+    "Out-of-scope CI finding observed on PR #9025 job 155143305608 (Branch CI Gate run 50297505071 Smoke acceptance): ECR postgres:16 pull hit toomanyrequests before tests started (unrelated to source_ingestion); flagged for coordinator tracking and re-verification on the new PR head."
   ]
 }
