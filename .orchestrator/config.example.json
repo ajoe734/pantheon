@@ -154,18 +154,6 @@
         "Claude"
       ]
     },
-    "reviewer_fallbacks": {
-      "Claude": [
-        "Codex"
-      ],
-      "Codex": [
-        "Claude"
-      ],
-      "Copilot": [
-        "Codex",
-        "Claude"
-      ]
-    },
     "max_reassignments_per_cycle": 4
   },
   "approvals": {
