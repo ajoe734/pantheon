@@ -5,7 +5,7 @@
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
-  "tested_source_commit": "4a1316bf2bd9029358b1fd36ab858950dd14b72e",
+  "tested_source_commit": "69522d1acb3face3f184624122e426efe2eb3333",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -229,6 +229,11 @@
         "reopen_c8849a27ab": "Across build_report, full/scoped run_files, 09:00Z initial reconcile, 09:30Z refetch/10:00Z readmit_after_refetch, and prior pass/readmitted reruns: P1-1 prior-day or foreign-symbol normalized_row masked body trade_date/as_of_date/volume_shares cross-market, OHLCV, and 2099 available_time evidence and passed (271 bars); P1-2 outer symbol/symbol_canonical from an explicit other-day outer date bound TWSE onto DAY and passed (271 bars).",
         "candidate_4a1316bf2b": "P1-1: _resolve_envelope_formal_identity and _resolve_body_formal_identity resolve envelope and body independently before selection via emit_formal_pair and guard meta.available_time fallback by symbol/explicit-day compatibility, quarantining all cross-market/OHLCV shapes with both refs preserved and holding future/11:00Z available_time pending_official (0 bars) across all 6 paths. P1-2: _resolve_envelope_formal_identity and OfficialDaily._read_snapshot require compatible explicit outer trade dates before adopting outer metadata symbol/symbol_canonical, refusing pass across all other-day/malformed shapes (0 bars) while preserving same-day and outer event_time controls (271 bars)."
       },
+      "body_invalid_date_complete_body_conflict_and_foreign_norm_outer_meta_repro": {
+        "scenario": "DAY=2026-11-10 P1-1: _line(_quote('2330.TWSE')) paired with _line(_quote('2330.TPEX', trade_date|as_of_date=20261110|'not-a-date')) (both orders + solo/valid controls). P1-2: _line(_quote('2330.TWSE')) paired with _line(_quote('6488.TWSE'), normalized_row=_quote('2330.TPEX', symbol_canonical='6488.TWSE', market='TW')) and reversed body raw=6488.TWSE/symbol_canonical=2330.TPEX + norm=6488.TWSE (both orders + body=None/volume_shares/no-foreign-borrow/other-day/cross-level controls, checked on both 2330 and 6488). P1-3: _line(_quote('2330.TWSE'), symbol='2330.TPEX', date=DAY, normalized_row=_quote('6488.TWSE', market='TW')) and _line(_quote('2330'), symbol='2330.TWSE', date=DAY, available_time='2099-01-01T06:30:00Z'|DAY+'T11:00:00Z'|'not-a-ts', normalized_row=_quote('6488.TWSE', market='TW')) plus bare-outer-formal, prior-day norm, other-day outer meta, and unattributed outer venue controls.",
+        "reopen_e5ea4b83a0": "Across build_report, initial reconcile, 09:30Z refetch/10:00Z readmit_after_refetch, and reruns: P1-1 body_day_ok=False cleared TPEX without marking contradiction (pass/271 bars); P1-2 complete body omitted same-day raw/canonical contradiction onto the 2330/6488 other side (pass/271 bars); P1-3 norm_other_symbol suppressed same-stock outer meta market and available_time (pass/271 bars).",
+        "candidate_69522d1acb": "P1-1: _extract_run_file_market_evidence flags body_identity_conflict on invalid/other-day higher-precedence body dates unless body is norm with envelope day resolution, quarantining all pairs/solos across all 6 paths (0 bars, both refs preserved) while valid trade_date/as_of_date controls pass (271 bars). P1-2: OfficialDaily._read_snapshot emits same-day envelope/body raw-vs-canonical conflicts onto both involved bare symbols before selection without borrowing foreign OHLCV or markets, quarantining both 2330 and 6488 (0 bars, both refs preserved) while preserving other-day isolation (271 bars). P1-3: _extract_run_file_market_evidence validates outer meta date/symbol/available_time independently under norm_other_symbol, quarantining conflicting outer markets and holding 2099/11:00Z pending_official (passing at 12:00Z with 271 bars) while rejecting other-day/unattributed outer metadata."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -253,6 +258,7 @@
         "Symmetric raw-symbol-side canonical contradiction isolation and verified formal fallback provenance: raw-symbol-matching symbol vs foreign symbol_canonical contradictions quarantine on the raw symbol side with explicit raw venue only (never borrowing foreign market) across full/scoped run_files, build_report, initial reconcile, readmit_after_refetch, and reruns; _resolve_run_file_formal_identity rejects foreign/other-explicit-day outer close/volume supplementation and enforces supplying-source available_time across key-first outer volume and close fallbacks.",
         "Unified body/formal identity and availability verification: other_day_formal preserves same-day body conflict claims and marks contradictory identity without certifying cross-day markets, meta_day_ok enforces explicit outer trade-date parity before borrowing outer market/identity, and OfficialDaily._read_snapshot applies _resolve_same_day_formal_row_details to same-value formal fallbacks alongside complete bodies across build_report, initial reconcile, readmit_after_refetch, and reruns.",
         "Independent body/envelope formal resolution and explicit outer-date symbol gating: _resolve_envelope_formal_identity + _resolve_body_formal_identity + emit_formal_pair resolve body and envelope independently before selection (preserving cross-market, OHLCV, and available_time evidence regardless of trade_date/as_of_date/volume_shares spelling or prior-day/foreign norm) and reject outer symbol/symbol_canonical adoption when outer explicit trade dates disagree across build_report, initial reconcile, readmit_after_refetch, and reruns.",
+        "Body invalid higher-precedence date conflict isolation, bidirectional complete-body raw/canonical conflict emission (no foreign OHLCV/market borrowing), and independent outer meta validation under foreign normalized_row across build_report, full/scoped run_files, initial reconcile, readmit_after_refetch, and prior pass/readmitted reruns.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -263,7 +269,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 431,
+      "passed": 451,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -276,8 +282,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (431 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 608,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (451 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 628,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
@@ -306,6 +312,7 @@
     "cleanup": "Atomic in-place overwrite per symbol-day; unlinked on _pending/_quarantine; 90-day resolved quarantine expiry via IntradayStore.prune() (QUARANTINE_RESOLVED_EXPIRY_DAYS = 90). Per storage-manifest.json, IntradayStore.prune() does not yet prune normalized/tw_price_1m_reconciled/ (existing RC3 retention follow-up, unchanged by this task). Synthetic stores and provisioned Python environments used $TMPDIR temporary directories removed on exit."
   },
   "residual_findings": [
-    "Out-of-scope CI finding observed on PR #9025 job 153863745697 (Test sweep shard 0): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day failed with 'assert None is not None'; untouched by this task and flagged for coordinator classification."
+    "Out-of-scope CI finding observed on PR #9025 job 153863745697 (Test sweep shard 0): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day failed with 'assert None is not None'; untouched by this task and flagged for coordinator classification.",
+    "Out-of-scope CI finding observed on PR #9025 job 154882865027 (Test sweep shard 1): scripts/test_verify_evolution_owner_recount.py:4967,5001 (test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps) fails because hardcoded future_ts='2026-12-18T03:00:00Z' is no longer in the future; untouched by this task and flagged for coordinator classification."
   ]
 }
