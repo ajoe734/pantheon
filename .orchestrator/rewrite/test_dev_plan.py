@@ -4,10 +4,10 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from datetime import datetime
-from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 
@@ -19,6 +19,7 @@ import ai_status as api
 import common
 from rewrite import task_state_store as store
 from rewrite.dev_plan import apply_dev_plan
+from test_supervisor import config_fixture, with_healthy_delivery_health
 
 
 def row(key, **kwargs):
@@ -186,7 +187,6 @@ def test_settled_return_scope_revision(blocked_return):
 
 def test_settled_return_dispatch_after_resume(blocked_return, monkeypatch):
     import supervisor
-    from test_supervisor import config_fixture, with_healthy_delivery_health
 
     with transaction() as (state, _):
         task = state["tasks"][0]
@@ -844,6 +844,11 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
         proof = "added tests/test_filter.py to the engineering scope"
         plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
+        # A signed assignment cannot change its brief in the resume transaction.
+        with pytest.raises(ValueError, match="new brief before resuming"):
+            board.commit(cfg, {"source": base}, [plan])
+        assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
+        del plan["brief"]
     if deny:
         files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE)
         initial = [p.read_bytes() for p in files]
@@ -857,8 +862,11 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
     assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
     assert state["tasks"][-1] == prior and state["blockers"][-1] == held
     assert saved["generation"] == 2 and saved["artifacts"][-3:] == plan["include"]
-    assert saved["brief"].endswith("test the filter") and saved["depends_on"] == ["parent"]
-    if resume:
+    assert saved["depends_on"] == ["parent"]
+    if not resume:
+        assert saved["brief"].endswith("test the filter")
+    else:
+        assert saved.get("brief") == source.get("brief")
         assert saved["status"] == "in_progress" and "waiting_for" not in saved
         blocker = state["blockers"][0]
         assert blocker["status"] == "resolved" and blocker["resolution"] == proof
@@ -916,6 +924,12 @@ def test_settled_return_same_generation_reopen_mints_one_intent(blocked_return, 
     assert intent["status"] == "pending" and intent["intent_id"] != history["intent_id"]
     assert (task["owner"], task["reviewer"]) == ("Codex2", "Claude")
     assert saved["blockers"][0]["status"] == "resolved"
+    assert task["generation"] == history["task_generation"]
+    with pytest.raises(SystemExit, match="cannot reopen"):
+        api.prepare_external_mutation_preflight("reopen", task, args)
+    queued = assert_one_launch(blocked_return, monkeypatch)
+    assert queued["review_requeue_intent_id"] == intent["intent_id"]
+    assert queued["event_id"] != history["queue_event_id"]
 
 
 # The shared supervisor is installed separately. Exercise its real board.commit
@@ -942,12 +956,12 @@ def incident_task(case):
 
 
 def dispatch_fixture(journal):
-    from test_supervisor import config_fixture, with_healthy_delivery_health
-
     config = config_fixture(api.STATUS_ROOT)
+    config["paths"]["state_file"] = str(api.ORCHESTRATOR_STATE_FILE)
     config["agents"]["antigravity2"] = dict(id="antigravity2", display_name="Antigravity2",
-                                           provider="antigravity2", adapter="antigravity")
+                                           provider="antigravity2", adapter="antigravity", max_parallel=1)
     config["providers"]["antigravity2"] = dict(delivery_mode="antigravity", account="test-account")
+    config["ready_dispatcher"]["max_concurrent_per_account"]["test_account"] = 1
     config["task_state_store"] = dict(mode="authoritative", event_log=str(journal))
     runtime = with_healthy_delivery_health(config, json.loads(api.ORCHESTRATOR_STATE_FILE.read_text()))
     return config, runtime
@@ -989,8 +1003,8 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
     # Both versions use unqualified imports. Run the reproducer in its own pytest invocation.
     if legacy and os.getenv("DEV_PLAN_BOARD_DIR"):
         pytest.fail("run the legacy adapter separately with DEV_PLAN_BOARD_DIR unset")
-    import supervisor  # Load the Pantheon dispatcher before adding the shared supervisor path.
     monkeypatch.syspath_prepend(directory)
+    monkeypatch.syspath_prepend(str(ROOT / ".orchestrator"))
     import board
     from plan import digest, revision
 
@@ -1023,10 +1037,158 @@ def test_legacy_board_reproduces_stalled_return(sandbox, monkeypatch, tmp_path, 
     journal, commit = engineering_resume(sandbox, monkeypatch, tmp_path, task, legacy=True)
     import plan
     with monkeypatch.context() as clock:
+        clock.setattr(api, "iso_now", lambda: case[-1])
         clock.setattr(plan, "time", SimpleNamespace(strftime=lambda *args: case[-1], gmtime=plan.time.gmtime))
         saved = commit()
     event, = [e for e in api.load_logs() if e["type"] == "supervisor_plan_revised"]
-    assert event["ts"] == case[-1] and event["cleared"]
+    assert event["ts"] == saved["last_update"] == case[-1] and event["cleared"]
     assert event["changes"]["status"] == ["blocked", "in_progress"]
     assert saved["review_requeue_intent"] == task["review_requeue_intent"]
     assert_stalled(journal, monkeypatch)
+
+
+def assert_one_launch(journal, monkeypatch):
+    """Real planner, reservation, persisted queue and consumer. Substitute a local child for the provider."""
+    import runtime_state
+    import supervisor
+
+    config, runtime = dispatch_fixture(journal)
+    task, = supervisor.load_status(config)["tasks"]
+    key, generation = task["id"], task["generation"]
+    results = []
+
+    def launch(_config, _runtime, request, *, queue_event_id, **kwargs):
+        assert request.task_id == key and request.metadata["task_generation"] == generation
+        # Read back the saved task from the isolated workspace in a fresh process.
+        child = subprocess.run(
+            [sys.executable, "-c",
+             "import json, os, sys; t, = json.load(open('ai-status.json'))['tasks']; "
+             "print(json.dumps([os.getpid(), sys.argv[1], t['id'], t['generation'], t['next']]))",
+             queue_event_id],
+            cwd=api.STATUS_ROOT, capture_output=True, text=True, check=True, timeout=10,
+        )
+        result = json.loads(child.stdout)
+        results.append(result)
+        return True, f"test-{result[0]}", {"auto_delivered": True}
+
+    monkeypatch.setattr(supervisor, "prepare_worker_workspace", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(supervisor, "check_worker_tree_clean", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(supervisor, "start_worker_for_request", launch)
+    monkeypatch.setattr(supervisor, "sync_dispatched_task_status", lambda *a, **kw: True)
+
+    def plan():
+        return supervisor.build_dispatch_plan(config, runtime, supervisor.load_status(config),
+                                              supervisor.queue_events(runtime), live_total=0)
+
+    initial = plan()
+    assert len(initial["events"]) == 1
+    assert supervisor.reserve_dispatch_plan(config, runtime, initial)
+    queued, = supervisor.queue_events(runtime)
+    assert queued["task_generation"] == generation and queued["target_display_name"] == task["owner"]
+    if api.task_review_requeue_record(task):
+        def drain_outbox(_config):
+            with transaction() as (state, _):
+                return api.recover_status_activity_outbox(state)
+
+        monkeypatch.setattr(supervisor, "sync_status_pipeline", drain_outbox)
+        assert supervisor.reconcile_review_requeue_materializations(config, runtime)
+        receipt = api.task_review_requeue_record(supervisor.load_status(config)["tasks"][0])
+        assert receipt["status"] == "materialized" and receipt["queue_event_id"] == queued["event_id"]
+    for stage in ("queued", "started"):
+        runtime_state.save_runtime_state(config, runtime)
+        runtime = runtime_state.load_runtime_state(config)
+        assert not plan()["events"]
+        assert runtime["queue"]["events"][queued["event_id"]]["status"] == stage
+        # The planner cursor can change independently of a queue append.
+        before = deepcopy(runtime["queue"])
+        supervisor.reserve_dispatch_plan(config, runtime, initial)
+        assert runtime["queue"] == before
+        supervisor.process_queue(config, runtime)
+        record, = runtime["queue"]["events"].values()
+        assert record["status"] == "started" and record["lease_expires_at"]
+        result, = results
+        assert result[1:] == [queued["event_id"], key, generation, task["next"]]
+        assert record["run_id"] == record["lease_owner"] == f"test-{result[0]}"
+    print("isolated launch", record["lease_owner"], result)
+    return queued
+
+
+@pytest.mark.parametrize("case", [None, *RETURNS])
+def test_external_board_resumes_once(sandbox, monkeypatch, tmp_path, case):
+    task = incident_task(case or RETURNS[0])
+    if case is None:
+        del task["review_requeue_intent"]
+    journal, commit = engineering_resume(sandbox, monkeypatch, tmp_path, task)
+    saved = commit()
+    after = store.load_snapshot(journal)
+    assert after["state"]["tasks"] == [saved]
+    assert saved["status"] == "in_progress" and "waiting_for" not in saved
+    assert saved["review_notes_zh"] == task["review_notes_zh"]
+    assert (saved["owner"], saved["reviewer"]) == (task["owner"], task["reviewer"])
+    assert "review_requeue_intent" not in saved
+    blocker, = after["state"]["blockers"]
+    event, = [e for e in api.load_logs() if e["type"] == "supervisor_plan_revised"]
+    assert blocker["status"] == "resolved" and list(event["cleared"].values()) == [blocker["resolution"]]
+    assert event["changes"]["status"] == ["blocked", "in_progress"]
+    if case:
+        generation = task["generation"]
+        assert event["changes"]["review_requeue_intent"] == [task["review_requeue_intent"], None]
+        assert event["changes"]["generation"] == [generation, generation + 1]
+        assert event["applied_generation"] == saved["generation"] == generation + 1
+    else:
+        assert saved["generation"] == task["generation"]
+    with pytest.raises(ValueError, match="stale plan"):
+        commit()
+    assert store.load_snapshot(journal) == after
+    queued = assert_one_launch(journal, monkeypatch)
+    if case:
+        old = task["review_requeue_intent"]
+        assert queued["event_id"] != old["queue_event_id"] and queued["event_key"] != old["event_key"]
+        assert not queued.get("review_requeue_intent_id")
+
+
+@pytest.mark.parametrize("deny,reason", [
+    ("lease", "active or unverified return"),
+    ("queue", "active or unverified return"),
+    ("review_decision_intent", "review decision pending"),
+    ("manual_hold", "operator hold still active"),
+    ("missing_proof", "active or unverified return"),
+    ("stale_proof", "each current blocker"),
+    ("pending", "active or unverified return"),
+    ("scope", "active or unverified return"),
+    ("generation", "active or unverified return"),
+    ("late_receipt", "active or unverified return"),
+])
+def test_external_board_refuses_unsafe_resume(sandbox, monkeypatch, tmp_path, deny, reason):
+    task = incident_task(RETURNS[0])
+    record = task["review_requeue_intent"]
+    runtime, changes = {}, {}
+    if deny == "lease":
+        runtime["workers"] = {"run": dict(task_id=task["id"], status="running")}
+    elif deny == "queue":
+        runtime["queue"] = {"events": {"e": dict(status="queued", intent=dict(task_id=task["id"]))}}
+    elif deny == "review_decision_intent":
+        task[deny] = {"status": "pending"}
+    elif deny == "manual_hold":
+        task[deny] = True
+    elif deny == "missing_proof":
+        changes["cleared"] = {}
+    elif deny == "stale_proof":
+        changes["cleared"] = {"1-stale": "not this blocker"}
+    elif deny == "pending":
+        record["status"] = "pending"
+        for field in ("queue_event_id", "event_key", "materialized_at"):
+            del record[field]
+        assert api.task_review_requeue_record(task) == record
+    elif deny == "scope":
+        changes["include"] = [MISSING_TEST]
+    elif deny == "generation":
+        task["generation"] += 1
+    elif deny == "late_receipt":
+        record["materialized_at"] = "2026-12-17T08:00:01Z"
+    journal, commit = engineering_resume(sandbox, monkeypatch, tmp_path, task, runtime=runtime)
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+    before = [p.read_bytes() for p in files]
+    with pytest.raises(ValueError, match=reason):
+        commit(**changes)
+    assert [p.read_bytes() for p in files] == before
