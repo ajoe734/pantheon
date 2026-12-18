@@ -25,26 +25,8 @@
   "before_after": {
     "fixture": "Synthetic IntradayStore with 271 bars from test_intraday_reconcile._bars('2330', '2026-11-10') and synthetic run_files official snapshot using _line(_quote(sym)) for identical-OHLCV pairs ['2330.TWSE', '2330.TPEX'] and ['2330.TPEX', '2330.TWSE'].",
     "base_fdbf31585b": {
-      "twse_first": {
-        "outcome": "pass",
-        "readable_bars": 271,
-        "official_ref": {
-          "path": "2026-11-10/a.jsonl",
-          "line": 1,
-          "line_sha256": "d5c1fdf079f5edae164572a673e6e84636ef82e18a878bc05e72f827df9b461a",
-          "source_id": "s"
-        }
-      },
-      "tpex_first": {
-        "outcome": "pass",
-        "readable_bars": 271,
-        "official_ref": {
-          "path": "2026-11-10/a.jsonl",
-          "line": 1,
-          "line_sha256": "c59c076d04c73c92f6409999e569f4f2b262808cb00689eec1e51400c7266b10",
-          "source_id": "s"
-        }
-      }
+      "twse_first": {"outcome": "pass", "readable_bars": 271, "official_ref": {"path": "2026-11-10/a.jsonl", "line": 1, "line_sha256": "d5c1fdf079f5edae164572a673e6e84636ef82e18a878bc05e72f827df9b461a", "source_id": "s"}},
+      "tpex_first": {"outcome": "pass", "readable_bars": 271, "official_ref": {"path": "2026-11-10/a.jsonl", "line": 1, "line_sha256": "c59c076d04c73c92f6409999e569f4f2b262808cb00689eec1e51400c7266b10", "source_id": "s"}}
     },
     "candidate_56c6c6b768": {
       "twse_first": {
@@ -350,20 +332,8 @@
   },
   "verification": {
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
-    "focused": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (5 bounded batches: 160+160+160+160+124)",
-      "passed": 764,
-      "skipped": 0,
-      "failed": 0,
-      "exit": 0
-    },
-    "acceptance_compat": {
-      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
-      "passed": 348,
-      "skipped": 0,
-      "failed": 0,
-      "exit": 0
-    },
+    "focused": {"command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (5 bounded batches: 160+160+160+160+124)", "passed": 764, "skipped": 0, "failed": 0, "exit": 0},
+    "acceptance_compat": {"command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short", "passed": 348, "skipped": 0, "failed": 0, "exit": 0},
     "regression": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (764 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
       "passed": 941,
@@ -372,20 +342,10 @@
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
-    "ci_guards": {
-      "command": "scripts/ci_test_inventory.py check && scripts/check_test_wall_clock.py check && pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py",
-      "passed": 44,
-      "exit": 0
-    },
+    "ci_guards": {"command": "scripts/ci_test_inventory.py check && scripts/check_test_wall_clock.py check && pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "passed": 44, "exit": 0},
     "prior_ci_diagnosis": "Prior candidate bc85f02525 (Branch CI Gate 50262355841, Canonical Review Gate 50262355840) and 785f63c0d8 (run 50254875495) passed all Branch CI Gate jobs (including Smoke acceptance and Test sweep shards) and Canonical Review Gate, failing only Pantheon canonical review gate due to review reopen; earlier runs 50228173572 and 50223987282 failed Test sweep (shard 1) on out-of-scope scripts/test_verify_evolution_owner_recount.py (fixed on dev by PR #9055).",
-    "diff_check": {
-      "command": "git diff origin/dev...HEAD --check",
-      "exit": 0
-    },
-    "diff_budget": {
-      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-      "exit": 0
-    }
+    "diff_check": {"command": "git diff origin/dev...HEAD --check", "exit": 0},
+    "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0}
   },
   "runtime_budget": {
     "existing_writer": "Zero new recurring jobs, emitters, or persistent writers; reuses the existing K3 reconciliation writer in docs/operations/storage-manifest.json (task INTRADAY-EXISTING-OWNER-WRITER-20261204): normalized/tw_price_1m_reconciled/<session_date>/<SYMBOL>.json and normalized/tw_price_1m_quarantine/<session_date>/<SYMBOL>.json.",
