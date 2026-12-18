@@ -177,6 +177,36 @@ def _parse_official_ts(value: Any) -> datetime | None:
     return _daily_bars_available_time(({"available_time": value},))
 
 
+def _resolve_avail_raws(raws: Iterable[Any]) -> tuple[datetime | None, bool]:
+    """Resolve present ``available_time`` values into ``(latest_utc, malformed)``."""
+    avail: datetime | None = None
+    for raw in raws:
+        if not _has_present_value(raw):
+            continue
+        parsed = _parse_official_ts(raw)
+        if parsed is None:
+            return None, True
+        if avail is None or parsed > avail:
+            avail = parsed
+    return avail, False
+
+
+def _merge_avail_states(
+    left: tuple[datetime | None, bool],
+    right: tuple[datetime | None, bool],
+) -> tuple[datetime | None, bool]:
+    """Combine two ``(available_at, malformed)`` states, distinguishing absent from malformed."""
+    l_avail, l_bad = left
+    r_avail, r_bad = right
+    if l_bad or r_bad:
+        return None, True
+    if l_avail is None:
+        return r_avail, False
+    if r_avail is None:
+        return l_avail, False
+    return (l_avail if l_avail >= r_avail else r_avail), False
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -480,6 +510,65 @@ def _mapping_matches_target(mapping: Mapping[str, Any], target_bare: str, target
     return not _mapping_for_other_symbol(mapping, target_bare) and not _mapping_for_other_day(mapping, target_day)
 
 
+def _body_supplies_explicit_trade_day(
+    body: Mapping[str, Any],
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+    *,
+    target_bare: str | None = None,
+    require_symbol_compat: bool = True,
+) -> str | None:
+    """Return ``body``'s explicit trade date when a dateless partial ``normalized_row`` composes with it."""
+    if norm is None or not body or body is norm:
+        return None
+    norm_saw_date, _, _ = _resolve_envelope_day((norm,))
+    if norm_saw_date:
+        return None
+    saw_body_explicit, body_day = _mapping_explicit_day(body)
+    if not saw_body_explicit or body_day is None or _mapping_for_other_day(body, body_day):
+        return None
+    if _mapping_has_other_explicit_day(meta, body_day):
+        return None
+    if require_symbol_compat:
+        bare = target_bare
+        if bare is None:
+            sym = _first_valid_symbol((norm,)) or _first_valid_symbol((body,))
+            if sym is None:
+                return None
+            bare = _bare(sym)
+        if _mapping_for_other_symbol(body, bare):
+            return None
+        norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, bare)
+        if norm_has_sym and not norm_all_ok and not norm_conflict:
+            return None
+        if not norm_has_sym and _mapping_for_other_symbol(meta, bare):
+            return None
+    return body_day
+
+
+def _resolve_envelope_day_for_line(
+    body: Mapping[str, Any],
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+    *,
+    target_bare: str | None = None,
+    require_symbol_compat: bool = True,
+) -> tuple[bool, str | None, int | None, bool]:
+    """Resolve the envelope trade day, preferring a compatible ``body``'s explicit date over outer ``event_time``."""
+    body_day = _body_supplies_explicit_trade_day(
+        body,
+        norm,
+        meta,
+        target_bare=target_bare,
+        require_symbol_compat=require_symbol_compat,
+    )
+    if body_day is not None:
+        return True, body_day, None, True
+    envelope_sources: tuple[Mapping[str, Any], ...] = (norm, meta) if norm is not None else (meta,)
+    saw_date_key, resolved_day, date_source_idx = _resolve_envelope_day(envelope_sources)
+    return saw_date_key, resolved_day, date_source_idx, False
+
+
 def _mapping_market_claims(
     mapping: Mapping[str, Any],
     target_bare: str,
@@ -495,16 +584,17 @@ def _mapping_market_claims(
     return _collect_market_claims(symbols=symbols, markets=markets)
 
 
-def _extract_run_file_market_evidence(
+def _extract_run_file_market_evidence_state(
     sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any],
     *, other_day_formal: bool = False,
-) -> tuple[tuple[str, ...], datetime | None, bool]:
-    """Collect explicit exchange/venue claims, effective ``available_time``, and canonical/raw conflict flag.
+) -> tuple[tuple[str, ...], datetime | None, bool, bool]:
+    """Collect explicit exchange/venue claims, ``(available_time, malformed)``, and conflict flag.
 
     Inspects symbol suffixes (only when the candidate matches ``sym``'s bare code) and
     market/venue/exchange fields on ``body``, ``meta``, and ``meta['normalized_row']``;
     composes ``(normalized_row, meta)`` symbol and trade-date identity according to
-    ``DailyBarsStore.extract_rows`` precedence, never borrows from another stock or
+    ``DailyBarsStore.extract_rows`` precedence (preferring a compatible ``body``'s explicit
+    trade day ahead of outer ``event_time`` fallback), never borrows from another stock or
     another session date (including ``as_of_date``), never parses opaque ``source_id``
     strings, and never guesses coarse ``TW``.
     Any adopted market-evidence mapping constrains the row's ``available_time`` so market
@@ -525,8 +615,9 @@ def _extract_run_file_market_evidence(
     raw_norm = meta.get("normalized_row")
     norm = raw_norm if isinstance(raw_norm, Mapping) else None
 
-    envelope_sources: tuple[Mapping[str, Any], ...] = (norm, meta) if norm is not None else (meta,)
-    saw_date_key, resolved_day, date_source_idx = _resolve_envelope_day(envelope_sources)
+    saw_date_key, resolved_day, date_source_idx, used_body_day = _resolve_envelope_day_for_line(
+        body, norm, meta, target_bare=target_bare
+    )
     envelope_day_ok = (not saw_date_key) or (not day) or (resolved_day == day)
 
     body_day_resolved_by_envelope = (body is norm) and envelope_day_ok
@@ -554,6 +645,8 @@ def _extract_run_file_market_evidence(
         meta_day_ok = meta_own_day_ok
     elif norm_other_day:
         meta_day_ok = meta_explicit_same_day
+    elif used_body_day:
+        meta_day_ok = envelope_day_ok and meta_own_day_ok
     else:
         meta_day_ok = envelope_day_ok and (
             norm is None
@@ -634,6 +727,7 @@ def _extract_run_file_market_evidence(
 
     raw_body_avail = body.get("available_time")
     raw_meta_avail = meta.get("available_time")
+    raw_norm_avail = norm.get("available_time") if norm_ok else None
     meta_avail_eligible = (
         not _mapping_for_other_symbol(meta, target_bare)
         and not _mapping_has_other_explicit_day(meta, day)
@@ -642,54 +736,55 @@ def _extract_run_file_market_evidence(
             or (meta_has_symbol and meta_all_ok and meta_day_ok)
         )
     )
-    base_raw = (
-        raw_body_avail
-        if _has_present_value(raw_body_avail)
-        else (raw_meta_avail if meta_avail_eligible else None)
+    meta_supplied_norm_identity = norm_ok and meta_ok and (
+        (not norm_has_symbol and _mapping_has_any_key(meta, _RUN_FILE_SYMBOL_KEYS))
+        or (date_source_idx == 1)
     )
-    avail = _parse_official_ts(base_raw) if _has_present_value(base_raw) else None
+    meta_formal_row = (
+        (norm is None or norm_other_symbol or norm_other_day)
+        and meta_ok
+        and meta_has_symbol
+        and meta_saw_date
+        and meta_resolved_day == day
+        and _formal_daily_bars_ohlcv_with_sources(
+            meta,
+            body if _mapping_matches_target(body, target_bare, day) else None,
+            None,
+        ) is not None
+    )
+    meta_self_proved_same_day = (
+        meta_ok
+        and meta_has_symbol
+        and meta_all_ok
+        and meta_saw_date
+        and meta_resolved_day == day
+        and (not norm_other_day or meta_explicit_same_day)
+    )
+    avail_raws: list[Any] = []
+    if _has_present_value(raw_body_avail):
+        avail_raws.append(raw_body_avail)
+    if norm_ok and _has_present_value(raw_norm_avail):
+        avail_raws.append(raw_norm_avail)
+    if _has_present_value(raw_meta_avail) and (
+        (not avail_raws and meta_avail_eligible)
+        or meta_claims
+        or meta_formal_row
+        or meta_self_proved_same_day
+        or meta_supplied_norm_identity
+        or (norm_ok and not _has_present_value(raw_norm_avail) and norm_claims and meta_ok)
+    ):
+        avail_raws.append(raw_meta_avail)
+    avail, avail_malformed = _resolve_avail_raws(avail_raws)
+    return claims, avail, avail_malformed, identity_conflict
 
-    if avail is not None:
-        meta_supplied_norm_identity = norm_ok and meta_ok and (
-            (not norm_has_symbol and _mapping_has_any_key(meta, _RUN_FILE_SYMBOL_KEYS))
-            or (date_source_idx == 1)
-        )
-        meta_formal_row = (
-            (norm is None or norm_other_symbol or norm_other_day)
-            and meta_ok
-            and meta_has_symbol
-            and meta_saw_date
-            and meta_resolved_day == day
-            and _formal_daily_bars_ohlcv_with_sources(
-                meta,
-                body if _mapping_matches_target(body, target_bare, day) else None,
-                None,
-            ) is not None
-        )
-        meta_self_proved_same_day = (
-            meta_ok
-            and meta_has_symbol
-            and meta_all_ok
-            and meta_saw_date
-            and meta_resolved_day == day
-            and (not norm_other_day or meta_explicit_same_day)
-        )
-        evidence_raws: list[Any] = []
-        if (meta_claims or meta_formal_row or meta_self_proved_same_day or meta_supplied_norm_identity) and _has_present_value(raw_meta_avail):
-            evidence_raws.append(raw_meta_avail)
-        if norm_ok:
-            raw_norm_avail = norm.get("available_time")
-            if _has_present_value(raw_norm_avail):
-                evidence_raws.append(raw_norm_avail)
-            elif norm_claims and meta_ok and _has_present_value(raw_meta_avail):
-                evidence_raws.append(raw_meta_avail)
-        for raw in evidence_raws:
-            parsed = _parse_official_ts(raw)
-            if parsed is None:
-                avail = None
-                break
-            if parsed > avail:
-                avail = parsed
+
+def _extract_run_file_market_evidence(
+    sym: str, day: str, body: Mapping[str, Any], meta: Mapping[str, Any],
+    *, other_day_formal: bool = False,
+) -> tuple[tuple[str, ...], datetime | None, bool]:
+    claims, avail, _, identity_conflict = _extract_run_file_market_evidence_state(
+        sym, day, body, meta, other_day_formal=other_day_formal
+    )
     return claims, avail, identity_conflict
 
 
@@ -712,14 +807,18 @@ def _resolve_same_day_canonical_symbol(
     body_bare = _bare(sym)
     raw_norm = meta.get("normalized_row")
     norm = raw_norm if isinstance(raw_norm, Mapping) else None
-    envelope_sources: tuple[Mapping[str, Any], ...] = (norm, meta) if norm is not None else (meta,)
-    saw_date_key, resolved_day, date_source_idx = _resolve_envelope_day(envelope_sources)
-    envelope_day_ok = (not saw_date_key) or (resolved_day == day)
-    meta_day_ok = envelope_day_ok and (
-        norm is None
-        or date_source_idx == 1
-        or not _mapping_has_other_explicit_day(meta, day)
+    saw_date_key, resolved_day, date_source_idx, used_body_day = _resolve_envelope_day_for_line(
+        body, norm, meta, require_symbol_compat=False
     )
+    envelope_day_ok = (not saw_date_key) or (resolved_day == day)
+    if used_body_day:
+        meta_day_ok = envelope_day_ok and (not _mapping_for_other_day(meta, day))
+    else:
+        meta_day_ok = envelope_day_ok and (
+            norm is None
+            or date_source_idx == 1
+            or not _mapping_has_other_explicit_day(meta, day)
+        )
 
     candidate: str | None = None
     if envelope_day_ok:
@@ -820,30 +919,46 @@ def _resolve_envelope_formal_identity(
             env_sym = norm_sym
             formal_bare = _bare(env_sym)
             meta_symbol_compatible = not _mapping_for_other_symbol(meta, formal_bare)
-            day_sources: tuple[Mapping[str, Any], ...] = (
-                (norm, meta) if meta_symbol_compatible else (norm,)
+            body_day = _body_supplies_explicit_trade_day(
+                body, norm, meta, target_bare=formal_bare
             )
-            env_day = _resolve_formal_daily_bars_day(day_sources)
-            if env_day is None:
-                return None
-            meta_contributed_day = meta_symbol_compatible and (_resolve_formal_daily_bars_day((norm,)) is None)
+            if body_day is not None:
+                env_day = body_day
+                meta_contributed_day = False
+                meta_day_compatible = not _mapping_for_other_day(meta, env_day)
+            else:
+                day_sources: tuple[Mapping[str, Any], ...] = (
+                    (norm, meta) if meta_symbol_compatible else (norm,)
+                )
+                env_day = _resolve_formal_daily_bars_day(day_sources)
+                if env_day is None:
+                    return None
+                meta_contributed_day = meta_symbol_compatible and (_resolve_formal_daily_bars_day((norm,)) is None)
+                meta_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
             meta_contributed_symbol = False
-            meta_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
         else:
             meta_sym = _first_valid_symbol((meta,))
             if meta_sym is None:
                 return None
-            norm_day = _resolve_formal_daily_bars_day((norm,))
-            env_day = norm_day if norm_day is not None else _resolve_formal_daily_bars_day((meta,))
-            if env_day is None:
-                return None
-            meta_contributed_day = norm_day is None
-            meta_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
-            if not meta_day_compatible:
-                return None
             env_sym = meta_sym
             formal_bare = _bare(env_sym)
             meta_symbol_compatible = not _mapping_for_other_symbol(meta, formal_bare)
+            body_day = _body_supplies_explicit_trade_day(
+                body, norm, meta, target_bare=formal_bare
+            )
+            if body_day is not None:
+                env_day = body_day
+                meta_contributed_day = False
+                meta_day_compatible = not _mapping_for_other_day(meta, env_day)
+            else:
+                norm_day = _resolve_formal_daily_bars_day((norm,))
+                env_day = norm_day if norm_day is not None else _resolve_formal_daily_bars_day((meta,))
+                if env_day is None:
+                    return None
+                meta_contributed_day = norm_day is None
+                meta_day_compatible = meta_contributed_day or (not _mapping_has_other_explicit_day(meta, env_day))
+            if not meta_day_compatible:
+                return None
             meta_contributed_symbol = True
     else:
         env_sym = _first_valid_symbol((meta,))
@@ -1009,6 +1124,9 @@ def _resolve_merged_formal_identity(
     else:
         norm_has_sym, norm_all_ok, norm_conflict = False, False, False
 
+    used_body_day = (
+        _body_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) is not None
+    )
     merged_day = _resolve_formal_daily_bars_day((merged,))
     if merged_day is not None:
         env_day = merged_day
@@ -1026,12 +1144,16 @@ def _resolve_merged_formal_identity(
         return None
     if norm is not None and _mapping_for_other_day(norm, env_day):
         return None
-    if norm is not None and _resolve_formal_daily_bars_day((norm,)) is None and _mapping_for_other_day(meta, env_day):
-        return None
+    if norm is not None and _resolve_formal_daily_bars_day((norm,)) is None:
+        if used_body_day:
+            if _mapping_has_other_explicit_day(meta, env_day):
+                return None
+        elif _mapping_for_other_day(meta, env_day):
+            return None
 
     meta_day_compatible = meta_contributed_day or (
         (not _mapping_for_other_day(meta, env_day))
-        if norm is None
+        if (norm is None or used_body_day)
         else (not _mapping_has_other_explicit_day(meta, env_day))
     )
     if meta_contributed_symbol and not meta_day_compatible:
@@ -1107,13 +1229,13 @@ def _resolve_merged_formal_identity(
     )
 
 
-def _resolve_meta_formal_details(
+def _resolve_meta_formal_details_state(
     formal: _FormalRunFileRow,
     day: str,
     body: Mapping[str, Any],
     meta: Mapping[str, Any],
-) -> tuple[tuple[str, ...], datetime | None, bool]:
-    """Return ``(market_claims, available_at, identity_conflict)`` for an outer ``meta`` formal row."""
+) -> tuple[tuple[str, ...], datetime | None, bool, bool]:
+    """Return ``(market_claims, available_at, avail_malformed, identity_conflict)`` for an outer ``meta`` formal row."""
     formal_bare = _bare(formal.symbol)
     avail_raws: list[Any] = []
     if _has_present_value(meta.get("available_time")):
@@ -1121,18 +1243,11 @@ def _resolve_meta_formal_details(
     if body is not meta and _has_present_value(body.get("available_time")):
         if _mapping_matches_target(body, formal_bare, day) or formal.body_contributed_ohlcv:
             avail_raws.append(body.get("available_time"))
-    avail: datetime | None = None
-    for raw in avail_raws:
-        parsed = _parse_official_ts(raw)
-        if parsed is None:
-            avail = None
-            break
-        if avail is None or parsed > avail:
-            avail = parsed
-    return formal.market_claims, avail, formal.symbol_conflict
+    avail, avail_malformed = _resolve_avail_raws(avail_raws)
+    return formal.market_claims, avail, avail_malformed, formal.symbol_conflict
 
 
-def _resolve_same_day_formal_row_details(
+def _resolve_same_day_formal_row_details_state(
     formal: _FormalRunFileRow,
     day: str,
     body: Mapping[str, Any],
@@ -1140,18 +1255,18 @@ def _resolve_same_day_formal_row_details(
     meta: Mapping[str, Any],
     *,
     other_day_formal: bool = False,
-) -> tuple[tuple[str, ...], datetime | None, bool]:
-    """Return ``(market_claims, available_at, identity_conflict)`` for a same-day formal row."""
+) -> tuple[tuple[str, ...], datetime | None, bool, bool]:
+    """Return ``(market_claims, available_at, avail_malformed, identity_conflict)`` for a same-day formal row."""
     if formal.from_outer_meta:
-        return _resolve_meta_formal_details(formal, day, body, meta)
+        return _resolve_meta_formal_details_state(formal, day, body, meta)
     if not formal.from_envelope:
-        claims, avail, env_conflict = _extract_run_file_market_evidence(
+        claims, avail, avail_malformed, env_conflict = _extract_run_file_market_evidence_state(
             formal.symbol, day, body, meta, other_day_formal=other_day_formal
         )
         id_conflict = formal.symbol_conflict or env_conflict
         if id_conflict and not other_day_formal and not _valid_symbol_value(body.get("symbol")):
             claims = ()
-        return claims, avail, id_conflict
+        return claims, avail, avail_malformed, id_conflict
 
     formal_bare = _bare(formal.symbol)
     body_other_sym = (body is not norm) and _mapping_for_other_symbol(body, formal_bare)
@@ -1187,14 +1302,23 @@ def _resolve_same_day_formal_row_details(
         if meta_same_target and meta_contributed:
             avail_raws.append(meta.get("available_time"))
 
-    avail: datetime | None = None
-    for raw in avail_raws:
-        parsed = _parse_official_ts(raw)
-        if parsed is None:
-            avail = None
-            break
-        if avail is None or parsed > avail:
-            avail = parsed
+    avail, avail_malformed = _resolve_avail_raws(avail_raws)
+    return claims, avail, avail_malformed, id_conflict
+
+
+def _resolve_same_day_formal_row_details(
+    formal: _FormalRunFileRow,
+    day: str,
+    body: Mapping[str, Any],
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+    *,
+    other_day_formal: bool = False,
+) -> tuple[tuple[str, ...], datetime | None, bool]:
+    """Return ``(market_claims, available_at, identity_conflict)`` for a same-day formal row."""
+    claims, avail, _, id_conflict = _resolve_same_day_formal_row_details_state(
+        formal, day, body, norm, meta, other_day_formal=other_day_formal
+    )
     return claims, avail, id_conflict
 
 
@@ -2043,84 +2167,40 @@ class OfficialDaily:
                         and (report is None or (day in report.rows and _bare(sym) in report.symbols))
                     )
                     if primary_selected:
-                        claims, avail, identity_conflict = _extract_run_file_market_evidence(
+                        claims, avail, avail_malformed, identity_conflict = _extract_run_file_market_evidence_state(
                             sym, day, body, meta, other_day_formal=has_other_day_formal
                         )
                         if identity_conflict and not has_other_day_formal and not raw_sym_from_body_symbol:
                             claims = ()
-                        same_target_formal = (
-                            same_day_formal
-                            if (
-                                same_day_formal is not None
-                                and same_day_formal.from_envelope
-                                and _bare(same_day_formal.symbol) == _bare(sym)
+                        avail_state: tuple[datetime | None, bool] = (avail, avail_malformed)
+                        formal_candidates: list[tuple[_FormalRunFileRow, Mapping[str, Any]]] = []
+                        if (
+                            same_day_formal is not None
+                            and same_day_formal.from_envelope
+                            and _bare(same_day_formal.symbol) == _bare(sym)
+                        ):
+                            formal_candidates.append((same_day_formal, body))
+                        if same_day_meta_formal is not None and _bare(same_day_meta_formal.symbol) == _bare(sym):
+                            formal_candidates.append((same_day_meta_formal, formal_body))
+                        if same_day_merged_formal is not None and _bare(same_day_merged_formal.symbol) == _bare(sym):
+                            formal_candidates.append((same_day_merged_formal, formal_body))
+                        formal_results: list[
+                            tuple[_FormalRunFileRow, tuple[tuple[str, ...], datetime | None, bool, bool]]
+                        ] = []
+                        for cand_formal, cand_body in formal_candidates:
+                            details = _resolve_same_day_formal_row_details_state(
+                                cand_formal, day, cand_body, norm, meta
                             )
-                            else None
-                        )
-                        formal_details: tuple[tuple[str, ...], datetime | None, bool] | None = None
-                        if same_target_formal is not None:
-                            formal_details = _resolve_same_day_formal_row_details(
-                                same_target_formal, day, body, norm, meta
-                            )
-                            if tuple(same_target_formal.vals) == tuple(vals):
-                                f_claims, f_avail, f_id_conflict = formal_details
+                            formal_results.append((cand_formal, details))
+                            if tuple(cand_formal.vals) == tuple(vals):
+                                f_claims, f_avail, f_bad, f_id_conflict = details
                                 identity_conflict = identity_conflict or f_id_conflict
                                 if identity_conflict and not has_other_day_formal and not raw_sym_from_body_symbol:
                                     claims = ()
                                 else:
                                     claims = tuple(sorted(set(claims) | set(f_claims)))
-                                if avail is None or f_avail is None:
-                                    avail = None
-                                elif f_avail > avail:
-                                    avail = f_avail
-                        same_target_meta = (
-                            same_day_meta_formal
-                            if (
-                                same_day_meta_formal is not None
-                                and _bare(same_day_meta_formal.symbol) == _bare(sym)
-                            )
-                            else None
-                        )
-                        meta_formal_details: tuple[tuple[str, ...], datetime | None, bool] | None = None
-                        if same_target_meta is not None:
-                            meta_formal_details = _resolve_same_day_formal_row_details(
-                                same_target_meta, day, formal_body, norm, meta
-                            )
-                            if tuple(same_target_meta.vals) == tuple(vals):
-                                mf_claims, mf_avail, mf_id_conflict = meta_formal_details
-                                identity_conflict = identity_conflict or mf_id_conflict
-                                if identity_conflict and not has_other_day_formal and not raw_sym_from_body_symbol:
-                                    claims = ()
-                                else:
-                                    claims = tuple(sorted(set(claims) | set(mf_claims)))
-                                if avail is None or mf_avail is None:
-                                    avail = None
-                                elif mf_avail > avail:
-                                    avail = mf_avail
-                        same_target_merged = (
-                            same_day_merged_formal
-                            if (
-                                same_day_merged_formal is not None
-                                and _bare(same_day_merged_formal.symbol) == _bare(sym)
-                            )
-                            else None
-                        )
-                        merged_formal_details: tuple[tuple[str, ...], datetime | None, bool] | None = None
-                        if same_target_merged is not None:
-                            merged_formal_details = _resolve_same_day_formal_row_details(
-                                same_target_merged, day, formal_body, norm, meta
-                            )
-                            if tuple(same_target_merged.vals) == tuple(vals):
-                                mg_claims, mg_avail, mg_id_conflict = merged_formal_details
-                                identity_conflict = identity_conflict or mg_id_conflict
-                                if identity_conflict and not has_other_day_formal and not raw_sym_from_body_symbol:
-                                    claims = ()
-                                else:
-                                    claims = tuple(sorted(set(claims) | set(mg_claims)))
-                                if avail is None or mg_avail is None:
-                                    avail = None
-                                elif mg_avail > avail:
-                                    avail = mg_avail
+                                avail_state = _merge_avail_states(avail_state, (f_avail, f_bad))
+                        avail = None if avail_state[1] else avail_state[0]
                         bucket = rows if report is None else report.rows[day]
                         bucket.append(OfficialRow(
                             _bare(sym), day, *vals, avail,
@@ -2130,48 +2210,16 @@ class OfficialDaily:
                             identity_conflict=identity_conflict,
                         ))
                         emitted_same_target_vals: set[tuple[Decimal, ...]] = {tuple(vals)}
-                        if (
-                            same_target_formal is not None
-                            and formal_details is not None
-                            and tuple(same_target_formal.vals) not in emitted_same_target_vals
-                        ):
-                            f_claims, f_avail, f_id_conflict = formal_details
-                            bucket.append(OfficialRow(
-                                _bare(same_target_formal.symbol), day, *same_target_formal.vals, f_avail,
-                                dict(ref),
-                                f_claims[0] if len(f_claims) == 1 else None,
-                                market_claims=f_claims,
-                                identity_conflict=f_id_conflict,
-                            ))
-                            emitted_same_target_vals.add(tuple(same_target_formal.vals))
-                        if (
-                            same_target_meta is not None
-                            and meta_formal_details is not None
-                            and tuple(same_target_meta.vals) not in emitted_same_target_vals
-                        ):
-                            mf_claims, mf_avail, mf_id_conflict = meta_formal_details
-                            bucket.append(OfficialRow(
-                                _bare(same_target_meta.symbol), day, *same_target_meta.vals, mf_avail,
-                                dict(ref),
-                                mf_claims[0] if len(mf_claims) == 1 else None,
-                                market_claims=mf_claims,
-                                identity_conflict=mf_id_conflict,
-                            ))
-                            emitted_same_target_vals.add(tuple(same_target_meta.vals))
-                        if (
-                            same_target_merged is not None
-                            and merged_formal_details is not None
-                            and tuple(same_target_merged.vals) not in emitted_same_target_vals
-                        ):
-                            mg_claims, mg_avail, mg_id_conflict = merged_formal_details
-                            bucket.append(OfficialRow(
-                                _bare(same_target_merged.symbol), day, *same_target_merged.vals, mg_avail,
-                                dict(ref),
-                                mg_claims[0] if len(mg_claims) == 1 else None,
-                                market_claims=mg_claims,
-                                identity_conflict=mg_id_conflict,
-                            ))
-                            emitted_same_target_vals.add(tuple(same_target_merged.vals))
+                        for cand_formal, (f_claims, f_avail, _, f_id_conflict) in formal_results:
+                            if tuple(cand_formal.vals) not in emitted_same_target_vals:
+                                bucket.append(OfficialRow(
+                                    _bare(cand_formal.symbol), day, *cand_formal.vals, f_avail,
+                                    dict(ref),
+                                    f_claims[0] if len(f_claims) == 1 else None,
+                                    market_claims=f_claims,
+                                    identity_conflict=f_id_conflict,
+                                ))
+                                emitted_same_target_vals.add(tuple(cand_formal.vals))
                         if (
                             same_day_body_formal is not None
                             and _bare(same_day_body_formal.symbol) == _bare(sym)
@@ -2207,82 +2255,32 @@ class OfficialDaily:
                             avail_at=avail_at, claims=claims, with_primary_market=with_primary_market,
                         )
 
-                    if same_day_formal is not None:
-                        same_formal_bare = _bare(same_day_formal.symbol)
-                        if same_formal_bare not in emitted_extra_bares:
-                            emitted_extra_bares.add(same_formal_bare)
-                            if is_selected(same_day_formal.symbol, day):
-                                sf_claims, sf_avail, _ = _resolve_same_day_formal_row_details(
-                                    same_day_formal, day, formal_body, norm, meta
+                    for extra_formal in (same_day_formal, same_day_meta_formal, same_day_merged_formal):
+                        if extra_formal is None:
+                            continue
+                        extra_bare = _bare(extra_formal.symbol)
+                        if extra_bare not in emitted_extra_bares:
+                            emitted_extra_bares.add(extra_bare)
+                            if is_selected(extra_formal.symbol, day):
+                                ef_claims, ef_avail, _ = _resolve_same_day_formal_row_details(
+                                    extra_formal, day, formal_body, norm, meta
                                 )
                                 append_conflict_row(
-                                    same_day_formal.symbol, day, same_day_formal.vals, ref,
-                                    avail_at=sf_avail, claims=sf_claims,
+                                    extra_formal.symbol, day, extra_formal.vals, ref,
+                                    avail_at=ef_avail, claims=ef_claims,
                                 )
-                        if same_day_formal.symbol_conflict:
-                            raw_conflict_sym = _raw_conflict_symbol(same_day_formal, formal_body, norm, meta)
+                        if extra_formal.symbol_conflict:
+                            raw_conflict_sym = _raw_conflict_symbol(extra_formal, formal_body, norm, meta)
                             if raw_conflict_sym is not None:
                                 raw_venue = _venue_market(raw_conflict_sym)
                                 raw_claims = (raw_venue,) if raw_venue is not None else ()
                                 emit_extra(
-                                    raw_conflict_sym, same_day_formal.vals,
+                                    raw_conflict_sym, extra_formal.vals,
                                     claims=raw_claims, with_primary_market=True,
                                 )
                             emit_extra(
-                                _canonical_conflict_symbol(same_day_formal, formal_body, norm, meta),
-                                same_day_formal.vals,
-                            )
-                    if same_day_meta_formal is not None:
-                        same_meta_bare = _bare(same_day_meta_formal.symbol)
-                        if same_meta_bare not in emitted_extra_bares:
-                            emitted_extra_bares.add(same_meta_bare)
-                            if is_selected(same_day_meta_formal.symbol, day):
-                                sm_claims, sm_avail, _ = _resolve_same_day_formal_row_details(
-                                    same_day_meta_formal, day, formal_body, norm, meta
-                                )
-                                append_conflict_row(
-                                    same_day_meta_formal.symbol, day, same_day_meta_formal.vals, ref,
-                                    avail_at=sm_avail, claims=sm_claims,
-                                )
-                        if same_day_meta_formal.symbol_conflict:
-                            raw_meta_conflict_sym = _raw_conflict_symbol(same_day_meta_formal, formal_body, norm, meta)
-                            if raw_meta_conflict_sym is not None:
-                                raw_venue = _venue_market(raw_meta_conflict_sym)
-                                raw_claims = (raw_venue,) if raw_venue is not None else ()
-                                emit_extra(
-                                    raw_meta_conflict_sym, same_day_meta_formal.vals,
-                                    claims=raw_claims, with_primary_market=True,
-                                )
-                            emit_extra(
-                                _canonical_conflict_symbol(same_day_meta_formal, formal_body, norm, meta),
-                                same_day_meta_formal.vals,
-                            )
-                    if same_day_merged_formal is not None:
-                        same_merged_bare = _bare(same_day_merged_formal.symbol)
-                        if same_merged_bare not in emitted_extra_bares:
-                            emitted_extra_bares.add(same_merged_bare)
-                            if is_selected(same_day_merged_formal.symbol, day):
-                                smg_claims, smg_avail, _ = _resolve_same_day_formal_row_details(
-                                    same_day_merged_formal, day, formal_body, norm, meta
-                                )
-                                append_conflict_row(
-                                    same_day_merged_formal.symbol, day, same_day_merged_formal.vals, ref,
-                                    avail_at=smg_avail, claims=smg_claims,
-                                )
-                        if same_day_merged_formal.symbol_conflict:
-                            raw_merged_conflict_sym = _raw_conflict_symbol(
-                                same_day_merged_formal, formal_body, norm, meta
-                            )
-                            if raw_merged_conflict_sym is not None:
-                                raw_venue = _venue_market(raw_merged_conflict_sym)
-                                raw_claims = (raw_venue,) if raw_venue is not None else ()
-                                emit_extra(
-                                    raw_merged_conflict_sym, same_day_merged_formal.vals,
-                                    claims=raw_claims, with_primary_market=True,
-                                )
-                            emit_extra(
-                                _canonical_conflict_symbol(same_day_merged_formal, formal_body, norm, meta),
-                                same_day_merged_formal.vals,
+                                _canonical_conflict_symbol(extra_formal, formal_body, norm, meta),
+                                extra_formal.vals,
                             )
                     if same_day_body_formal is not None:
                         emit_extra(same_day_body_formal.symbol, same_day_body_formal.vals)
