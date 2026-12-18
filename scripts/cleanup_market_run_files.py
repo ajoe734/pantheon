@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delete the raw and normalized run files of ``tw_price_daily`` (default) or of one of the 13 keyed 6A
+"""Delete the raw and normalized run files of ``tw_price_daily`` (default) or of one of the declared keyed
 datasets (``--dataset``) after the keyed or daily bars store is verified.
 
 Design of record: SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16 section 4.3, 6A and 7 (step 8).
@@ -58,7 +58,7 @@ DEFAULT_WINDOW_DAYS = 30
 # Every file under services/ and scripts/ that opens raw or normalized ``tw_price_daily`` run files. While an
 # entry that ``blocks_cleanup`` is not ``switched`` no run file may be deleted: that reader would stop working.
 # ``switched`` means: with ``PANTHEON_DAILY_PRICE_READER=daily_bars`` the reader reads daily bars ONLY (a part
-# that still opens run files keeps its own entry unswitched, e.g. the survivorship attestation). The old read
+# that still opens run files keeps its own entry unswitched, e.g. daily bars completion). The old read
 # stays in the file for rollback, so ``marker`` (the old read) is present either way and ``switched_marker`` (the
 # new read) is present exactly when ``switched``. ``test_known_readers_list_matches_the_code`` fails when the list
 # and the code disagree and ``test_every_run_file_reader_in_the_code_is_listed`` when a file is missing here.
@@ -94,6 +94,15 @@ KNOWN_RUN_FILE_READERS: tuple[dict[str, Any], ...] = (
      "reads": "run file NAMES of tw_price_daily partitions to turn pinned run ids into pinned dates: after a "
               "cleanup a run id no longer maps to a date",
      "marker": '"tw_price_daily"', "switched_marker": "", "switched": False},
+    {"file": "services/source_ingestion/daily_bars_completion.py", "part": "DailyBarsCompleter",
+     "reads": "retained normalized price rows to index trade dates, fill missing values and repair venue captures",
+     "marker": "for row in _iter_lines(path)", "switched_marker": "", "switched": False},
+    {"file": "services/source_ingestion/research_store/publish.py", "part": "publish",
+     "reads": "hashes normalized/tw_price_daily files for publication even when marked duplicate_of daily_bars",
+     "marker": "hasher.hash_file(rel, path)", "switched_marker": "", "switched": False},
+    {"file": "services/source_ingestion/survivorship_attestation.py", "part": "recollection inventory",
+     "reads": "price date directory names for sessions missing from daily bars. Cleanup removes empty partitions",
+     "marker": '"normalized" / "tw_price_daily").glob("date=*")', "switched_marker": "", "switched": False},
     {"file": "scripts/backfill_daily_bars.py", "part": "backfill source", "kind": "tool", "blocks_cleanup": False,
      "reads": "the run files are the backfill source; nothing to backfill after a cleanup",
      "marker": "normalized", "switched_marker": "", "switched": False},
@@ -104,19 +113,21 @@ KNOWN_RUN_FILE_READERS: tuple[dict[str, Any], ...] = (
      "marker": "_store_files", "switched_marker": "", "switched": False},
 )
 
-# Readers of the 13 keyed datasets (6A). Each opens ``normalized/<dataset>`` through ``normalized_dataset_base``,
-# which resolves to the keyed store when ``PANTHEON_KEYED_DATASET_READER=keyed``; they serve every dataset.
+# Keyed dataset readers route through normalized_dataset_base when PANTHEON_KEYED_DATASET_READER=keyed.
+# The candidate pool also prefers keyed survivorship data whenever its manifests exist.
 KNOWN_KEYED_READERS: tuple[dict[str, Any], ...] = (
     {"file": "services/research/regime/features.py", "part": "governed observations",
      "marker": "normalized_dataset_base(root, dataset)", "switched": True},
     {"file": "services/source_ingestion/candidate_pool_market_feed.py", "part": "feature datasets (_partitions)",
-     "marker": "normalized_dataset_base(root, _slug(dataset))", "switched": True},
+     "marker": "normalized_dataset_base(root, slug)", "switched": True},
     {"file": "services/execution/lean_runtime/instrument_candidates.py", "part": "taifex_ssf_contracts rows",
      "marker": "normalized_dataset_base(root, NORMALIZED_DATASET_PATH", "switched": True},
 )
 
 # Files that look like readers to the scan below and are not: reason named.
 SCAN_FALSE_POSITIVES: dict[str, str] = {
+    "services/research/template_demand_search.py": "price bars come from dataset records, normalized paths serve fundamentals",
+    "services/source_ingestion/connectors/finmind_taiwan.py": "opens budget state and lock under progress, prices are API inputs",
     "services/training-session/source_dataset_authority.py": "reads storage refs of run records, not run files",
     "services/source_ingestion/controller_worker.py": "status string 'normalized', not a path",
     "services/source_ingestion/finmind_broker_backfill.py": "documents where rows are written; reads none",
@@ -362,7 +373,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", required=True)
     ap.add_argument("--today", required=True)
-    ap.add_argument("--dataset", default=DATASET, help="tw_price_daily (default) or one of the 13 keyed datasets")
+    ap.add_argument("--dataset", default=DATASET, help="tw_price_daily (default) or a declared keyed dataset")
     ap.add_argument("--backfill-report", help="report JSON written by backfill_daily_bars.py --apply (tw_price_daily)")
     ap.add_argument("--reader-evidence", help='JSON {"trading_days": n, "mismatches": 0}')
     ap.add_argument("--pinned-dates", help="JSON list of dates pinned by gate proofs / paper evidence")
