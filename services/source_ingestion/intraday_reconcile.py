@@ -425,35 +425,88 @@ def _trading_status_is_not_traded(sources: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
-def _body_has_not_traded_status(
-    body: Mapping[str, Any],
+def _effective_trading_status_is_not_traded(
+    body: Mapping[str, Any] | None,
     norm: Mapping[str, Any] | None,
-    meta: Mapping[str, Any],
+    meta: Mapping[str, Any] | None,
     target_bare: str,
     target_day: str,
+    *,
+    explicit_day_from_body: bool | None = None,
+    explicit_day_from_norm: bool | None = None,
 ) -> bool:
-    """True when ``body`` or a compatible envelope source marks the row ``not_traded``."""
-    if body.get("trading_status") == "not_traded":
-        return True
+    """Unified ``trading_status == 'not_traded'`` check across compatible ``(norm, body, meta)`` sources.
+
+    Matches ``daily_bars_completion.effective_metadata`` + ``DailyBarsStore.extract_rows``
+    precedence: ``normalized_row`` overrides ``body``, which overrides outer ``metadata``.
+    Incompatible foreign-symbol or other-day sources are excluded so they cannot suppress
+    a valid same-stock/same-day row.
+    """
+    body_map = body if isinstance(body, Mapping) else None
+    norm_map = norm if isinstance(norm, Mapping) else None
+    meta_map = meta if isinstance(meta, Mapping) else None
+    if explicit_day_from_body is None:
+        explicit_day_from_body = (
+            body_map is not None
+            and meta_map is not None
+            and _body_supplies_explicit_trade_day(
+                body_map, norm_map, meta_map, target_bare=target_bare or None
+            ) == target_day
+        )
+    if explicit_day_from_norm is None:
+        explicit_day_from_norm = (
+            body_map is not None
+            and meta_map is not None
+            and _norm_supplies_explicit_trade_day(
+                body_map, norm_map, meta_map, target_bare=target_bare or None
+            ) == target_day
+        )
+
     sources: list[Mapping[str, Any]] = []
-    if norm is not None and norm is not body and (not target_bare or not _mapping_for_other_symbol(norm, target_bare)):
+    if norm_map is not None and (not target_bare or not _mapping_for_other_symbol(norm_map, target_bare)):
+        norm_event_overridden = (
+            explicit_day_from_body
+            or (
+                meta_map is not None
+                and _mapping_has_same_explicit_day(meta_map, target_day)
+                and not _norm_has_standalone_event_day(norm_map)
+            )
+        )
         norm_day_ok = (
-            not _mapping_has_other_explicit_day(norm, target_day)
-            if _body_supplies_explicit_trade_day(body, norm, meta, target_bare=target_bare or None) == target_day
-            else not _mapping_for_other_day(norm, target_day)
+            not _mapping_has_other_explicit_day(norm_map, target_day)
+            if norm_event_overridden
+            else not _mapping_for_other_day(norm_map, target_day)
         )
         if norm_day_ok:
-            sources.append(norm)
-    sources.append(body)
-    if meta is not body and (not target_bare or not _mapping_for_other_symbol(meta, target_bare)):
-        meta_only_sym = (_first_valid_symbol((body,)) is None) and (norm is None or _first_valid_symbol((norm,)) is None)
+            sources.append(norm_map)
+
+    if body_map and body_map is not norm_map and (not target_bare or not _mapping_for_other_symbol(body_map, target_bare)):
+        body_day_ok = (
+            not _mapping_has_other_explicit_day(body_map, target_day)
+            if explicit_day_from_norm
+            else not _mapping_for_other_day(body_map, target_day)
+        )
+        if body_day_ok:
+            sources.append(body_map)
+
+    if (
+        meta_map
+        and meta_map is not body_map
+        and meta_map is not norm_map
+        and (not target_bare or not _mapping_for_other_symbol(meta_map, target_bare))
+    ):
+        meta_only_sym = (
+            (body_map is None or _first_valid_symbol((body_map,)) is None)
+            and (norm_map is None or _first_valid_symbol((norm_map,)) is None)
+        )
         meta_day_ok = (
-            not _mapping_has_other_explicit_day(meta, target_day)
-            if meta_only_sym
-            else not _mapping_for_other_day(meta, target_day)
+            not _mapping_has_other_explicit_day(meta_map, target_day)
+            if (meta_only_sym or explicit_day_from_norm)
+            else not _mapping_for_other_day(meta_map, target_day)
         )
         if meta_day_ok:
-            sources.append(meta)
+            sources.append(meta_map)
+
     return _trading_status_is_not_traded(sources)
 
 
@@ -461,6 +514,8 @@ def _formal_daily_bars_ohlcv_with_sources(
     row: Mapping[str, Any],
     body: Mapping[str, Any] | None,
     meta: Mapping[str, Any] | None,
+    *,
+    check_status: bool = True,
 ) -> tuple[list[Decimal], tuple[tuple[Decimal, ...], ...], bool, bool] | None:
     """Return ``([open, high, low, close, volume], alt_vals, body_used, meta_used)`` for a priced ``DailyBarsStore`` row."""
     tagged: list[tuple[str, Mapping[str, Any]]] = [("row", row)]
@@ -468,7 +523,7 @@ def _formal_daily_bars_ohlcv_with_sources(
         tagged.append(("body", body))
     if meta is not None and meta is not row and meta is not body:
         tagged.append(("meta", meta))
-    if _trading_status_is_not_traded([src for _, src in tagged]):
+    if check_status and _trading_status_is_not_traded([src for _, src in tagged]):
         return None
     body_used = False
     meta_used = False
@@ -519,6 +574,7 @@ def _formal_daily_bars_ohlcv_with_sources(
 
 
 _EXPLICIT_DATE_KEYS = ("trade_date", "as_of_date", "date", "session_date")
+_EXPLICIT_FORMAL_DATE_KEYS = ("trade_date", "as_of_date", "date")
 
 
 def _mapping_explicit_day(mapping: Mapping[str, Any]) -> tuple[bool, str | None]:
@@ -603,6 +659,52 @@ def _body_supplies_explicit_trade_day(
         if not norm_has_sym and _mapping_for_other_symbol(meta, bare):
             return None
     return body_day
+
+
+def _norm_supplies_explicit_trade_day(
+    body: Mapping[str, Any],
+    norm: Mapping[str, Any] | None,
+    meta: Mapping[str, Any],
+    *,
+    target_bare: str | None = None,
+    require_symbol_compat: bool = True,
+) -> str | None:
+    """Return ``norm``'s explicit formal trade date when a dateless ``body`` composes with it."""
+    if norm is None or not body or body is norm:
+        return None
+    body_has_explicit_date, _ = _mapping_explicit_day(body)
+    if body_has_explicit_date:
+        return None
+    norm_day: str | None = None
+    for key in _EXPLICIT_FORMAL_DATE_KEYS:
+        val = norm.get(key)
+        if val in (None, ""):
+            continue
+        norm_day = validate_trade_date(val)
+        break
+    if (
+        norm_day is None
+        or _resolve_formal_daily_bars_day((norm,)) != norm_day
+        or _mapping_for_other_day(norm, norm_day)
+    ):
+        return None
+    if _mapping_has_other_explicit_day(meta, norm_day):
+        return None
+    if require_symbol_compat:
+        bare = target_bare
+        if bare is None:
+            sym = _first_valid_symbol((norm,)) or _first_valid_symbol((body,)) or _first_valid_symbol((meta,))
+            if sym is None:
+                return None
+            bare = _bare(sym)
+        if _mapping_for_other_symbol(body, bare):
+            return None
+        norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, bare)
+        if norm_has_sym and not norm_all_ok and not norm_conflict:
+            return None
+        if not norm_has_sym and _first_valid_symbol((body,)) is None and _mapping_for_other_symbol(meta, bare):
+            return None
+    return norm_day
 
 
 def _resolve_envelope_day_for_line(
@@ -976,6 +1078,7 @@ def _resolve_envelope_formal_identity(
 ) -> _FormalRunFileRow | None:
     """Resolve complete formal ``DailyBarsStore`` identity from the envelope ``(normalized_row, meta)``."""
     formal_row: Mapping[str, Any] = norm if norm is not None else meta
+    body_day: str | None = None
     if norm is not None:
         norm_sym = _first_valid_symbol((norm,))
         if norm_sym is not None:
@@ -1040,14 +1143,29 @@ def _resolve_envelope_formal_identity(
         meta_contributed_symbol = False
         meta_day_compatible = True
 
+    used_norm_day = _norm_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) == env_day
+    if _effective_trading_status_is_not_traded(
+        body,
+        norm,
+        meta,
+        formal_bare,
+        env_day,
+        explicit_day_from_body=(body_day == env_day),
+        explicit_day_from_norm=used_norm_day,
+    ):
+        return None
     meta_for_ohlcv = meta if (norm is not None and meta_symbol_compatible and meta_day_compatible) else None
     body_eligible = (
         (body is not formal_row)
         and (not _mapping_for_other_symbol(body, formal_bare))
-        and (not _mapping_for_other_day(body, env_day))
+        and (
+            not _mapping_has_other_explicit_day(body, env_day)
+            if used_norm_day
+            else not _mapping_for_other_day(body, env_day)
+        )
     )
     body_for_ohlcv = body if body_eligible else None
-    ohlcv_res = _formal_daily_bars_ohlcv_with_sources(formal_row, body_for_ohlcv, meta_for_ohlcv)
+    ohlcv_res = _formal_daily_bars_ohlcv_with_sources(formal_row, body_for_ohlcv, meta_for_ohlcv, check_status=False)
     if ohlcv_res is None:
         return None
     env_vals, env_alt_vals, body_used, meta_used = ohlcv_res
@@ -1128,12 +1246,14 @@ def _resolve_meta_formal_identity(
         and _body_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) != meta_day
     ):
         return None
+    if _effective_trading_status_is_not_traded(body, norm, meta, formal_bare, meta_day):
+        return None
     body_for_ohlcv = (
         body
         if (body is not meta and body is not norm and _mapping_matches_target(body, formal_bare, meta_day))
         else None
     )
-    ohlcv_res = _formal_daily_bars_ohlcv_with_sources(meta, body_for_ohlcv, None)
+    ohlcv_res = _formal_daily_bars_ohlcv_with_sources(meta, body_for_ohlcv, None, check_status=False)
     if ohlcv_res is None:
         return None
     meta_vals, meta_alt_vals, body_used, _ = ohlcv_res
@@ -1214,7 +1334,14 @@ def _resolve_merged_formal_identity(
         env_day = meta_day
         meta_contributed_day = True
 
-    if _mapping_for_other_day(body, env_day):
+    used_norm_day = (
+        _norm_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) == env_day
+    )
+    if (
+        _mapping_has_other_explicit_day(body, env_day)
+        if used_norm_day
+        else _mapping_for_other_day(body, env_day)
+    ):
         return None
     if norm is not None and (
         _mapping_has_other_explicit_day(norm, env_day)
@@ -1238,8 +1365,18 @@ def _resolve_merged_formal_identity(
     if meta_contributed_symbol and not meta_day_compatible:
         return None
 
+    if _effective_trading_status_is_not_traded(
+        body,
+        norm,
+        meta,
+        formal_bare,
+        env_day,
+        explicit_day_from_body=used_body_day,
+        explicit_day_from_norm=used_norm_day,
+    ):
+        return None
     meta_for_ohlcv = meta if (meta_symbol_compatible and meta_day_compatible) else None
-    ohlcv_res = _formal_daily_bars_ohlcv_with_sources(merged, body, meta_for_ohlcv)
+    ohlcv_res = _formal_daily_bars_ohlcv_with_sources(merged, body, meta_for_ohlcv, check_status=False)
     if ohlcv_res is None:
         return None
     env_vals, env_alt_vals, _, meta_used = ohlcv_res
@@ -1283,10 +1420,21 @@ def _resolve_merged_formal_identity(
     claims: set[str] = set()
     meta_contributed_market = False
     if not symbol_conflict:
+        norm_claims = (
+            _mapping_market_claims(norm, formal_bare)
+            if (norm is not None and (not norm_has_sym or norm_all_ok))
+            else ()
+        )
+        claims.update(norm_claims)
+        merged_claims = _mapping_market_claims(merged, formal_bare)
         if not body_has_sym or body_all_ok:
-            claims.update(_mapping_market_claims(body, formal_bare))
-        if norm is not None and (not norm_has_sym or norm_all_ok):
-            claims.update(_mapping_market_claims(norm, formal_bare))
+            body_claims = _mapping_market_claims(body, formal_bare)
+            if used_norm_day and _mapping_for_other_day(body, env_day):
+                if norm_claims or merged_claims:
+                    claims.update(body_claims)
+                    claims.update(merged_claims)
+            else:
+                claims.update(body_claims)
         if meta_symbol_compatible and meta_day_compatible and (not meta_has_sym or meta_all_ok):
             meta_claims = _mapping_market_claims(meta, formal_bare)
             if meta_claims:
@@ -1351,24 +1499,38 @@ def _resolve_same_day_formal_row_details_state(
     formal_bare = _bare(formal.symbol)
     body_other_sym = (body is not norm) and _mapping_for_other_symbol(body, formal_bare)
     id_conflict = formal.symbol_conflict or body_other_sym
+    used_norm_day = _norm_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) == day
+    body_target_ok = (
+        (body is not norm)
+        and (not _mapping_for_other_symbol(body, formal_bare))
+        and (
+            not _mapping_has_other_explicit_day(body, day)
+            if used_norm_day
+            else not _mapping_for_other_day(body, day)
+        )
+    )
     claims_set = set(formal.market_claims)
-    if (not id_conflict) and (body is not norm) and _mapping_matches_target(body, formal_bare, day):
-        claims_set.update(_mapping_market_claims(body, formal_bare, include_symbol=True))
+    if (not id_conflict) and body_target_ok:
+        body_claims = _mapping_market_claims(body, formal_bare, include_symbol=True)
+        if used_norm_day and _mapping_for_other_day(body, day):
+            if claims_set:
+                claims_set.update(body_claims)
+        else:
+            claims_set.update(body_claims)
     claims = tuple(sorted(claims_set))
 
     avail_raws: list[Any] = []
     if formal.from_merged_body:
         if norm is not None and _has_present_value(norm.get("available_time")):
             avail_raws.append(norm.get("available_time"))
-        if (body is not norm) and _has_present_value(body.get("available_time")):
-            if _mapping_matches_target(body, formal_bare, day) or formal.body_contributed_ohlcv:
-                avail_raws.append(body.get("available_time"))
+        if body_target_ok and _has_present_value(body.get("available_time")):
+            avail_raws.append(body.get("available_time"))
     else:
         formal_row: Mapping[str, Any] = norm if norm is not None else meta
         if _has_present_value(formal_row.get("available_time")):
             avail_raws.append(formal_row.get("available_time"))
         if (body is not norm) and _has_present_value(body.get("available_time")):
-            if _mapping_matches_target(body, formal_bare, day) or formal.body_contributed_ohlcv:
+            if body_target_ok or formal.body_contributed_ohlcv:
                 avail_raws.append(body.get("available_time"))
     if (norm is not None or formal.from_merged_body) and _has_present_value(meta.get("available_time")):
         meta_same_target = not _mapping_for_other_symbol(meta, formal_bare)
@@ -1555,10 +1717,19 @@ def _skipped_identity(rec: Any, body: Any = None) -> tuple[str, str] | None:
 
 
 def _jsonl_lines(path: Path) -> Iterable[tuple[int, str]]:
-    """Stream lines, excluding the newline from the provenance hash."""
-    with path.open(encoding="utf-8") as handle:
+    """Stream lines from ``.jsonl`` or ``.jsonl.gz``, excluding the newline from the provenance hash."""
+    opener = gzip.open(path, "rt", encoding="utf-8") if path.suffix == ".gz" else path.open(encoding="utf-8")
+    with opener as handle:
         for number, line in enumerate(handle, 1):
             yield number, line.removesuffix("\n")
+
+
+def _run_file_paths(base: Path) -> list[Path]:
+    """Discover official run files in both supported partition formats (``.jsonl`` and ``.jsonl.gz``)."""
+    return sorted(
+        p for p in base.rglob("*.jsonl*")
+        if p.is_file() and (p.name.endswith(".jsonl") or p.name.endswith(".jsonl.gz"))
+    )
 
 
 @dataclass(frozen=True)
@@ -1758,7 +1929,7 @@ def _read_daily_bars_range(
 
 
 class OfficialDaily:
-    """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl)."""
+    """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl / jsonl.gz)."""
 
     def __init__(self, rows: Iterable[OfficialRow], dates_present: Iterable[str],
                  components: Iterable[VolumeComponent] = ()) -> None:
@@ -1954,7 +2125,7 @@ class OfficialDaily:
                         body_formal is not None
                         and body_formal.day == formal_day
                         and _bare(body_formal.symbol) == _bare(formal_sym)
-                        and not _body_has_not_traded_status(
+                        and not _effective_trading_status_is_not_traded(
                             formal_body, norm_map, meta_map, _bare(body_formal.symbol), body_formal.day
                         )
                     ):
@@ -1976,7 +2147,7 @@ class OfficialDaily:
                     and bf.day == formal_day
                     and _bare(bf.symbol) == _bare(formal_sym)
                     and bf.symbol_conflict
-                    and not _body_has_not_traded_status(
+                    and not _effective_trading_status_is_not_traded(
                         formal_body, norm_map, meta_map, _bare(bf.symbol), bf.day
                     )
                 ):
@@ -2123,7 +2294,7 @@ class OfficialDaily:
                             skip_canon_bare=skip_bare,
                         )
 
-        for path in sorted(p for p in base.rglob("*.jsonl") if p.is_file()):
+        for path in _run_file_paths(base):
             for number, line in _jsonl_lines(path):
                 if not line.strip():
                     continue
@@ -2187,12 +2358,19 @@ class OfficialDaily:
                         if (provisional or not formal_body or formal_body is norm)
                         else _resolve_body_formal_identity(formal_body)
                     )
-                    if body_formal is not None and _body_has_not_traded_status(
+                    if body_formal is not None and _effective_trading_status_is_not_traded(
                         formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day
                     ):
                         body_formal = None
                     meta_formal = None if provisional else _resolve_meta_formal_identity(formal_body, norm, meta)
                     merged_formal = None if provisional else _resolve_merged_formal_identity(formal_body, norm, meta)
+                    composed_formal = merged_formal or env_formal
+                    if (
+                        body_formal is not None
+                        and composed_formal is not None
+                        and _norm_supplies_explicit_trade_day(formal_body, norm, meta) == composed_formal.day
+                    ):
+                        body_formal = None
                     if env_formal is None and body_formal is None and meta_formal is None and merged_formal is None:
                         skip(fallback_cause, _skipped_identity(rec, body))
                         continue
@@ -2222,7 +2400,7 @@ class OfficialDaily:
                     if (formal_body and formal_body is not norm)
                     else None
                 )
-                if body_formal is not None and _body_has_not_traded_status(
+                if body_formal is not None and _effective_trading_status_is_not_traded(
                     formal_body, norm, meta, _bare(body_formal.symbol), body_formal.day
                 ):
                     body_formal = None
@@ -2255,7 +2433,7 @@ class OfficialDaily:
                             raw_sym = meta["symbol"]
                 sym_ok = _valid_symbol_value(raw_sym)
                 sym = str(raw_sym).strip().upper() if sym_ok else ""
-                body_not_traded = _body_has_not_traded_status(
+                body_not_traded = _effective_trading_status_is_not_traded(
                     body, norm, meta, _bare(sym) if sym_ok else "", day
                 )
                 vals = [_dec(body.get(k)) for k in PRICE_FIELDS]
@@ -2564,7 +2742,7 @@ class OfficialDaily:
         out: list[VolumeComponent] = []
         if not base.is_dir():
             return out
-        for path in sorted(p for p in base.rglob("*.jsonl") if p.is_file()):
+        for path in _run_file_paths(base):
             for number, line in _jsonl_lines(path):
                 if not line.strip():
                     continue

@@ -8,6 +8,7 @@ price/volume conflicts, missing/coarse market no-guess behavior, and availabilit
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -10674,3 +10675,581 @@ def test_valid_volume_shares_positive_and_status_precedence_controls(
             iso_st.put_symbol_day("2330", DAY, _bars())
             assert _run(iso_st, iso_off).outcome == "pass"
             assert len(read_reconciled_rows(iso_st, "2330", DAY)) == 271
+
+
+@pytest.mark.parametrize("order", ["twse_first", "tpex_first"])
+@pytest.mark.parametrize("norm_date_key", ["trade_date", "as_of_date", "date"])
+@pytest.mark.parametrize("body_mode", ["json_str", "dict"])
+@pytest.mark.parametrize("body_evt", ["2026-11-11T06:30:00Z", "2026-11-09T17:00:00Z"])
+def test_p1_1_dateless_symbolless_body_with_next_day_event_time_and_explicit_norm_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    norm_date_key: str,
+    body_mode: str,
+    body_evt: str,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import effective_metadata
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    line_a = _line(_quote("2330.TWSE", market="TW"))
+    b = _quote("2330.TPEX", market="TW")
+    b.pop("symbol")
+    b.pop("date")
+    b["event_time"] = body_evt
+    line_b = _line(
+        json.dumps(b) if body_mode == "json_str" else b,
+        normalized_row={"symbol": "2330.TPEX", norm_date_key: DAY},
+    )
+    lines = [line_a, line_b] if order == "twse_first" else [line_b, line_a]
+
+    # 1. effective_metadata -> DailyBarsStore.write_records -> daily_bars parity.
+    bars_root = tmp_path / "bars"
+    dbs = DailyBarsStore(bars_root)
+    recs = [
+        SimpleNamespace(source_id=f"s-{i}", metadata=effective_metadata(json.loads(ln)))
+        for i, ln in enumerate(lines)
+    ]
+    w_res = dbs.write_records(recs, ingest_run_id="run")
+    assert w_res["rejected"] == {}
+    assert w_res["rows"] == 2
+    db_off = OfficialDaily.from_snapshot(bars_root, reader="daily_bars", session_date=DAY, symbols=["2330"])
+    db_st = _store(tmp_path / "db_st")
+    db_st.put_symbol_day("2330", DAY, _bars())
+    db_res = _run(db_st, db_off)
+    assert db_res.outcome == "official_row_conflict"
+    assert db_res.reason == "conflicting_official_markets"
+    assert db_res.official["markets"] == ["TPEX", "TWSE"]
+    assert read_reconciled_rows(db_st, "2330", DAY) == []
+
+    # 2. run_files across report (zero missing_required_field), full/scoped, initial, readmit, and reruns.
+    _assert_conflict_all_paths(
+        tmp_path / "rf",
+        monkeypatch,
+        lines,
+        expected_reason="conflicting_official_markets",
+        expected_markets=["TPEX", "TWSE"],
+        clean_line=line_a,
+    )
+    if order == "twse_first" and norm_date_key == "trade_date" and body_mode == "json_str":
+        rep_min = tmp_path / "rep_min"
+        _store(rep_min).put_symbol_day("2330", DAY, _bars())
+        rf_root = _write_run_files(tmp_path / "rf_chk", lines)
+        rep = report.build_report(rep_min, rf_root, None, 10, ["2330"])
+        assert rep["official_read_diagnostics"]["lines"]["official_rows"] == 2
+        assert rep["official_read_diagnostics"]["lines"]["missing_required_field"] == 0
+
+
+def test_p1_1_dateless_body_event_time_norm_variants_pending_and_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import effective_metadata
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    line_a = _line(_quote("2330.TWSE", market="TW"))
+    t_0900 = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+    t_1000 = datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc)
+    t_1200 = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+
+    # 1. symbol_canonical, outer-meta symbol, and coarse body symbol="2330.TW" + next-day event_time.
+    b_nosym = _quote("2330.TPEX", market="TW")
+    b_nosym.pop("symbol")
+    b_nosym.pop("date")
+    b_nosym["event_time"] = "2026-11-11T06:30:00Z"
+    b_coarse = _quote("2330.TW", market="TW")
+    b_coarse.pop("date")
+    b_coarse["event_time"] = "2026-11-11T06:30:00Z"
+    variants = [
+        ("norm_canon", _line(json.dumps(b_nosym), normalized_row={"symbol_canonical": "2330.TPEX", "trade_date": DAY})),
+        ("outer_meta_sym", _line(json.dumps(b_nosym), symbol="2330.TPEX", normalized_row={"trade_date": DAY})),
+        ("coarse_body_sym", _line(json.dumps(b_coarse), normalized_row={"symbol": "2330.TPEX", "trade_date": DAY})),
+    ]
+    for v_tag, v_line in variants:
+        for ord_tag, pair in (("a_first", [line_a, v_line]), ("b_first", [v_line, line_a])):
+            bars_root = tmp_path / f"vbars_{v_tag}_{ord_tag}"
+            DailyBarsStore(bars_root).write_records(
+                [SimpleNamespace(source_id=f"s-{i}", metadata=effective_metadata(json.loads(ln))) for i, ln in enumerate(pair)],
+                ingest_run_id="run",
+            )
+            db_off = OfficialDaily.from_snapshot(bars_root, reader="daily_bars", session_date=DAY, symbols=["2330"])
+            db_st = _store(tmp_path / f"vdst_{v_tag}_{ord_tag}")
+            db_st.put_symbol_day("2330", DAY, _bars())
+            assert _run(db_st, db_off).outcome == "official_row_conflict"
+            _assert_conflict_all_paths(
+                tmp_path / f"vrf_{v_tag}_{ord_tag}",
+                monkeypatch,
+                pair,
+                expected_reason="conflicting_official_markets",
+                expected_markets=["TPEX", "TWSE"],
+                clean_line=line_a,
+            )
+
+    # 2. Future 2099 / late 11:00Z 2330.TW alias holds pending_official and invalidates prior pass/readmitted.
+    clean_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "clean", [line_a]), reader="run_files")
+    for p_tag, avail_ts in (("fut_2099", "2099-11-10T06:30:00Z"), ("late_1100", f"{DAY}T11:00:00Z")):
+        b_p = _quote("2330.TW", market="TW")
+        b_p.pop("symbol")
+        b_p.pop("date")
+        b_p["event_time"] = "2026-11-11T06:30:00Z"
+        b_p["available_time"] = avail_ts
+        p_line = _line(json.dumps(b_p), normalized_row={"symbol": "2330.TW", "trade_date": DAY})
+        p_lines = [line_a, p_line]
+
+        p_bars = tmp_path / f"pb_{p_tag}"
+        DailyBarsStore(p_bars).write_records(
+            [SimpleNamespace(source_id=f"ps-{i}", metadata=effective_metadata(json.loads(ln))) for i, ln in enumerate(p_lines)],
+            ingest_run_id="run",
+        )
+        p_db = OfficialDaily.from_snapshot(p_bars, reader="daily_bars", session_date=DAY, symbols=["2330"])
+        p_db_st = _store(tmp_path / f"pdb_{p_tag}")
+        p_db_st.put_symbol_day("2330", DAY, _bars())
+        p_db_res = reconcile_symbol_day(p_db_st, p_db, "2330", DAY, CFG, clock=lambda: t_0900)
+        assert p_db_res.outcome == "pending_official" and p_db_res.official_available_at == avail_ts
+        assert read_reconciled_rows(p_db_st, "2330", DAY) == []
+
+        monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+        p_rf = _write_run_files(tmp_path / f"prf_{p_tag}", p_lines)
+        rep_min = tmp_path / f"prep_{p_tag}"
+        _store(rep_min).put_symbol_day("2330", DAY, _bars())
+        rep = report.build_report(rep_min, p_rf, None, 10, ["2330"])
+        assert rep["summary"]["outcome_counts"] == ({"pending_official": 1} if p_tag == "fut_2099" else {"pass": 1})
+
+        p_off = OfficialDaily.from_snapshot(p_rf, reader="run_files", session_date=DAY, symbols=["2330"])
+        st = _store(tmp_path / f"pst_{p_tag}")
+        st.put_symbol_day("2330", DAY, _bars())
+        assert reconcile_symbol_day(st, p_off, "2330", DAY, CFG, clock=lambda: t_0900).outcome == "pending_official"
+        assert read_reconciled_rows(st, "2330", DAY) == []
+
+        pass_st = _store(tmp_path / f"ppass_{p_tag}")
+        pass_st.put_symbol_day("2330", DAY, _bars())
+        assert reconcile_symbol_day(pass_st, clean_off, "2330", DAY, CFG, clock=lambda: t_0900).outcome == "pass"
+        rerun = reconcile_symbol_day(pass_st, p_off, "2330", DAY, CFG, clock=lambda: t_1000)
+        assert rerun.outcome == "pending_official" and rerun.unchanged is False
+        assert read_reconciled_rows(pass_st, "2330", DAY) == []
+
+        rp_st = _store(tmp_path / f"prp_{p_tag}")
+        rp_st.put_symbol_day("2330", DAY, _bars(close=120.0))
+        assert _run(rp_st, clean_off).outcome == "fail"
+        assert readmit_after_refetch(
+            rp_st, clean_off, "2330", DAY, fresh_bars, CFG, clock=lambda: t_1000 - timedelta(minutes=15)
+        ).outcome == "pass"
+        rp_rerun = reconcile_symbol_day(rp_st, p_off, "2330", DAY, CFG, clock=lambda: t_1000)
+        assert rp_rerun.outcome == "pending_official" and rp_rerun.unchanged is False
+        assert read_reconciled_rows(rp_st, "2330", DAY) == []
+
+        if p_tag == "late_1100":
+            assert reconcile_symbol_day(st, p_off, "2330", DAY, CFG, clock=lambda: t_1200).outcome == "pass"
+            assert len(read_reconciled_rows(st, "2330", DAY)) == 271
+
+    # 3. Price/volume conflicts reject conflicting_official_rows; legal TWSE passes with components.
+    for o_tag, ov in (("close_105", {"close": 105}), ("vol_26m", {"volume": 26_000_000})):
+        b_o = _quote("2330.TW", market="TW", **ov)
+        b_o.pop("symbol")
+        b_o.pop("date")
+        b_o["event_time"] = "2026-11-11T06:30:00Z"
+        o_line = _line(json.dumps(b_o), normalized_row={"symbol": "2330.TWSE", "trade_date": DAY})
+        _assert_conflict_all_paths(
+            tmp_path / f"ohlcv_{o_tag}",
+            monkeypatch,
+            [line_a, o_line],
+            expected_reason="conflicting_official_rows",
+            clean_line=line_a,
+        )
+
+    vol = REGULAR + sum(CATS.values())
+    b_pos = _quote("2330.TW", market="TW", volume=vol)
+    b_pos.pop("symbol")
+    b_pos.pop("date")
+    b_pos["event_time"] = "2026-11-11T06:30:00Z"
+    pos_line = _line(json.dumps(b_pos), normalized_row={"symbol": "2330.TWSE", "trade_date": DAY})
+    pos_bars = tmp_path / "pos_bars"
+    DailyBarsStore(pos_bars).write_records(
+        [SimpleNamespace(source_id="pos", metadata=effective_metadata(json.loads(pos_line)))],
+        ingest_run_id="run",
+    )
+    (pos_bars / "normalized" / "tw_price_daily_volume_components" / DAY).mkdir(parents=True, exist_ok=True)
+    (pos_bars / "normalized" / "tw_price_daily_volume_components" / DAY / "c.jsonl").write_text(
+        "".join(json.dumps(c) + "\n" for c in _twse_components("2330")), encoding="utf-8"
+    )
+    pos_rf = _write_run_files(tmp_path / "pos_rf", [pos_line], components=_twse_components("2330"))
+    for rdr, rdir in (("daily_bars", pos_bars), ("run_files", pos_rf)):
+        p_off = OfficialDaily.from_snapshot(rdir, reader=rdr, session_date=DAY, symbols=["2330"])
+        p_st = _store(tmp_path / f"pos_st_{rdr}")
+        p_st.put_symbol_day("2330", DAY, _bars())
+        p_res = _run(p_st, p_off)
+        assert p_res.outcome == "pass"
+        assert p_res.source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+        assert len(read_reconciled_rows(p_st, "2330", DAY)) == 271
+
+    # 4. True cross-day / cross-stock negative guards still refuse to borrow onto 2330 DAY.
+    for g_tag, b_patch, norm_patch in (
+        ("other_day_next", {"date": "2026-11-11"}, {"symbol": "2330.TWSE", "trade_date": DAY}),
+        ("other_day_prev", {"date": "2026-11-09"}, {"symbol": "2330.TWSE", "trade_date": DAY}),
+        ("foreign_body", {"symbol": "6488.TWSE", "event_time": "2026-11-11T06:30:00Z"}, {"symbol": "2330.TWSE", "trade_date": DAY}),
+    ):
+        b_g = _quote("2330.TW", market="TW", volume=vol)
+        b_g.pop("symbol")
+        b_g.pop("date")
+        b_g.update(b_patch)
+        g_line = _line(json.dumps(b_g), normalized_row=norm_patch)
+        g_off = OfficialDaily.from_snapshot(
+            _write_run_files(tmp_path / f"guard_{g_tag}", [g_line], components=_twse_components("2330")),
+            reader="run_files",
+        )
+        g_rows = g_off.rows_for("2330", DAY)
+        assert g_rows == [] or all(r.market is None for r in g_rows)
+
+
+@pytest.mark.parametrize(
+    "plain_sym,gz_sym",
+    [("2330.TWSE", "2330.TPEX"), ("2330.TPEX", "2330.TWSE")],
+)
+def test_p1_2_mixed_jsonl_and_jsonl_gz_partition_conflict_and_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plain_sym: str,
+    gz_sym: str,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import _iter_lines, effective_metadata, partition_files
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    rf_root = tmp_path / "rf"
+    part = rf_root / "normalized" / "tw_price_daily" / f"date={DAY}"
+    part.mkdir(parents=True, exist_ok=True)
+    plain_line = _line(_quote(plain_sym, market="TW"))
+    gz_line = _line(_quote(gz_sym, market="TW"))
+    (part / "a.jsonl").write_text(plain_line + "\n", encoding="utf-8")
+    with gzip.open(part / "b.jsonl.gz", "wt", encoding="utf-8") as handle:
+        handle.write(gz_line + "\n")
+
+    # 1. Parity with daily_bars_completion.partition_files / _iter_lines -> DailyBarsStore.
+    pfiles = partition_files(part)
+    assert [p.name for p in pfiles] == ["a.jsonl", "b.jsonl.gz"]
+    raw_recs = [row for p in pfiles for row in _iter_lines(p)]
+    assert len(raw_recs) == 2
+    bars_root = tmp_path / "bars"
+    w_res = DailyBarsStore(bars_root).write_records(
+        [SimpleNamespace(source_id=r.get("source_id", "s"), metadata=effective_metadata(r)) for r in raw_recs],
+        ingest_run_id="run",
+    )
+    assert w_res["rejected"] == {}
+    assert w_res["rows"] == 2
+    db_off = OfficialDaily.from_snapshot(bars_root, reader="daily_bars", session_date=DAY, symbols=["2330"])
+    db_st = _store(tmp_path / "db_st")
+    db_st.put_symbol_day("2330", DAY, _bars())
+    db_res = _run(db_st, db_off)
+    assert db_res.outcome == "official_row_conflict"
+    assert db_res.official["markets"] == ["TPEX", "TWSE"]
+    assert read_reconciled_rows(db_st, "2330", DAY) == []
+
+    # 2. Exact provenance across build_report, full/scoped run_files, initial, readmit, and reruns.
+    expected_refs = {
+        (f"date={DAY}/a.jsonl", 1, hashlib.sha256(plain_line.encode("utf-8")).hexdigest(), "s"),
+        (f"date={DAY}/b.jsonl.gz", 1, hashlib.sha256(gz_line.encode("utf-8")).hexdigest(), "s"),
+    }
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    rep_min = tmp_path / "rep_min"
+    _store(rep_min).put_symbol_day("2330", DAY, _bars())
+    before = _snapshot(tmp_path)
+    rep = report.build_report(rep_min, rf_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    assert rep["summary"]["outcome_counts"] == {"official_row_conflict": 1}
+    rep_np = rep["non_pass"][0]
+    assert rep_np["reason"] == "conflicting_official_markets"
+    assert rep_np["official"]["markets"] == ["TPEX", "TWSE"]
+    assert {(r["path"], r["line"], r["line_sha256"], r["source_id"]) for r in rep_np["source_refs"]["official"]} == expected_refs
+
+    clean_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "clean", [_line(_quote("2330.TWSE"))]), reader="run_files")
+    t_0900 = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+    t_1000 = datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+
+    for lbl, off_view in (
+        ("full", OfficialDaily.from_snapshot(rf_root, reader="run_files")),
+        ("scoped", OfficialDaily.from_snapshot(rf_root, reader="run_files", session_date=DAY, symbols=["2330"])),
+    ):
+        st = _store(tmp_path / f"st_{lbl}")
+        st.put_symbol_day("2330", DAY, _bars())
+        res = reconcile_symbol_day(st, off_view, "2330", DAY, CFG, clock=lambda: t_0900)
+        assert res.outcome == "official_row_conflict" and res.reason == "conflicting_official_markets"
+        assert {(r["path"], r["line"], r["line_sha256"], r["source_id"]) for r in res.source_refs["official"]} == expected_refs
+        assert read_reconciled_rows(st, "2330", DAY) == []
+
+        rm = readmit_after_refetch(st, off_view, "2330", DAY, fresh_bars, CFG, clock=lambda: t_1000)
+        assert rm.outcome == "official_row_conflict" and rm.reason == "conflicting_official_markets"
+        assert {(r["path"], r["line"], r["line_sha256"], r["source_id"]) for r in rm.source_refs["official"]} == expected_refs
+        assert read_reconciled_rows(st, "2330", DAY) == []
+
+        pass_st = _store(tmp_path / f"pass_{lbl}")
+        pass_st.put_symbol_day("2330", DAY, _bars())
+        assert reconcile_symbol_day(pass_st, clean_off, "2330", DAY, CFG, clock=lambda: t_0900).outcome == "pass"
+        pass_rerun = reconcile_symbol_day(pass_st, off_view, "2330", DAY, CFG, clock=lambda: t_1000)
+        assert pass_rerun.outcome == "official_row_conflict" and pass_rerun.unchanged is False
+        assert read_reconciled_rows(pass_st, "2330", DAY) == []
+
+        rp_st = _store(tmp_path / f"rp_{lbl}")
+        rp_st.put_symbol_day("2330", DAY, _bars(close=120.0))
+        assert _run(rp_st, clean_off).outcome == "fail"
+        assert readmit_after_refetch(
+            rp_st, clean_off, "2330", DAY, fresh_bars, CFG, clock=lambda: t_1000 - timedelta(minutes=15)
+        ).outcome == "pass"
+        rp_rerun = reconcile_symbol_day(rp_st, off_view, "2330", DAY, CFG, clock=lambda: t_1000)
+        assert rp_rerun.outcome == "official_row_conflict" and rp_rerun.unchanged is False
+        assert read_reconciled_rows(rp_st, "2330", DAY) == []
+
+
+def test_p1_2_jsonl_gz_pending_alias_same_market_dup_price_conflict_and_components(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    t_0900 = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+    t_1000 = datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+    twse_line = _line(_quote("2330.TWSE", market="TW"))
+    clean_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "clean", [twse_line]), reader="run_files")
+
+    # 1. Appending future 2099 2330.TW alias in b.jsonl.gz holds pending_official and invalidates pass/readmitted.
+    fut_root = tmp_path / "fut_gz"
+    fut_part = fut_root / "normalized" / "tw_price_daily" / f"date={DAY}"
+    fut_part.mkdir(parents=True)
+    (fut_part / "a.jsonl").write_text(twse_line + "\n", encoding="utf-8")
+    with gzip.open(fut_part / "b.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write(_line(_quote("2330.TW", market="TW", available_time="2099-11-10T06:30:00Z")) + "\n")
+    rep_min = tmp_path / "rep_fut"
+    _store(rep_min).put_symbol_day("2330", DAY, _bars())
+    assert report.build_report(rep_min, fut_root, None, 10, ["2330"])["summary"]["outcome_counts"] == {"pending_official": 1}
+
+    fut_off = OfficialDaily.from_snapshot(fut_root, reader="run_files", session_date=DAY, symbols=["2330"])
+    pass_st = _store(tmp_path / "fut_pass")
+    pass_st.put_symbol_day("2330", DAY, _bars())
+    assert reconcile_symbol_day(pass_st, clean_off, "2330", DAY, CFG, clock=lambda: t_0900).outcome == "pass"
+    p_rerun = reconcile_symbol_day(pass_st, fut_off, "2330", DAY, CFG, clock=lambda: t_1000)
+    assert p_rerun.outcome == "pending_official" and p_rerun.unchanged is False
+    assert read_reconciled_rows(pass_st, "2330", DAY) == []
+
+    rp_st = _store(tmp_path / "fut_rp")
+    rp_st.put_symbol_day("2330", DAY, _bars(close=120.0))
+    assert _run(rp_st, clean_off).outcome == "fail"
+    assert readmit_after_refetch(
+        rp_st, clean_off, "2330", DAY, fresh_bars, CFG, clock=lambda: t_1000 - timedelta(minutes=15)
+    ).outcome == "pass"
+    rp_rerun = reconcile_symbol_day(rp_st, fut_off, "2330", DAY, CFG, clock=lambda: t_1000)
+    assert rp_rerun.outcome == "pending_official" and rp_rerun.unchanged is False
+    assert read_reconciled_rows(rp_st, "2330", DAY) == []
+
+    # 2. Legal same-market duplicate across a.jsonl + b.jsonl.gz + gzip components passes (and non-official suffixes ignored).
+    vol = REGULAR + sum(CATS.values())
+    dup_root = tmp_path / "dup_gz"
+    dup_part = dup_root / "normalized" / "tw_price_daily" / f"date={DAY}"
+    dup_part.mkdir(parents=True)
+    dup_l1 = _line(_quote("2330.TWSE", market="TW", volume=vol))
+    dup_l2 = _line(_quote("2330", market="TW", volume=vol))
+    (dup_part / "a.jsonl").write_text(dup_l1 + "\n", encoding="utf-8")
+    with gzip.open(dup_part / "b.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write(dup_l2 + "\n")
+    (dup_part / "b.jsonl.gz.tmp").write_text("not-json\n", encoding="utf-8")
+    with gzip.open(dup_part / "notes.txt.gz", "wt", encoding="utf-8") as fh:
+        fh.write(_line(_quote("2330.TPEX", market="TW", volume=vol)) + "\n")
+    comp_dir = dup_root / "normalized" / "tw_price_daily_volume_components" / f"date={DAY}"
+    comp_dir.mkdir(parents=True)
+    with gzip.open(comp_dir / "c.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write("".join(json.dumps(c) + "\n" for c in _twse_components("2330")))
+
+    dup_off = OfficialDaily.from_snapshot(dup_root, reader="run_files", session_date=DAY, symbols=["2330"])
+    dup_st = _store(tmp_path / "dup_st")
+    dup_st.put_symbol_day("2330", DAY, _bars())
+    dup_res = reconcile_symbol_day(dup_st, dup_off, "2330", DAY, CFG, clock=lambda: t_0900)
+    assert dup_res.outcome == "pass"
+    assert dup_res.source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+    assert {r["path"] for r in dup_res.source_refs["official_rows"]} == {f"date={DAY}/a.jsonl", f"date={DAY}/b.jsonl.gz"}
+    assert len(read_reconciled_rows(dup_st, "2330", DAY)) == 271
+    assert reconcile_symbol_day(dup_st, dup_off, "2330", DAY, CFG, clock=lambda: t_1000).unchanged is True
+
+    # 3. Price/volume conflict across a.jsonl + b.jsonl.gz quarantines conflicting_official_rows.
+    bad_root = tmp_path / "bad_gz"
+    bad_part = bad_root / "normalized" / "tw_price_daily" / f"date={DAY}"
+    bad_part.mkdir(parents=True)
+    (bad_part / "a.jsonl").write_text(twse_line + "\n", encoding="utf-8")
+    with gzip.open(bad_part / "b.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write(_line(_quote("2330.TWSE", market="TW", close=105)) + "\n")
+    bad_off = OfficialDaily.from_snapshot(bad_root, reader="run_files")
+    bad_st = _store(tmp_path / "bad_st")
+    bad_st.put_symbol_day("2330", DAY, _bars())
+    bad_res = reconcile_symbol_day(bad_st, bad_off, "2330", DAY, CFG, clock=lambda: t_0900)
+    assert bad_res.outcome == "official_row_conflict" and bad_res.reason == "conflicting_official_rows"
+    assert read_reconciled_rows(bad_st, "2330", DAY) == []
+
+
+@pytest.mark.parametrize("date_key", ["date", "trade_date", "as_of_date"])
+@pytest.mark.parametrize("vol_key", ["volume", "volume_shares", "volume_lots"])
+@pytest.mark.parametrize("shape", ["norm_with_full_outer", "norm_with_full_outer_traded", "body_plus_norm_full_outer", "partial_norm_full_outer", "body_not_traded_outer_traded"])
+def test_p1_3_not_traded_normalized_row_with_full_outer_meta_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    date_key: str,
+    vol_key: str,
+    shape: str,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import effective_metadata
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    q = _quote("2330.TPEX", market="TW")
+    if vol_key == "volume_shares":
+        q["volume_shares"] = q.pop("volume")
+    elif vol_key == "volume_lots":
+        q["volume"] = None
+        q["volume_lots"] = 27100
+    if date_key != "date":
+        q[date_key] = q.pop("date")
+
+    if shape == "norm_with_full_outer":
+        nt_line = _line(None, normalized_row={**q, "trading_status": "not_traded"}, **q)
+    elif shape == "norm_with_full_outer_traded":
+        nt_line = _line(None, normalized_row={**q, "trading_status": "not_traded"}, **{**q, "trading_status": "traded"})
+    elif shape == "body_plus_norm_full_outer":
+        nt_line = _line(json.dumps(q), normalized_row={**q, "trading_status": "not_traded"}, **q)
+    elif shape == "partial_norm_full_outer":
+        nt_line = _line(None, normalized_row={"trading_status": "not_traded"}, **q)
+    else:
+        nt_line = _line(json.dumps({**q, "trading_status": "not_traded"}), **{**q, "trading_status": "traded"})
+
+    # 1. DailyBarsStore rejects contradictory_status and writes 0 rows.
+    dbs = DailyBarsStore(tmp_path / "dbs")
+    recs = [SimpleNamespace(source_id="s", metadata=effective_metadata(json.loads(nt_line)))]
+    extracted, rejected, _ = dbs.extract_rows(recs, ingest_run_id="run")
+    assert extracted == []
+    assert rejected == {"contradictory_status": 1}
+    assert dbs.write_records(recs, ingest_run_id="run")["rows"] == 0
+
+    # 2. run_files produces 0 rows across report, initial, readmit, and prior pass/readmitted reruns.
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    rf_root = _write_run_files(tmp_path / "rf", [nt_line])
+    rep_min = tmp_path / "rep_min"
+    _store(rep_min).put_symbol_day("2330", DAY, _bars())
+    before = _snapshot(tmp_path)
+    rep = report.build_report(rep_min, rf_root, None, 10, ["2330"])
+    assert _snapshot(tmp_path) == before
+    expected_outcome = "no_official_row" if (date_key == "date" and shape != "partial_norm_full_outer") else "pending_official"
+    assert rep["summary"]["outcome_counts"] == {expected_outcome: 1}
+
+    t_0900 = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+    t_1000 = datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc)
+    fresh_bars = _bars(fetched=f"{DAY}T09:30:00Z")
+    clean_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "clean", [_line(_quote("2330.TWSE"))]), reader="run_files")
+    rf_full = OfficialDaily.from_snapshot(rf_root, reader="run_files")
+    rf_scoped = OfficialDaily.from_snapshot(rf_root, reader="run_files", session_date=DAY, symbols=["2330"])
+    assert rf_full.line_counts is not None and rf_full.line_counts["official_rows"] == 0
+
+    for lbl, off_view in (("full", rf_full), ("scoped", rf_scoped)):
+        assert off_view.rows_for("2330", DAY) == []
+        st = _store(tmp_path / f"st_{lbl}")
+        st.put_symbol_day("2330", DAY, _bars())
+        assert reconcile_symbol_day(st, off_view, "2330", DAY, CFG, clock=lambda: t_0900).outcome == expected_outcome
+        assert read_reconciled_rows(st, "2330", DAY) == []
+
+        q_st = _store(tmp_path / f"q_{lbl}")
+        q_st.put_symbol_day("2330", DAY, _bars(close=120.0))
+        assert reconcile_symbol_day(q_st, clean_off, "2330", DAY, CFG, clock=lambda: t_0900).outcome == "fail"
+        assert readmit_after_refetch(q_st, off_view, "2330", DAY, fresh_bars, CFG, clock=lambda: t_1000).outcome == expected_outcome
+        assert read_reconciled_rows(q_st, "2330", DAY) == []
+
+        pass_st = _store(tmp_path / f"pass_{lbl}")
+        pass_st.put_symbol_day("2330", DAY, _bars())
+        assert reconcile_symbol_day(pass_st, clean_off, "2330", DAY, CFG, clock=lambda: t_0900).outcome == "pass"
+        pass_rerun = reconcile_symbol_day(pass_st, off_view, "2330", DAY, CFG, clock=lambda: t_1000)
+        assert pass_rerun.outcome == expected_outcome and pass_rerun.unchanged is False
+        assert read_reconciled_rows(pass_st, "2330", DAY) == []
+
+        rp_st = _store(tmp_path / f"rp_{lbl}")
+        rp_st.put_symbol_day("2330", DAY, _bars(close=120.0))
+        assert _run(rp_st, clean_off).outcome == "fail"
+        assert readmit_after_refetch(
+            rp_st, clean_off, "2330", DAY, fresh_bars, CFG, clock=lambda: t_1000 - timedelta(minutes=15)
+        ).outcome == "pass"
+        rp_rerun = reconcile_symbol_day(rp_st, off_view, "2330", DAY, CFG, clock=lambda: t_1000)
+        assert rp_rerun.outcome == expected_outcome and rp_rerun.unchanged is False
+        assert read_reconciled_rows(rp_st, "2330", DAY) == []
+
+
+def test_p1_3_traded_status_precedence_and_foreign_other_day_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import effective_metadata
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    q_tpex = _quote("2330.TPEX", market="TW")
+    q_twse = _quote("2330.TWSE", market="TW")
+
+    # 1. traded control: solo passes (271 bars); paired with TWSE quarantines in both orders on both readers.
+    traded_line = _line(None, normalized_row={**q_tpex, "trading_status": "traded"}, **q_tpex)
+    solo_bars = tmp_path / "solo_bars"
+    assert DailyBarsStore(solo_bars).write_records(
+        [SimpleNamespace(source_id="s", metadata=effective_metadata(json.loads(traded_line)))],
+        ingest_run_id="run",
+    )["rows"] == 1
+    solo_rf = _write_run_files(tmp_path / "solo_rf", [traded_line])
+    for rdr, rdir in (("daily_bars", solo_bars), ("run_files", solo_rf)):
+        off = OfficialDaily.from_snapshot(rdir, reader=rdr, session_date=DAY, symbols=["2330"])
+        st = _store(tmp_path / f"solo_st_{rdr}")
+        st.put_symbol_day("2330", DAY, _bars())
+        assert _run(st, off).outcome == "pass"
+        assert len(read_reconciled_rows(st, "2330", DAY)) == 271
+
+    line_twse = _line(q_twse)
+    for ord_tag, pair in (("twse_first", [line_twse, traded_line]), ("tpex_first", [traded_line, line_twse])):
+        c_bars = tmp_path / f"cb_{ord_tag}"
+        DailyBarsStore(c_bars).write_records(
+            [SimpleNamespace(source_id=f"s-{i}", metadata=effective_metadata(json.loads(ln))) for i, ln in enumerate(pair)],
+            ingest_run_id="run",
+        )
+        c_db_off = OfficialDaily.from_snapshot(c_bars, reader="daily_bars", session_date=DAY, symbols=["2330"])
+        c_db_st = _store(tmp_path / f"cdst_{ord_tag}")
+        c_db_st.put_symbol_day("2330", DAY, _bars())
+        assert _run(c_db_st, c_db_off).outcome == "official_row_conflict"
+        _assert_conflict_all_paths(
+            tmp_path / f"crf_{ord_tag}",
+            monkeypatch,
+            pair,
+            expected_reason="conflicting_official_markets",
+            expected_markets=["TPEX", "TWSE"],
+            clean_line=line_twse,
+        )
+
+    # 2. Precedence: norm traded > meta not_traded; body traded > meta not_traded; norm traded > body not_traded.
+    for p_tag, p_line in (
+        ("norm_over_meta", _line(None, normalized_row={**q_twse, "trading_status": "traded"}, **{**q_twse, "trading_status": "not_traded"})),
+        ("body_over_meta", _line(json.dumps({**q_twse, "trading_status": "traded"}), **{**q_twse, "trading_status": "not_traded"})),
+        ("norm_over_body", _line(json.dumps({**q_twse, "trading_status": "not_traded"}), normalized_row={"trading_status": "traded"})),
+    ):
+        pb = tmp_path / f"pb_{p_tag}"
+        assert DailyBarsStore(pb).write_records(
+            [SimpleNamespace(source_id="s", metadata=effective_metadata(json.loads(p_line)))],
+            ingest_run_id="run",
+        )["rows"] == 1
+        prf = _write_run_files(tmp_path / f"prf_{p_tag}", [p_line])
+        for rdr, rdir in (("daily_bars", pb), ("run_files", prf)):
+            off = OfficialDaily.from_snapshot(rdir, reader=rdr, session_date=DAY, symbols=["2330"])
+            st = _store(tmp_path / f"pst_{p_tag}_{rdr}")
+            st.put_symbol_day("2330", DAY, _bars())
+            assert _run(st, off).outcome == "pass"
+            assert len(read_reconciled_rows(st, "2330", DAY)) == 271
+
+    # 3. Foreign / other-day norm not_traded does not suppress valid same-day outer meta or body.
+    for i_tag, iso_line in (
+        ("foreign_norm_nt", _line(None, normalized_row={"symbol": "6488", "trading_status": "not_traded"}, **q_twse)),
+        ("other_day_norm_nt", _line(json.dumps(q_twse), normalized_row={"date": "2026-11-09", "trading_status": "not_traded"})),
+    ):
+        iso_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / f"iso_{i_tag}", [iso_line]), reader="run_files")
+        iso_st = _store(tmp_path / f"iso_st_{i_tag}")
+        iso_st.put_symbol_day("2330", DAY, _bars())
+        assert _run(iso_st, iso_off).outcome == "pass"
+        assert len(read_reconciled_rows(iso_st, "2330", DAY)) == 271
