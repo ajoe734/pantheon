@@ -1,11 +1,11 @@
 {
   "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-5",
   "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
-  "owner": "Antigravity2",
-  "reviewer": "Codex",
+  "owner": "Codex",
+  "reviewer": "Claude",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "base_commit": "e068252129799489dcc575f655af6c38fd89a32d",
-  "tested_source_commit": "e3dcb426f0e5848ad82bee611f12c645edd31e94",
+  "tested_source_commit": "65f66723d314fe38ec176611c7473ed3f79f81f4",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -20,7 +20,7 @@
     ],
     "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev e068252129799489dcc575f655af6c38fd89a32d.",
     "caller_check": "Searched services/, scripts/, and acceptance/ for _extract_run_file_markets, _resolve_official_row, OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
-    "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
+    "handoff": "After Claude reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
   },
   "before_after": {
     "fixture": "Synthetic IntradayStore with 271 bars from test_intraday_reconcile._bars('2330', '2026-11-10') and synthetic run_files official snapshot using _line(_quote(sym)) for identical-OHLCV pairs ['2330.TWSE', '2330.TPEX'] and ['2330.TPEX', '2330.TWSE'].",
@@ -311,6 +311,12 @@
         "reopen_6772005b80": "_resolve_merged_formal_identity:1782-1783, _body_supplies_explicit_trade_day:1014, and _extract_run_file_market_evidence_state:1261-1263 discarded self-sufficient inner body + normalized_row rows when normalized_row omitted symbol/symbol_canonical and outer metadata.symbol named another stock ('6488'): DailyBarsStore wrote 2 rows (0 rejected, conflicting_official_markets / conflicting_official_rows / pending_official, 0 bars), while run_files dropped B/norm overrides and passed build_report, initial reconcile, readmit_after_refetch, and prior-pass/readmitted reruns (271 bars).",
         "candidate_e3dcb426f0": "_resolve_merged_formal_identity retains inner merged rows when body proves the target symbol while gating symbol-less norm_claims on meta_symbol_compatible; _body_supplies_explicit_trade_day and _norm_supplies_explicit_trade_day check {**body, **norm} symbol presence before rejecting on foreign outer metadata.symbol; and _extract_run_file_market_evidence_state preserves normalized_row.available_time when compatible inner body proves the target symbol without widening norm_claims borrowing: both orders and all variants match DailyBarsStore (conflicting_official_markets, conflicting_official_rows, pending_official, or contradictory_status, 0 bars) across full/scoped run_files, zero-write build_report, 09:00Z initial, 09:30Z/10:00Z readmit, and prior-pass/readmitted reruns (unchanged=False), while legal same-market controls pass (271 bars) and all foreign-outer no-borrow, bare-body, missing-field, cleared-norm-symbol, other-day, and provisional guards hold."
       },
+      "stale_outer_day_matching_inner_session": {
+        "scenario": "On 2026-11-10, pair 2330.TWSE with 2330.TPEX in either order. The second quote has its volume in normalized_row alongside the matching symbol and session_date. Outer date, trade_date, as_of_date or session_date is 2026-11-09.",
+        "reopen_fa0a0e6e0a": "Isolated git archives of source_ingestion confirmed both orders returned pass and 271 readable bars on fdbf31585b for the original and split rows. fa0a0e6e0a rejected the original pair but passed the split pair in both orders. All 14 new pair tests failed against fa0a0e6e0a.",
+        "candidate_52fa103ef9": "The matching inner session corroborates a formal trade date. The same rule applies to both date providers and merged formal rows. The original and split pairs now return conflicting_official_markets and zero readable bars in both orders. Outer fallback eligibility remains separate. Dateless partial rows cannot borrow a proven other-day identity.",
+        "verification": "Both daily_bars and full/scoped run_files reject the market conflict and a 2330.TW close=105 override. The read-only report preserves both input trees. At 09:00Z, 10:00Z after a 09:30Z refetch, and on reruns of pass/readmitted records, conflicts preserve both paths, line numbers and SHA-256 hashes. Future availability stays pending, with 271 bars readable at the exact 11:00Z boundary. Four guard tests cover stale outer fields, missing fields, foreign symbols, mismatched and malformed sessions, not_traded and provisional lines."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -362,18 +368,18 @@
   },
   "verification": {
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
-    "focused": {"command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (8 bounded slices via xargs -d '\\n': 100+100+100+100+100+100+100+94, plus targeted -k 'foreign_outer_symbol_inner_merged or test_numeric_foreign_symbol_and_other_date_metadata_never_lend_market or unparseable_outer_date' 27 passed)", "passed": 794, "skipped": 0, "failed": 0, "exit": 0},
+    "focused": {"command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short (all collected node IDs split with split -n r/6 and xargs -P 6, 136+136+135+135+135+135)", "passed": 812, "skipped": 0, "failed": 0, "exit": 0},
     "acceptance_compat": {"command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short", "passed": 348, "skipped": 0, "failed": 0, "exit": 0},
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (794 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 971,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (812 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 989,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
     "ci_guards": {"command": "scripts/ci_test_inventory.py check && scripts/check_test_wall_clock.py check && pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "passed": 44, "exit": 0},
-    "prior_ci_diagnosis": "Prior candidate bc85f02525 (Branch CI Gate 50262355841, Canonical Review Gate 50262355840) and 785f63c0d8 (run 50254875495) passed all Branch CI Gate jobs (including Smoke acceptance and Test sweep shards) and Canonical Review Gate, failing only Pantheon canonical review gate due to review reopen; earlier runs 50228173572 and 50223987282 failed Test sweep (shard 1) on out-of-scope scripts/test_verify_evolution_owner_recount.py (fixed on dev by PR #9055).",
+    "prior_ci_diagnosis": "GitHub check runs on fa0a0e6e0a succeeded, including Smoke acceptance and Service suites. The separate Pantheon canonical review gate reflected the reopen. Prior candidate bc85f02525 (Branch CI Gate 50262355841, Canonical Review Gate 50262355840) and 785f63c0d8 (run 50254875495) passed all Branch CI Gate jobs (including Smoke acceptance and Test sweep shards) and Canonical Review Gate, failing only Pantheon canonical review gate due to review reopen; earlier runs 50228173572 and 50223987282 failed Test sweep (shard 1) on out-of-scope scripts/test_verify_evolution_owner_recount.py (fixed on dev by PR #9055).",
     "diff_check": {"command": "git diff origin/dev...HEAD --check", "exit": 0},
     "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0}
   },
