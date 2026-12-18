@@ -456,7 +456,9 @@ def _formal_event_time_for_day(sources: Sequence[Mapping[str, Any]], target_day:
         val = src.get("event_time")
         if val in (None, ""):
             continue
-        if validate_trade_date(val) == target_day and _parse_aware_event_instant(val) is not None:
+        if _parse_aware_event_instant(val) is None:
+            return None
+        if (saw_formal and formal_day == target_day) or validate_trade_date(val) == target_day:
             return val
         return None
     return None
@@ -784,7 +786,6 @@ def _mapping_for_other_day(
         equivalent_event_time is not None
         and not _mapping_explicit_formal_day(mapping)[0]
         and _mapping_session_date_compatible(mapping, target_day)
-        and validate_trade_date(equivalent_event_time) == target_day
         and _equivalent_event_instant(mapping.get("event_time"), equivalent_event_time)
     ):
         return False
@@ -821,7 +822,6 @@ def _mapping_has_other_parsed_day(
                 return False
             if (
                 equivalent_event_time is not None
-                and validate_trade_date(equivalent_event_time) == target_day
                 and _equivalent_event_instant(raw_evt, equivalent_event_time)
             ):
                 return bad_session
@@ -875,10 +875,11 @@ def _inner_establishes_formal_day(
         and compat_body is not compat_norm
     ):
         merged_inner = {**compat_body, **compat_norm}
-        merged_evt = _formal_event_time_for_day((merged_inner,), target_day)
+        norm_evt = _formal_event_time_for_day((compat_norm,), target_day)
+        body_evt = _formal_event_time_for_day((compat_body,), target_day)
         if (
-            not _mapping_has_other_parsed_day(compat_body, target_day, equivalent_event_time=merged_evt)
-            and not _mapping_has_other_parsed_day(compat_norm, target_day, equivalent_event_time=merged_evt)
+            not _mapping_has_other_parsed_day(compat_body, target_day, equivalent_event_time=norm_evt)
+            and not _mapping_has_other_parsed_day(compat_norm, target_day, equivalent_event_time=body_evt)
             and _resolve_formal_daily_bars_day((merged_inner,)) == target_day
         ):
             return True
@@ -1768,7 +1769,19 @@ def _resolve_merged_formal_identity(
         env_day = meta_day
         meta_contributed_day = True
 
-    winning_evt = _formal_event_time_for_day((meta,) if meta_contributed_day else (merged,), env_day)
+    if meta_contributed_day:
+        winning_evt = _formal_event_time_for_day((meta,), env_day)
+    else:
+        winning_evt = _formal_event_time_for_day((norm,), env_day) if norm is not None else None
+        if winning_evt is None:
+            winning_evt = _formal_event_time_for_day((body,), env_day)
+        if (
+            winning_evt is None
+            and meta_symbol_compatible
+            and not _mapping_has_other_explicit_day(meta, env_day)
+            and _mapping_session_date_compatible(meta, env_day)
+        ):
+            winning_evt = _formal_event_time_for_day((meta,), env_day)
     used_body_day = body_day_cand == env_day
     used_norm_day = (
         _norm_supplies_explicit_trade_day(body, norm, meta, target_bare=formal_bare) == env_day
