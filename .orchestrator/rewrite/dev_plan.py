@@ -436,6 +436,12 @@ def _return_revision(api, task, record, delivered, blocker):
     return edit
 
 
+def _brief_prefix(task):
+    original = task.get("brief", "")
+    _require(isinstance(original, str), "invalid original brief")
+    return original + "\n\n[Dev engineering supplement]\n"
+
+
 def _audited_return_source(api, task, record, delivered, blockers):
     """Recover the exact blocked preimage of one pre-#9057 scope addition."""
     generation = api.task_assignment_generation(task)
@@ -451,13 +457,24 @@ def _audited_return_source(api, task, record, delivered, blockers):
     edit = _return_revision(api, task, record, delivered, blocker)
     diff = edit["changes"]
     _require({"generation", "artifacts", "last_update"} <= diff.keys()
-             <= {"generation", "artifacts", "last_update", "next"},
+             <= {"generation", "artifacts", "last_update", "next", "brief"},
              "expected only a historical scope addition")
     original = dict(task)
     for field, pair in diff.items():
         _require(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
                  and pair[1] == task[field], "invalid historical revision diff")
-        original[field] = pair[0]
+        # The native diff uses task.get(), including for absent legacy keys.
+        if pair[0] is None:
+            original.pop(field, None)
+        else:
+            original[field] = pair[0]
+    if "brief" in diff:
+        prefix = _brief_prefix(original)
+        brief = task["brief"]
+        _require(isinstance(brief, str) and brief.startswith(prefix), "historical brief was rewritten")
+        note = brief[len(prefix):]
+        _require(note and note == note.strip() and len(brief.encode()) <= api.TASK_BRIEF_MAX_BYTES,
+                 "invalid historical brief supplement")
     paths = _strings(original["artifacts"], "original artifacts")
     revised = _strings(task["artifacts"], "revised artifacts")
     _require(type(diff["generation"][1]) is int
@@ -519,9 +536,7 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
         _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
         note = api.validate_task_brief(changes["brief"])
-        original = task.get("brief", "")
-        _require(isinstance(original, str), "invalid original brief")
-        candidate["brief"] = original + "\n\n[Dev engineering supplement]\n" + note
+        candidate["brief"] = _brief_prefix(task) + note
         api.validate_task_brief(candidate["brief"])
         _require(len(candidate["brief"].encode()) <= api.TASK_BRIEF_MAX_BYTES, "brief exceeds budget")
     if "next" in changes:
