@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+from datetime import datetime
+from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
@@ -894,9 +896,8 @@ def test_registered_slash_alias_still_conflicts(sandbox):
 def test_settled_return_same_generation_reopen_mints_one_intent(blocked_return, monkeypatch):
     """Engineering blocker (no blocker_kind/dependency_id) after a materialized return.
 
-    The in-repo transaction (command_reopen -> task_machine reopen) accepts it at
-    the same generation and mints exactly one fresh pending intent; refusal, if
-    any, is outside this repo (check_dev_resume is not present here).
+    The owner command uses a fresh intent at the same generation. The shared
+    board transaction has a separate producer and must be tested independently.
     """
     before = store.load_snapshot(blocked_return)["state"]
     blocker, = before["blockers"]
@@ -917,52 +918,115 @@ def test_settled_return_same_generation_reopen_mints_one_intent(blocked_return, 
     assert saved["blockers"][0]["status"] == "resolved"
 
 
-@pytest.mark.parametrize("include", [None, [MISSING_TEST]])
-def test_external_native_resume_refused_by_historical_intent(sandbox, monkeypatch, tmp_path, include):
-    """Minimal repro of the refusal outside this repo (installed board/plan adapter).
+# The shared supervisor is installed separately. Exercise its real board.commit
+# against this checkout's TaskStore, never the running supervisor or its files.
+RETURNS = [
+    ("DEV-FIX-9A3336D32F423D60", 1, "evt-20261216T225927Z-342ca1cf", "2026-12-18T02:10:04Z"),
+    ("INTRADAY-DAILY-RECONCILE-20261111-DEV-5", 1, "evt-20261217T063433Z-d47941fc", "2026-12-18T02:08:37Z"),
+    ("INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2", 2, "evt-20261216T231639Z-fbc1747d", "2026-12-18T02:08:31Z"),
+]
 
-    Entry: board.commit -> plan.prepare -> check_dev_resume refuses a resume while
-    ``review_requeue_intent`` is non-empty ("retain explicit holds, admission and
-    delivery history"). The refusal precedes validation and writes nothing. The
-    control omits only the historical intent and resumes. This documents the
-    external behavior; nothing here changes the external manager or the source card.
-    """
-    directory = os.getenv("DEV_PLAN_BOARD_DIR")
+
+def incident_task(case):
+    key, generation, event_id, _ = case
+    task = row(key, generation=generation, status="in_progress", owner="Antigravity2",
+               reviewer="Codex", review_notes_zh=["Keep the original review findings"])
+    stamp = datetime.fromisoformat(event_id.split("-")[1])
+    intent = api.new_review_requeue_intent(key, generation, task["owner"], task["reviewer"],
+                                           "Human/Ops", "CI failed", "2026-12-16T22:56:25Z")
+    task["review_requeue_intent"] = dict(
+        intent, status="materialized", queue_event_id=event_id, event_key="prior-" + event_id,
+        materialized_at=stamp.isoformat().replace("+00:00", "Z"),
+    )
+    return task
+
+
+def dispatch_fixture(journal):
+    from test_supervisor import config_fixture, with_healthy_delivery_health
+
+    config = config_fixture(api.STATUS_ROOT)
+    config["agents"]["antigravity2"] = dict(id="antigravity2", display_name="Antigravity2",
+                                           provider="antigravity2", adapter="antigravity")
+    config["providers"]["antigravity2"] = dict(delivery_mode="antigravity", account="test-account")
+    config["task_state_store"] = dict(mode="authoritative", event_log=str(journal))
+    runtime = with_healthy_delivery_health(config, json.loads(api.ORCHESTRATOR_STATE_FILE.read_text()))
+    return config, runtime
+
+
+def assert_stalled(journal, monkeypatch):
+    import supervisor
+
+    config, runtime = dispatch_fixture(journal)
+    task, = supervisor.load_status(config)["tasks"]
+    key = task["id"]
+    assert task["status"] == "in_progress" and "waiting_for" not in task
+    for _ in range(2):
+        assert not supervisor.reconcile_review_requeue_materializations(config, runtime)
+        status = supervisor.load_status(config)
+        trace = supervisor.explain_dispatch_for_task(config, runtime, key, status=status, live_total=0)
+        assert trace["agents"][task["owner"]]["first_blocking_gate"] == "review_requeue_already_materialized"
+        assert not supervisor.build_dispatch_plan(config, runtime, status, [], live_total=0)["events"]
+    with transaction() as (state, events):
+        with pytest.raises(SystemExit, match="exclusive dependency wait"):
+            api.resume_dispatch_dependency(state, key)
+        assert not events
+    monkeypatch.setenv("AI_NAME", task["owner"])
+    with pytest.raises(SystemExit, match="cannot reopen"):
+        api.prepare_external_mutation_preflight("reopen", task, [key, "Retry"])
+
+
+def test_consumed_return_without_resume_evidence_stays_consumed(sandbox, monkeypatch):
+    task = incident_task(RETURNS[0])
+    task["last_update"] = RETURNS[0][-1]
+    assert_stalled(sandbox(task), monkeypatch)
+
+
+def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, legacy=False):
+    variable = "DEV_PLAN_LEGACY_BOARD_DIR" if legacy else "DEV_PLAN_BOARD_DIR"
+    directory = os.getenv(variable)
     if not directory:
-        pytest.skip("set DEV_PLAN_BOARD_DIR to exercise the installed plan adapter")
+        pytest.skip(f"set {variable} to exercise the shared supervisor")
+    # Both versions use unqualified imports. Run the reproducer in its own pytest invocation.
+    if legacy and os.getenv("DEV_PLAN_BOARD_DIR"):
+        pytest.fail("run the legacy adapter separately with DEV_PLAN_BOARD_DIR unset")
+    import supervisor  # Load the Pantheon dispatcher before adding the shared supervisor path.
     monkeypatch.syspath_prepend(directory)
     import board
     from plan import digest, revision
 
-    def blocked(task):
-        journal = sandbox(task)
-        with monkeypatch.context() as owner, transaction() as (state, _):
-            owner.setenv("AI_NAME", "Codex2")
-            api.command_blocker(state, ["returned", "Test missing from scope", "Claude"])
-            api.sync_all(state, refresh_views=False)
-        return journal
+    key = task["id"]
+    journal = sandbox(task, runtime=runtime)
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", task["owner"])
+        owner.setattr(api, "iso_now", lambda: "2026-12-17T08:00:00Z")
+        api.command_blocker(state, [key, "Waiting for the CI repair", task["reviewer"]])
+        api.sync_all(state, refresh_views=False)
+    before = api.load_state()
+    cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+               live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
+               scope="artifacts", work=str(api.STATUS_ROOT))
+    expected = {key: revision(before, key)}
+    proof = {"1-" + digest(before["blockers"][0])[:12]: "CI repair merged and verified"}
+    plan = dict(id=key, next="Verify the original candidate", reason="Resume engineering",
+                resume=True, cleared=proof)
 
-    def commit(journal):
-        cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
-                   live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
-                   scope="artifacts", work=str(api.STATUS_ROOT))
-        state = store.load_snapshot(journal)["state"]
-        proof = "owner added the missing test to the engineering scope"
-        plan = dict(id="returned", next="Resume", reason="engineering resume", resume=True,
-                    cleared={"1-" + digest(state["blockers"][0])[:12]: proof})
-        if include:
-            plan["include"] = include
-        return board.commit(cfg, {"returned": revision(api.load_state(), "returned")}, [plan])
+    def commit(**changes):
+        return board.commit(cfg, expected, [plan | changes])[key]
 
-    journal = blocked(returned_task())
-    files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE, api.LOG_FILE)
-    initial = [p.read_bytes() for p in files]
-    with pytest.raises((ValueError, SystemExit), match="retain explicit holds"):
-        commit(journal)
-    assert [p.read_bytes() for p in files] == initial
+    return journal, commit
 
-    control = returned_task()
-    del control["review_requeue_intent"]
-    journal = blocked(control)
-    result = commit(journal)
-    assert result["returned"]["status"] == "in_progress"
+
+@pytest.mark.parametrize("case", RETURNS)
+def test_legacy_board_reproduces_stalled_return(sandbox, monkeypatch, tmp_path, case):
+    """Opt-in incident reproducer for the pre-fix board, revision a2841d8cb1ce."""
+    task = incident_task(case)
+    journal, commit = engineering_resume(sandbox, monkeypatch, tmp_path, task, legacy=True)
+    import plan
+    with monkeypatch.context() as clock:
+        clock.setattr(plan, "time", SimpleNamespace(strftime=lambda *args: case[-1], gmtime=plan.time.gmtime))
+        saved = commit()
+    event, = [e for e in api.load_logs() if e["type"] == "supervisor_plan_revised"]
+    assert event["ts"] == case[-1] and event["cleared"]
+    assert event["changes"]["status"] == ["blocked", "in_progress"]
+    assert saved["review_requeue_intent"] == task["review_requeue_intent"]
+    assert_stalled(journal, monkeypatch)
