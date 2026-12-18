@@ -3,8 +3,8 @@
   "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
   "owner": "Codex",
   "reviewer": "Antigravity2",
-  "base": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
-  "candidate_code_sha": "c7e2c64a4e863aecf2095928516e36142bf68fa7",
+  "base": "d333c797ee4727bf766e0727a8f8bf3befd564cf",
+  "candidate_code_sha": "a15ff780da55dacf0b8f3fe9b48ebb51366ecafd",
   "source_ingestion_tree": "7a252d64159376ff2baa457efa32a002f9f5d72e",
   "test_blob": "01f876511072042ac91569e54171ff4d76ddad9e",
   "storage_manifest_blob": "e8cd9408c94dcb3824c7e2de4225f2c0ac846daa",
@@ -50,6 +50,40 @@
     "estimate": "SD sections 6.2 and 8 give about 341 MB for the two datasets and 59747 files totaling 18.87 GB for the full publication. New content across the store is estimated at 1 to 3 MB per trading day. There are zero scheduled bytes per day. If 24 distinct publications reuse all 8000 cached paths, project 192000 additional links, 4776 description bytes and 24 empty markers per day, plus directories and filesystem metadata.",
     "limits": "materialize.py _install builds a sibling tree before eviction. Allow room for downloads and temporary manifests and lists. _inventory discards orphans and counts unique linked payload inodes. evict_cache stops at the payload limit with no independent version limit. Aggregate disk usage is unbounded. Retry trimming after pin release and remove a disposable root only when idle."
   },
+  "ci_repair": {
+    "pr": 9054,
+    "previous_head": "ce75a8c24760b8548d4300a6f4797b89c7c3446e",
+    "sync": "The clean task worktree and PR agreed on the previous head. Merge e57b00d135e65f141d1e2dde5dc6acbbd3e7fd53 included #9055 (3565db14a68c8d7e63f4f937addaefb0d05bffa8). The recount test blob is 96468eda1247fc3e1caf97394b5255e4b89c8b9c. Cache test, manifest, materializer and production controller were unchanged.",
+    "ownership": "Governed show ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216 returned archived done for #8997, merged as 75b1690529. The test matched 13afe4c863 before editing. The supervisor worktree leases had no Memory writer. DEV-8 was the only active writer for this test and the manifest.",
+    "previous_run": {
+      "id": 50220814990,
+      "research": "Job 154887856926 failed only test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_unhealthy at line 581. Both mtimes were 1797566437.0522537. 1772 passed, 117 skipped, 1 failed.",
+      "sweep": "Job 154887856991 failed only scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps. 467 files passed and 1 failed. #9055 pins the observation clock for that case."
+    },
+    "heartbeat": {
+      "test_blob": "06c618113678cc5b8d67dec10bc69b48f4de91aa",
+      "research_tree": "8560f02446691fa32c74d1064b204b9f8cb0d8a4",
+      "command": "python3 -m pytest -q -p no:cacheprovider services/research/tests/test_card_gate_evaluation_ready.py -k the_claim_lease --tb=short",
+      "passed": 1,
+      "skipped": 0,
+      "deselected": 55,
+      "exit": 0,
+      "method": "Call the named test with a fresh temporary directory. Wrap its imported _evaluation_guard factory with a context manager that records monotonic start, patches the supplied instance's save and enters the real guard. In the first heartbeat wait until start + 0.26 s, then delegate to the captured save. Record elapsed time and st_mtime_ns after each return. Check 0.2 < first completion < 0.4 and no live writer after exit. The production guard still uses a 0.05 s interval and 0.4 s maximum in this test. The 2 s observation timeout allows an in-flight save to finish.",
+      "before": "At e57b00d135 the old 0.2 s mtime assertion failed. The first save finished at 0.291670 s while the guard joined the thread. The mtime advanced by 265681657 ns.",
+      "after": "The event fired after persistence. Saves finished at 0.266077, 0.320847 and 0.376488 s. The first mtime advanced by 266311516 ns. The file stayed unchanged across the post-deadline window and the heartbeat thread was stopped on exit.",
+      "negative_controls": [
+        "Suppress delegation in the instance wrapper. Three attempts produced no signal and the bounded wait failed.",
+        "Replace ControllerStateStore.save with a no-op for the heartbeat thread only. The observer signalled but the unchanged mtime failed the freshness check.",
+        "In a temporary harness only, substitute an 8 s maximum on guard entry to simulate a runaway writer. The post-deadline mtime assertion failed after 14 calls. The thread stopped on context exit in all three negative controls."
+      ]
+    },
+    "branch_ci": {
+      "run": 50285901837,
+      "head": "a15ff780da55dacf0b8f3fe9b48ebb51366ecafd",
+      "scope": "Branch CI for the code candidate. The evidence-only head requires its own CI and independent review.",
+      "conclusion": "success"
+    }
+  },
   "validation": {
     "environment": "Python 3.12.3 and pytest 9.2.0 via scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. Offline commands used bwrap --bind / / --dev /dev --unshare-net --die-with-parent. OPENBLAS_NUM_THREADS and OMP_NUM_THREADS set to 1.",
     "storage_manifest": {
@@ -70,27 +104,20 @@
       "measured": 3,
       "waived": 8,
       "failed": 0,
-      "exit": 0
+      "exit": 0,
+      "timing": "The elapsed time alarm was 164.742 s against 120 s during concurrent local suites. Branch CI measured 59.2 s. Timing enforcement was off in both runs. Both writer and reader latency measures were within bounds."
     },
     "service": {
       "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$WORK/service.json\"",
       "environment": "Test data on tmpfs. PostgreSQL 16.16 from local postgres:16-alpine via scripts/disposable_container.py with --network none and SOURCE_INGEST_TEST_POSTGRES_DSN over a Unix socket. Stopped on exit.",
-      "identity": "Started at 04ff6ed809df9c349da7cee1b4a331d8e02ffd12. git diff --exit-code against candidate_code_sha matched services/source_ingestion, scripts/ci_source_ingestion_test_shards.py and .github/workflows/branch-ci.yml.",
+      "identity": "Started at e57b00d135. The source tree, CI runner and workflow match a15ff780da.",
       "collected": 4563,
       "junit_cases": 4563,
       "passed": 4553,
       "skipped": 10,
       "failed": 0,
       "research_store_passed": 129,
-      "exit": 0,
-      "shard_exits": [
-        0,
-        0,
-        0,
-        0
-      ],
-      "shards_seconds": 1118.4,
-      "slowest_seconds": 201.556,
+      "slowest_seconds": 250.445,
       "skips": [
         "test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_snapshot_io",
         "test_full_size_close_through_controller_main_with_persistence[sequential]",
@@ -102,17 +129,76 @@
         "test_change_reader_hosted_mix_and_jsonl_parity",
         "test_native_recorded_rss_bundle_exact_bytes_replay_through_verified_reader",
         "test_taiwan_official_live_read_only_smoke_for_one_twse_and_tpex_symbol"
-      ]
+      ],
+      "first_attempt_exit": 124,
+      "first_attempt": "At the 1500 s outer timeout, JUnit reports for shards 0, 1 and 2 covered 801, 1017 and 963 cases with 2, 1 and 2 skips respectively. Exclude the unfinished shard 3.",
+      "retry": "Use scripts.ci_source_ingestion_test_shards.collect(sys.executable) and plan_shards(sorted(counts), 4). Check the three completed file sets and counts. With a fresh SOURCE_INGEST_DATA_DIR run python3 -m pytest -q -p no:cacheprovider --junitxml=\"$WORK/junit-3.xml\" -o junit_family=xunit1 --durations=10 on plan[3]. 50 files, 1777 passed, 5 skipped. All four XML files together contain 4563 unique cases in 177 files. slow_tests at 300 seconds returned no cases.",
+      "retry_exit": 0,
+      "ci_job": 155103882796,
+      "ci": {
+        "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300",
+        "collected": 4563,
+        "passed": 4551,
+        "skipped": 12,
+        "shard_exits": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "seconds": 921,
+        "exit": 0
+      }
     },
     "focused": {
       "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py --tb=short -rs",
       "passed": 129,
       "skipped": 0,
-      "seconds": 38.89,
+      "seconds": 46.44,
       "exit": 0
+    },
+    "research": {
+      "command": "python3 -m pytest -q -n 4 --dist=loadfile services/research --junitxml=\"$WORK/research.xml\"",
+      "environment": "Separate venv with Branch CI research dependencies, including pytest-xdist 3.6.1. pip check passed.",
+      "passed": 1773,
+      "skipped": 117,
+      "subtests_passed": 10,
+      "failed": 0,
+      "seconds": 1050.96,
+      "exit": 0,
+      "ci": "Job 155103882818 matched all counts in 539.89 s without the XML option."
+    },
+    "sweep": {
+      "command": "python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600",
+      "ci_job": 155103883008,
+      "files": 469,
+      "batches": 100,
+      "passed": 8567,
+      "skipped": 136,
+      "subtests_passed": 27,
+      "failed": 0,
+      "seconds": 699,
+      "exit": 0,
+      "counting": "Sum final per-file summaries once, with zero for no tests collected. Exclude fallback attempts and separate reported subtests. All 86 recount tests passed both locally and in CI.",
+      "local": {
+        "environment": "Separate venv with Branch CI sweep dependencies. Started at e57b00d135. The only subsequent code change was the Research test outside the sweep inventory.",
+        "first_attempt": "Same command with --results \"$WORK/sweep.json\". Outer timeout at 1500 s, exit 124. The scripts batch containing test_dev_acceptance_stage.py had exceeded 600 s and was rerunning individually.",
+        "reported_files": 459,
+        "reported_passed": 7860,
+        "reported_skipped": 176,
+        "retry": "Use the 10 paths absent from final ok rows as left.list. Run python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 1 --timeout 1150 --files-from \"$WORK/left.list\" --results \"$WORK/remaining.json\" on tmpfs. The disjoint union matched all CI file names.",
+        "retry_files": 10,
+        "retry_passed": 637,
+        "retry_skipped": 30,
+        "retry_exit": 0,
+        "difference": "Across both batches 8497 passed and 206 skipped. All 70 additional local skips were in PostgreSQL fixture files. CI ran 13 more in test_verify_telemetry_14d_keep_set.py, 56 in test_trade_journey_list_read_cost.py and 1 in test_trade_journey_readable_residuals.py."
+      }
     }
   },
   "parent_integration": "After merge, use the materialize entry in docs/operations/storage-manifest.json alongside the existing publish and verify budgets. Keep DEV-4 cold and warm measurements and DEV-7 Research read evidence. The parent retains the content-digest prerequisite, candidate, final integration and external acceptance.",
-  "residual_findings": [],
+  "residual_findings": [
+    "RC1 sweep isolation. CI and local run-shard both recovered the BFF batch starting at test_cockpit_pnl_today_reasons.py by rerunning all ten files separately. A local replay of that group with the sweep pytest options gave 90 passed, 1 skipped and 3 failed in test_control_room_cpu_inventory.py. At lines 807, 864 and 2250 operator scope was unavailable, bindings_collection was 2 instead of 1 and source_mgmt_list_sources was absent. The file alone passed 3 with 1 skipped in each sweep. Refer to the BFF coordinator for batch isolation.",
+    "A second local BFF fallback starting at test_persona_provisioning_reconcile.py passed all ten files separately. A grouped replay passed 192 with 11 skipped. The sweep runner discards initial batch errors. No reproducible failure identified for this group."
+  ],
   "review": "Independent review by Antigravity2 and required GitHub checks are tracked against the PR head through governed handoff."
 }
