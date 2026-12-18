@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +41,14 @@ from deployment_plan import (  # noqa: E402
     validate_plan,
 )
 from pool_runtime_compat import check_compatibility  # noqa: E402
+from services.governance.test_approval_authority import SnapshotApprovalReader  # noqa: E402
 from services.registry.models import ArtifactState, RegistryEntryCreate, RegistryEntryView  # noqa: E402
 from services.registry.split_api import RegistryService  # noqa: E402
 from services.registry.storage import RegistryStore  # noqa: E402
 
 
 FIXTURE_PATH = Path(__file__).with_name("fixtures") / "candidate_artifact_for_decision.json"
+REGISTRY_ACTOR = {"id": "ooda-test-operator", "tenant": "tenant-unit"}
 
 
 def _load_fixture() -> dict[str, Any]:
@@ -59,7 +62,7 @@ def _make_registry_service() -> RegistryService:
 def _register_candidate(fixture: dict[str, Any], service: RegistryService) -> RegistryEntryView:
     candidate = fixture["candidate_artifact"]
     payload = RegistryEntryCreate(**candidate["registry_entry_create"])
-    return service.register(payload, candidate["registry_id"])
+    return service.register(payload, candidate["registry_id"], actor=REGISTRY_ACTOR)
 
 
 def _build_proposed_decision(fixture: dict[str, Any]) -> ApprovalDecision:
@@ -74,6 +77,9 @@ def _build_proposed_decision(fixture: dict[str, Any]) -> ApprovalDecision:
         target_type=TargetType.REGISTRY_ENTRY,
         target_id=candidate["registry_id"],
         target_version=payload["version"],
+        tenant_id=REGISTRY_ACTOR["tenant"],
+        candidate_digest=payload["checksum"],
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         risk_level=RiskLevel(approval["risk_level"]),
         capital_pool_id=pool["pool_id"],
         persona_id=binding["persona_id"],
@@ -87,36 +93,79 @@ def _evidence_refs(fixture: dict[str, Any]) -> list[EvidenceRef]:
     ]
 
 
+def _record_decision(fixture: dict[str, Any], store: ApprovalDecisionStore) -> ApprovalDecision:
+    approval = fixture["approval_decision"]
+    proposal = _build_proposed_decision(fixture)
+
+    def review(decision: ApprovalDecision) -> ApprovalDecision:
+        decision.accept_review(ActorRole(approval["actor_role"]), approval["actor_id"])
+        return decision
+
+    def decide(decision: ApprovalDecision) -> ApprovalDecision:
+        decision.decide(
+            DecisionOutcome.APPROVED,
+            approval["rationale"],
+            evidence_refs=_evidence_refs(fixture),
+        )
+        return decision
+
+    # Let Governance assign the version and event ID for each transition.
+    for version, (operation, mutate, state) in enumerate((
+        ("propose", lambda _: proposal, DecisionState.PROPOSED),
+        ("review", review, DecisionState.UNDER_REVIEW),
+        ("decide", decide, DecisionState.DECIDED),
+    )):
+        snapshot = store.execute_command(
+            command={
+                "operation": operation,
+                "decision_id": proposal.decision_id,
+                "tenant_id": proposal.tenant_id,
+                "actor_id": proposal.owner_user_id if operation == "propose" else approval["actor_id"],
+                "actor_role": "approval_proposer" if operation == "propose" else approval["actor_role"],
+                "expected_version": version,
+                "idempotency_key": f"{proposal.decision_id}:{operation}",
+            },
+            mutate=mutate,
+        )
+        assert snapshot["decision_state"] == state.value
+
+    persisted = store.get(proposal.decision_id)
+    assert persisted is not None
+    assert persisted.validate() == []
+    assert persisted.decision == DecisionOutcome.APPROVED
+    return persisted
+
+
 def _approve_candidate(
     fixture: dict[str, Any],
     *,
     registry_service: RegistryService,
     decision_store: ApprovalDecisionStore,
 ) -> tuple[ApprovalDecision, RegistryEntryView]:
-    candidate_view = _register_candidate(fixture, registry_service)
-    assert candidate_view.entry.artifact_state == ArtifactState.CANDIDATE
-
-    approval = fixture["approval_decision"]
-    decision = _build_proposed_decision(fixture)
-    assert decision.decision_state == DecisionState.PROPOSED
-
-    decision.accept_review(ActorRole(approval["actor_role"]), approval["actor_id"])
-    assert decision.decision_state == DecisionState.UNDER_REVIEW
-
-    decision.decide(
-        DecisionOutcome.APPROVED,
-        approval["rationale"],
-        evidence_refs=_evidence_refs(fixture),
-    )
-    assert decision.decision_state == DecisionState.DECIDED
-    assert decision.decision == DecisionOutcome.APPROVED
-    decision_store.put(decision)
+    candidate = _register_candidate(fixture, registry_service).entry
+    assert candidate.artifact_state == ArtifactState.CANDIDATE
+    decision = _record_decision(fixture, decision_store)
+    registry_service.approval_reader = SnapshotApprovalReader(decision.to_dict())
+    command_key = f"advance:{decision.decision_id}"
 
     approved_view = registry_service.advance_artifact_state(
-        candidate_view.entry.registry_id,
+        candidate.registry_id,
         ArtifactState.APPROVED,
-        approver=str(decision.actor_id),
+        approval_decision_id=decision.decision_id,
+        command_key=command_key,
+        actor=REGISTRY_ACTOR,
+        expected_artifact_state=candidate.artifact_state,
+        expected_version=candidate.version,
+        expected_updated_at=candidate.updated_at,
     )
+    receipt = registry_service.get_command_receipt(
+        candidate.registry_id, command_key, actor=REGISTRY_ACTOR, command_type="advance"
+    )
+    assert receipt is not None
+    assert receipt["expected_artifact_state"] == candidate.artifact_state.value
+    assert receipt["expected_version"] == candidate.version
+    assert receipt["expected_updated_at"] == candidate.updated_at
+    assert receipt["approval_decision_id"] == decision.decision_id
     return decision, approved_view
 
 
@@ -191,6 +240,9 @@ def test_approval_decision_lifecycle_advances_candidate_artifact_to_approved() -
     assert approved_view.entry.artifact_state == ArtifactState.APPROVED
     assert approved_view.entry.artifact_state != ArtifactState.CANDIDATE
     assert approved_view.entry.approver == fixture["approval_decision"]["actor_id"]
+    assert approved_view.entry.last_actor == REGISTRY_ACTOR
+    assert approved_view.entry.approval_decision_id == persisted.decision_id
+    assert approved_view.entry.approval_evidence == persisted.to_dict()
     assert approved_view.entry.approved_at is not None
 
 
@@ -216,7 +268,7 @@ def test_approved_artifact_creates_paper_deployment_plan_and_dep004_passes() -> 
     persisted = plan_store.get(plan.plan_id)
     assert persisted is not None
     assert persisted.target_stage == DeploymentStage.PAPER
-    assert persisted.approval_decision_id == decision.decision_id
+    assert persisted.approval_decision_id == approved_view.entry.approval_decision_id == decision.decision_id
     assert persisted.artifact_id == approved_view.entry.registry_id
     assert persisted.status == "approved" or getattr(persisted.status, "value", None) == "approved"
 
@@ -242,15 +294,7 @@ def test_rejects_creating_deployment_plan_for_non_approved_artifact() -> None:
     registry_service = _make_registry_service()
     decision_store = ApprovalDecisionStore()
     candidate_view = _register_candidate(fixture, registry_service)
-    decision = _build_proposed_decision(fixture)
-    approval = fixture["approval_decision"]
-    decision.accept_review(ActorRole(approval["actor_role"]), approval["actor_id"])
-    decision.decide(
-        DecisionOutcome.APPROVED,
-        approval["rationale"],
-        evidence_refs=_evidence_refs(fixture),
-    )
-    decision_store.put(decision)
+    decision = _record_decision(fixture, decision_store)
 
     with pytest.raises(DeploymentPlanError, match="requires artifact_state=approved"):
         _create_paper_plan(
