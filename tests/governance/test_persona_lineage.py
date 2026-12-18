@@ -69,9 +69,7 @@ def test_builds_ep5_lineage_refs_from_mpo_003_packet() -> None:
     assert lineage.source_packet_id == "mpo-003-v2-full-e2e-packet"
     assert lineage.source_task_id == "MPO-003-V2"
     assert lineage.sponsor_persona_id == "persona-alpha"
-    # support/evidence/MPO-003-V2/full_packet.json is regenerated with fresh
-    # random ids by tests/e2e/test_multi_persona_ooda_packet.py, so the
-    # expected id must be read from the same fixture rather than pinned.
+    # Lineage must preserve the log ID from the checked-in MPO-003-V2 packet.
     assert lineage.conflict_resolution_log_id == _conflict_resolution_log()["log_id"]
     assert lineage.conflict_log_ref == (
         "support/evidence/MPO-003-V2/full_packet.json"
@@ -80,10 +78,7 @@ def test_builds_ep5_lineage_refs_from_mpo_003_packet() -> None:
     assert lineage.synthesized_memo_refs == (
         "support/evidence/MPO-003-V2/full_packet.json#/governance_memo",
     )
-    # classified_conflict_types is the sorted, deduplicated set of conflict_type
-    # values across the fixture's classified_conflicts list; classified_conflict_refs
-    # has one entry per item in that list (see persona_lineage.py). Derived rather
-    # than pinned for the same reason as the ids above.
+    # Types are deduplicated, but every conflict in the packet needs its own reference.
     conflicts = _conflict_resolution_log()["classified_conflicts"]
     assert lineage.classified_conflict_types == tuple(sorted({c["conflict_type"] for c in conflicts}))
     assert len(lineage.classified_conflict_refs) == len(conflicts)
