@@ -758,6 +758,25 @@ def _mapping_has_other_explicit_day(mapping: Mapping[str, Any], target_day: str)
     return saw and resolved != target_day
 
 
+def _mapping_has_proven_other_explicit_day(mapping: Mapping[str, Any], target_day: str) -> bool:
+    """Return True when ``mapping`` carries a parseable explicit date proving a day other than ``target_day``.
+
+    Unlike ``_mapping_has_other_explicit_day``, an unparseable date token (such as ``date='N/A'``)
+    returns ``False`` so invalid outer metadata stays isolated without discarding inner ``body`` +
+    ``normalized_row`` evidence that already proves ``target_day`` on its own.
+    """
+    if not target_day:
+        return False
+    saw_formal, formal_day = _mapping_explicit_formal_day(mapping)
+    if saw_formal and formal_day is not None:
+        return formal_day != target_day
+    raw_session = mapping.get("session_date")
+    if raw_session not in (None, ""):
+        session_day = validate_trade_date(raw_session)
+        return session_day is not None and session_day != target_day
+    return False
+
+
 def _mapping_has_same_explicit_day(mapping: Mapping[str, Any], target_day: str) -> bool:
     if not target_day:
         return False
@@ -973,7 +992,12 @@ def _body_supplies_explicit_trade_day(
             return None
     if _mapping_has_other_parsed_day(norm, body_day, allow_event_time_override=True):
         return None
-    if _mapping_has_other_explicit_day(meta, body_day):
+    inner_has_sym = (_first_valid_symbol((norm,)) is not None) or (_first_valid_symbol((body,)) is not None)
+    if (
+        _mapping_has_proven_other_explicit_day(meta, body_day)
+        if inner_has_sym
+        else _mapping_has_other_explicit_day(meta, body_day)
+    ):
         return None
     if require_symbol_compat:
         bare = target_bare
@@ -1023,7 +1047,12 @@ def _norm_supplies_explicit_trade_day(
             return None
     if _mapping_has_other_parsed_day(body, norm_day, allow_event_time_override=True):
         return None
-    if _mapping_has_other_explicit_day(meta, norm_day):
+    inner_has_sym = (_first_valid_symbol((norm,)) is not None) or (_first_valid_symbol((body,)) is not None)
+    if (
+        _mapping_has_proven_other_explicit_day(meta, norm_day)
+        if inner_has_sym
+        else _mapping_has_other_explicit_day(meta, norm_day)
+    ):
         return None
     if require_symbol_compat:
         bare = target_bare
@@ -1804,7 +1833,7 @@ def _resolve_merged_formal_identity(
     norm_has_formal_day = norm is not None and _resolve_formal_daily_bars_day((norm,)) is not None
     if norm is not None and not norm_has_formal_day:
         if not meta_contributed_day:
-            if _mapping_has_other_explicit_day(meta, env_day):
+            if _mapping_has_proven_other_explicit_day(meta, env_day):
                 return None
         elif _mapping_for_other_day(meta, env_day, equivalent_event_time=winning_evt):
             return None
