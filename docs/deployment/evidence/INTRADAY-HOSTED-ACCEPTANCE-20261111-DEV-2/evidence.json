@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+  "base_commit": "f598de223f25af2ac8ce55ec62e90e446b2daf3d",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted.py",
@@ -47,7 +47,8 @@
       "real_cli_subprocess_smoke": "python3 -m acceptance.intraday_hosted positive exit 0 (verdict=passed, sessions=21, 95 files unchanged) and negative replay exit 1 (verdict=unproven, reason=replay_not_evidence, 95 files unchanged)"
     },
     "residual_findings": [
-      "Pre-existing unrelated failure on origin/dev (54aed7b7da, CI run 49913733242) and reproduced on PR #9009 Branch CI Gate run 49925893328 (job 153876774005): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day fails on wall-clock boundary; already tracked by Codex task DEV-FIX-449ECB9ED73EB315 (PR #9027, still OPEN at commit time) and intentionally untouched outside task scope."
+      "Pre-existing unrelated failure on origin/dev (54aed7b7da, CI run 49913733242) and reproduced on PR #9009 Branch CI Gate run 49925893328 (job 153876774005): scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day fails on wall-clock boundary; already tracked by Codex task DEV-FIX-449ECB9ED73EB315 (PR #9027, still OPEN at commit time) and intentionally untouched outside task scope.",
+      "Resolved on origin/dev (f598de223f25af2ac8ce55ec62e90e446b2daf3d) by PR #9027 (merge commit 11e40b0922565f545438180e84e9aa2fcfe2d454, DEV-FIX-449ECB9ED73EB315) and synced into this branch at merge commit 5441ef3486f8a7fb16d8c4cde33006a509356b87."
     ]
   },
   "ci_shard0_pyarrow_fix": {
@@ -256,6 +257,316 @@
       "negative_same_official_hash_contradiction": "exit 1, verdict=unproven, chain:c1 + sessions reason=readmit_quarantine_binding_mismatch when official.open=100.5 shares line_sha256",
       "negative_missing_or_tampered_config_tolerances_and_observed": "exit 1, verdict=unproven (deleted config_hash/tolerances -> missing_native_fields; price_pct=0.99 / wrong config_hash -> reconciliation_config_mismatch; Shape A extra/missing observed or Shape B missing raw_volume/coverage/longest_missing_run -> observed_not_original_minutes)",
       "negative_round_2_3_4_regressions": "all exit 1, verdict=unproven across D+1 resolved after grade, detail/incoming_rows/shard/raw/lineage tampering, and unresolved+readmitted contradictions"
+    }
+  },
+  "dev_sync_9027_and_shard0_verification": {
+    "synced_origin_dev": "f598de223f25af2ac8ce55ec62e90e446b2daf3d",
+    "merge_commit": "5441ef3486f8a7fb16d8c4cde33006a509356b87",
+    "pr_9027_merge_commit": "11e40b0922565f545438180e84e9aa2fcfe2d454",
+    "preserved_code_and_tests": {
+      "acceptance/intraday_hosted.py": "0 bytes diff vs Codex-approved b1700df485a79bdb52a6f10e0a3036bba0b57a0e",
+      "acceptance/test_intraday_hosted.py": "0 bytes diff vs Codex-approved 6618272189d5adf452539134e8803bab63e79cf9",
+      "acceptance/test_intraday_hosted_native_records.py": "0 bytes diff vs d8173b28b5cf13a1d49c217c648a68cd40a01b95",
+      "invariants": "Preserves all prior review fixes, MIN_SESSIONS=20, natural delayed_simulated settlement, and parent task INTRADAY-HOSTED-ACCEPTANCE-20261111 external hosted acceptance boundary (offline-only)."
+    },
+    "executed_and_skipped": {
+      "retention_original_failure": {
+        "commands": [
+          ".venv-pantheon/bin/python3 -m pytest -v scripts/test_migrate_ingest_receipts.py -k retention",
+          ".venv-pantheon/bin/python3 -m pytest -q scripts/test_migrate_ingest_receipts.py"
+        ],
+        "retention_filtered": "3 passed, 14 deselected in 2.59s, exit 0 (includes test_retention_runs_on_the_write_path_once_a_day)",
+        "full_file": "17 passed, 0 failed, 0 skipped in 7.06s, exit 0"
+      },
+      "official_source_cli_with_pyarrow_and_native_parity": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v acceptance/test_intraday_hosted_native_records.py -k test_round23",
+        "result": "2 passed, 0 skipped, 97 deselected in 13.51s, exit 0 (pyarrow 26.0.1)",
+        "executed_tests": [
+          "test_round23_official_source_ref_daily_bars_and_run_files_cli",
+          "test_round23_daily_bars_fixture_matches_native_store_when_pyarrow_available"
+        ],
+        "skipped_tests": []
+      },
+      "official_source_cli_without_pyarrow": {
+        "command": ".venv-pantheon/bin/python3 -c '<sys.meta_path BlockPyarrow> pytest.main([\"-v\", \"acceptance/test_intraday_hosted_native_records.py\", \"-k\", \"test_round23\"])'",
+        "result": "1 passed, 1 skipped, 97 deselected in 12.02s, exit 0",
+        "executed_tests": [
+          "test_round23_official_source_ref_daily_bars_and_run_files_cli"
+        ],
+        "skipped_tests": [
+          "test_round23_daily_bars_fixture_matches_native_store_when_pyarrow_available (guarded by pytest.importorskip('pyarrow'))"
+        ]
+      },
+      "native_consistency_suites": {
+        "round23_daily_bars_parity": "Passed inside official_source_cli_with_pyarrow_and_native_parity (exit 0)",
+        "test_intraday_readmission_timestamps.py": "22 passed, 0 skipped in 5.31s, exit 0",
+        "test_intraday_reconcile_and_bounds": "94 passed, 0 skipped, 1 warning in 58.16s, exit 0 (services/source_ingestion/tests/test_intraday_reconcile.py + test_intraday_reconciliation_report_bounds.py)"
+      },
+      "full_native_records_suite": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted_native_records.py",
+        "result": "99 passed, 0 failed, 0 skipped in 131.14s (0:02:11), exit 0"
+      },
+      "full_existing_probe_suite": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_intraday_hosted.py",
+        "result": "348 passed, 0 failed, 0 skipped in 51.19s, exit 0"
+      },
+      "test_sweep_shard_0": {
+        "command": "(umask 0022 && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 2 --jobs 4 --batch-size 10 --timeout 600 --results $TMPDIR/shard0-results.json)",
+        "umask_note": "Executed with umask 0022 matching GitHub Actions ubuntu-24.04 default umask (worker shell defaults to 0077, which masks mkdir(mode=0o755) in unrelated scripts/test_fetch_dev_artifact_evidence.py:197).",
+        "exit_code": 0,
+        "wall": "1400s (109 batches)",
+        "total_files": 503,
+        "passed_files": 503,
+        "failed_files": 0,
+        "total_passed_tests_from_summaries": 11444,
+        "total_skipped_tests_from_summaries": 131,
+        "zero_collected_files": [
+          "scripts/test_import.py",
+          "scripts/test_journal_compose_contract.py",
+          "services/runtime-manager/smoke_test.py"
+        ],
+        "all_skipped_files": [
+          "deploy/collector/tests/test_bundle_server_auth.py",
+          "services/control-plane/bff/agora/candidate_decisions/test_postgres_store.py",
+          "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py",
+          "services/control-plane/privacy/test_postgres_private_content_store.py",
+          "tests/integration/l12/test_current_cross_loop_deployed_e2e.py"
+        ],
+        "files_with_skipped_tests": [
+          {
+            "file": "deploy/collector/tests/test_bundle_server_auth.py",
+            "passed": 0,
+            "skipped": 4,
+            "secs": 0.0,
+            "summary": "4 skipped (batched/9 in 34.1s)"
+          },
+          {
+            "file": "deploy/hindsight/tests/test_hindsight_compose_contract.py",
+            "passed": 5,
+            "skipped": 1,
+            "secs": 0.9,
+            "summary": "5 passed, 1 skipped in 0.54s"
+          },
+          {
+            "file": "scripts/test_capture_canonical_telemetry_baseline.py",
+            "passed": 175,
+            "skipped": 1,
+            "secs": 6.9,
+            "summary": "175 passed, 1 skipped (batched/10 in 14.4s)"
+          },
+          {
+            "file": "scripts/test_loop_product_recovery_matrix.py",
+            "passed": 7,
+            "skipped": 15,
+            "secs": 2.0,
+            "summary": "7 passed, 15 skipped (batched/10 in 271.3s)"
+          },
+          {
+            "file": "scripts/test_openclaw_gateway_plugin_rollback_contract.py",
+            "passed": 5,
+            "skipped": 4,
+            "secs": 2.1,
+            "summary": "5 passed, 4 skipped (batched/10 in 200.4s)"
+          },
+          {
+            "file": "scripts/test_run_agora_viz_v23_hosted_proof.py",
+            "passed": 300,
+            "skipped": 1,
+            "secs": 37.9,
+            "summary": "300 passed, 1 skipped (batched/10 in 196.7s)"
+          },
+          {
+            "file": "services/control-plane/bff/agora/candidate_decisions/test_postgres_store.py",
+            "passed": 0,
+            "skipped": 8,
+            "secs": 3.4,
+            "summary": "8 skipped in 2.76s"
+          },
+          {
+            "file": "services/control-plane/bff/agora/strategy_workshop/test_reconstruction_worker.py",
+            "passed": 21,
+            "skipped": 1,
+            "secs": 3.0,
+            "summary": "21 passed, 1 skipped (batched/2 in 7.6s)"
+          },
+          {
+            "file": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py",
+            "passed": 0,
+            "skipped": 43,
+            "secs": 0.0,
+            "summary": "43 skipped (batched/6 in 153.8s)"
+          },
+          {
+            "file": "services/control-plane/bff/agora/trading_room/test_library_persistence.py",
+            "passed": 47,
+            "skipped": 3,
+            "secs": 38.8,
+            "summary": "47 passed, 3 skipped (batched/6 in 153.8s)"
+          },
+          {
+            "file": "services/control-plane/bff/migrations/test_overlay_retirement.py",
+            "passed": 37,
+            "skipped": 3,
+            "secs": 12.5,
+            "summary": "37 passed, 3 skipped in 11.73s"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_agora_research_store_backend.py",
+            "passed": 3,
+            "skipped": 2,
+            "secs": 0.4,
+            "summary": "3 passed, 2 skipped (batched/10 in 166.6s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_command_adapters_router.py",
+            "passed": 539,
+            "skipped": 1,
+            "secs": 125.9,
+            "summary": "539 passed, 1 skipped, 3 warnings in 120.19s (0:02:00)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_control_room_borrowed_reads.py",
+            "passed": 17,
+            "skipped": 2,
+            "secs": 19.2,
+            "summary": "17 passed, 2 skipped (batched/10 in 138.0s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_control_room_slim_views.py",
+            "passed": 20,
+            "skipped": 1,
+            "secs": 75.9,
+            "summary": "20 passed, 1 skipped (batched/10 in 138.0s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_journey_search_latency.py",
+            "passed": 4,
+            "skipped": 1,
+            "secs": 0.4,
+            "summary": "4 passed, 1 skipped (batched/10 in 107.3s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_meeting_action_human_response.py",
+            "passed": 187,
+            "skipped": 3,
+            "secs": 41.6,
+            "summary": "187 passed, 3 skipped (batched/10 in 107.3s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_persona_league_concurrent_read.py",
+            "passed": 11,
+            "skipped": 1,
+            "secs": 4.7,
+            "summary": "11 passed, 1 skipped (batched/10 in 67.4s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_quarter_evidence_linked_filter.py",
+            "passed": 7,
+            "skipped": 1,
+            "secs": 4.5,
+            "summary": "7 passed, 1 skipped (batched/10 in 74.2s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_ranking_snapshot_owner_postgres.py",
+            "passed": 1,
+            "skipped": 8,
+            "secs": 0.7,
+            "summary": "1 passed, 8 skipped (batched/10 in 118.8s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_recommended_measure_consumers.py",
+            "passed": 22,
+            "skipped": 4,
+            "secs": 4.3,
+            "summary": "22 passed, 4 skipped (batched/10 in 118.8s)"
+          },
+          {
+            "file": "services/control-plane/bff/tests/test_strategy_list_latency.py",
+            "passed": 8,
+            "skipped": 1,
+            "secs": 3.5,
+            "summary": "8 passed, 1 skipped (batched/10 in 75.6s)"
+          },
+          {
+            "file": "services/control-plane/privacy/test_postgres_private_content_store.py",
+            "passed": 0,
+            "skipped": 9,
+            "secs": 0.7,
+            "summary": "9 skipped in 0.30s"
+          },
+          {
+            "file": "services/persona-evaluator-agent/test_persona_evaluator_agent.py",
+            "passed": 102,
+            "skipped": 1,
+            "secs": 6.7,
+            "summary": "102 passed, 1 skipped in 6.12s"
+          },
+          {
+            "file": "tests/deploy/test_caddy_csp_headers.py",
+            "passed": 3,
+            "skipped": 1,
+            "secs": 0.5,
+            "summary": "3 passed, 1 skipped in 0.15s"
+          },
+          {
+            "file": "tests/integration/l12/test_current_cross_loop_deployed_e2e.py",
+            "passed": 0,
+            "skipped": 5,
+            "secs": 0.0,
+            "summary": "5 skipped (batched/3 in 1.6s)"
+          },
+          {
+            "file": "tests/integration/l12/test_current_research_loops_deployed_e2e.py",
+            "passed": 1,
+            "skipped": 4,
+            "secs": 0.2,
+            "summary": "1 passed, 4 skipped (batched/3 in 1.6s)"
+          },
+          {
+            "file": "tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+            "passed": 15,
+            "skipped": 2,
+            "secs": 0.5,
+            "summary": "15 passed, 2 skipped (batched/3 in 1.6s)"
+          }
+        ],
+        "key_files": {
+          "acceptance/test_intraday_hosted.py": {
+            "ok": true,
+            "rc": 0,
+            "secs": 47.2,
+            "summary": "348 passed in 46.71s"
+          },
+          "acceptance/test_intraday_hosted_native_records.py": {
+            "ok": true,
+            "rc": 0,
+            "secs": 88.3,
+            "summary": "99 passed in 87.70s (0:01:27)"
+          },
+          "scripts/test_fetch_dev_artifact_evidence.py": {
+            "ok": true,
+            "rc": 0,
+            "secs": 9.5,
+            "summary": "119 passed (batched/10 in 150.8s)"
+          },
+          "scripts/test_migrate_ingest_receipts.py": {
+            "ok": true,
+            "rc": 0,
+            "secs": 4.2,
+            "summary": "17 passed (batched/10 in 271.3s)"
+          }
+        },
+        "batch_isolation_fallback_note": "WARN batch-isolation fallback: 1 batch (10 files in acceptance/) failed batched with exit 1, then all 10 files passed individually in isolation (including acceptance/test_intraday_hosted.py 348 passed in 46.71s and acceptance/test_intraday_hosted_native_records.py 99 passed in 87.70s); 0 failed files overall."
+      },
+      "ci_guards": {
+        "ci_test_inventory_check": "test inventory ok, exit 0",
+        "check_test_wall_clock": "test wall-clock check: ok, exit 0",
+        "git_diff_check": "exit 0"
+      },
+      "not_executed_locally": {
+        "test_sweep_shard_1": "Not run locally (assigned scope specified Test sweep shard 0); covered by GitHub Actions CI on pushed PR #9009 head.",
+        "hosted_dev_live_acceptance": "Not run locally; offline task only. External hosted dev acceptance remains owned by parent task INTRADAY-HOSTED-ACCEPTANCE-20261111."
+      }
     }
   }
 }
