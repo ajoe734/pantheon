@@ -4,8 +4,8 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "reproduction_base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
-  "base_commit": "efb626990110e72199fdb0bcd9410297e232723a",
-  "tested_source_commit": "a74ca390b593c39f0077af981cc7b0712f486b01",
+  "base_commit": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
+  "tested_source_commit": "6418f8647034ce8c3117f024e784fdb83055893b",
   "hosted_evidence": false,
   "integration": {
     "entry": [
@@ -18,7 +18,7 @@
       "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
       "scripts/report_intraday_reconciliation.py build_report (write=False)"
     ],
-    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev efb626990110e72199fdb0bcd9410297e232723a.",
+    "base": "Reproduced on fdbf31585b30bd4de9925adf23948daaab0606fd (which includes PR #9017 merge commit 6343fc722115696181bd3a4e9a754678e314a0a1). Merged current origin/dev 7ce1af581aeb8b910ffdc99128d3b78e92e0f488.",
     "caller_check": "Searched services/, scripts/, and acceptance/ for _extract_run_file_markets, _resolve_official_row, OfficialDaily, OfficialRow, reconcile_symbol_day, readmit_after_refetch, rows_for, and _venue_market. Initial reconciliation (intraday_backfill.run_post_close_session -> reconcile_day), read-only report (scripts/report_intraday_reconciliation.py -> reconcile_day(write=False)), and recovery (readmit_after_refetch) all route through _resolve_official_row without modifying intraday_snapshot_projection.py, report_intraday_reconciliation.py, or #9009 acceptance files.",
     "handoff": "After Codex reviews the complete diff and required CI checks pass, return the merged dev commit to parent task INTRADAY-DAILY-RECONCILE-20261111 at K3 reconciliation/recovery. Offline synthetic counterexamples are excluded from hosted pass-rate denominators; provisional daily rows, tolerances, quarantine/refetch semantics, and #9009 acceptance remain unchanged."
   },
@@ -249,6 +249,11 @@
         "reopen_f9474afb62": "P1: run_files ignored norm and passed build_report, 09:00Z initial, 09:30Z/10:00Z readmit, and prior pass/readmitted reruns (271 bars) while effective_metadata->DailyBarsStore->daily_bars returned official_row_conflict/pending_official (0 bars). P2: run_files stayed pending_official(avail=None, 0 bars) for body.date while passing trade_date/as_of_date, and daily_bars passed all three (271 bars).",
         "candidate_a74ca390b5": "P1: _body_supplies_explicit_trade_day + _resolve_envelope_day_for_line prefer compatible body explicit trade date ahead of outer event_time fallback, matching daily_bars on official_row_conflict (tpex/close=105/volume=26000000), pending_official (2099-11-10T11:00:00Z), and legal TWSE pass (271 bars) across all 6 paths while keeping cross-stock/cross-day guards intact. P2: _resolve_avail_raws + _merge_avail_states + consolidated OfficialDaily._read_snapshot merge loops distinguish absent from malformed timestamps and adopt valid normalized_row available_time consistently across date, trade_date, and as_of_date (271 bars at 06:30Z; fail-closed pending_official on absent-both or malformed)."
       },
+      "inner_event_time_partial_norm_and_lots_date_keys_repro": {
+        "scenario": "P1-1: DAY=2026-11-10 _line(_quote('2330.TWSE',market='TW')) + _line(json.dumps(_quote('2330.TW',market='TW')), normalized_row={'event_time':'2026-11-11T06:30:00Z'|'2026-11-09T17:00:00Z', ...}) across symbol='2330.TPEX', close=105, volume=26000000, available_time='2099-11-10T11:00:00Z'|DAY+'T11:00:00Z', and symbol='2330.TWSE' (both orders, date/trade_date/as_of_date, dict/json_str) + standalone/dateless/cross-day/cross-stock guards. P1-2: same A + _line(_quote('2330.TW',market='TW',volume=None,volume_lots=50000,volume_shares=27100000)) rotating date/trade_date/as_of_date/event_time (both orders, dict/json_str, solo, zero-boundary, norm/meta/merged shapes) + consistent volume_lots=27100,volume_shares=27100000 and lots-only positive controls.",
+        "reopen_4a746aa5b3": "P1-1: _body_supplies_explicit_trade_day and _resolve_merged_formal_identity rejected partial normalized_row carrying inner event_time as other-day, so daily_bars returned conflicting_official_markets/conflicting_official_rows/pending_official (0 bars) while run_files passed all three with 271 bars. P1-2: _formal_daily_bars_ohlcv_with_sources stopped after volume_shares on non-date keys (trade_date/as_of_date/event_time), dropping conflicting volume_lots=50000 (50000000 shares) and passing both orders (271 bars).",
+        "candidate_6418f86470": "P1-1: _norm_has_standalone_event_day + updated _body_supplies_explicit_trade_day, _extract_run_file_market_evidence_state, _resolve_meta_formal_identity, and _resolve_merged_formal_identity compose partial inner-event_time normalized_row with compatible explicit body formal trade_date while preserving standalone/explicit other-day and cross-stock guards across daily_bars, run_files (full/scoped), build_report, initial reconcile, readmit_after_refetch, and reruns. P1-2: _formal_daily_bars_ohlcv_with_sources + _FormalRunFileRow.alt_vals + OfficialDaily._read_snapshot emit conflicting _official_volume_shares alongside volume_shares across all date keys and formal shapes (quarantining conflicting_official_rows with 0 bars) while preserving consistent-value and lots-only positive controls (271 bars)."
+      },
       "covered_paths": [
         "Initial reconciliation (reconcile_symbol_day write=True) quarantines both permutations and removes any stale pass record.",
         "Read-only report (build_report / reconcile_day write=False) reports official_row_conflict with capped official refs and zero writes.",
@@ -277,6 +282,7 @@
         "Independent same-day outer meta market/OHLCV/available_time validation under other-day or foreign normalized_row (no cross-day borrow), unified volume_shares invalid higher-precedence date quarantine, and same-code volume_lots vs differing formal volume_shares conflict preservation across run_files and daily_bars.",
         "Partial normalized_row + body merge parity (_resolve_merged_formal_identity) for cross-market, OHLCV overrides, and available_time gates per effective_metadata ({**body, **normalized_row}) without masking independent contradictions or borrowing across stocks/days.",
         "Compatible dateless partial normalized_row envelopes resolve explicit body trade_date ahead of outer event_time fallback (_body_supplies_explicit_trade_day/_resolve_envelope_day_for_line), and unified same-row availability (_resolve_avail_raws/_merge_avail_states) distinguishes absent from malformed timestamps consistently across date, trade_date, and as_of_date.",
+        "Partial inner-event_time normalized_row envelopes compose with compatible explicit body formal trade_date while preserving standalone/explicit other-day and cross-stock guards, and volume_lots vs volume_shares conflict detection is unified across date/trade_date/as_of_date/event_time with consistent-value and lots-only positive controls.",
         "Legal same-market duplicates (2330.TWSE + 2330.TWSE, 6488.TWO + 6488.TPEX) and bare/venue aliases (2330.TWSE + 2330) pass in both orders, bind TWSE volume components, and enforce strictest available_time across duplicates.",
         "Prior pass/readmitted record reuse validates official_available_at, reconciled_at >= effective official available_at, and complete source_refs (official + capped official_rows[<=8]/official_rows_total/official_rows_sha256 + volume_basis); prepended/appended later aliases, tail mutations/additions beyond the 8-ref cap, same-time alias order swaps, legacy raw component aliases, changed component refs, later adopted-evidence available_time, and daily_bars alias additions refresh timestamps and refs across reconciled and readmitted records while truly unchanged reruns preserve timestamps.",
         "Missing or coarse market (2330, 2330.TW, 2330.tw, market='TW', UNKNOWN, TAIWAN) stays None (never guessed) and fails closed with component_market_unbound_or_mismatch when components require a venue."
@@ -287,7 +293,7 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py --tb=short",
-      "passed": 578,
+      "passed": 605,
       "skipped": 0,
       "failed": 0,
       "exit": 0
@@ -300,8 +306,8 @@
       "exit": 0
     },
     "regression": {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (578 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
-      "passed": 755,
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py (605 passed) + remaining 7 files test_daily_bars_reader.py/test_intraday_backfill.py/test_intraday_readmission_timestamps.py/test_intraday_reconcile.py/test_intraday_reconciliation_report_bounds.py/test_intraday_snapshot_projection.py/test_intraday_store.py (177 passed)",
+      "passed": 782,
       "skipped": 0,
       "failed": 0,
       "exit": 0,
