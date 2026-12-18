@@ -1,0 +1,164 @@
+{
+  "task_id": "DEV-FIX-DDF492698E816049",
+  "problem": "RC1 / settled-review-return-dispatch",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "source_card": "DEV-FIX-9A3336D32F423D60",
+  "source_candidate": "PR #9026 at bd7f12d022c9c76187d9eacfb00ce1981a60c29f before resumption. Its owner retains delivery and external acceptance.",
+  "scope": "Regression tests and evidence only. The producing transaction lives outside Pantheon. No live action, authorization change, dispatch bypass, new schedule or persistent writer.",
+  "baseline": "f598de223f25af2ac8ce55ec62e90e446b2daf3d",
+  "command_runtime": "d49873671ca41726206f2d10a70e9f3e86a57f44",
+  "comparison": "No baseline/runtime diff in scripts/ai_status.py, supervisor.py, dispatch_policy.py, test_dispatch_wait.py or rewrite/{task_machine,task_state_store,dev_plan,test_dev_plan}.py.",
+  "tested_file_blob": "2236e78d2beb85a46d745eeffe1b950fab302ebb",
+  "producer": {
+    "legacy": "Shared development-supervisor a2841d8cb1ce, board.py SHA256 a37e832385ba5d321ac028e7ac4737c4b56097f4ff0a88c0c7071f6ceaac7fd8",
+    "observed": "Shared development-supervisor 067a143f4e82, active symlink observed after 02:16Z, board.py SHA256 f1ed62e18fdf873f73a3b67d475263a3ac8e89d3ae22760bc393b1755c980c64",
+    "cause": "board.commit calls recovery_evidence.bind_return and plan.prepare/check_dev_resume under admission and TaskStore locks. In a2841d8cb1ce the verified digest only admitted the plan. validate_pantheon used task_machine.transition(blocked, reopen) and command_note. Neither consumed the old offset. The resulting supervisor_plan_revised changed only waiting_for, next and status. All three isolated board.commit calls led to review_requeue_already_materialized twice, with zero planner events.",
+    "native": "A permitted command_reopen from blocked uses new_review_requeue_intent, so the same generation can receive one new nonce. It cannot reopen in_progress. resume_dispatch_dependency requires a satisfied exclusive dependency wait. Receipt reconciliation only acknowledges pending outbox records. None of these paths alone repairs the already resumed rows.",
+    "contract": [
+      "Under runtime admission and an exclusive canonical transaction, revalidate the exact revision, actor, task, generation, owner and reviewer, a materialized receipt predating each open owner blocker and specific cleared proof per blocker. Keep all existing holds, pending verdicts, live leases and queued work fenced.",
+      "Commit resolution and dispatch identity atomically. Preserve the complete old receipt and review history. The installed 067a143f4e82 board calls recovery_evidence.advance_return before validate_pantheon. It archives [receipt, null] in activity, increments generation exactly once and validates the resulting state. This uses an ordinary new-generation owner dispatch. It does not mint a second nonce alongside that generation.",
+      "Replay of the stale board revision must fail. Do not replay the old queue event or use last_update as authority. For already resumed cards the observed supervisor_resume_dispatch_generation events link the exact prior supervisor_plan_revised through resume_event_id and retain its cleared map. Neither board revision contains that retrospective event writer. No automatic historical sweep is assumed.",
+      "After reservation, reloading the V2 cache while queued and leased must not append or launch twice. Ordinary retry policy after a terminal attempt with no progress remains unchanged."
+    ]
+  },
+  "validation": {
+    "setup": "Use the checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under a mktemp -d directory in TMPDIR. Export AI_NAME=Codex and PYTHONDONTWRITEBYTECODE=1. Set py to that interpreter and d to the shared development-supervisor installation directory. Use separate processes for the two adapters.",
+    "batches": [
+      {
+        "command": "DEV_PLAN_BOARD_DIR=\"$d/067a143f4e82\" timeout 165 \"$py\" -m pytest -q -s --tb=short .orchestrator/rewrite/test_dev_plan.py .orchestrator/test_dispatch_wait.py .orchestrator/rewrite/test_task_machine.py -k 'not legacy_board'",
+        "exit": 0,
+        "passed": 297,
+        "subtests": 50,
+        "deselected": 3
+      },
+      {
+        "command": "DEV_PLAN_LEGACY_BOARD_DIR=\"$d/a2841d8cb1ce\" timeout 70 \"$py\" -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py -k legacy_board",
+        "exit": 0,
+        "passed": 3,
+        "deselected": 230
+      },
+      {
+        "command": "timeout 175 \"$py\" -m pytest -q --tb=short .orchestrator/test_supervisor.py::ReviewRequeueBatchTests .orchestrator/test_supervisor.py::DurableQueueContractTests .orchestrator/test_supervisor.py::DurableWorkerRecoveryTests::test_materialized_review_requeue_outbox_retries_on_next_cycle .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_review_reopen_redispatches_owner_once_via_intent .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_review_reopen_identity_is_canonical_intent_not_activity_history scripts/test_ai_status.py::EngineeringResumeWorktreeTests scripts/test_ai_status.py::DependencyContractBatchTests",
+        "exit": 0,
+        "passed": 70,
+        "subtests": 119
+      },
+      {
+        "command": "timeout 60 \"$py\" -m pytest -q --tb=short .orchestrator/test_supervisor.py::DurableQueueContractTests::test_review_requeue_outbox_materializes_exactly_once_across_restart .orchestrator/rewrite/test_dev_plan.py::test_consumed_return_without_resume_evidence_stays_consumed .orchestrator/rewrite/test_dev_plan.py::test_settled_return_same_generation_reopen_mints_one_intent",
+        "exit": 0,
+        "passed": 3
+      },
+      {
+        "command": "timeout 140 \"$py\" -m pytest -q --tb=short .orchestrator/test_supervisor.py::RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart .orchestrator/rewrite/test_dev_plan.py::test_consumed_return_without_resume_evidence_stays_consumed .orchestrator/rewrite/test_dev_plan.py::test_settled_return_same_generation_reopen_mints_one_intent",
+        "exit": 1,
+        "passed": 2,
+        "failed": 1,
+        "detail": "Additional nested real-runner test did not publish fake_worker_evidence.json under the inherited worker temp root. See residual findings."
+      }
+    ],
+    "baseline_failures": "The previous installed-adapter assertions expected a blanket historical refusal, and the signed positive case changed brief during resume. The revised tests enforce a separate brief edit and exercise the successful and denied resume paths. A joint collection also exposed a test_supervisor import collision, eliminated by using a local dispatcher fixture.",
+    "negatives": "Active lease, queued work, review decision, manual hold, missing and stale proof, unconsumed same-generation intent, scope expansion, stale generation and late receipt each rejected with journal, head, projection, activity and runtime bytes unchanged. A bare last_update change remains undispatchable.",
+    "execution": "Isolated TaskStore, build_dispatch_plan, reserve_dispatch_plan, persisted runtime reload and process_queue. Workspace setup, clean-tree check, status sync and provider launch are substituted. Each local child printed its PID, queue event, task, generation and saved next step. A stale reservation and two queue passes yielded one lease and one child. These are test IDs.",
+    "isolated_launches": [
+      [
+        "native owner reopen",
+        "returned",
+        2,
+        "evt-20261218T023246Z-39bf82b1",
+        "test-3286",
+        "Resume after engineering block"
+      ],
+      [
+        "ordinary",
+        "DEV-FIX-9A3336D32F423D60",
+        1,
+        "evt-20261218T023247Z-fd1fa3a4",
+        "test-3291",
+        "Verify the original candidate"
+      ],
+      [
+        "historical",
+        "DEV-FIX-9A3336D32F423D60",
+        2,
+        "evt-20261218T023248Z-ed83081a",
+        "test-3295",
+        "Verify the original candidate"
+      ],
+      [
+        "historical",
+        "INTRADAY-DAILY-RECONCILE-20261111-DEV-5",
+        2,
+        "evt-20261218T023249Z-5ccd4878",
+        "test-3299",
+        "Verify the original candidate"
+      ],
+      [
+        "historical",
+        "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
+        3,
+        "evt-20261218T023250Z-2ec82d37",
+        "test-3303",
+        "Verify the original candidate"
+      ]
+    ]
+  },
+  "live_observations": [
+    {
+      "task": "DEV-FIX-9A3336D32F423D60",
+      "prior_event": "evt-20261216T225927Z-342ca1cf",
+      "resume_at": "2026-12-18T02:10:04Z",
+      "resume": "ai-status-event-81fbdd4fa02714f628dea9ed61512ed9fc686de08d0a25c016c9a0c7a4a399ec",
+      "recovery_at": "2026-12-18T02:20:11Z",
+      "recovery": "ai-status-event-187e88bacec7867ab55a6017eb19b6ab21f748d7f2e11e58ed0027bf0bc5651e",
+      "generation": [
+        1,
+        2
+      ],
+      "owner_event": "evt-20261218T023310Z-b049122e",
+      "lease": "antigravity2-20261218T023338Z-7f38376a",
+      "owner_event_status": "started",
+      "worktree_branch": "task/DEV-FIX-9A3336D32F423D60",
+      "observed_tip": "bd7f12d022c9c76187d9eacfb00ce1981a60c29f 2026-12-16T22:36:35+00:00 DEV-FIX-9A3336D32F423D60: record CI and local verification evidence"
+    },
+    {
+      "task": "INTRADAY-DAILY-RECONCILE-20261111-DEV-5",
+      "prior_event": "evt-20261217T063433Z-d47941fc",
+      "resume_at": "2026-12-18T02:08:37Z",
+      "resume": "ai-status-event-53db2fceb640d197681a75fb9c22383d7f8bf4d0dbac8d1b17614742bc44e4e6",
+      "recovery_at": "2026-12-18T02:20:30Z",
+      "recovery": "ai-status-event-58901a0cf94501f69c67fe00c125c65feb45433a41c8d386672d9a32c768006d",
+      "generation": [
+        1,
+        2
+      ],
+      "owner_event": "evt-20261218T022238Z-7e8688f6",
+      "lease": "antigravity2-20261218T022306Z-c194b226",
+      "owner_event_status": "completed",
+      "worktree_branch": "task/INTRADAY-DAILY-RECONCILE-20261111-DEV-5",
+      "observed_tip": "c8849a27abb585231463198e55784b932bd7f9f1 2026-12-18T02:31:30+00:00 INTRADAY-DAILY-RECONCILE-20261111-DEV-5: update base commit"
+    },
+    {
+      "task": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
+      "prior_event": "evt-20261216T231639Z-fbc1747d",
+      "resume_at": "2026-12-18T02:08:31Z",
+      "resume": "ai-status-event-098010e04ac885ca1f58dd9ceb6da2a3a04dd5d438e1d1faa255388d3a82fd92",
+      "recovery_at": "2026-12-18T02:20:39Z",
+      "recovery": "ai-status-event-a2909e9b2c7b90acc7e190e94eccad71b5ededb024cbe818d0e53c7bd26045c0",
+      "generation": [
+        2,
+        3
+      ],
+      "owner_event": "evt-20261218T022238Z-479d0b65",
+      "lease": "antigravity2-20261218T022251Z-bd1cd114",
+      "owner_event_status": "started",
+      "worktree_branch": "task/INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
+      "observed_tip": "5441ef3486f8a7fb16d8c4cde33006a509356b87 2026-12-18T02:26:20+00:00 Merge INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2: sync origin/dev"
+    }
+  ],
+  "residual_findings": [
+    "Nested sandbox mounts the managed parent temporary root read-only. The extra real-runner test expects to write its evidence there, consistent with DEV-FIX-04FD24BE25F62708. Keep the managed scratch boundary intact. Follow up in the runner fixture and verify the CI run."
+  ],
+  "follow_up": "Antigravity2 reviews this exact candidate. After integration, recheck the source and both Intraday cards against the active adapter, queue, worktree lease and new delivery evidence. The observed recoveries preceded this PR. No runtime promotion or acceptance claimed.",
+  "live_readback": "Read-only inspection before this PR, 2026-12-18 02:33-02:35 UTC. Each recovery references the matching resume event and identical cleared proof. Each new-generation owner event matched a worktree lease on task/<id>. Source #9026 advanced through account_retry_after, task_pending and task_leased. No new source commit yet at this snapshot. Daily reconcile handed off at 02:31:59Z, its later review_ready_dispatch belongs to the reviewer. Hosted acceptance DEV-2 synced dev. These are work-in-progress observations only."
+}
