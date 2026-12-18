@@ -178,7 +178,10 @@ def test_settled_return_scope_revision(blocked_return):
         api.sync_all(state, refresh_views=False)
     after = store.load_snapshot(blocked_return)["state"]
     saved = after["tasks"][0]
-    assert saved == source | dict(artifacts=paths, generation=3, last_update=saved["last_update"])
+    expected = source | dict(artifacts=paths, generation=3, last_update=saved["last_update"])
+    assert event["changes"]["review_requeue_intent"] == [expected.pop("review_requeue_intent"), None]
+    assert saved == expected
+    assert any(e["state"]["tasks"][0] == source for e in store.load_events(blocked_return))
     assert event["result_sha256"] == api.task_mutation_cas_digest(saved)
     assert after["blockers"] == before["blockers"] and saved["status"] == "blocked"
     refused(blocked_return, {"next": "stale update"}, expected_sha256=digest)
@@ -193,10 +196,9 @@ def test_settled_return_dispatch_after_resume(blocked_return, monkeypatch):
         revise(state, {"artifacts": task["artifacts"] + [MISSING_TEST]})
         api.sync_all(state, refresh_views=False)
 
-    # Only the normal reopen command mints the next dispatch intent. A bare
-    # status transition would leave a stale prior-generation outbox record.
+    # The revision archives the old receipt. Only reopen mints the next intent.
     revised = store.load_snapshot(blocked_return)["state"]["tasks"][0]
-    assert revised["status"] == "blocked" and revised["review_requeue_intent"] == history
+    assert revised["status"] == "blocked" and "review_requeue_intent" not in revised
     args = ["returned", "Run the newly admitted test"]
     monkeypatch.setenv("AI_NAME", "Codex2")
     preflight = api.prepare_external_mutation_preflight("reopen", revised, args)
@@ -413,8 +415,11 @@ def test_external_board_settled_return_scope(blocked_return, monkeypatch, tmp_pa
     after = store.load_snapshot(blocked_return)["state"]
     saved = after["tasks"][0]
     assert result["returned"] == saved
-    assert saved == original | dict(generation=3, next=plan["next"], last_update=saved["last_update"],
-                                    artifacts=original["artifacts"] + [MISSING_TEST])
+    row_expected = original | dict(generation=3, next=plan["next"], last_update=saved["last_update"],
+                                   artifacts=original["artifacts"] + [MISSING_TEST])
+    event, = [e for e in api.load_logs() if e["type"] == "dev_plan_revised"]
+    assert event["changes"]["review_requeue_intent"] == [row_expected.pop("review_requeue_intent"), None]
+    assert saved == row_expected
     assert after["blockers"] == before["blockers"]
     with pytest.raises(ValueError, match="stale plan"):
         board.commit(cfg, expected, [plan])
