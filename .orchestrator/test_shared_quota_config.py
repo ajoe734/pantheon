@@ -420,7 +420,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         policy["owner_fallbacks"] = {"Claude2": ["Codex", "Antigravity"]}
         # Isolate the deferred-vs-ready comparison by keeping Antigravity out
         # of Codex/Codex2 reviewer fallback chains here (transitive walk).
-        policy["reviewer_fallbacks"]["Codex"] = ["Claude", "Claude2"]
+        policy["reviewer_fallbacks"] = {"Codex": ["Claude", "Claude2"]}
         policy["reviewer_fallbacks"]["Codex2"] = ["Claude", "Claude2"]
         self.assertEqual(pair(state), ("Codex", "Claude"))
         fresh = self.healthy(("antigravity",))["delivery_health"]
@@ -495,7 +495,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         task.update(owner="Codex", reviewer="Claude", generation=2, status="review",
                     delivery_binding=binding)
         supervisor.write_status(self.config, {"tasks": [task]}, source="test-review-refresh")
-        self.config["worker_reassignment"]["reviewer_fallbacks"]["Claude"] = ["Antigravity"]
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity"]}
         fresh = self.healthy(("antigravity",))["delivery_health"]
         for bucket in ("accounts", "endpoints"):
             state["delivery_health"][bucket].update(fresh[bucket])
@@ -715,9 +715,8 @@ class SharedQuotaConfigTests(unittest.TestCase):
     def test_reopened_owner_prior_author_cannot_review(self):
         state, status, _, _, _, audit = self._reopened_owner_replay(previous="Claude")
         with mock.patch.dict(
-            self.config["worker_reassignment"]["reviewer_fallbacks"],
-            Codex=["Claude", "Claude2"],
-            Codex2=["Claude", "Claude2"],
+            self.config["worker_reassignment"],
+            reviewer_fallbacks={"Codex": ["Claude", "Claude2"], "Codex2": ["Claude", "Claude2"]},
         ):
             self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
             self.assertEqual(audit, [])
@@ -780,7 +779,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         # Even if every other family is terminal, no exception for the
         # replacement's sibling. A ready independent non-author can take it.
         self.fail_quota(state, supervisor.delivery_lane_for_agent(self.config, "claude2"))
-        self.config["worker_reassignment"]["reviewer_fallbacks"]["Claude"].append("Antigravity")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity"]}
         for lane in ("codex2", "antigravity"):
             fresh = self.healthy((lane,))["delivery_health"]
             for bucket in ("accounts", "endpoints"):
@@ -951,9 +950,10 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.config = self.source_config
         supervisor.validate_provider_accounts(self.config)
         policy = self.config["worker_reassignment"]
-        fallbacks = policy["reviewer_fallbacks"]
+        self.assertNotIn("reviewer_fallbacks", policy)
         for name in ("Codex", "Codex2"):
-            self.assertEqual(fallbacks[name], ["Claude", "Claude2", "Antigravity", "Antigravity2"])
+            targets = supervisor.reassignment_candidate_order(self.config, None, roots=[name], exclude={name})
+            self.assertLessEqual({"Claude", "Claude2", "Antigravity", "Antigravity2"}, set(targets))
         # Existing routing, permissions, and owner fallbacks remain intact.
         # Operator 2026-12-15: Codex2 moved to its own account.
         self.assertNotEqual(
@@ -1014,7 +1014,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
                     self.assertTrue((task, state) == before, "Selection must not mutate authority")
                     # Before the fix, Claude (quota) + Claude2 (author) had no eligible pair.
                     previous = copy.deepcopy(self.config)
-                    previous["worker_reassignment"]["reviewer_fallbacks"].update(
+                    previous["worker_reassignment"].setdefault("reviewer_fallbacks", {}).update(
                         Codex=["Claude", "Claude2"], Codex2=["Claude", "Claude2"]
                     )
                     self.assertIsNone(pair(state, previous))
