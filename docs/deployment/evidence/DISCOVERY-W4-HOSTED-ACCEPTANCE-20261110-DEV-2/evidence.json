@@ -9,12 +9,17 @@
   "root_cause_class": "RC2",
   "owner": "Antigravity2",
   "reviewer": "Claude2",
-  "dev_base": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
+  "dev_base": "7d360417ecbd9ecac22fa368385b74330c95ae45",
   "dev_sync": {
     "previous_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
     "preserved_implementation_commit": "913824b0232404610397a91bd6ae7d4949e2961c",
-    "synced_dev_base": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
-    "merge_commit": "a0063c9ce6de331ad54cb5dbb45134193b3ae945",
+    "synced_dev_base": "7d360417ecbd9ecac22fa368385b74330c95ae45",
+    "merge_commit": "ba9522567d9519c89f4d06bbd26a5eebbf929a46",
+    "prior_sync": {
+      "synced_dev_base": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
+      "merge_commit": "a0063c9ce6de331ad54cb5dbb45134193b3ae945",
+      "evidence_commit": "a16a1d1afe830bc58bfc094cf708374c66a768bd"
+    },
     "includes_prs": {
       "9023": "582a677dd31f7605f5d07a36059440d186381770",
       "9026": "459e4eef3833a499064dd79e8b66be76469181f6"
@@ -27,6 +32,30 @@
     "submitted_at": "2026-12-16T20:57:33Z",
     "verdict": "approved_on_prior_head_not_reused",
     "note": "保留 Claude2 對 913824b0232404610397a91bd6ae7d4949e2961c 的歷史審查裁決，不沿用舊簽核；同步最新 origin/dev 並更新證據後須由跨家族 reviewer 對新 HEAD 同版複審。"
+  },
+  "ci_verification": {
+    "workflow": "Branch CI Gate",
+    "run_id": 50249706102,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/50249706102",
+    "head_sha": "a16a1d1afe830bc58bfc094cf708374c66a768bd",
+    "conclusion": "success",
+    "jobs_passed": 14,
+    "jobs": [
+      "Runtime mirror guard",
+      "Commit trailers",
+      "Classify docs-only change",
+      "Python packaging provision",
+      "Test inventory guard",
+      "Service suites (misc)",
+      "Service suites (heavy installs)",
+      "Research suite",
+      "Service suites (postgres)",
+      "Test sweep (shard 0)",
+      "Test sweep (shard 1)",
+      "Service suites (runtime)",
+      "Smoke acceptance",
+      "Service suites"
+    ]
   },
   "artifacts_sha256": {
     "acceptance/discovery_evolution.py": "e5e5ee7a6b91b6a0546a84a52040a959c83c7ef7cde56679610efba85fa8e2e5",
