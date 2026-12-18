@@ -1,6 +1,7 @@
 """Independent mutation receipt tests for acceptance/discovery_evolution.py."""
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from services.evolution.dispatch_outbox import build_execution_approval_body, im
 from services.evolution.pool_evolution_scheduler import proposal
 from services.registry.strategy_artifact import strategy_artifact_checksum
 from services.registry.test_factor_rule import _sample_factor_rule_artifact
+from services.research.alpha_replication.evolution_executor import execute_mutate
 from services.research.alpha_replication.evolution_search import (
     RegistryVersionConflict,
     judge_child_out_of_sample,
@@ -716,4 +718,178 @@ def test_child_version_compared_against_parent_minor_and_patch(tmp_path):
     assert probe.evaluate(_export(tmp_path / "bad_parent", bad_parent), TENANT, PERSONA, False) == {
         "status": "pending",
         "reason": "invalid_parent_version",
+    }
+
+
+def test_version_conflict_retries_matches_official_allocator_contract():
+    default_retries = inspect.signature(run_mutation_decision).parameters["max_version_retries"].default
+    assert probe.VERSION_CONFLICT_RETRIES == max(1, default_retries)
+    assert "max_version_retries" not in inspect.signature(execute_mutate).parameters
+
+
+def test_cli_leading_conflict_enforces_version_floor_and_allows_skips_and_major_jump(tmp_path):
+    retire = sample("retire")
+    files = _assemble_generated_mutation_receipts(pass_slots=set(), fail_slots={1})
+    rows = files["run.json"]["evolution_result"]["children"]
+    assert rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    assert rows[1]["built"] is True and rows[1]["version"] == "1.4.0"
+
+    rc_valid, valid_report = _run_cli(tmp_path / "valid", files, retire)
+    assert rc_valid == 0
+    assert valid_report["child_oos"]["status"] == "passed"
+    assert valid_report["child_oos"]["judged"] == 1
+    assert valid_report["child_oos"]["gate_passed"] == 0
+    assert valid_report["retirement"]["status"] == "passed"
+
+    for bad_version in ("1.1.0", "1.2.0", "1.3.0"):
+        bad = deepcopy(files)
+        bad["run.json"]["evolution_result"]["children"][1]["version"] = bad_version
+        rc_bad, bad_report = _run_cli(tmp_path / f"bad_{bad_version}", bad, retire)
+        assert rc_bad == 1
+        assert bad_report["child_oos"] == {"status": "pending", "reason": "invalid_child_version"}
+        assert bad_report["retirement"]["status"] == "passed"
+
+    skipped = _assemble_generated_mutation_receipts(
+        pass_slots=set(),
+        fail_slots={1},
+        family_versions=lambda: ["1.2.0"],
+    )
+    skipped_rows = skipped["run.json"]["evolution_result"]["children"]
+    assert skipped_rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    assert skipped_rows[1]["version"] == "1.6.0"
+    rc_skip, skip_report = _run_cli(tmp_path / "skip", skipped, retire)
+    assert rc_skip == 0
+    assert skip_report["child_oos"]["status"] == "passed"
+    assert skip_report["child_oos"]["judged"] == 1
+
+    calls = 0
+
+    def jump_after_leading_conflict():
+        nonlocal calls
+        calls += 1
+        return [] if calls <= 3 else ["2.0.0"]
+
+    jumped = _assemble_generated_mutation_receipts(
+        pass_slots=set(),
+        fail_slots={1},
+        family_versions=jump_after_leading_conflict,
+    )
+    jumped_rows = jumped["run.json"]["evolution_result"]["children"]
+    assert jumped_rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    assert jumped_rows[1]["version"] == "2.1.0"
+    rc_jump, jump_report = _run_cli(tmp_path / "jump", jumped, retire)
+    assert rc_jump == 0
+    assert jump_report["child_oos"]["status"] == "passed"
+    assert jump_report["child_oos"]["judged"] == 1
+
+
+def test_cli_mid_batch_conflict_enforces_version_floor_and_allows_skips_and_major_jump(tmp_path):
+    retire = sample("retire")
+    files = _assemble_generated_mutation_receipts(pass_slots={0}, fail_slots={2})
+    rows = files["run.json"]["evolution_result"]["children"]
+    assert rows[0]["built"] is True and rows[0]["version"] == "1.1.0"
+    assert rows[1] == {"index": 1, "built": False, "error": "version_allocation_conflict"}
+    assert rows[2]["built"] is True and rows[2]["version"] == "1.5.0"
+
+    rc_valid, valid_report = _run_cli(tmp_path / "valid", files, retire)
+    assert rc_valid == 0
+    assert valid_report["child_oos"]["status"] == "passed"
+    assert valid_report["child_oos"]["judged"] == 2
+    assert valid_report["child_oos"]["gate_passed"] == 1
+    assert valid_report["retirement"]["status"] == "passed"
+
+    for bad_version in ("1.2.0", "1.3.0", "1.4.0"):
+        bad = deepcopy(files)
+        bad["run.json"]["evolution_result"]["children"][2]["version"] = bad_version
+        rc_bad, bad_report = _run_cli(tmp_path / f"bad_{bad_version}", bad, retire)
+        assert rc_bad == 1
+        assert bad_report["child_oos"] == {"status": "pending", "reason": "invalid_child_version"}
+        assert bad_report["retirement"]["status"] == "passed"
+
+    calls = 0
+
+    def jump_after_mid_conflict():
+        nonlocal calls
+        calls += 1
+        return [] if calls <= 4 else ["2.0.0"]
+
+    jumped = _assemble_generated_mutation_receipts(
+        pass_slots={0},
+        fail_slots={2},
+        family_versions=jump_after_mid_conflict,
+    )
+    jumped_rows = jumped["run.json"]["evolution_result"]["children"]
+    assert jumped_rows[0]["version"] == "1.1.0"
+    assert jumped_rows[1] == {"index": 1, "built": False, "error": "version_allocation_conflict"}
+    assert jumped_rows[2]["version"] == "2.1.0"
+    rc_jump, jump_report = _run_cli(tmp_path / "jump", jumped, retire)
+    assert rc_jump == 0
+    assert jump_report["child_oos"]["status"] == "passed"
+    assert jump_report["child_oos"]["judged"] == 2
+    assert jump_report["child_oos"]["gate_passed"] == 1
+
+
+def test_consecutive_conflicts_and_nonzero_parent_patch_accumulate_floor(tmp_path):
+    consecutive = _assemble_generated_mutation_receipts(pass_slots=set(), fail_slots={2})
+    c_rows = consecutive["run.json"]["evolution_result"]["children"]
+    assert c_rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    assert c_rows[1] == {"index": 1, "built": False, "error": "version_allocation_conflict"}
+    assert c_rows[2]["built"] is True and c_rows[2]["version"] == "1.7.0"
+    assert probe.evaluate(_export(tmp_path / "consec_valid", consecutive), TENANT, PERSONA, False)["status"] == "passed"
+
+    for bad_version in ("1.4.0", "1.6.0"):
+        bad = deepcopy(consecutive)
+        bad["run.json"]["evolution_result"]["children"][2]["version"] = bad_version
+        assert probe.evaluate(_export(tmp_path / f"consec_bad_{bad_version}", bad), TENANT, PERSONA, False) == {
+            "status": "pending",
+            "reason": "invalid_child_version",
+        }
+
+    nonzero = _assemble_generated_mutation_receipts(pass_slots=set(), fail_slots={1}, parent_version="1.2.3")
+    n_rows = nonzero["run.json"]["evolution_result"]["children"]
+    assert n_rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    assert n_rows[1]["built"] is True and n_rows[1]["version"] == "1.6.0"
+    assert probe.evaluate(_export(tmp_path / "nonzero_valid", nonzero), TENANT, PERSONA, False)["status"] == "passed"
+
+    bad_nonzero = deepcopy(nonzero)
+    bad_nonzero["run.json"]["evolution_result"]["children"][1]["version"] = "1.5.0"
+    assert probe.evaluate(_export(tmp_path / "nonzero_bad", bad_nonzero), TENANT, PERSONA, False) == {
+        "status": "pending",
+        "reason": "invalid_child_version",
+    }
+
+
+def test_non_conflict_build_error_preserves_version_floor(tmp_path):
+    retire = sample("retire")
+
+    leading = _assemble_generated_mutation_receipts(pass_slots=set(), fail_slots={1})
+    l_rows = leading["run.json"]["evolution_result"]["children"]
+    l_rows[0]["error"] = "structural child failed artifact validation: bad"
+    l_rows[1]["version"] = "1.1.0"
+    rc_l, rep_l = _run_cli(tmp_path / "leading_non_conflict", leading, retire)
+    assert rc_l == 0
+    assert rep_l["child_oos"]["status"] == "passed"
+    assert rep_l["child_oos"]["judged"] == 1
+
+    mid = _assemble_generated_mutation_receipts(pass_slots={0}, fail_slots={2})
+    m_rows = mid["run.json"]["evolution_result"]["children"]
+    m_rows[1]["error"] = "structural child failed artifact validation: bad"
+    m_rows[2]["version"] = "1.2.0"
+    rc_m, rep_m = _run_cli(tmp_path / "mid_non_conflict", mid, retire)
+    assert rc_m == 0
+    assert rep_m["child_oos"]["status"] == "passed"
+    assert rep_m["child_oos"]["judged"] == 2
+
+    mixed = _assemble_generated_mutation_receipts(pass_slots=set(), fail_slots={2})
+    x_rows = mixed["run.json"]["evolution_result"]["children"]
+    assert x_rows[0] == {"index": 0, "built": False, "error": "version_allocation_conflict"}
+    x_rows[1]["error"] = "structural child failed artifact validation: bad"
+    x_rows[2]["version"] = "1.4.0"
+    assert probe.evaluate(_export(tmp_path / "mixed_valid", mixed), TENANT, PERSONA, False)["status"] == "passed"
+
+    mixed_bad = deepcopy(mixed)
+    mixed_bad["run.json"]["evolution_result"]["children"][2]["version"] = "1.3.0"
+    assert probe.evaluate(_export(tmp_path / "mixed_bad", mixed_bad), TENANT, PERSONA, False) == {
+        "status": "pending",
+        "reason": "invalid_child_version",
     }

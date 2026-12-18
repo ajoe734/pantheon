@@ -20,6 +20,8 @@ from services.evolution.dispatch_outbox import immutable_decision_fingerprint
 from services.evolution.pool_evolution_scheduler import VARIANTS, proposal
 
 WORKER = "evolution-dispatch-worker"
+# Matches evolution_search.run_mutation_decision default max_version_retries used by execute_mutate.
+VERSION_CONFLICT_RETRIES = 3
 
 
 class Pending(ValueError):
@@ -334,8 +336,10 @@ class Snapshot:
             match(child, index=i)
             require("built" in child and type(child["built"]) is bool, "mismatch_built")
             if child["built"] is False:
-                identifier(child["error"])
+                error = identifier(child["error"])
                 require(set(child) == {"index", "built", "error"}, "contradictory_unbuilt_child")
+                if error == "version_allocation_conflict":
+                    previous = (previous[0], previous[1] + VERSION_CONFLICT_RETRIES, 0)
                 continue
             require("error" not in child, "contradictory_built_child")
             if "mutation" in child:
