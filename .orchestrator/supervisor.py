@@ -6270,7 +6270,6 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings.setdefault("enabled", False)
     settings.setdefault("max_reassignments_per_cycle", 4)
     settings.setdefault("owner_fallbacks", {})
-    settings.setdefault("reviewer_fallbacks", {})
     return settings
 
 
@@ -6354,16 +6353,20 @@ def normalized_mapping_values(mapping: dict[str, Any], key: str) -> list[str]:
     return []
 
 
-def known_agent_display_names(config: dict[str, Any]) -> set[str]:
-    names: set[str] = set()
+def registered_agent_names(config: dict[str, Any]) -> list[str]:
+    names: dict[str, None] = {}
     for agent_id, agent in (config.get("agents", {}) or {}).items():
         if agent_is_dispatch_slot(agent):
             continue
         display_name = str(agent.get("display_name") or agent.get("name") or agent_id).strip()
         if not display_name or "legacy alias" in display_name.lower():
             continue
-        names.add(display_name)
-    return names
+        names[display_name] = None
+    return list(names)
+
+
+def known_agent_display_names(config: dict[str, Any]) -> set[str]:
+    return set(registered_agent_names(config))
 
 
 
@@ -6397,17 +6400,12 @@ def review_only_owner_block(
 
 def reassignment_candidate_order(
     config: dict[str, Any],
-    mapping: dict[str, Any],
+    mapping: dict[str, Any] | None,
     *,
     roots: list[str],
     exclude: set[str] | None = None,
 ) -> list[str]:
-    """Return only the configured, cycle-safe fallback allow-list.
-
-    Assignment recovery may change responsibility but not task scope.  The
-    configured graph therefore defines the complete set of permitted targets;
-    a healthy but unrelated roster lane is not an implicit fallback.
-    """
+    """An absent review graph uses live lanes. Explicit maps remain binding."""
 
     excluded = {
         canonical_agent_name(config, name).casefold()
@@ -6416,7 +6414,14 @@ def reassignment_candidate_order(
     }
     ordered: list[str] = []
     seen: set[str] = set(excluded)
-    configured = bounded_fallback_candidates(config, mapping, roots=roots)
+    if mapping is None:
+        configured = [
+            name for name in registered_agent_names(config)
+            if not reviewer_is_explicit_human_gate(name)
+            and agent_dispatch_capacity(config, normalize_agent_id(name)) > 0
+        ]
+    else:
+        configured = bounded_fallback_candidates(config, mapping, roots=roots)
     for raw_name in configured:
         name = canonical_agent_name(config, raw_name)
         key = name.casefold()
@@ -6518,25 +6523,10 @@ def reviewer_fallback_search_order(
     owner: str,
     candidate_owner: str,
 ) -> list[str]:
-    """Reviewer fallback chain :func:`plan_task_assignment_pair` walks for an
-    owner reassignment, past its fixed seed (the incumbent reviewer).
-
-    Single definition shared with :func:`unavailable_assignment_fallback_refresh_targets`.
-    A second, hand-maintained copy of this traversal previously covered only
-    owner-side fallbacks when requesting live health refreshes, so a reviewer
-    whose cached health had gone stale (no dispatch had touched it recently)
-    was never re-probed and silently starved every owner reassignment attempt
-    that needed it -- diagnosed 2026-08-17 on AGORA-HOSTED-SERVICE-PROOF-20260815
-    after Codex2 hit a durable quota_terminal state: the planner correctly
-    found Codex as a viable new owner but could never pair it with a reviewer
-    because Claude's (and then Claude2's) health had never been refreshed.
-    """
-
-    reviewer_mapping = settings.get("reviewer_fallbacks", {}) or {}
-    # Implementation eligibility does not grant reviewer eligibility.
-    return bounded_fallback_candidates(
+    """Share reviewer discovery between health refresh and assignment."""
+    return reassignment_candidate_order(
         config,
-        reviewer_mapping,
+        settings.get("reviewer_fallbacks"),
         roots=[name for name in (reviewer, owner, candidate_owner) if name],
     )
 
@@ -10923,7 +10913,7 @@ def _has_eligible_cross_family_reviewer_fallback(
     settings = worker_reassignment_settings(config)
     candidates = reassignment_candidate_order(
         config,
-        settings.get("reviewer_fallbacks", {}) or {},
+        settings.get("reviewer_fallbacks"),
         roots=[reviewer, owner, previous_reviewer, previous_owner],
         exclude={reviewer, owner, lost_agent},
     )
@@ -11793,13 +11783,13 @@ def unavailable_assignment_fallback_refresh_targets(
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
         role = ""
         unavailable_actor = ""
-        mapping: dict[str, Any] = {}
+        mapping: dict[str, Any] | None = {}
         excluded: set[str] = set()
         if task_status in review_statuses and not reviewer_is_explicit_human_gate(reviewer):
             if assignment_terminal_unavailability(config, state, reviewer):
                 role = "reviewer"
                 unavailable_actor = reviewer
-                mapping = settings.get("reviewer_fallbacks", {}) or {}
+                mapping = settings.get("reviewer_fallbacks")
                 excluded = {owner, reviewer}
         elif task_status in eligible_owner_statuses:
             if assignment_terminal_unavailability(config, state, owner):
@@ -12006,7 +11996,7 @@ def zero_fleet_assignment_refresh_targets(
                 reviewer_exclude = {reviewer, owner} | ({lost_agent} if lost_agent else set())
                 for candidate in reassignment_candidate_order(
                     config,
-                    settings.get("reviewer_fallbacks", {}) or {},
+                    settings.get("reviewer_fallbacks"),
                     roots=reviewer_recovery_roots,
                     exclude=reviewer_exclude,
                 ):
@@ -12385,7 +12375,7 @@ def reconcile_unavailable_assignments(
         if role == "reviewer":
             candidates = reassignment_candidate_order(
                 config,
-                settings.get("reviewer_fallbacks", {}) or {},
+                settings.get("reviewer_fallbacks"),
                 roots=[reviewer],
                 exclude={owner, reviewer},
             )
@@ -14494,7 +14484,7 @@ def worker_recovery_assignment_pair(
     if role == "reviewer":
         reviewer_candidates = reassignment_candidate_order(
             config,
-            settings.get("reviewer_fallbacks", {}) or {},
+            settings.get("reviewer_fallbacks"),
             roots=[reviewer, owner, previous_reviewer, previous_owner],
             exclude={reviewer, owner, lost_agent},
         )

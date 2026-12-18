@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-C0BE612682212CC0",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "problem": "RC3 WP3.5 / ooda-evidence-test-output-isolation",
+  "return_to": {
+    "task_id": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
+    "location": "Residual finding on tracked OODA and Persona ABC proofs being rewritten during E2E runs.",
+    "scope": "Test isolation only. #9009 retains its candidate and external acceptance. #9058 owns the separate MPO-003-V2 test."
+  },
+  "original_base": "efb626990110e72199fdb0bcd9410297e232723a",
+  "base": "7d360417ecbd9ecac22fa368385b74330c95ae45",
+  "source_commit": "1dbb8108ec06ac578611817943ffcd61b471af90",
+  "tests": {
+    "C": {"path": "tests/e2e/test_full_ooda_packet_closure.py", "blob": "150f690643c29eb495c0c81596bcef92050c5e2b"},
+    "P": {"path": "tests/e2e/test_persona_abc_ooda_evidence_chain.py", "blob": "e3a4d9cbcd4b79a5df003c0bf40d9a0403224400"}
+  },
+  "tracked_proofs": [
+    {"path": "support/evidence/OODA-E2E-PROOF/full_packet.json", "bytes": 10390, "sha256": "bf8ddbe01902252e5d284f4edc04e5f083e53902c83e8844a00de35dbc8ad0d7"},
+    {"path": "support/evidence/OODA-E2E-PROOF/closure_summary.md", "bytes": 3677, "sha256": "53181a93f5cbcf8571bcfc45588c2b27608a3b1264d498bfc291964d388b0296"},
+    {"path": "support/evidence/MPOS-P1-PER-002/full_packet.json", "bytes": 7297, "sha256": "287c0cbc2a7c17c49908790ec1d474755c77cf6e9410c2aee093028aa1de7318"}
+  ],
+  "baseline": {
+    "isolation": "Old tests ran only in detached git clones inside mktemp -d. All three SHA256 values matched before and after each reproduction. Identical writes were visible in stat timestamps even with empty git status --porcelain.",
+    "base": "P passed (1 passed, 0 skipped), rewriting the packet. C failed (1 failed, 0 skipped) before writing at OODA-E2E-001. Calling the original write_evidence(build_full_packet(recorded_transition_test_run)) in this clone rewrote both closure files. That writer check used recorded input only.",
+    "historical_control": "15b4578a2e24cc2f736a9ee1b2f12ef3bb05e64c",
+    "control_reason": "This isolated revision has identical unmodified C, P and three tracked proofs per git diff. Both tests reached their writers with the older service contracts. The control does not establish current dev acceptance.",
+    "control_command": "TMPDIR=$(mktemp -d) timeout 100 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q -ra --tb=short \"$C\" \"$P\"",
+    "control_result": {"passed": 2, "failed": 0, "skipped": 0, "exit": 0},
+    "control_mtime_utc_2026_12_18_in_tracked_order": {
+      "before": ["07:05:27.619016607", "07:05:27.619016607", "07:05:27.616192027"],
+      "after": ["07:05:37.501475222", "07:05:37.501799612", "07:05:37.574512121"]
+    }
+  },
+  "before_9061": {
+    "commit": "7d97867716687f1cf580d8963c20b181e8e7840d",
+    "result": "At original_base with the patched test blobs, P passed four times. C stopped four times at the unauthenticated OODA-E2E-001 read. Running OODA-E2E-004 separately revealed two failures from retired approver arguments. See the same manifest at this commit for the old run matrix and writer-only control.",
+    "resolution": "PR #9061 fixed authenticated source reads and bound approvals to Governance decisions. Both modules passed individually and inside every closure below."
+  },
+  "verification": {
+    "tested_merge": "3a49f6829777b5d96801df7eeccc296380315b38",
+    "setup": "Clean task worktree. Python 3.12.3 and pytest 9.2.0 via python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)/venv\" --print-python. Set PY to the returned interpreter.",
+    "args": {
+      "S": "tests/e2e/test_source_to_strategy_spec.py",
+      "A": "tests/e2e/test_admission_to_deployment_plan.py",
+      "C": "tests/e2e/test_full_ooda_packet_closure.py",
+      "P": "tests/e2e/test_persona_abc_ooda_evidence_chain.py",
+      "R": "tests/docs/test_persona_oss_interaction_audit.py::test_persona_oss_report_cites_existing_proof_tests",
+      "B": "tests/e2e/test_persona_oss_100_alpha_seed_roundtrips.py::test_100_roundtrip_specs_are_distinct_and_repo_seed_backed",
+      "L": "tests/e2e/test_deployment_plan_to_paper_run.py"
+    },
+    "replay": "Expand each row into positional arguments in the listed order. Use a fresh out=$(mktemp -d) per row.",
+    "command": "TMPDIR=\"$out\" PYTHONDONTWRITEBYTECODE=1 PANTHEON_VECTORBT_BACKEND=stub PYTHONPATH=\"$PWD/integrations/lean\" timeout 100 \"$PY\" -m pytest -q -ra --tb=short --basetemp \"$out/top\" \"$@\"",
+    "counting": "A temporary reporting plugin on PYTHONPATH loaded through PYTEST_PLUGINS in parent and child processes. pytest_runtest_logreport and pytest_sessionfinish recorded node ids, outcomes, collection counts and exit codes. Each collected test had a passing call and no failed or skipped phase. The passed field counts only the parent. transition_passes lists actual child passes for OODA-E2E-001 through 006 in order. Every closure ran 23 child tests.",
+    "proof_mtime_ns_in_tracked_order": ["1797577344171726824", "1797577344171726824", "1797577344169239624"],
+    "after_each_run": "Before and after every row, each tracked_proofs SHA256, byte size and mtime_ns matched. git diff --exit-code HEAD on those paths and git status --porcelain --untracked-files=all were empty. Each generated packet and summary matched its tracked counterpart byte for byte.",
+    "outputs": "Count and sum regular files below top, excluding symlinks and separate subprocess scratch space. Inspect both test directories independently. After each row remove its TemporaryDirectory under worker TMPDIR and verify absence and clean worktree again.",
+    "runs": [
+      {"args": ["S"], "passed": 1, "transition_passes": [], "failed": 0, "skipped": 0, "exit": 0, "output_files": 13, "output_bytes": 133197, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["A"], "passed": 3, "transition_passes": [], "failed": 0, "skipped": 0, "exit": 0, "output_files": 0, "output_bytes": 0, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["C"], "passed": 1, "transition_passes": [1, 1, 4, 3, 6, 8], "failed": 0, "skipped": 0, "exit": 0, "output_files": 2, "output_bytes": 14067, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["P"], "passed": 1, "transition_passes": [], "failed": 0, "skipped": 0, "exit": 0, "output_files": 2, "output_bytes": 10691, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["C"], "passed": 1, "transition_passes": [1, 1, 4, 3, 6, 8], "failed": 0, "skipped": 0, "exit": 0, "output_files": 2, "output_bytes": 14067, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["P"], "passed": 1, "transition_passes": [], "failed": 0, "skipped": 0, "exit": 0, "output_files": 2, "output_bytes": 10691, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["C", "P"], "passed": 2, "transition_passes": [1, 1, 4, 3, 6, 8], "failed": 0, "skipped": 0, "exit": 0, "output_files": 4, "output_bytes": 24758, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["P", "C"], "passed": 2, "transition_passes": [1, 1, 4, 3, 6, 8], "failed": 0, "skipped": 0, "exit": 0, "output_files": 4, "output_bytes": 24758, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true},
+      {"args": ["R", "B", "L"], "passed": 8, "transition_passes": [], "failed": 0, "skipped": 0, "exit": 0, "output_files": 0, "output_bytes": 0, "proofs_unchanged": true, "worktree_clean": true, "tmp_removed": true}
+    ],
+    "readers": "Searched Python, shell, workflow and TypeScript sources for the proof names, packet IDs, test modules and write_evidence calls. No external caller needs the old writer signature or refreshed files. C retains the summary audit_refs string as packet data. Persona readers use P as source text. validate_alpha_seed_sources() passed.",
+    "preservation": "AST comparison to base preserved all 16 C and 25 P assert statements after normalizing the summary variable name. The transition runner, packet builder and summary renderer were unchanged. git diff --check origin/dev...HEAD passed."
+  },
+  "runtime_budget": {
+    "cadence": "Only when pytest invokes each test. No scheduled work.",
+    "per_successful_invocation": "C writes full_packet.json (10390 bytes) and closure_summary.md (3677 bytes). P writes full_packet.json (7297 bytes) alongside the existing per-002-proposals.jsonl (3394 bytes). Measured total for the pair is four files, 24758 bytes.",
+    "cap_and_cleanup": "Two fixed filenames per test in separate pytest tmp_path directories. Standard pytest retention and supervisor cleanup of worker TMPDIR remove them.",
+    "hosted": "Zero jobs, writes, files and bytes per day. No hosted storage allocation or cleanup."
+  },
+  "residual_findings": []
+}

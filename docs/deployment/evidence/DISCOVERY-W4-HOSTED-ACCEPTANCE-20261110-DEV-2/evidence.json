@@ -1,0 +1,181 @@
+{
+  "task": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+  "development_for": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110",
+  "previous_delivery": {
+    "task": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV",
+    "pr": 8927,
+    "merge_commit": "5ddd7f56f8e5d5b979bc2a2aa9ca9c223b1c9892"
+  },
+  "root_cause_class": "RC2",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "dev_base": "7d360417ecbd9ecac22fa368385b74330c95ae45",
+  "dev_sync": {
+    "previous_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+    "preserved_implementation_commit": "913824b0232404610397a91bd6ae7d4949e2961c",
+    "synced_dev_base": "7d360417ecbd9ecac22fa368385b74330c95ae45",
+    "merge_commit": "ba9522567d9519c89f4d06bbd26a5eebbf929a46",
+    "prior_sync": {
+      "synced_dev_base": "7ce1af581aeb8b910ffdc99128d3b78e92e0f488",
+      "merge_commit": "a0063c9ce6de331ad54cb5dbb45134193b3ae945",
+      "evidence_commit": "a16a1d1afe830bc58bfc094cf708374c66a768bd"
+    },
+    "includes_prs": {
+      "9023": "582a677dd31f7605f5d07a36059440d186381770",
+      "9026": "459e4eef3833a499064dd79e8b66be76469181f6"
+    }
+  },
+  "historical_review": {
+    "reviewer": "Claude2",
+    "reviewed_head": "913824b0232404610397a91bd6ae7d4949e2961c",
+    "github_review_id": "PRR_kwDOR5tTNs8AAAABfEtkLg",
+    "submitted_at": "2026-12-16T20:57:33Z",
+    "verdict": "approved_on_prior_head_not_reused",
+    "note": "保留 Claude2 對 913824b0232404610397a91bd6ae7d4949e2961c 的歷史審查裁決，不沿用舊簽核；同步最新 origin/dev 並更新證據後須由跨家族 reviewer 對新 HEAD 同版複審。"
+  },
+  "prior_reopens_addressed": [
+    {
+      "reviewer": "Codex",
+      "reopened_head": "1e3a5566346ab2d875b3c54647f5e3c6bd33206c",
+      "github_review_id": 6407091122,
+      "finding": "Snapshot.verdicts 僅檢查非空與重複，未依分配器契約檢核建成子代版本格式及遞增序。",
+      "fix": "新增 semver() 驗證三段無前導零 ASCII 數字，強制 built=true 子代滿足 patch==0、minor>=1 及嚴格遞增 (major, minor)。"
+    },
+    {
+      "reviewer": "Codex",
+      "reopened_head": "19f2e1ed56af7e7f1b2fab5ce13d5388e171bde3",
+      "github_review_id": 6407315026,
+      "finding": "Snapshot.verdicts 在 version_allocation_conflict 直接 continue，漏算每次衝突於 evolution_search.py:451-476（max_version_retries=3）在 taken 占用的 3 個版本。",
+      "fix": "新增 VERSION_CONFLICT_RETRIES=3，於 built=false 且 error=='version_allocation_conflict' 時累計 previous=(previous[0], previous[1]+VERSION_CONFLICT_RETRIES, 0)。"
+    }
+  ],
+  "reopen_addressed": {
+    "reviewer": "Codex",
+    "reopened_head": "4649247dd75c0a94d155963ba790f38edb232ea3",
+    "github_review_id": 6407496470,
+    "finding": "Snapshot.verdicts 對 error=='family_tried' 直接 continue；但 evolution_search.py:447-449 在家族總試驗達 500 次寫入 family_tried 後立即 break，後續不可能再有建成、判決或註冊列。以 _assemble_generated_mutation_receipts 將 children[0].error 改為 family_tried 時正式 CLI 仍 exit 0 且採計後續判決。",
+    "fix": "在 Snapshot.verdicts 對 built=false 且 error=='family_tried' 強制 require(i == len(children) - 1, 'family_tried_not_terminal')，拒絕首筆或中段出現 family_tried 且後面仍有任何列的批次、不採計後續判決；保留末筆（index 49）合法終止、一般建置錯誤與 version_allocation_conflict 正反回歸。"
+  },
+  "ci_verification": {
+    "workflow": "Branch CI Gate",
+    "run_id": 50249706102,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/50249706102",
+    "head_sha": "a16a1d1afe830bc58bfc094cf708374c66a768bd",
+    "conclusion": "success",
+    "jobs_passed": 14,
+    "note": "歷史 synced-dev HEAD 的 CI 綠燈記錄；本輪新增提交將另由 PR #9024 CI 重新驗證。"
+  },
+  "artifacts_sha256": {
+    "acceptance/discovery_evolution.py": "b74b8a718d2e9a0faa691ce31cf746b500859f939c53550abb480fe73b247a11",
+    "acceptance/test_discovery_evolution_mutation_receipts.py": "d5adb54009cc1469321b28d4c65d4bb8d7f4eb582bd14344dd12a3c6d0ac14b2"
+  },
+  "scope": "僅修正離線唯讀 W4 演化探針 Snapshot.verdicts 忽略未建成子代矛盾、未檢核建成子代版本格式／順序、漏算 version_allocation_conflict 版本下限及未禁止 family_tried 非終止列的漏洞，並補齊正式 mutation 產生器與 CLI 正反回歸測試（含早停短批、首筆／中段 family_tried、末筆合法終止、一般建置錯誤與版本衝突）。未操作 hosted、交易、資金、真人核准，亦未修改原卡 DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110 或 W3 相關服務。",
+  "hand_back": {
+    "target_task": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110",
+    "entrypoint": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant \"$TENANT\" --persona \"$PERSONA\" --child \"$CHILD_DIR\" --retirement \"$RETIRE_DIR\" --pool-writer \"$AUTOMATIC_PERSONA_WRITER_ID\"",
+    "preserves_8927": "保留 PR #8927 的 child_oos 與 retirement 雙見證機制、retrain/mutate/retire 既有契約、50 變體批次與 registry_writebacks 要求。",
+    "fix_summary": "Snapshot.verdicts 對 built=false 子代驗證 error 為非空識別字且鍵集合嚴格等於 {\"index\", \"built\", \"error\"}；對 error=='family_tried' 強制為批次最後一列（i == len(children) - 1），否則以 family_tried_not_terminal 拒絕且不採計後續判決；對 error=='version_allocation_conflict' 累計 VERSION_CONFLICT_RETRIES=3 至版本下限（保留其他錯誤不推進下限）；對 built=true 子代禁止攜帶 error，驗證 verdict.passed、registered==verdict.passed、mutation descriptor 及 semver() 嚴格遞增版本序。",
+    "caveat": "合成與離線樣本僅供探針單元與 CLI 回歸，不能代替 W3 或原卡 DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110 的 hosted 驗收。"
+  },
+  "pre_fix_reproduction": {
+    "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+    "generator_contract": {
+      "source": "services/research/alpha_replication/evolution_search.py:run_mutation_decision",
+      "built_keys": ["built", "index", "mutation", "registered", "verdict", "version"],
+      "unbuilt_keys": ["built", "error", "index"],
+      "unbuilt_sample": {"index": 2, "built": false, "error": "version_allocation_conflict"},
+      "family_tried_break": "lines 447-449: append {index, built: False, error: 'family_tried'} then break"
+    },
+    "cli_command": ".venv-pantheon/bin/python -B -m acceptance.discovery_evolution --tenant tenant-A --persona persona-A --child <child_dir> --retirement <retire_dir> --pool-writer pool-worker",
+    "cases": {
+      "baseline_mutate_false": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "unbuilt_slot1_registered_true": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "unbuilt_slot1_passing_verdict": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "unbuilt_slot1_registered_true_and_passing_verdict": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_1e3a556634_rejected_child_invalid_version": {"head_sha": "1e3a5566346ab2d875b3c54647f5e3c6bd33206c", "exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_1e3a556634_rejected_1_3_0_before_registered_1_2_0": {"head_sha": "1e3a5566346ab2d875b3c54647f5e3c6bd33206c", "exit_code": 0, "child_oos": {"status": "passed", "judged": 2, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_19f2e1ed56_leading_conflict_slot1_1_1_0": {"head_sha": "19f2e1ed56af7e7f1b2fab5ce13d5388e171bde3", "exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_19f2e1ed56_mid_conflict_slot2_1_2_0": {"head_sha": "19f2e1ed56af7e7f1b2fab5ce13d5388e171bde3", "exit_code": 0, "child_oos": {"status": "passed", "judged": 2, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_4649247dd7_leading_family_tried_pass_slot1": {"head_sha": "4649247dd75c0a94d155963ba790f38edb232ea3", "exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_4649247dd7_leading_family_tried_fail_slot1": {"head_sha": "4649247dd75c0a94d155963ba790f38edb232ea3", "exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "reopened_4649247dd7_mid_family_tried_slot1_built_slot2": {"head_sha": "4649247dd75c0a94d155963ba790f38edb232ea3", "exit_code": 0, "child_oos": {"status": "passed", "judged": 2, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+      "real_generator_total_500_children": {"children": [{"index": 0, "built": false, "error": "family_tried"}], "passed": []}
+    }
+  },
+  "post_fix_behavior": {
+    "baseline_mutate_false": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "baseline_mutate_true": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "baseline_retrain_false": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "baseline_retrain_true": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "unbuilt_slot1_registered_true": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "contradictory_unbuilt_child"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "unbuilt_slot1_passing_verdict": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "contradictory_unbuilt_child"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "unbuilt_slot1_registered_true_and_passing_verdict": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "contradictory_unbuilt_child"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "early_short_slot0": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "incomplete_mutation_search"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "early_short_slot1": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "incomplete_mutation_search"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "leading_family_tried_pass_slot1": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "family_tried_not_terminal"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "leading_family_tried_fail_slot1": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "family_tried_not_terminal"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "mid_family_tried_built_slot2": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "family_tried_not_terminal"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "mid_family_tried_unbuilt_tail": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "family_tried_not_terminal"}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "terminal_family_tried_pass": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 1}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "terminal_family_tried_fail": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "general_build_err_conflict_terminal_ft": {"exit_code": 0, "child_oos": {"status": "passed", "judged": 1, "gate_passed": 0}, "retirement": {"status": "passed", "removed": "parent", "published_version": 2}},
+    "empty_isolated": {"exit_code": 1, "child_oos": {"status": "pending", "reason": "no_sample"}, "retirement": {"status": "pending", "reason": "no_sample"}}
+  },
+  "validation": [
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_evolution_mutation_receipts.py --disable-warnings",
+      "exit": 0,
+      "passed": 90,
+      "warnings": 4
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_evolution.py --disable-warnings",
+      "exit": 0,
+      "passed": 113,
+      "warnings": 4
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_evolution.py acceptance/test_discovery_evolution_mutation_receipts.py acceptance/test_discovery_pipeline_day.py --disable-warnings",
+      "exit": 0,
+      "passed": 311,
+      "warnings": 4
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_search.py services/research/alpha_replication/test_evolution_executor_case_file.py services/evolution/test_auto_consumer.py --disable-warnings",
+      "exit": 0,
+      "passed": 78,
+      "warnings": 245
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_evolution_gate_executor.py --disable-warnings",
+      "exit": 0,
+      "passed": 8,
+      "warnings": 91
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -B -m acceptance.discovery_evolution (4 baselines + 3 unbuilt + 2 early short + 4 leading/mid family_tried + 3 terminal/general+conflict + empty)",
+      "exit": 0,
+      "cases_verified": 17
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+      "exit": 0
+    }
+  ],
+  "hosted": {
+    "status": "pending",
+    "note": "本任務僅完成離線探針修復與單元/CLI 回歸；W3 及 hosted 環境實際收據與驗收仍由原卡 DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110 承接。"
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "唯讀離線 CLI，僅輸出 JSON 至 stdout，不寫入持久檔案。"
+  },
+  "residual_findings": []
+}

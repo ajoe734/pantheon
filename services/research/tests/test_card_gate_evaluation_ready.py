@@ -574,15 +574,27 @@ def test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_un
         state_path=tmp_path / "hb" / "state.json", seed_store_path=tmp_path / "s", authority=FakeAuthority(),
         admission_store=ReplicationAdmissionStore(tmp_path))
     config.evaluation_heartbeat_seconds, config.evaluation_max_seconds = 0.05, 0.4
-    path = tmp_path / "hb" / "state.json"
-    before = path.stat().st_mtime
-    with _evaluation_guard(config, state, store)():
-        time.sleep(0.2)
-        assert path.stat().st_mtime > before  # fresh during the evaluation
-        time.sleep(0.5)  # a hung evaluation: past the bound the heartbeat has stopped
-        stopped_at = path.stat().st_mtime
+    before = store.path.stat().st_mtime_ns
+    first_saved = threading.Event()
+    heartbeat = None
+    save = store.save
+
+    def observe_save(current: ControllerState) -> None:
+        nonlocal heartbeat
+        save(current)
+        if not first_saved.is_set():
+            heartbeat = threading.current_thread()
+            first_saved.set()
+
+    with mock.patch.object(store, "save", observe_save), _evaluation_guard(config, state, store)():
+        # A save started before the deadline can still be flushing when the test thread wakes.
+        assert first_saved.wait(timeout=2), "no evaluation heartbeat was saved"
+        assert store.path.stat().st_mtime_ns > before
+        time.sleep(0.5)  # keep the evaluation open past its 0.4 s deadline
+        stopped_at = store.path.stat().st_mtime_ns
         time.sleep(0.3)
-        assert path.stat().st_mtime == stopped_at  # the health file ages out: the container turns unhealthy
+        assert store.path.stat().st_mtime_ns == stopped_at  # the health file ages out
+    assert heartbeat is not None and not heartbeat.is_alive()
     assert _controller_lease_seconds(config) == config.interval_seconds + 30  # no card path: unchanged
     config.card_registrar, config.evaluation_max_seconds = object(), CARD_EVALUATION_MAX_SECONDS
     assert _controller_lease_seconds(config) == config.interval_seconds + 30 + CARD_EVALUATION_MAX_SECONDS
