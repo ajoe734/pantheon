@@ -36,6 +36,14 @@ def identifier(value):
     return value
 
 
+def semver(value, reason="invalid_child_version"):
+    text = identifier(value)
+    parts = text.split(".")
+    require(len(parts) == 3 and all(p.isascii() and p.isdigit() and (p == "0" or not p.startswith("0")) for p in parts),
+            reason)
+    return tuple(int(p) for p in parts)
+
+
 def number(value):
     require(type(value) in (float, int) and math.isfinite(value), "invalid_metric")
     return value
@@ -320,6 +328,7 @@ class Snapshot:
         # A short batch cannot stand in for a complete 50-variant search.
         require(isinstance(children, list) and len(children) == VARIANTS, "incomplete_mutation_search")
         built, versions = [], set()
+        previous = semver(self.entry["version"], "invalid_parent_version")
         for i, child in enumerate(children):
             require(isinstance(child, dict), "malformed_child_entry")
             match(child, index=i)
@@ -336,8 +345,11 @@ class Snapshot:
             require(isinstance(verdict, dict) and type(verdict["passed"]) is bool, "missing_verdict")
             match(child, registered=verdict["passed"])
             version = identifier(child["version"])
+            parsed = semver(version)
             require(version != self.entry["version"] and version not in versions, "duplicate_child_version")
+            require(parsed[2] == 0 and parsed[1] >= 1 and parsed[:2] > previous[:2], "invalid_child_version")
             versions.add(version)
+            previous = parsed
             built.append((verdict, version))
         require(built, "no_child_built")
         match(result, passed=[v["child_artifact_id"] for v, _ in built if v["passed"]])
