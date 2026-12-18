@@ -19,7 +19,11 @@
     "pr_9023_merge_commit": "582a677dd31f7605f5d07a36059440d186381770",
     "pr_9023_status": "MERGED at 2026-12-17T09:15:16Z; verified ancestor of origin/dev (1280d650dd9d9ce6bf6519dc5f37945621f7543b).",
     "latest_synced_origin_dev_sha": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
-    "latest_resync_merge_commit": "7e877e5a79db79b8375121d52ff16c607410209c"
+    "latest_resync_merge_commit": "7e877e5a79db79b8375121d52ff16c607410209c",
+    "post_9055_synced_origin_dev_sha": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
+    "post_9055_resync_merge_commit": "3d376b0e78977578aae3754217f2d0a2784af5b1",
+    "pr_9055_merge_commit": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
+    "pr_9055_status": "MERGED; DEV-FIX-3389937FFDF6D04E pinned observation clock in scripts/test_verify_evolution_owner_recount.py; verified ancestor of origin/dev."
   },
   "prior_review_and_return_history": {
     "prior_head_sha": "bd7f12d022c9c76187d9eacfb00ce1981a60c29f",
@@ -53,7 +57,16 @@
       "intent_id": "review-requeue-56a3318b9e001eeb5f101d4b5529e3479524f2e7c943a31df0ed2d5bcb20fc1a",
       "reason": "Auto-integrator source-owned return (ci-red) due to Test sweep (shard 0) failure."
     },
-    "upstream_resolution": "PR #9027 (DEV-FIX-449ECB9ED73EB315, merge commit 11e40b0922565f545438180e84e9aa2fcfe2d454) fixed the retention test clock and landed on dev before this resync; task code and test files from bd7f12d022 remain byte-identical."
+    "upstream_resolution": "PR #9027 (DEV-FIX-449ECB9ED73EB315, merge commit 11e40b0922565f545438180e84e9aa2fcfe2d454) fixed the retention test clock and landed on dev before this resync; task code and test files from bd7f12d022 remain byte-identical.",
+    "reopen_6ee6abea53": {
+      "head_sha": "6ee6abea533c1c40632e654a647f5f651f305f02",
+      "reviewer": "Codex",
+      "review_id": "PRR_kwDOR5tTNs8AAAABfbw5IA",
+      "recorded_at": "2026-12-18T03:54:30Z",
+      "ci_run_id": 50216373816,
+      "failing_job": "Test sweep (shard 1) (154873362713): 467 passed, 1 failed — scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps line 5001 (hardcoded 2026-12-18T03:00:00Z expired), causing aggregator Service suites (154881918111) to fail; all other jobs including Service suites (misc), Service suites (postgres), Test sweep (shard 0), and Smoke acceptance passed.",
+      "upstream_resolution": "PR #9055 (DEV-FIX-3389937FFDF6D04E, merge commit 3565db14a68c8d7e63f4f937addaefb0d05bffa8) pinned the observation clock in recount test and landed on dev; task code and test files remain byte-identical to bd7f12d022 and 6ee6abea53."
+    }
   },
   "failure_analysis": {
     "run_49902233613": {
@@ -100,6 +113,14 @@
     ],
     "docker_hub_direct_pull_removed": true,
     "resync_anonymous_pull_recheck": {
+      "checked_at": "2026-12-18",
+      "repo_digest": "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
+      "identical_sources": [
+        "public.ecr.aws/docker/library/postgres:16-alpine",
+        "mirror.gcr.io/library/postgres:16-alpine"
+      ]
+    },
+    "post_9055_anonymous_pull_recheck": {
       "checked_at": "2026-12-18",
       "repo_digest": "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
       "identical_sources": [
@@ -234,10 +255,41 @@
         "Service suites (misc)",
         "Service suites (postgres)"
       ]
+    },
+    "resync_local_post_9055": {
+      "checked_at": "2026-12-18",
+      "head_sha": "3d376b0e78977578aae3754217f2d0a2784af5b1",
+      "code_and_test_bytes_unchanged_from_bd7f12d022_and_6ee6abea53": true,
+      "recount_line_5001_counterexample": "pytest -v scripts/test_verify_evolution_owner_recount.py -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps -> 1 passed, 85 deselected, 0 failed, 0 skipped",
+      "recount_full_suite": "pytest -q scripts/test_verify_evolution_owner_recount.py -> 86 passed, 0 failed, 0 skipped",
+      "unit_contract_tests": "pytest -v services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history": "49 passed, 0 failed, 0 skipped (all 5 test_cli_reads_release_signals_across_the_first_telemetry_batch cases passed)",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn')",
+        "test_hosted_lifecycle_probe_full": "142 passed, 1 skipped (test_asyncpg_case_source_live_postgres_queries intentionally skips when PROBE_TEST_POSTGRES_DSN is unset), 0 failed",
+        "leaked_signal_qa_containers": 0
+      },
+      "explicit_dsn_loopback_path": {
+        "env": "PROBE_TEST_POSTGRES_DSN=postgresql://postgres:postgres@127.0.0.1:45621/postgres",
+        "test_retirement_release_history_batch": "5 passed, 44 deselected, 0 failed, 0 skipped",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_signal_snapshot": "8 passed, 135 deselected, 0 failed, 0 skipped",
+        "leaked_explicit_containers": 0
+      },
+      "guardrails": {
+        "test_every_detached_container_in_a_test_file_is_labelled": "1 passed, 36 deselected",
+        "ci_test_inventory": "test inventory ok",
+        "check_test_wall_clock": "test wall-clock check: ok",
+        "diff_budget": "production +0/-0, test +373/-8 (+365 net), docs/evidence +243/-0 (+243 net before this evidence update)"
+      },
+      "ci_note": "Full Branch CI Gate (including Test sweep shard 1, Test sweep shard 0, Service suites misc, Service suites postgres, Service suites, Smoke acceptance, Commit trailers, and Runtime mirror guard) will be verified green on the final PR head before review handoff."
     }
   },
   "residual_findings": [
     "Unrelated container test failure (observed in runs 49902233613 and 49904323313, Test sweep shard 1): scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only pulls redis:7-alpine from Docker Hub and fails with 'unauthorized: incorrect username or password'. Not touched (out of scope).",
-    "Other out-of-scope postgres:16-alpine references remain in .github/workflows/persona-owner-contract.yml, scripts/disposable_container.py, scripts/run_loop_product_recovery_matrix.py, scripts/test_journal_compose_contract.py, services/telemetry/test_main_routes.py, and services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py."
+    "Other out-of-scope postgres:16-alpine references remain in .github/workflows/persona-owner-contract.yml, scripts/disposable_container.py, scripts/run_loop_product_recovery_matrix.py, scripts/test_journal_compose_contract.py, services/telemetry/test_main_routes.py, and services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py.",
+    "Unrelated market run-file cleanup reader inventory and scan regression is tracked separately under DEV-FIX-21F9DCB5A972B024 (PR #9056; out of scope, not modified by this task)."
   ]
 }
