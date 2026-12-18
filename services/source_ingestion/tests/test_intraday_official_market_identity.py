@@ -13825,3 +13825,230 @@ def test_p1_merged_date_precedence_isolation_and_no_borrow_guards(
     for_vol_line = _line(json.dumps(b_tpex_no_vol), normalized_row={"open": 100}, symbol="6488", volume=vol, event_time=evt_next)
     for_vol_off = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "for_vol", [for_vol_line]), reader="run_files")
     assert for_vol_off.rows_for("2330", DAY) == []
+
+
+def test_p1_equivalent_event_time_merged_repro(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex P1: equivalent UTC instant event_time between body and normalized_row preserves TPEX conflict."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+
+    line_a = _line(_quote("2330.TWSE", market="TW"))
+    b_base = _quote("2330", market="TW", event_time="2026-11-09T16:00:00Z")
+    del b_base["symbol"]
+    del b_base["date"]
+
+    b_keep_sym = _quote("2330", market="TW", event_time="2026-11-09T16:00:00Z")
+    del b_keep_sym["date"]
+
+    b_rev_tz = _quote("2330", market="TW", event_time="2026-11-11T00:00:00+08:00")
+    del b_rev_tz["symbol"]
+    del b_rev_tz["date"]
+
+    b_space_utc = _quote("2330", market="TW", event_time="2026-11-09 16:00:00 UTC")
+    del b_space_utc["symbol"]
+    del b_space_utc["date"]
+
+    b_iso_week = _quote("2330", market="TW", event_time="2026-W46-1T16:00:00Z")
+    del b_iso_week["symbol"]
+    del b_iso_week["date"]
+
+    b_no_vol = dict(b_base)
+    popped_vol = b_no_vol.pop("volume")
+
+    cases: list[tuple[str, str]] = [
+        ("exact_json", _line(json.dumps(b_base), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("exact_dict", _line(dict(b_base), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("norm_canon", _line(json.dumps(b_base), normalized_row={"symbol_canonical": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("outer_meta_sym", _line(json.dumps(b_base), normalized_row={"event_time": "2026-11-10T00:00:00+08:00"}, symbol="2330.TPEX")),
+        ("body_keeps_bare_sym", _line(json.dumps(b_keep_sym), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("reverse_tz_offset", _line(json.dumps(b_rev_tz), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T16:00:00Z"})),
+        ("space_utc", _line(json.dumps(b_space_utc), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("iso_week_evt", _line(json.dumps(b_iso_week), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("outer_next_evt_popped_vol", _line(json.dumps(b_no_vol), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"}, volume=popped_vol, event_time="2026-11-11T06:30:00Z")),
+    ]
+    for tag, line_b in cases:
+        for order, pair in (("twse_first", [line_a, line_b]), ("tpex_first", [line_b, line_a])):
+            _assert_merged_pair_cross_path(
+                tmp_path,
+                f"eq_evt_{tag}_{order}",
+                pair,
+                "official_row_conflict",
+                "conflicting_official_markets",
+                expected_markets=["TPEX", "TWSE"],
+                line_a=line_a,
+            )
+
+
+def test_p1_equivalent_event_time_availability_and_same_market_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Equivalent event_time preserves body available_time (2099/11:00Z/malformed), same-market dual refs, OHLCV, and not_traded."""
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import effective_metadata
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.intraday_reconcile import _extract_run_file_market_evidence
+
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    line_a = _line(_quote("2330.TWSE", market="TW"))
+    line_a_bare = _line(_quote("2330", market="TW"))
+    b_base = _quote("2330", market="TW", event_time="2026-11-09T16:00:00Z")
+    del b_base["symbol"]
+    del b_base["date"]
+
+    # 1. Exact Codex availability repro (2330.TW + body.available_time=2099-11-10T06:30:00Z) + 11:00Z + malformed.
+    avail_cases: list[tuple[str, str, str | None, bool, datetime | None]] = [
+        ("avail_2099", "2099-11-10T06:30:00Z", "2099-11-10T06:30:00Z", True, None),
+        ("avail_1100", f"{DAY}T11:00:00Z", f"{DAY}T11:00:00Z", True, datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)),
+        ("avail_bad", "not-a-ts", None, False, None),
+    ]
+    for atag, avail_val, exp_avail, chk_db, late_clk in avail_cases:
+        b_av = dict(b_base, available_time=avail_val)
+        line_av = _line(json.dumps(b_av), normalized_row={"symbol": "2330.TW", "event_time": "2026-11-10T00:00:00+08:00"})
+        for order, pair in (("twse_first", [line_a, line_av]), ("avail_first", [line_av, line_a])):
+            _assert_merged_pair_cross_path(
+                tmp_path,
+                f"eq_av_{atag}_{order}",
+                pair,
+                "pending_official",
+                "official_row_not_yet_available",
+                expected_avail=exp_avail,
+                check_daily_bars=chk_db,
+                later_pass_clock=late_clk,
+                line_a=line_a,
+            )
+
+    # 2. Same-market dual-ref positive controls (pass, 271 bars, both line hashes in official_rows, no 2026-11-09 leak).
+    b_keep_sym = _quote("2330", market="TW", event_time="2026-11-09T16:00:00Z")
+    del b_keep_sym["date"]
+    pos_cases: list[tuple[str, str]] = [
+        ("norm_twse", _line(json.dumps(b_base), normalized_row={"symbol": "2330.TWSE", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("norm_coarse_tw", _line(json.dumps(b_base), normalized_row={"symbol": "2330.TW", "event_time": "2026-11-10T00:00:00+08:00"})),
+        ("body_keep_sym_twse", _line(json.dumps(b_keep_sym), normalized_row={"symbol": "2330.TWSE", "event_time": "2026-11-10T00:00:00+08:00"})),
+    ]
+    for ptag, pline in pos_cases:
+        for order, pair in (("twse_first", [line_a, pline]), ("pos_first", [pline, line_a])):
+            _assert_merged_pair_cross_path(
+                tmp_path,
+                f"eq_pos_{ptag}_{order}",
+                pair,
+                "pass",
+                "",
+                expected_avail=f"{DAY}T06:30:00Z",
+                check_daily_bars=True,
+                line_a=line_a,
+            )
+            rf_check = OfficialDaily.from_snapshot(_write_run_files(tmp_path / f"eq_dt_{ptag}_{order}", pair), reader="run_files")
+            assert rf_check.dates_present == frozenset({DAY})
+
+    # 3. OHLCV conflicts (close=130, volume=555) and not_traded.
+    for otag, patch in (("close_130", {"close": 130}), ("vol_555", {"volume": 555})):
+        b_ohlcv = dict(b_base, **patch)
+        ohlcv_line = _line(json.dumps(b_ohlcv), normalized_row={"symbol": "2330.TW", "event_time": "2026-11-10T00:00:00+08:00"})
+        for order, pair in (("twse_first", [line_a, ohlcv_line]), ("ohlcv_first", [ohlcv_line, line_a])):
+            _assert_merged_pair_cross_path(
+                tmp_path,
+                f"eq_{otag}_{order}",
+                pair,
+                "official_row_conflict",
+                "conflicting_official_rows",
+                check_daily_bars=False,
+                line_a=line_a,
+            )
+            bare_pair = [line_a_bare, ohlcv_line] if order == "twse_first" else [ohlcv_line, line_a_bare]
+            _assert_merged_pair_cross_path(
+                tmp_path,
+                f"eq_bare_{otag}_{order}",
+                bare_pair,
+                "official_row_conflict",
+                "conflicting_official_rows",
+                check_daily_bars=True,
+                line_a=line_a_bare,
+            )
+
+    nt_line = _line(
+        json.dumps(dict(b_base, trading_status="not_traded")),
+        normalized_row={"symbol": "2330.TWSE", "event_time": "2026-11-10T00:00:00+08:00"},
+    )
+    wr_nt = DailyBarsStore(tmp_path / "eq_nt_dbs").write_records(
+        [SimpleNamespace(source_id="s", metadata=effective_metadata(json.loads(nt_line)))],
+        ingest_run_id="run",
+    )
+    assert wr_nt["days_written"] == [] and wr_nt["rejected"].get("contradictory_status") == 1
+    assert OfficialDaily.from_snapshot(_write_run_files(tmp_path / "eq_nt_rf", [nt_line]), reader="run_files").rows_for("2330", DAY) == []
+
+    claims, avail, id_conflict = _extract_run_file_market_evidence(
+        "2330", DAY, b_base, {"normalized_row": {"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"}}
+    )
+    assert claims == ("TPEX",)
+    assert avail == datetime(2026, 11, 10, 6, 30, tzinfo=timezone.utc)
+    assert id_conflict is False
+
+
+def test_p1_equivalent_event_time_isolation_and_no_borrow_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-equivalent instants, naive/date-only event_time, explicit other-day dates, and foreign symbols never borrow."""
+    pytest.importorskip("pyarrow")
+    from services.source_ingestion.daily_bars_completion import effective_metadata
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "run_files")
+    comp_vol = REGULAR + sum(CATS.values())
+    base_bars = _bars()
+
+    # 1. Different UTC instants / naive / date-only / explicit body.date or session_date never borrow onto DAY.
+    guard_specs: list[tuple[str, dict[str, object], dict[str, object]]] = [
+        ("diff_instant_0630Z", {"event_time": "2026-11-09T06:30:00Z"}, {"symbol": "2330", "event_time": "2026-11-10T00:00:00+08:00"}),
+        ("diff_instant_1559Z", {"event_time": "2026-11-09T15:59:59Z"}, {"symbol": "2330", "event_time": "2026-11-10T00:00:00+08:00"}),
+        ("diff_instant_next_0001", {"event_time": "2026-11-11T00:00:01+08:00"}, {"symbol": "2330", "event_time": "2026-11-10T16:00:00Z"}),
+        ("naive_evt", {"event_time": "2026-11-09T16:00:00"}, {"symbol": "2330", "event_time": "2026-11-10T00:00:00+08:00"}),
+        ("date_only_evt", {"event_time": "2026-11-09"}, {"symbol": "2330", "event_time": "2026-11-10T00:00:00+08:00"}),
+        ("explicit_other_date", {"date": "2026-11-09", "event_time": "2026-11-09T16:00:00Z"}, {"symbol": "2330", "event_time": "2026-11-10T00:00:00+08:00"}),
+        ("explicit_other_session", {"session_date": "2026-11-09", "event_time": "2026-11-09T16:00:00Z"}, {"symbol": "2330", "event_time": "2026-11-10T00:00:00+08:00"}),
+    ]
+    for gtag, b_patch, norm_d in guard_specs:
+        gb = _quote("2330.TWSE", market="TW", volume=comp_vol)
+        del gb["date"]
+        gb.update(b_patch)
+        gline = _line(json.dumps(gb), normalized_row=norm_d)
+        goff = OfficialDaily.from_snapshot(
+            _write_run_files(tmp_path / f"g_{gtag}", [gline], components=_twse_components("2330")),
+            reader="run_files",
+        )
+        assert goff.rows_for("2330", DAY) == []
+        gst = _store(tmp_path / f"gst_{gtag}")
+        gst.put_symbol_day("2330", DAY, base_bars)
+        gres = _run(gst, goff)
+        assert gres.outcome == "pending_official"
+        assert read_reconciled_rows(gst, "2330", DAY) == []
+
+    # 2. Foreign symbol body (6488.TWSE) with equivalent event_time never borrows onto 2330 (or vice versa).
+    fb = _quote("6488.TWSE", market="TW", event_time="2026-11-09T16:00:00Z", volume=comp_vol)
+    del fb["date"]
+    fline = _line(json.dumps(fb), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-10T00:00:00+08:00"})
+    foff = OfficialDaily.from_snapshot(
+        _write_run_files(tmp_path / "g_foreign", [fline], components=_twse_components("2330")),
+        reader="run_files",
+    )
+    assert foff.rows_for("2330", DAY) == []
+    assert foff.rows_for("6488", DAY) == []
+
+    # 3. Reverse-day merge: body=2026-11-10T00:00:00+08:00, norm=2026-11-09T16:00:00Z resolves on 2026-11-09 (never DAY).
+    rb = _quote("2330", market="TW", event_time="2026-11-10T00:00:00+08:00")
+    del rb["symbol"]
+    del rb["date"]
+    rline = _line(json.dumps(rb), normalized_row={"symbol": "2330.TPEX", "event_time": "2026-11-09T16:00:00Z"})
+    r_wr = DailyBarsStore(tmp_path / "rev_dbs").write_records(
+        [SimpleNamespace(source_id="s", metadata=effective_metadata(json.loads(rline)))],
+        ingest_run_id="run",
+    )
+    assert r_wr["days_written"] == ["2026-11-09"]
+    roff = OfficialDaily.from_snapshot(_write_run_files(tmp_path / "rev_rf", [rline]), reader="run_files")
+    assert roff.rows_for("2330", DAY) == []
+    rows_1109 = roff.rows_for("2330", "2026-11-09")
+    assert len(rows_1109) == 1 and rows_1109[0].market == "TPEX"
