@@ -1,0 +1,79 @@
+{
+  "task_id": "DEV-FIX-21F9DCB5A972B024",
+  "problem": "RC1 WP1.4 / market-run-file-reader-inventory",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "source_card": "DEV-FIX-9A3336D32F423D60",
+  "follow_up": "Return the exact reviewed head and Branch CI Test sweep (shard 1) to the shared CI track. After supervisor integration, the source owner must revalidate the original candidate and its external acceptance separately.",
+  "baseline": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+  "tested_blobs": {
+    "scripts/cleanup_market_run_files.py": "bda8001589d55a87556e98f30b1c4b992878dc73",
+    "scripts/test_cleanup_market_run_files.py": "e76fdb3b23b48edcf2d7f419d2e07afa091793f9"
+  },
+  "scope": "Synthetic temporary stores only. No hosted cleanup, publication, change to writers, schedule, retention, deletion authority, evidence thresholds or source candidate.",
+  "baseline_reproduction": {
+    "command": "python -m pytest -q --tb=short scripts/test_cleanup_market_run_files.py -k 'test_known_readers_list_matches_the_code or test_every_run_file_reader_in_the_code_is_listed or test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write'",
+    "exit": 1,
+    "passed": 13,
+    "failed": 5,
+    "deselected": 40,
+    "first_errors": [
+      "Line 192 expected normalized_dataset_base(root, _slug(dataset)). The actual call uses slug.",
+      "Line 200 reported the five unlisted paths classified below.",
+      "Line 391 found run_files == [] before build_report for tw_market_status_capture, tw_trading_holidays and tw_trading_suspension. MarketDataStorageWriter.write_run handles these as keyed-only unless explicitly rolled back to run_files."
+    ]
+  },
+  "daily_reader_scan": {
+    "services/source_ingestion/research_store/publish.py": "Block. TW_MARKET_SCOPE excludes raw. list_datasets includes normalized/tw_price_daily. _collect_plain walks it and Hasher.hash_file opens each path in binary mode. duplicate_of is manifest metadata only.",
+    "services/source_ingestion/daily_bars_completion.py": "Block. partitions and partition_files enumerate normalized/tw_price_daily/date=*/*.jsonl* and _iter_lines reads plain or gzip rows for indexing, field completion and venue repairs.",
+    "services/source_ingestion/survivorship_attestation.py": "Block. --recollection-inventory adds normalized/tw_price_daily/date=* directory names to daily_bars/_manifest sessions. No price body is opened, but execute removes empty date directories. A synthetic missing session is found through that path alone. The switched G2 capture reader remains separate.",
+    "services/research/template_demand_search.py": "False positive. market_from_dataset takes price bars from dataset records. _attach_market_fundamentals uses normalized references for monthly revenue and quarterly statements. Other opens serve memory measurements and locking.",
+    "services/source_ingestion/connectors/finmind_taiwan.py": "False positive. The price references describe remote data and intraday lineage. FinMindSharedRequestBudget opens progress/finmind_request_budget.json, its lock and temporary file."
+  },
+  "keyed_reader": "candidate_pool_market_feed._partitions computes slug = _slug(_storage_dataset(dataset)). tw_quarterly_statements resolves to normalized/tw_financial_statement. The ordinary route calls normalized_dataset_base(root, slug). Keyed auxiliary manifests take precedence and select keyed/<slug>/date=*/part-*.jsonl.gz even under the default reader.",
+  "write_cases": {
+    "dual": ["collector_news", "collector_social_posts", "taifex_ssf_contracts", "taifex_tx_daily", "tw_broker_branch_detail", "tw_broker_top", "tw_community_daily", "tw_index_daily", "tw_index_ohlc_daily", "tw_institutional_flow", "tw_macro_series", "tw_margin_short_balance", "tw_market_breadth_daily"],
+    "legacy_then_keyed": ["tw_market_status_capture", "tw_trading_holidays", "tw_trading_suspension"],
+    "checks": "Six records per dataset. For auxiliary records the real rollback writer creates two legacy files and the missing manifest blocks both. The default writer migrates the same keys without new run files. In all 16 cases the digest authorizes exactly the target raw and normalized files, the keyed part bytes and six rows survive, candidate pool paths still resolve and adjacent files retain their bytes."
+  },
+  "validation": {
+    "worker": "Python 3.12 via scripts/dev/provision_python_distribution.py --venv-dir in TMPDIR, pyarrow 26.0.1",
+    "focused_rerun": {"command": "Repeat baseline_reproduction.command", "exit": 0, "passed": 18, "skipped": 0, "deselected": 42},
+    "suite": {"command": "python -m pytest -q -rs --tb=short scripts/test_cleanup_market_run_files.py", "exit": 0, "passed": 60, "skipped": 0},
+    "related": {"command": "python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_survivorship_attestation_reads_daily_bars_and_the_cleanup_guard_marks_it_switched services/source_ingestion/tests/test_market_data_storage.py::test_survivorship_aux_datasets_write_keyed_only_without_changing_other_datasets_or_defaults services/source_ingestion/tests/test_datasets_keyed_write.py::test_every_keyed_dataset_reader_routes_through_the_named_reader_setting", "exit": 0, "passed": 3, "skipped": 0},
+    "sweep_environment": "Isolated Python 3.12 target with requirements.txt, services/control-plane/bff/requirements.txt, services/control-plane/feedback/requirements.txt and pytest. No pyarrow. Baseline collection skipped the entire module (exit 5). Only daily Parquet fixture cases now require pyarrow.",
+    "selection": "branch-ci.yml test-sweep. ci_test_inventory.sweep_files and shard_of(path, 2) select shard 1, 468 files in 100 batches via plan_batches(files, 10) at baseline.",
+    "local_file": {"command": "python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600 --files-from <list containing only scripts/test_cleanup_market_run_files.py>", "exit": 0, "passed": 44, "skipped": 16},
+    "local_batch": {"command": "Same runner with the 10-file batch selected by plan_batches and an outer timeout of 180 seconds", "exit": 124, "result": "Timed out during test_dev_acceptance_stage.py. No pass claimed. Full shard and required checks belong to Branch CI on the PR head."}
+  },
+  "ci_return": {
+    "pr": 9056,
+    "previous_head": "21bbff0c0a16e272df766d0b64d320eeb5959a63",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50228709673/job/154913575460",
+    "shard_1": {"exit": 1, "files_passed": 467, "files_failed": 1, "batches": 100, "cleanup_passed": 44, "cleanup_skipped": 16, "recount_passed": 85, "recount_failed": 1},
+    "reproduction": {
+      "command": "python -m pytest -q --tb=short scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps",
+      "exit": 1,
+      "result": "Reproduced the only failing file at line 5001. The HTTP test expected a future observation, but 2026-12-18T03:00:00Z had already passed on the runner."
+    },
+    "sync": "Merged dev 3565db14a68c8d7e63f4f937addaefb0d05bffa8 at 75be8158e767962fc30c672c59d0b630dbb9675d. PR #9055 (DEV-FIX-3389937FFDF6D04E) pins the clock. Both cleanup blobs above are unchanged.",
+    "after_sync": {
+      "worker": {"command": "python -m pytest -q -rs --tb=short scripts/test_cleanup_market_run_files.py scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps", "exit": 0, "passed": 61, "skipped": 0},
+      "related": {"command": "Repeat validation.related.command", "exit": 0, "passed": 3, "skipped": 0},
+      "inventory": {"command": "python scripts/ci_test_inventory.py check", "exit": 0, "shard": 1, "files": 468, "batches": 100},
+      "local_sweep": {
+        "command": "python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600 --files-from <two files below>",
+        "environment": "Isolated branch-ci.yml sweep dependencies, Python 3.12.3, pytest 9.2.0, no PyArrow",
+        "exit": 0,
+        "scripts/test_cleanup_market_run_files.py": {"passed": 44, "skipped": 16},
+        "scripts/test_verify_evolution_owner_recount.py": {"passed": 86, "skipped": 0}
+      }
+    },
+    "handoff": "Antigravity2 must review the new PR head. Collect the full Branch CI result on that head for DEV-FIX-9A3336D32F423D60 before revalidating its original candidate."
+  },
+  "residual_findings": [
+    "The previous shard logged a BFF batch isolation warning at 05:10:11Z. All ten files from test_cockpit_pnl_today_reasons.py through test_deployments_list_bounded_stage_truth.py passed individually. Track separately if repeated.",
+    "The sweep dependency set omits PyArrow. Its 16 Parquet cases still need the provisioned worker environment for full coverage.",
+    "The research publisher also enumerates normalized copies of keyed datasets while present, including tw_institutional_flow. Confirm version retention with the research-store owner before any hosted retirement. No research-store source or keyed cleanup policy changed here."
+  ]
+}
