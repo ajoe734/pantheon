@@ -9,7 +9,7 @@
     "merge_commit": "b8d748eba47d5628c2a35952f3300d5f34d15387"
   },
   "initial_base_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
-  "base_commit": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+  "base_commit": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
   "artifacts": [
     "acceptance/intraday_hosted.py",
     "acceptance/test_intraday_hosted.py",
@@ -306,5 +306,48 @@
       "test_sweep_shard_1": "Not run locally (scope specified shard 0); covered by GitHub Actions CI on PR #9009 head.",
       "hosted_dev_live_acceptance": "Not run locally; offline task only. External hosted dev acceptance remains owned by parent task INTRADAY-HOSTED-ACCEPTANCE-20261111."
     }
+  },
+  "dev_sync_9055_and_shard1_verification": {
+    "synced_origin_dev": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
+    "upstream_sync_prs": [
+      "PR #9055 (3565db14a68c8d7e63f4f937addaefb0d05bffa8, DEV-FIX-3389937FFDF6D04E)",
+      "PR #9056 (833d145b4e886d20a1b01c2c2d1881e3c1e1f075, DEV-FIX-21F9DCB5A972B024)"
+    ],
+    "merge_commits": [
+      "407637bc1a40c64788a38c2f0418028f6f580142",
+      "8cccb4f0210e66bc15c57fdfb9abe18f93ea4917"
+    ],
+    "preserved_code_and_tests": "0 bytes diff vs f7d4bfba677246f50efd7f91947c10d2ef689013 on acceptance/intraday_hosted.py (sha256 2e46f9740ba4b4061b343afa90c3541de8951280899d50eece5346cbd1b5b66b), acceptance/test_intraday_hosted.py (f61934400e6b2aa40a83bd010755514670c69ad412f4fd884d3164c6d4dac5c0), and acceptance/test_intraday_hosted_native_records.py (8a582cd9b8c8a0abf9ee108655ad83e5c68217c47b371e23cba5d25d54ed1f4e); retains MIN_SESSIONS=20, natural delayed_simulated settlement, and parent task INTRADAY-HOSTED-ACCEPTANCE-20261111 hosted boundary.",
+    "clock_failure_repro_and_fix": {
+      "pre_sync_f7d4bfba67": "1 failed, 85 passed, 1 warning in 67.47s (exit 1) on scripts/test_verify_evolution_owner_recount.py; targeted -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps: 1 failed, 85 deselected, 1 warning in 3.77s (AssertionError: assert http_1a['passed'] is False at line 5001)",
+      "post_sync_407637bc1a": "86 passed, 1 warning in 70.29s (exit 0)",
+      "post_sync_8cccb4f021": "86 passed, 1 warning in 74.73s (exit 0)"
+    },
+    "formal_cli_subprocess_replays_on_8cccb4f021": {
+      "summary": "14/14 subprocess python3 -m acceptance.intraday_hosted calls passed expectations (PYTHONPATH stripped, input SHA-256 unchanged=true on every case; also verified 14/14 on 407637bc1a)",
+      "pos_combined": "exit 0, verdict=passed, sessions=22, readmitted=2, quarantined=1, chain_c1=passed, live=passed, 105 files unchanged",
+      "neg_same_hash_other_source": "exit 1, verdict=unproven, sessions=19, reason=readmit_quarantine_binding_mismatch, 94 files unchanged",
+      "neg_cross_day_official_hash": "exit 1, verdict=unproven, sessions=18, chain_reason=official_source_ref_conflict, 94 files unchanged",
+      "neg_pre_effective": "both 2099-01-01 and graded_at+1s exit 1, verdict=unproven, chain_reason=release_binding_effective_after_grading, live_reason=live_observation_not_traceable, 105 files unchanged",
+      "neg_post_retire": "before_target_open (08:00+08:00 -> retired_before_target_open) and after_grading (2027-01-01 -> retired_after_grading): both exit 1, verdict=unproven, live_reason=live_observation_not_traceable, 105 files unchanged",
+      "neg_original_controls": "all exit 1, verdict=unproven, files unchanged: neg_identity_conflict (live_observation_not_traceable), neg_cross_tenant (release_binding_other_tenant), neg_readmitted_hash_mismatch (minute_source_hash_mismatch), neg_missing_refetch (missing_native_raw_source, 104 files), neg_waiver (waived_not_evidence), neg_replay (replay_not_evidence), neg_future_time (future_time)"
+    },
+    "probe_and_native_suites_on_8cccb4f021": {
+      "combined_probe_suites": "449 passed in 206.80s (0:03:26), exit 0 (acceptance/test_intraday_hosted.py + acceptance/test_intraday_hosted_native_records.py; standalone on 407637bc1a: 348 passed in 48.28s + 101 passed in 135.06s)",
+      "round23_pyarrow_blocked": "1 passed, 1 skipped, 99 deselected in 8.39s, exit 0 (BlockPyarrow)",
+      "native_readmission_and_reconcile": "test_intraday_readmission_timestamps.py 22 passed in 2.20s; test_intraday_reconcile.py 88 passed, 1 warning in 31.16s + test_intraday_reconciliation_report_bounds.py 6 passed in 22.53s (94 passed); scripts/test_migrate_ingest_receipts.py 17 passed in 5.34s; scripts/test_cleanup_market_run_files.py 60 passed in 8.88s"
+    },
+    "test_sweep_shard_1_on_407637bc1a": {
+      "command": "(umask 0022 && ./.venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 1 --of 2 --jobs 4 --batch-size 10 --timeout 600)",
+      "result": "467/468 files passed, 1 failed, wall 1373s (100 batches), 8467 passed tests, 112 skipped tests across 26 files, 2 zero-collected (integrations/lean/pantheon_algo/smoke_loader_test.py, scripts/test_archive_audit_incident_packet_2026_07_15.py)",
+      "key_files": "scripts/test_verify_evolution_owner_recount.py 86 passed (69.1s); scripts/test_dev_acceptance_stage.py 429 passed, 1 warning (579.2s); WARN batch-isolation fallback on 1 services/control-plane/bff/tests batch (10/10 passed individually) and 1 scripts/ batch (9/10 passed individually)",
+      "sole_failure_resolved": "scripts/test_cleanup_market_run_files.py 5 failed, 53 passed in 7.84s (pre-sync failure owned by DEV-FIX-21F9DCB5A972B024, fixed by PR #9056 833d145b4e without touching cleanup/reconciliation files, and re-verified 60 passed in 8.88s on 8cccb4f021)",
+      "results_json_sha256": "794da2dd7f2bb94e5e4816b4bff63de063d99bb998eb5b4619244bab70f5c787"
+    },
+    "ci_guards": "ci_test_inventory.py check (test inventory ok), check_test_wall_clock.py check (test wall-clock check: ok), diff_budget.py --base origin/dev (ok), git diff --check (ok)",
+    "residual_findings": [
+      "Shard 1 test tests/e2e/test_multi_persona_ooda_packet.py overwrites tracked support/evidence/MPO-003-V2/full_packet.json in the working tree without cleanup (restored via git checkout -- support/evidence/MPO-003-V2/full_packet.json; outside task scope)."
+    ],
+    "skipped_and_boundary": "Full shard 1 not re-run locally after disjoint PR #9056 (CI runs full shards on PR #9009 head; cleanup and recount suites re-verified locally on 8cccb4f021). All verification here is offline only; hosted acceptance remains owned by INTRADAY-HOSTED-ACCEPTANCE-20261111."
   }
 }
