@@ -19,7 +19,6 @@ import ai_status as api
 import common
 from rewrite import task_state_store as store
 from rewrite.dev_plan import apply_dev_plan
-from test_supervisor import config_fixture, with_healthy_delivery_health
 
 
 def row(key, **kwargs):
@@ -205,16 +204,8 @@ def test_settled_return_dispatch_after_resume(blocked_return, monkeypatch):
         api.command_reopen(state, args)
         api.sync_all(state, refresh_views=False)
 
-    def drain_outbox(config):
-        with transaction() as (state, _):
-            return api.recover_status_activity_outbox(state)
-
+    config, runtime = dispatch_fixture(blocked_return)
     monkeypatch.setattr(supervisor, "sync_status_pipeline", drain_outbox)
-    config = config_fixture(api.STATUS_ROOT)
-    config["task_state_store"] = {"mode": "authoritative", "event_log": str(blocked_return)}
-    runtime = with_healthy_delivery_health(config, {
-        "version": 2, "workers": {}, "queue": {"version": 2, "events": {}}, "seen_event_keys": {},
-    })
     status = supervisor.load_status(config)
     saved = status["tasks"][0]
     assert saved["generation"] == 3 and saved["status"] == "in_progress"
@@ -955,15 +946,31 @@ def incident_task(case):
     return task
 
 
+def drain_outbox(_config):
+    with transaction() as (state, _):
+        return api.recover_status_activity_outbox(state)
+
+
 def dispatch_fixture(journal):
-    config = config_fixture(api.STATUS_ROOT)
-    config["paths"]["state_file"] = str(api.ORCHESTRATOR_STATE_FILE)
-    config["agents"]["antigravity2"] = dict(id="antigravity2", display_name="Antigravity2",
-                                           provider="antigravity2", adapter="antigravity", max_parallel=1)
-    config["providers"]["antigravity2"] = dict(delivery_mode="antigravity", account="test-account")
-    config["ready_dispatcher"]["max_concurrent_per_account"]["test_account"] = 1
-    config["task_state_store"] = dict(mode="authoritative", event_log=str(journal))
-    runtime = with_healthy_delivery_health(config, json.loads(api.ORCHESTRATOR_STATE_FILE.read_text()))
+    # Keep one healthy lane for the actual owner. Zero cooldown makes a
+    # duplicate visible even when both planning passes run within one second.
+    task, = store.load_snapshot(journal)["state"]["tasks"]
+    owner = task["owner"]
+    lane = owner.lower()
+    config = {
+        "paths": dict(status_file=str(api.STATUS_FILE), state_file=str(api.ORCHESTRATOR_STATE_FILE),
+                      activity_log=str(api.LOG_FILE)),
+        "task_state_store": dict(mode="authoritative", event_log=str(journal)),
+        "agents": {lane: dict(id=lane, display_name=owner, provider=lane, max_parallel=2)},
+        "providers": {lane: dict(delivery_mode={"Codex2": "codex", "Antigravity2": "antigravity"}[owner], account="fixture")},
+        "ready_dispatcher": dict(enabled=True, max_concurrent_workers=2, max_dispatches_per_tick=2,
+                                 max_concurrent_per_account={"fixture": 2}, worker_os_duplicate_guard=False,
+                                 active_worker_statuses=["running"], owned_statuses=["in_progress"],
+                                 dependency_done_statuses=["done"], unchanged_task_cooldown_seconds=0),
+    }
+    runtime = json.loads(api.ORCHESTRATOR_STATE_FILE.read_text())
+    healthy = dict(state="healthy", valid_until="2999-01-01T00:00:00Z")
+    runtime["delivery_health"] = dict(version=1, endpoints={lane: healthy}, accounts={"fixture": healthy})
     return config, runtime
 
 
@@ -1086,10 +1093,6 @@ def assert_one_launch(journal, monkeypatch):
     queued, = supervisor.queue_events(runtime)
     assert queued["task_generation"] == generation and queued["target_display_name"] == task["owner"]
     if api.task_review_requeue_record(task):
-        def drain_outbox(_config):
-            with transaction() as (state, _):
-                return api.recover_status_activity_outbox(state)
-
         monkeypatch.setattr(supervisor, "sync_status_pipeline", drain_outbox)
         assert supervisor.reconcile_review_requeue_materializations(config, runtime)
         receipt = api.task_review_requeue_record(supervisor.load_status(config)["tasks"][0])
