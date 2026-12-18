@@ -416,23 +416,46 @@ def test_execute_refuses_a_path_outside_the_chosen_dataset(tmp_path):
     assert (victim / "run-a.jsonl").exists()
 
 
-@pytest.mark.parametrize("dataset", sorted(__import__("services.source_ingestion.daily_bars_store", fromlist=["K"]).KEYED_DATASETS))
+@pytest.mark.parametrize("dataset", sorted(KEYED_DATASETS))
 def test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write(tmp_path, dataset, monkeypatch):
-    """The generated rows go through the real writer (dual write is the default), the dry run finds the run files of
-    that dataset only, the real run deletes exactly them, and the keyed store still gives every reader the rows."""
-    from services.source_ingestion.daily_bars_store import KeyedDatasetStore, KEYED_DATASETS, keyed_dataset_dir
-    from services.source_ingestion.market_data_storage import MarketDataStorageWriter, normalized_dataset_base
+    """Exercise the original 13 dual writes and the three legacy-to-keyed survivorship migrations."""
+    from services.source_ingestion.candidate_pool_market_feed import _partitions
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore, keyed_dataset_dir
+    from services.source_ingestion.market_data_storage import (
+        MarketDataStorageWriter, SURVIVORSHIP_AUX_KEYED_DATASETS, normalized_dataset_base,
+    )
     from services.source_ingestion.tests.test_datasets_keyed_write import _connector, _rec, _result
 
-    monkeypatch.delenv("PANTHEON_KEYED_DATASETS_WRITE", raising=False)  # default: dual
+    monkeypatch.delenv("PANTHEON_KEYED_DATASETS_WRITE", raising=False)
+    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
     writer = MarketDataStorageWriter(tmp_path)
-    writer.write_run(result=_result([_rec(dataset, i) for i in range(6)], "run-1"), connector=_connector())
+    records = [_rec(dataset, i) for i in range(6)]
+    auxiliary = dataset in SURVIVORSHIP_AUX_KEYED_DATASETS
+    if auxiliary:
+        # Reproduce retained files using the writer's rollback mode, then migrate the same six keys.
+        with monkeypatch.context() as legacy:
+            legacy.setenv("PANTHEON_KEYED_DATASETS_WRITE", "run_files")
+            writer.write_run(result=_result(records, "legacy"), connector=_connector())
+        before = cl.build_report(tmp_path, today=LATER, dataset=dataset, reader_evidence=OK_READERS)
+        assert before["totals"]["files"] == 2 and before["totals"]["eligible_files"] == 0
+        assert all(any("no_manifest" in why for why in reasons) for reasons in _reasons(before).values())
+    writer.write_run(result=_result(records, "run-1"), connector=_connector())
+    assert not writer.keyed_errors and writer.keyed_counters["rejected_no_key"] == 0
     for other in sorted(KEYED_DATASETS):
         if other != dataset:  # a neighbour that must stay untouched
             writer.write_run(result=_result([_rec(other, 0)], "run-n"), connector=_connector())
             break
     run_files = [p for p in tmp_path.rglob("*.jsonl*") if dataset in p.parts and "keyed" not in p.parts]
     assert run_files and any("raw" in p.parts for p in run_files) and any("normalized" in p.parts for p in run_files)
+    assert len(run_files) == 2 and all(p.name.startswith("legacy." if auxiliary else "run-1.") for p in run_files)
+    keyed_parts = sorted(keyed_dataset_dir(tmp_path, dataset).glob("date=*/part-*.jsonl.gz"))
+    assert keyed_parts
+    normalized = [p for p in run_files if "normalized" in p.parts]
+    assert _partitions(tmp_path, dataset) == (keyed_parts if auxiliary else normalized)
+    monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
+    assert _partitions(tmp_path, dataset) == keyed_parts
+    neighbours = {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl*") if other in p.parts}
+    assert neighbours
     report = cl.build_report(tmp_path, today=LATER, dataset=dataset, reader_evidence=OK_READERS)
     assert report["totals"]["files"] == len(run_files) and report["totals"]["eligible_files"] == len(run_files), _reasons(report)
     assert report["unswitched_readers"] == [] and report["rows_without_trade_date"] == {"files": 0, "rows": 0}
@@ -441,6 +464,8 @@ def test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write(tmp_path, da
     assert sorted(res["deleted"]) == sorted(p.relative_to(tmp_path).as_posix() for p in run_files)
     assert not [p for p in tmp_path.rglob("*.jsonl*") if dataset in p.parts and "keyed" not in p.parts]
     assert [p for p in tmp_path.rglob("*.jsonl*") if "normalized" in p.parts and dataset not in p.parts]  # neighbour kept
+    assert all(p.read_bytes() == data for p, data in neighbours.items())
+    assert _partitions(tmp_path, dataset) == keyed_parts
     assert sorted(p.read_bytes() for p in keyed_dataset_dir(tmp_path, dataset).rglob("part-*")) == before_keyed
     store = KeyedDatasetStore(tmp_path, KEYED_DATASETS[dataset])
     assert sum(len(store.records(p)) for p in store.partitions()) == 6
