@@ -1854,6 +1854,12 @@ def assess_comparison(
 
     assessment = {
         "status": "incomplete" if missing else "complete",
+        "label_bias": (
+            "Only sources returned for the original request and either cited by the owner "
+            "or marked 'helped' in a verified Memory receipt can receive labels. "
+            "Relevance of unexposed sources remains unjudged. This exposure bias can favor "
+            "modes that reproduce the served ranking over modes that surface new relevant sources."
+        ),
         "required_modes": list(COMPARISON_MODES),
         "batch_queries": len(batch),
         "modes": modes,
@@ -2042,7 +2048,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    report: dict[str, Any] = {"task_id": "RETRIEVAL-BACKEND-ACTIVATION-R2-20261113", "accepted": False}
+    report: dict[str, Any] = {"task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113", "accepted": False}
     failure_reason = "cohort_read_unavailable"
     try:
         if not args.dsn:
