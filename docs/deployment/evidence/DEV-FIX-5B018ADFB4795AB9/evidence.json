@@ -10,7 +10,7 @@
   "comparison": "At the base, dev_plan, ai_status, task_machine, task_state_store, supervisor, dispatch_policy, watch_events and runtime_state match the command runtime. The dev tests include #9053.",
   "tested_source_blobs": {
     ".orchestrator/rewrite/dev_plan.py": "2e05d435588a6a7c5f39cec5f9a3b7ec5dec1eb0",
-    ".orchestrator/rewrite/test_dev_plan.py": "7ba49a78e3702529d0383b96667133e25901b853"
+    ".orchestrator/rewrite/test_dev_plan.py": "b81da91b87c99be0923c4e8ce4e3b6b5dcd539cf"
   },
   "adapter": {
     "version": "d29554df0eef",
@@ -52,14 +52,14 @@
   "isolated_worker": {
     "test": "test_external_board_resumes_after_scope_revision",
     "output": [
-      3074,
-      "evt-20261218T054213Z-8af1467e",
+      4501,
+      "evt-20261218T054624Z-a70f0849",
       "scope-revision",
       2,
       "Verify the original candidate"
     ],
-    "lease_owner": "test-3074",
-    "checks": "Matched the original reservation to the materialization and revision audit. The previous completed queue entry survived. The new event carried services/research/tests/test_card_gate_evaluation_ready.py. Repeated stale board edits, stale resume, V2 reload, reservation replay and two process_queue passes produced one new event, a matching unexpired lease and one child.",
+    "lease_owner": "test-4501",
+    "checks": "Matched the original reservation to the materialization and revision audit. The previous completed queue entry survived. The new event carried services/research/tests/test_card_gate_evaluation_ready.py. Repeated stale board edits, stale resume, V2 reload, reservation replay and two process_queue passes produced one new event, a matching lease from 09:00 to 09:05 UTC on the fixed clock and one child.",
     "limits": "The planner, reservation, reconciliation, board and queue consumer are native. The initial queue completion uses the supervisor finalizer in the fixture. Workspace preparation, tree checks and dispatch status sync are stubbed. A local Python subprocess replaces the provider and reads the isolated task projection."
   },
   "negative_controls": "Unaudited generation mismatch, identity mismatch, pending or malformed receipt, missing or inconsistent blocker, receipt at or after blocker time, outstanding handoff, review decision, manual hold, active or borrowed workspace, worker, queue and reservation remain fenced. Stale or absent clearance is rejected. Same-generation resume and explicit reopen remain covered.",
@@ -72,5 +72,15 @@
     "action": "The source owner retains the original candidate, heartbeat scope, Test sweep (shard 1), Research suite, fresh review and external acceptance. Confirm the exact formal scope event, original receipt and open blocker resolution before using the existing authorized reopen for an already revised blocked row. No source task, candidate or live runtime change was made.",
     "residual": "Existing generation 2 rows retaining generation 1 receipts are not rewritten on merge or runtime promotion. A direct shared-board retry still refuses that mismatch. No migration or external manager edit is included."
   },
-  "delivery": "Independent review, CI, merge and command-runtime activation require separate evidence. The supervisor capacity read at 2026-12-18T05:42:29Z reported Antigravity2 free=0, state=capacity. Wait for native admission."
+  "delivery": "Independent review, CI, merge and command-runtime activation require separate evidence. The supervisor capacity read at 2026-12-18T05:42:29Z reported Antigravity2 free=0, state=capacity. Wait for native admission.",
+  "ci_return": {
+    "head": "39fe700fd5d1ed677ba63607b1d6f0e0982b6c7a",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50234445378/job/154932056915",
+    "issue": "Test inventory guard rejected the lease assertion against datetime.now. Owner reopened before editing. Only the test clock and evidence changed.",
+    "recheck": "Use a fixed clock around process_queue and assert acquisition and expiry for a configured 300-second lease. Both adapter batches reran on this test blob. The 70 supervisor and status tests exercise unchanged code.",
+    "commands": [
+      "set -e; timeout 75 \"$py\" -m pytest -q scripts/test_ci_test_inventory.py; timeout 75 \"$py\" scripts/ci_test_inventory.py check; timeout 75 \"$py\" -m pytest -q scripts/test_check_test_wall_clock.py; timeout 120 \"$py\" scripts/check_test_wall_clock.py check"
+    ],
+    "results": "20 inventory tests and 24 wall-clock tests passed. Both repository checks returned ok. Exit 0."
+  }
 }

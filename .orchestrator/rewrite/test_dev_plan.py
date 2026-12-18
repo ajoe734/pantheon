@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -1168,6 +1168,13 @@ def assert_one_launch(journal, monkeypatch):
     key, generation = task["id"], task["generation"]
     results = []
 
+    class LaunchClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 18, 9, 0, tzinfo=tz)
+
+    config["worker_runtime"] = {"queue_lease_seconds": 300}
+
     def launch(_config, _runtime, request, *, queue_event_id, **kwargs):
         assert request.task_id == key and request.metadata["task_generation"] == generation
         # Read back the saved task from the isolated workspace in a fresh process.
@@ -1211,12 +1218,15 @@ def assert_one_launch(journal, monkeypatch):
         before = deepcopy(runtime["queue"])
         supervisor.reserve_dispatch_plan(config, runtime, initial)
         assert runtime["queue"] == before
-        supervisor.process_queue(config, runtime)
+        with monkeypatch.context() as clock:
+            clock.setattr(supervisor, "datetime", LaunchClock)
+            supervisor.process_queue(config, runtime)
         records = runtime["queue"]["events"]
         assert {k: v for k, v in records.items() if k != queued["event_id"]} == prior
         record = records[queued["event_id"]]
-        assert record["status"] == "started" and record["lease_expires_at"]
-        assert supervisor.parse_runtime_timestamp(record["lease_expires_at"]) > datetime.now(timezone.utc)
+        assert record["status"] == "started"
+        assert record["lease_acquired_at"] == "2026-12-18T09:00:00Z"
+        assert record["lease_expires_at"] == "2026-12-18T09:05:00Z"
         result, = results
         assert result[1:] == [queued["event_id"], key, generation, task["next"]]
         assert record["run_id"] == record["lease_owner"] == f"test-{result[0]}"
