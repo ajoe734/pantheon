@@ -1011,7 +1011,11 @@ def _body_supplies_explicit_trade_day(
         norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, bare)
         if norm_has_sym and not norm_all_ok and not norm_conflict:
             return None
-        if not norm_has_sym and _mapping_for_other_symbol(meta, bare):
+        if (
+            not norm_has_sym
+            and _first_valid_symbol(({**body, **norm},)) is None
+            and _mapping_for_other_symbol(meta, bare)
+        ):
             return None
     return body_day
 
@@ -1066,7 +1070,11 @@ def _norm_supplies_explicit_trade_day(
         norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, bare)
         if norm_has_sym and not norm_all_ok and not norm_conflict:
             return None
-        if not norm_has_sym and _first_valid_symbol((body,)) is None and _mapping_for_other_symbol(meta, bare):
+        if (
+            not norm_has_sym
+            and _first_valid_symbol(({**body, **norm},)) is None
+            and _mapping_for_other_symbol(meta, bare)
+        ):
             return None
     return norm_day
 
@@ -1291,9 +1299,27 @@ def _extract_run_file_market_evidence_state(
         claims = tuple(sorted(body_claims | set(meta_claims) | set(norm_claims) | norm_raw_claims))
         conflict_claims = ()
 
+    body_proves_target_for_norm = (
+        norm is not None
+        and body is not norm
+        and body_has_sym
+        and body_all_ok
+        and (body_day_ok or body_day_resolved_by_merged)
+        and _same_bare_symbol(_first_valid_symbol(({**body, **norm},)), target_bare)
+    )
+    norm_avail_ok = (
+        norm is not None
+        and envelope_day_ok
+        and (not identity_conflict)
+        and (
+            (not norm_other_symbol)
+            if norm_has_symbol
+            else ((not meta_other_symbol) or body_proves_target_for_norm)
+        )
+    )
     raw_body_avail = body.get("available_time")
     raw_meta_avail = meta.get("available_time")
-    raw_norm_avail = norm.get("available_time") if norm_ok else None
+    raw_norm_avail = norm.get("available_time") if norm_avail_ok else None
     meta_avail_eligible = (
         not _mapping_for_other_symbol(meta, target_bare)
         and not _mapping_has_other_explicit_day(meta, day)
@@ -1329,7 +1355,7 @@ def _extract_run_file_market_evidence_state(
     avail_raws: list[Any] = []
     if _has_present_value(raw_body_avail):
         avail_raws.append(raw_body_avail)
-    if norm_ok and _has_present_value(raw_norm_avail):
+    if norm_avail_ok and _has_present_value(raw_norm_avail):
         avail_raws.append(raw_norm_avail)
     if _has_present_value(raw_meta_avail) and (
         (not avail_raws and meta_avail_eligible)
@@ -1779,7 +1805,7 @@ def _resolve_merged_formal_identity(
         norm_has_sym, norm_all_ok, norm_conflict = _mapping_symbol_state(norm, formal_bare)
         if norm_has_sym and not norm_all_ok and not norm_conflict:
             return None
-        if not norm_has_sym and not meta_symbol_compatible:
+        if not norm_has_sym and meta_contributed_symbol and not meta_symbol_compatible:
             return None
     else:
         norm_has_sym, norm_all_ok, norm_conflict = False, False, False
@@ -1920,16 +1946,17 @@ def _resolve_merged_formal_identity(
         body, norm, env_day, meta=meta
     )
     if not symbol_conflict:
-        norm_claims = (
-            _mapping_market_claims(norm, formal_bare)
-            if (norm is not None and (not norm_has_sym or norm_all_ok))
-            else ()
+        norm_market_eligible = norm is not None and (
+            norm_all_ok if norm_has_sym else meta_symbol_compatible
         )
+        norm_claims = _mapping_market_claims(norm, formal_bare) if norm_market_eligible else ()
         if standalone_other_event_norm:
             conflict_claims.update(norm_claims)
         else:
             claims.update(norm_claims)
-        merged_claims = _mapping_market_claims(merged, formal_bare)
+        merged_claims = _mapping_market_claims(
+            merged if norm_market_eligible else body, formal_bare
+        )
         if not body_has_sym or body_all_ok:
             body_claims = _mapping_market_claims(body, formal_bare)
             if _mapping_has_other_parsed_day(
