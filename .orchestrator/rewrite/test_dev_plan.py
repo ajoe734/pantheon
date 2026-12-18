@@ -1002,7 +1002,7 @@ def test_consumed_return_without_resume_evidence_stays_consumed(sandbox, monkeyp
     assert_stalled(sandbox(task), monkeypatch)
 
 
-def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, legacy=False):
+def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, legacy=False, extend_scope=False):
     variable = "DEV_PLAN_LEGACY_BOARD_DIR" if legacy else "DEV_PLAN_BOARD_DIR"
     directory = os.getenv(variable)
     if not directory:
@@ -1027,6 +1027,16 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
                scope="artifacts", work=str(api.STATUS_ROOT))
     expected = {key: revision(before, key)}
+    if extend_scope:
+        edit = dict(id=key, next="Run the heartbeat test", reason="Admit omitted test", include=[MISSING_TEST])
+        revised = board.commit(cfg, expected, [edit])[key]
+        with pytest.raises(ValueError, match="stale plan"):
+            board.commit(cfg, expected, [edit])
+        updated = store.load_snapshot(journal)["state"]
+        assert updated["tasks"] == [revised] and updated["blockers"] == before["blockers"]
+        assert revised["generation"] == 2 and revised["status"] == "blocked"
+        assert revised["artifacts"] == task["artifacts"] + [MISSING_TEST]
+        expected = {key: revision(updated, key)}
     proof = {"1-" + digest(before["blockers"][0])[:12]: "CI repair merged and verified"}
     plan = dict(id=key, next="Verify the original candidate", reason="Resume engineering",
                 resume=True, cleared=proof)
@@ -1035,6 +1045,30 @@ def engineering_resume(sandbox, monkeypatch, tmp_path, task, *, runtime=None, le
         return board.commit(cfg, expected, [plan | changes])[key]
 
     return journal, commit
+
+
+def test_external_board_resumes_after_scope_revision(sandbox, monkeypatch, tmp_path):
+    task = incident_task(RETURNS[0]) | dict(previous_delivery="previous-card")
+    journal, commit = engineering_resume(sandbox, monkeypatch, tmp_path, task, extend_scope=True)
+    revised = store.load_snapshot(journal)["state"]["tasks"][0]
+    saved = commit()
+    after = store.load_snapshot(journal)
+    assert after["state"]["tasks"] == [saved] and after["state"]["blockers"][0]["status"] == "resolved"
+    assert saved["generation"] == 2 and saved["status"] == "in_progress"
+    assert "waiting_for" not in saved and "review_requeue_intent" not in saved
+    for field in ("owner", "reviewer", "previous_delivery", "review_notes_zh", "acceptance"):
+        assert saved[field] == revised[field] == task[field]
+    native, = [e for e in api.load_logs() if e["type"] == "dev_plan_revised"]
+    receipt = task["review_requeue_intent"]
+    assert native["changes"]["review_requeue_intent"] == [receipt, None]
+    assert native["changes"]["generation"] == [receipt["task_generation"], 2]
+    assert native["result_sha256"] == api.task_mutation_cas_digest(revised)
+    with pytest.raises(ValueError, match="stale plan"):
+        commit()
+    assert store.load_snapshot(journal) == after
+    queued = assert_one_launch(journal, monkeypatch)
+    assert MISSING_TEST in queued["target_files"] and not queued.get("review_requeue_intent_id")
+    assert queued["event_id"] != receipt["queue_event_id"] and queued["event_key"] != receipt["event_key"]
 
 
 @pytest.mark.parametrize("case", RETURNS)
