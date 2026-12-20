@@ -2496,6 +2496,12 @@ def test_rd_case_file_probe_rejects_ignored_filter_missing_pages_and_excess_read
     with pytest.raises(RuntimeError, match="inconsistent_cited_pagination"):
         module.run(lambda _: _rd_page([], total=1), after)
 
+    row = _rd_row("facts:other:1", "other", [("rd-one", "2026-12-09T01:00:00Z")])
+    pages = [_rd_page([row], total=2, token="1"), _rd_page([row], total=2)]
+    report = module.run(lambda _: pages.pop(0), after)
+    assert report["citation_counts"]["non_search"] == 1 and not report["counts_complete"]
+    assert not report["passed"] and not report["skipped"]
+
     seen = []
 
     def fetch(path):
