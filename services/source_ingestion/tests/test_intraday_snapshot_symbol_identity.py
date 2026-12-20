@@ -6556,6 +6556,7 @@ def test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_write
     for stale in ("2330.TWSE", "2330.TW"):
         assert snap_h_d.get(stale, MINUTE_SNAPSHOT_DATASET) is None, ("healthy_d_stale", stale)
     assert snap_h_d.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    assert snap_h_d.snapshot_current_stats()["mismatch_count"] == 0
 
 
 def test_dual_busy_cross_instance_live_symbols_and_retention_consistency(
@@ -6818,3 +6819,260 @@ def test_dual_busy_cross_instance_live_symbols_and_retention_consistency(
         handle.write("{not-valid-json\n")
     assert snap_c_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
     assert snap_c_b._mismatch_count >= 1
+
+
+def test_dual_mid_read_signature_change_never_leaks_stale_sqlite_or_false_mismatch(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """PR #9080 reopen (head bb03a44057): mid-read journal sig change never leaks stale SQLite rows,
+    and healthy pre-opened dual instances never inflate ``mismatch_count`` on ``get()``."""
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+
+    def _setup(name: str):
+        mod = _load_source_main(monkeypatch, tmp_path / name)
+        snap = mod.runtime.latest_market_snapshot_store
+        return TestClient(mod.app), snap, _store(tmp_path / f"{name}_intraday")
+
+    def _official(name: str, symbol: str, *, close: float = 104.0) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=DAY, close=close, high=max(110.0, close), low=95.0, open=100.0))],
+                day=DAY,
+            ),
+            reader="run_files",
+        )
+
+    def _run_under_busy(snap: LatestMarketSnapshotStore, action: Any) -> Any:
+        snap._shadow_error = None
+        assert snap._backend.busy_timeout_ms == 2000
+        assert int(snap._backend._connect().execute("PRAGMA busy_timeout").fetchone()[0]) == 2000
+        blocker = sqlite3.connect(snap.sqlite_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            result = action()
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+        assert "2000 ms" in (snap._shadow_error or ""), snap._shadow_error
+        return result
+
+    # 1. Exact 4-case P1 deterministic interleaving (each freshly created, shared path dual A/B).
+    cases = (
+        ("bare", "2330"),
+        ("twse", "2330.TWSE"),
+        ("tw", "2330.TW"),
+        ("live_symbols", None),
+    )
+    for label, alias in cases:
+        client_a, snap_a, istore_a = _setup(f"mid_read_{label}")
+        snap_b = LatestMarketSnapshotStore(snap_a.path, store_mode="dual")
+        istore_a.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+        istore_a.put_symbol_day("2317.TWSE", DAY, _bars("2317.TWSE", DAY, close=104.0))
+        off_2330_ok = _official(f"mr_{label}_2330_ok", "2330.TWSE", close=104.0)
+        off_2330_fail = _official(f"mr_{label}_2330_fail", "2330.TWSE", close=150.0)
+        off_2317_ok = _official(f"mr_{label}_2317_ok", "2317.TWSE", close=104.0)
+
+        assert [
+            r.outcome
+            for r in reconcile_day(
+                istore_a, off_2330_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_a
+            )
+        ] == ["pass"]
+        res_fail = _run_under_busy(
+            snap_a,
+            lambda: reconcile_day(
+                istore_a,
+                off_2330_fail,
+                DAY,
+                CFG,
+                symbols=["2330"],
+                clock=lambda: NOW + timedelta(minutes=5),
+                snapshot_store=snap_a,
+            ),
+        )
+        assert [r.outcome for r in res_fail] == ["fail"], label
+        assert snap_a._backend.keys(MINUTE_SNAPSHOT_DATASET) == [("2330.TWSE", MINUTE_SNAPSHOT_DATASET)], label
+
+        if alias is not None:
+            before_val = _get(client_a, alias).status_code
+            assert before_val == 404, (label, before_val)
+        else:
+            before_live = snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET)
+            assert before_live == [], (label, before_live)
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_is_current = snap_a._dual_journal_is_current
+        outcome: dict[str, Any] = {}
+        errors: list[BaseException] = []
+
+        def _paused_is_current(sig: tuple[int, int, int] | None, *, _orig=orig_is_current, _e=entered, _r=release) -> bool:
+            _e.set()
+            assert _r.wait(timeout=10.0), "release event timed out"
+            return _orig(sig)
+
+        def _reader(*, _alias=alias, _client=client_a, _snap=snap_a, _out=outcome, _err=errors) -> None:
+            try:
+                if _alias is not None:
+                    _out["value"] = _get(_client, _alias).status_code
+                else:
+                    _out["value"] = _snap.live_symbols(MINUTE_SNAPSHOT_DATASET)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                _err.append(exc)
+
+        snap_a._dual_journal_is_current = _paused_is_current
+        t = threading.Thread(target=_reader, name=f"mid-read-{label}")
+        t.start()
+        try:
+            assert entered.wait(timeout=10.0), f"{label}: reader did not reach _dual_journal_is_current"
+            assert [
+                r.outcome
+                for r in reconcile_day(
+                    istore_a,
+                    off_2317_ok,
+                    DAY,
+                    CFG,
+                    symbols=["2317.TWSE"],
+                    clock=lambda: NOW + timedelta(minutes=10),
+                    snapshot_store=snap_b,
+                )
+            ] == ["pass"], label
+            assert snap_b._backend.keys(MINUTE_SNAPSHOT_DATASET) == [("2317.TWSE", MINUTE_SNAPSHOT_DATASET)], label
+        finally:
+            release.set()
+            t.join(timeout=10.0)
+            snap_a._dual_journal_is_current = orig_is_current
+
+        assert not t.is_alive(), label
+        assert not errors, (label, errors)
+        if alias is not None:
+            assert outcome["value"] == 404, (label, "during", outcome)
+            assert _get(client_a, alias).status_code == 404, (label, "after")
+            assert _get(client_a, "2317.TWSE").status_code == 200, (label, "after_2317")
+        else:
+            assert outcome["value"] == ["2317.TWSE"], (label, "during", outcome)
+            assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2317.TWSE"], (label, "after")
+
+    # 2. Double-busy mid-read variant: B writes 2317.TWSE under another real 2000ms busy timeout
+    #    while A is paused at _dual_journal_is_current (disk at S3, SQLite still at stale S1 2330.TWSE).
+    for label, alias in (("bare", "2330"), ("live_symbols", None)):
+        client_d, snap_da, istore_d = _setup(f"mid_read_dblbusy_{label}")
+        snap_db = LatestMarketSnapshotStore(snap_da.path, store_mode="dual")
+        istore_d.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+        istore_d.put_symbol_day("2317.TWSE", DAY, _bars("2317.TWSE", DAY, close=104.0))
+        off_d_2330_ok = _official(f"mrd_{label}_2330_ok", "2330.TWSE", close=104.0)
+        off_d_2330_fail = _official(f"mrd_{label}_2330_fail", "2330.TWSE", close=150.0)
+        off_d_2317_ok = _official(f"mrd_{label}_2317_ok", "2317.TWSE", close=104.0)
+
+        assert [
+            r.outcome
+            for r in reconcile_day(
+                istore_d, off_d_2330_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_da
+            )
+        ] == ["pass"]
+        assert [
+            r.outcome
+            for r in _run_under_busy(
+                snap_da,
+                lambda: reconcile_day(
+                    istore_d,
+                    off_d_2330_fail,
+                    DAY,
+                    CFG,
+                    symbols=["2330"],
+                    clock=lambda: NOW + timedelta(minutes=5),
+                    snapshot_store=snap_da,
+                ),
+            )
+        ] == ["fail"]
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_is_current = snap_da._dual_journal_is_current
+        outcome = {}
+        errors = []
+
+        def _paused_is_current_d(sig: tuple[int, int, int] | None, *, _orig=orig_is_current, _e=entered, _r=release) -> bool:
+            _e.set()
+            assert _r.wait(timeout=10.0), "release event timed out"
+            return _orig(sig)
+
+        def _reader_d(*, _alias=alias, _client=client_d, _snap=snap_da, _out=outcome, _err=errors) -> None:
+            try:
+                if _alias is not None:
+                    _out["value"] = _get(_client, _alias).status_code
+                else:
+                    _out["value"] = _snap.live_symbols(MINUTE_SNAPSHOT_DATASET)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                _err.append(exc)
+
+        snap_da._dual_journal_is_current = _paused_is_current_d
+        t = threading.Thread(target=_reader_d, name=f"mid-read-dbl-{label}")
+        t.start()
+        try:
+            assert entered.wait(timeout=10.0), f"{label}: double-busy reader did not pause"
+            assert [
+                r.outcome
+                for r in _run_under_busy(
+                    snap_db,
+                    lambda: reconcile_day(
+                        istore_d,
+                        off_d_2317_ok,
+                        DAY,
+                        CFG,
+                        symbols=["2317.TWSE"],
+                        clock=lambda: NOW + timedelta(minutes=10),
+                        snapshot_store=snap_db,
+                    ),
+                )
+            ] == ["pass"]
+            assert snap_db._backend.keys(MINUTE_SNAPSHOT_DATASET) == [("2330.TWSE", MINUTE_SNAPSHOT_DATASET)], label
+        finally:
+            release.set()
+            t.join(timeout=10.0)
+            snap_da._dual_journal_is_current = orig_is_current
+
+        assert not t.is_alive(), label
+        assert not errors, (label, errors)
+        if alias is not None:
+            assert outcome["value"] == 404, (label, "dbl_during", outcome)
+            assert _get(client_d, alias).status_code == 404, (label, "dbl_after")
+            assert _get(client_d, "2317.TWSE").status_code == 200, (label, "dbl_after_2317")
+        else:
+            assert outcome["value"] == ["2317.TWSE"], (label, "dbl_during", outcome)
+            assert snap_da.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2317.TWSE"], (label, "dbl_after")
+
+    # 3. Secondary finding regression: healthy A/B opened BEFORE A writes 2330.
+    _client_h, snap_h_a, istore_h = _setup("healthy_preopened_mismatch")
+    snap_h_b = LatestMarketSnapshotStore(snap_h_a.path, store_mode="dual")
+    istore_h.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    off_h_2330 = _official("mrh_2330_ok", "2330.TWSE", close=104.0)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_h, off_h_2330, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_h_a
+        )
+    ] == ["pass"]
+    disk_sig = snap_h_a._disk_journal_signature()
+    assert disk_sig is not None
+    assert snap_h_b._sqlite_dual_minute_sig() == snap_h_b._format_journal_signature(disk_sig)
+    assert snap_h_a._sqlite_dataset_digests(MINUTE_SNAPSHOT_DATASET) == snap_h_b._sqlite_dataset_digests(MINUTE_SNAPSHOT_DATASET)
+
+    monkeypatch.setattr(
+        snap_h_b,
+        "_dual_sync_journal_for_read",
+        lambda: pytest.fail("healthy pre-opened dual instance must not resync journal"),
+    )
+    assert snap_h_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    assert snap_h_b.snapshot_current_stats()["mismatch_count"] == 0
+    expected_id = snap_h_a.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET).snapshot_id
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        got = snap_h_b.get(alias, MINUTE_SNAPSHOT_DATASET)
+        assert got is not None and got.snapshot_id == expected_id, ("healthy_preopened", alias)
+        assert snap_h_b.snapshot_current_stats()["mismatch_count"] == 0, ("healthy_preopened_mismatch", alias)
+    for wrong in ("2330.TPEX", "2330.TWO"):
+        assert snap_h_b.get(wrong, MINUTE_SNAPSHOT_DATASET) is None, ("healthy_preopened_wrong", wrong)
+        assert snap_h_b.snapshot_current_stats()["mismatch_count"] == 0, ("healthy_preopened_wrong_mismatch", wrong)

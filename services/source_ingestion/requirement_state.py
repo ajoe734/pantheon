@@ -2935,6 +2935,37 @@ class LatestMarketSnapshotStore:
             return list(cached[1].get(dataset, ()))  # built by the writer at publish: O(n) copy, no walk
         return sorted(sym for (sym, ds) in published if ds == dataset)  # error-path {} / unprimed map
 
+    def _dual_minute_read_sqlite(self, lookup: str, *, is_bare: bool) -> LatestMarketSnapshot | None:
+        return (
+            self._sqlite_get_bare_minute(lookup)
+            if is_bare
+            else self._sqlite_get((lookup, MINUTE_SNAPSHOT_DATASET))
+        )
+
+    def _dual_minute_live_symbols_sqlite(self) -> list[str]:
+        with _sqlite_errors("read"):
+            return [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
+
+    def _dual_get_minute_for_disk_sig(
+        self,
+        lookup: str,
+        *,
+        is_bare: bool,
+        disk_sig: tuple[int, int, int],
+    ) -> LatestMarketSnapshot | None:
+        sqlite_sig = self._sqlite_dual_minute_sig()
+        if sqlite_sig == self._format_journal_signature(disk_sig):
+            return self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
+        synced = self._dual_sync_journal_for_read()
+        current = self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
+        if synced is None:
+            self._mismatch_count += 1
+            return current
+        journal_view = self._journal_minute_view(synced[0], lookup, is_bare=is_bare)
+        if self._snapshots_differ(current, journal_view):
+            self._mismatch_count += 1
+        return journal_view
+
     def _dual_get_minute(self, lookup: str, *, is_bare: bool) -> LatestMarketSnapshot | None:
         """Read ``tw_price_1m`` in ``dual`` mode without serving stale SQLite rows across instances."""
         published_state = self._published_journal_state
@@ -2942,34 +2973,37 @@ class LatestMarketSnapshotStore:
         published_sig = published_state[1] if published_state is not None else None
         disk_sig_before = self._disk_journal_signature()
         if disk_sig_before is not None and published_sig != disk_sig_before:
-            sqlite_sig = self._sqlite_dual_minute_sig()
-            if sqlite_sig != self._format_journal_signature(disk_sig_before):
-                synced = self._dual_sync_journal_for_read()
-                current = (
-                    self._sqlite_get_bare_minute(lookup)
-                    if is_bare
-                    else self._sqlite_get((lookup, MINUTE_SNAPSHOT_DATASET))
-                )
-                if synced is None:
-                    self._mismatch_count += 1
-                    return current
-                journal_view = self._journal_minute_view(synced[0], lookup, is_bare=is_bare)
-                if self._snapshots_differ(current, journal_view):
-                    self._mismatch_count += 1
-                return journal_view
+            return self._dual_get_minute_for_disk_sig(lookup, is_bare=is_bare, disk_sig=disk_sig_before)
         journal_view = self._journal_minute_view(published, lookup, is_bare=is_bare)
-        current = (
-            self._sqlite_get_bare_minute(lookup)
-            if is_bare
-            else self._sqlite_get((lookup, MINUTE_SNAPSHOT_DATASET))
-        )
+        current = self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
         if self._snapshots_differ(current, journal_view):
-            self._mismatch_count += 1
-            if disk_sig_before is not None and published_sig != disk_sig_before:
-                return current
             if self._dual_journal_is_current(published_sig):
+                self._mismatch_count += 1
+                return journal_view
+            disk_sig_after = self._disk_journal_signature()
+            if disk_sig_after is not None and disk_sig_after != published_sig:
+                return self._dual_get_minute_for_disk_sig(lookup, is_bare=is_bare, disk_sig=disk_sig_after)
+            self._mismatch_count += 1
+            if published_sig is not None:
                 return journal_view
         return current
+
+    def _dual_live_symbols_minute_for_disk_sig(
+        self,
+        disk_sig: tuple[int, int, int],
+    ) -> list[str]:
+        sqlite_sig = self._sqlite_dual_minute_sig()
+        if sqlite_sig == self._format_journal_signature(disk_sig):
+            return self._dual_minute_live_symbols_sqlite()
+        synced = self._dual_sync_journal_for_read()
+        current = self._dual_minute_live_symbols_sqlite()
+        if synced is None:
+            self._mismatch_count += 1
+            return current
+        journal_live = self._journal_live_symbols(synced[0], MINUTE_SNAPSHOT_DATASET)
+        if current != journal_live:
+            self._mismatch_count += 1
+        return journal_live
 
     def _dual_live_symbols_minute(self) -> list[str]:
         """List live ``tw_price_1m`` symbols in ``dual`` mode consistent with ``_dual_get_minute``."""
@@ -2978,26 +3012,18 @@ class LatestMarketSnapshotStore:
         published_sig = published_state[1] if published_state is not None else None
         disk_sig_before = self._disk_journal_signature()
         if disk_sig_before is not None and published_sig != disk_sig_before:
-            sqlite_sig = self._sqlite_dual_minute_sig()
-            if sqlite_sig == self._format_journal_signature(disk_sig_before):
-                with _sqlite_errors("read"):
-                    return [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
-            synced = self._dual_sync_journal_for_read()
-            with _sqlite_errors("read"):
-                current = [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
-            if synced is None:
-                self._mismatch_count += 1
-                return current
-            journal_live = self._journal_live_symbols(synced[0], MINUTE_SNAPSHOT_DATASET)
-            if current != journal_live:
-                self._mismatch_count += 1
-            return journal_live
+            return self._dual_live_symbols_minute_for_disk_sig(disk_sig_before)
         journal_live = self._journal_live_symbols(published, MINUTE_SNAPSHOT_DATASET)
-        with _sqlite_errors("read"):
-            current = [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
+        current = self._dual_minute_live_symbols_sqlite()
         if current != journal_live:
-            self._mismatch_count += 1
             if self._dual_journal_is_current(published_sig):
+                self._mismatch_count += 1
+                return journal_live
+            disk_sig_after = self._disk_journal_signature()
+            if disk_sig_after is not None and disk_sig_after != published_sig:
+                return self._dual_live_symbols_minute_for_disk_sig(disk_sig_after)
+            self._mismatch_count += 1
+            if published_sig is not None:
                 return journal_live
         return current
 
