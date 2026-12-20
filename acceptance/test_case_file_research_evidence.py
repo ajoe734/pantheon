@@ -1,0 +1,145 @@
+"""Offline readback of public meeting and packet evidence. No owner calls."""
+import json
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from itertools import combinations, product
+from pathlib import Path
+
+import pytest
+
+from scripts import dev_acceptance_stage as stage
+from services.knowledge import case_file as composer
+
+
+@pytest.fixture(scope="module")
+def probe():
+    path = Path(__file__).with_name("probes") / "case-file-research-evidence"
+    loader = SourceFileLoader("case_file_readback", str(path))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def excerpt(page, text):
+    return {"kind": "search_excerpt", "item_id": "private-item-" + page,
+            "page_ref": page, "excerpt": text}
+
+
+GOOD = [excerpt("a", "topic first"), excerpt("b", "second topic"), excerpt("c", "other")]
+
+
+def case(cid, items=GOOD, **fields):
+    group = {"question": {"version": "evidence_question.v1", "keyword_terms": ["topic"],
+                          "search_query": "private query"},
+             "status": "ok", "items": items, "truncated": False, **fields}
+    return {"case_file_id": cid, "groups": {"evidence": group}}
+
+
+def read(probe, cases, meeting=None):
+    responses = {
+        "/bff/meetings?page_size=50": {"items": [{"meeting_id": "private-m"}] if meeting else []},
+        "/bff/meetings/private-m": {"data": {"meeting_id": "private-m", "evidence_search": meeting}},
+        "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": "private-p"}],
+                                            "meta": {"page_info": {"next_page_token": "next/2"}}},
+        "/bff/ooda/packets?page_size=100&page_token=next%2F2": {
+            "items": [{"packet_id": "private-p"}, {"packet_id": "second"}]},
+        "/bff/ooda/packets/private-p": {"data": {"case_file_view": {"case_files": cases[:1]}}},
+        "/bff/ooda/packets/second": {"data": {"case_file_view": {"case_files": cases[1:]}}},
+    }
+    return probe.run(responses.__getitem__)
+
+
+@pytest.mark.parametrize("items,metrics,reason", [
+    (GOOD, (3, 3, 2), None),
+    (GOOD[:2] + [excerpt("c", "fixture topic")], (2, 2, 2), "insufficient_excerpts"),
+    (GOOD[:2] + [excerpt("a", "different")], (3, 2, 2), "insufficient_distinct_pages"),
+    (GOOD[:2] + [excerpt("c", "TOPIC   first")], (3, 2, 2), "insufficient_distinct_pages"),
+    ([*GOOD[1:], excerpt("d", "unrelated")], (3, 3, 1), "insufficient_term_matches"),
+    ([excerpt("a", "synthetic topic")], (0, 0, 0), "insufficient_excerpts"),
+])
+def test_thresholds(probe, items, metrics, reason):
+    report = read(probe, [case("c", items)])
+    row, = report["case_files"]
+    assert (row["excerpts"], row["distinct_pages"], row["term_matches"]) == metrics
+    assert row.get("why") == reason
+    assert report["passed"] == (reason is None)
+    assert sum(report["diagnostics"]["primary_reasons"].values()) == int(bool(reason))
+
+
+def test_explicit_and_unknown_outcomes_do_not_change_verdicts(probe):
+    meeting = {"status": "empty", "query": "private query", "items": [], "result_count": 0,
+               "question": {"version": probe.QUESTION_VERSION}}
+    cases = [
+        case("missing", None), case("other", [{"kind": "fact"}]),
+        case("incomplete", [], status="unavailable", truncated=True,
+             unavailable=[{"reason": "search_incomplete:refill_time_budget_exceeded"}]),
+        case("timeout", [], status="unavailable", unavailable=[{"reason": "owner_timeout:8s"}]),
+        case("bad", question={"version": probe.QUESTION_VERSION, "keyword_terms": ["private_internal"]}),
+        case("none", [], status="empty", reason="no_question"),
+        case("partial", status="partial", truncated=True),
+    ]
+    report = read(probe, cases, meeting)
+    assert not report["passed"] and not report["skipped"]
+    assert [report[k] for k in ("relevant", "no_question", "not_relevant", "failed")] == [1, 1, 4, 2]
+    diag = report["diagnostics"]
+    assert {k: v for k, v in diag["primary_reasons"].items() if v} == {
+        "empty_search_readback": 1, "missing_evidence": 2, "unknown": 1,
+        "search_timeout": 1, "internal_id_in_query": 1}
+    assert diag["not_relevant_shortfalls"] == {"excerpts": 4, "distinct_pages": 4, "term_matches": 4}
+    assert diag["evidence_truncated"] == {"yes": 2, "no": 5, "unknown": 1}
+    assert diag["by_source"]["meeting"]["not_relevant"] == 1
+    assert diag["by_source"]["daily_cycle"]["failed"] == 2
+    assert "private" not in probe._output(report)
+
+
+def test_sample_membership_is_stable_without_inferring_release_from_time(probe):
+    early = dict(case("old", GOOD[:1]), composed_at="2026-12-01")
+    late = dict(case("recent"), composed_at="2026-12-20")
+    legacy = case("legacy", question={"version": "evidence_question.v0"})
+    cases = [case("first"), early, late, legacy, early, {"case_file_id": "absent"}]
+    report = read(probe, cases)
+    assert report["case_files_from_new_composer"] == 3 and report["not_relevant"] == 1
+    diag = report["diagnostics"]
+    assert diag["composer_release"] == {"unknown": 3}
+    assert diag["excluded_missing_or_other_question_version"] == 2
+    assert read(probe, [cases[0], *reversed(cases[1:])])["diagnostics"] == diag
+    changed = read(probe, [cases[0], case("another", GOOD[:1]), late])["diagnostics"]
+    assert all(changed[k] != diag[k] for k in ("sample_sha256", "rejected_sample_sha256"))
+    assert read(probe, [legacy])["skipped"]
+
+
+def test_real_stage_tail_has_full_summary_and_no_raw_fields(probe, monkeypatch, capsys):
+    # Same totals as the observed failure. Reason mix here is deliberately synthetic.
+    cases = [case(f"private-case-{i}", GOOD if i < 10 else GOOD[:1]) for i in range(22)]
+    report = read(probe, cases)
+    assert (report["relevant"], report["not_relevant"]) == (10, 12)
+    with monkeypatch.context() as patch:
+        patch.setattr(probe, "run", lambda fetch: report)
+        patch.setattr(probe, "_request", lambda request: {"access_token": "private-token"})
+        for key in probe.REQUIRED:
+            patch.setenv(key, "https://private.invalid")
+        assert probe.main() == 1
+    output = capsys.readouterr().out.strip()
+    assert len(output) > stage.DETAIL_LIMIT == probe.DETAIL_LIMIT
+    assert not any(s in output for s in ("private", "topic", '"other"', "matched_term", '"excerpt"'))
+    tail = stage._clip(output)
+    assert '"detail_truncated":"yes"' in tail and '"passed":false' in tail
+    assert '"diagnostics":' + json.dumps(report["diagnostics"], sort_keys=True, separators=(",", ":")) in tail
+    assert report["diagnostics"]["primary_reasons"]["insufficient_excerpts"] == 12
+    large = read(probe, [case(str(i)) for i in range(50)] + [case("last", GOOD[:1])])
+    assert len(large["case_files"]) == 40 and large["diagnostics"]["examples_omitted"] == 11
+    assert '"insufficient_excerpts":1' in stage._clip(probe._output(large)) and not large["passed"]
+
+
+def test_composer_selection_agrees_with_exhaustive_three_page_oracle(probe):
+    # All 3..8-edge subsets of three pages x four texts, both ranking directions.
+    edges = list(product("abc", ("topic x", "topic y", "other", "neutral")))
+    for size in range(3, 9):
+        for sample in combinations(edges, size):
+            possible = any(len({p for p, _ in trio}) == len({t for _, t in trio}) == 3
+                           and sum("topic" in t for _, t in trio) >= 2 for trio in combinations(sample, 3))
+            for order in (sample, sample[::-1]):
+                candidates = [dict(excerpt(p, t), retrieval_score=10 - i) for i, (p, t) in enumerate(order)]
+                selected = composer._select_evidence_items(candidates, ["topic"])
+                result = probe._judge(case("c", selected[:3]))
+                assert (result["verdict"] == "relevant") == possible, order
