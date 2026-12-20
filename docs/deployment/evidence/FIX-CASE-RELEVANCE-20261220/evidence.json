@@ -55,17 +55,17 @@
     {
       "area": "typed_question_underlying_extraction",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞, masking name_collisions such as 東南亞 and 兩岸統一), explicit ticker syntax, parenthetical tickers, and Taiwan ETF/known codes while rejecting bare years. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
+      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞, masking name_collisions such as 東南亞 and 兩岸統一), explicit ticker syntax using ASCII lookarounds instead of Unicode \\b so suffixes immediately followed by Traditional Chinese (e.g., 2330.TW法說重點, 6488.TWO營收) are preserved, exchange-colon prefix matching, valid Taiwan-suffix parenthetical tickers while rejecting probable years without company names/prefixes/suffixes (e.g., 經濟史（2002）回顧 no longer adds 中鋼), and Taiwan ETF/known non-year codes. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
     },
     {
       "area": "distinct_page_deduplication_and_term_aware_selection",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added _normalize_page_ref() (lowercasing scheme/host, stripping default ports, trailing non-root slashes, and utm_*/fbclid/gclid tracking params while preserving URL # fragments for distinct forum/board posts), _evidence_page_key(), _evidence_text_key(), and _select_evidence_items() to deprioritize test-marker excerpts, prefer term-matching distinct pages/texts ahead of non-matching or duplicate rows before max_items_per_group slicing and max_total_chars tail trimming."
+      "detail": "Added _normalize_page_ref() (lowercasing scheme/host, stripping default ports, trailing non-root slashes, and utm_*/fbclid/gclid tracking params while preserving URL # fragments for distinct forum/board posts), _evidence_page_key(), _evidence_text_key(), and bipartite augmenting-path _select_evidence_items() (matching term-matching texts first via transversal matroid order) so cross-duplicate (page_key, text_key) combinations preserve reachable 3-page/2-match selections within the original top_k=8 budget before max_items_per_group slicing and max_total_chars tail trimming."
     },
     {
-      "area": "excerpt_extraction_and_windowing",
+      "area": "excerpt_extraction_windowing_and_pre_clip_filtering",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added _first_non_empty_text() so whitespace-only matched_item fields fall back to answer_context; recognized knowledge_object_id/evidence_item_id and matched_item citation_label; added _select_evidence_excerpt() to window long text around the earliest real query-term match within max_excerpt_chars (falling back to prefix clipping when no term appears)."
+      "detail": "Added _first_non_empty_text() so whitespace-only matched_item fields fall back to answer_context; recognized knowledge_object_id/evidence_item_id and matched_item citation_label; added _is_raw_test_source() before _select_evidence_excerpt() so test-origin markers placed before or after the 400-char clip window cannot survive clipping and count toward the 3-page threshold; excluded blank/whitespace-only excerpts before selection."
     }
   ],
   "preserved_invariants": [
@@ -76,7 +76,8 @@
     "All sample denominators preserved; no failed records deleted; no keywords fabricated",
     "No source_ingestion import in services/knowledge/case_file.py (AST guard passes)",
     "Pinned digest d59fd61ce697e0b27bd4ba74fa0d44838700c09c571a6e18fd24cee3cdc49df5 unchanged",
-    "Timeout and results_incomplete handling stay fail-closed (unavailable/partial with truncated=True, never empty/no_question/relevant)"
+    "owner_timeout:8s yields groups.evidence.status=\"unavailable\", truncated=false, and unmodified probe._judge() returns verdict=\"failed\" with why=\"search_timeout\"",
+    "results_incomplete=true (e.g. refill_time_budget_exceeded) sets truncated=true and records search_incomplete:<reason_code> in unavailable; empty results map to status=\"unavailable\" (probe._judge() returns not_relevant, never empty/no_question), while non-empty results map to status=\"partial\" where unmodified probe._judge() returns relevant when the returned partial items satisfy >=3 non-test excerpts, >=3 distinct pages, and >=2 term matches, and not_relevant otherwise"
   ],
   "not_changed": [
     "acceptance/probes/case-file-research-evidence",
@@ -98,30 +99,25 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/knowledge/test_case_file_question.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py",
         "exit_code": 0,
-        "result": "59 passed, 1 skipped, 1 warning, 27 subtests passed in 19.54s"
+        "result": "61 passed, 1 skipped, 1 warning, 39 subtests passed in 19.41s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k case_file_research_probe",
         "exit_code": 0,
-        "result": "9 passed, 420 deselected in 2.32s"
+        "result": "9 passed, 420 deselected in 2.03s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_retrieval_query_log.py -k case_file",
         "exit_code": 0,
-        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.78s"
+        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.40s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_executor_case_file.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_executor_case_file.py services/persona/test_case_file_outcomes.py services/research/test_research_demand_case_file_search.py",
         "exit_code": 0,
-        "result": "21 passed, 245 warnings in 20.73s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py services/consultation/tests/test_persona_meetings.py services/persona/test_case_file_outcomes.py services/research/test_research_demand_case_file_search.py",
-        "exit_code": 0,
-        "result": "254 passed, 7 warnings in 148.77s"
+        "result": "44 passed, 245 warnings in 31.48s"
       }
     ],
-    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output for positive (duplicates ahead of distinct relevant pages, fragment preservation, zh/code mapping, long answer_context windowing) and negative (unrelated, <3 distinct pages, <3 excerpts, empty, search_timeout, results_incomplete) cases."
+    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output using gateway matched_items[].content_ref + answer_context shapes for positive (duplicates ahead of distinct relevant pages, cross-duplicate bipartite A/Y-A/X-B/X-C/Z and 2-step chain, fragment preservation, CJK-adjacent .TW/.TWO/.TWSE/.TPEX suffixes, zh/code mapping, long answer_context windowing, non-empty partial with 3 distinct pages/2 matches) and negative (unrelated, <3 distinct pages, <3 excerpts, pre-clip leading/trailing fixture markers, blank/empty answer_context, parenthetical year 經濟史（2002）回顧, empty results, owner_timeout:8s with truncated=false, empty results_incomplete with truncated=true, and non-empty partial with 2 pages) cases."
   },
   "residual_findings": [
     "Actions artifact acceptance-state-verdict-50587336489-1 truncates probe detail to its tail, preventing offline enumeration of the 12 individual not_relevant hosted case-file rows; hosted viewer readback or non-truncated probe summary is needed to classify each hosted row across Search empty, Search timeout, and composer selection.",

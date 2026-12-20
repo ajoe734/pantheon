@@ -1798,6 +1798,7 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
             search_error=cf.OwnerUnavailable("owner_timeout:8s"),
         )
         self.assertEqual(out_to["groups"]["evidence"]["status"], "unavailable")
+        self.assertFalse(out_to["groups"]["evidence"]["truncated"])
         self.assertEqual(probe._judge(out_to)["verdict"], "failed")
         self.assertEqual(probe._judge(out_to)["why"], "search_timeout")
 
@@ -1814,6 +1815,355 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
         self.assertTrue(out_inc["groups"]["evidence"]["truncated"])
         self.assertNotEqual(out_inc["groups"]["evidence"].get("reason"), "no_question")
         self.assertEqual(probe._judge(out_inc)["verdict"], "not_relevant")
+
+        partial_three_results = [
+            {
+                "result_id": "p-1",
+                "relevance_score": 0.9,
+                "citations": ["doc:p-1"],
+                "answer_context": "2330 Q4 wafer shipments rose sharply",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "p-1",
+                        "content_ref": "https://news.example/partial-1",
+                        "citation_label": "doc:p-1",
+                    }
+                ],
+            },
+            {
+                "result_id": "p-2",
+                "relevance_score": 0.8,
+                "citations": ["doc:p-2"],
+                "answer_context": "2330 advanced node capex update",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "p-2",
+                        "content_ref": "https://news.example/partial-2",
+                        "citation_label": "doc:p-2",
+                    }
+                ],
+            },
+            {
+                "result_id": "p-3",
+                "relevance_score": 0.7,
+                "citations": ["doc:p-3"],
+                "answer_context": "Global shipping freight rates eased",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "p-3",
+                        "content_ref": "https://news.example/partial-3",
+                        "citation_label": "doc:p-3",
+                    }
+                ],
+            },
+        ]
+        out_partial_rel, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {
+                "retrieval_mode": "hybrid",
+                "results": partial_three_results,
+                "results_incomplete": True,
+                "incomplete_reason": "refill_time_budget_exceeded",
+            },
+        )
+        pev_rel = out_partial_rel["groups"]["evidence"]
+        self.assertEqual(pev_rel["status"], "partial")
+        self.assertTrue(pev_rel["truncated"])
+        self.assertEqual(
+            pev_rel["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:refill_time_budget_exceeded"}],
+        )
+        self.assertEqual(len(pev_rel["items"]), 3)
+        v_partial_rel = probe._judge(out_partial_rel)
+        self.assertEqual(v_partial_rel["verdict"], "relevant")
+        self.assertEqual(v_partial_rel["distinct_pages"], 3)
+        self.assertEqual(v_partial_rel["term_matches"], 2)
+
+        out_partial_short, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {
+                "retrieval_mode": "hybrid",
+                "results": partial_three_results[:2],
+                "results_incomplete": True,
+                "incomplete_reason": "refill_time_budget_exceeded",
+            },
+        )
+        pev_short = out_partial_short["groups"]["evidence"]
+        self.assertEqual(pev_short["status"], "partial")
+        self.assertTrue(pev_short["truncated"])
+        v_partial_short = probe._judge(out_partial_short)
+        self.assertEqual(v_partial_short["verdict"], "not_relevant")
+        self.assertEqual(v_partial_short["distinct_pages"], 2)
+
+    def test_cross_duplicate_page_and_text_preserves_reachable_relevant_combination(self):
+        probe = _load_case_file_relevance_probe()
+        gateway_results = [
+            {
+                "result_id": "a-y",
+                "relevance_score": 0.95,
+                "citations": ["doc:a-y"],
+                "answer_context": "General market wrap unrelated",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "a-y",
+                        "content_ref": "https://news.example/page-a",
+                        "citation_label": "doc:a-y",
+                    }
+                ],
+            },
+            {
+                "result_id": "a-x",
+                "relevance_score": 0.85,
+                "citations": ["doc:a-x"],
+                "answer_context": "2330 quarterly revenue update",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "a-x",
+                        "content_ref": "https://news.example/page-a",
+                        "citation_label": "doc:a-x",
+                    }
+                ],
+            },
+            {
+                "result_id": "b-x",
+                "relevance_score": 0.75,
+                "citations": ["doc:b-x"],
+                "answer_context": "2330 quarterly revenue update",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "b-x",
+                        "content_ref": "https://news.example/page-b",
+                        "citation_label": "doc:b-x",
+                    }
+                ],
+            },
+            {
+                "result_id": "c-z",
+                "relevance_score": 0.65,
+                "citations": ["doc:c-z"],
+                "answer_context": "2330 foundry utilization outlook",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "c-z",
+                        "content_ref": "https://news.example/page-c",
+                        "citation_label": "doc:c-z",
+                    }
+                ],
+            },
+        ]
+        out, sent = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": gateway_results},
+        )
+        self.assertEqual(sent[0]["top_k"], cf.Budgets().max_items_per_group)
+        items = out["groups"]["evidence"]["items"]
+        self.assertEqual([i["source_id"] for i in items], ["b-x", "c-z", "a-y"])
+        self.assertEqual(
+            {i["page_ref"] for i in items},
+            {
+                "https://news.example/page-a",
+                "https://news.example/page-b",
+                "https://news.example/page-c",
+            },
+        )
+        verdict = probe._judge(out)
+        self.assertEqual(verdict["verdict"], "relevant")
+        self.assertEqual(verdict["distinct_pages"], 3)
+        self.assertEqual(verdict["term_matches"], 2)
+
+        chain_results = [
+            {
+                "result_id": "ch-a-y",
+                "relevance_score": 0.99,
+                "citations": ["doc:ch-a-y"],
+                "answer_context": "Unrelated commodity index note",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ch-a-y",
+                        "content_ref": "https://news.example/chain-a",
+                        "citation_label": "doc:ch-a-y",
+                    }
+                ],
+            },
+            {
+                "result_id": "ch-a-x1",
+                "relevance_score": 0.90,
+                "citations": ["doc:ch-a-x1"],
+                "answer_context": "2330 node ramp summary one",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ch-a-x1",
+                        "content_ref": "https://news.example/chain-a",
+                        "citation_label": "doc:ch-a-x1",
+                    }
+                ],
+            },
+            {
+                "result_id": "ch-b-x1",
+                "relevance_score": 0.80,
+                "citations": ["doc:ch-b-x1"],
+                "answer_context": "2330 node ramp summary one",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ch-b-x1",
+                        "content_ref": "https://news.example/chain-b",
+                        "citation_label": "doc:ch-b-x1",
+                    }
+                ],
+            },
+            {
+                "result_id": "ch-b-x2",
+                "relevance_score": 0.70,
+                "citations": ["doc:ch-b-x2"],
+                "answer_context": "2330 packaging demand summary two",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ch-b-x2",
+                        "content_ref": "https://news.example/chain-b",
+                        "citation_label": "doc:ch-b-x2",
+                    }
+                ],
+            },
+            {
+                "result_id": "ch-c-x2",
+                "relevance_score": 0.60,
+                "citations": ["doc:ch-c-x2"],
+                "answer_context": "2330 packaging demand summary two",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ch-c-x2",
+                        "content_ref": "https://news.example/chain-c",
+                        "citation_label": "doc:ch-c-x2",
+                    }
+                ],
+            },
+        ]
+        out_chain, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": chain_results},
+        )
+        chain_items = out_chain["groups"]["evidence"]["items"]
+        self.assertEqual(len(chain_items), 3)
+        self.assertEqual(
+            {i["page_ref"] for i in chain_items},
+            {
+                "https://news.example/chain-a",
+                "https://news.example/chain-b",
+                "https://news.example/chain-c",
+            },
+        )
+        v_chain = probe._judge(out_chain)
+        self.assertEqual(v_chain["verdict"], "relevant")
+        self.assertEqual(v_chain["distinct_pages"], 3)
+        self.assertEqual(v_chain["term_matches"], 2)
+
+    def test_pre_clip_test_source_and_blank_candidates_never_inflate_distinct_pages(self):
+        probe = _load_case_file_relevance_probe()
+        valid_two = [
+            {
+                "result_id": "v-1",
+                "relevance_score": 0.9,
+                "citations": ["doc:v-1"],
+                "answer_context": "2330 quarterly earnings report",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "v-1",
+                        "content_ref": "https://news.example/valid-1",
+                        "citation_label": "doc:v-1",
+                    }
+                ],
+            },
+            {
+                "result_id": "v-2",
+                "relevance_score": 0.8,
+                "citations": ["doc:v-2"],
+                "answer_context": "2330 foundry margin guidance",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "v-2",
+                        "content_ref": "https://news.example/valid-2",
+                        "citation_label": "doc:v-2",
+                    }
+                ],
+            },
+        ]
+        for label, third in (
+            (
+                "leading_marker_clipped_by_window",
+                {
+                    "result_id": "t-lead",
+                    "relevance_score": 0.7,
+                    "citations": ["doc:t-lead"],
+                    "answer_context": "fixture " + ("x" * 500) + " 2330",
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "t-lead",
+                            "content_ref": "https://news.example/page-c",
+                            "citation_label": "doc:t-lead",
+                        }
+                    ],
+                },
+            ),
+            (
+                "trailing_marker_past_prefix_clip",
+                {
+                    "result_id": "t-trail",
+                    "relevance_score": 0.7,
+                    "citations": ["doc:t-trail"],
+                    "answer_context": ("x" * 500) + " fixture 2330",
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "t-trail",
+                            "content_ref": "https://news.example/page-c",
+                            "citation_label": "doc:t-trail",
+                        }
+                    ],
+                },
+            ),
+            (
+                "whitespace_answer_context",
+                {
+                    "result_id": "ko-blank",
+                    "relevance_score": 0.7,
+                    "citations": ["doc:blank"],
+                    "answer_context": "   \n\t  ",
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-blank",
+                            "content_ref": "https://news.example/page-c",
+                            "citation_label": "doc:blank",
+                        }
+                    ],
+                },
+            ),
+            (
+                "empty_answer_context",
+                {
+                    "result_id": "ko-empty",
+                    "relevance_score": 0.7,
+                    "citations": ["doc:empty"],
+                    "answer_context": "",
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-empty",
+                            "content_ref": "https://news.example/page-c",
+                            "citation_label": "doc:empty",
+                        }
+                    ],
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                out, _ = self._compose_with_search(
+                    subject(underlyings=("2330",)),
+                    {"retrieval_mode": "hybrid", "results": [*valid_two, third]},
+                )
+                items = out["groups"]["evidence"]["items"]
+                self.assertEqual([i["source_id"] for i in items], ["v-1", "v-2"])
+                verdict = probe._judge(out)
+                self.assertEqual(verdict["verdict"], "not_relevant")
+                self.assertEqual(verdict["excerpts"], 2)
+                self.assertEqual(verdict["distinct_pages"], 2)
 
     def test_tail_trimming_preserves_distinct_term_matching_pages_first(self):
         results = [

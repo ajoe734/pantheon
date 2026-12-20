@@ -411,12 +411,15 @@ _SCRUB_ID_PATTERNS = (
 )
 _EXCHANGE_PREFIX_RE = re.compile(r"^(?:TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*", re.I)
 _PAREN_UNDERLYING_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?|[A-Z]{1,5})(?:\.[A-Z]{2,5})?\s*\)")
-_QUESTION_SUFFIX_CODE_RE = re.compile(r"(?<![\d.])([0-9]{4,6}[A-Z]?)\.(?:TWSE|TPEX|TWO|TW)\b", re.I)
-_QUESTION_PREFIX_CODE_RE = re.compile(
-    r"(?:TWSE|TPEX|TPE|TW|OTC|代號|代碼|股號|證券代號|stock code|ticker)\s*:?\s*([0-9]{4,6}[A-Z]?)(?![0-9A-Za-z])",
+_QUESTION_SUFFIX_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9.])([0-9]{4,6}[A-Z]?)\.(?:TWSE|TPEX|TWO|TW)(?![A-Za-z0-9])",
     re.I,
 )
-_QUESTION_PAREN_CODE_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?)(?:\.[A-Z]{2,5})?\s*\)", re.I)
+_QUESTION_PREFIX_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*|(?:代號|代碼|股號|證券代號|stock code|ticker)\s*:?\s*)([0-9]{4,6}[A-Z]?)(?![0-9A-Za-z])",
+    re.I,
+)
+_QUESTION_PAREN_CODE_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?)(?:\.(?:TWSE|TPEX|TWO|TW))?\s*\)", re.I)
 _QUESTION_BARE_CODE_RE = re.compile(r"(?<![A-Za-z0-9.])([0-9]{4,6}[A-Z]?)(?![A-Za-z0-9.])")
 
 
@@ -519,7 +522,7 @@ def _extract_question_underlyings(typed: str) -> list[str]:
         hits.append((m.start(1), m.group(1).upper()))
     for m in _QUESTION_PAREN_CODE_RE.finditer(masked):
         code = m.group(1).upper()
-        if code in known_codes or not _is_probable_year(code):
+        if not _is_probable_year(code):
             hits.append((m.start(1), code))
     for m in _QUESTION_BARE_CODE_RE.finditer(masked):
         code = m.group(1).upper()
@@ -1444,6 +1447,35 @@ def _is_test_excerpt(item: Mapping[str, Any]) -> bool:
     return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
 
 
+def _is_raw_test_source(
+    sid: Any,
+    matched: Mapping[str, Any],
+    result: Mapping[str, Any],
+    raw_excerpt: Any,
+) -> bool:
+    blob = " ".join(
+        str(v)
+        for v in (
+            sid,
+            matched.get("item_id"),
+            matched.get("id"),
+            matched.get("object_id"),
+            matched.get("knowledge_object_id"),
+            matched.get("evidence_id"),
+            matched.get("evidence_item_id"),
+            matched.get("source_id"),
+            result.get("result_id"),
+            matched.get("excerpt"),
+            matched.get("text"),
+            matched.get("summary"),
+            result.get("answer_context"),
+            raw_excerpt,
+        )
+        if v is not None
+    ).lower()
+    return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
+
+
 def _normalize_page_ref(value: Any) -> str:
     raw = str(value or "").strip()
     if not raw:
@@ -1549,35 +1581,75 @@ def _select_evidence_excerpt(raw: Any, limit: int, terms: Sequence[str]) -> str:
     return prefix
 
 
-def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> list[dict]:
-    def rank(pair: tuple[int, dict]) -> tuple[int, int, float, int]:
-        idx, item = pair
-        score = item.get("retrieval_score")
-        valid_score = (
-            float(score)
-            if isinstance(score, (int, float)) and not isinstance(score, bool) and score == score
-            else float("-inf")
-        )
-        return (
-            1 if _is_test_excerpt(item) else 0,
-            0 if _matched_evidence_term(str(item.get("excerpt") or ""), terms) is not None else 1,
-            -valid_score,
-            idx,
-        )
+def _candidate_score(item: Mapping[str, Any]) -> float:
+    score = item.get("retrieval_score")
+    return (
+        float(score)
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and score == score
+        else float("-inf")
+    )
 
-    selected: list[dict] = []
-    seen_pages: set[str] = set()
-    seen_texts: set[str] = set()
-    for _idx, item in sorted(enumerate(candidates), key=rank):
-        page_key = _evidence_page_key(item)
-        text_key = _evidence_text_key(item)
-        if page_key in seen_pages or (text_key and text_key in seen_texts):
+
+def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> list[dict]:
+    best_edge: dict[tuple[str, str], tuple[float, int, dict]] = {}
+    for idx, item in enumerate(candidates):
+        if _is_test_excerpt(item):
             continue
-        seen_pages.add(page_key)
-        if text_key:
-            seen_texts.add(text_key)
-        selected.append(item)
-    return selected
+        text_key = _evidence_text_key(item)
+        if not text_key:
+            continue
+        page_key = _evidence_page_key(item)
+        score = _candidate_score(item)
+        edge_key = (page_key, text_key)
+        prev = best_edge.get(edge_key)
+        if prev is None or (-score, idx) < (-prev[0], prev[1]):
+            best_edge[edge_key] = (score, idx, item)
+
+    adj: dict[str, list[tuple[str, float, int, dict]]] = {}
+    text_matched: dict[str, bool] = {}
+    for (page_key, text_key), (score, idx, item) in best_edge.items():
+        adj.setdefault(text_key, []).append((page_key, score, idx, item))
+        if text_key not in text_matched:
+            text_matched[text_key] = _matched_evidence_term(str(item.get("excerpt") or ""), terms) is not None
+
+    text_meta: dict[str, tuple[int, float, int]] = {}
+    for text_key, edges in adj.items():
+        edges.sort(key=lambda e: (-e[1], e[2]))
+        text_meta[text_key] = (0 if text_matched[text_key] else 1, -edges[0][1], edges[0][2])
+
+    # Transversal matroid order: matching texts first maximizes both match count and cardinality.
+    ordered_texts = sorted(adj, key=lambda tk: text_meta[tk])
+    page_to_text: dict[str, str] = {}
+    text_to_edge: dict[str, tuple[str, float, int, dict]] = {}
+
+    def augment(text_key: str, visited_pages: set[str]) -> bool:
+        for edge in adj[text_key]:
+            page_key = edge[0]
+            if page_key in visited_pages or page_key in page_to_text:
+                continue
+            page_to_text[page_key] = text_key
+            text_to_edge[text_key] = edge
+            return True
+        for edge in adj[text_key]:
+            page_key = edge[0]
+            if page_key in visited_pages:
+                continue
+            visited_pages.add(page_key)
+            other_text = page_to_text[page_key]
+            if augment(other_text, visited_pages):
+                page_to_text[page_key] = text_key
+                text_to_edge[text_key] = edge
+                return True
+        return False
+
+    for text_key in ordered_texts:
+        augment(text_key, set())
+
+    selected_edges = sorted(
+        text_to_edge.values(),
+        key=lambda e: (0 if text_matched[_evidence_text_key(e[3])] else 1, -e[1], e[2]),
+    )
+    return [edge[3] for edge in selected_edges]
 
 
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
@@ -1650,7 +1722,11 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             raw_excerpt = _first_non_empty_text(
                 m.get("excerpt"), m.get("text"), m.get("summary"), res.get("answer_context")
             )
+            if _is_raw_test_source(sid, m, res, raw_excerpt):
+                continue
             excerpt = _select_evidence_excerpt(raw_excerpt, budgets.max_excerpt_chars, terms)
+            if not excerpt.strip():
+                continue
             raw_citations = res.get("citations")
             citations = (
                 list(raw_citations)

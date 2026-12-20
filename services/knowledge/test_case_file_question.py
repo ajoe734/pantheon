@@ -219,6 +219,12 @@ class EvidenceQuestionTests(unittest.TestCase):
             ("鴻海", ["2317"], ["鴻海", "2317"]),
             ("0050 成分股調整", ["0050"], ["0050"]),
             ("TWSE:2317 法說重點", ["2317"], ["鴻海", "2317"]),
+            ("2330.TW法說重點", ["2330"], ["台積電", "2330"]),
+            ("6488.TWO營收", ["6488"], ["6488"]),
+            ("2330.TWSE法說", ["2330"], ["台積電", "2330"]),
+            ("6488.TPEX營收", ["6488"], ["6488"]),
+            ("中鋼（2002）法說", ["2002"], ["中鋼", "2002"]),
+            ("2002.TW營收", ["2002"], ["中鋼", "2002"]),
         )
         for text, underlyings, keywords in cases:
             with self.subTest(text=text):
@@ -242,7 +248,7 @@ class EvidenceQuestionTests(unittest.TestCase):
         self.assertEqual(mixed_id.search[0]["keyword_terms"], ["台積電", "2330"])
 
     def test_typed_question_collision_year_and_longest_name_guards(self):
-        for text in ("東南亞供應鏈展望", "兩岸統一議題", "2026 年總經回顧"):
+        for text in ("東南亞供應鏈展望", "兩岸統一議題", "2026 年總經回顧", "經濟史（2002）回顧", "TW 2026 經濟回顧"):
             with self.subTest(text=text):
                 run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
                 self.assertEqual(run.search, [])
