@@ -1211,7 +1211,7 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
             assistant_dev_bridge_allowed_repositories(config)
         ),
     }
-    persona_gap_pump = run_persona_tool_gap_pump(repo_root, settings, state)
+    run_persona_tool_gap_pump(repo_root, settings, state)
     result = drain_task_packet_inbox(
         repo_root=str(repo_root),
         inbox_dir=settings.get("inbox_path") or settings.get("inbox_dir"),
@@ -2012,6 +2012,11 @@ def review_decision_intent_replay_eligible(
 
 
 
+def _provider_delivery_mode(config: dict[str, Any], provider_id: str) -> str:
+    provider = provider_config_for(config, provider_id)
+    return str(provider.get("delivery_mode") or provider_id).strip().lower()
+
+
 def idle_delivery_health_refresh_targets(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -2081,6 +2086,9 @@ def idle_delivery_health_refresh_targets(
                 or not endpoint.provider_id
                 or not endpoint.account_id
             ):
+                continue
+            # Antigravity usage is requested by dispatch or recovery, never by idle polling.
+            if _provider_delivery_mode(config, endpoint.provider_id) == "antigravity":
                 continue
             _reason, target = rewrite_dispatch_admission.health_gate_for_endpoint(
                 endpoint_id=endpoint_id,
@@ -2656,60 +2664,39 @@ def probe_demanded_delivery_health(
     """
 
     max_refresh = delivery_health_settings(config)["refresh_max_per_cycle"]
-    endpoint_ids: list[str] = []
-    demand_flags: dict[str, bool] = {}
+    # Bound distinct endpoints, but merge later requests for an admitted one.
+    requests: dict[str, bool] = {}
     for raw in demands:
-        if not isinstance(raw, Mapping) or str(raw.get("scope") or "") != "endpoint":
+        if not isinstance(raw, Mapping) or raw.get("scope") != "endpoint":
             continue
         endpoint_id = normalize_agent_id(str(raw.get("id") or ""))
-        if endpoint_id and endpoint_id not in endpoint_ids:
-            endpoint_ids.append(endpoint_id)
-            if raw.get("check_capacity"):
-                demand_flags[endpoint_id] = True
-        elif endpoint_id and raw.get("check_capacity"):
-            demand_flags[endpoint_id] = True
-        if len(endpoint_ids) >= max_refresh:
-            break
+        if endpoint_id and (endpoint_id in requests or len(requests) < max_refresh):
+            requests[endpoint_id] = requests.get(endpoint_id, False) or bool(raw.get("check_capacity"))
 
     health = runtime_delivery_health(state) if state is not None else {}
-    accounts = health.get("accounts", {}) if isinstance(health, Mapping) else {}
-
     observations: list[dict[str, Any]] = []
-    for endpoint_id in endpoint_ids:
+    for endpoint_id, check_capacity in requests.items():
         provider_id = agent_provider_key(config, endpoint_id)
-        account_id = agent_account_id(config, endpoint_id)
+        account_id = provider_account_id(config, provider_id)
         if not provider_id or not account_id:
             continue
-        account_entry = (
-            rewrite_provider_health.account_health_entry(health, account_id)
-            if isinstance(health, Mapping)
-            else {}
-        )
-        if account_entry.get("state") == "unknown" and isinstance(health, Mapping):
-            accounts_bucket = health.get("accounts", {})
-            if isinstance(accounts_bucket, Mapping):
-                for k in accounts_bucket:
-                    if normalize_agent_id(str(k)) == account_id:
-                        account_entry = rewrite_provider_health.account_health_entry(health, str(k))
+        delivery_mode = _provider_delivery_mode(config, provider_id)
+        if delivery_mode == "claude_cli" and not check_capacity:
+            account = rewrite_provider_health.account_health_entry(health, account_id)
+            if account["state"] == "unknown":
+                for key in health.get("accounts", {}):
+                    if normalize_agent_id(key) == account_id:
+                        account = rewrite_provider_health.account_health_entry(health, key)
                         break
-        needs_capacity = (
-            demand_flags.get(endpoint_id, False)
-            or account_entry.get("state") != "healthy"
-            or account_entry.get("reason_kind") in (
-                "quota_terminal",
-                "quota",
-                "quota_reached",
-                "capacity",
-                "capacity_retryable",
+            check_capacity = (
+                account["state"] != "healthy"
+                or account.get("reason_kind") in {
+                    "quota_terminal", "quota", "quota_reached", "capacity", "capacity_retryable",
+                }
+                or bool(account.get("quota_reset_at"))
             )
-            or bool(account_entry.get("quota_reset_at"))
-        )
         probe_kwargs: dict[str, Any] = {"force": True}
-        provider_cfg = (config.get("providers", {}) or {}).get(provider_id, {}) or {}
-        delivery_mode = str(provider_cfg.get("delivery_mode") or provider_id).strip().lower()
-        if delivery_mode == "antigravity" or (
-            needs_capacity and (delivery_mode == "claude_cli" or demand_flags.get(endpoint_id, False))
-        ):
+        if check_capacity or delivery_mode == "antigravity":
             probe_kwargs["check_capacity"] = True
         probe = _safe_phase(
             f"probe_delivery_health:{endpoint_id}",
@@ -4119,7 +4106,6 @@ def process_queue(
         event_id = event.get("event_id")
         if not event_id:
             continue
-        existing_record = state.get("queue", {}).get("events", {}).get(event_id, {})
         record = queue_status(state, event_id)
         event_key = str(event.get("event_key") or "")
         if event_key and record.get("event_key") != event_key:
@@ -6061,7 +6047,6 @@ def worker_lease_progress_is_fresh(
     worker: dict[str, Any],
     now: datetime | None = None,
 ) -> bool:
-    settings = worker_runtime_settings(config)
     now_dt = now or datetime.now(timezone.utc)
     # A worker legitimately blocked on an unresolved tool-use approval has no
     # observable progress signal by design for as long as the approval stays
@@ -6270,7 +6255,6 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings.setdefault("enabled", False)
     settings.setdefault("max_reassignments_per_cycle", 4)
     settings.setdefault("owner_fallbacks", {})
-    settings.setdefault("reviewer_fallbacks", {})
     return settings
 
 
@@ -6354,16 +6338,20 @@ def normalized_mapping_values(mapping: dict[str, Any], key: str) -> list[str]:
     return []
 
 
-def known_agent_display_names(config: dict[str, Any]) -> set[str]:
-    names: set[str] = set()
+def registered_agent_names(config: dict[str, Any]) -> list[str]:
+    names: dict[str, None] = {}
     for agent_id, agent in (config.get("agents", {}) or {}).items():
         if agent_is_dispatch_slot(agent):
             continue
         display_name = str(agent.get("display_name") or agent.get("name") or agent_id).strip()
         if not display_name or "legacy alias" in display_name.lower():
             continue
-        names.add(display_name)
-    return names
+        names[display_name] = None
+    return list(names)
+
+
+def known_agent_display_names(config: dict[str, Any]) -> set[str]:
+    return set(registered_agent_names(config))
 
 
 
@@ -6397,17 +6385,12 @@ def review_only_owner_block(
 
 def reassignment_candidate_order(
     config: dict[str, Any],
-    mapping: dict[str, Any],
+    mapping: dict[str, Any] | None,
     *,
     roots: list[str],
     exclude: set[str] | None = None,
 ) -> list[str]:
-    """Return only the configured, cycle-safe fallback allow-list.
-
-    Assignment recovery may change responsibility but not task scope.  The
-    configured graph therefore defines the complete set of permitted targets;
-    a healthy but unrelated roster lane is not an implicit fallback.
-    """
+    """An absent review graph uses live lanes. Explicit maps remain binding."""
 
     excluded = {
         canonical_agent_name(config, name).casefold()
@@ -6416,7 +6399,14 @@ def reassignment_candidate_order(
     }
     ordered: list[str] = []
     seen: set[str] = set(excluded)
-    configured = bounded_fallback_candidates(config, mapping, roots=roots)
+    if mapping is None:
+        configured = [
+            name for name in registered_agent_names(config)
+            if not reviewer_is_explicit_human_gate(name)
+            and agent_dispatch_capacity(config, normalize_agent_id(name)) > 0
+        ]
+    else:
+        configured = bounded_fallback_candidates(config, mapping, roots=roots)
     for raw_name in configured:
         name = canonical_agent_name(config, raw_name)
         key = name.casefold()
@@ -6518,25 +6508,10 @@ def reviewer_fallback_search_order(
     owner: str,
     candidate_owner: str,
 ) -> list[str]:
-    """Reviewer fallback chain :func:`plan_task_assignment_pair` walks for an
-    owner reassignment, past its fixed seed (the incumbent reviewer).
-
-    Single definition shared with :func:`unavailable_assignment_fallback_refresh_targets`.
-    A second, hand-maintained copy of this traversal previously covered only
-    owner-side fallbacks when requesting live health refreshes, so a reviewer
-    whose cached health had gone stale (no dispatch had touched it recently)
-    was never re-probed and silently starved every owner reassignment attempt
-    that needed it -- diagnosed 2026-08-17 on AGORA-HOSTED-SERVICE-PROOF-20260815
-    after Codex2 hit a durable quota_terminal state: the planner correctly
-    found Codex as a viable new owner but could never pair it with a reviewer
-    because Claude's (and then Claude2's) health had never been refreshed.
-    """
-
-    reviewer_mapping = settings.get("reviewer_fallbacks", {}) or {}
-    # Implementation eligibility does not grant reviewer eligibility.
-    return bounded_fallback_candidates(
+    """Share reviewer discovery between health refresh and assignment."""
+    return reassignment_candidate_order(
         config,
-        reviewer_mapping,
+        settings.get("reviewer_fallbacks"),
         roots=[name for name in (reviewer, owner, candidate_owner) if name],
     )
 
@@ -9796,31 +9771,6 @@ def worker_prepared_review_head(worker: dict[str, Any]) -> bool:
     }
 
 
-def owner_worker_canonical_handoff_status(
-    config: dict[str, Any],
-    worker: dict[str, Any],
-    task: dict[str, Any] | None,
-    *,
-    activity_events: list[dict[str, Any]] | None = None,
-) -> str | None:
-    """Return the canonical outcome reached by this exact owner worker.
-
-    Once an owned implementation run advances its task to review, reviewer
-    approval, or done, that task transition is the worker's durable outcome.
-    Failure-log scanning and assignment mismatch handling must not reinterpret
-    the old owner process as a missing result after responsibility has moved to
-    the reviewer.
-    """
-
-    return canonical_worker_terminal_status(
-        config,
-        worker,
-        task,
-        activity_events=activity_events,
-        required_role="owner",
-    )
-
-
 def _coerce_observed_worker_task_generation(raw_gen: Any) -> int | None:
     """Parse a worker-observed task generation without ever guessing one.
 
@@ -10923,7 +10873,7 @@ def _has_eligible_cross_family_reviewer_fallback(
     settings = worker_reassignment_settings(config)
     candidates = reassignment_candidate_order(
         config,
-        settings.get("reviewer_fallbacks", {}) or {},
+        settings.get("reviewer_fallbacks"),
         roots=[reviewer, owner, previous_reviewer, previous_owner],
         exclude={reviewer, owner, lost_agent},
     )
@@ -11793,13 +11743,13 @@ def unavailable_assignment_fallback_refresh_targets(
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
         role = ""
         unavailable_actor = ""
-        mapping: dict[str, Any] = {}
+        mapping: dict[str, Any] | None = {}
         excluded: set[str] = set()
         if task_status in review_statuses and not reviewer_is_explicit_human_gate(reviewer):
             if assignment_terminal_unavailability(config, state, reviewer):
                 role = "reviewer"
                 unavailable_actor = reviewer
-                mapping = settings.get("reviewer_fallbacks", {}) or {}
+                mapping = settings.get("reviewer_fallbacks")
                 excluded = {owner, reviewer}
         elif task_status in eligible_owner_statuses:
             if assignment_terminal_unavailability(config, state, owner):
@@ -12006,7 +11956,7 @@ def zero_fleet_assignment_refresh_targets(
                 reviewer_exclude = {reviewer, owner} | ({lost_agent} if lost_agent else set())
                 for candidate in reassignment_candidate_order(
                     config,
-                    settings.get("reviewer_fallbacks", {}) or {},
+                    settings.get("reviewer_fallbacks"),
                     roots=reviewer_recovery_roots,
                     exclude=reviewer_exclude,
                 ):
@@ -12385,7 +12335,7 @@ def reconcile_unavailable_assignments(
         if role == "reviewer":
             candidates = reassignment_candidate_order(
                 config,
-                settings.get("reviewer_fallbacks", {}) or {},
+                settings.get("reviewer_fallbacks"),
                 roots=[reviewer],
                 exclude={owner, reviewer},
             )
@@ -13383,33 +13333,12 @@ def poll_worker_completion_stage(
                 )
                 return {"changed": True, "stop": True}
             return {"changed": False, "stop": True}
-        generic_failure_summary = summarize_failure_reason(
-            GENERIC_WORKER_EXIT_REASON,
-            str(worker.get("provider") or worker.get("agent_id") or ""),
-        )
-        raw_ref = write_failure_evidence(
+        write_failure_evidence(
             config,
             worker=worker,
             reason=GENERIC_WORKER_EXIT_REASON,
             failure_kind="generic_exit",
         )
-        worker["status"] = "failed"
-        worker["last_event_at"] = utc_now()
-        worker["last_error"] = GENERIC_WORKER_EXIT_REASON
-        write_activity_log(
-            config,
-            {
-                "type": "worker_failed",
-                "provider": worker.get("provider"),
-                "task_id": worker.get("task_id"),
-                "message": worker["last_error"],
-                "worker_run_id": worker["run_id"],
-                "pr_url": worker.get("pr_url"),
-                "session_url": worker.get("session_url"),
-            },
-        )
-        finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-        return {"changed": True, "stop": True}
 
     worker["status"] = "failed"
     worker["last_event_at"] = utc_now()
@@ -14494,7 +14423,7 @@ def worker_recovery_assignment_pair(
     if role == "reviewer":
         reviewer_candidates = reassignment_candidate_order(
             config,
-            settings.get("reviewer_fallbacks", {}) or {},
+            settings.get("reviewer_fallbacks"),
             roots=[reviewer, owner, previous_reviewer, previous_owner],
             exclude={reviewer, owner, lost_agent},
         )
@@ -17853,10 +17782,6 @@ def explain_dispatch_for_task(
 
     status = status if isinstance(status, dict) else load_status(config)
     settings = ready_dispatch_settings(config)
-    schema = config.get("schema", {})
-    tasks_path = schema.get("tasks_path", "tasks")
-    task_id_field = schema.get("task_id_field", "id")
-    tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
     task_map = task_index_from_status(config, status)
     task = task_map.get(task_id)
     if task is None:
@@ -18412,13 +18337,9 @@ def run_once(
             THIS_DIR.parent,
             quiet=quiet,
         )
-        probe_targets = list(queued_health_refresh_demand)
-        for target in dispatch_plan.get("health_refresh_targets", []):
-            if target not in probe_targets:
-                probe_targets.append(target)
         delivery_health_observations = probe_demanded_delivery_health(
             config,
-            probe_targets,
+            [*queued_health_refresh_demand, *dispatch_plan.get("health_refresh_targets", [])],
             quiet=quiet,
             state=maintenance_runtime_snapshot,
         )

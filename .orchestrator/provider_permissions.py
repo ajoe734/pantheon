@@ -2388,9 +2388,6 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
     copilot_path, copilot_version = _find_extension("github.copilot-chat")
     claude_local = _claude_local_settings()
     gemini_settings = _gemini_settings(config, "gemini")
-    gemini_env = _gemini_runtime_env(config, "gemini")
-    gemini_auth_ready = _gemini_auth_ready(gemini_settings, oauth_creds_path=_gemini_oauth_creds_path(config, "gemini"), env=gemini_env)
-    gemini_auth_type = _gemini_selected_auth_type(gemini_settings, oauth_creds_path=_gemini_oauth_creds_path(config, "gemini"), env=gemini_env)
     custom_agents = _custom_agents_info()
 
     claude_permissions = claude_local.get("permissions", {})
@@ -2398,7 +2395,6 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
     desired_claude = desired_claude_local_settings(config, current=claude_local)
     desired_gemini = desired_gemini_settings(config, "gemini")
     codex_binary = command_exists("codex")
-    gemini_binary = _configured_provider_binary(config, "gemini", "gemini", "gemini")
     copilot_binary = _configured_provider_binary(config, "copilot", "local", "copilot")
     gh_binary = command_exists(config.get("providers", {}).get("copilot", {}).get("cloud", {}).get("cli") or "gh")
     gh_version = _gh_version(gh_binary)
@@ -2406,7 +2402,6 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
     copilot_auth_ready = _copilot_auth_ready(gh_binary)
     copilot_settings = config.get("providers", {}).get("copilot", {})
     copilot_model_preference = copilot_settings.get("model_preference", {})
-    gemini_installed = bool(gemini_path or gemini_binary)
     copilot_installed = bool(copilot_path or copilot_binary or gh_binary)
 
     claude_applied = (
@@ -2432,10 +2427,6 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
     )
 
     codex_profile = config.get("providers", {}).get("codex", {}).get("codex", {})
-    codex_applied = (
-        codex_profile.get("ask_for_approval", "never") == "never"
-        and codex_profile.get("sandbox_mode", "workspace-write") == "workspace-write"
-    )
     copilot_applied = (
         _workspace_setting(workspace_settings, "github.copilot.chat.backgroundAgent.enabled")
         == desired_workspace["github.copilot.chat.backgroundAgent.enabled"]

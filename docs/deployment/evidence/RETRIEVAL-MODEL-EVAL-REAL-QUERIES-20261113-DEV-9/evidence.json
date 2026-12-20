@@ -1,0 +1,133 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-9",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "problem_class": "RC2 case-file query attribution",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base_commit": "11e40b0922565f545438180e84e9aa2fcfe2d454",
+  "comparison_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
+  "baseline_check": "The comparison commit is an ancestor of the base. No changes between them in services/search/evaluation or services/search/tests/test_retrieval*.",
+  "hosted_evidence": false,
+  "reproduction": {
+    "commit": "961003189b521389daac49a7e7c0160c18f7c897",
+    "command": "timeout 40 python3 -m pytest -q services/search/tests/test_retrieval_label_provenance.py",
+    "exit": 1,
+    "observed": "The same 150 distinct live_request fixtures had tenant, persona, request and returned source IDs but no caller or owner receipt. Empty db_labels yielded 0 qualified queries. Matching db_labels yielded 150.",
+    "after": "Both inventories yield 0. Formal evaluation stops before replay. The SQL regression exercises the real loader and rejects any read of the manual annotation table."
+  },
+  "contract": {
+    "entry_points": "load_recorded_cohort reads only bounded live requests and duplicate-event metadata under read-only pantheon_retrieval RLS. The public load_recorded still returns (rows, labels). It and the shared inventory/formal CLI use recover_owner_labels with duplicate detection beyond the read limit.",
+    "labels": "Only owner citations or verified helped marks that resolve to returned sources qualify. Reject missing subject persona, conflicting scope, caller, event or request, ambiguous returns and retries. Projections may omit the recorded search request ID. The exact request derived from the event is mandatory.",
+    "removed": "No retrieval_query_labels SQL, db_labels argument, early label acceptance, support kind or labelled_from_db total remains in the evaluator. The manual annotation table, its existing data, writer and RLS policies are unchanged.",
+    "runtime": "On demand. Existing limits of 5000 log rows and 2000 owner reads per invocation remain. No scheduled job or new persistent storage. No hosted writes or model changes."
+  },
+  "verification": [
+    {
+      "source_commit": "8de383f01e4dbbbfbc27734e7de51d3ddc4c857b",
+      "command": "timeout 60 \"$PY\" -m pytest -q -rs --tb=short -p no:cacheprovider scripts/test_migrate_ingest_receipts.py services/search/tests/test_retrieval_label_provenance.py",
+      "coverage": "Synced dev after #9027 merged at 11e40b0922. Its only changes were the migration test and its own evidence. All 17 migration and 25 provenance tests passed together. git diff --exit-code d3588b90a8 HEAD -- services/search confirmed the same Search sources and tests as the 171-test run. Test inventory and wall-clock guards passed again.",
+      "passed": 42,
+      "skipped": 0,
+      "exit": 0,
+      "seconds": 7.76
+    },
+    {
+      "source_commit": "d3588b90a85e17bceb9e1d420a9b368dce831442",
+      "command": "timeout 520 \"$PY\" -m pytest -q -rs -p no:cacheprovider --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "The worker provisioner created a temporary Python 3.12 environment with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 with its bundled dictionary. scripts/disposable_container.py started loopback pgvector/pgvector:0.8.0-pg16 with PostgreSQL 16.10 and tmpfs. The container stopped on exit.",
+      "regression": "The original seven files passed 167 tests with zero skips on 93d8378860. On that head the new decision_id_binds cases failed 3 and passed 1. An ID generated for another tenant, persona or packet counted if the Persona map key and receipt agreed. Both citations and Memory marks now verify the ID against the deciding event using the same bounded check. The positive case uses index 19, the last of the Persona cycle's 20 proposals. All 25 provenance cases passed.",
+      "passed": 171,
+      "skipped": 0,
+      "warnings": 17,
+      "exit": 0,
+      "seconds": 144.97
+    },
+    {
+      "source_commit": "7aa03748a154cec9b3e47f7fd56da1df6451a982",
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Temporary Python 3.12 with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 using its bundled dictionary. Isolated loopback PostgreSQL 16.10 with pgvector/pgvector:0.8.0-pg16 via scripts/disposable_container.py, tmpfs and automatic removal on stop. Container stopped after the run.",
+      "regression": "On 6c610dd7f6 with the new tests, pytest -k helped in test_retrieval_label_provenance.py failed 2 and passed 6. The map key supplied a missing or empty Memory decision_id and incorrectly labelled evi-long. The evaluator now requires the mark itself to name the exact decision. All 21 provenance tests passed including the matching control.",
+      "passed": 167,
+      "skipped": 0,
+      "warnings": 18,
+      "exit": 0,
+      "seconds": 266.03
+    },
+    {
+      "source_commit": "eb3660bc2a901dcc47f673cebab03349da5bb543",
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Temporary Python 3.12 with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1 using its bundled dict.txt. Isolated loopback PostgreSQL 16.10 with pgvector/pgvector:0.8.0-pg16, tmpfs and scripts/disposable_container.py. Container stopped on exit.",
+      "regression": "On 8a0837326c with the new tests, -k 'snapshot or decision_key' failed 4 and passed 1. A blank or null first evidence reference promoted a snapshot to deciding packet. A mismatched Persona decision key also qualified. After checking the original first slot and the decision ID, all 17 provenance tests passed.",
+      "passed": 163,
+      "skipped": 0,
+      "warnings": 18,
+      "exit": 0,
+      "seconds": 260.57
+    },
+    {
+      "source_commit": "a829da0332475402cf79cbd21a31426777b131f0",
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Python 3.12 in TMPDIR with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1. SEARCH_JIEBA_DICTIONARY pointed to jieba's bundled dict.txt. PANTHEON_RETRIEVAL_INTEGRATION_DSN targeted a fresh loopback pgvector/pgvector:0.8.0-pg16 container with tmpfs via scripts/disposable_container.py.",
+      "setup_retry": "Without a dictionary path, 157 passed and one failed on missing /opt/search/dict.txt.big (exit 1). Four PostgreSQL query log checks passed with the bundled dictionary before the full rerun.",
+      "coverage": "Five new cases exercise blanks, missing array entries, conflicting hit and source IDs, aligned hits and identical IDs. Four failed on 8590e209c0 with -k unambiguous_returned_source before the resolver change. All 12 provenance cases passed after it.",
+      "passed": 158,
+      "skipped": 0,
+      "warnings": 17,
+      "exit": 0,
+      "seconds": 156.70
+    },
+    {
+      "source_commit": "718adc7170809e3240675a9573651c2f67c79016",
+      "command": "timeout 520 python3 -m pytest -q -rs --tb=short services/search/tests/test_retrieval_{label_provenance,eval_cohort_inventory,eval_minimum_cohort,query_log,eval_replay,replay_log_identity,served_context}.py --durations=8",
+      "environment": "Temporary Python 3.12 environment under TMPDIR with ranx 0.3.21, pgvector 0.5.0 and jieba 0.42.1. PANTHEON_RETRIEVAL_INTEGRATION_DSN targeted an isolated loopback pgvector/pgvector:0.8.0-pg16 via scripts/disposable_container.py with tmpfs data. Replay fixtures also used their own labelled disposable databases and fixed vectors.",
+      "coverage": "Identical inventory and formal denominators. With 150 signed contexts, 149 citations and one matching manual annotation, replay is refused. Supplying the final owner receipt on the same rows allows 750 replay rankings across five modes. Includes Memory helped outcomes, all five caller paths, duplicates beyond the limit, diversity, scope, context and read-only checks.",
+      "passed": 153,
+      "skipped": 0,
+      "warnings": 17,
+      "exit": 0,
+      "seconds": 145.14
+    },
+    {
+      "command": "timeout 60 python3 scripts/ci_test_inventory.py check && timeout 90 python3 scripts/check_test_wall_clock.py check",
+      "exit": 0
+    },
+    {
+      "command": "git grep -n -E 'db_labels|labelled_from_db|retrieval_query_labels' -- 'services/search/evaluation/*.py'",
+      "expected_exit": 1,
+      "result": "No matches"
+    }
+  ],
+  "collection_correction": "The intermediate replay anchor message overstated collection by one. The first integrated run collected and passed 151 tests with zero skips. The final run includes two additional conflicting-request cases.",
+  "parent_handoff": "After independent review and merge, RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted Search version verification, natural sample inventory and evaluation under services/search/evaluation/README.md, Read-only cohort inventory. No parent candidate or hosted acceptance changed.",
+  "residual_findings": [
+    {
+      "class": "RC1 WP1.4 retention window on the required path",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49917832541/job/153850003736",
+      "head": "93d83788600b93461fce2f1b65c7c8c8711b23a0",
+      "finding": "Shard 0 passed 499 files and failed only scripts/test_migrate_ingest_receipts.py:196. Service suites aggregated that failure. Search passed 547 tests and 4 subtests with 83 skips. The unchanged migration file reproduced locally with 15 passed and 1 failed.",
+      "follow_up": "DEV-FIX-449ECB9ED73EB315 merged in PR #9027. With its test file from 9972f6dc39 and this branch's migration and scheduler code, 17 passed and 0 skipped. The first isolated run lacked Git history for the previous-reader test. Setting GIT_DIR and GIT_WORK_TREE to the task checkout provided that history. Shard 0 job 153878520617 passed all 500 files for #9027. PR #9022 requires its own CI on the refreshed head."
+    },
+    {
+      "class": "RC1 WP1.4 required checks, retention window on the required path",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49911710937/job/153826811920",
+      "head": "7ace5415bb999b3f0bc3a91a8ba706dc696f0290",
+      "finding": "Shard 0 passed 498 files and failed only scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day at line 196. The unpinned ingest-000003 fixture dates to 2026-11-16T21:36:00Z. The scheduler applies the 30-day retention window against real UTC.",
+      "reproduction": "timeout 60 python3 -m pytest -q -rs -p no:cacheprovider --tb=short scripts/test_migrate_ingest_receipts.py returned 1 with 15 passed and 1 failed. The same test alone failed at line 196 on files extracted from dev 54aed7b7da. With only scheduler.datetime.now controlled in memory, the dev test passed at 2026-12-16T21:36:00Z and failed at 21:36:01Z and the CI time of 21:50:44Z.",
+      "follow_up": "Coordinator to route the fixture to the source ingestion owner under the existing retention-window class. Pin the test clock to its fixture date, preserve both assertions and rerun shard 0. No ingestion, runtime clock, retention policy or CI changes in this Search PR."
+    },
+    {
+      "class": "WP1.4 required checks",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49906540853",
+      "head": "8a0837326cd253d37f138fbf4af73873dd9808cb",
+      "finding": "Smoke and postgres jobs exhausted retries on Docker Hub login limits for postgres:16 and postgres:16-alpine. Five execution release-history fixtures in misc returned Docker exit 125 for postgres:16-alpine with no daemon cause reported. The Search suite in heavy installs passed 508 tests with 113 skipped and 4 subtests passed.",
+      "follow_up": "The coordinator should track CI image availability with DEV-FIX-D855C1DF71D28867 (PR #9023) and verify the separate misc fixtures. No CI changes or check exemptions in PR #9022."
+    },
+    {
+      "class": "WP1.4 required checks",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/49898911550",
+      "head": "8590e209c00f903a6971c831d87ffc26bfa288a8",
+      "finding": "Docker Hub rejected postgres:16 in Smoke and redis:7-alpine in sweep shard 1. The postgres suite hit a registry login rate limit for postgres:16-alpine. Five misc execution fixtures failed to start postgres:16-alpine with Docker exit 125, without a reported daemon cause.",
+      "follow_up": "Coordinator to track runner image availability under WP1.4. Check the new head independently. No CI or credential changes in this Search task."
+    }
+  ]
+}

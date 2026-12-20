@@ -996,10 +996,6 @@ def _validate_materialized_tasks(
             if value is not None
         }
     )
-    task_state_env = _runtime_task_state_env(
-        repo_root,
-        environment=command_environment,
-    )
     _ai_status, _status_env, governed = _status_command_context(
         repo_root,
         environment=command_environment,

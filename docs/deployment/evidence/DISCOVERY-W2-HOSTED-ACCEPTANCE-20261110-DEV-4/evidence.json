@@ -1,0 +1,91 @@
+{
+  "task_id": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110-DEV-4",
+  "development_for": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "evidence_kind": "local_synthetic_regression",
+  "hosted_evidence": false,
+  "base_commit": "ed4d79d6727d23950af1d496318c7a25ab4bfd51",
+  "previous_delivery_merge": "3f8001654a92d74498cd08bf4836a702188a5141",
+  "tested_source_commit": "79782056daecb31f17ac39ab9891d9aa243161f7",
+  "tested_git_blobs": {
+    "acceptance/discovery_source_citations.py": "9154de1fac3841bb3783a0428730c750f7ca3ba9",
+    "acceptance/test_discovery_theme_header_identity.py": "336d20c776f25f8122c46e9b2a2b6d53346b0977"
+  },
+  "reproduction_before": {
+    "setup": "Use _digest(2) from acceptance.test_discovery_theme_post_identity, replace only 'platform=ptt' with 'platform=dcard' or 'week=2026-W47' with 'week=2026-W46' on lines[0] of body, recompute content_hash and content_ref via _with_body, enqueue alongside PAPER at 100 in native SQLite snapshots, and invoke python3 -m acceptance.discovery_source_citations.",
+    "observed": "Both tampered cases exited 0 with verdict='passed', errors={}, and verified_cards={'paper': 1, 'community_theme': 1}.",
+    "command": "timeout 40 python3 -m pytest -q acceptance/test_discovery_theme_header_identity.py --tb=no",
+    "failed": 15,
+    "passed": 4,
+    "exit": 1
+  },
+  "contract": [
+    "Parse and validate all six ' | ' segments of the v1 first header line in _weekly_theme() against collector_bundle.py header_lines: exact prefix 'Weekly community theme digest', platform=<platform>, week=<iso_week> (<week_start>..<week_end> Asia/Taipei) verified via _theme_week_bounds(week) and canonical YYYY-Www format, selected=<pre_selected>/<candidate_post_count> with included <= pre_selected <= min(COMMUNITY_THEME_MAX_POSTS, candidate_post_count), unique_authors=<int>=0+>, and author_dominance_downweighted=<true|false>, plus theme['timezone'] == 'Asia/Taipei'.",
+    "Never match header substrings fuzzily, never conflate pre-clipping selected count with post-clipping selected_post_count, preserve legal body clipping, and do not break when post excerpts quote header-like text.",
+    "Offline verification strengthens the citation probe only; parent task DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110 still requires hosted natural proof."
+  ],
+  "offline": {
+    "environment": "python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)/venv\" --print-python supplied python3 for the commands.",
+    "validation": [
+      {
+        "command": "timeout 60 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py acceptance/test_discovery_theme_post_identity.py acceptance/test_discovery_theme_header_identity.py",
+        "passed": 93,
+        "exit": 0
+      },
+      {
+        "command": "timeout 150 python3 -m pytest -q -ra acceptance/test_discovery_pipeline_day.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_hypothesis_extraction.py -k 'discovery_pipeline_day or weekly_community_theme' --maxfail=2",
+        "passed": 119,
+        "deselected": 363,
+        "warnings": "Two jsonschema.RefResolver deprecation warnings from services/research/strategy_spec/normalizer.py",
+        "exit": 0
+      }
+    ],
+    "cli": {
+      "command": "python3 -m acceptance.discovery_source_citations --ledger \"$LEDGER\" --queue \"$QUEUE\" --tenant-id tenant-a --since 100",
+      "setup": "Fresh native SQLite snapshots per case with PAPER and _digest records from acceptance.test_discovery_theme_post_identity enqueued at 100. Header edits recompute both content_hash and content_ref via _with_body.",
+      "positive": {
+        "cases": [
+          "normal",
+          "body_clipped",
+          "post_with_marker"
+        ],
+        "exit": 0,
+        "verified_cards": {
+          "paper": 1,
+          "community_theme": 1
+        },
+        "errors": {}
+      },
+      "negative": {
+        "cases": [
+          "platform",
+          "week",
+          "week_start",
+          "week_end",
+          "timezone_header",
+          "timezone_meta",
+          "fuzzy_duplicate_segment"
+        ],
+        "exit": 1,
+        "verified_cards": {
+          "paper": 1,
+          "community_theme": 0
+        },
+        "errors": {
+          "invalid_weekly_theme": 1
+        }
+      },
+      "all_ten_snapshot_file_sets_and_bytes_unchanged": true,
+      "no_raw_quote_or_tenant_leaked": true
+    }
+  },
+  "runtime_budget": "Manual read-only probe, no new job or writer. Constant-time split of one header line per inspected weekly card. No persistent files or daily storage growth. Tests use disposable directories.",
+  "hosted": {
+    "status": "not_run",
+    "owner_task": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+    "reentry": "After merge, resume the original W2 natural paper and community citation check on a matched pair of standalone checkpointed snapshots with retained source versions. Record release and snapshot identities and the requested window there. Preserve the original daily pipeline, cap and history criteria.",
+    "command": "python3 -m acceptance.discovery_source_citations --ledger \"$LEDGER_SNAPSHOT\" --queue \"$QUEUE_SNAPSHOT\" --tenant-id \"$TENANT_ID\" --since \"$SINCE_EPOCH\""
+  },
+  "residual_findings": []
+}

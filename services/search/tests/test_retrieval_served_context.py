@@ -29,6 +29,9 @@ from services.search.filters import SearchAccessContext, SearchRequest
 from services.search.index_pipeline import _knowledge_object_to_retrieval_record
 from services.search.pg_retrieval import PostgresRetrievalBackend, RetrievalHitItem
 from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
+from services.search.tests.test_retrieval_eval_minimum_cohort import (
+    _install_meetings, _meeting_request,
+)
 from services.source_ingestion.connectors import SourceRecord
 
 VOCAB = ("營收", "法說", "毛利", "訂單", "庫存", "匯率", "殖利", "擴產")
@@ -514,7 +517,7 @@ def test_pg_http_served_query_persists_signed_receipt_and_replay_reads_back_read
             json={
                 "query": raw_query,
                 "retrieval_mode": "hybrid",
-                "request_id": "srv-http-1",
+                **_meeting_request("http"),
                 "source_types": ["internal_note"],
                 "access_context": {
                     "tenant_id": pg_served_env.tenant,
@@ -530,8 +533,8 @@ def test_pg_http_served_query_persists_signed_receipt_and_replay_reads_back_read
 
     # Unchanged grants: pantheon_retrieval has SELECT, INSERT only (no UPDATE or DELETE).
     for stmt in (
-        "UPDATE retrieval_query_log SET replay_context = NULL WHERE request_id = 'srv-http-1'",
-        "DELETE FROM retrieval_query_log WHERE request_id = 'srv-http-1'",
+        "UPDATE retrieval_query_log SET replay_context = NULL WHERE request_id = 'case-file-meeting-mtg-http'",
+        "DELETE FROM retrieval_query_log WHERE request_id = 'case-file-meeting-mtg-http'",
     ):
         with pg_served_env.backend._get_connection() as conn:
             with conn.cursor() as cur:
@@ -542,32 +545,26 @@ def test_pg_http_served_query_persists_signed_receipt_and_replay_reads_back_read
                 conn.rollback()
 
     # Cross-tenant and cross-persona RLS isolation via read-only evaluator cohort loader.
-    rows_other_tenant, _, _ = runner.load_recorded_cohort(pg_served_env.dsn, f"{pg_served_env.tenant}-other", ["owner"])
+    rows_other_tenant, _ = runner.load_recorded_cohort(pg_served_env.dsn, f"{pg_served_env.tenant}-other", ["owner"])
     assert rows_other_tenant == []
-    rows_other_persona, _, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["other-persona"])
+    rows_other_persona, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["other-persona"])
     assert rows_other_persona == []
-    rows_no_persona, _, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, [])
+    rows_no_persona, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, [])
     assert rows_no_persona == []
 
-    rows, db_labels, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
+    rows, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
     assert len(rows) == 1
     row = rows[0]
     assert row["query_text"] == raw_query
     assert row["replay_context"]["query_log_id"] == str(row["query_log_id"])
     assert serialized_replay_context_bytes(row["replay_context"]) <= MAX_REPLAY_CONTEXT_BYTES
 
-    # Label and replay read-only WITHOUT --replay-contexts.
-    pg_served_env.backend.record_label(
-        tenant_id=pg_served_env.tenant,
-        query_log_id=str(row["query_log_id"]),
-        source_event_id="evi-allowed",
-        labelled_by="reviewer",
-        persona_id="owner",
-    )
-    rows, db_labels, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
+    # Recover an owner citation and replay without an external context.
+    _install_meetings(monkeypatch, {"http": {"ko-allowed"}}, tenant=pg_served_env.tenant)
+    rows, labels = runner.load_recorded(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
     ranked, refusals = runner.replay_batch(
         rows,
-        db_labels,
+        labels,
         dsn=pg_served_env.dsn,
         contexts_path=None,
         evidence_store=pg_served_env.store,
@@ -684,49 +681,36 @@ def test_pg_tampered_persisted_receipt_and_historical_null_rows_are_refused(pg_s
     monkeypatch.delenv(SIGNING_KEY_ENV, raising=False)
     qid_hist = pg_served_env.backend.record_query(
         context=context,
-        request_id="hist-1",
+        **_meeting_request("hist"),
         query=QUERIES[0],
         retrieval_mode="hybrid",
         hits=[hit],
         latency_ms=1.0,
         request=SearchRequest(
-            request_id="hist-1", query=QUERIES[0], retrieval_mode="hybrid", persona_id="owner", workspace_id="w1"
+            request_id=_meeting_request("hist")["request_id"], query=QUERIES[0], retrieval_mode="hybrid", persona_id="owner", workspace_id="w1"
         ),
-    )
-    pg_served_env.backend.record_label(
-        tenant_id=pg_served_env.tenant,
-        query_log_id=qid_hist,
-        source_event_id="evi-allowed",
-        labelled_by="reviewer",
-        persona_id="owner",
     )
 
     # 2. Signed row written when key is configured.
     monkeypatch.setenv(SIGNING_KEY_ENV, TEST_KEY)
     req_signed = SearchRequest(
-        request_id="signed-1", query=QUERIES[1], retrieval_mode="hybrid", persona_id="owner", workspace_id="w1"
+        request_id=_meeting_request("signed")["request_id"], query=QUERIES[1], retrieval_mode="hybrid", persona_id="owner", workspace_id="w1"
     )
     qid_signed = pg_served_env.backend.record_query(
         context=context,
-        request_id="signed-1",
+        **_meeting_request("signed"),
         query=QUERIES[1],
         retrieval_mode="hybrid",
         hits=[hit],
         latency_ms=1.0,
         request=req_signed,
     )
-    pg_served_env.backend.record_label(
-        tenant_id=pg_served_env.tenant,
-        query_log_id=qid_signed,
-        source_event_id="evi-allowed",
-        labelled_by="reviewer",
-        persona_id="owner",
-    )
 
+    _install_meetings(monkeypatch, {"hist": {"ko-allowed"}, "signed": {"ko-allowed"}}, tenant=pg_served_env.tenant)
     # Even with a valid key now, historical row is refused as access_context_unavailable (never inferred/backfilled).
-    rows, db_labels, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
+    rows, labels = runner.load_recorded(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
     ranked, refusals = runner.replay_batch(
-        rows, db_labels, dsn=pg_served_env.dsn, contexts_path=None, evidence_store=pg_served_env.store
+        rows, labels, dsn=pg_served_env.dsn, contexts_path=None, evidence_store=pg_served_env.store
     )
     assert ranked == []
     assert [(r["reason"], r["query_log_ids"]) for r in refusals] == [("access_context_unavailable", [qid_hist])]
@@ -734,7 +718,6 @@ def test_pg_tampered_persisted_receipt_and_historical_null_rows_are_refused(pg_s
     # Remove historical row and tamper the signed row's persisted replay_context -> refused as untraceable.
     with psycopg.connect(pg_served_env.dsn, autocommit=True) as conn:
         conn.execute("SET row_security = off")
-        conn.execute("DELETE FROM retrieval_query_labels WHERE query_log_id = %s::uuid", (qid_hist,))
         conn.execute("DELETE FROM retrieval_query_log WHERE query_log_id = %s::uuid", (qid_hist,))
         conn.execute(
             "UPDATE retrieval_query_log "
@@ -743,7 +726,7 @@ def test_pg_tampered_persisted_receipt_and_historical_null_rows_are_refused(pg_s
             (qid_signed,),
         )
 
-    rows_tampered, labels_tampered, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
+    rows_tampered, labels_tampered = runner.load_recorded(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
     ranked_t, refusals_t = runner.replay_batch(
         rows_tampered,
         labels_tampered,
@@ -764,7 +747,7 @@ def test_pg_tampered_persisted_receipt_and_historical_null_rows_are_refused(pg_s
                 "WHERE query_log_id = %s::uuid",
                 ([field], json.dumps(wrong_val), qid_signed),
             )
-        rows_mis, labels_mis, _ = runner.load_recorded_cohort(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
+        rows_mis, labels_mis = runner.load_recorded(pg_served_env.dsn, pg_served_env.tenant, ["owner"])
         ranked_m, refusals_m = runner.replay_batch(
             rows_mis,
             labels_mis,
@@ -807,35 +790,36 @@ def test_pg_149_vs_150_persisted_receipt_boundary_without_cli_contexts_file(pg_s
         ranker_version="postgres-hybrid-rrf-v1",
     )
 
-    def _insert_one(idx: int) -> None:
+    meetings = _install_meetings(monkeypatch, {i: {"ko-allowed"} for i in range(150)}, tenant=pg_served_env.tenant)
+
+    def _insert_one(idx: int) -> str:
         req = SearchRequest(
-            request_id=f"bound-{idx}",
+            request_id=_meeting_request(idx)["request_id"],
             query=QUERIES[idx],
             retrieval_mode="hybrid",
             persona_id="owner",
             workspace_id="w1",
         )
-        qid = pg_served_env.backend.record_query(
+        return pg_served_env.backend.record_query(
             context=context,
-            request_id=req.request_id,
+            **_meeting_request(idx),
             query=QUERIES[idx],
             retrieval_mode="hybrid",
             hits=[hit],
             latency_ms=2.0,
             request=req,
         )
-        pg_served_env.backend.record_label(
-            tenant_id=pg_served_env.tenant,
-            query_log_id=qid,
-            source_event_id="evi-allowed",
-            labelled_by="reviewer",
-            persona_id="owner",
-        )
 
     for i in range(149):
         _insert_one(i)
 
-    # 149 persisted receipts: pre-replay gate halts before replay_batch with exit 2.
+    # All 150 have a signed access context. Only 149 have an owner citation.
+    last = meetings.pop("mtg-149")
+    last_qid = _insert_one(149)
+    pg_served_env.backend.record_label(
+        tenant_id=pg_served_env.tenant, query_log_id=last_qid, source_event_id="evi-allowed",
+        labelled_by="reviewer", persona_id="owner",
+    )
     replay_calls = 0
     orig_replay_batch = runner.replay_batch
 
@@ -859,9 +843,10 @@ def test_pg_149_vs_150_persisted_receipt_boundary_without_cli_contexts_file(pg_s
     assert rep_149["status"] == "unavailable"
     assert rep_149["replay"] == []
     assert rep_149["comparison"]["batch_queries"] == 149
+    assert rep_149["label_recovery"]["totals"]["scanned"] == 150
 
-    # Add 150th query: read-only CLI replays all 5 modes from persisted DB receipts without --replay-contexts.
-    _insert_one(149)
+    # Only the owner receipt changes. Replay uses the same persisted access contexts.
+    meetings["mtg-149"] = last
     report_150_path = pg_served_env.tmp_path / "report_150.json"
     code_150 = runner.main([
         "--dsn", pg_served_env.dsn,

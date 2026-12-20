@@ -4,6 +4,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from services.search.filters import SearchCapabilityUnavailableError
+from services.search.tests.test_retrieval_eval_minimum_cohort import (
+    _install_cited_cohort, _install_meetings, _meeting_request,
+)
 
 
 @pytest.fixture
@@ -256,8 +259,8 @@ def test_eval_scores_above_threshold_fixture_not_quality_evidence(monkeypatch, t
     }
 
 
-def test_pg_eval_reads_private_rows_only_in_authorized_persona_scope():
-    """Real PostgreSQL: --persona scope exposes the owner's private labelled rows; nonowner scope sees none."""
+def test_pg_eval_reads_private_rows_only_in_authorized_persona_scope(monkeypatch):
+    """Real PostgreSQL: --persona scope exposes private rows only. Manual annotations never qualify."""
     import os, uuid
     from services.search.evaluation.run_retrieval_eval import load_recorded
     from services.search.filters import SearchAccessContext
@@ -278,10 +281,11 @@ def test_pg_eval_reads_private_rows_only_in_authorized_persona_scope():
     row = next(r for r in backend.list_query_log(owner) if r["request_id"] == rid)
     backend.record_label(tenant_id=tenant, query_log_id=str(row["query_log_id"]),
                          source_event_id="evt-x", labelled_by="reviewer", persona_id="owner")
+    _install_meetings(monkeypatch, {}, tenant=tenant)
     for personas, expected in (([], 0), (["other"], 0), (["owner"], 1), (["other", "owner"], 1)):
         rows, labels = load_recorded(dsn, tenant, personas)
         assert len(rows) == expected, personas
-        assert len(labels) == expected, personas
+        assert labels == {}, personas
 
 
 # ---- RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130 -------------------------
@@ -1902,17 +1906,18 @@ def _run_cli(runner, monkeypatch, capsys, rows, labels, rankers=_FIVE_RANKERS):
 
     for index, row in enumerate(rows):
         row.setdefault("origin", "live_request")
-        row.setdefault("persona_private", False)
+        if row["persona_id"] is None:
+            row["persona_id"] = "owner"
+        row.setdefault("persona_private", True)
         row.setdefault("request_id", f"r-{index}")
-    meta = {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []}
-    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (rows, labels, meta))
+    _install_cited_cohort(monkeypatch, rows, citations=labels)
 
     def _replay(eligible, eligible_labels, **_):
         batch, _mismatched = runner.query_batch(eligible, eligible_labels)
         return _ranked([group[0] for group in batch.values()], rankers), []
 
     monkeypatch.setattr(runner, "replay_batch", _replay)
-    code = runner.main(["--dsn", "postgresql://unused/unused"])
+    code = runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner"])
     return code, json.loads(capsys.readouterr().out)
 
 
@@ -1926,7 +1931,7 @@ def test_cli_exit_status_follows_batch_completeness(runner, monkeypatch, capsys,
     got, report = _run_cli(runner, monkeypatch, capsys, rows, _labels(rows), rankers)
     assert got == code
     assert report["status"] == status and report["accepted"] is False
-    assert report["label_recovery"]["totals"]["labelled_from_db"] == 150
+    assert report["label_recovery"]["totals"]["labelled_from_owner_citation"] == 150
     assert len(report["replay"]) == 150 * len(rankers)
     assert not {"query_text", "persona_id"} & set(report["replay"][0])
 
@@ -1938,10 +1943,9 @@ def test_cli_without_recorded_contexts_reads_nothing_and_stays_incomplete(runner
     pytest.importorskip("ranx")
     rows = _mode_rows("hybrid")
     for index, row in enumerate(rows):
-        row.update(origin="live_request", persona_private=False, request_id=f"r-{index}")
-    meta = {"queries_scanned": len(rows), "queries_truncated": False, "duplicate_source_event_ids": []}
-    monkeypatch.setattr(runner, "load_recorded_cohort", lambda *a, **k: (rows, _labels(rows), meta))
-    assert runner.main(["--dsn", "postgresql://unused/unused"]) == 2
+        row.update(origin="live_request", persona_id="owner", persona_private=True, request_id=f"r-{index}")
+    _install_cited_cohort(monkeypatch, rows, citations=_labels(rows))
+    assert runner.main(["--dsn", "postgresql://unused/unused", "--persona", "owner"]) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "comparison_incomplete" and report["replay"] == []
     refused = next(m for m in report["comparison"]["missing"] if m["reason"] == "access_context_unavailable")
@@ -1964,7 +1968,8 @@ def test_cli_ineligible_requests_are_not_in_the_batch(runner, monkeypatch, capsy
         row["query_log_id"] = f"excluded-{i}"
         row["query_text"] += " 排除"
         row.update({k: v.format(i=i) if isinstance(v, str) else v for k, v in ineligible.items()})
-        labels[row["query_log_id"]] = {"other"}
+        if "request_id" not in ineligible:
+            labels[row["query_log_id"]] = {"other"}
         rows.append(row)
     code, report = _run_cli(runner, monkeypatch, capsys, rows, labels)
     assert report["label_recovery"]["totals"]["excluded"] == 150
@@ -2026,12 +2031,11 @@ def test_pg_cli_single_mode_above_threshold_is_comparison_incomplete(monkeypatch
         id="ko-1", record_kind="knowledge_object", score=1.0, title="t", search_text="s", content_ref=None,
         citation_label=None, evidence_bundle_id=None, evidence_item_id="src-1", component_scores={},
         metadata={}, updated_at=None, ranker_version="postgres-hybrid-rrf-v1")
+    _install_meetings(monkeypatch, {i: {"ko-1"} for i in range(150)}, tenant=tenant)
     for i in range(150):
-        query_log_id = backend.record_query(
-            context=context, request_id=f"r-{i}", query="查詢" * (i + 1) + f" {i}", retrieval_mode="hybrid",
+        backend.record_query(
+            context=context, **_meeting_request(i), query="查詢" * (i + 1) + f" {i}", retrieval_mode="hybrid",
             hits=[hit], latency_ms=3.0)
-        backend.record_label(tenant_id=tenant, query_log_id=query_log_id, source_event_id="src-1",
-                             labelled_by="reviewer", persona_id="owner")
     report_path = tmp_path / "report.json"
     assert main(["--dsn", dsn, "--tenant", tenant, "--persona", "owner", "--report", str(report_path)]) == 2
     report = json.loads(report_path.read_text(encoding="utf-8"))

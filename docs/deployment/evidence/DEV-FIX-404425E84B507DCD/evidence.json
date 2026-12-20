@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-404425E84B507DCD",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "problem": "RC3 WP3.5 / mpo-packet-test-isolation",
+  "return_to": {
+    "task_id": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
+    "location": "Residual finding on tracked MPO-003-V2 evidence changing during E2E execution",
+    "scope": "Use the test isolation result for this finding only. The original task retains its candidate, delivery and external acceptance."
+  },
+  "base": "efb626990110e72199fdb0bcd9410297e232723a",
+  "tested_source_blobs": {
+    "tests/e2e/test_multi_persona_ooda_packet.py": "e26a252ef4a843adb6c064012ddd0bcd4f1d4632",
+    "tests/governance/test_persona_lineage.py": "d4b81a70dd40ebfe5cbb816aa6bc7d100fa3b394"
+  },
+  "fixture": {
+    "path": "support/evidence/MPO-003-V2/full_packet.json",
+    "git_blob": "ebcd4f213726d39981ed50b07ebda2eb30aee5e9",
+    "sha256": "9c6df62b25cfb7074e3f4d2883d31d7bea8833b3c32e37b555f8558f67b458a0"
+  },
+  "setup": "In each checkout use python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)/venv\" --print-python for PY. E and G denote the E2E and governance paths in tested_source_blobs, P denotes fixture.path.",
+  "baseline": {
+    "isolation": "A separate git clone under mktemp -d checked out at the detached base. Run the old test only in this disposable copy.",
+    "command": "timeout 60 \"$PY\" -m pytest -q \"$E\"",
+    "passed": 1,
+    "exit": 0,
+    "sha256_before": "9c6df62b25cfb7074e3f4d2883d31d7bea8833b3c32e37b555f8558f67b458a0",
+    "sha256_after": "018645be15b096968f160abe5e52d383cf01945fd25c599ca071a08b514dcf26",
+    "diff": "Only the tracked packet changed. The E2E overwrote artifact and conflict log IDs and the log timestamp."
+  },
+  "verification": {
+    "command": "out=$(mktemp -d) && TMPDIR=\"$out\" timeout 60 \"$PY\" -m pytest -q \"$@\"",
+    "runs_in_order": [
+      {"args": ["$E"], "exit": 0, "passed": 1},
+      {"args": ["$E"], "exit": 0, "passed": 1},
+      {"args": ["$E", "$G"], "exit": 0, "passed": 7},
+      {"args": ["$G", "$E"], "exit": 0, "passed": 7}
+    ],
+    "after_each_run": "sha256sum -c matched fixture.sha256. git diff --exit-code origin/dev -- \"$P\" passed and git status --porcelain was empty. find \"$out\" -type f -name full_packet.json found exactly one 6854-byte packet in the test's tmp_path.",
+    "assertions": "Python AST comparison with base preserved all 22 E2E and 27 governance assert statements, including all five gates on readback. The entire governance AST matched. EP5 still reads the checked-in packet and checks sponsor, IDs and evidence references.",
+    "diff_check": "git diff --check origin/dev...HEAD passed for the source changes."
+  },
+  "runtime_budget": {
+    "cadence": "Once per E2E test invocation, no scheduled job",
+    "temporary_output": "One full_packet.json per invocation, observed 6854 bytes. The existing proposals.jsonl stays in the same pytest tmp_path.",
+    "cleanup": "Existing pytest temporary directory retention and supervisor cleanup of the worker TMPDIR",
+    "hosted": "Zero writes, zero files and zero bytes per day. No hosted storage or cleanup required."
+  },
+  "residual_findings": []
+}

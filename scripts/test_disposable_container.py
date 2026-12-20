@@ -153,7 +153,7 @@ def test_one_failed_removal_does_not_stop_the_rest(tmp_path):
 
 # --- real Docker daemon -------------------------------------------------------
 
-IMAGE = "redis:7-alpine"
+IMAGE = "public.ecr.aws/docker/library/redis:7-alpine"  # same index digest as docker.io/library/redis:7-alpine
 
 OWNER = """
 import subprocess, sys, time
