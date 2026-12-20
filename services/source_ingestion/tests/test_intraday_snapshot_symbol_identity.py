@@ -1651,3 +1651,383 @@ def test_daily_and_other_datasets_preserve_market_precedence_and_whitespace_acro
     assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
     store.reload()
     assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_explicit_exchange_failure_isolates_withdrawal_without_touching_other_exchange_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    rows_twse = _bars("2330.TWSE", DAY, close=104.0)
+    istore.put_symbol_day("2330.TWSE", DAY, rows_twse)
+    off_twse_root = _write_run_files(
+        tmp_path / "off_twse",
+        [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+        day=DAY,
+    )
+    off_twse = OfficialDaily.from_snapshot(off_twse_root, reader="run_files")
+    res_ok = reconcile_day(
+        istore,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW,
+        snapshot_store=snap,
+    )
+    assert [r.outcome for r in res_ok] == ["pass"]
+    assert res_ok[0].official_market == "TWSE"
+    expected_closes = [r["close"] for r in rows_twse][-60:]
+
+    def _assert_twse_live() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+        base_resp = _get(client, "2330")
+        assert base_resp.status_code == 200, (mode, base_resp.text)
+        base_body = base_resp.json()
+        assert base_body["closes"] == expected_closes
+        assert base_body["observed_at"] == res_ok[0].bar_availability_ts
+        for alias in ("2330.TW", "2330.TWSE"):
+            resp = _get(client, alias)
+            assert resp.status_code == 200, (mode, alias, resp.text)
+            assert resp.json()["symbol"] == alias
+            assert _body_without_symbol(resp.json()) == _body_without_symbol(base_body)
+        for bad in ("2330.TPEX", "2330.TWO"):
+            assert _get(client, bad).status_code == 404, (mode, bad)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_twse_live()
+
+    # Reconciling a missing 2330.TPEX shard yields minute_missing and must not withdraw 2330.TWSE.
+    rep_missing: dict[str, Any] = {}
+    res_missing = reconcile_day(
+        istore,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330.TPEX"],
+        clock=lambda: NOW + timedelta(minutes=1),
+        snapshot_store=snap,
+        projection_report=rep_missing,
+    )
+    assert [r.outcome for r in res_missing] == ["minute_missing"]
+    assert len(read_reconciled_rows(istore, "2330.TWSE", DAY)) == 271
+    assert rep_missing["withdrawn"] == []
+    _assert_twse_live()
+    snap.reload()
+    _assert_twse_live()
+
+    # Quarantining 2330.TPEX (fail) also stays isolated to TPEX and never touches 2330.TWSE.
+    istore.put_symbol_day("2330.TPEX", DAY, _bars("2330.TPEX", DAY, close=104.0))
+    off_tpex_fail_root = _write_run_files(
+        tmp_path / "off_tpex_fail",
+        [_line(_quote("2330.TPEX", day=DAY, close=150.0, high=155.0, low=95.0, open=100.0))],
+        day=DAY,
+    )
+    rep_tpex_fail: dict[str, Any] = {}
+    res_tpex_fail = reconcile_day(
+        istore,
+        OfficialDaily.from_snapshot(off_tpex_fail_root, reader="run_files"),
+        DAY,
+        CFG,
+        symbols=["2330.TPEX"],
+        clock=lambda: NOW + timedelta(minutes=2),
+        snapshot_store=snap,
+        projection_report=rep_tpex_fail,
+    )
+    assert [r.outcome for r in res_tpex_fail] == ["fail"]
+    assert rep_tpex_fail["withdrawn"] == []
+    _assert_twse_live()
+    snap.reload()
+    _assert_twse_live()
+
+    # Failing 2330.TWSE itself withdraws 2330.TWSE durably.
+    off_twse_fail_root = _write_run_files(
+        tmp_path / "off_twse_fail",
+        [_line(_quote("2330.TWSE", day=DAY, close=150.0, high=155.0, low=95.0, open=100.0))],
+        day=DAY,
+    )
+    rep_twse_fail: dict[str, Any] = {}
+    res_twse_fail = reconcile_day(
+        istore,
+        OfficialDaily.from_snapshot(off_twse_fail_root, reader="run_files"),
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=3),
+        snapshot_store=snap,
+        projection_report=rep_twse_fail,
+    )
+    assert [r.outcome for r in res_twse_fail] == ["fail"]
+    assert rep_twse_fail["withdrawn"] == [{"symbol": "2330.TWSE", "session_date": DAY, "outcome": "fail"}]
+
+    def _assert_all_gone() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+        for q in ("2330", "2330.TW", "2330.TWSE", "2330.TPEX", "2330.TWO"):
+            assert _get(client, q).status_code == 404, (mode, q)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_all_gone()
+    snap.reload()
+    _assert_all_gone()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_same_key_same_day_multi_source_isolates_ambiguity_with_zero_rerun_rewrites_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    off = OfficialDaily([_official_with_market("2330.TWSE", market="TWSE", c=104.0)], [DAY])
+    istore.put_symbol_day(
+        "2330.TWSE",
+        DAY,
+        _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=102.0, last=104.0),
+    )
+    istore.put_symbol_day(
+        "2330",
+        DAY,
+        _bars_with_penultimate_close("2330", DAY, penultimate=103.25, last=104.0),
+    )
+
+    res_twse = reconcile_day(
+        istore, off, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: NOW, snapshot_store=snap
+    )
+    assert [r.outcome for r in res_twse] == ["pass"]
+    res_bare = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=1),
+        snapshot_store=snap,
+    )
+    assert [r.outcome for r in res_bare] == ["pass"]
+    assert _get(client, "2330").json()["closes"][-2] == 103.25
+    assert _get(client, "2330").json()["observed_at"] == res_bare[0].bar_availability_ts
+
+    # Reconciling both shards together isolates ambiguity instead of overwriting by lexicographic order.
+    rep_amb: dict[str, Any] = {}
+    res_amb = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=None,
+        clock=lambda: NOW + timedelta(minutes=2),
+        snapshot_store=snap,
+        projection_report=rep_amb,
+    )
+    assert all(r.outcome == "pass" and r.unchanged for r in res_amb)
+    assert rep_amb["projected_symbol_days"] == 0
+    assert rep_amb["updated_snapshot_count"] == 0
+    assert rep_amb["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+        {"symbol": "2330.TWSE", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+    ]
+    assert rep_amb["withdrawn"] == [
+        {"symbol": "2330.TWSE", "session_date": DAY, "outcome": "ambiguous_minute_sources"}
+    ]
+
+    def _assert_isolated() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+        for q in ("2330", "2330.TW", "2330.TWSE", "2330.TPEX", "2330.TWO"):
+            assert _get(client, q).status_code == 404, (mode, q)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_isolated()
+    snap.reload()
+    _assert_isolated()
+
+    # Rerun produces zero writes, zero withdrawals, and zero new journal lines.
+    lines_before = _journal_line_count(snap) if mode != "sqlite" else None
+    rep_rerun: dict[str, Any] = {}
+    res_rerun = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=None,
+        clock=lambda: NOW + timedelta(minutes=3),
+        snapshot_store=snap,
+        projection_report=rep_rerun,
+    )
+    assert all(r.outcome == "pass" and r.unchanged for r in res_rerun)
+    assert rep_rerun["projected_symbol_days"] == 0
+    assert rep_rerun["updated_snapshot_count"] == 0
+    assert rep_rerun["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before
+    _assert_isolated()
+    snap.reload()
+    _assert_isolated()
+
+    # Duplicate identical results from a single clean source deduplicate to one write and zero on rerun.
+    dup_snap = LatestMarketSnapshotStore(tmp_path / f"dup-{mode}.jsonl", store_mode=mode)
+    dup_istore = _store(tmp_path / "intraday-dup")
+    dup_istore.put_symbol_day("2330.TWSE", DAY, _bars("2330.TWSE", DAY, close=104.0))
+    dup_res = reconcile_day(dup_istore, off, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: NOW)
+    rep_dup = project_reconciled_minute_snapshots(dup_snap, [dup_res[0], dup_res[0]], intraday_store=dup_istore)
+    assert rep_dup["projected_symbol_days"] == 1
+    assert rep_dup["updated_snapshot_count"] == 1
+    assert rep_dup["withheld"] == []
+    dup_lines = _journal_line_count(dup_snap) if mode != "sqlite" else None
+    rep_dup_rerun = project_reconciled_minute_snapshots(dup_snap, [dup_res[0], dup_res[0]], intraday_store=dup_istore)
+    assert rep_dup_rerun["projected_symbol_days"] == 1
+    assert rep_dup_rerun["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(dup_snap) == dup_lines
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_stale_reconciliation_result_never_overwrites_current_projection_preserving_readmit_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    rows = _bars("2330", DAY, close=104.0)
+    istore.put_symbol_day("2330", DAY, rows)
+    off_twse_root = _write_run_files(
+        tmp_path / "off_twse",
+        [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+        day=DAY,
+    )
+    off_tpex_root = _write_run_files(
+        tmp_path / "off_tpex",
+        [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+        day=DAY,
+    )
+    off_tpex = OfficialDaily.from_snapshot(off_tpex_root, reader="run_files")
+
+    res_twse = reconcile_day(
+        istore,
+        OfficialDaily.from_snapshot(off_twse_root, reader="run_files"),
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW,
+        snapshot_store=snap,
+    )
+    assert [r.outcome for r in res_twse] == ["pass"] and res_twse[0].official_market == "TWSE"
+    assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+
+    res_tpex = reconcile_day(
+        istore,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap,
+    )
+    assert [r.outcome for r in res_tpex] == ["pass"] and res_tpex[0].official_market == "TPEX"
+    tpex_sha = res_tpex[0].source_refs["minute"]["shard_sha256"]
+    expected_tpex_ref = f"intraday-store://tw_price_1m/{DAY}/2330?sha256={tpex_sha}"
+
+    def _assert_tpex_live(expected_obs: str, expected_ref: str) -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+        for alias in ("2330", "2330.TPEX", "2330.TWO"):
+            resp = _get(client, alias)
+            assert resp.status_code == 200, (mode, alias, resp.text)
+            body = resp.json()
+            assert body["observed_at"] == expected_obs
+            assert body["lineage"]["content_refs"] == [expected_ref]
+        for bad in ("2330.TWSE", "2330.TW"):
+            assert _get(client, bad).status_code == 404, (mode, bad)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_tpex_live(res_tpex[0].bar_availability_ts, expected_tpex_ref)
+
+    # Replaying the stale TWSE pass result must neither withdraw TPEX nor resurrect TWSE.
+    lines_before_stale = _journal_line_count(snap) if mode != "sqlite" else None
+    rep_stale = project_reconciled_minute_snapshots(snap, res_twse, intraday_store=istore)
+    assert rep_stale["projected_symbol_days"] == 0
+    assert rep_stale["updated_snapshot_count"] == 0
+    assert rep_stale["withdrawn"] == []
+    assert rep_stale["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "stale_reconciliation_result"}
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_stale
+    _assert_tpex_live(res_tpex[0].bar_availability_ts, expected_tpex_ref)
+    snap.reload()
+    _assert_tpex_live(res_tpex[0].bar_availability_ts, expected_tpex_ref)
+
+    # Fail and quarantine bare 2330, then refetch and readmit under TPEX.
+    off_fail_root = _write_run_files(
+        tmp_path / "off_fail",
+        [_line(_quote("2330.TPEX", day=DAY, close=150.0, high=155.0, low=95.0, open=100.0))],
+        day=DAY,
+    )
+    res_fail = reconcile_day(
+        istore,
+        OfficialDaily.from_snapshot(off_fail_root, reader="run_files"),
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=10),
+        snapshot_store=snap,
+    )
+    assert [r.outcome for r in res_fail] == ["fail"]
+    assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+
+    refetch_now = NOW + timedelta(hours=1)
+    refetched = _bars("2330", DAY, close=104.0, fetched=f"{DAY}T09:30:00Z")
+    r_res = readmit_after_refetch(istore, off_tpex, "2330", DAY, refetched, CFG, clock=lambda: refetch_now)
+    assert r_res.outcome == "pass" and r_res.official_market == "TPEX"
+    rep_readmit = project_reconciled_minute_snapshots(snap, [r_res], intraday_store=istore)
+    assert rep_readmit["projected_symbol_days"] == 1
+    assert rep_readmit["updated_snapshot_count"] == 1
+    readmit_sha = r_res.source_refs["readmitted_rows_sha256"]
+    expected_readmit_ref = f"intraday-store://tw_price_1m/{DAY}/2330?sha256={readmit_sha}"
+    _assert_tpex_live(r_res.bar_availability_ts, expected_readmit_ref)
+
+    # Running reconcile_day on the readmitted day recognizes it as unchanged with zero rewrites.
+    lines_before_readmit_reconcile = _journal_line_count(snap) if mode != "sqlite" else None
+    rep_recheck: dict[str, Any] = {}
+    res_recheck = reconcile_day(
+        istore,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: refetch_now + timedelta(minutes=5),
+        snapshot_store=snap,
+        projection_report=rep_recheck,
+    )
+    assert [r.outcome for r in res_recheck] == ["pass"] and res_recheck[0].unchanged is True
+    assert rep_recheck["projected_symbol_days"] == 1
+    assert rep_recheck["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_readmit_reconcile
+
+    # Replaying stale res_fail and pre-quarantine res_twse never disturbs the readmitted TPEX projection.
+    rep_replay = project_reconciled_minute_snapshots(snap, [res_fail[0], res_twse[0]], intraday_store=istore)
+    assert rep_replay["projected_symbol_days"] == 0
+    assert rep_replay["updated_snapshot_count"] == 0
+    assert rep_replay["withdrawn"] == []
+    assert rep_replay["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "stale_reconciliation_result"}
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_readmit_reconcile
+    _assert_tpex_live(r_res.bar_availability_ts, expected_readmit_ref)
+    snap.reload()
+    _assert_tpex_live(r_res.bar_availability_ts, expected_readmit_ref)
