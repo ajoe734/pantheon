@@ -1,0 +1,130 @@
+{
+  "task_id": "FIX-CASE-RELEVANCE-20261220",
+  "title": "修復研究案例檢索與證據選取的相關性缺口",
+  "delivery_state": "offline_verified_pending_review",
+  "hosted_acceptance_claimed": false,
+  "natural_event_wait_gate": false,
+  "source_probe_run": {
+    "workflow": "Dev State Probes",
+    "run_id": 50587336489,
+    "attempt": 1,
+    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/50587336489",
+    "artifact_id": 17350810677,
+    "artifact_name": "acceptance-state-verdict-50587336489-1",
+    "frontend_sha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "bff_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
+    "probe_id": "probe:case-file-research-evidence",
+    "probe_owner": "CASE-FILE-EVIDENCE-REAL-QUESTION-20261210",
+    "probe_status": "failed",
+    "probe_exit_code": 1,
+    "observed_counts": {
+      "case_files_from_new_composer": 22,
+      "relevant": 10,
+      "not_relevant": 12,
+      "no_question": 0,
+      "failed": 0
+    },
+    "visible_artifact_tail_sample": {
+      "case_file_id": "casefile-e9cada5b34a82b0c31703a71",
+      "kind": "daily_cycle",
+      "ref": "ooda-persona-2012502a78eb92347655f1958ba017c8be020f7140cd380cefdc57b44b0a1d3b",
+      "terms": [
+        "台積電",
+        "2330"
+      ],
+      "excerpts": 8,
+      "distinct_pages": 3,
+      "term_matches": 2,
+      "verdict": "relevant",
+      "note": "5 of 8 returned excerpts collapsed as duplicate pages in the visible artifact tail."
+    },
+    "hosted_gap_note": "The Actions verdict artifact truncates probe detail to its tail, so the individual 12 not_relevant hosted case-file rows are not enumerated in run 50587336489's artifact. Full per-row hosted inspection requires authorized viewer readback outside this offline task.",
+    "historical_reference_note": "PR #8950 (OPS-CASE-FILE-EVIDENCE-STATUS-20261215, open, doc-only 2026-12-15 RC4 status note) is historical context only and is not treated as the root cause of run 50587336489."
+  },
+  "reproducible_composer_defects_fixed": [
+    {
+      "area": "internal_id_scrubbing",
+      "file": "services/knowledge/case_file.py",
+      "detail": "Added ASCII-bounded _SCRUB_ID_PATTERNS in _scrub_internal_ids() so scrubbing internal IDs immediately adjacent to Traditional Chinese text preserves surrounding CJK characters while keeping INTERNAL_ID_PATTERNS and contains_internal_id() as safety checks."
+    },
+    {
+      "area": "traditional_chinese_and_code_normalization",
+      "file": "services/knowledge/case_file.py",
+      "detail": "Updated normalize_underlying() with NFKC normalization, exchange-prefix stripping (TWSE/TPEX/TPE/TW/OTC/TAI), parenthetical ticker extraction, and L2 vocabulary Traditional Chinese name lookup including 臺->台 normalization."
+    },
+    {
+      "area": "typed_question_underlying_extraction",
+      "file": "services/knowledge/case_file.py",
+      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞, masking name_collisions such as 東南亞 and 兩岸統一), explicit ticker syntax, parenthetical tickers, and Taiwan ETF/known codes while rejecting bare years. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
+    },
+    {
+      "area": "distinct_page_deduplication_and_term_aware_selection",
+      "file": "services/knowledge/case_file.py",
+      "detail": "Added _normalize_page_ref() (lowercasing scheme/host, stripping default ports, trailing non-root slashes, and utm_*/fbclid/gclid tracking params while preserving URL # fragments for distinct forum/board posts), _evidence_page_key(), _evidence_text_key(), and _select_evidence_items() to deprioritize test-marker excerpts, prefer term-matching distinct pages/texts ahead of non-matching or duplicate rows before max_items_per_group slicing and max_total_chars tail trimming."
+    },
+    {
+      "area": "excerpt_extraction_and_windowing",
+      "file": "services/knowledge/case_file.py",
+      "detail": "Added _first_non_empty_text() so whitespace-only matched_item fields fall back to answer_context; recognized knowledge_object_id/evidence_item_id and matched_item citation_label; added _select_evidence_excerpt() to window long text around the earliest real query-term match within max_excerpt_chars (falling back to prefix clipping when no term appears)."
+    }
+  ],
+  "preserved_invariants": [
+    "body['top_k'] stays equal to budgets.max_items_per_group (8 by default)",
+    "Budgets caps unchanged: max_items_per_group=8, max_excerpt_chars=400, max_total_chars=12000",
+    "Question caps unchanged: _MAX_QUESTION_UNDERLYINGS=4, _MAX_KEYWORD_TERMS=8",
+    "Original acceptance probe thresholds unchanged: >= 3 non-test search_excerpt items, >= 3 distinct pages, >= 2 term matches",
+    "All sample denominators preserved; no failed records deleted; no keywords fabricated",
+    "No source_ingestion import in services/knowledge/case_file.py (AST guard passes)",
+    "Pinned digest d59fd61ce697e0b27bd4ba74fa0d44838700c09c571a6e18fd24cee3cdc49df5 unchanged",
+    "Timeout and results_incomplete handling stay fail-closed (unavailable/partial with truncated=True, never empty/no_question/relevant)"
+  ],
+  "not_changed": [
+    "acceptance/probes/case-file-research-evidence",
+    "services/knowledge/case_file.schema.json",
+    "services/search/* index, retrieval, and backend configuration",
+    "services/source_ingestion/*",
+    "Research persistence (separate task)",
+    "Trading strategies, orders, credentials, or hosted deployment"
+  ],
+  "runtime_budget": {
+    "new_job_table_writer": "none",
+    "extra_owner_reads_per_case_file": 0,
+    "extra_search_top_k": 0,
+    "added_stored_bytes_per_case_file": 0
+  },
+  "verification": {
+    "environment": ".venv-pantheon provisioned via scripts/dev/provision_python_distribution.py",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/knowledge/test_case_file_question.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py",
+        "exit_code": 0,
+        "result": "59 passed, 1 skipped, 1 warning, 27 subtests passed in 19.54s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k case_file_research_probe",
+        "exit_code": 0,
+        "result": "9 passed, 420 deselected in 2.32s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_retrieval_query_log.py -k case_file",
+        "exit_code": 0,
+        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.78s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_executor_case_file.py",
+        "exit_code": 0,
+        "result": "21 passed, 245 warnings in 20.73s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py services/consultation/tests/test_persona_meetings.py services/persona/test_case_file_outcomes.py services/research/test_research_demand_case_file_search.py",
+        "exit_code": 0,
+        "result": "254 passed, 7 warnings in 148.77s"
+      }
+    ],
+    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output for positive (duplicates ahead of distinct relevant pages, fragment preservation, zh/code mapping, long answer_context windowing) and negative (unrelated, <3 distinct pages, <3 excerpts, empty, search_timeout, results_incomplete) cases."
+  },
+  "residual_findings": [
+    "Actions artifact acceptance-state-verdict-50587336489-1 truncates probe detail to its tail, preventing offline enumeration of the 12 individual not_relevant hosted case-file rows; hosted viewer readback or non-truncated probe summary is needed to classify each hosted row across Search empty, Search timeout, and composer selection.",
+    "Non-scoped note from problem-register line 1860: case_file.py previously dropped evidence_item_id; source_id resolution now honors evidence_item_id when object_id/knowledge_object_id/evidence_id are absent, with no schema change."
+  ]
+}

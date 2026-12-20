@@ -193,6 +193,69 @@ class EvidenceQuestionTests(unittest.TestCase):
         self.assertEqual(a["lesson_query"], b["lesson_query"])
         self.assertEqual(a["lesson_query"]["query"], cf.lesson_query(sub)[0])
 
+    def test_normalize_underlying_supports_zh_names_variants_prefixes_and_fullwidth(self):
+        cases = {
+            "台積電": "2330",
+            "臺積電": "2330",
+            "鴻海": "2317",
+            "TWSE:2330": "2330",
+            "tpex: 6488": "6488",
+            "２３３０.TWSE": "2330",
+            "台積電（2330）": "2330",
+            "台積電 (2330)": "2330",
+            "0050.TWSE": "0050",
+            "unknown-label": "",
+            "": "",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(cf.normalize_underlying(raw), expected)
+
+    def test_typed_question_extracts_zh_names_variants_etf_and_preserves_cjk_next_to_id(self):
+        cases = (
+            ("台積電法說會毛利率與資本支出", ["2330"], ["台積電", "2330"]),
+            ("臺積電擴產", ["2330"], ["台積電", "2330"]),
+            ("台積電", ["2330"], ["台積電", "2330"]),
+            ("鴻海", ["2317"], ["鴻海", "2317"]),
+            ("0050 成分股調整", ["0050"], ["0050"]),
+            ("TWSE:2317 法說重點", ["2317"], ["鴻海", "2317"]),
+        )
+        for text, underlyings, keywords in cases:
+            with self.subTest(text=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], underlyings)
+                self.assertEqual(run.evidence["question"]["underlying_source"], "subject")
+                self.assertEqual(run.search[0]["keyword_terms"], keywords)
+                self.assertEqual(run.instrument_reads, 0)
+
+        mixed_id = Run(
+            subj("consult", "MT-2", question="評估persona-2448c7053e33ea48da47的台積電風險"),
+            pool_members=(),
+            instruments=(),
+        )
+        self.assertEqual(len(mixed_id.search), 1)
+        q = mixed_id.search[0]["query"]
+        self.assertFalse(cf.contains_internal_id(q), q)
+        self.assertIn("評估", q)
+        self.assertIn("的台積電風險", q)
+        self.assertEqual(mixed_id.search[0]["keyword_terms"], ["台積電", "2330"])
+
+    def test_typed_question_collision_year_and_longest_name_guards(self):
+        for text in ("東南亞供應鏈展望", "兩岸統一議題", "2026 年總經回顧"):
+            with self.subTest(text=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(run.search, [])
+                self.assertEqual(run.evidence["status"], "empty")
+                self.assertEqual(run.evidence["reason"], "no_question")
+                self.assertEqual(run.evidence["question"]["underlyings"], [])
+                self.assertEqual(run.evidence["question"]["keyword_terms"], [])
+
+        nanya_tech = Run(subj("consult", "MT-2", question="南亞科營收創高"), pool_members=(), instruments=())
+        self.assertEqual(nanya_tech.evidence["question"]["underlyings"], ["2408"])
+        self.assertEqual(nanya_tech.search[0]["keyword_terms"], ["南亞科", "2408"])
+        self.assertNotIn("1303", nanya_tech.evidence["question"]["underlyings"])
+
 
 if __name__ == "__main__":
     unittest.main()

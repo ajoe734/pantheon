@@ -1492,3 +1492,366 @@ def test_both_case_file_readers_present_the_granted_search_claims(tmp_path):
     # Without a token (or without the claims) the reader stays on the legacy internal/open ceiling.
     assert cf._search_caller_grants(cf.OwnerEndpoint("http://search-svc:8098", "")) == (
         ["operator", "research", "public"], ["internal", "open"], [])
+
+
+def _load_case_file_relevance_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    probe_path = Path(__file__).resolve().parents[2] / "acceptance" / "probes" / "case-file-research-evidence"
+    loader = SourceFileLoader("case_file_research_evidence_probe_test", str(probe_path))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
+    """FIX-CASE-RELEVANCE-20261220: offline composer dedupe, ranking, excerpt windowing, and negative guards."""
+
+    def _compose_with_search(self, sub, search_payload, *, budgets=cf.Budgets(), search_error=None):
+        sent = []
+        base = fake()
+
+        def call(endpoint, path, **kw):
+            if path == "/api/search/v2/query":
+                sent.append(dict(kw.get("body") or {}))
+                if search_error is not None:
+                    raise search_error
+                return search_payload
+            return base(endpoint, path, **kw)
+
+        with mock.patch.object(cf, "http_json", call):
+            out = cf.compose_case_file(sub, OP, OWNERS, budgets=budgets)
+        jsonschema.validate(out, SCHEMA)
+        return out, sent
+
+    def test_duplicates_ranked_ahead_of_distinct_relevant_pages_keep_probe_relevant(self):
+        probe = _load_case_file_relevance_probe()
+        results = [
+            {
+                "result_id": f"dup-{i}",
+                "relevance_score": 0.99 - i * 0.01,
+                "citations": ["doc:dup"],
+                "matched_items": [
+                    {
+                        "object_id": f"dup-ko-{i}",
+                        "source_dedupe_key": (
+                            "https://news.example/story-1/"
+                            + (f"?utm_source=feed&idx={i}" if i % 2 else "?utm_source=rss")
+                            if i < 4
+                            else f"https://syndicated.example/copy-{i}"
+                        ),
+                        "excerpt": (
+                            "台積電 2330 先進製程需求強勁"
+                            if i >= 4
+                            else "台積電 2330 熱門轉載報導"
+                        ),
+                    }
+                ],
+            }
+            for i in range(7)
+        ]
+        # Distinct relevant pages appear behind the 7 duplicate/tracking-param/syndicated items.
+        results += [
+            {
+                "result_id": "distinct-a",
+                "relevance_score": 0.50,
+                "citations": ["doc:a"],
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ko-a",
+                        "source_dedupe_key": "https://news.example/distinct-a",
+                        "excerpt": "台積電 Q4 財報毛利率展望優於預期",
+                    }
+                ],
+            },
+            {
+                "result_id": "distinct-b",
+                "relevance_score": 0.45,
+                "citations": ["doc:b"],
+                "matched_items": [
+                    {
+                        "evidence_item_id": "ko-b",
+                        "source_dedupe_key": "https://news.example/distinct-b",
+                        "excerpt": "2330 擴充先進封裝產能時程",
+                    }
+                ],
+            },
+            {
+                "result_id": "distinct-c",
+                "relevance_score": 0.40,
+                "citations": ["doc:c"],
+                "matched_items": [
+                    {
+                        "object_id": "ko-c",
+                        "source_dedupe_key": "https://news.example/distinct-c",
+                        "excerpt": "Taiwan semiconductor supply chain update",
+                    }
+                ],
+            },
+        ]
+        out, sent = self._compose_with_search(
+            subject(underlyings=("2330",), question="台積電法說與資本支出"),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        self.assertEqual(sent[0]["top_k"], cf.Budgets().max_items_per_group)
+        ev_items = out["groups"]["evidence"]["items"]
+        self.assertGreaterEqual(len(ev_items), 3)
+        self.assertEqual(len({i["page_ref"] for i in ev_items}), len(ev_items))
+        verdict = probe._judge(out)
+        self.assertEqual(verdict["verdict"], "relevant")
+        self.assertGreaterEqual(verdict["distinct_pages"], 3)
+        self.assertGreaterEqual(verdict["term_matches"], 2)
+
+    def test_same_page_prefers_term_matching_copy_and_preserves_distinct_fragments(self):
+        probe = _load_case_file_relevance_probe()
+        results = [
+            {
+                "result_id": "same-nonmatch",
+                "relevance_score": 0.99,
+                "citations": ["doc:same-1"],
+                "matched_items": [
+                    {
+                        "object_id": "same-1",
+                        "source_dedupe_key": "https://news.example/same-page",
+                        "excerpt": "Market summary without company mention",
+                    }
+                ],
+            },
+            {
+                "result_id": "same-match",
+                "relevance_score": 0.50,
+                "citations": ["doc:same-2"],
+                "matched_items": [
+                    {
+                        "object_id": "same-2",
+                        "source_dedupe_key": "https://news.example/same-page?utm_campaign=x",
+                        "excerpt": "台積電法說釋出最新資本支出指引",
+                    }
+                ],
+            },
+            {
+                "result_id": "frag-1",
+                "relevance_score": 0.45,
+                "matched_items": [
+                    {
+                        "object_id": "f1",
+                        "citation_label": "forum:1",
+                        "source_dedupe_key": "https://www.cmoney.tw/forum/stock/2330#article-1",
+                        "excerpt": "討論串一：台積電良率進展",
+                    }
+                ],
+            },
+            {
+                "result_id": "frag-2",
+                "relevance_score": 0.44,
+                "matched_items": [
+                    {
+                        "object_id": "f2",
+                        "citation_label": "forum:2",
+                        "source_dedupe_key": "https://www.cmoney.tw/forum/stock/2330#article-2",
+                        "excerpt": "討論串二：2330 外資買超追蹤",
+                    }
+                ],
+            },
+            {
+                "result_id": "frag-3",
+                "relevance_score": 0.43,
+                "matched_items": [
+                    {
+                        "object_id": "f3",
+                        "citation_label": "forum:3",
+                        "source_dedupe_key": "https://www.cmoney.tw/forum/stock/2330#article-3",
+                        "excerpt": "討論串三：供應鏈產能變化",
+                    }
+                ],
+            },
+        ]
+        out, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        items = out["groups"]["evidence"]["items"]
+        self.assertEqual(len(items), 4)
+        same_page_item = next(i for i in items if i["page_ref"].startswith("https://news.example/same-page"))
+        self.assertEqual(same_page_item["source_id"], "same-2")
+        self.assertIn("台積電", same_page_item["excerpt"])
+        frag_refs = {i["page_ref"] for i in items if "cmoney.tw/forum/stock/2330#article-" in i["page_ref"]}
+        self.assertEqual(
+            frag_refs,
+            {
+                "https://www.cmoney.tw/forum/stock/2330#article-1",
+                "https://www.cmoney.tw/forum/stock/2330#article-2",
+                "https://www.cmoney.tw/forum/stock/2330#article-3",
+            },
+        )
+        self.assertEqual(items[1]["citations"], ["forum:1"])
+        self.assertEqual(probe._judge(out)["verdict"], "relevant")
+
+    def test_long_answer_context_windows_real_match_and_handles_whitespace_matched_item(self):
+        prefix = "Background commentary on global macro trends. " * 12  # > 500 chars
+        long_hit = prefix + "台積電 (2330) raised full-year capex outlook for leading-edge nodes." + (" end" * 30)
+        long_miss = "Unrelated botany observation about alpine moss growth. " * 15
+        results = [
+            {
+                "result_id": "ko-long-hit",
+                "relevance_score": 0.8,
+                "answer_context": long_hit,
+                "citations": ["doc:long-hit"],
+                "matched_items": [{"knowledge_object_id": "ko-long-hit", "excerpt": "   ", "text": ""}],
+            },
+            {
+                "result_id": "ko-long-miss",
+                "relevance_score": 0.7,
+                "answer_context": long_miss,
+                "citations": ["doc:long-miss"],
+                "matched_items": [],
+            },
+        ]
+        out, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        by_id = {i["source_id"]: i for i in out["groups"]["evidence"]["items"]}
+        self.assertIn("ko-long-hit", by_id)
+        self.assertLessEqual(len(by_id["ko-long-hit"]["excerpt"]), 400)
+        self.assertIn("台積電", by_id["ko-long-hit"]["excerpt"])
+        self.assertIn("ko-long-miss", by_id)
+        self.assertLessEqual(len(by_id["ko-long-miss"]["excerpt"]), 400)
+        self.assertTrue(by_id["ko-long-miss"]["excerpt"].startswith("Unrelated botany"))
+        self.assertNotIn("台積電", by_id["ko-long-miss"]["excerpt"])
+        self.assertNotIn("2330", by_id["ko-long-miss"]["excerpt"])
+
+    def test_negative_cases_stay_not_relevant_without_fabricating_terms(self):
+        probe = _load_case_file_relevance_probe()
+        # 1. Eight distinct unrelated pages -> term_matches == 0, not_relevant
+        unrelated = [
+            {
+                "result_id": f"u-{i}",
+                "relevance_score": 0.9 - i * 0.01,
+                "citations": [f"doc:u-{i}"],
+                "matched_items": [
+                    {
+                        "object_id": f"u-{i}",
+                        "source_dedupe_key": f"https://paper.example/u-{i}",
+                        "excerpt": f"Protein folding benchmark study number {i}",
+                    }
+                ],
+            }
+            for i in range(8)
+        ]
+        out, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": unrelated},
+        )
+        verdict = probe._judge(out)
+        self.assertEqual(verdict["verdict"], "not_relevant")
+        self.assertEqual(verdict["term_matches"], 0)
+        self.assertEqual(verdict["distinct_pages"], 8)
+
+        # 2. Eight copies of only two distinct matching pages -> deduplicated to 2 (< 3), not_relevant
+        two_pages = [
+            {
+                "result_id": f"tp-{i}",
+                "relevance_score": 0.9 - i * 0.01,
+                "citations": [f"doc:tp-{i % 2}"],
+                "matched_items": [
+                    {
+                        "object_id": f"tp-{i}",
+                        "source_dedupe_key": f"https://news.example/page-{i % 2}",
+                        "excerpt": f"台積電 2330 page {i % 2}",
+                    }
+                ],
+            }
+            for i in range(8)
+        ]
+        out_two, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": two_pages},
+        )
+        self.assertEqual(len(out_two["groups"]["evidence"]["items"]), 2)
+        v_two = probe._judge(out_two)
+        self.assertEqual(v_two["verdict"], "not_relevant")
+        self.assertEqual(v_two["distinct_pages"], 2)
+
+        # 3. Only two distinct matching excerpts -> preserves MIN_EXCERPTS=3, not_relevant
+        out_short, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": two_pages[:2]},
+        )
+        self.assertEqual(probe._judge(out_short)["verdict"], "not_relevant")
+
+        # 4. Empty Search results -> status empty, not no_question, not_relevant
+        out_empty, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": []},
+        )
+        self.assertEqual(out_empty["groups"]["evidence"]["status"], "empty")
+        self.assertNotEqual(out_empty["groups"]["evidence"].get("reason"), "no_question")
+        self.assertEqual(probe._judge(out_empty)["verdict"], "not_relevant")
+
+    def test_timeout_and_incomplete_are_never_misclassified_as_relevant_or_empty(self):
+        probe = _load_case_file_relevance_probe()
+        out_to, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            None,
+            search_error=cf.OwnerUnavailable("owner_timeout:8s"),
+        )
+        self.assertEqual(out_to["groups"]["evidence"]["status"], "unavailable")
+        self.assertEqual(probe._judge(out_to)["verdict"], "failed")
+        self.assertEqual(probe._judge(out_to)["why"], "search_timeout")
+
+        out_inc, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": True,
+                "incomplete_reason": "refill_time_budget_exceeded",
+            },
+        )
+        self.assertEqual(out_inc["groups"]["evidence"]["status"], "unavailable")
+        self.assertTrue(out_inc["groups"]["evidence"]["truncated"])
+        self.assertNotEqual(out_inc["groups"]["evidence"].get("reason"), "no_question")
+        self.assertEqual(probe._judge(out_inc)["verdict"], "not_relevant")
+
+    def test_tail_trimming_preserves_distinct_term_matching_pages_first(self):
+        results = [
+            {
+                "result_id": f"nonmatch-{i}",
+                "relevance_score": 0.99 - i * 0.01,
+                "citations": [f"doc:nm-{i}"],
+                "matched_items": [
+                    {
+                        "object_id": f"nm-{i}",
+                        "source_dedupe_key": f"https://news.example/nm-{i}",
+                        "excerpt": f"General market chatter {i} " + ("x" * 350),
+                    }
+                ],
+            }
+            for i in range(4)
+        ] + [
+            {
+                "result_id": f"match-{i}",
+                "relevance_score": 0.30 - i * 0.01,
+                "citations": [f"doc:m-{i}"],
+                "matched_items": [
+                    {
+                        "object_id": f"m-{i}",
+                        "source_dedupe_key": f"https://news.example/m-{i}",
+                        "excerpt": f"台積電 2330 news {i} " + ("y" * 350),
+                    }
+                ],
+            }
+            for i in range(3)
+        ]
+        # Force trimming on the evidence group tail while keeping the top 3 matching items.
+        out, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": results},
+            budgets=cf.Budgets(max_items_per_group=8, max_excerpt_chars=400, max_total_chars=2600),
+        )
+        ev = out["groups"]["evidence"]
+        self.assertTrue(ev["truncated"])
+        self.assertGreaterEqual(len(ev["items"]), 3)
+        self.assertEqual([i["source_id"] for i in ev["items"][:3]], ["m-0", "m-1", "m-2"])
