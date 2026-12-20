@@ -1894,3 +1894,233 @@ def test_prior_shard_timestamp_and_symbol_boundary_validation(tmp_path):
         assert store.symbol_day_status(s, DAY1) == STATUS_ACCEPTED
         assert read_reconciled_rows(store, s, DAY1) == []
         assert snap.get(s, "tw_price_1m") is None
+
+
+def test_prior_shard_fetched_at_and_stored_at_fallback_validation(tmp_path):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl", max_closes=60)
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    adapter = FinMindTaiwanKBarAdapter()
+    fixture_fetcher = _CloseFetcher()
+    fetcher = _CloseFetcher()
+
+    pass_syms = ["2303", "2317", "2330"]
+    pending_syms = ["2412"]
+    overflow_syms = ["2454", "2881", "2882", "2883", "2884"]
+    all_syms = pass_syms + pending_syms + overflow_syms
+    manifest_stored_at_overrides: dict[str, str | None] = {}
+
+    for sym in all_syms:
+        payload, qmeta = fixture_fetcher.fetch_kbar(sym, DAY1)
+        norm = adapter.normalize_kbar_payload(
+            payload, symbol=sym, session_date=DAY1, fetched_at=f"{DAY1}T08:00:00Z", quota_meta=qmeta,
+        )
+        rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+        assert len(rows) == 271
+        if sym == "2330":
+            for row in rows[:-1]:
+                row["fetched_at"] = f"{DAY1}T08:00:12.345678Z"
+            rows[-1]["fetched_at"] = f"{DAY2}T16:00:12.654321+08:00"
+        elif sym == "2303":
+            for row in rows:
+                row.pop("fetched_at", None)
+            manifest_stored_at_overrides[sym] = f"{DAY1}T08:00:12.654321Z"
+        elif sym == "2317":
+            manifest_stored_at_overrides[sym] = "0001-01-01T00:00:00+08:00"
+        elif sym == "2412":
+            for row in rows:
+                row.pop("fetched_at", None)
+            manifest_stored_at_overrides[sym] = None
+        elif sym == "2454":
+            rows[-1]["fetched_at"] = "0001-01-01T00:00:00+08:00"
+        elif sym == "2881":
+            rows[-1]["fetched_at"] = "9999-12-31T23:59:59-01:00"
+        elif sym == "2882":
+            rows[-1]["fetched_at"] = "0001-01-01T00:00:00"
+        elif sym == "2883":
+            for row in rows:
+                row.pop("fetched_at", None)
+            manifest_stored_at_overrides[sym] = "0001-01-01T00:00:00+08:00"
+        elif sym == "2884":
+            for row in rows:
+                row["fetched_at"] = "not-a-timestamp"
+            manifest_stored_at_overrides[sym] = "9999-12-31T23:59:59-01:00"
+        assert store.put_symbol_day(sym, DAY1, rows).status == "written"
+
+    manifest = json.loads(store.manifest_path(DAY1).read_text(encoding="utf-8"))
+    for sym, override in manifest_stored_at_overrides.items():
+        manifest["symbols"][sym]["stored_at"] = override
+    store.manifest_path(DAY1).write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+    _write_official_rows(
+        off_root, DAY1, [_std_official(f"{s}.TWSE", DAY1, market="TWSE") for s in all_syms],
+    )
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=all_syms, session_date=DAY2,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY2}T09:00:00Z"),
+        pending_recheck_trading_days=5,
+    )
+    assert r2.status == "pending_official"
+    assert r2.pending_recheck["skipped_untrusted_manifest_days"] == {}
+    assert r2.pending_recheck["skipped_inconsistent_symbol_days"] == len(overflow_syms)
+    assert r2.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2.pending_recheck["outcomes_by_date"] == {
+        DAY1: {"2303": "pass", "2317": "pass", "2330": "pass", "2412": "pending_official"}
+    }
+
+    assert read_record(store, "2330", DAY1)["fetched_at"] == f"{DAY2}T08:00:12.654321Z"
+    assert read_record(store, "2303", DAY1)["fetched_at"] == f"{DAY1}T08:00:12.654321Z"
+    for sym in pass_syms:
+        assert len(read_reconciled_rows(store, sym, DAY1)) == 271
+        assert snap.get(sym, "tw_price_1m") is not None
+
+    for sym in pending_syms + overflow_syms:
+        assert not record_path(store, sym, DAY1).exists()
+        assert not store.quarantine_path(sym, DAY1).exists()
+        assert store.symbol_day_status(sym, DAY1) == STATUS_ACCEPTED
+        assert read_reconciled_rows(store, sym, DAY1) == []
+        assert snap.get(sym, "tw_price_1m") is None
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+@pytest.mark.parametrize("mutation", ["row_fetched_at_overflow", "stored_at_fallback_overflow"])
+def test_scheduled_owner_path_skips_prior_fetched_at_overflow_and_advances_watermark(
+    tmp_path, monkeypatch, mode, mutation
+):
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    from services.source_ingestion import intraday_backfill as ib
+    from services.source_ingestion.connectors.finmind_taiwan import (
+        FinMindLiveFetcher,
+        FinMindTaiwanKBarAdapter,
+    )
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    store = IntradayStore(intraday_root)
+    now_state = {"dt": datetime(2026, 11, 10, 8, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(ib, "_utc_now", lambda: now_state["dt"])
+
+    prices = {
+        ("2330", DAY1): {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0},
+        ("2454", DAY1): {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0},
+        ("2330", DAY2): {"open": 105.0, "high": 106.0, "low": 104.0, "close": 105.0},
+        ("2454", DAY2): {"open": 105.0, "high": 106.0, "low": 104.0, "close": 105.0},
+    }
+    fixture_fetcher = _CloseFetcher(prices=prices)
+    live_fetcher = _CloseFetcher(prices=prices)
+    adapter = FinMindTaiwanKBarAdapter()
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        return live_fetcher.fetch_kbar(symbol, day)
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch)
+
+    for sym in ("2330", "2454"):
+        payload, qmeta = fixture_fetcher.fetch_kbar(sym, DAY1)
+        norm = adapter.normalize_kbar_payload(
+            payload, symbol=sym, session_date=DAY1, fetched_at=f"{DAY1}T08:00:00Z", quota_meta=qmeta,
+        )
+        rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+        assert len(rows) == 271
+        if sym == "2330":
+            if mutation == "row_fetched_at_overflow":
+                rows[-1]["fetched_at"] = "0001-01-01T00:00:00+08:00"
+            else:
+                for row in rows:
+                    row.pop("fetched_at", None)
+        assert store.put_symbol_day(sym, DAY1, rows).status == "written"
+
+    if mutation == "stored_at_fallback_overflow":
+        manifest = json.loads(store.manifest_path(DAY1).read_text(encoding="utf-8"))
+        manifest["symbols"]["2330"]["stored_at"] = "0001-01-01T00:00:00+08:00"
+        store.manifest_path(DAY1).write_text(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+
+    members = [{"symbol": "2330", "tier": "core_universe"}, {"symbol": "2454", "tier": "core_universe"}]
+
+    # Day 1 scheduled run: official absent -> pending_official, watermark None
+    client.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY1, "members": members, "enqueue": True})
+    run1 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run1.status_code == 200 and run1.json()["failed"] == []
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+    for sym in ("2330", "2454"):
+        assert not record_path(store, sym, DAY1).exists()
+        assert not store.quarantine_path(sym, DAY1).exists()
+
+    # Day 2 scheduled run: official arrives for both DAY1 and DAY2
+    _write_official_rows(
+        market_root,
+        DAY1,
+        [_std_official(f"{s}.TWSE", DAY1, market="TWSE", open=100.0, high=101.0, low=99.0, close=100.0) for s in ("2330", "2454")],
+        mode=mode,
+    )
+    _write_official_rows(
+        market_root,
+        DAY2,
+        [_std_official(f"{s}.TWSE", DAY2, market="TWSE", open=105.0, high=106.0, low=104.0, close=105.0) for s in ("2330", "2454")],
+        mode=mode,
+    )
+    now_state["dt"] = datetime(2026, 11, 11, 8, 0, tzinfo=timezone.utc)
+    client.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY2, "members": members, "enqueue": True})
+    run2 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run2.status_code == 200 and run2.json()["failed"] == []
+    outcome2 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome2["status"] == "reconciled"
+    assert outcome2["pending_recheck"]["rechecked_days"] == [DAY1]
+    assert outcome2["pending_recheck"]["outcome_counts"] == {"pass": 1}
+    assert outcome2["pending_recheck"]["skipped_inconsistent_symbol_days"] == 1
+    assert outcome2["pending_recheck"]["skipped_untrusted_manifest_days"] == {}
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    assert len(read_reconciled_rows(store, "2330", DAY2)) == 271
+    assert len(read_reconciled_rows(store, "2454", DAY2)) == 271
+    assert record_path(store, "2454", DAY1).exists()
+    assert len(read_reconciled_rows(store, "2454", DAY1)) == 271
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert store.symbol_day_status("2330", DAY1) == STATUS_ACCEPTED
+    assert read_reconciled_rows(store, "2330", DAY1) == []
+
+    snap_2330 = rt.latest_market_snapshot_store.get("2330", "tw_price_1m")
+    assert snap_2330 is not None
+    assert snap_2330.points[-1].event_time == f"{DAY2}T05:31:00Z"
+    assert snap_2330.points[-1].close == 105.0
+    assert snap_2330.points[-1].ingest_run_id == f"intraday-reconcile-{DAY2}"
+
+    # Day 2 replay: 0 extra provider calls, abnormal 2330 DAY1 still skipped, watermark stays DAY2
+    calls_before = list(calls)
+    day1_manifest_before = store.manifest_path(DAY1).read_bytes()
+    day2_recs_before = {s: record_path(store, s, DAY2).read_bytes() for s in ("2330", "2454")}
+    day1_2454_rec_before = record_path(store, "2454", DAY1).read_bytes()
+    snap_2330_before = snap_2330
+
+    now_state["dt"] = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
+    client.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY2, "members": members, "enqueue": True})
+    run3 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run3.status_code == 200 and run3.json()["failed"] == []
+    assert calls == calls_before
+    outcome3 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome3["status"] == "reconciled"
+    assert outcome3["pending_recheck"]["rechecked_days"] == []
+    assert outcome3["pending_recheck"]["rechecked_symbol_days"] == 0
+    assert outcome3["pending_recheck"]["skipped_inconsistent_symbol_days"] == 1
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert read_reconciled_rows(store, "2330", DAY1) == []
+    assert store.manifest_path(DAY1).read_bytes() == day1_manifest_before
+    for sym, raw in day2_recs_before.items():
+        assert record_path(store, sym, DAY2).read_bytes() == raw
+    assert record_path(store, "2454", DAY1).read_bytes() == day1_2454_rec_before
+    assert rt.latest_market_snapshot_store.get("2330", "tw_price_1m") == snap_2330_before

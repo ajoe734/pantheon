@@ -53,6 +53,7 @@ from .intraday_reconcile import (
     OfficialDailyUnavailableError,
     _OfficialSelection,
     _bare as _reconcile_bare_symbol,
+    _parse_ts as _reconcile_parse_ts,
     load_config as load_reconcile_config,
     pass_rate_summary,
     reconcile_day,
@@ -739,7 +740,7 @@ def _verify_pending_shard_consistency(
     day_iso: str,
     entry: Mapping[str, Any],
 ) -> bool:
-    """Verify shard bytes, gzip/JSONL integrity, row count, bar timestamps, ordering, and hashes against manifest."""
+    """Verify shard bytes, gzip/JSONL integrity, row count, bar/fetch timestamps, ordering, and hashes against manifest."""
     try:
         safe_sym = _store_safe_symbol(symbol)
         shard_path = store.shard_path(safe_sym, day_iso)
@@ -770,6 +771,7 @@ def _verify_pending_shard_consistency(
         return False
     prev_bar_start: str | None = None
     prev_start_utc: datetime | None = None
+    has_row_fetched_at = False
     content_items: list[list[Any]] = []
     for row in rows:
         if not isinstance(row, Mapping):
@@ -796,7 +798,18 @@ def _verify_pending_shard_consistency(
             return False
         prev_bar_start = bar_start
         prev_start_utc = start_utc
+        try:
+            fetched_ts = _reconcile_parse_ts(row.get("fetched_at"))
+        except OverflowError:
+            return False
+        if fetched_ts is not None:
+            has_row_fetched_at = True
         content_items.append([bar_start, *_store_content_of(row)])
+    if not has_row_fetched_at:
+        try:
+            _reconcile_parse_ts(entry.get("stored_at"))
+        except OverflowError:
+            return False
     if "first_bar_start" in entry and rows[0]["bar_start"] != entry["first_bar_start"]:
         return False
     if "last_bar_start" in entry and rows[-1]["bar_start"] != entry["last_bar_start"]:
