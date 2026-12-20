@@ -2018,6 +2018,7 @@ def create_management_router(
         page_token: Optional[str] = Query(default=None),
         page_size: int = Query(default=20, ge=1, le=100),
         scope: Optional[str] = Query(default=None),
+        cited_source: Optional[Literal["research_demands"]] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
         x_tenant_id: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
@@ -2026,7 +2027,8 @@ def create_management_router(
         ``scope=cited`` lists only references that decisions, meetings,
         approvals and research cite; without ``scope`` (or ``ingested``) the
         answer is the ingested list. A ``ref_id`` lookup resolves an ingested
-        item in every scope.
+        item in every scope. For cited lists, ``cited_source=research_demands``
+        selects demand citations before the reference cap and pagination.
         """
         identity = _extract_id(authorization)
         _req_read(identity)
@@ -2040,19 +2042,32 @@ def create_management_router(
                 f"scope must be one of {sorted(_CITED_EVIDENCE_SCOPES)}",
                 precondition_failed="scope",
             )
-        if clean_scope == "cited" and not str(ref_id or "").strip():
+        cited_list = clean_scope == "cited" and not str(ref_id or "").strip()
+        if cited_source is not None and not cited_list:
+            raise _err(
+                400, ErrorCode.VALIDATION_FAILED, "Invalid cited_source",
+                "cited_source requires scope=cited without ref_id",
+                precondition_failed="cited_source",
+            )
+        if cited_list:
+            from . import cited_evidence
+
             tenant_id = _extract_tenant_id(identity, tenant_payload_fn, requested_tenant=x_tenant_id)
             is_operator, caller_user_id = _cited_caller(identity)
 
             def _do_cited():
-                return svc.get_cited_evidence(
-                    identity=identity,
-                    tenant_id=tenant_id,
-                    is_operator=is_operator,
-                    caller_user_id=caller_user_id,
-                    page_token=page_token,
-                    page_size=page_size,
-                )
+                token = cited_evidence.cited_source.set(cited_source)
+                try:
+                    return svc.get_cited_evidence(
+                        identity=identity,
+                        tenant_id=tenant_id,
+                        is_operator=is_operator,
+                        caller_user_id=caller_user_id,
+                        page_token=page_token,
+                        page_size=page_size,
+                    )
+                finally:
+                    cited_evidence.cited_source.reset(token)
 
             timeout = _get_cited_evidence_read_timeout()
             if run_management_read is not None:
