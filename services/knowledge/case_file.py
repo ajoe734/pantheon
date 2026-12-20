@@ -499,17 +499,22 @@ _SCALE_BOUNDARY_RE = (
     r"(?:元|塊|股|張|口|手|片|顆|支|部|座|家|人|名|位|筆|件|次|噸|公噸|桶|點|倍"
     r"|美[元金]|[新]?[台臺]幣|港幣|日[圓元]|歐元|人民幣|$|[\s,。、;!?)\]]|[以上下內外左右附近約餘的嗎呢了吧])"
 )
+_YUANTA_FOLLOW = (
+    r"(?:金|證|投顧|投信|期貨|銀|寶華|研究|報告|評等|評價|目標價|看[多空好壞]|估|預估|預期"
+    r"|指出|認為|分析|喊|上調|下調|調升|調降|買進|賣出|加碼|減碼|中立|維持|重申|首評|出具"
+    r"|最新|觀點|點評|法說|台灣|高股息|美債|etf|\s|$|[，,。、；;！？!?）)])"
+)
 _FOLLOW_UNIT_RE = re.compile(
     r"^(?:\s*[-~—至到]\s*\d+(?:,\d{3})*(?:\.\d+)?)?\s*(?:"
     r"[餘多]?(?:"
-    r"元(?!大|太|富|月|旦|素|件|年|宇)"
+    r"元(?!大" + _YUANTA_FOLLOW + r"|太(?![貴高低多小少便宜])|富|月|旦|素|件|年|宇)"
     r"|塊(?!狀)"
     r"|股(?![價票東利息市本權號性數王后災神評債])"
     r"|張(?![忠榮國建淑明文])"
     r"|點(?![評火名睛燈])"
     r"|(?:萬|億|兆|千|百)" + _SCALE_BOUNDARY_RE +
     r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元|韓圜|澳幣|加幣|瑞郎)"
-    r"|(?:個?百分點|大點|基點|口(?![碑徑])|手(?![機續段法腕])|倍|片|顆|支(?![撐出付援配])"
+    r"|(?:個?百分點|大點|大關|基點|口(?![碑徑])|手(?![機續段法腕])|倍|片|顆|支(?![撐出付援配])"
     r"|部(?![位門署分])|座(?![談])|家(?![族])|件|筆|檔(?![期案])|公噸|噸|桶|公斤|公克|公里|公尺|坪|平方公尺|小時|分鐘|個月|天(?![線價]))"
     r")"
     r"|%|/(?:股|張|口|片|顆|噸|桶|元|年|月|季|日)"
@@ -534,6 +539,29 @@ def _has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
 
 _AMBIGUOUS_SECURITY_NAMES = frozenset({"統一"})
 _AMBIGUOUS_NAME_BLOCKED_FOLLOW = {"統一": ("超", "證", "投信", "期貨", "實", "發票", "編號", "7-", "星巴克", "獅")}
+_PREFERRED_SHARE_SUFFIXES = ("甲特", "乙特", "丙特", "丁特", "特別股")
+_NAME_PREFIX_BLOCKED_FOLLOW: Mapping[str, tuple[str, ...]] = {
+    "長榮": ("航太", "航空", "航", "鋼", "國際", "儲運", "桂冠", "交響", "大學", "中學"),
+    "中鋼": ("構", "碳", "鋁", "運通", "保", "機械", "住"),
+    "台塑": ("石化", "化", "勝科", "生醫", "網", "重工"),
+    "南亞": ("電路板", "電"),
+    "宏碁": ("遊戲", "資訊", "智醫", "智通", "雲架構"),
+    "緯創": ("軟體", "醫學"),
+    "陽明": ("山", "交大", "大學", "交通", "醫"),
+    "富邦金": _PREFERRED_SHARE_SUFFIXES,
+    "國泰金": _PREFERRED_SHARE_SUFFIXES,
+    "中信金": _PREFERRED_SHARE_SUFFIXES,
+    "兆豐金": _PREFERRED_SHARE_SUFFIXES,
+    "玉山金": _PREFERRED_SHARE_SUFFIXES,
+    "開發金": _PREFERRED_SHARE_SUFFIXES,
+}
+
+
+def _blocked_name_prefix_suffix(name: str, after: str) -> str:
+    for suffix in _NAME_PREFIX_BLOCKED_FOLLOW.get(name, ()):
+        if after.startswith(suffix):
+            return suffix
+    return ""
 _AMBIGUOUS_NAME_COMPANY_FOLLOW = ("企業", "集團", "公司", "食品", "飲料", "麵食", "乳品")
 _AMBIGUOUS_NAME_ADVERB_PRECEDE = frozenset("請應須需要先把將再並以可會能已未不沒非為使讓更最皆均共")
 _AMBIGUOUS_NAME_EQUITY_CUE_RE = re.compile(
@@ -616,6 +644,47 @@ def _is_company_name_suffix(tail: str, codes_by_name: Mapping[str, str]) -> bool
     return not any(other_name in tail for other_name in codes_by_name)
 
 
+_NAME_PRECEDE_CODE_RE = re.compile(
+    r"(?:"
+    r"\(\s*(?:(?P<p_exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?(?P<p_code>[0-9]{4,6}[A-Z]?)(?P<p_sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\)\s*"
+    r"|(?<![A-Za-z0-9])(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)(?:\s*[-:/]\s*|\s*)"
+    r"|(?<![A-Za-z0-9.])(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))(?:\s*[-:/]\s*|\s*)"
+    r"|(?<![A-Za-z0-9.])(?P<code3>[0-9]{4,6}[A-Z]?)(?:\s*[-:/]\s*|\s*)"
+    r")[「『【《〈\"']?$",
+    re.I,
+)
+_NAME_EXTENSION_TOKEN_RE = re.compile(r"^([^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']+)")
+_PRECEDE_CODE_NON_EXTENSION_WORDS = _NON_COMPANY_SUFFIX_WORDS + (
+    "海運", "貨櫃", "運價", "資本支出", "基本面", "籌碼", "外資", "法人",
+    "股權", "部位", "擴產", "產能", "盤價", "權重", "集團", "企業", "公司",
+    "電腦", "塑膠", "投控", "資通",
+)
+
+
+def _starts_with_company_name_extension(
+    name: str, after: str, codes_by_name: Mapping[str, str]
+) -> tuple[bool, str]:
+    if not after:
+        return False, ""
+    blocked = _blocked_name_prefix_suffix(name, after)
+    if blocked:
+        return True, blocked
+    token_m = _NAME_EXTENSION_TOKEN_RE.match(after)
+    if not token_m:
+        return False, ""
+    if after[0] in _NON_COMPANY_SUFFIX_CHARS:
+        return False, ""
+    after_low = after.lower()
+    if any(after_low.startswith(w) for w in _PRECEDE_CODE_NON_EXTENSION_WORDS):
+        return False, ""
+    if any(after.startswith(other_name) for other_name in codes_by_name):
+        return False, ""
+    token = token_m.group(1)
+    if _is_company_name_suffix(token, codes_by_name):
+        return True, token
+    return True, ""
+
+
 def _explicit_different_code_after_name(
     orig_zh: str,
     name: str,
@@ -623,20 +692,23 @@ def _explicit_different_code_after_name(
     idx: int,
     codes_by_name: Mapping[str, str],
     explicit_codes: frozenset[str],
-) -> Optional[str]:
+) -> Optional[tuple[int, str, str]]:
     after_start = idx + len(name)
     after = orig_zh[after_start:]
     m = _NAME_FOLLOW_PAREN_CODE_RE.match(after)
     if m:
         tail = m.group("tail")
         other_code = m.group("code").upper()
+        c_start = after_start + m.start("code")
         has_exchange = bool(m.group("exch") or m.group("sfx"))
-        if (
-            other_code != code
-            and (not _is_probable_year(other_code) or has_exchange or other_code in explicit_codes)
-            and _is_company_name_suffix(tail, codes_by_name)
-        ):
-            return (name + tail) if tail else ""
+        year_ok = (
+            (not _is_probable_year(other_code))
+            or has_exchange
+            or (other_code in explicit_codes)
+            or (bool(tail) and len(code) >= 2 and other_code[:2] == code[:2])
+        )
+        if other_code != code and year_ok and _is_company_name_suffix(tail, codes_by_name):
+            return c_start, other_code, (name + tail) if tail else ""
     m = _NAME_FOLLOW_EXPLICIT_CODE_RE.match(after)
     if m:
         tail = m.group("tail")
@@ -645,14 +717,62 @@ def _explicit_different_code_after_name(
         has_exchange = bool(m.group("exch") or m.group("sfx"))
         c_start = after_start + m.start(code_group)
         c_end = after_start + m.end(code_group)
+        year_ok = (not _is_probable_year(other_code)) or has_exchange or (other_code in explicit_codes)
         if (
             other_code != code
             and not (code_group == "code3" and _has_monetary_or_quantity_unit(orig_zh, c_start, c_end))
-            and (not _is_probable_year(other_code) or has_exchange or other_code in explicit_codes)
+            and year_ok
             and _is_company_name_suffix(tail, codes_by_name)
         ):
-            return name + tail
+            return c_start, other_code, name + tail
     return None
+
+
+def _explicit_different_code_before_name(
+    orig_zh: str,
+    name: str,
+    code: str,
+    idx: int,
+    codes_by_name: Mapping[str, str],
+    known_codes: set[str],
+    explicit_codes: frozenset[str],
+) -> Optional[tuple[int, str, str]]:
+    before = orig_zh[:idx]
+    after = orig_zh[idx + len(name):]
+    m = _NAME_PRECEDE_CODE_RE.search(before)
+    if not m:
+        return None
+    if m.group("p_code"):
+        code_group = "p_code"
+    elif m.group("code1"):
+        code_group = "code1"
+    elif m.group("code2"):
+        code_group = "code2"
+    else:
+        code_group = "code3"
+    other_code = m.group(code_group).upper()
+    c_start = m.start(code_group)
+    is_paren = code_group == "p_code"
+    is_bare = code_group == "code3"
+    has_exchange = bool(m.group("p_exch") or m.group("p_sfx") or m.group("exch") or m.group("sfx"))
+    if other_code == code or other_code in known_codes:
+        return None
+    if is_bare and _PRECEDE_CURRENCY_RE.search(orig_zh[:c_start]):
+        return None
+    year_ok = (
+        (not _is_probable_year(other_code))
+        or has_exchange
+        or (other_code in explicit_codes)
+        or (is_paren and len(code) >= 2 and other_code[:2] == code[:2])
+    )
+    if not year_ok:
+        return None
+    is_ext, ext_suffix = _starts_with_company_name_extension(name, after, codes_by_name)
+    if not is_ext:
+        return None
+    if other_code.startswith("00") and not _blocked_name_prefix_suffix(name, after):
+        return None
+    return c_start, other_code, (name + ext_suffix) if ext_suffix else ""
 
 
 def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] = ()) -> list[str]:
@@ -692,10 +812,14 @@ def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] =
             idx = masked_zh.find(name, start)
             if idx < 0:
                 break
-            suppressed_full = _explicit_different_code_after_name(
+            bound = _explicit_different_code_after_name(
                 orig_zh, name, code, idx, codes_by_name, explicit_code_set
+            ) or _explicit_different_code_before_name(
+                orig_zh, name, code, idx, codes_by_name, known_codes, explicit_code_set
             )
-            if suppressed_full is not None:
+            if bound is not None:
+                c_start, other_code, suppressed_full = bound
+                hits.append((c_start, other_code))
                 if suppressed_full:
                     masked_zh = re.sub(
                         re.escape(suppressed_full),
@@ -705,6 +829,11 @@ def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] =
                 else:
                     masked_zh = _mask_span(masked_zh, idx, idx + len(name))
                 start = idx + len(name)
+                continue
+            blocked_suffix = _blocked_name_prefix_suffix(name, orig_zh[idx + len(name):])
+            if blocked_suffix:
+                masked_zh = _mask_span(masked_zh, idx, idx + len(name) + len(blocked_suffix))
+                start = idx + len(name) + len(blocked_suffix)
                 continue
             if _is_valid_security_name_mention(masked_zh, name, idx, hits):
                 hits.append((idx, code))

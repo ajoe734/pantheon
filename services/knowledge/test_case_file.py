@@ -1508,7 +1508,9 @@ def _load_case_file_relevance_probe():
 class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
     """FIX-CASE-RELEVANCE-20261220: offline composer dedupe, ranking, excerpt windowing, and negative guards."""
 
-    def _compose_with_search(self, sub, search_payload, *, budgets=cf.Budgets(), search_error=None):
+    def _compose_with_search(
+        self, sub, search_payload, *, budgets=cf.Budgets(), search_error=None, instruments=None
+    ):
         sent = []
         base = fake()
 
@@ -1518,12 +1520,33 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
                 if search_error is not None:
                     raise search_error
                 return search_payload
+            if instruments is not None and path.endswith("/instruments"):
+                return {"persona_id": sub.persona_id, "instruments": list(instruments)}
             return base(endpoint, path, **kw)
 
         with mock.patch.object(cf, "http_json", call):
             out = cf.compose_case_file(sub, OP, OWNERS, budgets=budgets)
         jsonschema.validate(out, SCHEMA)
         return out, sent
+
+    @staticmethod
+    def _three_page_topic_results(topic: str, prefix: str = "topic") -> list[dict]:
+        return [
+            {
+                "result_id": f"{prefix}-{i}",
+                "relevance_score": 0.9 - i * 0.1,
+                "citations": [f"doc:{prefix}-{i}"],
+                "answer_context": ctx,
+                "matched_items": [
+                    {
+                        "knowledge_object_id": f"{prefix}-{i}",
+                        "content_ref": f"https://news.example/{prefix}-{i}",
+                        "citation_label": f"doc:{prefix}-{i}",
+                    }
+                ],
+            }
+            for i, ctx in enumerate((f"{topic} 財報摘要", f"{topic} 法說會", "市場動態"), start=1)
+        ]
 
     def test_duplicates_ranked_ahead_of_distinct_relevant_pages_keep_probe_relevant(self):
         probe = _load_case_file_relevance_probe()
@@ -2579,6 +2602,30 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
         self.assertEqual(v_amt["distinct_pages"], 3)
         self.assertEqual(v_amt["term_matches"], 0)
 
+        mtk_topic_results = self._three_page_topic_results("聯發科", prefix="mtk-barrier")
+        out_barrier, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=("2330",), question="台積電挑戰 2454 元大關"),
+            {"retrieval_mode": "hybrid", "results": mtk_topic_results},
+        )
+        self.assertEqual(out_barrier["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+        self.assertEqual(out_barrier["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330"])
+        v_barrier = probe._judge(out_barrier)
+        self.assertEqual(v_barrier["verdict"], "not_relevant")
+        self.assertEqual(v_barrier["distinct_pages"], 3)
+        self.assertEqual(v_barrier["term_matches"], 0)
+
+        out_yuanta, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="2454 元大研究報告"),
+            {"retrieval_mode": "hybrid", "results": mtk_topic_results},
+            instruments=(),
+        )
+        self.assertEqual(out_yuanta["groups"]["evidence"]["question"]["underlyings"], ["2454"])
+        self.assertEqual(out_yuanta["groups"]["evidence"]["question"]["keyword_terms"], ["聯發科", "2454"])
+        v_yuanta = probe._judge(out_yuanta)
+        self.assertEqual(v_yuanta["verdict"], "relevant")
+        self.assertEqual(v_yuanta["distinct_pages"], 3)
+        self.assertEqual(v_yuanta["term_matches"], 2)
+
         out_qty, _ = self._compose_with_search(
             subject(decision_type="consult", underlyings=("2330",), question="台積電外資買超 2454 張，後續怎麼看？"),
             {"retrieval_mode": "hybrid", "results": results},
@@ -2664,3 +2711,55 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
         self.assertEqual(v_pos["verdict"], "relevant")
         self.assertEqual(v_pos["distinct_pages"], 3)
         self.assertEqual(v_pos["term_matches"], 2)
+
+        ship_topic_results = self._three_page_topic_results("2603", prefix="ship-topic")
+        for q_text in ("2618.TW 長榮航客運量與票價展望", "長榮航客運量與票價展望"):
+            with self.subTest(question=q_text):
+                out_eva, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=("2618",), question=q_text),
+                    {"retrieval_mode": "hybrid", "results": ship_topic_results},
+                )
+                self.assertEqual(out_eva["groups"]["evidence"]["question"]["underlyings"], ["2618"])
+                self.assertEqual(out_eva["groups"]["evidence"]["question"]["keyword_terms"], ["2618"])
+                v_eva = probe._judge(out_eva)
+                self.assertEqual(v_eva["verdict"], "not_relevant")
+                self.assertEqual(v_eva["distinct_pages"], 3)
+                self.assertEqual(v_eva["term_matches"], 0)
+
+        out_csc, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="中鋼構（2013）鋼構接單"),
+            {"retrieval_mode": "hybrid", "results": self._three_page_topic_results("2002", prefix="csc-topic")},
+            instruments=(),
+        )
+        self.assertEqual(out_csc["groups"]["evidence"]["question"]["underlyings"], ["2013"])
+        self.assertEqual(out_csc["groups"]["evidence"]["question"]["keyword_terms"], ["2013"])
+        v_csc = probe._judge(out_csc)
+        self.assertEqual(v_csc["verdict"], "not_relevant")
+        self.assertEqual(v_csc["distinct_pages"], 3)
+        self.assertEqual(v_csc["term_matches"], 0)
+
+        out_eva_pos, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="長榮航 2618 客運量與票價展望"),
+            {"retrieval_mode": "hybrid", "results": self._three_page_topic_results("2618", prefix="eva-pos")},
+            instruments=(),
+        )
+        self.assertNotEqual(out_eva_pos["groups"]["evidence"].get("reason"), "no_question")
+        self.assertEqual(out_eva_pos["groups"]["evidence"]["question"]["underlyings"], ["2618"])
+        self.assertEqual(out_eva_pos["groups"]["evidence"]["question"]["keyword_terms"], ["2618"])
+        v_eva_pos = probe._judge(out_eva_pos)
+        self.assertEqual(v_eva_pos["verdict"], "relevant")
+        self.assertEqual(v_eva_pos["distinct_pages"], 3)
+        self.assertEqual(v_eva_pos["term_matches"], 2)
+
+        out_eva_neg, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="長榮航 2618 客運量與票價展望"),
+            {"retrieval_mode": "hybrid", "results": ship_topic_results},
+            instruments=(),
+        )
+        self.assertNotEqual(out_eva_neg["groups"]["evidence"].get("reason"), "no_question")
+        self.assertEqual(out_eva_neg["groups"]["evidence"]["question"]["underlyings"], ["2618"])
+        self.assertEqual(out_eva_neg["groups"]["evidence"]["question"]["keyword_terms"], ["2618"])
+        v_eva_neg = probe._judge(out_eva_neg)
+        self.assertEqual(v_eva_neg["verdict"], "not_relevant")
+        self.assertEqual(v_eva_neg["distinct_pages"], 3)
+        self.assertEqual(v_eva_neg["term_matches"], 0)
