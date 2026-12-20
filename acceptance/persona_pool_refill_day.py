@@ -8,7 +8,7 @@ Read-only, through the BFF with the viewer credential the acceptance stage alrea
 
 * ``GET /bff/ooda/packets?page_size=20`` up to ten times within one request budget:
   the first 200 packets in BFF order, including the personas' daily pool-cycle packets
-  (``pool_autonomy``: orient short measures, open demands, candidate_count; decide; act discovery
+  (``pool_autonomy``: orient short measures, open demands, candidate_count and scoped registration receipts; decide; act discovery
   and publication);
 * ``GET /bff/personas/{id}/strategy-pool/publish-history`` per short persona;
 * ``GET /api/v1/runtime-bindings`` once;
@@ -23,8 +23,7 @@ stage, in chain order: demand_open, search_attempted, registered, candidate_visi
 admitted, published, running. A stage is ``passed``, ``pending`` (moving inside its budget, or not
 reached because an earlier stage has not passed), or ``failed`` (stalled past its budget, a dead-lettered
 or operator state without a queued decision, or unreadable). An unreadable stage that is reached is
-failed and never skipped. A stage with no BFF read today is unreadable; evidence.json records
-it as a residual finding with its owner service.
+failed and never skipped. Discovery ticket actions alone cannot prove template registration or visibility.
 
 Exit 0: no short persona failed. 1: at least one failed (or login failed). 77: variable missing.
 """
@@ -77,11 +76,7 @@ RUNNING_STATUS = "active"
 OPERATOR_OPEN = ("queued", "pending", "awaiting_operator", "open", "proposed", "awaiting_decision")
 OPERATOR_APPROVED = ("approved", "executed")
 
-# Stages with no BFF read today (residual findings; evidence.json carries the owner service).
-NO_BFF_READ = {
-    "registered": ("registry entry, approval and baseline of the passed attempt", "research"),
-    "registration_failure_reason": ("typed reason of a failed registration action (act.discovery[].actions carries only action/match_id/status)", "persona"),
-}
+TICKET_ACTIONS = ("create_research_ticket", "promote_seed_candidate", "run_rapid_eval", "request_data_backfill")
 
 
 def _stage(name: str, status: str, reason: str, ref: str = "", **values: Any) -> Dict[str, Any]:
@@ -127,7 +122,8 @@ def persona_cycles(packets: List[Any], persona_id: str) -> List[Dict[str, Any]]:
             continue
         day = moment.date()
         if day not in by_day or moment > by_day[day]["at"]:
-            by_day[day] = {"day": day, "at": moment, "pool": pool, "ref": f"packet:{packet.get('packet_id')}"}
+            by_day[day] = {"day": day, "at": moment, "pool": pool, "tenant_id": packet.get("tenant_id"),
+                           "persona_id": persona_id, "ref": f"packet:{packet.get('packet_id')}"}
     return [by_day[d] for d in sorted(by_day)]
 
 
@@ -251,26 +247,28 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                                             attempts=len(searches))
 
     count = _orient(latest).get("candidate_count")
-    stages["registered"] = _registered(run, demand, stages["search_attempted"], ref, age, count)
-
-    # candidate_visible
-    if not isinstance(count, int) or isinstance(count, bool):
+    registration = _registered(run, demand, searches, age)
+    stages["registered"] = registration
+    visible = registration["values"].get("visible_refs", [])
+    if type(count) is not int or count < len(visible):
         stages["candidate_visible"] = _stage("candidate_visible", "failed", "unreadable:candidate_count", ref)
-    elif count > 0:
-        stages["candidate_visible"] = _stage("candidate_visible", "passed", "candidate_visible", ref, candidate_count=count)
-    elif searches:
+    elif visible:
+        stages["candidate_visible"] = _stage("candidate_visible", "passed", "candidate_visible", ref,
+                                             candidate_count=count, visible_refs=visible)
+    else:
         keys = [_head(e.get("reason")) for e in searches]
         span = _span([e["_cycle"] for e in searches], keys)
-        if _stalled(span, SAME_OUTCOME_BUDGET_CYCLES):
-            stages["candidate_visible"] = _stage("candidate_visible", "failed",
-                                                 f"stalled:no_candidate_for_{span}_weekday_cycles_of_search_outcome:{keys[-1]}",
-                                                 searches[-1]["_cycle"]["ref"], candidate_count=0,
-                                                 outcome=str(searches[-1].get("reason")), budget=SAME_OUTCOME_BUDGET_CYCLES)
+        over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
+        if registration["status"] == "passed":
+            reason = "registered_not_visible"
+        elif count:
+            reason = "candidate_not_linked"
         else:
-            stages["candidate_visible"] = _stage("candidate_visible", "pending", "candidate_count_0", ref,
-                                                 candidate_count=0, outcome=str(searches[-1].get("reason")))
-    else:
-        stages["candidate_visible"] = _stage("candidate_visible", "pending", "candidate_count_0", ref, candidate_count=0)
+            reason = "no_candidate" if over else "candidate_count_0"
+        stages["candidate_visible"] = _stage(
+            "candidate_visible", "failed" if over else "pending", "stalled:" + reason if over else reason, ref,
+            candidate_count=count, outcome=keys[-1] if keys else None, weekday_cycles=span,
+            budget=SAME_OUTCOME_BUDGET_CYCLES)
 
     stages["consultation"] = _consultation(episode, latest, stages["candidate_visible"])
     stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
@@ -285,37 +283,85 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     return result
 
 
-def _registered(run, demand, search_stage, ref, age, count) -> Dict[str, Any]:
-    if search_stage["status"] != "passed":
+def _registration_result(cycle, demand):
+    """Validate the scoped Research projection before using any IDs in the report."""
+    trace = _orient(cycle).get("registration_trace")
+    if trace is None:
+        return "legacy", []
+    invalid = ("unreadable:registration_identity_mismatch", [])
+    if not isinstance(trace, dict) or trace.get("error"):
+        if _dict(trace).get("error") == "registration_trace_limit":
+            return "unreadable:registration_trace_limit", []
+        return invalid
+    rows = _dict(trace.get("demands")).get(demand)
+    if (not cycle.get("tenant_id") or cycle["tenant_id"] != trace.get("tenant_id")
+            or cycle["pool"].get("persona_id") != cycle["persona_id"] or not isinstance(rows, list)):
+        return invalid
+    seen = set()
+    for row in rows:
+        aid = _dict(row).get("attempt_id")
+        if not isinstance(aid, str) or not re.fullmatch(r"[\w.-]{1,128}", aid) or aid in seen:
+            return invalid
+        seen.add(aid)
+        if row.get("status") == "approved":
+            approval = row.get("approval_decision_id")
+            if (set(row) != {"attempt_id", "status", "approval_decision_id", "registry_id",
+                             "baseline_ref", "candidate_ref"}
+                    or not isinstance(approval, str) or not re.fullmatch(r"[\w.-]{1,128}", approval)
+                    or row.get("registry_id") != aid or row.get("baseline_ref") != approval
+                    or row["candidate_ref"] not in (None, aid)):
+                return invalid
+        elif (set(row) != {"attempt_id", "status"}
+              or row.get("status") not in ("registration_refused", "registration_failed", "missing_readback")):
+            return invalid
+    # All attempts remain diagnosable even when a sibling supplied a valid candidate.
+    for status in ("approved", "missing_readback", "registration_refused", "registration_failed"):
+        if any(row["status"] == status for row in rows):
+            return status, rows
+    return "search_only", []
+
+
+def _registered(run, demand, searches, age) -> Dict[str, Any]:
+    ref = run[-1]["ref"]
+    if not searches:
         return _stage("registered", "pending", "not_reached", ref)
-    searches = _discoveries(run, demand)
-    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-        return _stage("registered", "passed", "candidate_visible_implies_registered", ref, basis="inferred_not_read")
-    # Only action/match_id/status survive on act.discovery[].actions; the failure's reason is not readable.
-    typed = [("registration_failed:" + ",".join(sorted({str(a.get("action")) for a in _list(e.get("actions"))
-                                                       if isinstance(a, dict) and a.get("status") == "failed"})))
-             if any(isinstance(a, dict) and a.get("status") == "failed" for a in _list(e.get("actions"))) else "ok"
-             for e in searches]
-    actions = [a for e in searches for a in _list(e.get("actions")) if isinstance(a, dict)]
-    if typed[-1] != "ok":
-        span = _span([e["_cycle"] for e in searches], typed)
-        over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
-        reason_owner = NO_BFF_READ["registration_failure_reason"][1]
-        return _stage("registered", "failed" if over else "pending",
-                      f"stalled:{typed[-1]}_for_{span}_weekday_cycles" if over else f"{typed[-1]}_for_{span}_weekday_cycles",
-                      searches[-1]["_cycle"]["ref"], failure=typed[-1], reason_readable=False,
-                      reason_owner_service=reason_owner, budget=SAME_OUTCOME_BUDGET_CYCLES)
-    if not actions:
-        return _stage("registered", "pending", "nothing_to_register:search_found_no_match", ref)
-    # an attempt was handed to the registration owner; no BFF read shows the registry entry
-    if _stalled(age, SAME_OUTCOME_BUDGET_CYCLES):
-        what, owner = NO_BFF_READ["registered"]
-        return _failed_unreadable("registered", what, owner, ref)
-    return _stage("registered", "pending", "registration_requested_inside_budget", ref, budget=SAME_OUTCOME_BUDGET_CYCLES)
+    results = [_registration_result(c, demand) for c in run]
+    code, attempts = results[-1]
+    evidence = {"demand_id": demand, "attempts": attempts}
+    if code.startswith("unreadable:"):
+        return _stage("registered", "failed", code, ref, **evidence)
+    if code == "approved":
+        visible = [r["candidate_ref"] for r in attempts if r["status"] == "approved" and r["candidate_ref"]]
+        return _stage("registered", "passed", "registration_approved", ref, visible_refs=visible, **evidence)
 
-
-def _failed_unreadable(name: str, what: str, owner: str, ref: str) -> Dict[str, Any]:
-    return _stage(name, "failed", f"unreadable:no_bff_read:{what}", ref, owner_service=owner)
+    span = _span(run, [result[0] for result in results])
+    if code in ("search_only", "legacy"):
+        # A review/evaluation/backfill ticket is never a registrar receipt.
+        # Keep typed failed requests on their original retry budget.
+        groups = [[a for a in _list(e.get("actions")) if isinstance(a, dict)] for e in searches]
+        last = next((group for group in reversed(groups) if group), [])
+        if last:
+            evidence["action"] = {k: last[0].get(k) for k in ("action", "match_id", "status")}
+        failed = [sorted({a["action"] for a in group if a.get("status") in ("failed", "refused")
+                          and a.get("action") in (*TICKET_ACTIONS, "register_candidate")}) for group in groups]
+        if failed[-1]:
+            span = _span([e["_cycle"] for e in searches], failed)
+            code = ("registration_failed:register_candidate" if "register_candidate" in failed[-1]
+                    else "ticket_request_failed")
+            evidence["reason_readable"] = False
+        elif (any(a.get("action") not in TICKET_ACTIONS for group in groups for a in group)
+              or (code == "legacy" and not last and _orient(run[-1]).get("candidate_count"))):
+            code = "missing_readback"
+        else:
+            code = "search_only"
+            span = _span([e["_cycle"] for e in searches], [_head(e.get("reason")) for e in searches])
+    if code == "missing_readback":
+        span = age
+        code = "unreadable:registration_readback"
+    over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
+    return _stage("registered", "failed" if over else "pending",
+                  "stalled:" + code if over and not code.startswith("unreadable:") else code, ref,
+                  weekday_cycles=span, budget=SAME_OUTCOME_BUDGET_CYCLES, **evidence)
 
 
 def _consultation(episode, latest, candidate_stage) -> Dict[str, Any]:
@@ -444,6 +490,8 @@ def _admitted(episode, candidate_stage, operator_stage, ref) -> Dict[str, Any]:
         cycle, receipt = applied
         cand = _dict(_dict(cycle["pool"].get("decide")).get("candidate"))
         member = cand.get("artifact_ref") or _dict(cycle["pool"].get("decide")).get("candidate_ref")
+        if candidate_stage["status"] == "passed" and member not in candidate_stage["values"]["visible_refs"]:
+            return _stage("admitted", "failed", "admission_candidate_mismatch", cycle["ref"])
         return _stage("admitted", "passed", "admission_applied", cycle["ref"], candidate_ref=member,
                       pool_version=receipt.get("pool_version"), consultation_memo_id=receipt.get("consultation_memo_id"))
     latest = episode[-1]
@@ -636,7 +684,7 @@ def _read_packets(fetch_page: Callable[[str, float], Any]) -> Dict[str, Any]:
             # Do not accumulate case files or the duplicate data array across pages.
             if isinstance(row.get("pool_autonomy"), dict):
                 packets.append({
-                    "packet_id": packet_id, "persona_ids": row.get("persona_ids"),
+                    "packet_id": packet_id, "persona_ids": row.get("persona_ids"), "tenant_id": row.get("tenant_id"),
                     "producer": row.get("producer"), "pool_autonomy": row["pool_autonomy"],
                     "updated_at": row.get("updated_at"), "created_at": row.get("created_at"),
                 })
@@ -678,9 +726,21 @@ def render(report: Dict[str, Any]) -> str:
         pub = persona.get("publication") or {}
         if pub.get("status") not in (None, "", "unchanged"):
             lines.append(f"INFO {persona['persona_id']} publication={pub.get('status')} reason={pub.get('reason')}")
+    # State Probes stores only the final 2000 characters. Group all failures
+    # after the verbose stages so one persona cannot displace the others.
+    for persona in report.get("personas", []):
         if persona["verdict"] == "failed":
+            reg = next(s["values"] for s in persona["stages"] if s["stage"] == "registered")
+            attempts = reg.get("attempts", [])
+            detail = ""
+            if reg.get("demand_id"):
+                detail = f" demand={reg['demand_id']}"
+                if attempts:
+                    detail += f" attempts={len(attempts)}"
+                elif reg.get("action"):
+                    detail += f" action={reg['action']['action']} match={reg['action']['match_id']}"
             lines.append(f"STALLED {persona['persona_id']} at {persona['first_stalled_stage']} "
-                         f"reason={persona['first_stalled_reason']} ref={persona['evidence_ref']}")
+                         f"reason={persona['first_stalled_reason'][:120]} ref={persona['evidence_ref']}{detail}")
     if report.get("reason"):
         lines.append(f"FAILED {report['reason']}")
     lines.append(f"VERDICT {report['verdict']} failed={','.join(report['failed_personas']) or '-'}")

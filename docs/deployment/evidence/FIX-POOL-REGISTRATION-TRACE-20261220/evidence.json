@@ -1,0 +1,79 @@
+{
+  "task": "FIX-POOL-REGISTRATION-TRACE-20261220",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC2 persona-loop. Offline verification for source review only. No hosted writes, deployment, approval or acceptance by this worker.",
+  "probe": "acceptance/probes/persona-pool-refill",
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50618630794/attempts/1",
+    "artifact": "acceptance-state-verdict-50618630794-1/acceptance-state-verdict.json",
+    "artifact_file_sha256": "2be67d456a9faa27b1a3e10f9c1d0bfa2679eabfe1c8b6f6271130c90c2da518",
+    "backend_and_probe_revision": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+    "frontend_revision": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "workflow_revision": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
+    "comparison": "Latest Dev State Probes at investigation. No diff from served revision to dev 6cc999ade7 in the four scoped implementation files. #9071 already paged OODA. The probe exited 1 in 14.7 s.",
+    "observations": {
+      "persona-2448c7053e33ea48da47": "failed, reason clipped from the 2000-character detail. Workflow log reports aggregate failure only.",
+      "persona-6507750312870d03a241": "failed at registered with unreadable:no_bff_read on packet ooda-persona-e46310580023dad19c4343b64db4a2b3c3f369bee5e8175aaae62334b94a4be7. This does not establish a registration request.",
+      "persona-ee7112a829d38b9135ac": "pending registration_requested_inside_budget and candidate_count_0."
+    },
+    "member_book": {
+      "status": "skipped",
+      "exit": 77,
+      "books_checked": 0,
+      "books_expected": 0,
+      "reason": "no_member_books_to_check",
+      "verified": false,
+      "active_members": 0
+    }
+  },
+  "reproduction": "Before editing, two offline packets dated Dec 2 and Dec 8 with one promote_seed_candidate review_requested action, demand rd-1 and match m1 reproduced unreadable:no_bff_read at count 0. Count 1 with no receipt returned candidate_visible_implies_registered. Explicit register_candidate requested with no readback also reproduced both. The fixtures establish code behavior only.",
+  "contract": [
+    "HttpPoolCyclePorts.ACTION_REQUEST sends research tickets. Their action, match_id and status remain on act.discovery. Ticket IDs and template attempt IDs have no join. A persisted ticket can be absent from the next cycle's actions.",
+    "ResearchDemandStore merges discovery.template_search.attempts independently. Orient projects only admitted attempts from the existing reconcile snapshot. The template artifact ID keys each attempt. Check tenant, persona, paper scope, demand, registry and source spec IDs, checksum of the embedded artifact, approval decision and baseline ref/key. TemplateCandidateRegistrar records approval only after resolving the approved baseline and recording replication.",
+    "Compare with candidates from the same Orient using the completed alpha-replication row and approved Registry bundle. The registration and candidate must agree on the same artifact, checksum, demand and approval. A positive global count does not identify a candidate. Absence from this filtered snapshot does not diagnose why the entry was filtered. Admission must name a visible candidate for a full pass.",
+    "No new BFF or Research routes, owner calls, credentials or permissions. Existing paper OODA tenant filtering applies. The probe checks trace tenant and persona against the packet. The trace excludes gate bodies, dataset contents, artifact bodies and exception messages.",
+    "An open demand without an admitted attempt is search_only. Refused registration is registration_refused, a registry request error is registration_failed, missing or indeterminate owner evidence is unreadable:registration_readback. A confirmed receipt without its candidate is registered_not_visible. Identity conflicts and trace overflow fail closed. Ticket request failures keep a separate ticket_request_failed code. The last lines group failures with their packet references for the three hosted personas.",
+    "The first open demand and unbroken weekday run are unchanged. Search and consultation budgets remain 2, repeated outcomes 3, stalled only above budget. The 200-row window, 20 rows per page, 30 s shared deadline and 8 MiB per response remain unchanged."
+  ],
+  "validation": [
+    {
+      "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider -q --disable-warnings --tb=short services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py services/control-plane/bff/tests/test_persona_pool_views.py services/research/tests/test_candidate_registration.py services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_research_demand.py",
+      "exit": 0,
+      "passed": 185,
+      "warnings": 275
+    },
+    {
+      "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider -q --disable-warnings --tb=short acceptance/test_persona_pool_refill_day.py acceptance/test_discovery_pipeline_day.py scripts/test_dev_acceptance_served_imports.py",
+      "exit": 0,
+      "passed": 184,
+      "warnings": 2
+    },
+    {
+      "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider -q --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py -k 'detail_is_truncated or replay_root_44247825979 or probe_output_is_redacted or state_reasons_survive_real_subprocess_clipping or state_probe_ids_match_probe_files'",
+      "exit": 0,
+      "passed": 8,
+      "warnings": 0
+    },
+    {
+      "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider -q --disable-warnings --tb=short acceptance/test_persona_pool_refill_day.py acceptance/test_discovery_pipeline_day.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_acceptance_stage.py",
+      "exit": 124,
+      "counted": false,
+      "note": "Earlier combined run timed out. The split runs above cover the probe suites and relevant stage tests. The entire deployment stage suite is unverified."
+    }
+  ],
+  "environment": "Checkout Python provisioned via scripts/dev/provision_python_distribution.py --venv-dir in a mktemp directory under worker TMPDIR. Tests use offline fixtures.",
+  "runtime_budget": {
+    "cadence": "Existing daily trading cycle, three hosted personas, at most one trace per completed packet with open demands. No new job or writer.",
+    "size": "One empty demand fixture adds 95 bytes including the field name. Hard limit 8192 bytes of ASCII JSON per trace and 64 admitted attempts per demand. Overflow replaces the entire trace with an error.",
+    "growth": "Three packets per trading day add at most 24672 bytes including 32 bytes per field for framing, before retries. At 30 days at most 740160 bytes for this cadence. At the 1000-record cap at most 8224000 added bytes.",
+    "cleanup": "Existing docs/operations/storage-manifest.json entry /data/bff/ooda_packets.json. append_ooda_packet and startup compaction deduplicate packet IDs and prune at the 30-day or 1000-record defaults. No separate retention."
+  },
+  "hosted_recheck": [
+    "On an independently deployed release verify exact hosted backend, frontend and probe revisions plus steady-service health. Use the existing read-only Dev State Probes viewer path. No deployment or dispatch is part of this task.",
+    "Read probe:persona-pool-refill detail and all trailing STALLED lines. For each referenced scoped paper packet compare orient.open_demands and registration_trace.demands[demand_id] with act.discovery action/match_id/status. Check attempt, registry, approval, baseline and candidate refs against the same demand. Never equate an unrelated candidate count with registration.",
+    "For historical packets lacking a trace, only an authorized same-tenant snapshot of the corresponding demand attempt, registration receipt and matching filtered candidate identifiers could establish the missing result. The clipped artifact cannot supply them. Do not rewrite historical data. Future natural observations are non-blocking.",
+    "Check persona-member-book-official-open separately. No active members and exit 77 remain skipped. No member book was verified in run 50618630794."
+  ],
+  "residual_findings": []
+}
