@@ -4,17 +4,19 @@
   "common_issue": "intraday-snapshot-symbol-identity",
   "status": "ready_for_independent_review",
   "hosted_evidence": false,
-  "base_commit": "99a0c513ce81f4f8ced6bca9b2ace355fd3259ee",
-  "previous_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "base_commit": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
+  "previous_base": "99a0c513ce81f4f8ced6bca9b2ace355fd3259ee",
   "dev5_merge_commit": "2c2073d3df925804d8220c5101937a3c7f093dc1",
   "dev6_merge_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
-  "preserved_anchor_commit": "4c7c3f1ffc6897362b002673f564ad2d91a09180",
+  "dev9_merge_commit": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
+  "preserved_anchor_commit": "bae467d6588c08fef8987e85ca2fd178c437dbae",
   "preserved_anchor_commits": [
     "803a0751c17cb9348c800e668f9421490b1d043f",
     "b255d0c51f3a19d13d51b427bf396dc5e824434d",
-    "4c7c3f1ffc6897362b002673f564ad2d91a09180"
+    "4c7c3f1ffc6897362b002673f564ad2d91a09180",
+    "bae467d6588c08fef8987e85ca2fd178c437dbae"
   ],
-  "merge_commit": "167c0f7a8cfee0c246a18a8b8ea03a187b90c64f",
+  "merge_commit": "69be01eb68f1fb4864260466b08ce77b562a38a1",
   "reproduction": {
     "before": {
       "method": "Offline probe on synced origin/dev (bd86f296eb): 271 bars of 2330 (test_intraday_reconcile._bars) + official run_files row 2330.TWSE through reconcile_day(..., snapshot_store=...) and GET /api/source-ingest/snapshots/latest?frequency=1m.",
@@ -89,10 +91,10 @@
     "services/source_ingestion/routers/ingest_operations.py": "Moved snapshot.to_public_dict(requested_symbol=symbol) inside the existing try/except (MarketSnapshotStateError, RequirementStateError) block so any mismatched snapshot fails cleanly with 503 instead of 500. Route isolation for 1d, 1m, derived (5m/15m/30m/60m -> 404 not_stored_derive_on_read), and unsupported (2m -> 422) is unchanged.",
     "services/source_ingestion/tests/test_intraday_snapshot_projection.py": "Updated local fixture helper to _official_twse (OfficialRow with explicit .TWSE and market='TWSE') and added bare/valid alias equivalence and wrong-market 404 assertions.",
     "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "Added focused end-to-end tests covering TWSE/TPEx across run_files and daily_bars readers and journal/sqlite/dual modes, unknown/coarse/conflicting withholding, direct store write rejections, quarantine withdrawal and readmit_after_refetch recovery, withdraw_sessions/withdraw_symbols/delete_symbols and ambiguous dual-venue fail-closed reads, legacy bare-key reload without guessing, to_public_dict checks, daily/other-frequency invariance, and market_snapshot_writer_samples().",
-    "services/source_ingestion/tests/test_intraday_reconcile.py": "Fixture-only update: changed shared _official() default symbol from '2330' to '2330.TWSE' and derived market from explicit .TWSE/.TPEX/.TWO suffix when market is None (preserving bare-symbol _official('2330', DAY) as market=None and explicit .TPEX as TPEX). Added explicit symbol_canonical/market='TWSE' to positive official rows in the 3 scheduled intraday tests while preserving mismatch/extra-minute quarantine assertions.",
+    "services/source_ingestion/tests/test_intraday_reconcile.py": "Adopted origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) cleanly with zero diff vs origin/dev: preserves the shared _official() default and keeps DEV-9's explicit venue='TWSE' fixtures on positive official rows while leaving failed/quarantined rows' null markets intact.",
     "services/source_ingestion/tests/test_intraday_backfill.py": "Fixture-only update: added explicit symbol_canonical/market='TWSE' to positive official rows in test_post_close_session_runs_single_session_only_and_normalizes_symbols and test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal.",
     "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py": "Fixture-only update: updated tw_price_1m SourceRecord metadata in test_compaction_keeps_tombstones_in_force to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions('2330', ...), get('2330', ...), compaction line-count, and reload assertions intact.",
-    "services/execution/lean_runtime/test_intraday_paper_grading.py": "Aligned test_real_reconciled_projection_with_closing_auction_bar_is_admitted line 505 to call snap.get('2330', 'tw_price_1m').to_public_dict(requested_symbol='2330'), matching the real HTTP read path (services/source_ingestion/routers/ingest_operations.py:272), while keeping binding['symbol'] = '2330' at line 509 unchanged."
+    "services/execution/lean_runtime/test_intraday_paper_grading.py": "Adopted origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) cleanly with zero diff vs origin/dev: uses replace(_official(), market='TWSE'), asserts results[0].official_market == 'TWSE', passes requested_symbol='2330' to to_public_dict() (matching routers/ingest_operations.py:272), and asserts public['symbol'] == '2330'."
   },
   "caller_audit": {
     "searched": "services/, scripts/, acceptance/",
@@ -131,14 +133,15 @@
   "verification": {
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
     "batch_1_intraday_and_grading": {
+      "verified_at_merge_commit": "69be01eb68f1fb4864260466b08ce77b562a38a1",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
       "passed": 259,
       "failed": 0,
       "skipped": 0,
       "warnings": 1,
-      "duration_seconds": 87.82,
+      "duration_seconds": 85.66,
       "exit_code": 0,
-      "note": "All 259 intraday, snapshot projection/identity, reconcile, backfill, store, bounded journal, and execution paper grading tests pass, including test_real_reconciled_projection_with_closing_auction_bar_is_admitted after aligning line 505 to pass requested_symbol='2330'."
+      "note": "All 259 intraday, snapshot projection/identity, reconcile, backfill, store, bounded journal, and execution paper grading tests pass on merged tree 69be01eb68 (origin/dev 498a4b5e14 / DEV-9 #9078 adopted with zero diff on test_intraday_reconcile.py and test_intraday_paper_grading.py)."
     },
     "batch_2_callers_and_acceptance": {
       "verified_at_anchor_commit": "4c7c3f1ffc6897362b002673f564ad2d91a09180",
@@ -204,8 +207,9 @@
       "exit_code": 0
     },
     "batch_4_repo_guards": {
-      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && git diff origin/dev...HEAD --check && git diff --check",
-      "duration_seconds": 32,
+      "verified_at_merge_commit": "69be01eb68f1fb4864260466b08ce77b562a38a1",
+      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && git diff origin/dev...HEAD --check",
+      "duration_seconds": 30,
       "exit_code": 0
     },
     "protocol_witness_probe": {
@@ -219,43 +223,44 @@
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival",
-      "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official rows; passed in Batch 1."
+      "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_retry",
-      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows while preserving mismatch and extra-minute quarantine assertions; passed in Batch 1."
+      "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE' while preserving mismatch and quarantine assertions; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors",
-      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows; passed in Batch 1."
+      "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_backfill.py",
       "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_runs_single_session_only_and_normalizes_symbols",
-      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows; passed in Batch 1."
+      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows in this PR; passed in Batch 1 on 69be01eb68."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_backfill.py",
       "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal",
-      "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official row; passed in Batch 1."
+      "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official row in this PR; passed in Batch 1 on 69be01eb68."
     },
     {
       "file": "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py",
       "node_id": "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py::test_compaction_keeps_tombstones_in_force",
-      "resolution": "Updated tw_price_1m SourceRecord metadata to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions/get/compaction/reload assertions intact; passed in Batch 1."
+      "resolution": "Updated tw_price_1m SourceRecord metadata to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' in this PR while keeping bare withdraw_sessions/get/compaction/reload assertions intact; passed in Batch 1 on 69be01eb68."
     },
     {
       "file": "services/execution/lean_runtime/test_intraday_paper_grading.py",
       "node_id": "services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted",
-      "resolution": "Added pantheon:services/execution/lean_runtime/test_intraday_paper_grading.py to artifact contract (Human/Ops 2026-12-20). Updated line 505 to call snap.get('2330', 'tw_price_1m').to_public_dict(requested_symbol='2330') matching services/source_ingestion/routers/ingest_operations.py:272 while keeping binding['symbol'] = '2330' at line 509; passed in Batch 1 (259 passed, 0 failed)."
+      "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14): replace(_official(), market='TWSE'), assert results[0].official_market == 'TWSE', to_public_dict(requested_symbol='2330'), assert public['symbol'] == '2330'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
     }
   ],
   "out_of_scope_legacy_test_fixtures": [],
   "requested_artifact_contract_additions": [],
   "residual_findings": [
-    "No product code changes outside declared task artifacts are required. All declared task regressions (Batch 1: 259 passed/0 failed; prior unchanged anchor 4c7c3f1ffc batches: Batch 2 619 passed, official identity 22 passed, Batch 3a 146 passed/1 skipped, current record store 39 passed, lock-free 9 passed, writer budget & protocol witnesses ok) and repo guards pass offline.",
+    "No product code changes outside declared task artifacts are required. All declared task regressions (Batch 1 on merged tree 69be01eb68: 259 passed/0 failed; prior unchanged anchor 4c7c3f1ffc batches: Batch 2 619 passed, official identity 22 passed, Batch 3a 146 passed/1 skipped, current record store 39 passed, lock-free 9 passed, writer budget & protocol witnesses ok) and repo guards pass offline.",
+    "Merged origin/dev 498a4b5e14 (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078) cleanly by adopting DEV-9's exact versions of test_intraday_reconcile.py and test_intraday_paper_grading.py (zero diff vs origin/dev), leaving 8 scoped files in this PR.",
     "Offline verification only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance and reconnection point."
   ]
 }
