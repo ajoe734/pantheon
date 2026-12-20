@@ -19,7 +19,7 @@ from rewrite.runtime_authority import validate_supervisor_launch_authority
 from rewrite.task_state_store import SnapshotTransaction, TERMINAL_TASK_STATUSES
 
 _PLAN_FIELDS = {"artifacts", "depends_on", "brief", "next"}
-_SENSITIVE_WORK = {"security", "live", "production", "prod", "paper", "hosted", "external", "capital"}
+_SENSITIVE_WORK = {"staging", "credential", "credentials", "funds", "security", "live", "production", "prod", "paper", "hosted", "external", "capital"}
 _SERVICE_CONTROLS = {
     "broker", "capital", "execution", "deployment", "dev-paper-principal-issuer", "governance",
     "control-plane", "control_plane", "runtime_manager", "runtime-manager", "runtime_auth.py",
@@ -31,6 +31,8 @@ _RESERVED = {
     "archive_collision_disposition", "operator_acceptance", "operator_hold",
     "human_gate", "requires_human_approval", "dispatch_hold_reason", "non_dispatchable",
     "operator_pause", "manual_hold", "paused", "credential_gate", "production_gate",
+    "credentials_gate", "capital_gate", "product_gate", "product_decision", "external_gate",
+    "external_data_gate", "deployment_gate", "human_required_roles", "manual_approval_required",
     "review_decision_intent", "review_decision_intent_recovery", "review_decision_resume",
     "review_requeue_intent", "review_binding", "delivery_binding", "review_file",
     "review_evidence", "github_review_bridge", "integration_receipt", "finalize_intent",
@@ -197,7 +199,7 @@ def _check_new_file(path):
              "cannot expand sensitive service controls")
 
 
-def _artifacts(api, live, task, value):
+def _artifacts(api, live, task, value, *, scope_request=False):
     paths = _strings(value, "artifacts")
     previous = set(task.get("artifacts", []))
     required = set(task.get("required_artifacts", []))
@@ -212,7 +214,8 @@ def _artifacts(api, live, task, value):
         path = Path(raw)
         _require(api.repository_relative_artifact_path(live, raw, "pantheon") == path,
                  "use a literal path without a repository alias")
-        _check_new_file(path)
+        if not (scope_request and raw == "docs/operations/storage-manifest.json"):
+            _check_new_file(path)
         if "tool_capability_intake" in bridge:
             # A governance-scoped tool grant is narrower than ordinary Dev.
             # The admission proves the signed paths, never a larger grant.
@@ -326,7 +329,7 @@ def _validate_landed_source(api, live, task):
     # The integrator may consume historical receipts across reassignment.
     # Releasing a source conflict requires proof for this assignment itself.
     receipt = api.integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
-    records = (delivery, review, task.get("github_review_bridge", {}), *task["completion_tracks"].values())
+    records = (delivery, review, task.get("github_review_bridge", {}), *task.get("completion_tracks", {}).values())
     _require(receipt and receipt["task_generation"] == generation
              and api.integration_receipt.integration_receipt_consumes_candidate(task, config=live)
              and all(record.get("repository", receipt["repository"]) == receipt["repository"]
@@ -390,13 +393,21 @@ def _validate_writers(api, live, state, tasks, candidate, runtime):
         _require(guard is None or key in guard["allowed_overlap_task_ids"], "catalog veto")
         _require(peer["status"] in {"todo", "blocked"}, f"conflicting writer: {other}")
         if not ordered:
-            # Only inherited directory coverage. An explicit file, wildcard
-            # intersection or reverse overlap still needs writer ordering.
-            _require(all(Path(parent) in Path(path).parents
+            # Only the exact path or a covering directory can be retired.
+            _require(all(Path(parent) == Path(path) or Path(parent) in Path(path).parents
                          for repo, path in added for r, parent in scope
                          if repo == r and api._artifact_paths_overlap(path, parent)),
                      f"conflicting writer: {other}")
+            _require(not any(peer.get(k) for k in ("manual_hold", "operator_hold", "operator_pause", "paused"))
+                     and peer.get("work_class") not in _SENSITIVE_WORK, "reserved writer")
             _validate_hosted_wait(api, state, peer)
+            if added & scope:
+                owner, reviewer = api.agent_family(peer["owner"]), api.agent_family(peer["reviewer"])
+                _require(owner and reviewer and owner != reviewer
+                         and peer.get("github_review_bridge", {}).get("decision") == "approve"
+                         and not peer.get("reviewer_authored_head")
+                         and not str(peer.get("next", "")).startswith(api.REVIEWER_AUTHORED_HEAD + ":"),
+                         "unverified exact-file peer")
             _validate_landed_source(api, live, peer)
             _validate_handoff_runtime(api, runtime, other)
         affected.add(other)
@@ -509,7 +520,46 @@ def _validate_return_blockers(api, state, task):
     api._dependency_contract_validate_review_requeue(task["id"], source)
 
 
-def _prepare(api, state, task_id, expected_sha256, changes, reason):
+def _scope_request(api, live, state, task, added, runtime):
+    """A worker can ask for an engineering file. It cannot release anyone else's wait."""
+    key = task["id"]
+    opened = [b for b in state.get("blockers", []) if b["task_id"] == key and b["status"] != "resolved"]
+    _require(task["status"] == "blocked" and task.get("waiting_for") == "Human/Ops"
+             and len(opened) == 1 and added and task["reviewer"] != task["owner"]
+             and not any(task.get(k) for k in ("completion_tracks", "execution_resources",
+                 "external_acceptance", "review_requeue_intent", "pending_review_decision"))
+             and not str(task.get("next", "")).startswith(api.REVIEWER_AUTHORED_HEAD + ":")
+             and all(h["status"] == "done" for h in state.get("handoffs", []) if h["task_id"] == key),
+             "not a standalone engineering wait")
+    issue = opened[0]
+    gen = api.task_assignment_generation(task)
+    _require(issue["status"] == "open" and issue["owner"] == task["owner"]
+             and issue["waiting_for"] == task["waiting_for"] and issue.get("created_at")
+             and issue.get("task_generation", gen) == gen and not issue.get("blocker_kind")
+             and not issue.get("kind") and not issue.get("dependency_id")
+             and not any(issue.get(k) for k in _RESERVED), "not the current owner's scope request")
+    requested = issue.get("requested_artifacts")
+    if requested is not None:
+        _require(issue.get("task_generation") == gen and set(requested) == added,
+                 "scope differs from worker request")
+    else:
+        # Legacy messages are evidence of the paths only. The Supervisor must
+        # separately bind its resolution to this exact open blocker.
+        _require(issue.get("message") and all(p in issue["message"] for p in added),
+                 "missing original file request")
+    checkout = api.repository_local_path(live, "pantheon")
+    for p in added:
+        _require((Path(p).match("test_*.py") or p == "docs/operations/storage-manifest.json")
+                 and (checkout / p).is_file() and (checkout / p).resolve() == checkout / p,
+                 "existing development test or storage manifest required")
+    resolver = api.TaskResolver(state["tasks"], terminal_facts=state.get("terminal_facts"),
+                                allow_archive_lookup=False)
+    _require(all(api.dependency_satisfied_for(task, d, resolver) for d in task.get("depends_on", [])),
+             "unsatisfied prerequisite")
+    _validate_handoff_runtime(api, runtime, key)
+
+
+def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scope):
     live, runtime = _authority(api, state)
     _require(isinstance(changes, dict) and changes and changes.keys() <= _PLAN_FIELDS,
              "unsupported or empty plan")
@@ -531,7 +581,7 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
     prospective = deepcopy(state)
     candidate = api.get_task(prospective, task_id)
     if "artifacts" in changes:
-        candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"])
+        candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"], scope_request=resolve_scope)
     if "depends_on" in changes:
         _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
@@ -558,6 +608,13 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
     # A materialized receipt is an offset for the old generation only.
     # Retain it in the same audited revision, never as the new outbox.
     candidate.pop(api.REVIEW_REQUEUE_INTENT_KEY, None)
+    if resolve_scope:
+        old, new = set(task["artifacts"]), set(candidate["artifacts"])
+        _require(changes.keys() <= {"artifacts", "next"} and old < new, "add files only")
+        _scope_request(api, live, state, task, new - old, runtime)
+        api.apply_task_lifecycle_transition(candidate, "reopen")
+        candidate.pop("waiting_for")
+        api.mark_blockers_resolved(prospective, task_id)
     api.validate_state(prospective)
     diff = {k: [task.get(k), candidate.get(k)] for k in task.keys() | candidate.keys()
             if task.get(k) != candidate.get(k)}
@@ -567,15 +624,17 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason):
         "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
     }
     _require(len(json.dumps(event, ensure_ascii=False).encode()) <= 1_048_576, "plan audit exceeds 1 MiB")
-    return task, candidate, event
+    return task, candidate, event, prospective.get("blockers")
 
 
-def apply_dev_plan(api, state, *, task_id, expected_sha256, changes, reason):
+def apply_dev_plan(api, state, *, task_id, expected_sha256, changes, reason, resolve_scope=False):
     """Stage one revision. The caller owns sync_all and aborts on any exception."""
     try:
-        task, candidate, event = _prepare(api, state, task_id, expected_sha256, changes, reason)
+        task, candidate, event, blockers = _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scope)
         api.append_log(event)
     except (KeyError, AttributeError, TypeError, OSError, RuntimeError) as exc:
         raise ValueError(f"Dev plan admission failed: {exc}") from exc
     task.clear()
     task.update(candidate)
+    if resolve_scope:
+        state["blockers"] = blockers
