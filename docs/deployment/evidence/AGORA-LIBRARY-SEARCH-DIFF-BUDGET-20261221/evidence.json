@@ -1,0 +1,17 @@
+{
+  "task_id": "AGORA-LIBRARY-SEARCH-DIFF-BUDGET-20261221",
+  "register": "RC4 Agora v2.3 G02",
+  "decision_before_implementation": {
+    "authority": "SD_FREEZE_LIBRARY_PERSISTENCE sections 3.5 and 4.2. Keep 20 retained revisions per asset and enforce both 8 changed search rows and 16384 projection bytes per admitted mutation independently of metadata.",
+    "reason": "One draft and 19 immutable publications can coexist. No operation revokes all 19 releases. Author deletion removes the private working copy. Each publication retains its own lifecycle and visibility. A grant is an access predicate across releases, with no recipient copies.",
+    "keys": {
+      "create_asset, update_asset, import_package, _save_copied_draft": "priv:<asset> only. Compare the entire searchable content excluding updated_at, including text outside the display snippet.",
+      "publish_release": "Insert rel:<release> only. Alternating tenant_published and shared leaves prior listings and the private draft independent.",
+      "_lifecycle": "Deprecate updates rel:<release>. Unlist and security revoke synchronously delete that key, including after author deletion. Revoking an already unlisted release changes zero search rows.",
+      "put_grant, revoke_grant": "Zero search writes. Evaluate current grants before count and page, including the exact pinned release for collection discovery even when another release is public.",
+      "delete_asset": "With releases or installations, remove priv:<asset> synchronously and retain the referenced asset tombstone. Without either, hard-delete all remaining projections in the same transaction, normally the private row and at most one owner bookmark. If old bookmarks survive prior release cleanup and the operation exceeds either limit, reject the entire hard delete with 429. Never defer deletion or truncate the set.",
+      "collection add, update, remove": "Only col:<tenant>:<user>:<asset>. A bookmark never confers access."
+    },
+    "measurement": "Count each actual insert/update using the new projection and each actual delete using the old projection. Measure UTF-8 bytes of projection_json::text, including JSONB spacing. Cap new projections at 2048 bytes. Charge historical deletes at their actual size so legacy spacing cannot prevent a single revoke. Exclude vectors, extra search text, GIN, heap and WAL from this logical quota. Record both totals in the existing mutation audit in the same UoW. Replays create no audit. No second index or cleanup job."
+  }
+}
