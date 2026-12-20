@@ -23,6 +23,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import stat
 from typing import Any, Callable, Mapping, Sequence
 import zlib
@@ -704,17 +705,27 @@ def _classify_pending_manifest_entry(
     return "candidate"
 
 
+_PENDING_BAR_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6}0*)?)?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)",
+    re.ASCII,
+)
+
+
 def _parse_taipei_session_minute(value: Any, day_iso: str) -> datetime | None:
-    """Parse a timezone-aware ISO-8601 timestamp on an exact Taipei minute of ``day_iso``."""
+    """Parse a strict timezone-aware ISO-8601 timestamp on an exact Taipei minute of ``day_iso``."""
     if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    if _PENDING_BAR_TIMESTAMP.fullmatch(value) is None:
         return None
     try:
         dt = datetime.fromisoformat(value)
-    except ValueError:
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        taipei_dt = dt.astimezone(TAIPEI_TZ)
+        taipei_dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    taipei_dt = dt.astimezone(TAIPEI_TZ)
     if taipei_dt.date().isoformat() != day_iso:
         return None
     if taipei_dt.second != 0 or taipei_dt.microsecond != 0:
