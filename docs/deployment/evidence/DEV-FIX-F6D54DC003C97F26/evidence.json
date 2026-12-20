@@ -1,0 +1,154 @@
+{
+  "task_id": "DEV-FIX-F6D54DC003C97F26",
+  "common_issue": "intraday-readmission-official-market-fixture",
+  "origin_task": "DEV-FIX-69A8F96939B2BDAD",
+  "origin_pr": 9080,
+  "reintegration": "After supervisor merge, return the dev merge SHA and results to the origin owner for PR #9080 sync and Service suites revalidation. External acceptance remains with the origin task.",
+  "hosted_evidence": false,
+  "fixture": "acceptance/test_intraday_hosted_native_records.py",
+  "dev_base": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065",
+  "exchange_binding_commit": "e3f6ddfdaded021fc9d29beab0cf87f82de44151",
+  "rejected_revision": "0729b4712f4719441703dfcf8063c767100928a4",
+  "original_fixture_blob_on_all_three": "6a6389479cadf2f38e2ae7a4047fa430349900e5",
+  "patched_fixture_blob": "0e24513ae19a3f7b547a99a8df68df25241220d5",
+  "scope": "Only _setup_readmitted_d_day supplies official_market. All 11 other add_readmitted_day calls and all 839 assert statements match the base AST. With the keyword omitted, 2330 and 2317 still readmit with official_market=None.",
+  "replay": "Use a disposable git archive of the rejected revision (acceptance, services, integrations, scripts, config, pytest.ini, conftest.py, pyproject.toml). Run before, then apply only the fixture diff to that copy for after, prior-full and controls. Run dev12 and full on the task branch. Use separate provisioned interpreters. Each focused node is fixture::case from the table below.",
+  "projection": {
+    "symbol": "2330",
+    "session_date": "2026-11-10",
+    "dataset": "tw_price_1m",
+    "before": {
+      "market": null,
+      "outcome": "pass",
+      "projected_symbol_days": 0,
+      "withheld": "unknown_official_market",
+      "failure": "_setup_readmitted_d_day line 632"
+    },
+    "after": {
+      "market": "TWSE",
+      "outcome": "pass",
+      "projected_symbol_days": 1,
+      "updated_snapshot_count": 1,
+      "withheld": [],
+      "snapshot_read": true
+    }
+  },
+  "commands": {
+    "before": "python3 -m pytest -v --tb=short --showlocals <12 nodes>",
+    "after_and_dev12": "python3 -m pytest -v --tb=short <12 nodes>",
+    "full_and_prior-full": "python3 -m pytest -q -rs --tb=short acceptance/test_intraday_hosted_native_records.py",
+    "controls": "python3 -m pytest -v --tb=short services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py::test_reconcile_day_twse_and_tpex_unify_bare_and_valid_aliases_and_reject_wrong_market services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py::test_unknown_coarse_and_conflicting_identity_are_withheld_and_never_default_to_twse"
+  },
+  "runs": {
+    "before": {
+      "passed": 0,
+      "failed": 12,
+      "skipped": 0
+    },
+    "after": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "dev12": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "full": {
+      "passed": 101,
+      "failed": 0,
+      "skipped": 0
+    },
+    "prior-full": {
+      "passed": 101,
+      "failed": 0,
+      "skipped": 0
+    },
+    "controls": {
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "focused_columns": [
+    "case",
+    "before",
+    "after",
+    "dev12"
+  ],
+  "focused_results": [
+    [
+      "test_rc2_case4_readmitted_d_day_real_k4_snapshot_lineage_passes",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_shape_b_and_two_day_mixed_lineage_passes",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_lineage_with_quarantined_shard_sha_or_wrong_sha_is_rejected",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_resolved_after_decision_time_is_rejected",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_resolved_before_refetch_or_reconcile_is_rejected",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_missing_original_raw_or_shard_is_rejected",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_quarantine_detail_minute_hash_conflict_is_rejected",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_combined_native_patterns_pass_through_formal_cli_entrypoint",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_original_raw_before_publication_and_backfill_incoming_before_publication_rejected_cli",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_readmitted_d_day_fake_detail_minute_and_mixed_sidecar_source_refs_rejected_cli",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_round16_same_official_avail_and_initial_stored_at_cli",
+      "failed",
+      "passed",
+      "passed"
+    ],
+    [
+      "test_round17_raw_envelope_normalization_stats_cli",
+      "failed",
+      "passed",
+      "passed"
+    ]
+  ]
+}
