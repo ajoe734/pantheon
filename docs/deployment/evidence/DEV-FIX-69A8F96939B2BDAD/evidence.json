@@ -2,14 +2,18 @@
   "task_id": "DEV-FIX-69A8F96939B2BDAD",
   "origin_task": "INTRADAY-DAILY-RECONCILE-20261111",
   "common_issue": "intraday-snapshot-symbol-identity",
-  "status": "anchored_blocked_on_out_of_scope_legacy_test_fixtures",
+  "status": "anchored_blocked_on_execution_test_to_public_dict_requested_symbol",
   "hosted_evidence": false,
-  "base_commit": "0673348d911e405d44629d05f124f644acf2c9d2",
+  "base_commit": "99a0c513ce81f4f8ced6bca9b2ace355fd3259ee",
   "previous_base": "fdbf31585b30bd4de9925adf23948daaab0606fd",
   "dev5_merge_commit": "2c2073d3df925804d8220c5101937a3c7f093dc1",
   "dev6_merge_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
-  "preserved_anchor_commit": "803a0751c17cb9348c800e668f9421490b1d043f",
-  "merge_commit": "bd86f296eb160b33fffe12f0ee0550c00ae70c1c",
+  "preserved_anchor_commit": "b255d0c51f3a19d13d51b427bf396dc5e824434d",
+  "preserved_anchor_commits": [
+    "803a0751c17cb9348c800e668f9421490b1d043f",
+    "b255d0c51f3a19d13d51b427bf396dc5e824434d"
+  ],
+  "merge_commit": "167c0f7a8cfee0c246a18a8b8ea03a187b90c64f",
   "reproduction": {
     "before": {
       "method": "Offline probe on synced origin/dev (bd86f296eb): 271 bars of 2330 (test_intraday_reconcile._bars) + official run_files row 2330.TWSE through reconcile_day(..., snapshot_store=...) and GET /api/source-ingest/snapshots/latest?frequency=1m.",
@@ -83,7 +87,10 @@
     "services/source_ingestion/requirement_state.py": "Added _MINUTE_PROVEN_TW_VENUES, _minute_symbol_parts, _is_proven_tw_minute_symbol, and _expand_minute_target_symbols. Enforced proven .TWSE/.TPEX and symbol-field consistency in _point_from_record for dataset=tw_price_1m (no bare/coarse writes, no dual-write, no TWSE default). Extended _live_symbols_cache to a 3-tuple with lock-free minute bare->proven index; get() resolves bare minute codes via single index/keys scan (fail closed if 0 or >1 proven venues) and suffixed queries via exact single-key lookup (no market probing, no bare fallback). Updated to_public_dict for tw_price_1m to permit bare and same-venue aliases only for proven keys. Unified withdraw_sessions, withdraw_symbols, and sqlite delete_symbols so bare minute withdrawal targets all matching keys (including any legacy bare key) while suffixed wrong-venue withdrawal is a strict no-op. Kept historical bare-key journal/SQLite reload intact without guessing ownership. Left tw_price_daily, all other frequencies, and persisted v1/v2 schemas unchanged.",
     "services/source_ingestion/routers/ingest_operations.py": "Moved snapshot.to_public_dict(requested_symbol=symbol) inside the existing try/except (MarketSnapshotStateError, RequirementStateError) block so any mismatched snapshot fails cleanly with 503 instead of 500. Route isolation for 1d, 1m, derived (5m/15m/30m/60m -> 404 not_stored_derive_on_read), and unsupported (2m -> 422) is unchanged.",
     "services/source_ingestion/tests/test_intraday_snapshot_projection.py": "Updated local fixture helper to _official_twse (OfficialRow with explicit .TWSE and market='TWSE') and added bare/valid alias equivalence and wrong-market 404 assertions.",
-    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "Added focused end-to-end tests covering TWSE/TPEx across run_files and daily_bars readers and journal/sqlite/dual modes, unknown/coarse/conflicting withholding, direct store write rejections, quarantine withdrawal and readmit_after_refetch recovery, withdraw_sessions/withdraw_symbols/delete_symbols and ambiguous dual-venue fail-closed reads, legacy bare-key reload without guessing, to_public_dict checks, daily/other-frequency invariance, and market_snapshot_writer_samples()."
+    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "Added focused end-to-end tests covering TWSE/TPEx across run_files and daily_bars readers and journal/sqlite/dual modes, unknown/coarse/conflicting withholding, direct store write rejections, quarantine withdrawal and readmit_after_refetch recovery, withdraw_sessions/withdraw_symbols/delete_symbols and ambiguous dual-venue fail-closed reads, legacy bare-key reload without guessing, to_public_dict checks, daily/other-frequency invariance, and market_snapshot_writer_samples().",
+    "services/source_ingestion/tests/test_intraday_reconcile.py": "Fixture-only update: changed shared _official() default symbol from '2330' to '2330.TWSE' and derived market from explicit .TWSE/.TPEX/.TWO suffix when market is None (preserving bare-symbol _official('2330', DAY) as market=None and explicit .TPEX as TPEX). Added explicit symbol_canonical/market='TWSE' to positive official rows in the 3 scheduled intraday tests while preserving mismatch/extra-minute quarantine assertions.",
+    "services/source_ingestion/tests/test_intraday_backfill.py": "Fixture-only update: added explicit symbol_canonical/market='TWSE' to positive official rows in test_post_close_session_runs_single_session_only_and_normalizes_symbols and test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal.",
+    "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py": "Fixture-only update: updated tw_price_1m SourceRecord metadata in test_compaction_keeps_tombstones_in_force to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions('2330', ...), get('2330', ...), compaction line-count, and reload assertions intact."
   },
   "caller_audit": {
     "searched": "services/, scripts/, acceptance/",
@@ -105,49 +112,92 @@
     "cadence": "At most once per governed TW trading session post-close (after 15:50 Asia/Taipei) via run_post_close_session -> reconcile_day, plus explicit readmit_after_refetch re-projection.",
     "count_at_hosted_scale": "<=200 passing symbols/session (INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION=200, DEFAULT_UNIVERSE_SIZE=200); 1 snapshot record per symbol-day (no dual-write).",
     "measured_sizes": {
-      "journal_v1_line_bytes_uniform_2330_twse": 19423,
-      "journal_v1_line_bytes_uniform_6488_tpex": 19423,
-      "journal_v1_delta_vs_storage_manifest_uniform_baseline_19418": 5,
-      "sqlite_compact_v2_live_bytes_2_symbols": 1011,
-      "sqlite_compact_v2_max_record_bytes": 507,
+      "journal_v1_line_bytes_uniform_2330_twse": 19422,
+      "journal_v1_line_bytes_uniform_6488_tpex": 19422,
+      "journal_v1_total_bytes_2_symbols": 38846,
+      "journal_v1_delta_vs_storage_manifest_uniform_baseline_19418": 4,
+      "sqlite_compact_v2_live_bytes_2_symbols": 1009,
+      "sqlite_compact_v2_max_record_bytes": 505,
       "sqlite_record_budget_bytes": 12288,
       "sqlite_record_alarm_bytes": 16384,
       "sqlite_budget_alarms": []
     },
-    "growth_per_day": "~3.71 MiB/trading day at 200 passing symbols/session in journal mode (~1,000 B delta/day vs bare baseline for '.TWSE'/'.TPEX' suffix); bounded replace-in-place (max_closes=60 per (symbol, dataset)) in SQLite mode (~100 KiB live bytes for 200 symbols at uniform measure).",
+    "growth_per_day": "~3.71 MiB/trading day at 200 passing symbols/session in journal mode (~800 B delta/day vs 19,418 B uniform baseline for '.TWSE'/'.TPEX' suffix); bounded replace-in-place (max_closes=60 per (symbol, dataset)) in SQLite mode (~100 KiB live bytes for 200 symbols at uniform measure).",
     "cap": "Unchanged: max_closes=60 per (symbol, dataset), <=200 symbols/session, SNAPSHOT_RECORD_BUDGET_BYTES=12,288 B, SNAPSHOT_RECORD_ALARM_BYTES=16,384 B, existing journal compaction (compact_factor=3, compact_min_bytes=8 MiB).",
     "cleanup": "Unchanged: existing journal in-place compaction and withdrawal tombstones; SQLite replace-in-place with incremental_vacuum and WAL TRUNCATE checkpoint."
   },
   "verification": {
-    "environment": "Checkout-scoped venv provisioned via scripts/dev/provision_python_distribution.py under $TMPDIR (Python 3.12.3).",
-    "batch_1_focused": {
-      "command": "pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_intraday_snapshot_projection.py --tb=short",
-      "passed": 32,
+    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
+    "batch_1_intraday_and_grading": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
+      "passed": 258,
+      "failed": 1,
+      "skipped": 0,
+      "warnings": 1,
+      "duration_seconds": 118.18,
+      "exit_code": 1,
+      "note": "All 6 previously failing source_ingestion test nodes now pass after fixture-only TWSE updates. Sole failure is out-of-scope services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted: line 505 now gets the projected 2330.TWSE snapshot but calls .to_public_dict() without requested_symbol='2330', failing line 511 (paper_signal_producer.py:1684: '2330.TWSE' != binding['symbol'] '2330')."
+    },
+    "batch_2_callers_and_acceptance": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_pending_official_recheck.py services/source_ingestion/tests/test_intraday_report_symbol_universe.py services/source_ingestion/tests/test_intraday_readmission_timestamps.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py services/research/tests/test_intraday_bars.py services/research/tests/test_vectorbt_intraday.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py --tb=short",
+      "passed": 619,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 48.16,
+      "warnings": 1,
+      "duration_seconds": 359.23,
       "exit_code": 0
     },
-    "batch_2_snapshot_regressions": {
-      "command": "pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py services/source_ingestion/tests/test_market_snapshot_compact_encoding.py services/source_ingestion/tests/test_market_snapshot_incremental_read.py services/source_ingestion/tests/test_snapshot_current_record_store.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_snapshot_min_closes_window.py services/source_ingestion/tests/test_snapshot_read_lock_free.py services/source_ingestion/tests/test_snapshot_sweep_off_request_path.py services/source_ingestion/tests/test_snapshot_universe.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_ready_covers_snapshot_lookup.py --tb=short",
-      "passed": 204,
-      "failed": 1,
-      "skipped": 1,
-      "duration_seconds": 1342.73,
-      "exit_code": 1,
-      "note": "The only failure is pre-DEV-5 out-of-scope legacy bare-symbol fixture services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py::test_compaction_keeps_tombstones_in_force (fixture lines 110-112 -> failure line 116). Both lock-free 513 MiB/1.1 GiB append and compaction tests, all 10,700-key current-record store tests, frequency isolation, sweep-off-request-path, universe, dataset isolation, and ready-covers-snapshot-lookup tests passed."
+    "targeted_official_market_identity": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_official_market_identity.py -k \"direct_official_row_self_contradiction or duplicate or unknown\" --tb=short",
+      "passed": 22,
+      "failed": 0,
+      "deselected": 790,
+      "duration_seconds": 10.65,
+      "exit_code": 0
     },
-    "batch_3_intraday_and_acceptance": {
-      "command": "pytest -q services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py --tb=short",
-      "passed": 600,
-      "failed": 6,
+    "batch_3a_snapshot_fast": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_market_snapshot_compact_encoding.py services/source_ingestion/tests/test_market_snapshot_incremental_read.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_snapshot_min_closes_window.py services/source_ingestion/tests/test_snapshot_sweep_off_request_path.py services/source_ingestion/tests/test_snapshot_universe.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_ready_covers_snapshot_lookup.py --tb=short",
+      "passed": 146,
+      "failed": 0,
+      "skipped": 1,
+      "warnings": 1,
+      "duration_seconds": 226.04,
+      "exit_code": 0
+    },
+    "batch_3b_snapshot_current_record_store": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_current_record_store.py --tb=short",
+      "passed": 39,
+      "failed": 0,
       "skipped": 0,
-      "duration_seconds": 327.62,
-      "exit_code": 1,
-      "note": "All 6 failures are exclusively pre-DEV-5 out-of-scope legacy bare-symbol fixtures. acceptance/test_intraday_hosted.py, acceptance/test_intraday_hosted_market_identity.py, test_intraday_reconciliation_market_result.py, and test_intraday_store.py all passed with 0 failures."
+      "warnings": 1,
+      "duration_seconds": 425.14,
+      "exit_code": 0
+    },
+    "batch_3b_snapshot_read_lock_free": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_read_lock_free.py --tb=short",
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "duration_seconds": 369.07,
+      "exit_code": 0
+    },
+    "writer_budget_probe": {
+      "command": "Inline Python probe via reconcile_day() into journal and sqlite LatestMarketSnapshotStore for 2330.TWSE and 6488.TPEX",
+      "journal_lines": 2,
+      "journal_line_bytes_by_symbol": {
+        "2330.TWSE": 19422,
+        "6488.TPEX": 19422
+      },
+      "journal_total_bytes": 38846,
+      "sqlite_live_bytes": 1009,
+      "sqlite_max_record_bytes": 505,
+      "sqlite_db_bytes": 4096,
+      "sqlite_budget_alarms": [],
+      "exit_code": 0
     },
     "batch_4_repo_guards": {
       "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && git diff origin/dev...HEAD --check",
+      "duration_seconds": 39,
       "exit_code": 0
     },
     "protocol_witness_probe": {
@@ -156,71 +206,54 @@
       "exit_code": 0
     }
   },
-  "out_of_scope_legacy_test_fixtures": [
+  "resolved_legacy_test_fixtures": [
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival",
-      "fixture_lines": "1049-1056",
-      "failure_line": 1065,
-      "cause": "Pre-DEV-5 synthetic official daily row omits symbol_canonical/market ('2330' bare -> official_market=None), so projection properly withholds the minute snapshot and GET ?symbol=2330&frequency=1m returns 404 instead of 200.",
-      "minimal_fix": "Add \"symbol_canonical\": \"2330.TWSE\", \"market\": \"TWSE\" to the synthetic official row."
+      "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official rows; passed in Batch 1."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_retry",
-      "fixture_lines": "1074-1090",
-      "failure_line": 1118,
-      "cause": "Pre-DEV-5 synthetic official daily rows omit symbol_canonical/market ('2317'/'2330'/'2454' bare -> official_market=None), so passing 2317 is properly withheld and returns 404 instead of 200.",
-      "minimal_fix": "Add \"symbol_canonical\": \"<sym>.TWSE\", \"market\": \"TWSE\" to the synthetic official rows."
+      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows while preserving mismatch and extra-minute quarantine assertions; passed in Batch 1."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors",
-      "fixture_lines": "1256-1265",
-      "failure_line": 1296,
-      "cause": "Pre-DEV-5 synthetic official daily rows omit symbol_canonical/market ('2317'/'2330' bare -> official_market=None), so projection properly withholds both minute snapshots and returns 404 instead of 200.",
-      "minimal_fix": "Add \"symbol_canonical\": f\"{sym}.TWSE\", \"market\": \"TWSE\" to the synthetic official rows."
+      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows; passed in Batch 1."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_backfill.py",
       "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_runs_single_session_only_and_normalizes_symbols",
-      "fixture_lines": "232-238",
-      "failure_line": 259,
-      "cause": "Pre-DEV-5 synthetic official daily rows omit symbol_canonical/market ('2330'/'2317' bare -> official_market=None), so res.projection['projected_symbol_days'] == 0 instead of 2.",
-      "minimal_fix": "Add \"symbol_canonical\": f\"{sym}.TWSE\", \"market\": \"TWSE\" to the synthetic official rows."
+      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows; passed in Batch 1."
     },
     {
       "file": "services/source_ingestion/tests/test_intraday_backfill.py",
       "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal",
-      "fixture_lines": "390-394",
-      "failure_line": 452,
-      "cause": "Pre-DEV-5 synthetic official daily row omits symbol_canonical/market ('2330' bare -> official_market=None), so snap.get('2330', 'tw_price_1m') is None.",
-      "minimal_fix": "Add \"symbol_canonical\": \"2330.TWSE\", \"market\": \"TWSE\" to the synthetic official row."
-    },
-    {
-      "file": "services/execution/lean_runtime/test_intraday_paper_grading.py",
-      "node_id": "services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted",
-      "fixture_lines": "486-497",
-      "failure_line": 505,
-      "cause": "_reconciled_projection builds _official() without explicit exchange/market (official_market=None), so snap.get('2330', 'tw_price_1m') is None.",
-      "minimal_fix": "Build OfficialRow('2330.TWSE', ..., market='TWSE') inside _reconciled_projection."
+      "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official row; passed in Batch 1."
     },
     {
       "file": "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py",
       "node_id": "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py::test_compaction_keeps_tombstones_in_force",
-      "fixture_lines": "110-112",
-      "failure_line": 116,
-      "cause": "Pre-DEV-5 direct tw_price_1m SourceRecord passes bare symbol '2330' and coarse market 'TW' without proven TWSE/TPEX venue identity, so append_normalized_records properly rejects the write and withdraw_sessions returns False.",
-      "minimal_fix": "Use \"symbol\": \"2330.TWSE\", \"symbol_canonical\": \"2330.TWSE\", \"market\": \"TWSE\" at line 112."
+      "resolution": "Updated tw_price_1m SourceRecord metadata to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions/get/compaction/reload assertions intact; passed in Batch 1."
+    }
+  ],
+  "out_of_scope_legacy_test_fixtures": [
+    {
+      "file": "services/execution/lean_runtime/test_intraday_paper_grading.py",
+      "node_id": "services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted",
+      "fixture_lines": "505-511",
+      "failure_line": 511,
+      "cause": "Updating shared _official() in test_intraday_reconcile.py resolved the prior line-505 None lookup (snap.get('2330', 'tw_price_1m') now returns the projected '2330.TWSE' snapshot). Line 505 calls .to_public_dict() without requested_symbol='2330', returning symbol='2330.TWSE', whereas line 509 hardcodes binding['symbol']='2330', causing paper_signal_producer.py:1684 to raise SignalDecisionUnavailable. Real HTTP callers (paper_signal_producer.py:1596-1631 -> routers/ingest_operations.py:272) invoke to_public_dict(requested_symbol=symbol) and are unaffected.",
+      "minimal_fix": "Call snap.get('2330', 'tw_price_1m').to_public_dict(requested_symbol='2330') at line 505 (mirroring routers/ingest_operations.py:272 and test_pool_market_inputs_integration.py:204) or set binding['symbol'] = '2330.TWSE' at line 509."
     }
   ],
   "requested_artifact_contract_additions": [
-    "pantheon:services/source_ingestion/tests/test_intraday_reconcile.py",
-    "pantheon:services/source_ingestion/tests/test_intraday_backfill.py",
-    "pantheon:services/execution/lean_runtime/test_intraday_paper_grading.py",
-    "pantheon:services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py"
+    "pantheon:services/execution/lean_runtime/test_intraday_paper_grading.py"
   ],
   "residual_findings": [
-    "No product code changes outside declared task artifacts are required. Only the out-of-scope pre-DEV-5 legacy bare-symbol test fixtures listed above need fixture-only explicit TWSE exchange updates via Human/Ops artifact-contract add before handing off to Codex for review."
+    "No product code changes outside declared task artifacts are required. All 6 previously failing source_ingestion test nodes now pass after fixture-only TWSE updates inside the declared artifact contract while preserving all bare-symbol, wrong-market, and unknown-identity negative cases.",
+    "Sole remaining failure is the out-of-scope execution test services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted at line 511 (calling .to_public_dict() without requested_symbol='2330' against binding['symbol']='2330'). Requesting Human/Ops artifact-contract addition for pantheon:services/execution/lean_runtime/test_intraday_paper_grading.py before opening PR / handing off to Codex.",
+    "Offline verification only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
   ]
 }
