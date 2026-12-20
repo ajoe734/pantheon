@@ -144,6 +144,9 @@ jobs:
             exec 3>&-
             unset _key _val
           fi
+          # Clear the raw event payload path unconditionally so neither the stage
+          # nor any probe can read unapproved dispatch inputs via GITHUB_EVENT_PATH.
+          unset GITHUB_EVENT_PATH
           # The stage binds ACCEPTANCE_BACKEND_SHA / ACCEPTANCE_FRONTEND_SHA to
           # the served pair and creates RESEARCH_ALPHA_OWNER_EXPORT only for its probe.
           # Advisory: the stage exits 0 on every outcome; the verdict file carries the result.

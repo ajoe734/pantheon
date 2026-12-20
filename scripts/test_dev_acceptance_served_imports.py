@@ -250,11 +250,14 @@ def test_isolated_profile_served_inputs_are_scoped_redacted_and_read_only(
 
     def record_offline(argv, env, timeout):
         name = Path(argv[-1]).name
-        seen_env[name] = env.get(stage.PERSONA_IDS)
+        seen_env[name] = dict(env)
         if name == "persona-risk-profile-change":
-            env = {**env, "FIXTURE_REQUEST_LOG": str(req_log)}
-            return offline(argv, env, timeout)
-        return stage._run_probe(argv, env, timeout)
+            env = {
+                **env,
+                "FIXTURE_RESPONSES": json.dumps(responses),
+                "FIXTURE_REQUEST_LOG": str(req_log),
+            }
+        return offline(argv, env, timeout)
 
     outcome = stage.run_state(
         state_probes=[], fe_url="https://fe.invalid", bff_url="https://bff.invalid",
@@ -266,7 +269,6 @@ def test_isolated_profile_served_inputs_are_scoped_redacted_and_read_only(
             "ACCEPTANCE_EXPECTED_PERSONA_IDS": ",".join(persona_ids),
             "ACCEPTANCE_BACKEND_SHA": served,
             "ACCEPTANCE_FRONTEND_SHA": "a" * 40,
-            "FIXTURE_RESPONSES": json.dumps(responses),
         },
         runner=record_offline,
         prepare_owner_inputs=True,
@@ -277,9 +279,12 @@ def test_isolated_profile_served_inputs_are_scoped_redacted_and_read_only(
     serialized = json.dumps(verdict)
     for pid in persona_ids:
         assert pid not in serialized
-    assert seen_env["persona-risk-profile-change"] == ",".join(persona_ids)
+    assert seen_env["persona-risk-profile-change"].get(stage.PERSONA_IDS) == ",".join(persona_ids)
     for other in ("persona-pool-refill", "discovery-pipeline", "paper-risk-journey"):
-        assert seen_env[other] is None
+        assert seen_env[other].get(stage.PERSONA_IDS) is None
+        assert "FIXTURE_RESPONSES" not in seen_env[other]
+        for pid in persona_ids:
+            assert all(pid not in val for val in seen_env[other].values())
     row, = [r for r in verdict["probes"] if r["id"] == stage.PROFILE_PROBE]
     assert (row["status"], row["exit_code"]) == (expected_status, expected_exit), row
     if expected_code is None:
@@ -338,6 +343,144 @@ def test_empty_isolated_profile_input_keeps_prepare_owner_autobinding(repo, tmp_
     assert seen["evolution-research-owner-readback"]["backend"] == served
     assert seen["evolution-research-owner-readback"]["frontend"] == "a" * 40
     assert by_id[stage.OWNER_PROBE]["reason"] == "owner_capture_unconfigured"
+
+
+@pytest.mark.parametrize(
+    "case,event_name,ref,bff_sha,fe_sha,expected_status,expected_exit,expected_reason",
+    [
+        ("matched_dev_dispatch", "workflow_dispatch", "refs/heads/dev", "served", "a", "passed", 0, None),
+        ("mismatched_bff_sha", "workflow_dispatch", "refs/heads/dev", "b", "a", "skipped", 77, "input_pair_mismatch"),
+        ("mismatched_fe_sha", "workflow_dispatch", "refs/heads/dev", "served", "b", "skipped", 77, "input_pair_mismatch"),
+        ("missing_sha", "workflow_dispatch", "refs/heads/dev", "served", "", "skipped", 77, "input_pair_missing"),
+        ("non_dev_ref", "workflow_dispatch", "refs/heads/task/other", "served", "a", "skipped", 77, None),
+        ("workflow_run", "workflow_run", "refs/heads/dev", "served", "a", "skipped", 77, None),
+        ("schedule", "schedule", "refs/heads/dev", "served", "a", "skipped", 77, None),
+    ],
+)
+def test_workflow_state_step_strips_event_path_and_scopes_isolated_inputs_to_served_target(
+    repo, tmp_path, case, event_name, ref, bff_sha, fe_sha, expected_status, expected_exit, expected_reason
+):
+    import yaml
+
+    owner_script = repo / "scripts/acceptance/evolution-research-owner-readback"
+    owner_script.parent.mkdir(parents=True, exist_ok=True)
+    owner_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "# acceptance-owner: EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104\n"
+        "print('owner-stub')\n",
+        encoding="utf-8",
+    )
+    owner_script.chmod(0o755)
+    git(repo, "add", "--", "scripts")
+    served = commit_pair(repo)
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/dev-state-probes-acceptance.yml").read_text(encoding="utf-8"))
+    step = next(s for s in workflow["jobs"]["state-probes"]["steps"] if s.get("id") == "state")
+    ws = tmp_path / "ws"
+    (ws / "scripts").mkdir(parents=True)
+    stage_env_file = tmp_path / "stage_env.json"
+    (ws / "scripts" / "dev_acceptance_stage.py").write_text(
+        "import json, os\n"
+        f"open({str(stage_env_file)!r}, 'w', encoding='utf-8').write(json.dumps(dict(os.environ)))\n",
+        encoding="utf-8",
+    )
+    event_file = tmp_path / "event.json"
+    bff_input = served if bff_sha == "served" else (bff_sha * 40 if bff_sha else "")
+    fe_input = fe_sha * 40 if fe_sha else ""
+    event_file.write_text(
+        json.dumps({
+            "inputs": {
+                "isolated_persona_ids": "iso-e2e",
+                "expected_bff_sha": bff_input,
+                "expected_fe_sha": fe_input,
+            }
+        }),
+        encoding="utf-8",
+    )
+    bash_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_RUN_ID": "1",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_WORKSPACE": str(ws),
+        "GITHUB_EVENT_NAME": event_name,
+        "GITHUB_REF": ref,
+        "GITHUB_EVENT_PATH": str(event_file),
+        "DEV_FE_URL": "https://fe.invalid",
+        "DEV_BFF_URL": "https://bff.invalid",
+        "STATE_VERDICT_FILE": str(tmp_path / "verdict.json"),
+    }
+    done = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", step["run"]],
+        cwd=ws, env=bash_env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    stage_env = json.loads(stage_env_file.read_text(encoding="utf-8"))
+    assert "GITHUB_EVENT_PATH" not in stage_env, case
+    assert all(str(event_file) not in val for val in stage_env.values()), case
+
+    seen_env = {}
+    req_log = tmp_path / "requests.jsonl"
+    responses = {}
+    if case == "matched_dev_dispatch":
+        persona, pool, approval = _profile_fixture("iso-e2e")
+        responses = {
+            "/bff/personas/iso-e2e": {"data": persona},
+            f"/bff/capital-pools/{pool['pool_id']}": {"data": pool},
+            "/api/v1/approval-decisions": {"data": [approval]},
+        }
+
+    def record(argv, env, timeout):
+        name = Path(argv[-1]).name
+        seen_env[name] = dict(env)
+        if name == "persona-risk-profile-change":
+            env = {**env, "FIXTURE_REQUEST_LOG": str(req_log)}
+            if responses:
+                env["FIXTURE_RESPONSES"] = json.dumps(responses)
+            return offline(argv, env, timeout)
+        return 77, "skipped: stub"
+
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe.invalid", bff_url="https://bff.invalid",
+        base_env={
+            **stage_env,
+            "PATH": os.defpath,
+            "PYTHONPATH": str(repo),
+            "ACCEPTANCE_VIEWER_CLIENT_ID": "fixture",
+            "ACCEPTANCE_VIEWER_CLIENT_SECRET": "unused-fixture",
+        },
+        runner=record,
+        prepare_owner_inputs=True,
+        fetch=lambda _: {"bffCommit": served, "source_commit_sha": served, "frontendSha": "a" * 40},
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path),
+    )
+    assert set(seen_env) == {"evolution-research-owner-readback", *CALLERS}, case
+    for name, env in seen_env.items():
+        assert "GITHUB_EVENT_PATH" not in env, (case, name)
+        assert all(str(event_file) not in val for val in env.values()), (case, name)
+
+    profile_row, = [r for r in outcome["results"] if r["id"] == stage.PROFILE_PROBE]
+    assert (profile_row["status"], profile_row["exit_code"], profile_row.get("reason")) == (
+        expected_status, expected_exit, expected_reason
+    ), (case, profile_row)
+    requests = [tuple(json.loads(line)) for line in req_log.read_text().splitlines()] if req_log.exists() else []
+    if case == "matched_dev_dispatch":
+        assert seen_env["persona-risk-profile-change"].get(stage.PERSONA_IDS) == "iso-e2e"
+        for name, env in seen_env.items():
+            if name != "persona-risk-profile-change":
+                assert env.get(stage.PERSONA_IDS) is None, name
+                assert all("iso-e2e" not in val for val in env.values()), name
+        verdict = stage.build_state_verdict(outcome, state={}, run={})
+        assert "iso-e2e" not in json.dumps(verdict)
+        assert requests
+        for method, path in requests:
+            assert method == "GET" or (method == "POST" and path == "/bff/auth/dev-login"), (method, path)
+    else:
+        for name, env in seen_env.items():
+            assert env.get(stage.PERSONA_IDS) is None, (case, name)
+            assert all("iso-e2e" not in val for val in env.values()), (case, name)
+        assert requests == [], (case, requests)
 
 
 def test_refill_alone_passes_with_running_member_and_no_risk_modules(repo, tmp_path):

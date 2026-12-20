@@ -235,14 +235,12 @@ def _run_state_step(tmp_path, *, event_name, ref, event_payload, extra_env=None)
         "        'ACCEPTANCE_BACKEND_SHA',\n"
         "        'ACCEPTANCE_FRONTEND_SHA',\n"
         "    ) if k in os.environ},\n"
+        "    'has_event_path': 'GITHUB_EVENT_PATH' in os.environ,\n"
+        "    'event_path': os.environ.get('GITHUB_EVENT_PATH'),\n"
         "}))\n",
         encoding="utf-8",
     )
     event_file = tmp_path / "event.json"
-    if isinstance(event_payload, str):
-        event_file.write_text(event_payload, encoding="utf-8")
-    else:
-        event_file.write_text(json.dumps(event_payload), encoding="utf-8")
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
@@ -252,12 +250,17 @@ def _run_state_step(tmp_path, *, event_name, ref, event_payload, extra_env=None)
         "GITHUB_WORKSPACE": str(ws),
         "GITHUB_EVENT_NAME": event_name,
         "GITHUB_REF": ref,
-        "GITHUB_EVENT_PATH": str(event_file),
         "DEV_FE_URL": "https://fe.invalid",
         "DEV_BFF_URL": "https://bff.invalid",
         "STATE_VERDICT_FILE": str(tmp_path / "verdict.json"),
         **(extra_env or {}),
     }
+    if event_payload is not None:
+        if isinstance(event_payload, str):
+            event_file.write_text(event_payload, encoding="utf-8")
+        else:
+            event_file.write_text(json.dumps(event_payload), encoding="utf-8")
+        env["GITHUB_EVENT_PATH"] = str(event_file)
     done = subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", step["run"]],
         cwd=ws, env=env, capture_output=True, text=True, timeout=30, check=False,
@@ -284,6 +287,8 @@ def test_state_step_delivers_and_masks_explicit_dev_dispatch_inputs(tmp_path):
         "ACCEPTANCE_BACKEND_SHA": "a" * 40,
         "ACCEPTANCE_FRONTEND_SHA": "b" * 40,
     }
+    assert recorded["has_event_path"] is False
+    assert recorded["event_path"] is None
     assert "--pin-served-source" in recorded["argv"]
     assert "--prepare-owner-inputs" in recorded["argv"]
     mask_lines = [line for line in stdout.splitlines() if line.startswith("::add-mask::")]
@@ -301,6 +306,7 @@ def test_state_step_delivers_and_masks_explicit_dev_dispatch_inputs(tmp_path):
     ("non_dev_ref", "workflow_dispatch", "refs/heads/task/other", {"inputs": {"isolated_persona_ids": "iso-alpha", "expected_bff_sha": "a" * 40, "expected_fe_sha": "b" * 40}}),
     ("blank_inputs", "workflow_dispatch", "refs/heads/dev", {"inputs": {"isolated_persona_ids": "   ", "expected_bff_sha": "", "expected_fe_sha": "  "}}),
     ("malformed_json", "workflow_dispatch", "refs/heads/dev", "{not-json"),
+    ("missing_event_path", "workflow_dispatch", "refs/heads/dev", None),
 ])
 def test_state_step_clears_ambient_inputs_and_skips_unapproved_events(tmp_path, case, event_name, ref, payload):
     recorded, stdout, stderr = _run_state_step(
@@ -315,6 +321,8 @@ def test_state_step_clears_ambient_inputs_and_skips_unapproved_events(tmp_path, 
         },
     )
     assert recorded["env"] == {}, case
+    assert recorded["has_event_path"] is False, case
+    assert recorded["event_path"] is None, case
     assert "::add-mask::" not in stdout + stderr, case
 
 
@@ -331,6 +339,8 @@ def test_state_step_does_not_synthesize_missing_pair_shas(tmp_path, inputs, expe
         event_payload={"inputs": inputs},
     )
     assert recorded["env"] == {"ACCEPTANCE_EXPECTED_PERSONA_IDS": "iso-only", **expected_shas}
+    assert recorded["has_event_path"] is False
+    assert recorded["event_path"] is None
     assert "::add-mask::iso-only" in stdout.splitlines()
     assert all("iso-only" not in line for line in (stdout + "\n" + stderr).splitlines() if not line.startswith("::add-mask::"))
 
@@ -353,6 +363,8 @@ def test_state_step_masks_multiline_persona_tokens_safely(tmp_path):
         "ACCEPTANCE_BACKEND_SHA": "a" * 40,
         "ACCEPTANCE_FRONTEND_SHA": "b" * 40,
     }
+    assert recorded["has_event_path"] is False
+    assert recorded["event_path"] is None
     non_empty = [line for line in stdout.splitlines() if line]
     assert non_empty and all(line.startswith("::add-mask::") for line in non_empty)
     assert "::add-mask::iso-line1" in non_empty
