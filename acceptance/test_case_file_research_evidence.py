@@ -89,6 +89,7 @@ def test_explicit_and_unknown_outcomes_do_not_change_verdicts(probe):
     assert diag["evidence_truncated"] == {"yes": 2, "no": 5, "unknown": 1}
     assert diag["by_source"]["meeting"]["not_relevant"] == 1
     assert diag["by_source"]["daily_cycle"]["failed"] == 2
+    assert diag["partial_by_source"] == {"daily_cycle": 1, "meeting": 0}
     assert "private" not in probe._output(report)
 
 
@@ -143,3 +144,71 @@ def test_composer_selection_agrees_with_exhaustive_three_page_oracle(probe):
                 selected = composer._select_evidence_items(candidates, ["topic"])
                 result = probe._judge(case("c", selected[:3]))
                 assert (result["verdict"] == "relevant") == possible, order
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"reason": "search_gateway:http_401:private"}, "search_access_denied"),
+    ({"reason": "search_gateway:http_4010:private"}, "unknown"),
+    ({"reason": "search_gateway:private"}, "unknown"),
+    ({"reason": "private:http_403"}, "unknown"),
+    ({"unavailable": [{"owner": "private", "reason": "http_403"}]}, "unknown"),
+    ({"unavailable": [{"owner": "search_gateway", "reason": "http_403"},
+                      {"owner": "search_gateway", "reason": "http_503"}]}, "unknown"),
+    ({"status": "partial"}, "unknown"),
+    ({"status": "empty", "reason": "search_no_results", "truncated": True}, "unknown"),
+    ({"status": "empty", "reason": "private"}, "unknown"),
+    ({"status": "empty", "result_count": 2}, "missing_evidence"),
+    ({"status": "ok", "result_count": 3}, "missing_evidence"),
+    ({}, "unknown"),
+])
+def test_empty_readback_requires_specific_source_evidence(probe, fields, expected):
+    report = read(probe, [case("old", [], **{"status": "unavailable", **fields})])
+    assert not report["passed"] and report["not_relevant"] == 1
+    assert report["diagnostics"]["primary_reasons"][expected] == 1
+    assert "private" not in probe._output(report)
+
+
+def test_all_empty_source_counts_survive_stage_tail(probe):
+    def unavailable(reason):
+        return {"status": "unavailable", "unavailable": [{"owner": "search_gateway", "reason": reason}]}
+
+    fields = {
+        "search_access_denied": unavailable("http_403:private"),
+        "search_http_4xx": unavailable("http_400:private"),
+        "search_http_5xx": unavailable("http_503:private"),
+        "search_unconfigured": unavailable("owner_unconfigured"),
+        "search_unreachable": unavailable("owner_unreachable:private"),
+        "search_incomplete": unavailable("search_incomplete:refill_round_limit_reached"),
+        "search_timeout": unavailable("owner_timeout:8s"),
+        "unknown": unavailable("private"),
+        "missing_evidence": {"status": "ok", "result_count": 3},
+        "empty_search_readback": {"status": "empty"},
+        "internal_id_in_query": {"question": {"version": probe.QUESTION_VERSION, "search_query": "private_id"}},
+        **{reason: {"status": "empty", "reason": reason} for reason in probe.EMPTY_REASONS},
+    }
+    responses = {}
+    for kind, path, size, key, copies in (("meeting", "/bff/meetings", 50, "meeting_id", 100),
+                                         ("daily_cycle", "/bff/ooda/packets", 100, "packet_id", 101)):
+        rows = []
+        for index, values in enumerate(list(fields.values()) * copies):
+            ref = str(index)
+            rows.append({key: ref})
+            sample = case(ref, [], **values)
+            responses[path + "/" + ref] = (
+                {"meeting_id": ref, "evidence_search": sample["groups"]["evidence"]} if kind == "meeting"
+                else {"case_file_view": {"case_files": [sample]}})
+        for start in range(0, len(rows), size):
+            url = f"{path}?page_size={size}" + (f"&page_token={start}" if start else "")
+            responses[url] = {"items": rows[start:start + size]}
+            if start + size < len(rows):
+                responses[url]["next_page_token"] = str(start + size)
+    report = probe.run(responses.__getitem__)
+    diag = report["diagnostics"]
+    assert diag["empty_items"] == {"sources": ["meeting", "daily_cycle"],
+                                   "by_reason": {reason: [100, 101] for reason in fields}}
+    assert sum(diag["primary_reasons"].values()) == report["not_relevant"] + report["failed"] == 201 * len(fields)
+    output = probe._output(report)
+    assert "private" not in output and "topic" not in output and "http_403" not in output
+    tail = stage._clip(output)
+    assert '"detail_truncated":"yes"' in tail
+    assert '"diagnostics":' + json.dumps(diag, sort_keys=True, separators=(",", ":")) in tail

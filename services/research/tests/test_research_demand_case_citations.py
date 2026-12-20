@@ -5,9 +5,12 @@ from pathlib import Path
 import runpy
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from services.control_plane.bff.core import owner_reads
 from services.control_plane.bff.management_read_models import cited_evidence
+from services.control_plane.bff.management_read_models.router import create_management_router
 from services.control_plane.bff.management_read_models.service import ManagementService
 from services.control_plane.bff.models import OperatorIdentity
 from services.control_plane.bff.research import client as research_client
@@ -139,6 +142,44 @@ def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_deman
     assert source_id not in str(withheld) and demand["demand_id"] not in str(withheld)
 
 
+def test_saved_excerpt_survives_other_sources_filling_global_cap(open_demand, probe, monkeypatch):
+    demand = open_demand(_news)
+    ref = f"evidence:search_excerpt:{KO}"
+    assert ref in demand["retrieval_influence"]["metadata"]["cited_item_ids"]
+    item, = demand["case_file"]["groups"]["evidence"]["items"]
+    assert item["item_id"] == ref and item["excerpt"].strip()
+    newer = [cited_evidence.Citation(
+        ref=f"facts:other:{i}", entity_type="meeting_position", entity_ref="mtg-new",
+        time="2026-12-16T00:00:00Z", label=None, route_href=None,
+    ) for i in range(501)]
+    monkeypatch.setitem(cited_evidence.DEFAULT_SOURCE_READERS, "meeting_positions",
+                        lambda _: cited_evidence.SourceResult(citations=newer))
+    app = FastAPI()
+    app.add_middleware(owner_reads.OwnerReadContextMiddleware)
+    app.include_router(create_management_router(tenant_payload_fn=lambda _: {"id": TENANT}))
+    client = TestClient(app)
+
+    def fetch(path):
+        response = client.get(path, headers={"Authorization": "Bearer reader:operator"})
+        assert response.status_code == 200
+        return response.json()
+
+    path = "/bff/management/evidence?scope=cited&page_size=100"
+    global_refs = []
+    for offset in range(0, 500, 100):
+        page = fetch(path + f"&page_token={offset}")
+        assert page["data"]["summary"]["references_truncated"]
+        global_refs.extend(row["ref_id"] for row in page["data"]["items"])
+    assert page["page_info"]["next_page_token"] is None
+    assert len(set(global_refs)) == 500 and ref not in global_refs
+
+    module = runpy.run_path(str(PROBE))
+    report = module["run"](fetch, module["_instant"](module["FIXED_AFTER"]))
+    assert report["passed"] and not report["references_truncated"], report
+    assert report["cited"] == [
+        {"demand_id": demand["demand_id"], "excerpt_ref_ids": [ref], "excerpt_count": 1}]
+
+
 def test_shared_ref_does_not_verify_another_demand(open_demand, probe, monkeypatch):
     demand = open_demand(_news)
     read = owner_reads.read_records
@@ -177,22 +218,28 @@ def test_probe_counts_distinct_post_cutoff_pairs_across_pages_without_disclosing
     first = [boundary, row("hidden", redacted=True), row("fixture"), alias, missing,
              row("wrong", source_owner="other"),
              row("other", ref_id="facts:other:x", cited_as=["facts:other:x"], source_owner="registry")]
-    page = {"data": {"items": first}, "page_info": {}}
+    page = {"data": {"items": first, "summary": {"complete": True, "references_truncated": False},
+                     "sources": {"research_demands": {"status": "ok", "truncated": False}}},
+            "page_info": {"total": len(first)}}
     failed = module["run"](lambda _: page, after)
     assert not failed["passed"] and not failed["skipped"] and failed["cited"] == []
     assert failed["citation_counts"] == dict(redacted=1, test=1, unresolved=3, non_search=1, visible=0)
-    page["page_info"]["next_page_token"] = "offset+1"
-    second = {"data": {"items": [*first, row("news")], "summary": {"references_truncated": True}}}
+    page["page_info"].update(next_page_token="offset+1", total=2 * len(first) + 1)
+    second = deepcopy(page)
+    second["page_info"]["next_page_token"] = None
+    second["data"]["items"].append(row("news"))
+    second["data"]["summary"] = {"complete": False, "references_truncated": True}
     paths = {module["PATH"]: page, module["PATH"] + "&page_token=offset%2B1": second}
     report = module["run"](paths.__getitem__, after)
-    assert report["passed"] and report["references_truncated"]
+    assert report["passed"] and report["references_truncated"] and not report["counts_complete"]
+    assert report["observed_demands_citing_non_test_excerpt"] == 1
     assert report["citation_counts"] == {**failed["citation_counts"], "visible": 1}
     assert report["cited"][0]["excerpt_ref_ids"] == ["evidence:search_excerpt:news"]
     assert "hidden" not in str(report) and "fixture" not in str(report)
     second["data"]["sources"] = {"research_demands": {"status": "denied"}}
     with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
         module["run"](paths.__getitem__, after)
-    second["data"].pop("sources")
+    second["data"]["sources"] = page["data"]["sources"]
     second["data"]["summary"] = {"incomplete": True, "sources_not_ok": ["research_demands"]}
     with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
         module["run"](paths.__getitem__, after)

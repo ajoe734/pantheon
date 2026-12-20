@@ -1548,6 +1548,35 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
             for i, ctx in enumerate((f"{topic} 財報摘要", f"{topic} 法說會", "市場動態"), start=1)
         ]
 
+    def test_search_http_detail_is_not_saved_and_timeout_still_fails(self):
+        probe = _load_case_file_relevance_probe()
+        for detail in ("private timeout", "private Timed Out"):
+            case, _ = self._compose_with_search(subject(), None, search_error=cf.OwnerUnavailable("http_504:" + detail))
+            self.assertEqual(case["groups"]["evidence"]["reason"], "search_gateway:http_504:timeout")
+            self.assertEqual(probe._judge(case)["why"], "search_timeout")
+
+    def test_empty_search_reason_requires_complete_counts_and_precedes_budget_trimming(self):
+        probe = _load_case_file_relevance_probe()
+        for response in (
+            {"results": [], "rejected_items_count": 0},
+            {"results": [], "results_incomplete": False},
+            {"results": [], "results_incomplete": False, "rejected_items_count": False},
+            {"results": [], "results_incomplete": False, "rejected_items_count": -1},
+        ):
+            case, _ = self._compose_with_search(subject(), response)
+            self.assertNotIn("reason", case["groups"]["evidence"])
+
+        hits = {"results": self._three_page_topic_results("2330"), "results_incomplete": False,
+                "rejected_items_count": 0}
+        full, _ = self._compose_with_search(subject(), hits)
+        self.assertEqual(probe._judge(full)["verdict"], "relevant")
+        trimmed, _ = self._compose_with_search(subject(), hits, budgets=cf.Budgets(max_total_chars=1))
+        evidence = trimmed["groups"]["evidence"]
+        self.assertEqual(evidence["items"], [])
+        self.assertTrue(evidence["truncated"])
+        self.assertNotIn("reason", evidence)
+        self.assertEqual(probe._failure_reason(evidence, probe._judge(trimmed)), "unknown")
+
     def test_duplicates_ranked_ahead_of_distinct_relevant_pages_keep_probe_relevant(self):
         probe = _load_case_file_relevance_probe()
         results = [
