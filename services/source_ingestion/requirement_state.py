@@ -451,7 +451,7 @@ def _market_snapshot_text(value: Any, *, field_name: str) -> str:
         raise MarketSnapshotStateError(str(exc)) from exc
 
 
-def _market_snapshot_timestamp(value: Any, *, field_name: str) -> str:
+def _market_snapshot_timestamp_dt(value: Any, *, field_name: str) -> datetime:
     text = _market_snapshot_text(value, field_name=field_name)
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -459,7 +459,29 @@ def _market_snapshot_timestamp(value: Any, *, field_name: str) -> str:
         raise MarketSnapshotStateError(f"{field_name} must be an ISO-8601 timestamp") from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return parsed.astimezone(timezone.utc)
+
+
+def _market_snapshot_timestamp(
+    value: Any,
+    *,
+    field_name: str,
+    preserve_microseconds: bool = False,
+) -> str:
+    parsed = _market_snapshot_timestamp_dt(value, field_name=field_name)
+    if not preserve_microseconds:
+        parsed = parsed.replace(microsecond=0)
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
+def _market_snapshot_observed_at(value: Any, *, dataset: str) -> str:
+    preserve = dataset == MINUTE_SNAPSHOT_DATASET
+    raw = value or (
+        datetime.now(timezone.utc).isoformat()
+        if preserve
+        else datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    )
+    return _market_snapshot_timestamp(raw, field_name="observed_at", preserve_microseconds=preserve)
 
 
 def _market_snapshot_symbol(value: Any) -> str:
@@ -735,7 +757,11 @@ class LatestMarketSnapshot:
         object.__setattr__(
             self,
             "observed_at",
-            _market_snapshot_timestamp(self.observed_at, field_name="observed_at"),
+            _market_snapshot_timestamp(
+                self.observed_at,
+                field_name="observed_at",
+                preserve_microseconds=(self.dataset == MINUTE_SNAPSHOT_DATASET),
+            ),
         )
         if self.schema_version != MARKET_SNAPSHOT_SCHEMA_VERSION:
             raise MarketSnapshotStateError("unsupported market snapshot schema")
@@ -1446,10 +1472,7 @@ class _MinuteProjectionTxn:
         )
         if days:
             self.shadow_targets.append((symbol, frozenset(excluded)))
-        observed = _market_snapshot_timestamp(
-            observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-            field_name="observed_at",
-        )
+        observed = _market_snapshot_observed_at(observed_at, dataset=dataset)
         taipei = timezone(timedelta(hours=8))
 
         def _session(point: MarketSnapshotPoint) -> str:
@@ -2664,10 +2687,7 @@ class LatestMarketSnapshotStore:
             if exclude_symbols
             else set()
         )
-        observed = _market_snapshot_timestamp(
-            observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-            field_name="observed_at",
-        )
+        observed = _market_snapshot_observed_at(observed_at, dataset=dataset)
         lookup = _market_snapshot_lookup_symbol(symbol)
         taipei = timezone(timedelta(hours=8))
 
@@ -2829,10 +2849,7 @@ class LatestMarketSnapshotStore:
         already understands, so no reader/writer rollout ordering is involved.
         """
         dataset = _snapshot_dataset(dataset)
-        observed = _market_snapshot_timestamp(
-            observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-            field_name="observed_at",
-        )
+        observed = _market_snapshot_observed_at(observed_at, dataset=dataset)
         wanted = sorted({_market_snapshot_lookup_symbol(sym) for sym in symbols})
         if not wanted:
             return []
@@ -3151,9 +3168,18 @@ class LatestMarketSnapshotStore:
         # as available earlier (or bump observed_at for evicted historical sessions).
         snapshot_observed = observed
         if dataset == MINUTE_SNAPSHOT_DATASET:
-            if prior is not None and (not incoming_retained or prior.observed_at > observed):
+            if prior is not None and (
+                not incoming_retained
+                or _market_snapshot_timestamp_dt(prior.observed_at, field_name="observed_at")
+                > _market_snapshot_timestamp_dt(observed, field_name="observed_at")
+            ):
                 snapshot_observed = prior.observed_at
-        elif dataset != DAILY_SNAPSHOT_DATASET and prior is not None and prior.observed_at > observed:
+        elif (
+            dataset != DAILY_SNAPSHOT_DATASET
+            and prior is not None
+            and _market_snapshot_timestamp_dt(prior.observed_at, field_name="observed_at")
+            > _market_snapshot_timestamp_dt(observed, field_name="observed_at")
+        ):
             snapshot_observed = prior.observed_at
         candidate = LatestMarketSnapshot(
             symbol=symbol,
@@ -3211,10 +3237,7 @@ class LatestMarketSnapshotStore:
             else frozenset()
         )
         run_id = _market_snapshot_text(ingest_run_id, field_name="ingest_run_id")
-        observed = _market_snapshot_timestamp(
-            observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-            field_name="observed_at",
-        )
+        observed = _market_snapshot_observed_at(observed_at, dataset=dataset)
         connector_market: str | None = None
         if dataset == MINUTE_SNAPSHOT_DATASET:
             if connector is not None:

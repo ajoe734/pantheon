@@ -23,7 +23,7 @@ persisted sidecar schema.  Extending that schema is outside this module's scope.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
 
@@ -218,6 +218,14 @@ def _record_version(rec: Mapping[str, Any]) -> tuple[datetime, datetime] | None:
     if reconciled_at is None or bar_availability_ts is None:
         return None
     return (reconciled_at, bar_availability_ts)
+
+
+def _max_bar_availability_ts(rows: Iterable[Mapping[str, Any]]) -> str:
+    def _key(ts: str) -> tuple[bool, datetime, str]:
+        parsed = _parse_ts(ts)
+        return (parsed is not None, parsed or datetime.min.replace(tzinfo=timezone.utc), ts)
+
+    return max((str(r["bar_availability_ts"]) for r in rows), key=_key)
 
 
 def _published_session_sources(
@@ -531,7 +539,7 @@ def project_reconciled_minute_snapshots(
                         }
                     )
                 content_ref = f"intraday-store://{DATASET}/{day}/{c.source_symbol}?sha256={c.sha}"
-                observed_at = max(str(r["bar_availability_ts"]) for r in c.rows)
+                observed_at = _max_bar_availability_ts(c.rows)
                 batch = txn.append_normalized_records(
                     [_record(r, symbol=projected_symbol, content_ref=content_ref) for r in c.rows],
                     ingest_run_id=ingest_run_id or f"intraday-reconcile-{day}",

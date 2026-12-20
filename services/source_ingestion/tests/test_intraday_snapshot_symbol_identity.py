@@ -5435,3 +5435,321 @@ def test_dual_busy_retry_withdraw_sessions_and_ambiguous_sources(
     snap_5.reload()
     assert snap_5.snapshot_current_stats()["mismatch_count"] == 0
     assert snap_5._shadow_error is None
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_minute_observed_at_preserves_subsecond_precision_and_pit_admission(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    from services.execution.lean_runtime.intraday_settlement import (
+        REASON_BAR_NOT_AVAILABLE,
+        IntradayWindowError,
+        plan_next_session_decision,
+    )
+    from services.source_ingestion.intraday_snapshot_projection import _max_bar_availability_ts
+
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    exact_ts = f"{DAY}T09:00:00.987654Z"
+    mid_ts = f"{DAY}T09:00:00.500000Z"
+    whole_ts = f"{DAY}T09:00:00Z"
+    later_ts = f"{DAY}T09:00:00.999999Z"
+    now_us = NOW.replace(microsecond=987654)
+
+    # 1. Fresh write & reload across run_files (2330.TWSE and 6488.TWO, 271 bars each).
+    mod_a = _load_source_main(monkeypatch, tmp_path / "fresh_svc")
+    client_a = TestClient(mod_a.app)
+    snap_a = mod_a.runtime.latest_market_snapshot_store
+    istore_a = _store(tmp_path / "fresh_intraday")
+    twse_rows = _bars("2330", DAY, close=104.0)
+    tpex_rows = _bars("6488", DAY, close=108.0)
+    istore_a.put_symbol_day("2330", DAY, twse_rows)
+    istore_a.put_symbol_day("6488", DAY, tpex_rows)
+    off_a = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "fresh_off",
+            [
+                _line(_quote("2330.TWSE", close=104.0, high=110.0, low=95.0, open=100.0)),
+                _line(_quote("6488.TWO", close=108.0, high=110.0, low=95.0, open=100.0)),
+            ],
+        ),
+        reader="run_files",
+    )
+    rep_a: dict[str, Any] = {}
+    res_a = reconcile_day(
+        istore_a,
+        off_a,
+        DAY,
+        CFG,
+        symbols=["2330", "6488"],
+        clock=lambda: now_us,
+        snapshot_store=snap_a,
+        projection_report=rep_a,
+    )
+    by_sym_a = {r.symbol: r for r in res_a}
+    assert by_sym_a["2330"].outcome == "pass" and by_sym_a["2330"].bar_availability_ts == exact_ts
+    assert by_sym_a["6488"].outcome == "pass" and by_sym_a["6488"].bar_availability_ts == exact_ts
+    assert rep_a["updated_snapshot_count"] == 2
+
+    def _assert_fresh_view(label: str) -> None:
+        for base_sym, valid_aliases, wrong_aliases, exp_rows in (
+            ("2330", ("2330", "2330.TWSE", "2330.TW"), ("2330.TPEX", "2330.TWO"), twse_rows),
+            ("6488", ("6488", "6488.TPEX", "6488.TWO"), ("6488.TWSE", "6488.TW"), tpex_rows),
+        ):
+            base_resp = _get(client_a, base_sym)
+            assert base_resp.status_code == 200, (mode, label, base_sym, base_resp.text)
+            base_body = base_resp.json()
+            assert base_body["observed_at"] == exact_ts == by_sym_a[base_sym].bar_availability_ts, (
+                mode,
+                label,
+                base_sym,
+                base_body["observed_at"],
+            )
+            assert base_body["closes"] == [r["close"] for r in exp_rows][-60:]
+            for alias in valid_aliases:
+                resp = _get(client_a, alias)
+                assert resp.status_code == 200, (mode, label, alias, resp.text)
+                assert resp.json()["symbol"] == alias
+                assert resp.json()["observed_at"] == exact_ts
+                assert _body_without_symbol(resp.json()) == _body_without_symbol(base_body)
+            for wrong in wrong_aliases:
+                assert _get(client_a, wrong).status_code == 404, (mode, label, wrong)
+            # Both ground-truth bar_availability_ts and API observed_at reject 09:00:00.500000Z.
+            for label_ts, avail_ts in (
+                ("truth", by_sym_a[base_sym].bar_availability_ts),
+                ("api", base_body["observed_at"]),
+            ):
+                with pytest.raises(IntradayWindowError) as exc_info:
+                    plan_next_session_decision(
+                        event_time=base_body["event_time"],
+                        bar_availability_ts=avail_ts,
+                        decision_time=mid_ts,
+                        bar_frequency="1m",
+                    )
+                assert exc_info.value.reason == REASON_BAR_NOT_AVAILABLE, (mode, label, base_sym, label_ts)
+            admitted = plan_next_session_decision(
+                event_time=base_body["event_time"],
+                bar_availability_ts=base_body["observed_at"],
+                decision_time=exact_ts,
+                bar_frequency="1m",
+            )
+            assert admitted.bar_frequency == "1m"
+        if mode == "dual":
+            assert snap_a.snapshot_current_stats()["mismatch_count"] == 0, (mode, label)
+
+    _assert_fresh_view("before_reload")
+    snap_a.reload()
+    _assert_fresh_view("after_reload")
+    reopened_a = LatestMarketSnapshotStore(snap_a.path, store_mode=mode)
+    for alias in ("2330", "2330.TWSE", "2330.TW", "6488", "6488.TPEX", "6488.TWO"):
+        got = reopened_a.get(alias, MINUTE_SNAPSHOT_DATASET)
+        assert got is not None and got.observed_at == exact_ts, (mode, alias)
+    for wrong in ("2330.TPEX", "2330.TWO", "6488.TWSE", "6488.TW"):
+        assert reopened_a.get(wrong, MINUTE_SNAPSHOT_DATASET) is None, (mode, wrong)
+
+    # 2. Same-second correction once + identical replay zero writes + reload + alias regression.
+    mod_b = _load_source_main(monkeypatch, tmp_path / "corr_svc")
+    client_b = TestClient(mod_b.app)
+    snap_b = mod_b.runtime.latest_market_snapshot_store
+    istore_b = _store(tmp_path / "corr_intraday")
+    istore_b.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    off_b1 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "corr_off_1",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0, available_time=f"{DAY}T06:30:00Z"))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_b2 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "corr_off_2",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0, available_time=f"{DAY}T06:31:00Z"))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    rep_b1: dict[str, Any] = {}
+    res_b1 = reconcile_day(
+        istore_b, off_b1, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_b, projection_report=rep_b1
+    )
+    assert [r.outcome for r in res_b1] == ["pass"] and res_b1[0].unchanged is False
+    assert res_b1[0].bar_availability_ts == whole_ts
+    assert rep_b1["updated_snapshot_count"] == 1
+    assert _get(client_b, "2330").json()["observed_at"] == whole_ts
+
+    rep_b2: dict[str, Any] = {}
+    res_b2 = reconcile_day(
+        istore_b, off_b2, DAY, CFG, symbols=["2330"], clock=lambda: now_us, snapshot_store=snap_b, projection_report=rep_b2
+    )
+    assert [r.outcome for r in res_b2] == ["pass"] and res_b2[0].unchanged is False
+    assert res_b2[0].bar_availability_ts == exact_ts
+    assert rep_b2["updated_snapshot_count"] == 1
+    assert rep_b2["withdrawn"] == []
+
+    def _assert_corr_view(label: str) -> None:
+        for alias in ("2330", "2330.TWSE", "2330.TW"):
+            resp = _get(client_b, alias)
+            assert resp.status_code == 200, (mode, label, alias, resp.text)
+            body = resp.json()
+            assert body["observed_at"] == exact_ts, (mode, label, alias, body["observed_at"])
+        for wrong in ("2330.TPEX", "2330.TWO"):
+            assert _get(client_b, wrong).status_code == 404, (mode, label, wrong)
+        event_time = _get(client_b, "2330").json()["event_time"]
+        with pytest.raises(IntradayWindowError) as exc_info:
+            plan_next_session_decision(
+                event_time=event_time,
+                bar_availability_ts=exact_ts,
+                decision_time=mid_ts,
+                bar_frequency="1m",
+            )
+        assert exc_info.value.reason == REASON_BAR_NOT_AVAILABLE
+        assert (
+            plan_next_session_decision(
+                event_time=event_time,
+                bar_availability_ts=exact_ts,
+                decision_time=exact_ts,
+                bar_frequency="1m",
+            ).bar_frequency
+            == "1m"
+        )
+        if mode == "dual":
+            assert snap_b.snapshot_current_stats()["mismatch_count"] == 0, (mode, label)
+
+    _assert_corr_view("before_reload")
+    snap_b.reload()
+    _assert_corr_view("after_reload")
+
+    lines_b = _journal_line_count(snap_b) if mode != "sqlite" else None
+    changes_b = snap_b._backend.total_changes() if mode != "journal" else None
+    rep_b3: dict[str, Any] = {}
+    res_b3 = reconcile_day(
+        istore_b,
+        off_b2,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap_b,
+        projection_report=rep_b3,
+    )
+    assert [r.outcome for r in res_b3] == ["pass"] and res_b3[0].unchanged is True
+    assert res_b3[0].bar_availability_ts == exact_ts
+    assert rep_b3["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(snap_b) == lines_b
+    if mode != "journal":
+        assert snap_b._backend.total_changes() == changes_b
+    snap_b.reload()
+    _assert_corr_view("after_replay_reload")
+
+    # 3. Chronological comparison of fractional vs non-fractional UTC timestamps & non-backdating.
+    current_snap = snap_b.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET)
+    assert current_snap is not None
+    last_pt = current_snap.points[-1]
+    replay_rec = SimpleNamespace(
+        source_id=last_pt.source_id,
+        connector_id=last_pt.connector_id,
+        content_ref=last_pt.content_ref,
+        is_rejected=False,
+        created_at=exact_ts,
+        metadata={
+            "normalized_row": {
+                "dataset": MINUTE_SNAPSHOT_DATASET,
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "close": last_pt.close,
+                "event_time": last_pt.event_time,
+            },
+            "dataset": MINUTE_SNAPSHOT_DATASET,
+        },
+    )
+    for earlier_or_eq in (
+        whole_ts,
+        mid_ts,
+        f"{DAY}T09:00:00.987654+00:00",
+        f"{DAY}T17:00:00.987654+08:00",
+    ):
+        batch_noop = snap_b.append_normalized_records(
+            [replay_rec],
+            ingest_run_id=last_pt.ingest_run_id,
+            observed_at=earlier_or_eq,
+            dataset=MINUTE_SNAPSHOT_DATASET,
+        )
+        assert batch_noop["updated_snapshot_count"] == 0, (mode, earlier_or_eq)
+        assert snap_b.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET).observed_at == exact_ts
+        if mode != "sqlite":
+            assert _journal_line_count(snap_b) == lines_b
+        if mode != "journal":
+            assert snap_b._backend.total_changes() == changes_b
+
+    batch_later = snap_b.append_normalized_records(
+        [replay_rec],
+        ingest_run_id=last_pt.ingest_run_id,
+        observed_at=later_ts,
+        dataset=MINUTE_SNAPSHOT_DATASET,
+    )
+    assert batch_later["updated_snapshot_count"] == 1
+    assert snap_b.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET).observed_at == later_ts
+    snap_b.reload()
+    assert snap_b.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET).observed_at == later_ts
+    lines_after_later = _journal_line_count(snap_b) if mode != "sqlite" else None
+    changes_after_later = snap_b._backend.total_changes() if mode != "journal" else None
+    assert (
+        snap_b.append_normalized_records(
+            [replay_rec],
+            ingest_run_id=last_pt.ingest_run_id,
+            observed_at=later_ts,
+            dataset=MINUTE_SNAPSHOT_DATASET,
+        )["updated_snapshot_count"]
+        == 0
+    )
+    if mode != "sqlite":
+        assert _journal_line_count(snap_b) == lines_after_later
+    if mode != "journal":
+        assert snap_b._backend.total_changes() == changes_after_later
+
+    assert _max_bar_availability_ts([{"bar_availability_ts": whole_ts}, {"bar_availability_ts": exact_ts}]) == exact_ts
+    assert _max_bar_availability_ts([{"bar_availability_ts": exact_ts}, {"bar_availability_ts": whole_ts}]) == exact_ts
+
+    # 4. Daily and other non-1m frequencies keep whole-second observed_at truncation.
+    daily_rec = SimpleNamespace(
+        source_id="official-fixture",
+        connector_id="tw-official-daily",
+        content_ref="fixture://daily/2330",
+        is_rejected=False,
+        created_at=exact_ts,
+        metadata={
+            "normalized_row": {
+                "dataset": DAILY_SNAPSHOT_DATASET,
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "close": 104.0,
+                "event_time": f"{DAY}T05:30:00Z",
+                "market": "TW",
+            },
+            "dataset": DAILY_SNAPSHOT_DATASET,
+        },
+    )
+    d1 = snap_b.append_normalized_records([daily_rec], ingest_run_id="daily-r1", observed_at=exact_ts)
+    assert d1["updated_snapshot_count"] == 1
+    assert snap_b.get("2330.TWSE", DAILY_SNAPSHOT_DATASET).observed_at == whole_ts
+    d2 = snap_b.append_normalized_records([daily_rec], ingest_run_id="daily-r1", observed_at=later_ts)
+    assert d2["updated_snapshot_count"] == 0
+    assert snap_b.get("2330.TWSE", DAILY_SNAPSHOT_DATASET).observed_at == whole_ts
+
+    snap_5m = LatestMarketSnapshot(
+        symbol="2330.TWSE",
+        points=(
+            MarketSnapshotPoint(
+                event_time=f"{DAY}T05:30:00Z",
+                close=104.0,
+                source_id="finmind:TaiwanStockKBar",
+                connector_id="tw-finmind-kbar-1m",
+                content_ref=f"intraday-store://tw_price_1m/{DAY}/2330?sha256={'a' * 64}",
+                ingest_run_id="r5m",
+            ),
+        ),
+        observed_at=exact_ts,
+        dataset="tw_price_5m",
+    )
+    assert snap_5m.observed_at == whole_ts
