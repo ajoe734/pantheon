@@ -601,6 +601,97 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
     assert all(r['status'] == 'failed' for r in module.store.list_runs())
 
 
+def test_weekend_search_receipts_and_latest_run(tmp_path, monkeypatch, configured_owners):
+    """Replay the weekday caller through Research and both BFF readers on recorded bars."""
+    from unittest.mock import Mock
+
+    from acceptance.discovery_pipeline_day import stage_template_search
+    from services.control_plane.bff.console_gap import alpha_factory
+    from services.control_plane.bff.research.routes import tasks
+    from services.control_plane.cron.workflows import PERSONA_DAILY_CYCLE_WORKFLOW
+    from services.research.alpha_replication import admission
+
+    assert PERSONA_DAILY_CYCLE_WORKFLOW.schedule == '0 10 * * 1-5'
+    friday = datetime(2026, 12, 18, 10, 16, 44, tzinfo=timezone.utc)
+    now = friday - timedelta(days=1)
+    monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
+    monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
+    service = _load_service_module(data_dir=str(tmp_path / 'research'))
+    store = service.research_demand_store
+    monkeypatch.setattr(store, '_now', lambda: now)
+    monkeypatch.setattr(service, 'utc_now', lambda: now.strftime('%Y-%m-%dT%H:%M:%SZ'))
+    store.open('tenant-a', BODY)
+    context = {'dataset': attested_view(history_days=120), 'universe': ['2330.TW', '0050.TW'],
+               'templates': entries('qlib_alpha158:KMID', 'qlib_alpha158:ROC5')}
+    loader = Mock(side_effect=[context, ValueError('market_boundary_empty'), context])
+    monkeypatch.setattr(service, '_template_search_context', loader)
+    evaluate = Mock(wraps=admission.evaluate_template_candidate)
+    monkeypatch.setattr(admission, 'evaluate_template_candidate', evaluate)
+
+    def board(runs):
+        row, = store.list('tenant-a')
+        return {'data': {'discovered': [alpha_factory._demand_item(row, {})],
+                         'scaffolded': alpha_factory._search_items([row], runs, {})},
+                'meta': {'surfaces': {k: {'status': 'ok'} for k in ('alpha_factory_demands', 'alpha_factory_runs')}}}
+
+    def reconcile():
+        service.reconcile_persona_research_demands({'persona_id': BODY['persona_id']}, tenant_id='tenant-a')
+        runs = service.store.list_runs()
+        latest = max(runs, key=lambda r: r['created_at'])
+        for worker in threading.enumerate():
+            if worker.name == 'retrain-executor-' + latest['run_id']:
+                worker.join(30)
+                assert not worker.is_alive()
+        run = service.get_run(latest['run_id'])
+        row, = store.list('tenant-a')
+        result = row['discovery']['template_search']
+        assert run['template_search'] == {'demand_ref': row['demand_id'], **result}
+        assert tasks._project_demand(row, None)['last_template_search_reason'] == result['reason']
+        item, = board(service.store.list_runs())['data']['scaffolded']
+        assert item['latest_run_id'] == run['run_id']
+        assert item['latest_at'] == run['completed_at'] == service.utc_now()
+        assert item['templates_attempted'] == result['templates_attempted']
+        assert item['attempt_count'] == len(runs) == loader.call_count
+        return item, result['attempts']
+
+    assert stage_template_search(board([]), friday - timedelta(seconds=1))['status'] == 'not_due'
+    assert stage_template_search(board([]), friday)['reason'] == 'open_demands_never_searched'
+    now = friday
+    first, original = reconcile()
+    assert first['reason_code'] == 'run_budget_exhausted'
+    assert first['templates_attempted'] == evaluate.call_count == len(original) == 1
+    aid, = original
+    assert original[aid]['attempt_day'] == '2026-12-18'
+    friday_runs = service.store.list_runs()
+
+    # No weekend reconcile. Reading at or across 48h cannot advance the owner's timestamp.
+    for age in (timedelta(days=1), timedelta(hours=48), timedelta(hours=48, seconds=1)):
+        now = friday + age
+        assert board(service.store.list_runs())['data']['scaffolded'] == [first]
+        assert loader.call_count == evaluate.call_count == 1
+
+    now = friday + timedelta(days=3)
+    failed, retained = reconcile()
+    assert failed['outcome'] == 'failed' and failed['templates_attempted'] == 0
+    assert retained == original and evaluate.call_count == 1
+    now += timedelta(minutes=1)
+    latest, receipts = reconcile()
+    assert latest['outcome'] == 'completed' and latest['templates_attempted'] == 1
+    assert latest['attempt_count'] == 3 and len(receipts) == evaluate.call_count == 2
+    assert receipts[aid] == original[aid]
+    assert {r['attempt_day'] for r in receipts.values()} == {'2026-12-18', '2026-12-21'}
+    assert len({r['template_id'] for r in receipts.values()}) == 2
+    assert all('reused_from' not in r for r in receipts.values())
+    assert {call.kwargs['artifact']['artifact_id'] for call in evaluate.call_args_list} == set(receipts)
+    # A stale run page still shows Friday even alongside a demand with Monday's receipt.
+    assert board(friday_runs)['data']['scaffolded'] == [first]
+    # Use Monday to Wednesday for the probe boundary, independent of weekend policy.
+    current = board(service.store.list_runs())
+    limit = now + timedelta(hours=48)
+    assert stage_template_search(current, limit)['status'] == 'passed'
+    assert stage_template_search(current, limit + timedelta(seconds=1))['reason'] == 'last_search_stale'
+
+
 def test_template_runs_use_existing_resume_retry_capacity_and_cancel(tmp_path, monkeypatch, configured_owners):
     module = _load_service_module(data_dir=str(tmp_path))
     row = module.research_demand_store.open('tenant-a', BODY)
