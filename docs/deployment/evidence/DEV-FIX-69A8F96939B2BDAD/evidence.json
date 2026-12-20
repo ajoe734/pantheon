@@ -2,31 +2,48 @@
   "task_id": "DEV-FIX-69A8F96939B2BDAD",
   "origin_task": "INTRADAY-DAILY-RECONCILE-20261111",
   "common_issue": "intraday-snapshot-symbol-identity",
-  "status": "blocked_pending_out_of_scope_acceptance_fixture",
+  "status": "ready_for_independent_review",
   "hosted_evidence": false,
-  "base_commit": "161b693b065ed9dd2e04114235eb14be74a482bd",
-  "previous_base": "4090ffd7fb69f97d81fd37ec825776c740285069",
+  "base_commit": "9dc10d434080966a4714e828a3810659685c4a7a",
+  "previous_base": "161b693b065ed9dd2e04114235eb14be74a482bd",
   "dev5_merge_commit": "2c2073d3df925804d8220c5101937a3c7f093dc1",
   "dev6_merge_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
   "dev9_merge_commit": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
+  "pr9097_merge_commit": "9dc10d434080966a4714e828a3810659685c4a7a",
   "preserved_anchor_commit": "bae467d6588c08fef8987e85ca2fd178c437dbae",
-  "preserved_anchor_commits": ["803a0751c17cb9348c800e668f9421490b1d043f", "b255d0c51f3a19d13d51b427bf396dc5e824434d", "4c7c3f1ffc6897362b002673f564ad2d91a09180", "bae467d6588c08fef8987e85ca2fd178c437dbae", "66038b22be9ef26e76bea32e05ec1140e04a3103", "6ff971ef7de39387873f9a6fbc5bb209f693915d", "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9", "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "479a13a6392e4d051cf2b705dde405b339eeadc0", "30043696c73672d1f415bf0debf0f270677f0500", "38feed81ac1db164c07c32cedd7fc6b4300a36c6", "50ae2fb867adeadeecebad274f72619b81d87b77", "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "3c10265c687454d9cfbac5425e65deaaf7ef4301", "b0596d5be1886d46ea99755ce5424120e1deafca", "51451b59a56cad4228489f6c7e9074403eeeb8c9", "62aa131e2894492120bc1ccd33e0508b271353da", "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2", "cb023dee18493ce0188a5fbc084bba9e406c3c9d", "e78ef260d33a5774321f71921a137afcb04457bf", "4f3982bf9600a5e4a73bd187bff30781db1d1220", "0729b4712f4719441703dfcf8063c767100928a4"],
-  "merge_commit": "a8ec5a68215d90c9e395d2454386b0d3911e5da0",
+  "preserved_anchor_commits": [
+    "803a0751c17cb9348c800e668f9421490b1d043f",
+    "b255d0c51f3a19d13d51b427bf396dc5e824434d",
+    "4c7c3f1ffc6897362b002673f564ad2d91a09180",
+    "bae467d6588c08fef8987e85ca2fd178c437dbae",
+    "66038b22be9ef26e76bea32e05ec1140e04a3103",
+    "6ff971ef7de39387873f9a6fbc5bb209f693915d",
+    "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9",
+    "d9dd9692e3df958f53d1eeab6145bba9f62b4f98",
+    "479a13a6392e4d051cf2b705dde405b339eeadc0",
+    "30043696c73672d1f415bf0debf0f270677f0500",
+    "38feed81ac1db164c07c32cedd7fc6b4300a36c6",
+    "50ae2fb867adeadeecebad274f72619b81d87b77",
+    "53eb1ff98e867b7568bc1474f56f407cf9ed2356",
+    "3c10265c687454d9cfbac5425e65deaaf7ef4301",
+    "b0596d5be1886d46ea99755ce5424120e1deafca",
+    "51451b59a56cad4228489f6c7e9074403eeeb8c9",
+    "62aa131e2894492120bc1ccd33e0508b271353da",
+    "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2",
+    "cb023dee18493ce0188a5fbc084bba9e406c3c9d",
+    "e78ef260d33a5774321f71921a137afcb04457bf",
+    "4f3982bf9600a5e4a73bd187bff30781db1d1220",
+    "0729b4712f4719441703dfcf8063c767100928a4",
+    "a56ecbdf8337e3a4dcb837afdf7aac0e6bcd5d5c"
+  ],
+  "merge_commit": "f1a45b816e303bb35b5b23211e9dfae00a1382b7",
   "review_remediation": {
     "reopened_pr": 9080,
     "reopened_heads": ["66038b22be9ef26e76bea32e05ec1140e04a3103", "6ff971ef7de39387873f9a6fbc5bb209f693915d", "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "479a13a6392e4d051cf2b705dde405b339eeadc0", "30043696c73672d1f415bf0debf0f270677f0500", "38feed81ac1db164c07c32cedd7fc6b4300a36c6", "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "3c10265c687454d9cfbac5425e65deaaf7ef4301", "b0596d5be1886d46ea99755ce5424120e1deafca", "51451b59a56cad4228489f6c7e9074403eeeb8c9", "62aa131e2894492120bc1ccd33e0508b271353da", "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2", "cb023dee18493ce0188a5fbc084bba9e406c3c9d", "e78ef260d33a5774321f71921a137afcb04457bf", "4f3982bf9600a5e4a73bd187bff30781db1d1220", "0729b4712f4719441703dfcf8063c767100928a4"],
     "reviewer": "Codex",
     "findings": [
-      {
-        "id": "exchange-correction-stale-venue",
-        "reopened_head": "66038b22be9ef26e76bea32e05ec1140e04a3103",
-        "fix": "Added optional exclude_symbols to withdraw_sessions (sqlite/journal/dual) and withdrew superseded venue/bare session data on exchange correction while withholding conflicting same-batch pass entries."
-      },
-      {
-        "id": "minute-point-explicit-exchange-contradiction",
-        "reopened_head": "66038b22be9ef26e76bea32e05ec1140e04a3103",
-        "fix": "Added _minute_explicit_exchange and rejected contradictory explicit exchange tokens across row/metadata/default_market before canonical_market_context."
-      },
+      {"id": "exchange-correction-stale-venue", "reopened_head": "66038b22be9ef26e76bea32e05ec1140e04a3103", "fix": "Added optional exclude_symbols to withdraw_sessions (sqlite/journal/dual) and withdrew superseded venue/bare session data on exchange correction while withholding conflicting same-batch pass entries."},
+      {"id": "minute-point-explicit-exchange-contradiction", "reopened_head": "66038b22be9ef26e76bea32e05ec1140e04a3103", "fix": "Added _minute_explicit_exchange and rejected contradictory explicit exchange tokens across row/metadata/default_market before canonical_market_context."},
       {
         "id": "projection-source-shard-bare-rewrite",
         "reopened_head": "6ff971ef7de39387873f9a6fbc5bb209f693915d",
@@ -42,16 +59,8 @@
         "reopened_head": "d9dd9692e3df958f53d1eeab6145bba9f62b4f98",
         "fix": "Added keyword-only replace_sessions to LatestMarketSnapshotStore._project_symbol and append_normalized_records (rejecting DAILY_SNAPSHOT_DATASET) dropping prior points matching taipei_date(point.event_time) in replace_sessions before merging incoming points. project_reconciled_minute_snapshots now passes replace_sessions=(res.session_date,) so same-key same-day re-projection atomically replaces all minute points of that trading day in a single write while preserving other dates, idempotency, and PIT observed_at protection."
       },
-      {
-        "id": "daily-market-precedence-and-whitespace-invariance",
-        "reopened_head": "d9dd9692e3df958f53d1eeab6145bba9f62b4f98",
-        "fix": "Scoped multi-market extra_markets and whitespace-fail-closed extraction strictly to tw_price_1m, restoring base 6cc999ade7 precedence and whitespace stripping for daily and other datasets."
-      },
-      {
-        "id": "explicit-exchange-isolated-withdrawal",
-        "reopened_head": "479a13a6392e4d051cf2b705dde405b339eeadc0",
-        "fix": "Replaced bare-stripping _withdraw with _withdraw_result: explicit .TWSE/.TPEX/.TWO failures only withdraw that exact exchange (never the sibling exchange), bare failures exclude planned/other-active-shard targets, and non-venue suffixed symbols (e.g. .TW) only withdraw snapshots owned by that exact source_symbol."
-      },
+      {"id": "daily-market-precedence-and-whitespace-invariance", "reopened_head": "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "fix": "Scoped multi-market extra_markets and whitespace-fail-closed extraction strictly to tw_price_1m, restoring base 6cc999ade7 precedence and whitespace stripping for daily and other datasets."},
+      {"id": "explicit-exchange-isolated-withdrawal", "reopened_head": "479a13a6392e4d051cf2b705dde405b339eeadc0", "fix": "Replaced bare-stripping _withdraw with _withdraw_result: explicit .TWSE/.TPEX/.TWO failures only withdraw that exact exchange (never the sibling exchange), bare failures exclude planned/other-active-shard targets, and non-venue suffixed symbols (e.g. .TW) only withdraw snapshots owned by that exact source_symbol."},
       {
         "id": "same-key-same-day-single-source-resolution",
         "reopened_head": "479a13a6392e4d051cf2b705dde405b339eeadc0",
@@ -87,11 +96,7 @@
         "reopened_head": "53eb1ff98e867b7568bc1474f56f407cf9ed2356",
         "fix": "Moved sidecar read_record/_result_matches_record verification, hash-verified read_reconciled_rows loading (including reconciled_at consistency check and rec_now stale-sidecar recheck on missing/mismatched rows), and candidate grouping inside store.run_minute_projection_transaction before any withdrawal or publication (may_write=bool(raw_passed)), leaving #9009 untouched."
       },
-      {
-        "id": "dual-mode-flock-serialized-shadow-apply",
-        "reopened_head": "53eb1ff98e867b7568bc1474f56f407cf9ed2356",
-        "fix": "Moved directory fsync and _shadow_apply inside fcntl.flock(LOCK_EX) in both run_minute_projection_transaction and append_normalized_records (matching withdraw_sessions/withdraw_symbols), and updated _push_snapshots to apply combined upserts+deletes in a single atomic SQLite transaction when len(items)+len(deletes) <= 500."
-      },
+      {"id": "dual-mode-flock-serialized-shadow-apply", "reopened_head": "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "fix": "Moved directory fsync and _shadow_apply inside fcntl.flock(LOCK_EX) in both run_minute_projection_transaction and append_normalized_records (matching withdraw_sessions/withdraw_symbols), and updated _push_snapshots to apply combined upserts+deletes in a single atomic SQLite transaction when len(items)+len(deletes) <= 500."},
       {
         "id": "out-of-batch-supersede-before-conflict-ambiguity",
         "reopened_head": "3c10265c687454d9cfbac5425e65deaaf7ef4301",
@@ -165,7 +170,15 @@
       "result_symbol": "2330",
       "official_market": "TWSE",
       "live_symbols_tw_price_1m": ["2330"],
-      "projection_report": {"schema_version": "tw_price_1m_snapshot_projection.v1", "dataset": "tw_price_1m", "projected_symbol_days": 1, "updated_snapshot_count": 1, "withheld": [], "withdrawn": [], "skipped_outcome_counts": {}},
+      "projection_report": {
+        "schema_version": "tw_price_1m_snapshot_projection.v1",
+        "dataset": "tw_price_1m",
+        "projected_symbol_days": 1,
+        "updated_snapshot_count": 1,
+        "withheld": [],
+        "withdrawn": [],
+        "skipped_outcome_counts": {}
+      },
       "get_latest_1m": {
         "2330": {"http_status": 200, "symbol": "2330"},
         "2330.TWSE": {"http_status": 404, "symbol": null},
@@ -178,14 +191,20 @@
     },
     "after": {
       "method": "Offline probe after fix: 271 bars each for 2330 (official 2330.TWSE, close 104.0), 6488 (official 6488.TWO, close 108.0), and 2317 (official bare 2317 with coarse market='TW', close 104.0) through reconcile_day(..., snapshot_store=...) and GET /api/source-ingest/snapshots/latest?frequency=1m.",
-      "results": {"2330": {"outcome": "pass", "official_market": "TWSE"}, "6488": {"outcome": "pass", "official_market": "TPEX"}, "2317": {"outcome": "pass", "official_market": null}},
+      "results": {
+        "2330": {"outcome": "pass", "official_market": "TWSE"},
+        "6488": {"outcome": "pass", "official_market": "TPEX"},
+        "2317": {"outcome": "pass", "official_market": null}
+      },
       "live_symbols_tw_price_1m": ["2330.TWSE", "6488.TPEX"],
       "projection_report": {
         "schema_version": "tw_price_1m_snapshot_projection.v1",
         "dataset": "tw_price_1m",
         "projected_symbol_days": 2,
         "updated_snapshot_count": 2,
-        "withheld": [{"symbol": "2317", "session_date": "2026-11-10", "reason": "unknown_official_market"}],
+        "withheld": [
+          {"symbol": "2317", "session_date": "2026-11-10", "reason": "unknown_official_market"}
+        ],
         "withdrawn": [],
         "skipped_outcome_counts": {}
       },
@@ -259,82 +278,66 @@
   },
   "verification": {
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
-    "batch_1a_symbol_identity": {
-      "verified_at_state": "c25b5ba6e6",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py --tb=short",
-      "passed": 99,
+    "batch_1_readmission_12": {"verified_at_state": "f1a45b816e (merged origin/dev 9dc10d4340 incl. PR #9097)", "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short <12 _setup_readmitted_d_day node IDs in acceptance/test_intraday_hosted_native_records.py>", "passed": 12, "failed": 0, "skipped": 0, "duration_seconds": 23.93, "exit_code": 0},
+    "batch_2_native_records_full": {"verified_at_state": "f1a45b816e", "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --tb=short acceptance/test_intraday_hosted_native_records.py", "passed": 101, "failed": 0, "skipped": 0, "duration_seconds": 132.41, "exit_code": 0},
+    "batch_3_market_identity_controls_9": {
+      "verified_at_state": "f1a45b816e",
+      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py::test_reconcile_day_twse_and_tpex_unify_bare_and_valid_aliases_and_reject_wrong_market services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py::test_unknown_coarse_and_conflicting_identity_are_withheld_and_never_default_to_twse",
+      "passed": 9,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 207.56,
-      "exit_code": 0,
-      "note": "Includes test_dual_busy_cross_instance_live_symbols_and_retention_consistency and targeted 3-test run (37.36s)."
+      "duration_seconds": 24.56,
+      "exit_code": 0
     },
-    "batch_1b_intraday_and_grading": {
-      "verified_at_state": "c25b5ba6e6",
+    "batch_4_symbol_identity_full": {"verified_at_state": "f1a45b816e", "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py --tb=short", "passed": 99, "failed": 0, "skipped": 0, "duration_seconds": 211.27, "exit_code": 0, "note": "Includes dual cross-instance withdrawal, post-lock recovery, live_symbols, retention consistency, unknown-market rejection, and legacy split-key removal checks."},
+    "batch_5_intraday_and_grading": {
+      "verified_at_state": "f1a45b816e",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
       "passed": 236,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 71.87,
+      "duration_seconds": 80.99,
       "exit_code": 0
     },
-    "batch_2a_snapshot_isolation_and_state": {
-      "verified_at_state": "c25b5ba6e6",
+    "batch_6_snapshot_isolation_and_state": {
+      "verified_at_state": "f1a45b816e",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_market_snapshot_compact_encoding.py services/source_ingestion/tests/test_market_snapshot_incremental_read.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_collector_provisional_open.py --tb=short",
       "passed": 129,
       "failed": 0,
       "skipped": 1,
-      "duration_seconds": 57.65,
+      "duration_seconds": 64.17,
       "exit_code": 0
     },
-    "batch_2b_sqlite_and_lock_free": {
-      "verified_at_state": "c25b5ba6e6",
+    "batch_7_sqlite_and_lock_free": {
+      "verified_at_state": "f1a45b816e",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_current_record_store.py -k \"unchanged or row_changed or withdrawals or delete or dual or seed or adopts or rollback or corrupt or export or health or hooks or probe or equality or budget_row\" --tb=short && .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_read_lock_free.py -k \"partial_batch or never_mutated or no_in_place_mutation or does_not_take or independent_encoding or error_path\" --tb=short",
       "passed": 31,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 72.02,
+      "duration_seconds": 78.28,
       "exit_code": 0,
-      "note": "25+6=31 passed in 65.60s; test_retention.py (sqlite-only) 29 passed/1 skipped in 351.36s."
+      "note": "25 passed (72.68s) + 6 passed (5.60s)."
     },
-    "batch_3_protocol_and_guards": {
-      "verified_at_state": "c25b5ba6e6 (base 161b693b06; protected-5 zero diff + test_intraday_reconcile.py L970)",
-      "command": "market_snapshot_writer_samples() + scripts/ci_test_inventory.py check + scripts/check_test_wall_clock.py check + scripts/git/diff_budget.py --base origin/dev + scripts/git/check_commit_trailers.py --range origin/dev..HEAD + git diff --check origin/dev + zero diff on intraday_reconcile.py/snapshot_current_store.py/test_intraday_reconciliation_market_result.py/test_intraday_paper_grading.py/acceptance/",
+    "batch_8_retention": {"verified_at_state": "f1a45b816e", "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_retention.py --tb=short", "passed": 29, "failed": 0, "skipped": 1, "duration_seconds": 332.05, "exit_code": 0},
+    "batch_9_protocol_and_guards": {
+      "verified_at_state": "f1a45b816e (base 9dc10d4340; protected-5 + storage-manifest.json zero diff)",
+      "command": "market_snapshot_writer_samples() + dev delta caller audit + scripts/ci_test_inventory.py check + scripts/check_test_wall_clock.py check + scripts/git/diff_budget.py --base origin/dev + scripts/git/check_commit_trailers.py --range origin/dev..HEAD + git diff --check origin/dev",
       "protocol_keys": 13,
-      "duration_seconds": 33,
-      "exit_code": 0
-    },
-    "prior_anchor_verified": {
-      "verified_at_anchor_commit": "4c7c3f1ffc6897362b002673f564ad2d91a09180",
-      "note": "Earlier anchor batches: callers_and_acceptance 619 passed; official_market_identity targeted 22 passed; snapshot_current_record_store full 39 passed; snapshot_read_lock_free full 9 passed; writer_budget probe (38846 B 2-line, tombstone 277 B, compact 2->1)."
+      "duration_seconds": 32,
+      "exit_code": 0,
+      "note": "no_new_minute_callers_in_dev_delta; legacy _resolve_minute_key_sqlite/_PassCandidate/_bare_withdraw absent; _live_symbols_cache scoped to requirement_state.py."
     }
   },
   "resolved_legacy_test_fixtures": [
-    {
-      "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
-      "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival",
-      "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
-    },
+    {"file": "services/source_ingestion/tests/test_intraday_reconcile.py", "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival", "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."},
     {
       "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
       "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_retry",
       "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE' while preserving mismatch and quarantine assertions; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
     },
-    {
-      "file": "services/source_ingestion/tests/test_intraday_reconcile.py",
-      "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors",
-      "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
-    },
-    {
-      "file": "services/source_ingestion/tests/test_intraday_backfill.py",
-      "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_runs_single_session_only_and_normalizes_symbols",
-      "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows in this PR; passed in Batch 1 on 69be01eb68."
-    },
-    {
-      "file": "services/source_ingestion/tests/test_intraday_backfill.py",
-      "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal",
-      "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official row in this PR; passed in Batch 1 on 69be01eb68."
-    },
+    {"file": "services/source_ingestion/tests/test_intraday_reconcile.py", "node_id": "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors", "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) with venue='TWSE'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."},
+    {"file": "services/source_ingestion/tests/test_intraday_backfill.py", "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_runs_single_session_only_and_normalizes_symbols", "resolution": "Added explicit symbol_canonical/market='TWSE' to positive official rows in this PR; passed in Batch 1 on 69be01eb68."},
+    {"file": "services/source_ingestion/tests/test_intraday_backfill.py", "node_id": "services/source_ingestion/tests/test_intraday_backfill.py::test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal", "resolution": "Added explicit symbol_canonical='2330.TWSE', market='TWSE' to positive official row in this PR; passed in Batch 1 on 69be01eb68."},
     {
       "file": "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py",
       "node_id": "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py::test_compaction_keeps_tombstones_in_force",
@@ -344,26 +347,18 @@
       "file": "services/execution/lean_runtime/test_intraday_paper_grading.py",
       "node_id": "services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted",
       "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14): replace(_official(), market='TWSE'), assert results[0].official_market == 'TWSE', to_public_dict(requested_symbol='2330'), assert public['symbol'] == '2330'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
-    }
-  ],
-  "out_of_scope_legacy_test_fixtures": [
+    },
     {
       "file": "acceptance/test_intraday_hosted_native_records.py",
-      "failure_site": "acceptance/test_intraday_hosted_native_records.py:632 (_setup_readmitted_d_day -> add_readmitted_day:160 -> acceptance/test_intraday_hosted.py:45 bare official() with market=None)",
-      "symptom": "12 failed (89 deselected, 8.23s) with ['pass'] == ['pass'] and 0 == 1 (unknown_official_market, projected_symbol_days==0); all 12 pass on base 161b693b06.",
-      "ci_impact": "REQUIRED: scripts/ci_test_inventory.py places acceptance/test_intraday_hosted_native_records.py in sweep_files (True) shard 0; .github/workflows/branch-ci.yml:1140-1173 includes test-sweep in required Service suites. PR #9080 run 50647114915 (head 4f3982bf96) failed both Test sweep (shard 0) and Service suites.",
-      "node_ids": ["acceptance/test_intraday_hosted_native_records.py::test_rc2_case4_readmitted_d_day_real_k4_snapshot_lineage_passes", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_shape_b_and_two_day_mixed_lineage_passes", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_lineage_with_quarantined_shard_sha_or_wrong_sha_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_resolved_after_decision_time_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_resolved_before_refetch_or_reconcile_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_missing_original_raw_or_shard_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_quarantine_detail_minute_hash_conflict_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_combined_native_patterns_pass_through_formal_cli_entrypoint", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_original_raw_before_publication_and_backfill_incoming_before_publication_rejected_cli", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_fake_detail_minute_and_mixed_sidecar_source_refs_rejected_cli", "acceptance/test_intraday_hosted_native_records.py::test_round16_same_official_avail_and_initial_stored_at_cli", "acceptance/test_intraday_hosted_native_records.py::test_round17_raw_envelope_normalization_stats_cli"]
+      "node_id": "12 tests calling _setup_readmitted_d_day (line 632)",
+      "resolution": "Resolved via normal git merge origin/dev (9dc10d4340, PR #9097 DEV-FIX-F6D54DC003C97F26) without cherry-picking #9097 or modifying acceptance/ (zero diff vs origin/dev). Closes the single failure in old Branch CI Gate run 50653052911 shard 0 (job 156300725999, 505 passed / 1 failed = these 12 cases); verified post-merge: 12/12 passed (23.93s) and 101/101 full suite passed (132.41s)."
     }
   ],
-  "requested_artifact_contract_additions": [
-    {
-      "artifact": "pantheon:acceptance/test_intraday_hosted_native_records.py",
-      "owner_action": "Human/Ops either expand artifact-contract on DEV-FIX-69A8F96939B2BDAD to permit localized market='TWSE' alignment on the readmitted positive fixture (without modifying #9009, relaxing assertions, or defaulting markets), or land the fix under owning chain INTRADAY-HOSTED-ACCEPTANCE-20261111 on dev, then reopen."
-    }
-  ],
+  "out_of_scope_legacy_test_fixtures": [],
+  "requested_artifact_contract_additions": [],
   "residual_findings": [
-    "Remediated Codex PR #9080 reopen at head 0729b4712f4719441703dfcf8063c767100928a4 (P2 AC2/4): extracted _journal_live_symbols and added _dual_live_symbols_minute in requirement_state.py so dual tw_price_1m live_symbols() matches _dual_get_minute and RetentionSweeper._plan_snapshot across instances without reload/retry, keeping healthy multi-instance SQLite reads resync-free with zero false mismatch_count increments and corrupt-journal fallback intact. Added test_dual_busy_cross_instance_live_symbols_and_retention_consistency and healthy-control assertions. All 5 protected paths (intraday_reconcile.py, snapshot_current_store.py, test_intraday_reconciliation_market_result.py, test_intraday_paper_grading.py, acceptance/) remain zero-diff vs base 161b693b06; test_intraday_reconcile.py keeps the 1-line L970 tightening.",
-    "P1 AC5 BLOCKING out-of-scope fixture (correcting prior 'non-required' wording): scripts/ci_test_inventory.py assigns acceptance/test_intraday_hosted_native_records.py to test-sweep shard 0 (in_sweep_files=True, shard_of=0), and .github/workflows/branch-ci.yml:1140-1173 includes test-sweep as a REQUIRED leg of Service suites. PR #9080 run 50647114915 (head 4f3982bf96) failed both Test sweep (shard 0) and Service suites. All 12 tests calling _setup_readmitted_d_day fail at line 632 (['pass'] == ['pass'] and 0 == 1) because add_readmitted_day:160 calls acceptance/test_intraday_hosted.py:45 bare official() with market=None (unknown_official_market, projected_symbol_days==0); base 161b693b06 passes. acceptance/ is outside artifacts contract and was not modified; #9009 trust boundary (official_market omitted from sidecar schema per test_intraday_reconciliation_market_result.py:175) remains unchanged.",
-    "Offline verification on c25b5ba6e6 (base 161b693b06): 99 symbol-identity passed (207.56s), 236 intraday/grading passed (71.87s), 129 state/isolation passed/1 skipped (57.65s), 31 sqlite/lock-free passed (65.60s), 29 retention passed/1 skipped (sqlite-only, 351.36s); total 524 passed/2 skipped/0 failed; protocol witness (13 keys), inventory ok, wall-clock ok, diff_budget/trailers/git diff --check ok. Offline only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
+    "Preserved P2 remediation from commit c25b5ba6e6 (reopening of PR #9080 head 0729b4712f4719441703dfcf8063c767100928a4, AC2/4): _journal_live_symbols and _dual_live_symbols_minute align dual tw_price_1m live_symbols() and RetentionSweeper._plan_snapshot with _dual_get_minute across instances without reload/retry, keeping healthy multi-instance SQLite reads resync-free with zero false mismatch_count increments and corrupt-journal fallback intact.",
+    "Resolved P1 AC5 via normal git merge origin/dev (f1a45b816e merging 9dc10d4340 / PR #9097 DEV-FIX-F6D54DC003C97F26): zero diff vs origin/dev on acceptance/ and all 5 protected paths (intraday_reconcile.py, snapshot_current_store.py, test_intraday_reconciliation_market_result.py, test_intraday_paper_grading.py, acceptance/) plus docs/operations/storage-manifest.json. PR #9097 was not cherry-picked. Old Branch CI Gate run 50653052911 (head a56ecbdf83) failed only Test sweep (shard 0) (job 156300725999, 505 passed / 1 failed = 12 _setup_readmitted_d_day cases) and its required aggregator Service suites; all 12 readmission cases and full 101 native-record cases now pass post-merge.",
+    "Offline verification on f1a45b816e (base 9dc10d4340): Batch 1 (12 readmission, 23.93s), Batch 2 (101 native records, 132.41s), Batch 3 (9 identity controls, 24.56s), Batch 4 (99 symbol-identity, 211.27s), Batch 5 (236 intraday/grading, 80.99s), Batch 6 (129 state/isolation + 1 skipped, 64.17s), Batch 7 (31 sqlite/lock-free, 78.28s), Batch 8 (29 retention + 1 skipped, 332.05s); total 646 passed/2 skipped/0 failed; protocol witness 13 keys, unknown markets rejected, legacy split-key paths removed, writer budget unchanged, inventory/wall-clock/diff_budget/trailers/git diff --check ok. Offline only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
   ]
 }
