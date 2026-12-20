@@ -419,7 +419,10 @@ _QUESTION_PREFIX_CODE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*|(?:代號|代碼|股號|證券代號|stock code|ticker)\s*:?\s*)([0-9]{4,6}[A-Z]?)(?![0-9A-Za-z])",
     re.I,
 )
-_QUESTION_PAREN_CODE_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?)(?:\.(?:TWSE|TPEX|TWO|TW))?\s*\)", re.I)
+_QUESTION_PAREN_CODE_RE = re.compile(
+    r"\(\s*([0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\)",
+    re.I,
+)
 _QUESTION_BARE_CODE_RE = re.compile(r"(?<![A-Za-z0-9.])([0-9]{4,6}[A-Z]?)(?![A-Za-z0-9.])")
 
 
@@ -488,11 +491,24 @@ def _is_probable_year(code: str) -> bool:
     return len(code) == 4 and code.isdigit() and 1900 <= int(code) <= 2099
 
 
-_PRECEDE_CURRENCY_RE = re.compile(
+_RANGE_NUMBER_PAT = r"(?:\(\s*)?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*\))?"
+_RANGE_DELIM_PAT = r"(?:[-‐‑‒–—―−~〜至到/、]|\bto\b)"
+_RANGE_TRANSITION_VERB_PAT = (
+    r"(?:(?:調升|調降|上調|下調|上修|下修|調高|調低|調整|修正|提高|降低|拉升|拉高|拉回|回落|反彈"
+    r"|升|降|漲|跌|增|減|擴大|縮減|改|變|變更)[至到為成]|與|和|及|或|\band\b|\bor\b)"
+)
+_CURRENCY_PREFIX_PAT = (
     r"(?:(?:NT|US|HK|CA|AU|SG)\s*\$|[$¥€£₩]"
     r"|(?<![A-Za-z0-9])(?:USD|TWD|NTD|HKD|CNY|RMB|JPY|EUR|GBP|KRW|AUD|CAD|CHF|SGD)"
     r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元))"
-    r"(?:\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[-~—至到])?\s*$",
+)
+_PRECEDE_CURRENCY_RE = re.compile(
+    _CURRENCY_PREFIX_PAT
+    + r"(?:\s*" + _RANGE_NUMBER_PAT + r"\s*(?:" + _RANGE_DELIM_PAT + r"|" + _RANGE_TRANSITION_VERB_PAT + r")){0,2}\s*$",
+    re.I,
+)
+_PRECEDE_RANGE_CUE_RE = re.compile(
+    r"(?:[由從自]|(?<![A-Za-z])from|介於|落在|目標價|區間|價格|價位|報價|股價|收盤價|均價|成本|估值|金額|營收|獲利|毛利|淨利|配息|股利|股息|資本支出|買超|賣超|成交量|張數|股數|數量|預估|估)\s*$",
     re.I,
 )
 _SCALE_BOUNDARY_RE = (
@@ -504,8 +520,8 @@ _YUANTA_FOLLOW = (
     r"|指出|認為|分析|喊|上調|下調|調升|調降|買進|賣出|加碼|減碼|中立|維持|重申|首評|出具"
     r"|最新|觀點|點評|法說|台灣|高股息|美債|etf|\s|$|[，,。、；;！？!?）)])"
 )
-_FOLLOW_UNIT_RE = re.compile(
-    r"^(?:\s*[-~—至到]\s*\d+(?:,\d{3})*(?:\.\d+)?)?\s*(?:"
+_UNIT_CORE_PAT = (
+    r"(?:"
     r"[餘多]?(?:"
     r"元(?!大" + _YUANTA_FOLLOW + r"|太(?![貴高低多小少便宜])|富|月|旦|素|件|年|宇)"
     r"|塊(?!狀)"
@@ -521,20 +537,53 @@ _FOLLOW_UNIT_RE = re.compile(
     r"|(?:usd|twd|ntd|hkd|cny|rmb|jpy|eur|gbp|krw|aud|cad|chf|sgd|nt\$|us\$|hk\$"
     r"|dollars?|cents?|yuan|yen|shares?|lots?|contracts?|units?|pts?|points?|bps?|percent|pct"
     r"|million|billion|trillion|mn|bn|nm|mm|cm|km|kg|mw|gw|kw|gb|tb|mb|mhz|ghz|tons?|tonnes?|barrels?|bbl|wafers?|pcs|pieces?)(?![A-Za-z0-9])"
-    r")",
+    r")"
+)
+_FOLLOW_UNIT_DIRECT_RE = re.compile(r"^\s*" + _UNIT_CORE_PAT, re.I)
+_FOLLOW_PURE_RANGE_UNIT_RE = re.compile(
+    r"^(?:\s*" + _RANGE_DELIM_PAT + r"\s*" + _RANGE_NUMBER_PAT + r"){1,3}\s*" + _UNIT_CORE_PAT,
+    re.I,
+)
+_FOLLOW_TRANSITION_RANGE_UNIT_RE = re.compile(
+    r"^\s*" + _RANGE_TRANSITION_VERB_PAT + r"\s*" + _RANGE_NUMBER_PAT
+    + r"(?:\s*" + _RANGE_DELIM_PAT + r"\s*" + _RANGE_NUMBER_PAT + r"){0,2}\s*" + _UNIT_CORE_PAT,
     re.I,
 )
 _COMMA_GROUP_FOLLOW_RE = re.compile(r"^,\d{3}(?!\d)")
 
 
-def _has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
+def _span_has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
     before = text[:start]
     after = text[end:]
     if _COMMA_GROUP_FOLLOW_RE.match(after):
         return True
     if _PRECEDE_CURRENCY_RE.search(before):
         return True
-    return bool(_FOLLOW_UNIT_RE.match(after))
+    if _FOLLOW_UNIT_DIRECT_RE.match(after):
+        return True
+    if _FOLLOW_PURE_RANGE_UNIT_RE.match(after):
+        return True
+    return bool(_PRECEDE_RANGE_CUE_RE.search(before) and _FOLLOW_TRANSITION_RANGE_UNIT_RE.match(after))
+
+
+def _has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
+    if _span_has_monetary_or_quantity_unit(text, start, end):
+        return True
+    before_r = text[:start].rstrip()
+    after_l = text[end:].lstrip()
+    if before_r.endswith("(") and after_l.startswith(")"):
+        close_end = end + (len(text[end:]) - len(after_l)) + 1
+        if _span_has_monetary_or_quantity_unit(text, len(before_r) - 1, close_end):
+            return True
+    if after_l.startswith(")"):
+        open_idx = text[:start].rfind("(")
+        if open_idx > text[:start].rfind(")"):
+            close_end = end + (len(text[end:]) - len(after_l)) + 1
+            if _span_has_monetary_or_quantity_unit(text, open_idx, close_end):
+                return True
+    if before_r.endswith("(") and _PRECEDE_CURRENCY_RE.search(before_r[:-1]):
+        return True
+    return False
 
 
 _AMBIGUOUS_SECURITY_NAMES = frozenset({"統一"})
@@ -554,6 +603,9 @@ _NAME_PREFIX_BLOCKED_FOLLOW: Mapping[str, tuple[str, ...]] = {
     "兆豐金": _PREFERRED_SHARE_SUFFIXES,
     "玉山金": _PREFERRED_SHARE_SUFFIXES,
     "開發金": _PREFERRED_SHARE_SUFFIXES,
+}
+_EXPLICIT_YEAR_CODE_COMPANIES: Mapping[str, str] = {
+    "中鋼構": "2013",
 }
 
 
@@ -602,19 +654,20 @@ def _is_valid_security_name_mention(
 
 _NAME_FOLLOW_PAREN_CODE_RE = re.compile(
     r"^(?P<tail>[^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']*)"
-    r"[」』】》〉\"']?\s*\(\s*"
+    r"[」』】》〉\"']?\s*"
+    r"(?P<p_span>\(\s*"
     r"(?:(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?"
     r"(?P<code>[0-9]{4,6}[A-Z]?)"
-    r"(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\)",
+    r"(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\))",
     re.I,
 )
 _NAME_FOLLOW_EXPLICIT_CODE_RE = re.compile(
     r"^(?P<tail>[^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']+)"
     r"(?:"
-    r"\s*(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)"
-    r"|\s*(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))"
-    r"|\s+(?P<code3>[0-9]{4,6}[A-Z]?)"
-    r")(?![A-Za-z0-9.])",
+    r"\s*(?<![A-Za-z0-9])(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)(?![A-Za-z0-9])"
+    r"|\s*(?<![A-Za-z0-9.])(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))(?![A-Za-z0-9])"
+    r"|\s+(?P<code3>[0-9]{4,6}[A-Z]?)(?![A-Za-z0-9.])"
+    r")",
     re.I,
 )
 _NON_COMPANY_SUFFIX_CHARS = frozenset(
@@ -628,6 +681,9 @@ _NON_COMPANY_SUFFIX_WORDS = (
     "市值", "展望", "表現", "走勢", "評等", "評價", "上調", "下調", "調升", "調降",
     "看好", "看壞", "買進", "賣出", "加碼", "減碼", "提到", "宣布", "發表", "公布",
     "今年", "去年", "明年", "近期", "最新",
+    "年報", "季報", "半年報", "月報", "簡報", "報告", "摘要", "新聞", "公告", "重訊",
+    "股東會", "研究", "分析", "重點", "回顧", "議題", "策略", "風險", "營運", "業績",
+    "訂單", "出貨", "行情", "盤勢",
 )
 
 
@@ -646,7 +702,7 @@ def _is_company_name_suffix(tail: str, codes_by_name: Mapping[str, str]) -> bool
 
 _NAME_PRECEDE_CODE_RE = re.compile(
     r"(?:"
-    r"\(\s*(?:(?P<p_exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?(?P<p_code>[0-9]{4,6}[A-Z]?)(?P<p_sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\)\s*"
+    r"(?P<p_span>\(\s*(?:(?P<p_exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?(?P<p_code>[0-9]{4,6}[A-Z]?)(?P<p_sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\))\s*"
     r"|(?<![A-Za-z0-9])(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)(?:\s*[-:/]\s*|\s*)"
     r"|(?<![A-Za-z0-9.])(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))(?:\s*[-:/]\s*|\s*)"
     r"|(?<![A-Za-z0-9.])(?P<code3>[0-9]{4,6}[A-Z]?)(?:\s*[-:/]\s*|\s*)"
@@ -700,14 +756,21 @@ def _explicit_different_code_after_name(
         tail = m.group("tail")
         other_code = m.group("code").upper()
         c_start = after_start + m.start("code")
+        p_start = after_start + m.start("p_span")
+        p_end = after_start + m.end("p_span")
         has_exchange = bool(m.group("exch") or m.group("sfx"))
         year_ok = (
             (not _is_probable_year(other_code))
             or has_exchange
             or (other_code in explicit_codes)
-            or (bool(tail) and len(code) >= 2 and other_code[:2] == code[:2])
+            or (_EXPLICIT_YEAR_CODE_COMPANIES.get(name + tail) == other_code)
         )
-        if other_code != code and year_ok and _is_company_name_suffix(tail, codes_by_name):
+        if (
+            other_code != code
+            and year_ok
+            and not (not has_exchange and _has_monetary_or_quantity_unit(orig_zh, p_start, p_end))
+            and _is_company_name_suffix(tail, codes_by_name)
+        ):
             return c_start, other_code, (name + tail) if tail else ""
     m = _NAME_FOLLOW_EXPLICIT_CODE_RE.match(after)
     if m:
@@ -717,7 +780,16 @@ def _explicit_different_code_after_name(
         has_exchange = bool(m.group("exch") or m.group("sfx"))
         c_start = after_start + m.start(code_group)
         c_end = after_start + m.end(code_group)
-        year_ok = (not _is_probable_year(other_code)) or has_exchange or (other_code in explicit_codes)
+        followed_by_year_unit = orig_zh[c_end:].lstrip().startswith("年")
+        year_ok = (
+            (not _is_probable_year(other_code))
+            or has_exchange
+            or (other_code in explicit_codes)
+            or (
+                _EXPLICIT_YEAR_CODE_COMPANIES.get(name + tail) == other_code
+                and not followed_by_year_unit
+            )
+        )
         if (
             other_code != code
             and not (code_group == "code3" and _has_monetary_or_quantity_unit(orig_zh, c_start, c_end))
@@ -754,21 +826,25 @@ def _explicit_different_code_before_name(
     c_start = m.start(code_group)
     is_paren = code_group == "p_code"
     is_bare = code_group == "code3"
+    span_start = m.start("p_span") if is_paren else m.start(code_group)
+    span_end = m.end("p_span") if is_paren else m.end(code_group)
     has_exchange = bool(m.group("p_exch") or m.group("p_sfx") or m.group("exch") or m.group("sfx"))
     if other_code == code or other_code in known_codes:
         return None
-    if is_bare and _PRECEDE_CURRENCY_RE.search(orig_zh[:c_start]):
+    if (is_bare or (is_paren and not has_exchange)) and _has_monetary_or_quantity_unit(
+        orig_zh, span_start, span_end
+    ):
+        return None
+    is_ext, ext_suffix = _starts_with_company_name_extension(name, after, codes_by_name)
+    if not is_ext:
         return None
     year_ok = (
         (not _is_probable_year(other_code))
         or has_exchange
         or (other_code in explicit_codes)
-        or (is_paren and len(code) >= 2 and other_code[:2] == code[:2])
+        or (bool(ext_suffix) and _EXPLICIT_YEAR_CODE_COMPANIES.get(name + ext_suffix) == other_code)
     )
     if not year_ok:
-        return None
-    is_ext, ext_suffix = _starts_with_company_name_extension(name, after, codes_by_name)
-    if not is_ext:
         return None
     if other_code.startswith("00") and not _blocked_name_prefix_suffix(name, after):
         return None
@@ -845,7 +921,11 @@ def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] =
         hits.append((m.start(1), m.group(1).upper()))
     for m in _QUESTION_PAREN_CODE_RE.finditer(masked):
         code = m.group(1).upper()
-        if not _is_probable_year(code):
+        has_sfx = bool(m.group("sfx"))
+        if (
+            (not _is_probable_year(code) or has_sfx)
+            and (has_sfx or not _has_monetary_or_quantity_unit(masked, m.start(), m.end()))
+        ):
             hits.append((m.start(1), code))
     for m in _QUESTION_BARE_CODE_RE.finditer(masked):
         code = m.group(1).upper()

@@ -433,6 +433,84 @@ class EvidenceQuestionTests(unittest.TestCase):
                 self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
                 self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
 
+    def test_year_parens_preserve_20xx_companies_and_range_or_paren_amounts_and_full_code_spans(self):
+        # Issue 1: probable years must not override 20xx companies in either direction, while 中鋼構 (2013) is kept.
+        for text, subj_underlyings, expected_codes, expected_terms in (
+            ("中鋼年報（2026）", (), ["2002"], ["中鋼", "2002"]),
+            ("（2026）中鋼年報", (), ["2002"], ["中鋼", "2002"]),
+            ("中鋼年報（2013）", (), ["2002"], ["中鋼", "2002"]),
+            ("（2013）中鋼年報", (), ["2002"], ["中鋼", "2002"]),
+            ("中鋼（2026）展望", (), ["2002"], ["中鋼", "2002"]),
+            ("（2026）中鋼展望", (), ["2002"], ["中鋼", "2002"]),
+            ("中鋼（2002）年報（2026）", (), ["2002"], ["中鋼", "2002"]),
+            ("中鋼構（2013）鋼構接單", (), ["2013"], ["2013"]),
+            ("（2013）中鋼構鋼構接單", (), ["2013"], ["2013"]),
+            ("2013.TW 中鋼構鋼構接單", (), ["2013"], ["2013"]),
+            ("中鋼構 2013 鋼構接單", (), ["2013"], ["2013"]),
+            ("比較中鋼與中鋼構（2013）", (), ["2002", "2013"], ["中鋼", "2002", "2013"]),
+        ):
+            with self.subTest(issue1_pos=text):
+                run = Run(
+                    subj("consult", "MT-2", underlyings=subj_underlyings, question=text),
+                    pool_members=(),
+                    instruments=(),
+                )
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
+                self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+
+        for text in ("中鋼構（2026）展望", "（2026）中鋼構展望", "中鋼構 2013 年報"):
+            with self.subTest(issue1_neg=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(run.search, [])
+                self.assertEqual(run.evidence["status"], "empty")
+                self.assertEqual(run.evidence["reason"], "no_question")
+                self.assertEqual(run.evidence["question"]["underlyings"], [])
+
+        # Issue 2: monetary/quantity ranges and parenthetical amounts excluded on bare and paren paths alike.
+        for text in (
+            "台積電目標價由 2317 調升至 2454 元",
+            "台積電目標價從 2317 上修到 2454 元",
+            "台積電目標價區間 2317–2454 元",
+            "台積電目標價（2454）元",
+            "台積電目標價（2317–2454）元",
+            "台積電目標價由（2317）調升至（2454）元",
+            "台積電（2454）元",
+            "台積電目標價（1500）元",
+            "台積電目標價 NT$ 2317–2454",
+        ):
+            with self.subTest(issue2_neg=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], ["2330"])
+                self.assertEqual(run.search[0]["keyword_terms"], ["台積電", "2330"])
+
+        for text, expected_codes, expected_terms in (
+            ("2317 目標價調升至 2454 元", ["2317"], ["鴻海", "2317"]),
+            ("2330 調升至 1500 元", ["2330"], ["台積電", "2330"]),
+            ("聯發科（2454）元大研究報告", ["2454"], ["聯發科", "2454"]),
+            ("比較台積電與聯發科（2454）", ["2330", "2454"], ["台積電", "2330", "聯發科", "2454"]),
+        ):
+            with self.subTest(issue2_pos=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
+                self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+
+        # Issue 3: greedy tail must never slice inside an adjacent ticker span.
+        for text, expected_codes, expected_terms in (
+            ("富邦金006208.TW配息", ["2881", "006208"], ["富邦金", "2881", "006208"]),
+            ("國泰金00878.TW", ["2882", "00878"], ["國泰金", "2882", "00878"]),
+            ("國泰金00878.TW配息", ["2882", "00878"], ["國泰金", "2882", "00878"]),
+            ("統一台灣高息動能00939.TW配息", ["00939"], ["00939"]),
+            ("長榮航2618.TW展望", ["2618"], ["2618"]),
+        ):
+            with self.subTest(issue3=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
+                self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+
 
 if __name__ == "__main__":
     unittest.main()

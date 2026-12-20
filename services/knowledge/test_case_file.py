@@ -2763,3 +2763,139 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
         self.assertEqual(v_eva_neg["verdict"], "not_relevant")
         self.assertEqual(v_eva_neg["distinct_pages"], 3)
         self.assertEqual(v_eva_neg["term_matches"], 0)
+
+    def test_year_override_range_paren_amounts_and_code_span_slicing_regressions(self):
+        probe = _load_case_file_relevance_probe()
+        # Issue 1: year-parenthesis around 中鋼年報 must preserve 中鋼/2002 and reject unrelated 2026 pages.
+        year_unrelated = [
+            {
+                "result_id": f"yr-{i}",
+                "relevance_score": 0.9 - i * 0.1,
+                "citations": [f"doc:yr-{i}"],
+                "answer_context": ctx,
+                "matched_items": [
+                    {
+                        "knowledge_object_id": f"yr-{i}",
+                        "content_ref": f"https://news.example/yr-{i}",
+                        "citation_label": f"doc:yr-{i}",
+                    }
+                ],
+            }
+            for i, ctx in enumerate(("2026 世界盃賽程公布", "2026 冬季奧運滑雪項目", "今年國際足球賽事"), start=1)
+        ]
+        csc_results = self._three_page_topic_results("中鋼", prefix="csc-2002")
+        for q_text in ("中鋼年報（2026）", "（2026）中鋼年報"):
+            with self.subTest(issue1_neg=q_text):
+                out_neg, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=(), question=q_text),
+                    {"retrieval_mode": "hybrid", "results": year_unrelated},
+                    instruments=(),
+                )
+                self.assertEqual(out_neg["groups"]["evidence"]["question"]["underlyings"], ["2002"])
+                self.assertEqual(out_neg["groups"]["evidence"]["question"]["keyword_terms"], ["中鋼", "2002"])
+                v_neg = probe._judge(out_neg)
+                self.assertEqual(v_neg["verdict"], "not_relevant")
+                self.assertEqual(v_neg["distinct_pages"], 3)
+                self.assertEqual(v_neg["term_matches"], 0)
+            with self.subTest(issue1_pos=q_text):
+                out_pos, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=(), question=q_text),
+                    {"retrieval_mode": "hybrid", "results": csc_results},
+                    instruments=(),
+                )
+                v_pos = probe._judge(out_pos)
+                self.assertEqual(v_pos["verdict"], "relevant")
+                self.assertEqual(v_pos["distinct_pages"], 3)
+                self.assertEqual(v_pos["term_matches"], 2)
+
+        out_cscc, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="中鋼構（2013）鋼構接單"),
+            {"retrieval_mode": "hybrid", "results": self._three_page_topic_results("2013", prefix="cscc-2013")},
+            instruments=(),
+        )
+        self.assertEqual(out_cscc["groups"]["evidence"]["question"]["underlyings"], ["2013"])
+        self.assertEqual(out_cscc["groups"]["evidence"]["question"]["keyword_terms"], ["2013"])
+        v_cscc = probe._judge(out_cscc)
+        self.assertEqual(v_cscc["verdict"], "relevant")
+        self.assertEqual(v_cscc["distinct_pages"], 3)
+        self.assertEqual(v_cscc["term_matches"], 2)
+
+        # Issue 2: monetary ranges and parenthetical amounts must not match unrelated companies (鴻海/聯發科).
+        honhai_results = self._three_page_topic_results("鴻海", prefix="hh-range")
+        mtk_results = self._three_page_topic_results("聯發科", prefix="mtk-range")
+        tsmc_results = self._three_page_topic_results("台積電", prefix="tsmc-range")
+        for q_text in ("台積電目標價由 2317 調升至 2454 元", "台積電目標價區間 2317–2454 元"):
+            for topic_name, topic_results in (("鴻海", honhai_results), ("聯發科", mtk_results)):
+                with self.subTest(issue2_neg=q_text, topic=topic_name):
+                    out_neg, _ = self._compose_with_search(
+                        subject(decision_type="consult", underlyings=(), question=q_text),
+                        {"retrieval_mode": "hybrid", "results": topic_results},
+                        instruments=(),
+                    )
+                    self.assertEqual(out_neg["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+                    self.assertEqual(out_neg["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330"])
+                    v_neg = probe._judge(out_neg)
+                    self.assertEqual(v_neg["verdict"], "not_relevant")
+                    self.assertEqual(v_neg["distinct_pages"], 3)
+                    self.assertEqual(v_neg["term_matches"], 0)
+
+        out_paren_neg, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="台積電目標價（2454）元"),
+            {"retrieval_mode": "hybrid", "results": mtk_results},
+            instruments=(),
+        )
+        self.assertEqual(out_paren_neg["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+        self.assertEqual(out_paren_neg["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330"])
+        v_paren_neg = probe._judge(out_paren_neg)
+        self.assertEqual(v_paren_neg["verdict"], "not_relevant")
+        self.assertEqual(v_paren_neg["distinct_pages"], 3)
+        self.assertEqual(v_paren_neg["term_matches"], 0)
+
+        out_paren_pos, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="台積電目標價（2454）元"),
+            {"retrieval_mode": "hybrid", "results": tsmc_results},
+            instruments=(),
+        )
+        v_paren_pos = probe._judge(out_paren_pos)
+        self.assertEqual(v_paren_pos["verdict"], "relevant")
+        self.assertEqual(v_paren_pos["distinct_pages"], 3)
+        self.assertEqual(v_paren_pos["term_matches"], 2)
+
+        out_hh_pos, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="2317 目標價調升至 2454 元"),
+            {"retrieval_mode": "hybrid", "results": honhai_results},
+            instruments=(),
+        )
+        self.assertEqual(out_hh_pos["groups"]["evidence"]["question"]["underlyings"], ["2317"])
+        v_hh_pos = probe._judge(out_hh_pos)
+        self.assertEqual(v_hh_pos["verdict"], "relevant")
+        self.assertEqual(v_hh_pos["distinct_pages"], 3)
+        self.assertEqual(v_hh_pos["term_matches"], 2)
+
+        # Issue 3: adjacent full ticker spans must not be sliced into false inner codes (6208, 0878).
+        for q_text, expected_codes, expected_terms, bad_topic, good_topic in (
+            ("富邦金006208.TW配息", ["2881", "006208"], ["富邦金", "2881", "006208"], "6208", "006208"),
+            ("國泰金00878.TW", ["2882", "00878"], ["國泰金", "2882", "00878"], "0878", "00878"),
+        ):
+            with self.subTest(issue3_neg=q_text, topic=bad_topic):
+                out_neg, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=(), question=q_text),
+                    {"retrieval_mode": "hybrid", "results": self._three_page_topic_results(bad_topic, prefix=f"bad-{bad_topic}")},
+                    instruments=(),
+                )
+                self.assertEqual(out_neg["groups"]["evidence"]["question"]["underlyings"], expected_codes)
+                self.assertEqual(out_neg["groups"]["evidence"]["question"]["keyword_terms"], expected_terms)
+                v_neg = probe._judge(out_neg)
+                self.assertEqual(v_neg["verdict"], "not_relevant")
+                self.assertEqual(v_neg["distinct_pages"], 3)
+                self.assertEqual(v_neg["term_matches"], 0)
+            with self.subTest(issue3_pos=q_text, topic=good_topic):
+                out_pos, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=(), question=q_text),
+                    {"retrieval_mode": "hybrid", "results": self._three_page_topic_results(good_topic, prefix=f"good-{good_topic}")},
+                    instruments=(),
+                )
+                v_pos = probe._judge(out_pos)
+                self.assertEqual(v_pos["verdict"], "relevant")
+                self.assertEqual(v_pos["distinct_pages"], 3)
+                self.assertEqual(v_pos["term_matches"], 2)
