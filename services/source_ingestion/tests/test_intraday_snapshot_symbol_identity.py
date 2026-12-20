@@ -84,6 +84,9 @@ def _close_sqlite_snapshot_backends(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(SqliteSnapshotBackend, "__init__", _tracking_init)
     yield
+    for thread in threading.enumerate():
+        if thread.name == "snapshot-compat-export" and thread.is_alive():
+            thread.join(timeout=5.0)
     for backend in opened:
         backend.close()
 
@@ -9123,8 +9126,12 @@ def test_dual_to_sqlite_first_adoption_reconciles_lagging_shadow_and_preserves_i
         return mod, TestClient(mod.app), mod.runtime.latest_market_snapshot_store
 
     def _close_store(snap: LatestMarketSnapshotStore) -> None:
+        for thread in threading.enumerate():
+            if thread.name == "snapshot-compat-export" and thread.is_alive():
+                thread.join(timeout=5.0)
         if snap._backend is not None:
-            snap._backend.close()
+            with snap._export_lock:
+                snap._backend.close()
 
     all_aliases = ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO")
     off_twse_ok = _official("off_twse_ok", "2330.TWSE", close=104.0)
@@ -9399,3 +9406,412 @@ def test_dual_to_sqlite_first_adoption_reconciles_lagging_shadow_and_preserves_i
     assert meta_c6_done.get("sqlite_initialized") == "1"
     assert "dual_minute_journal_sig" not in meta_c6_done
     _close_store(snap_c6_sql)
+
+
+def test_dual_mode_switch_persists_before_accepting_writes_and_recovers_on_retry(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """PR #9080 reopen P1 (AC1/2/3): persist dual mode switch before accepting journal writes."""
+    bars_2330 = _bars("2330", DAY, close=104.0)
+    assert len(bars_2330) == 271
+    all_aliases = ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO")
+
+    def _official(name: str, symbol: str, *, day: str = DAY, close: float = 104.0) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=day, close=close, high=max(110.0, close), low=95.0, open=100.0))],
+                day=day,
+            ),
+            reader="run_files",
+        )
+
+    def _read_meta(sqlite_path: Path) -> dict[str, str]:
+        conn = sqlite3.connect(sqlite_path)
+        try:
+            return {
+                str(k): str(v)
+                for k, v in conn.execute("SELECT k, v FROM snapshot_meta").fetchall()
+            }
+        finally:
+            conn.close()
+
+    def _seed_daily(snap: LatestMarketSnapshotStore, symbol: str = "2330.TWSE", *, close: float = 104.0) -> None:
+        rec = _daily_record(symbol, day=DAY, close=close)
+        snap.append_normalized_records([rec], ingest_run_id=f"daily-{symbol}", dataset=DAILY_SNAPSHOT_DATASET)
+
+    def _statuses(client: TestClient, aliases: tuple[str, ...]) -> list[int]:
+        return [_get(client, alias, "1m").status_code for alias in aliases]
+
+    def _open_mode(svc_dir: Path, mode: str) -> tuple[Any, TestClient, LatestMarketSnapshotStore]:
+        monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+        monkeypatch.delenv("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", raising=False)
+        mod = _load_source_main(monkeypatch, svc_dir)
+        return mod, TestClient(mod.app), mod.runtime.latest_market_snapshot_store
+
+    def _close_store(snap: LatestMarketSnapshotStore) -> None:
+        for thread in threading.enumerate():
+            if thread.name == "snapshot-compat-export" and thread.is_alive():
+                thread.join(timeout=5.0)
+        if snap._backend is not None:
+            with snap._export_lock:
+                snap._backend.close()
+
+    def _run_under_busy(snap: LatestMarketSnapshotStore, action: Any) -> Any:
+        snap._shadow_error = None
+        assert snap._backend.busy_timeout_ms == 2000
+        assert int(snap._backend._connect().execute("PRAGMA busy_timeout").fetchone()[0]) == 2000
+        blocker = sqlite3.connect(snap.sqlite_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            return action()
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+
+    def _open_dual_while_locked_mid_startup(
+        jpath: Path, spath: Path
+    ) -> tuple[BaseException | None, sqlite3.Connection]:
+        schema_done = threading.Event()
+        entered_reload = threading.Event()
+        orig_init_schema = SqliteSnapshotBackend._init_schema
+        orig_reload = LatestMarketSnapshotStore._reload_journal
+
+        def _wrapped_init_schema(self: SqliteSnapshotBackend) -> None:
+            orig_init_schema(self)
+            if self.path == spath:
+                schema_done.set()
+
+        def _wrapped_reload(self: LatestMarketSnapshotStore) -> dict[tuple[str, str], LatestMarketSnapshot]:
+            if self.path == jpath and schema_done.is_set():
+                entered_reload.set()
+            return orig_reload(self)
+
+        monkeypatch.setattr(SqliteSnapshotBackend, "_init_schema", _wrapped_init_schema)
+        monkeypatch.setattr(LatestMarketSnapshotStore, "_reload_journal", _wrapped_reload)
+        outcome: dict[str, Any] = {}
+        blocker = sqlite3.connect(spath, isolation_level=None)
+        try:
+            with jpath.open("rb") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+
+                def _opener() -> None:
+                    try:
+                        store = LatestMarketSnapshotStore(jpath, store_mode="dual")
+                    except BaseException as exc:
+                        outcome["exc"] = exc
+                    else:
+                        outcome["store"] = store
+
+                t = threading.Thread(target=_opener)
+                t.start()
+                assert entered_reload.wait(timeout=10.0)
+                blocker.execute("BEGIN IMMEDIATE")
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            t.join(timeout=30.0)
+            assert not t.is_alive()
+            if "store" in outcome:
+                _close_store(outcome["store"])
+            return outcome.get("exc"), blocker
+        finally:
+            monkeypatch.setattr(SqliteSnapshotBackend, "_init_schema", orig_init_schema)
+            monkeypatch.setattr(LatestMarketSnapshotStore, "_reload_journal", orig_reload)
+
+    off_twse_ok = _official("ms_twse_ok", "2330.TWSE", close=104.0)
+    off_twse_fail = _official("ms_twse_fail", "2330.TWSE", close=150.0)
+    off_tpex_ok = _official("ms_tpex_ok", "2330.TPEX", close=104.0)
+
+    def _seed_sqlite_initial(svc_name: str) -> tuple[Path, Path, Path, Any, str]:
+        svc_dir = tmp_path / svc_name
+        _, client_sql, snap_sql = _open_mode(svc_dir, "sqlite")
+        _seed_daily(snap_sql)
+        istore = _store(tmp_path / f"intraday_{svc_name}")
+        istore.put_symbol_day("2330", DAY, bars_2330)
+        res0 = reconcile_day(
+            istore, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_sql
+        )
+        assert [r.outcome for r in res0] == ["pass"] and res0[0].official_market == "TWSE"
+        old_id = _get(client_sql, "2330.TWSE", "1m").json()["snapshot_id"]
+        assert snap_sql.export_compat() is True
+        assert _read_meta(snap_sql.sqlite_path).get("sqlite_initialized") == "1"
+        jpath, spath = snap_sql.path, snap_sql.sqlite_path
+        _close_store(snap_sql)
+        return svc_dir, jpath, spath, istore, old_id
+
+    # Case A: Quarantine fail after blocked dual mode switch fails closed on startup and reconciles on retry.
+    svc_a, jpath_a, spath_a, istore_a, _old_id_a = _seed_sqlite_initial("ms_case_a")
+    journal_bytes_a0 = jpath_a.read_bytes()
+    exc_a, blocker_a = _open_dual_while_locked_mid_startup(jpath_a, spath_a)
+    try:
+        assert isinstance(exc_a, MarketSnapshotWriteBusy)
+        assert exc_a.retryable is True
+        assert "2000 ms" in str(exc_a), str(exc_a)
+        meta_a_fail = _read_meta(spath_a)
+        assert meta_a_fail.get("sqlite_initialized") == "1"
+        assert "dual_minute_journal_sig" not in meta_a_fail
+        assert jpath_a.read_bytes() == journal_bytes_a0
+        assert _sqlite_minute_keys(spath_a) == ["2330.TWSE"]
+    finally:
+        blocker_a.execute("ROLLBACK")
+        blocker_a.close()
+
+    _, _, snap_a_dual = _open_mode(svc_a, "dual")
+    meta_a_switched = _read_meta(spath_a)
+    assert "sqlite_initialized" not in meta_a_switched
+    assert "dual_minute_journal_sig" in meta_a_switched
+    res_a1 = _run_under_busy(
+        snap_a_dual,
+        lambda: reconcile_day(
+            istore_a,
+            off_twse_fail,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=1),
+            snapshot_store=snap_a_dual,
+        ),
+    )
+    assert [r.outcome for r in res_a1] == ["fail"]
+    assert "2000 ms" in (snap_a_dual._shadow_error or ""), snap_a_dual._shadow_error
+    assert snap_a_dual._journal_live_symbols(snap_a_dual._latest_by_symbol, MINUTE_SNAPSHOT_DATASET) == []
+    assert _sqlite_minute_keys(spath_a) == ["2330.TWSE"]
+    _close_store(snap_a_dual)
+
+    _, client_a_sql, snap_a_sql = _open_mode(svc_a, "sqlite")
+    assert _statuses(client_a_sql, all_aliases) == [404, 404, 404, 404, 404]
+    assert _sqlite_minute_keys(spath_a) == []
+    meta_a_final = _read_meta(spath_a)
+    assert meta_a_final.get("sqlite_initialized") == "1"
+    assert "dual_minute_journal_sig" not in meta_a_final
+    assert _get(client_a_sql, "2330.TWSE", "1d").status_code == 200
+    _close_store(snap_a_sql)
+
+    # Case B: Same-day TPEx correction pass after blocked dual mode switch fails closed and reconciles on retry.
+    svc_b, jpath_b, spath_b, istore_b, old_id_b = _seed_sqlite_initial("ms_case_b")
+    journal_bytes_b0 = jpath_b.read_bytes()
+    exc_b, blocker_b = _open_dual_while_locked_mid_startup(jpath_b, spath_b)
+    try:
+        assert isinstance(exc_b, MarketSnapshotWriteBusy)
+        assert exc_b.retryable is True
+        assert "2000 ms" in str(exc_b), str(exc_b)
+        meta_b_fail = _read_meta(spath_b)
+        assert meta_b_fail.get("sqlite_initialized") == "1"
+        assert "dual_minute_journal_sig" not in meta_b_fail
+        assert jpath_b.read_bytes() == journal_bytes_b0
+        assert _sqlite_minute_keys(spath_b) == ["2330.TWSE"]
+    finally:
+        blocker_b.execute("ROLLBACK")
+        blocker_b.close()
+
+    _, _, snap_b_dual = _open_mode(svc_b, "dual")
+    meta_b_switched = _read_meta(spath_b)
+    assert "sqlite_initialized" not in meta_b_switched
+    assert "dual_minute_journal_sig" in meta_b_switched
+    res_b1 = _run_under_busy(
+        snap_b_dual,
+        lambda: reconcile_day(
+            istore_b,
+            off_tpex_ok,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=1),
+            snapshot_store=snap_b_dual,
+        ),
+    )
+    assert [r.outcome for r in res_b1] == ["pass"] and res_b1[0].official_market == "TPEX"
+    assert "2000 ms" in (snap_b_dual._shadow_error or ""), snap_b_dual._shadow_error
+    assert snap_b_dual._journal_live_symbols(snap_b_dual._latest_by_symbol, MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    assert _sqlite_minute_keys(spath_b) == ["2330.TWSE"]
+    _close_store(snap_b_dual)
+
+    _, client_b_sql, snap_b_sql = _open_mode(svc_b, "sqlite")
+    assert _statuses(client_b_sql, all_aliases) == [200, 404, 404, 200, 200]
+    ids_b = {_get(client_b_sql, alias, "1m").json()["snapshot_id"] for alias in ("2330", "2330.TPEX", "2330.TWO")}
+    assert len(ids_b) == 1 and next(iter(ids_b)) != old_id_b
+    assert _sqlite_minute_keys(spath_b) == ["2330.TPEX"]
+    assert _get(client_b_sql, "2330.TWSE", "1d").status_code == 200
+    _close_store(snap_b_sql)
+
+    # Control 1: Lock acquired only after dual startup succeeds -> quarantine fail reconciles on sqlite reopen.
+    svc_c1, _jpath_c1, spath_c1, istore_c1, _old_id_c1 = _seed_sqlite_initial("ms_ctrl_1")
+    _, _, snap_c1_dual = _open_mode(svc_c1, "dual")
+    res_c1 = _run_under_busy(
+        snap_c1_dual,
+        lambda: reconcile_day(
+            istore_c1,
+            off_twse_fail,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=1),
+            snapshot_store=snap_c1_dual,
+        ),
+    )
+    assert [r.outcome for r in res_c1] == ["fail"]
+    assert "2000 ms" in (snap_c1_dual._shadow_error or "")
+    _close_store(snap_c1_dual)
+
+    _, client_c1_sql, snap_c1_sql = _open_mode(svc_c1, "sqlite")
+    assert _statuses(client_c1_sql, all_aliases) == [404, 404, 404, 404, 404]
+    assert _sqlite_minute_keys(spath_c1) == []
+    _close_store(snap_c1_sql)
+
+    # Control 2: Write-time guard on an already-open dual store rejects all 4 journal write paths without mutation.
+    svc_c2, jpath_c2, spath_c2, istore_c2, _old_id_c2 = _seed_sqlite_initial("ms_ctrl_2")
+    _, _, snap_c2_dual = _open_mode(svc_c2, "dual")
+    raw_c2 = sqlite3.connect(spath_c2, isolation_level=None)
+    try:
+        raw_c2.execute("INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES ('sqlite_initialized', '1')")
+        raw_c2.execute("DELETE FROM snapshot_meta WHERE k='dual_minute_journal_sig'")
+    finally:
+        raw_c2.close()
+    bytes_before_c2 = jpath_c2.read_bytes()
+    extra_daily = _daily_record("2317.TWSE", day=DAY, close=200.0)
+
+    def _assert_busy_no_journal_change(action: Any) -> None:
+        with pytest.raises(MarketSnapshotWriteBusy) as raised:
+            _run_under_busy(snap_c2_dual, action)
+        assert raised.value.retryable is True
+        assert "2000 ms" in str(raised.value), str(raised.value)
+        assert jpath_c2.read_bytes() == bytes_before_c2
+
+    _assert_busy_no_journal_change(
+        lambda: reconcile_day(
+            istore_c2,
+            off_tpex_ok,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=1),
+            snapshot_store=snap_c2_dual,
+        )
+    )
+    _assert_busy_no_journal_change(
+        lambda: snap_c2_dual.append_normalized_records(
+            [extra_daily], ingest_run_id="c2-daily", dataset=DAILY_SNAPSHOT_DATASET
+        )
+    )
+    _assert_busy_no_journal_change(
+        lambda: snap_c2_dual.withdraw_sessions("2330.TWSE", MINUTE_SNAPSHOT_DATASET, [DAY])
+    )
+    _assert_busy_no_journal_change(
+        lambda: snap_c2_dual.withdraw_symbols(["2330.TWSE"], dataset=DAILY_SNAPSHOT_DATASET)
+    )
+    # Also verify quarantine-fail path raises MarketSnapshotWriteBusy without modifying the journal.
+    istore_c2_q = _store(tmp_path / "intraday_ms_ctrl_2_q")
+    istore_c2_q.put_symbol_day("2330", DAY, bars_2330)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_c2_q, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=None
+        )
+    ] == ["pass"]
+    _assert_busy_no_journal_change(
+        lambda: reconcile_day(
+            istore_c2_q,
+            off_twse_fail,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=2),
+            snapshot_store=snap_c2_dual,
+        )
+    )
+
+    # Once SQLite lock clears, retry persists dual mode switch and succeeds cleanly.
+    res_c2_ok = reconcile_day(
+        istore_c2,
+        off_tpex_ok,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=3),
+        snapshot_store=snap_c2_dual,
+    )
+    assert [r.outcome for r in res_c2_ok] == ["pass"] and res_c2_ok[0].official_market == "TPEX"
+    meta_c2_after = _read_meta(spath_c2)
+    assert "sqlite_initialized" not in meta_c2_after and "dual_minute_journal_sig" in meta_c2_after
+    _close_store(snap_c2_dual)
+    _, client_c2_sql, snap_c2_sql = _open_mode(svc_c2, "sqlite")
+    assert _statuses(client_c2_sql, all_aliases) == [200, 404, 404, 200, 200]
+    _close_store(snap_c2_sql)
+
+    # Control 3: Legacy pre-PR SQLite DB (state=None, dual_sig=None, count>0) rejects locked dual switch, keeps sqlite authority.
+    svc_c3 = tmp_path / "ms_ctrl_3_legacy"
+    _, _, snap_c3 = _open_mode(svc_c3, "sqlite")
+    _seed_daily(snap_c3, "2330.TWSE", close=104.0)
+    assert snap_c3.export_compat() is True
+    stale_export_c3 = snap_c3.path.read_text(encoding="utf-8")
+    _seed_daily(snap_c3, "2330.TWSE", close=222.0)
+    snap_c3.path.write_text(stale_export_c3, encoding="utf-8")
+    raw_c3 = sqlite3.connect(snap_c3.sqlite_path, isolation_level=None)
+    try:
+        raw_c3.execute("DELETE FROM snapshot_meta WHERE k IN ('sqlite_initialized', 'dual_minute_journal_sig')")
+    finally:
+        raw_c3.close()
+    jpath_c3, spath_c3 = snap_c3.path, snap_c3.sqlite_path
+    _close_store(snap_c3)
+
+    exc_c3, blocker_c3 = _open_dual_while_locked_mid_startup(jpath_c3, spath_c3)
+    try:
+        assert isinstance(exc_c3, MarketSnapshotWriteBusy)
+        assert exc_c3.retryable is True
+        assert "2000 ms" in str(exc_c3), str(exc_c3)
+        assert "sqlite_initialized" not in _read_meta(spath_c3)
+        assert "dual_minute_journal_sig" not in _read_meta(spath_c3)
+    finally:
+        blocker_c3.execute("ROLLBACK")
+        blocker_c3.close()
+
+    # Direct sqlite reopen without dual switch still preserves SQLite authority over stale compat export.
+    _, client_c3_sql, snap_c3_sql = _open_mode(svc_c3, "sqlite")
+    assert _get(client_c3_sql, "2330.TWSE", "1d").json()["closes"][-1] == 222.0
+    assert _read_meta(spath_c3).get("sqlite_initialized") == "1"
+    _close_store(snap_c3_sql)
+
+    # Control 4: Emptied initialized sqlite DB (sqlite_initialized='1', count=0) with missing journal.
+    svc_c4 = tmp_path / "ms_ctrl_4_empty_init"
+    _, _, snap_c4 = _open_mode(svc_c4, "sqlite")
+    _seed_daily(snap_c4, "2330.TWSE", close=104.0)
+    snap_c4.withdraw_symbols(["2330.TWSE"], dataset=DAILY_SNAPSHOT_DATASET)
+    assert snap_c4.snapshot_current_stats()["record_count"] == 0
+    assert _read_meta(snap_c4.sqlite_path).get("sqlite_initialized") == "1"
+    jpath_c4, spath_c4 = snap_c4.path, snap_c4.sqlite_path
+    _close_store(snap_c4)
+    if jpath_c4.exists():
+        jpath_c4.unlink()
+
+    # Acquire BEGIN IMMEDIATE right after _init_schema completes so _dual_resync
+    # (not PRAGMA auto_vacuum=INCREMENTAL during _connect) encounters the real 2000 ms busy lock.
+    blocker_c4 = sqlite3.connect(spath_c4, isolation_level=None)
+    orig_init_schema_c4 = SqliteSnapshotBackend._init_schema
+
+    def _lock_after_init_c4(self: SqliteSnapshotBackend) -> None:
+        orig_init_schema_c4(self)
+        if self.path == spath_c4:
+            blocker_c4.execute("BEGIN IMMEDIATE")
+
+    monkeypatch.setattr(SqliteSnapshotBackend, "_init_schema", _lock_after_init_c4)
+    try:
+        with pytest.raises(MarketSnapshotWriteBusy) as raised_c4:
+            LatestMarketSnapshotStore(jpath_c4, store_mode="dual")
+        assert raised_c4.value.retryable is True
+        assert "2000 ms" in str(raised_c4.value), str(raised_c4.value)
+        assert _read_meta(spath_c4).get("sqlite_initialized") == "1"
+    finally:
+        monkeypatch.setattr(SqliteSnapshotBackend, "_init_schema", orig_init_schema_c4)
+        if blocker_c4.in_transaction:
+            blocker_c4.execute("ROLLBACK")
+        blocker_c4.close()
+
+    # Retry dual startup succeeds and clears sqlite_initialized; direct sqlite reopen on emptied DB preserves empty authority.
+    snap_c4_dual = LatestMarketSnapshotStore(jpath_c4, store_mode="dual")
+    assert "sqlite_initialized" not in _read_meta(spath_c4)
+    _close_store(snap_c4_dual)
+    snap_c4_sql = LatestMarketSnapshotStore(jpath_c4, store_mode="sqlite")
+    assert snap_c4_sql.snapshot_current_stats()["record_count"] == 0
+    assert _read_meta(spath_c4).get("sqlite_initialized") == "1"
+    _close_store(snap_c4_sql)
