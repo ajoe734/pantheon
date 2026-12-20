@@ -21,7 +21,9 @@
     "detail_chars": 2000,
     "detail_sha256": "710262edcc86d50b45777fb3075b1ff351b94409aeda29057eb3b87a5fca58a8",
     "comparison": "Downloaded the verdict artifacts via gh run download. Run 50618630794 served backend 46f81b390d03467176ae9efc11b62c669b0ae0f0 with the same frontend and identical clipped detail. Neither artifact proves identical full membership or identifies the twelve causes.",
-    "ancestry": "git merge-base --is-ancestor 99a0c513ce 498a4b5e14 exited 0. The composer blob 28df43409ce304049e714948555a0f2b6e993365 is identical in the served revision and this branch. PR #9075 only affects new compositions."
+    "ancestry": "git merge-base --is-ancestor 99a0c513ce 498a4b5e14 exited 0. The composer blob 28df43409ce304049e714948555a0f2b6e993365 is identical in the served revision and this branch. PR #9075 only affects new compositions.",
+    "same_version_repeat": "https://github.com/ajoe734/pantheon/actions/runs/50627940641",
+    "repeat_check": "The subsequent verdict had identical served pair, probe revision, exit 1, totals and SHA-256 of the 2000-character tail. Workflow success did not mean probe success. Full sample identity is still unknown."
   },
   "scope": {
     "eligibility": "Same evidence_question.v1, every page within the existing cap, first qualifying case per source, row id and case id. Missing or other question versions are counted separately. No date cutoff.",
