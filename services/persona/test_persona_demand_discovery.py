@@ -447,3 +447,52 @@ def test_lifespan_loader_fails_closed_when_only_a_mismatched_persona_row_exists(
     ports = _boot_lifespan(monkeypatch, tmp_path, _real_surface([{"policy_id": "rp-old-open", "persona_id": "p-mom"}]))
     with pytest.raises(RuntimeError, match="route_policy_unavailable:rp-block-qlib"):
         ports.discovery_loader(referenced)
+
+
+def test_cycle_keeps_registration_attempts_separate_from_ticket_matches(tmp_path):
+    world = World(tmp_path, [seed("seed-good")])
+    first = world.run()
+    action = first["act"]["discovery"][0]["actions"][0]
+    did = only_demand(world)["demand_id"]
+    assert action["action"] == "promote_seed_candidate"
+    # Research merged these on the open demand between two daily cycles.
+    def admitted(aid, error):
+        return {"status": "admitted", "artifact": {"artifact_id": aid}, "tenant_id": TENANT,
+                "persona_id": PERSONA["persona_id"], "paper_only": True, "demand_ref": did,
+                "registration_error": error, "gate": {"private": "not for the packet"}}
+
+    world.demands.record_template_search(TENANT, did, {"attempts": {
+        "art-1": admitted("art-1", "TimeoutError:owner details"),
+        "art-2": admitted("art-2", "CandidateRegistrationError:governance_approval_not_decided_approved"),
+        "art-3": {"status": "rejected"},
+    }})
+    next_cycle = world.run("pk2")
+    assert next_cycle["act"]["discovery"][0]["actions"] == []  # ticket already exists
+    assert next_cycle["orient"]["registration_trace"] == {"tenant_id": TENANT, "demands": {did: [
+        {"attempt_id": "art-1", "status": "missing_readback"},
+        {"attempt_id": "art-2", "status": "registration_refused"},
+    ]}}
+    assert next_cycle["orient"]["candidate_count"] == 0
+
+
+@pytest.mark.parametrize("bad", [{"tenant_id": "foreign"}, {"persona_id": "foreign"}, {"demand_ref": "other"},
+                                  {"paper_only": False}, {"artifact": {"artifact_id": "other"}}])
+def test_registration_trace_never_exports_a_mismatched_attempt(bad):
+    from services.persona.pool_autonomy_cycle import _registration_trace
+    attempt = {"status": "admitted", "artifact": {"artifact_id": "art"}, "tenant_id": TENANT,
+               "persona_id": PERSONA["persona_id"], "paper_only": True, "demand_ref": "rd", **bad}
+    demand = {"status": "open", "demand_id": "rd", "tenant_id": TENANT, "persona_id": PERSONA["persona_id"],
+              "discovery": {"template_search": {"attempts": {"art": attempt}}}}
+    assert _registration_trace(PERSONA, [demand], []) == {"error": "registration_identity_mismatch"}
+
+
+def test_oversized_registration_trace_fails_without_partial_results():
+    from services.persona.pool_autonomy_cycle import _registration_trace
+    attempts = {}
+    for i in range(60):
+        aid = "a" * 120 + str(i)
+        attempts[aid] = {"status": "admitted", "tenant_id": TENANT, "persona_id": PERSONA["persona_id"],
+                         "demand_ref": "rd", "paper_only": True, "artifact": {"artifact_id": aid}}
+    demand = {"status": "open", "demand_id": "rd", "tenant_id": TENANT, "persona_id": PERSONA["persona_id"],
+              "discovery": {"template_search": {"attempts": attempts}}}
+    assert _registration_trace(PERSONA, [demand], []) == {"error": "registration_trace_limit"}
