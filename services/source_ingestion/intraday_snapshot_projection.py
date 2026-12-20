@@ -39,7 +39,11 @@ from .intraday_reconcile import (
     read_record,
 )
 from .intraday_store import DATASET, IntradayStore, _canonical, _safe_symbol
-from .requirement_state import MINUTE_SNAPSHOT_DATASET, LatestMarketSnapshotStore
+from .requirement_state import (
+    MINUTE_SNAPSHOT_DATASET,
+    LatestMarketSnapshotStore,
+    _is_verified_minute_snapshot,
+)
 from .tw_close_reconcile import taipei_date
 
 SCHEMA_VERSION = "tw_price_1m_snapshot_projection.v1"
@@ -61,7 +65,7 @@ def _projected_symbol(res: ReconciliationResult) -> str | None:
     return f"{bare}.{market}"
 
 
-def _record(row: Mapping[str, Any], *, symbol: str, content_ref: str) -> Any:
+def _record(row: Mapping[str, Any], *, symbol: str, market: str, content_ref: str) -> Any:
     event_time = row["bar_end"]
     return SimpleNamespace(
         source_id=MINUTE_SOURCE_ID,
@@ -74,6 +78,7 @@ def _record(row: Mapping[str, Any], *, symbol: str, content_ref: str) -> Any:
                 "dataset": MINUTE_SNAPSHOT_DATASET,
                 "symbol": symbol,
                 "symbol_canonical": symbol,
+                "market": market,
                 "close": row["close"],
                 "event_time": event_time,
             },
@@ -183,9 +188,15 @@ def _snapshot_session_owners(
     store: Any,
     snapshot_symbol: str,
     session_date: str,
+    *,
+    verified_only: bool = False,
 ) -> set[str | None] | None:
-    snap = store.get(snapshot_symbol, MINUTE_SNAPSHOT_DATASET)
-    if snap is None:
+    snap = (
+        store.get_raw(snapshot_symbol, MINUTE_SNAPSHOT_DATASET)
+        if hasattr(store, "get_raw")
+        else store.get(snapshot_symbol, MINUTE_SNAPSHOT_DATASET)
+    )
+    if snap is None or (verified_only and not _is_verified_minute_snapshot(snap)):
         return None
     owners: set[str | None] = set()
     found = False
@@ -237,7 +248,7 @@ def _published_session_sources(
     for sym in store.live_symbols(MINUTE_SNAPSHOT_DATASET):
         if _bare(sym) != bare:
             continue
-        owners = _snapshot_session_owners(store, sym, session_date)
+        owners = _snapshot_session_owners(store, sym, session_date, verified_only=True)
         if owners:
             sources.append((sym, owners))
     return sources
@@ -285,10 +296,22 @@ def _withdraw_result(
     report_outcome = outcome or res.outcome
     if sym_venue is not None:
         target = f"{bare}.{sym_venue}"
-        if (target, day) in planned_targets:
-            return
-        if _snapshot_owned_by_other_active_shard(store, intraday_store, target, day, source_symbol):
-            if hasattr(store, "note_shadow_target"):
+        if (target, day) in planned_targets or _snapshot_owned_by_other_active_shard(
+            store, intraday_store, target, day, source_symbol
+        ):
+            if (
+                source_symbol != target
+                and (source_symbol, day) not in planned_targets
+                and _snapshot_session_owners(store, source_symbol, day) == {source_symbol}
+                and store.withdraw_sessions(
+                    source_symbol,
+                    MINUTE_SNAPSHOT_DATASET,
+                    [day],
+                    exclude_symbols=(target,),
+                )
+            ):
+                out.append({"symbol": source_symbol, "session_date": day, "outcome": report_outcome})
+            elif hasattr(store, "note_shadow_target"):
                 store.note_shadow_target(target)
             return
         if store.withdraw_sessions(target, MINUTE_SNAPSHOT_DATASET, [day]):
@@ -322,7 +345,12 @@ def _withdraw_result(
         if (sym, day) in planned_targets:
             continue
         if _snapshot_session_owners(store, sym, day) == {source_symbol}:
-            if store.withdraw_sessions(sym, MINUTE_SNAPSHOT_DATASET, [day]):
+            if store.withdraw_sessions(
+                sym,
+                MINUTE_SNAPSHOT_DATASET,
+                [day],
+                exclude_symbols=excluded or None,
+            ):
                 out.append({"symbol": sym, "session_date": day, "outcome": report_outcome})
 
 
@@ -489,7 +517,13 @@ def project_reconciled_minute_snapshots(
                 # Withdraw venue-qualified keys first so a legacy bare key cannot
                 # implicitly expand and swallow their per-symbol withdrawal reports.
                 for sym in sorted(live_for_bare, key=lambda s: ("." not in s, s)):
-                    if txn.withdraw_sessions(sym, MINUTE_SNAPSHOT_DATASET, [day]):
+                    other_keys = [other for other in live_for_bare if other != sym]
+                    if txn.withdraw_sessions(
+                        sym,
+                        MINUTE_SNAPSHOT_DATASET,
+                        [day],
+                        exclude_symbols=other_keys or None,
+                    ):
                         withdrawn.append(
                             {"symbol": sym, "session_date": day, "outcome": "ambiguous_minute_sources"}
                         )
@@ -542,8 +576,12 @@ def project_reconciled_minute_snapshots(
                     )
                 content_ref = f"intraday-store://{DATASET}/{day}/{c.source_symbol}?sha256={c.sha}"
                 observed_at = _max_bar_availability_ts(c.rows)
+                projected_market = projected_symbol.rsplit(".", 1)[1]
                 batch = txn.append_normalized_records(
-                    [_record(r, symbol=projected_symbol, content_ref=content_ref) for r in c.rows],
+                    [
+                        _record(r, symbol=projected_symbol, market=projected_market, content_ref=content_ref)
+                        for r in c.rows
+                    ],
                     ingest_run_id=ingest_run_id or f"intraday-reconcile-{day}",
                     observed_at=observed_at,
                     dataset=MINUTE_SNAPSHOT_DATASET,

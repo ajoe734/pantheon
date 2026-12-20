@@ -831,6 +831,7 @@ def test_to_public_dict_and_daily_other_frequencies_unchanged(tmp_path: Path, mo
                 connector_id="tw-finmind-kbar-1m",
                 content_ref=f"intraday-store://tw_price_1m/{DAY}/2330?sha256={'a' * 64}",
                 ingest_run_id="r1",
+                market="TW",
             ),
         ),
         observed_at="2026-11-10T08:00:00Z",
@@ -839,21 +840,36 @@ def test_to_public_dict_and_daily_other_frequencies_unchanged(tmp_path: Path, mo
     assert snap_twse.to_public_dict(requested_symbol="2330")["symbol"] == "2330"
     assert snap_twse.to_public_dict(requested_symbol="2330.TW")["symbol"] == "2330.TW"
     assert snap_twse.to_public_dict(requested_symbol="2330.TWSE")["symbol"] == "2330.TWSE"
-    for bad in ("2330.TPEX", "2330.TWO", "2317", "2317.TWSE"):
+    for bad in ("2330.TPEX", "2330.TWO", "2330.UNKNOWN", "2330.TAIFEX", "2317", "2317.TWSE"):
         with pytest.raises(MarketSnapshotStateError):
             snap_twse.to_public_dict(requested_symbol=bad)
 
-    # Legacy bare minute snapshot rejects every exchange-qualified request.
-    snap_bare = LatestMarketSnapshot(
-        symbol="2330",
-        points=snap_twse.points,
-        observed_at="2026-11-10T08:00:00Z",
-        dataset=MINUTE_SNAPSHOT_DATASET,
-    )
-    assert snap_bare.to_public_dict(requested_symbol="2330")["symbol"] == "2330"
-    for bad in ("2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
-        with pytest.raises(MarketSnapshotStateError):
-            snap_bare.to_public_dict(requested_symbol=bad)
+    # Legacy unverified minute snapshots (market=None or unsupported suffix) fail closed even on exact match.
+    for legacy_sym, probes in (
+        ("2317.TWSE", ("2317", "2317.TW", "2317.TWSE", "2317.TPEX")),
+        ("2330", ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO")),
+        ("2603.TW", ("2603", "2603.TW", "2603.TWSE")),
+        ("6488.UNKNOWN", ("6488", "6488.UNKNOWN", "6488.TPEX")),
+        ("2454.TAIFEX", ("2454", "2454.TAIFEX", "2454.TWSE")),
+    ):
+        legacy_snap = LatestMarketSnapshot(
+            symbol=legacy_sym,
+            points=(
+                MarketSnapshotPoint(
+                    event_time=f"{DAY}T05:31:00Z",
+                    close=104.0,
+                    source_id="finmind:TaiwanStockKBar",
+                    connector_id="tw-finmind-kbar-1m",
+                    content_ref=f"intraday-store://tw_price_1m/{DAY}/{legacy_sym}?sha256={'a' * 64}",
+                    ingest_run_id="r-legacy",
+                ),
+            ),
+            observed_at="2026-11-10T08:00:00Z",
+            dataset=MINUTE_SNAPSHOT_DATASET,
+        )
+        for req in probes:
+            with pytest.raises(MarketSnapshotStateError):
+                legacy_snap.to_public_dict(requested_symbol=req)
 
     # Daily snapshot keeps exact alias semantics (bare code does NOT match 2330.TWSE).
     snap_daily = LatestMarketSnapshot(
@@ -8051,7 +8067,7 @@ def test_dual_compacted_or_replaced_corrupt_journal_fails_closed_for_unverified_
     n_daily = n_min // 2
     target_min = MARKET_SNAPSHOT_COMPACT_MIN_BYTES - 256
     found_counts: tuple[int, int] | None = None
-    for d_count in range(max(n_daily, 1), n_daily + 60):
+    for d_count in range(max(n_daily, 1), n_daily + 200):
         rem = MARKET_SNAPSHOT_COMPACT_MIN_BYTES - d_count * len(daily_line)
         if rem < len(minute_line):
             break
@@ -8651,3 +8667,395 @@ def test_cross_instance_in_place_compact_then_append_never_resurrects_withdrawn_
     assert out["min"] is not None and out["min"].symbol == "2330.TWSE"
     assert out["live"] == expected_live_back
     assert out["daily"] is not None
+
+
+def _seed_legacy_base_minute_snapshot(
+    svc_dir: Path,
+    *,
+    mode: str,
+    entries: list[tuple[str, str, list[dict[str, Any]], str]],
+    daily_symbol: str = "AAPL.US",
+) -> tuple[Path, Path]:
+    """Write base-format unverified minute snapshots (market=None, legacy SQLite digest) plus one daily row."""
+    import zlib
+    from services.source_ingestion.requirement_state import _window_digest
+
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    journal_path = svc_dir / "latest_market_snapshots.jsonl"
+    sqlite_path = Path(str(journal_path) + ".current.sqlite3")
+    daily_snap = LatestMarketSnapshot(
+        symbol=daily_symbol,
+        points=(
+            MarketSnapshotPoint(
+                event_time=f"{DAY}T06:30:00Z",
+                close=223.0,
+                source_id="twse:official",
+                connector_id="tw-twse-tpex-official-market",
+                content_ref=f"ref://daily/{daily_symbol}/{DAY}",
+                ingest_run_id="daily-seed",
+            ),
+        ),
+        observed_at=f"{DAY}T08:00:00Z",
+    )
+    snaps: list[LatestMarketSnapshot] = [daily_snap]
+    for stored_sym, day, rows, sha in entries:
+        observed_at = max(
+            str(r.get("bar_availability_ts") or NOW.isoformat()) for r in rows
+        ).replace("+00:00", "Z")
+        pts = tuple(
+            sorted(
+                (
+                    MarketSnapshotPoint(
+                        event_time=r["bar_end"],
+                        close=float(r["close"]),
+                        source_id="finmind:TaiwanStockKBar",
+                        connector_id="tw-finmind-kbar-1m",
+                        content_ref=f"intraday-store://tw_price_1m/{taipei_date(r['bar_end'])}/{stored_sym}?sha256={sha}",
+                        ingest_run_id=f"intraday-reconcile-{taipei_date(r['bar_end'])}",
+                    )
+                    for r in rows
+                ),
+                key=lambda pt: pt.key,
+            )
+        )
+        snaps.append(
+            LatestMarketSnapshot(
+                symbol=stored_sym,
+                points=pts,
+                observed_at=observed_at,
+                dataset=MINUTE_SNAPSHOT_DATASET,
+            )
+        )
+    if mode in ("journal", "dual"):
+        lines = [LatestMarketSnapshotStore._envelope_line(s.to_dict()) for s in snaps]
+        journal_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if mode in ("sqlite", "dual"):
+        backend = SqliteSnapshotBackend(sqlite_path)
+        try:
+            with backend.transaction() as tx:
+                for s in snaps:
+                    compact = s.to_compact_dict()
+                    digest = _window_digest(compact, include_observed_at=False)
+                    blob = zlib.compress(_canonical_json(compact).encode("utf-8"), 6)
+                    tx.put((s.symbol, s.dataset), (digest, blob, s.observed_at))
+                tx._conn.execute(
+                    "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                    ("sqlite_initialized", "1"),
+                )
+        finally:
+            backend.close()
+    return journal_path, sqlite_path
+
+
+def _sqlite_minute_keys(sqlite_path: Path) -> list[str]:
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        rows = conn.execute(
+            "SELECT symbol FROM snapshot_current WHERE dataset=? ORDER BY symbol",
+            (MINUTE_SNAPSHOT_DATASET,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [row[0] for row in rows]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_upgrade_p1_legacy_unproven_minute_snapshots_fail_closed_before_and_after_rerun(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    """PR #9080 reopen P1: legacy unproven shards (2317.TWSE, 6488.UNKNOWN, 2454.TAIFEX) fail closed on upgrade."""
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    istore = _store(tmp_path / "intraday")
+    day2 = "2026-11-11"
+    # Build real 271-bar shards matching the Codex repro.
+    legacy_specs = [
+        ("2317.TWSE", _bars("2317.TWSE", DAY, close=104.0)),
+        ("6488.UNKNOWN", _bars("6488.UNKNOWN", DAY, close=104.0)),
+        ("2454.TAIFEX", _bars("2454.TAIFEX", DAY, close=104.0)),
+        ("2330", _bars("2330", DAY, close=104.0)),
+    ]
+    entries: list[tuple[str, str, list[dict[str, Any]], str]] = []
+    for sym, bars in legacy_specs:
+        istore.put_symbol_day(sym, DAY, bars)
+        sha = istore.read_manifest(DAY)["symbols"][sym]["shard_sha256"]
+        entries.append((sym, DAY, bars, sha))
+
+    svc_dir = tmp_path / "svc"
+    journal_path, sqlite_path = _seed_legacy_base_minute_snapshot(
+        svc_dir, mode=mode, entries=entries
+    )
+    monkeypatch.setenv("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", str(journal_path))
+    module = _load_source_main(monkeypatch, svc_dir)
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    actual_sqlite = snap.sqlite_path
+    assert snap.path == journal_path
+    assert actual_sqlite == sqlite_path
+    daily_before = client.get("/api/source-ingest/snapshots/latest?symbol=AAPL.US").content
+    assert json.loads(daily_before)["closes"] == [223.0]
+
+    # Before rerun: every legacy unproven key MUST fail closed (store.get None & HTTP 404).
+    for probe in (
+        "2317",
+        "2317.TWSE",
+        "2317.TW",
+        "6488",
+        "6488.UNKNOWN",
+        "2454",
+        "2454.TAIFEX",
+        "2330",
+        "2330.TWSE",
+        "2330.TW",
+    ):
+        assert snap.get(probe, MINUTE_SNAPSHOT_DATASET) is None, (mode, probe)
+        assert _get(client, probe, "1m").status_code == 404, (mode, probe)
+
+    # Multi-day upgrade hygiene: projecting a new verified day for 2317.TWSE must not promote legacy DAY.
+    hygiene_dir = tmp_path / f"hygiene_{mode}"
+    _seed_legacy_base_minute_snapshot(
+        hygiene_dir, mode=mode, entries=[("2317.TWSE", DAY, legacy_specs[0][1], entries[0][3])]
+    )
+    h_store = LatestMarketSnapshotStore(hygiene_dir / "latest_market_snapshots.jsonl", store_mode=mode)
+    assert h_store.get("2317", MINUTE_SNAPSHOT_DATASET) is None
+    assert h_store.get("2317.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+    h_bars_day2 = _bars("2317.TWSE", day2, close=104.0)
+    h_istore = _store(tmp_path / f"h_intraday_{mode}")
+    h_istore.put_symbol_day("2317.TWSE", day2, h_bars_day2)
+    h_off = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / f"h_off_{mode}",
+            [_line(_quote("2317.TWSE", day=day2, close=104.0, available_time=f"{day2}T06:30:00Z"))],
+        ),
+        reader="run_files",
+    )
+    h_report: dict[str, Any] = {}
+    h_res = reconcile_day(
+        h_istore,
+        h_off,
+        day2,
+        CFG,
+        symbols=["2317.TWSE"],
+        clock=lambda: NOW + timedelta(days=1),
+        snapshot_store=h_store,
+        projection_report=h_report,
+    )
+    assert [r.outcome for r in h_res] == ["pass"]
+    assert h_report["projected_symbol_days"] == 1
+    upgraded_2317 = h_store.get("2317", MINUTE_SNAPSHOT_DATASET)
+    assert upgraded_2317 is not None and upgraded_2317.symbol == "2317.TWSE"
+    assert {taipei_date(pt.event_time) for pt in upgraded_2317.points} == {day2}
+    assert all(pt.market == "TW" for pt in upgraded_2317.points)
+
+    # Rerun reconcile_day with identical inputs (bare official 2317, no-market 6488.UNKNOWN/2454.TAIFEX, control 2330.TWSE).
+    off_root = _write_run_files(
+        tmp_path / "off_p1",
+        [
+            _line(_quote("2317", close=104)),
+            _line(_quote("6488.UNKNOWN", close=104)),
+            _line(_quote("2454.TAIFEX", close=104)),
+            _line(_quote("2330.TWSE", close=104)),
+        ],
+    )
+    official = OfficialDaily.from_snapshot(off_root, reader="run_files")
+    proj_report: dict[str, Any] = {}
+    results = reconcile_day(
+        istore,
+        official,
+        DAY,
+        CFG,
+        symbols=["2317.TWSE", "6488.UNKNOWN", "2454.TAIFEX", "2330"],
+        clock=lambda: NOW,
+        snapshot_store=snap,
+        projection_report=proj_report,
+    )
+    assert [r.outcome for r in results] == ["pass", "pass", "pass", "pass"]
+    assert proj_report["projected_symbol_days"] == 1
+    withheld_by_sym = {w["symbol"]: w.get("reason") for w in proj_report["withheld"]}
+    assert withheld_by_sym == {
+        "2317": "unknown_official_market",
+        "6488.UNKNOWN": "unknown_official_market",
+        "2454.TAIFEX": "unknown_official_market",
+    }
+    assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    if mode in ("sqlite", "dual"):
+        assert _sqlite_minute_keys(actual_sqlite) == ["2330.TWSE"]
+    if mode == "dual":
+        assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    for probe in ("2317", "2317.TWSE", "2317.TW", "6488", "6488.UNKNOWN", "2454", "2454.TAIFEX"):
+        assert snap.get(probe, MINUTE_SNAPSHOT_DATASET) is None
+        assert _get(client, probe, "1m").status_code == 404
+    for alias in ("2330", "2330.TW", "2330.TWSE"):
+        resp = _get(client, alias, "1m")
+        assert resp.status_code == 200, (mode, alias, resp.text)
+        assert resp.json()["symbol"] == alias
+    assert _get(client, "2330.TPEX", "1m").status_code == 404
+    assert _get(client, "2330.TWO", "1m").status_code == 404
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=AAPL.US").content == daily_before
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_upgrade_p2_raw_alias_cleanup_reconcile_withdraw_and_delete_symbols(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    """PR #9080 reopen P2: separate physical-key cleanup from lookup normalization across all 3 modes."""
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    day_prev = "2026-11-09"
+
+    # Case 1: reconcile_day cleans raw aliases 2603.TW / 8358.TWO when replaced by 2603.TWSE / 8358.TPEX.
+    istore = _store(tmp_path / "intraday_p2")
+    bars_2603 = _bars("2603.TW", DAY, close=104.0)
+    bars_8358 = _bars("8358.TWO", DAY, close=104.0)
+    istore.put_symbol_day("2603.TW", DAY, bars_2603)
+    istore.put_symbol_day("8358.TWO", DAY, bars_8358)
+    sha_2603 = istore.read_manifest(DAY)["symbols"]["2603.TW"]["shard_sha256"]
+    sha_8358 = istore.read_manifest(DAY)["symbols"]["8358.TWO"]["shard_sha256"]
+    bars_2603_prev = _bars("2603.TW", day_prev, close=99.0)
+    bars_2603_tpex = _bars("2603.TPEX", DAY, close=120.0)
+    bars_8358_twse = _bars("8358.TWSE", DAY, close=130.0)
+
+    svc1 = tmp_path / "svc1"
+    j1_path, s1_sqlite = _seed_legacy_base_minute_snapshot(
+        svc1,
+        mode=mode,
+        entries=[
+            ("2603.TW", DAY, bars_2603 + bars_2603_prev, sha_2603),
+            ("8358.TWO", DAY, bars_8358, sha_8358),
+            ("2603.TPEX", DAY, bars_2603_tpex, "c" * 64),
+            ("8358.TWSE", DAY, bars_8358_twse, "d" * 64),
+        ],
+    )
+    monkeypatch.setenv("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", str(j1_path))
+    mod1 = _load_source_main(monkeypatch, svc1)
+    client1 = TestClient(mod1.app)
+    s1 = mod1.runtime.latest_market_snapshot_store
+    assert s1.path == j1_path and s1.sqlite_path == s1_sqlite
+
+    off_p2 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_p2",
+            [_line(_quote("2603.TWSE", close=104)), _line(_quote("8358.TPEX", close=104))],
+        ),
+        reader="run_files",
+    )
+    rep1: dict[str, Any] = {}
+    res1 = reconcile_day(
+        istore,
+        off_p2,
+        DAY,
+        CFG,
+        symbols=["2603.TW", "8358.TWO"],
+        clock=lambda: NOW,
+        snapshot_store=s1,
+        projection_report=rep1,
+    )
+    assert [r.outcome for r in res1] == ["pass", "pass"]
+    assert rep1["projected_symbol_days"] == 2
+    live1 = s1.live_symbols(MINUTE_SNAPSHOT_DATASET)
+    # 8358.TWO had only DAY -> removed completely; 2603.TW still retains day_prev (and DAY was dropped).
+    # Same-day exchange correction withdraws legacy wrong-venue 2603.TPEX / 8358.TWSE for DAY.
+    assert "8358.TWO" not in live1
+    assert "2603.TWSE" in live1 and "8358.TPEX" in live1
+    assert "2603.TPEX" not in live1 and "8358.TWSE" not in live1
+    raw_2603_tw = s1.reload().get(("2603.TW", MINUTE_SNAPSHOT_DATASET))
+    assert raw_2603_tw is not None
+    assert {taipei_date(pt.event_time) for pt in raw_2603_tw.points} == {day_prev}
+    assert s1.get("2603.TW", MINUTE_SNAPSHOT_DATASET).symbol == "2603.TWSE"
+    for alias in ("2603", "2603.TW", "2603.TWSE"):
+        r = _get(client1, alias, "1m")
+        assert r.status_code == 200 and r.json()["symbol"] == alias
+    for bad in ("2603.TPEX", "2603.TWO"):
+        assert _get(client1, bad, "1m").status_code == 404
+    for alias in ("8358", "8358.TWO", "8358.TPEX"):
+        r = _get(client1, alias, "1m")
+        assert r.status_code == 200 and r.json()["symbol"] == alias
+    for bad in ("8358.TWSE", "8358.TW"):
+        assert _get(client1, bad, "1m").status_code == 404
+    if mode in ("sqlite", "dual"):
+        assert "8358.TWO" not in _sqlite_minute_keys(s1.sqlite_path)
+    if mode == "dual":
+        assert s1.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Also test Case 1b: single-session raw aliases removed completely on reconcile.
+    svc1b = tmp_path / "svc1b"
+    j1b_path, s1b_sqlite = _seed_legacy_base_minute_snapshot(
+        svc1b,
+        mode=mode,
+        entries=[
+            ("2603.TW", DAY, bars_2603, sha_2603),
+            ("8358.TWO", DAY, bars_8358, sha_8358),
+        ],
+    )
+    s1b = LatestMarketSnapshotStore(j1b_path, store_mode=mode)
+    reconcile_day(
+        istore,
+        off_p2,
+        DAY,
+        CFG,
+        symbols=["2603.TW", "8358.TWO"],
+        clock=lambda: NOW,
+        snapshot_store=s1b,
+    )
+    assert s1b.compact() is (mode != "sqlite")
+    s1b_reloaded = LatestMarketSnapshotStore(j1b_path, store_mode=mode)
+    assert s1b_reloaded.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2603.TWSE", "8358.TPEX"]
+    if mode in ("sqlite", "dual"):
+        assert _sqlite_minute_keys(s1b_sqlite) == ["2603.TWSE", "8358.TPEX"]
+
+    # Case 2: direct withdraw_sessions("2603.TW") and withdraw_symbols(["8358.TWO"]) clean both raw & canonical.
+    svc2 = tmp_path / "svc2"
+    j2_path, s2_sqlite = _seed_legacy_base_minute_snapshot(
+        svc2,
+        mode=mode,
+        entries=[
+            ("2603.TW", DAY, bars_2603 + bars_2603_prev, sha_2603),
+            ("2603.TWSE", DAY, bars_2603 + bars_2603_prev, sha_2603),
+            ("2603.TPEX", DAY, bars_2603_tpex, "c" * 64),
+            ("8358.TWO", DAY, bars_8358, sha_8358),
+            ("8358.TPEX", DAY, bars_8358, sha_8358),
+            ("8358.TWSE", DAY, bars_8358_twse, "d" * 64),
+        ],
+    )
+    s2 = LatestMarketSnapshotStore(j2_path, store_mode=mode)
+    assert s2.withdraw_sessions("2603.TW", MINUTE_SNAPSHOT_DATASET, [DAY]) is True
+    after_ws = s2.reload()
+    for kept_key in ("2603.TW", "2603.TWSE"):
+        kept_snap = after_ws[(kept_key, MINUTE_SNAPSHOT_DATASET)]
+        assert {taipei_date(pt.event_time) for pt in kept_snap.points} == {day_prev}
+    assert ("2603.TPEX", MINUTE_SNAPSHOT_DATASET) in after_ws
+    assert s2.withdraw_sessions("2603.TW", MINUTE_SNAPSHOT_DATASET, [day_prev]) is True
+    after_ws2 = s2.reload()
+    assert ("2603.TW", MINUTE_SNAPSHOT_DATASET) not in after_ws2
+    assert ("2603.TWSE", MINUTE_SNAPSHOT_DATASET) not in after_ws2
+    assert ("2603.TPEX", MINUTE_SNAPSHOT_DATASET) in after_ws2
+
+    removed_8358 = s2.withdraw_symbols(["8358.TWO"], dataset=MINUTE_SNAPSHOT_DATASET)
+    assert sorted(removed_8358) == ["8358.TPEX", "8358.TWO"]
+    assert s2.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2603.TPEX", "8358.TWSE"]
+    if mode in ("sqlite", "dual"):
+        assert _sqlite_minute_keys(s2_sqlite) == ["2603.TPEX", "8358.TWSE"]
+    if mode == "dual":
+        assert s2.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Case 3: retention delete_symbols(["2603.TW", "8358.TWO"], reason="expired") removes both raw keys.
+    svc3 = tmp_path / "svc3"
+    j3_path, s3_sqlite = _seed_legacy_base_minute_snapshot(
+        svc3,
+        mode=mode,
+        entries=[
+            ("2603.TW", DAY, bars_2603, sha_2603),
+            ("8358.TWO", DAY, bars_8358, sha_8358),
+            ("2603.TPEX", DAY, bars_2603_tpex, "c" * 64),
+            ("8358.TWSE", DAY, bars_8358_twse, "d" * 64),
+        ],
+    )
+    s3 = LatestMarketSnapshotStore(j3_path, store_mode=mode)
+    deleted = s3.delete_symbols(["2603.TW", "8358.TWO"], reason="expired")
+    assert deleted == ["2603.TW", "8358.TWO"]
+    assert s3.compact() is (mode != "sqlite")
+    s3_reloaded = LatestMarketSnapshotStore(j3_path, store_mode=mode)
+    assert s3_reloaded.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2603.TPEX", "8358.TWSE"]
+    if mode in ("sqlite", "dual"):
+        assert _sqlite_minute_keys(s3_sqlite) == ["2603.TPEX", "8358.TWSE"]
+    if mode == "dual":
+        assert s3.snapshot_current_stats()["mismatch_count"] == 0
