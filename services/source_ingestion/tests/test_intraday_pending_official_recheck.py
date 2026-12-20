@@ -2321,3 +2321,463 @@ def test_daily_bars_direct_dataset_dir_resolves_components_root_once(tmp_path, m
     assert r2.pending_recheck["official_markets_by_date"][DAY1] == {"2330": "TWSE"}
     assert comp_calls == [market_root]
     assert fetcher.calls == [("2330", DAY1), ("2330", DAY2)]
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+def test_interleaved_replay_preserves_newer_pass_record_and_snapshot_both_readers(
+    tmp_path, monkeypatch, mode
+):
+    """Exact Codex2 round-6 repro (finding 1): inner pass between DAY2 and recheck must never be dropped."""
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    snap = LatestMarketSnapshotStore(tmp_path / "snapshots" / "latest.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher(
+        {
+            ("2330", DAY1): {"close": 100.0},
+            ("2454", DAY1): {"close": 100.0},
+            ("2330", DAY2): {"close": 101.0},
+            ("2454", DAY2): {"close": 101.0},
+        }
+    )
+
+    r1 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330", "2454"],
+        session_date=DAY1,
+        official_daily_root=off_root,
+        snapshot_store=snap,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official"
+    assert read_reconciled_rows(store, "2330", DAY1) == []
+
+    # Outer DAY2 batch reads only DAY2 official rows.
+    _write_official_rows(
+        off_root,
+        DAY2,
+        [
+            _std_official("2330.TWSE", DAY2, market="TWSE", open=100.0, high=101.0, low=99.0, close=101.0),
+            _std_official("2454.TWSE", DAY2, market="TWSE", open=100.0, high=101.0, low=99.0, close=101.0),
+        ],
+        mode=mode,
+    )
+
+    orig_reconcile_day = intraday_backfill.reconcile_day
+    interleaved: dict[str, Any] = {"done": False, "record_bytes": None, "snap_2330": None}
+
+    def interleaving_reconcile_day(*args: Any, **kwargs: Any):
+        res = orig_reconcile_day(*args, **kwargs)
+        call_day = args[2]
+        if call_day == DAY2 and not interleaved["done"]:
+            interleaved["done"] = True
+            _write_official_rows(
+                off_root,
+                DAY1,
+                [_std_official("2330.TWSE", DAY1, market="TWSE", open=100.0, high=101.0, low=99.0, close=100.0)],
+                mode=mode,
+            )
+            inner = run_post_close_session(
+                store=store,
+                fetcher=fetcher,
+                symbols=["2330"],
+                session_date=DAY1,
+                official_daily_root=off_root,
+                snapshot_store=snap,
+                budget=budget,
+                clock=_clock(f"{DAY2}T08:05:00Z"),
+                pending_recheck_trading_days=0,
+            )
+            assert inner.status == "reconciled"
+            assert inner.reconciliation_outcomes == {"2330": "pass"}
+            assert len(read_reconciled_rows(store, "2330", DAY1)) == 271
+            interleaved["record_bytes"] = record_path(store, "2330", DAY1).read_bytes()
+            interleaved["snap_2330"] = snap.get("2330", "tw_price_1m")
+        return res
+
+    monkeypatch.setattr(intraday_backfill, "reconcile_day", interleaving_reconcile_day)
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330", "2454"],
+        session_date=DAY2,
+        official_daily_root=off_root,
+        snapshot_store=snap,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert interleaved["done"] is True
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {"2330": "pass", "2454": "pass"}
+    assert len(read_reconciled_rows(store, "2330", DAY2)) == 271
+    # Inner pass record and reconciled rows for 2330 DAY1 remain intact.
+    assert record_path(store, "2330", DAY1).read_bytes() == interleaved["record_bytes"]
+    assert len(read_reconciled_rows(store, "2330", DAY1)) == 271
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert snap.get("2330", "tw_price_1m") == interleaved["snap_2330"]
+    # 2330 skipped due to state change; sibling 2454 still processed as pending_official.
+    pr = r2.pending_recheck
+    assert pr["skipped_state_changed_symbol_days"] == 1
+    assert r2.compact_outcome()["pending_recheck"]["skipped_state_changed_symbol_days"] == 1
+    assert pr["cap_reached"] is False
+    assert pr["deferred_symbol_days"] == 0
+    assert pr["outcomes_by_date"] == {DAY1: {"2454": "pending_official"}}
+    assert not record_path(store, "2454", DAY1).exists()
+    assert not store.quarantine_path("2454", DAY1).exists()
+    assert fetcher.calls == [("2330", DAY1), ("2454", DAY1), ("2330", DAY2), ("2454", DAY2)]
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+def test_interleaved_quarantine_and_shard_replacement_skipped_during_recheck(
+    tmp_path, monkeypatch, mode
+):
+    """Interleaved quarantine, shard replacement, and pass (even vs conflict) are skipped cleanly."""
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+    from services.source_ingestion.intraday_store import _canonical, _content_of, _gz_bytes, _sha256
+
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    syms = ["2317", "2330", "2412", "2454"]  # quarantine, replaced, pass-vs-conflict, untouched
+    fetcher = _CloseFetcher({(s, d): {"close": 100.0} for s in syms for d in (DAY1, DAY2)})
+
+    r1 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY1,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official"
+
+    # Outer official has DAY1 rows for all 4: 2412 has a conflicting OHLCV pair, others match.
+    _write_official_rows(
+        off_root,
+        DAY1,
+        [
+            _std_official("2317.TWSE", DAY1, market="TWSE"),
+            _std_official("2330.TWSE", DAY1, market="TWSE"),
+            _std_official("2412.TWSE", DAY1, market="TWSE", close=100.0),
+            _std_official("2412.TWSE", DAY1, market="TWSE", close=102.0),
+            _std_official("2454.TWSE", DAY1, market="TWSE"),
+        ],
+        mode=mode,
+    )
+    _write_official_rows(
+        off_root,
+        DAY2,
+        [_std_official(f"{s}.TWSE", DAY2, market="TWSE") for s in syms],
+        mode=mode,
+    )
+
+    orig_reconcile_day = intraday_backfill.reconcile_day
+    state: dict[str, Any] = {"done": False}
+
+    def interleaving_reconcile_day(*args: Any, **kwargs: Any):
+        res = orig_reconcile_day(*args, **kwargs)
+        if args[2] == DAY2 and not state["done"]:
+            state["done"] = True
+            # 1) Interleaved quarantine on 2317.
+            store.quarantine_symbol_day("2317", DAY1, reason="concurrent_quarantine")
+            state["q_2317"] = store.quarantine_path("2317", DAY1).read_bytes()
+
+            # 2) Interleaved shard replacement on 2330 (re-hashed manifest + shard).
+            adapter = FinMindTaiwanKBarAdapter()
+            payload, meta = _CloseFetcher({("2330", DAY1): {"close": 100.0}}).fetch_kbar("2330", DAY1)
+            norm = adapter.normalize_kbar_payload(
+                payload, symbol="2330", session_date=DAY1, fetched_at=f"{DAY1}T08:02:00Z", quota_meta=meta
+            )
+            repl_rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+            repl_bytes = _gz_bytes(_canonical(r) for r in repl_rows)
+            repl_ch = _sha256(_canonical([[r["bar_start"], *_content_of(r)] for r in repl_rows]))
+            store.shard_path("2330", DAY1).write_bytes(repl_bytes)
+            manifest = store.read_manifest(DAY1)
+            manifest["symbols"]["2330"].update(
+                content_hash=repl_ch,
+                shard_sha256=_sha256(repl_bytes),
+                stored_at=f"{DAY1}T08:02:00Z",
+            )
+            store._write_manifest(DAY1, manifest)
+            state["shard_2330"] = store.shard_path("2330", DAY1).read_bytes()
+
+            # 3) Interleaved pass on 2412 (outer official has a conflict for 2412).
+            clean_off = tmp_path / "clean_off_2412"
+            _write_official_rows(
+                clean_off, DAY1, [_std_official("2412.TWSE", DAY1, market="TWSE")], mode=mode
+            )
+            inner_2412 = run_post_close_session(
+                store=store,
+                fetcher=fetcher,
+                symbols=["2412"],
+                session_date=DAY1,
+                official_daily_root=clean_off,
+                budget=budget,
+                clock=_clock(f"{DAY2}T08:03:00Z"),
+                pending_recheck_trading_days=0,
+            )
+            assert inner_2412.reconciliation_outcomes == {"2412": "pass"}
+            state["rec_2412"] = record_path(store, "2412", DAY1).read_bytes()
+        return res
+
+    monkeypatch.setattr(intraday_backfill, "reconcile_day", interleaving_reconcile_day)
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert state["done"] is True
+    pr = r2.pending_recheck
+    assert pr["skipped_state_changed_symbol_days"] == 3
+    assert pr["cap_reached"] is False
+    assert pr["deferred_symbol_days"] == 0
+    assert pr["outcomes_by_date"] == {DAY1: {"2454": "pass"}}
+    assert len(read_reconciled_rows(store, "2454", DAY1)) == 271
+    # All three interleaved symbols untouched.
+    assert store.quarantine_path("2317", DAY1).read_bytes() == state["q_2317"]
+    assert not record_path(store, "2317", DAY1).exists()
+    assert store.shard_path("2330", DAY1).read_bytes() == state["shard_2330"]
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert record_path(store, "2412", DAY1).read_bytes() == state["rec_2412"]
+    assert not store.quarantine_path("2412", DAY1).exists()
+
+
+def test_daily_bars_corrupt_prior_partition_isolated_while_current_day_fails_closed(
+    tmp_path, monkeypatch
+):
+    """Finding 2: corrupt prior daily_bars manifest/parquet isolates only that day; current day fails closed."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher({("2330", d): {"close": 100.0} for d in (MON, DAY1, DAY2)})
+
+    # Sub-case A: truncated prior manifest (date=2026-11-10.json)
+    store_a = _store(tmp_path / "intraday_a")
+    off_a = tmp_path / "official_a"
+    for d in (MON, DAY1):
+        assert (
+            run_post_close_session(
+                store=store_a,
+                fetcher=fetcher,
+                symbols=["2330"],
+                session_date=d,
+                official_daily_root=off_a,
+                budget=budget,
+                clock=_clock(f"{d}T08:00:00Z"),
+                pending_recheck_trading_days=0,
+            ).status
+            == "pending_official"
+        )
+    for d in (MON, DAY1, DAY2):
+        _write_official_rows(
+            off_a, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars"
+        )
+    (off_a / "daily_bars" / "_manifest" / f"date={DAY1}.json").write_text("{", encoding="utf-8")
+    day1_manifest_before = store_a.manifest_path(DAY1).read_bytes()
+
+    ra = run_post_close_session(
+        store=store_a,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY2,
+        official_daily_root=off_a,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert ra.status == "reconciled"
+    assert ra.reconciliation_outcomes == {"2330": "pass"}
+    assert len(read_reconciled_rows(store_a, "2330", DAY2)) == 271
+    assert len(read_reconciled_rows(store_a, "2330", MON)) == 271
+    assert ra.pending_recheck["rechecked_days"] == [MON]
+    assert ra.pending_recheck["skipped_official_error_days"] == {DAY1: "official_daily_read_error"}
+    assert ra.compact_outcome()["pending_recheck"]["skipped_official_error_days"] == {
+        DAY1: "official_daily_read_error"
+    }
+    assert ra.pending_recheck["cap_reached"] is False
+    assert ra.pending_recheck["deferred_symbol_days"] == 0
+    assert not record_path(store_a, "2330", DAY1).exists()
+    assert not store_a.quarantine_path("2330", DAY1).exists()
+    assert read_reconciled_rows(store_a, "2330", DAY1) == []
+    assert store_a.manifest_path(DAY1).read_bytes() == day1_manifest_before
+
+    # Sub-case B: corrupt prior parquet file on DAY1 (manifest intact)
+    store_b = _store(tmp_path / "intraday_b")
+    off_b = tmp_path / "official_b"
+    for d in (MON, DAY1):
+        run_post_close_session(
+            store=store_b,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=d,
+            official_daily_root=off_b,
+            budget=budget,
+            clock=_clock(f"{d}T08:00:00Z"),
+            pending_recheck_trading_days=0,
+        )
+    for d in (MON, DAY1, DAY2):
+        _write_official_rows(
+            off_b, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars"
+        )
+    manifest_b = json.loads(
+        (off_b / "daily_bars" / "_manifest" / f"date={DAY1}.json").read_text(encoding="utf-8")
+    )
+    parquet_rel = manifest_b["files"][0]["path"]
+    parquet_path = off_b / "daily_bars" / parquet_rel
+    parquet_path.write_bytes(b"corrupt")
+
+    rb = run_post_close_session(
+        store=store_b,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY2,
+        official_daily_root=off_b,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert rb.status == "reconciled"
+    assert len(read_reconciled_rows(store_b, "2330", DAY2)) == 271
+    assert len(read_reconciled_rows(store_b, "2330", MON)) == 271
+    assert rb.pending_recheck["rechecked_days"] == [MON]
+    assert rb.pending_recheck["skipped_official_error_days"] == {DAY1: "official_daily_read_error"}
+    assert not record_path(store_b, "2330", DAY1).exists()
+    assert not store_b.quarantine_path("2330", DAY1).exists()
+
+    # Sub-case C: corrupt current-day (DAY2) manifest MUST still fail closed with ReconcileError
+    store_c = _store(tmp_path / "intraday_c")
+    off_c = tmp_path / "official_c"
+    run_post_close_session(
+        store=store_c,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY1,
+        official_daily_root=off_c,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+        pending_recheck_trading_days=0,
+    )
+    for d in (DAY1, DAY2):
+        _write_official_rows(
+            off_c, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars"
+        )
+    (off_c / "daily_bars" / "_manifest" / f"date={DAY2}.json").write_text("{", encoding="utf-8")
+
+    with pytest.raises(intraday_reconcile.ReconcileError):
+        run_post_close_session(
+            store=store_c,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY2,
+            official_daily_root=off_c,
+            budget=budget,
+            clock=_clock(f"{DAY2}T08:00:00Z"),
+        )
+    assert not record_path(store_c, "2330", DAY2).exists()
+    assert not record_path(store_c, "2330", DAY1).exists()
+    assert not store_c.quarantine_path("2330", DAY2).exists()
+    assert not store_c.quarantine_path("2330", DAY1).exists()
+
+
+def test_scheduled_owner_path_isolates_corrupt_prior_daily_bars_and_advances_watermark(
+    tmp_path, monkeypatch
+):
+    """Scheduled owner path succeeds and advances watermark when only a prior daily_bars manifest is corrupt."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    from services.source_ingestion import intraday_backfill as ib
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    store = IntradayStore(intraday_root)
+    now_state = {"dt": datetime(2026, 11, 9, 8, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(ib, "_utc_now", lambda: now_state["dt"])
+
+    prices = {("2330", d): {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0} for d in (MON, DAY1, DAY2)}
+    live_fetcher = _CloseFetcher(prices=prices)
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        return live_fetcher.fetch_kbar(symbol, day)
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch)
+    members = [{"symbol": "2330", "tier": "core_universe"}]
+
+    for day, dt in (
+        (MON, datetime(2026, 11, 9, 8, 0, tzinfo=timezone.utc)),
+        (DAY1, datetime(2026, 11, 10, 8, 0, tzinfo=timezone.utc)),
+    ):
+        now_state["dt"] = dt
+        client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json={"run_date": day, "members": members, "enqueue": True},
+        )
+        run = client.post("/api/source-ingest/run-scheduled", json={})
+        assert run.status_code == 200 and run.json()["failed"] == []
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+
+    for d in (MON, DAY1, DAY2):
+        _write_official_rows(
+            market_root, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars"
+        )
+    (market_root / "daily_bars" / "_manifest" / f"date={DAY1}.json").write_text("{", encoding="utf-8")
+
+    now_state["dt"] = datetime(2026, 11, 11, 8, 0, tzinfo=timezone.utc)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY2, "members": members, "enqueue": True},
+    )
+    run3 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run3.status_code == 200 and run3.json()["failed"] == []
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    outcome3 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome3["status"] == "reconciled"
+    assert outcome3["pending_recheck"]["rechecked_days"] == [MON]
+    assert outcome3["pending_recheck"]["skipped_official_error_days"] == {
+        DAY1: "official_daily_read_error"
+    }
+    assert len(read_reconciled_rows(store, "2330", DAY2)) == 271
+    assert len(read_reconciled_rows(store, "2330", MON)) == 271
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    snap = rt.latest_market_snapshot_store.get("2330", "tw_price_1m")
+    assert snap is not None and snap.points[-1].event_time == f"{DAY2}T05:31:00Z"
+
+    # Replay DAY2: 0 extra provider calls, watermark stays DAY2, DAY1 still skipped, MON/DAY2 intact.
+    calls_before = list(calls)
+    rec_mon_before = record_path(store, "2330", MON).read_bytes()
+    rec_day2_before = record_path(store, "2330", DAY2).read_bytes()
+    now_state["dt"] = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY2, "members": members, "enqueue": True},
+    )
+    run4 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run4.status_code == 200 and run4.json()["failed"] == []
+    assert calls == calls_before
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    outcome4 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome4["pending_recheck"]["rechecked_days"] == []
+    assert outcome4["pending_recheck"]["skipped_official_error_days"] == {
+        DAY1: "official_daily_read_error"
+    }
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert record_path(store, "2330", MON).read_bytes() == rec_mon_before
+    assert record_path(store, "2330", DAY2).read_bytes() == rec_day2_before
+    assert rt.latest_market_snapshot_store.get("2330", "tw_price_1m") == snap

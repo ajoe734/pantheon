@@ -46,13 +46,16 @@ from .intraday_reconcile import (
     QUARANTINE_OUTCOMES,
     OfficialDaily,
     OfficialDailyUnavailableError,
+    ReconcileError,
     _OfficialSelection,
     _bare as _reconcile_bare_symbol,
     _parse_ts as _reconcile_parse_ts,
+    _resolve_official_row as _reconcile_resolve_official_row,
     load_config as load_reconcile_config,
     pass_rate_summary,
     reconcile_day,
     record_path,
+    volume_basis as _reconcile_volume_basis,
 )
 from .intraday_store import (
     COMPLETE_STATUSES,
@@ -778,16 +781,97 @@ def _verify_pending_shard_consistency(
     return True
 
 
+@dataclass(frozen=True)
+class _PendingShardTarget:
+    symbol: str
+    manifest_fingerprint: tuple[Any, ...]
+    shard_stat: tuple[int, int, int, int, int]
+
+
+def _regular_file_stat_key(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _pending_manifest_fingerprint(entry: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        entry.get("status"),
+        entry.get("shard"),
+        entry.get("row_count"),
+        entry.get("shard_sha256"),
+        entry.get("content_hash"),
+        entry.get("first_bar_start"),
+        entry.get("last_bar_start"),
+        entry.get("stored_at"),
+        entry.get("raw_response_hash"),
+    )
+
+
+def _is_same_pending_target(
+    store: IntradayStore,
+    day_iso: str,
+    live_manifest: Mapping[str, Any],
+    target: _PendingShardTarget,
+) -> bool:
+    symbols_map = live_manifest.get("symbols")
+    if not isinstance(symbols_map, Mapping):
+        return False
+    live_entry = symbols_map.get(target.symbol)
+    if _classify_pending_manifest_entry(store, target.symbol, day_iso, live_entry) != "candidate":
+        return False
+    if _pending_manifest_fingerprint(live_entry) != target.manifest_fingerprint:
+        return False
+    try:
+        shard_path = store.shard_path(target.symbol, day_iso)
+    except IntradayStoreError:
+        return False
+    return _regular_file_stat_key(shard_path) == target.shard_stat
+
+
+def _is_official_pending_before_shard_read(
+    official: OfficialDaily,
+    symbol: str,
+    day_iso: str,
+    cfg: Any,
+    now: datetime,
+) -> bool:
+    safe_sym = _store_safe_symbol(symbol)
+    off_rows = official.rows_for(safe_sym, day_iso)
+    if not off_rows:
+        return day_iso not in official.dates_present
+    resolved = _reconcile_resolve_official_row(safe_sym, off_rows)
+    if resolved.row is None:
+        return False
+    if resolved.row.available_at is None or resolved.row.available_at > now:
+        return True
+    basis = _reconcile_volume_basis(resolved.row, official.components_for(safe_sym, day_iso), cfg, now)
+    return basis.get("status") == "pending"
+
+
+def _is_isolated_prior_daily_bars_error(exc: Exception) -> bool:
+    if isinstance(exc, (ReconcileError, OSError, ValueError, KeyError, TypeError, AttributeError)):
+        return True
+    return any(
+        cls.__module__.startswith("pyarrow") and cls.__name__ == "ArrowException"
+        for cls in type(exc).__mro__
+    )
+
+
 def _collect_pending_recheck_targets(
     store: IntradayStore,
     prior_days: Sequence[date],
     *,
     max_symbol_days: int,
-) -> tuple[list[tuple[str, list[str]]], int, int, dict[str, str]]:
+) -> tuple[list[tuple[str, list[_PendingShardTarget]]], int, int, dict[str, str]]:
     """Select oldest-first consistent pending symbol-days within ``max_symbol_days``."""
     budget_limit = max(0, int(max_symbol_days))
     verifications_used = 0
-    selected: list[tuple[str, list[str]]] = []
+    selected: list[tuple[str, list[_PendingShardTarget]]] = []
     total_candidates = 0
     skipped_inconsistent = 0
     skipped_untrusted_manifests: dict[str, str] = {}
@@ -800,7 +884,7 @@ def _collect_pending_recheck_targets(
         if manifest is None:
             continue
         symbols_map = manifest["symbols"]
-        day_selected: list[str] = []
+        day_selected: list[_PendingShardTarget] = []
         for sym in sorted(symbols_map):
             entry = symbols_map[sym]
             kind = _classify_pending_manifest_entry(store, sym, day_iso, entry)
@@ -811,11 +895,27 @@ def _collect_pending_recheck_targets(
                 continue
             if verifications_used < budget_limit:
                 verifications_used += 1
-                if not _verify_pending_shard_consistency(store, sym, day_iso, entry):
+                try:
+                    shard_path = store.shard_path(sym, day_iso)
+                except IntradayStoreError:
+                    skipped_inconsistent += 1
+                    continue
+                stat_before = _regular_file_stat_key(shard_path)
+                if stat_before is None or not _verify_pending_shard_consistency(store, sym, day_iso, entry):
+                    skipped_inconsistent += 1
+                    continue
+                stat_after = _regular_file_stat_key(shard_path)
+                if stat_after != stat_before:
                     skipped_inconsistent += 1
                     continue
                 total_candidates += 1
-                day_selected.append(sym)
+                day_selected.append(
+                    _PendingShardTarget(
+                        symbol=sym,
+                        manifest_fingerprint=_pending_manifest_fingerprint(entry),
+                        shard_stat=stat_after,
+                    )
+                )
             else:
                 total_candidates += 1
         if day_selected:
@@ -828,26 +928,35 @@ def _load_official_daily_batch(
     *,
     session_date: str,
     session_symbols: Sequence[str],
-    pending_targets: Sequence[tuple[str, Sequence[str]]],
-) -> OfficialDaily:
+    pending_targets: Sequence[tuple[str, Sequence[_PendingShardTarget]]],
+) -> tuple[OfficialDaily, dict[str, str]]:
     """Load official rows for ``session_date`` and ``pending_targets`` without repeating full scans."""
     if not pending_targets:
-        return OfficialDaily.from_snapshot(
-            official_daily_root,
-            session_date=session_date,
-            symbols=session_symbols,
+        return (
+            OfficialDaily.from_snapshot(
+                official_daily_root,
+                session_date=session_date,
+                symbols=session_symbols,
+            ),
+            {},
         )
     reader = daily_price_reader_mode()
-    day_requests: list[tuple[str, Sequence[str]]] = [(session_date, session_symbols), *pending_targets]
+    pending_requests: list[tuple[str, list[str]]] = [
+        (req_day, [t.symbol for t in req_targets]) for req_day, req_targets in pending_targets
+    ]
+    day_requests: list[tuple[str, Sequence[str]]] = [(session_date, session_symbols), *pending_requests]
     union_selection = _OfficialSelection(
         frozenset(_store_safe_date(d) for d, _ in day_requests),
         frozenset(_reconcile_bare_symbol(s) for _, batch in day_requests for s in batch),
     )
     if reader == "run_files":
-        return OfficialDaily._read_snapshot(
-            official_daily_root,
-            reader="run_files",
-            selection=union_selection,
+        return (
+            OfficialDaily._read_snapshot(
+                official_daily_root,
+                reader="run_files",
+                selection=union_selection,
+            ),
+            {},
         )
     if reader == "daily_bars":
         resolved_roots: list[Path] = []
@@ -858,27 +967,51 @@ def _load_official_daily_batch(
                 resolved_roots.append(root)
                 return []
 
-        parts = [
-            _DailyBarsCapturingRoot.from_snapshot(
-                official_daily_root,
-                reader="daily_bars",
-                session_date=req_day,
-                symbols=req_syms,
-            )
-            for req_day, req_syms in day_requests
-        ]
+        current_part = _DailyBarsCapturingRoot.from_snapshot(
+            official_daily_root,
+            reader="daily_bars",
+            session_date=session_date,
+            symbols=session_symbols,
+        )
+        parts = [current_part]
+        valid_days = {_store_safe_date(session_date)}
+        valid_symbols = {_reconcile_bare_symbol(s) for s in session_symbols}
+        skipped_official_error_days: dict[str, str] = {}
+        for req_day, req_syms in pending_requests:
+            try:
+                part = _DailyBarsCapturingRoot.from_snapshot(
+                    official_daily_root,
+                    reader="daily_bars",
+                    session_date=req_day,
+                    symbols=req_syms,
+                )
+            except OfficialDailyUnavailableError:
+                skipped_official_error_days[req_day] = "official_daily_unavailable"
+                continue
+            except Exception as exc:
+                if _is_isolated_prior_daily_bars_error(exc):
+                    skipped_official_error_days[req_day] = "official_daily_read_error"
+                    continue
+                raise
+            parts.append(part)
+            valid_days.add(_store_safe_date(req_day))
+            valid_symbols.update(_reconcile_bare_symbol(s) for s in req_syms)
+        valid_selection = _OfficialSelection(frozenset(valid_days), frozenset(valid_symbols))
         snapshot_root = resolved_roots[0] if resolved_roots else Path(official_daily_root)
-        components = OfficialDaily._load_components(snapshot_root, union_selection)
+        components = OfficialDaily._load_components(snapshot_root, valid_selection)
         merged_rows = [row for part in parts for bucket in part._rows.values() for row in bucket]
         merged_dates = {d for part in parts for d in part.dates_present}
         official = OfficialDaily(merged_rows, merged_dates, components)
         official.skipped_without_volume = sum(part.skipped_without_volume for part in parts)
-        return official
-    return OfficialDaily.from_snapshot(
-        official_daily_root,
-        reader=reader,
-        session_date=session_date,
-        symbols=session_symbols,
+        return official, skipped_official_error_days
+    return (
+        OfficialDaily.from_snapshot(
+            official_daily_root,
+            reader=reader,
+            session_date=session_date,
+            symbols=session_symbols,
+        ),
+        {},
     )
 
 
@@ -894,9 +1027,11 @@ def _empty_pending_recheck(
         "scanned_days": list(scanned_days),
         "rechecked_days": [],
         "skipped_untrusted_manifest_days": {},
+        "skipped_official_error_days": {},
         "candidate_symbol_days": 0,
         "rechecked_symbol_days": 0,
         "skipped_inconsistent_symbol_days": 0,
+        "skipped_state_changed_symbol_days": 0,
         "deferred_symbol_days": 0,
         "cap_reached": False,
         "outcome_counts": {},
@@ -963,8 +1098,10 @@ class PostCloseIntradayResult:
                 "max_symbol_days": int(pr.get("max_symbol_days") or 0),
                 "rechecked_days": list(pr.get("rechecked_days") or ()),
                 "skipped_untrusted_manifest_days": dict(pr.get("skipped_untrusted_manifest_days") or {}),
+                "skipped_official_error_days": dict(pr.get("skipped_official_error_days") or {}),
                 "rechecked_symbol_days": int(pr.get("rechecked_symbol_days") or 0),
                 "skipped_inconsistent_symbol_days": int(pr.get("skipped_inconsistent_symbol_days") or 0),
+                "skipped_state_changed_symbol_days": int(pr.get("skipped_state_changed_symbol_days") or 0),
                 "deferred_symbol_days": int(pr.get("deferred_symbol_days") or 0),
                 "cap_reached": bool(pr.get("cap_reached", False)),
                 "outcome_counts": dict(pr.get("outcome_counts") or {}),
@@ -1241,8 +1378,9 @@ def run_post_close_session(
     cfg = load_reconcile_config(reconcile_config_path)
     official_daily_status = "available"
     official_daily_reason: str | None = None
+    skipped_official_error_days: dict[str, str] = {}
     try:
-        official = _load_official_daily_batch(
+        official, skipped_official_error_days = _load_official_daily_batch(
             official_daily_root,
             session_date=day_iso,
             session_symbols=syms,
@@ -1284,24 +1422,71 @@ def run_post_close_session(
         scanned_days=[d.isoformat() for d in prior_days],
     )
     pending_recheck["skipped_untrusted_manifest_days"] = dict(skipped_untrusted_manifests)
+    pending_recheck["skipped_official_error_days"] = dict(skipped_official_error_days)
     pending_recheck["candidate_symbol_days"] = total_pending_candidates
     pending_recheck["skipped_inconsistent_symbol_days"] = skipped_inconsistent
+    selected_symbol_days = sum(len(targets) for _, targets in pending_targets)
+    skipped_state_changed = 0
     pr_counts: dict[str, int] = {}
     pr_skipped: dict[str, int] = {}
     pr_proj = pending_recheck["projection"]
-    for pending_day_iso, pending_syms in pending_targets:
-        day_proj: dict[str, Any] = {}
-        day_results = reconcile_day(
-            store,
-            official,
-            pending_day_iso,
-            cfg,
-            symbols=pending_syms,
-            clock=active_clock,
-            write=True,
-            snapshot_store=snapshot_store,
-            projection_report=day_proj,
-        )
+    for pending_day_iso, pending_day_targets in pending_targets:
+        if pending_day_iso in skipped_official_error_days:
+            continue
+        manifest_path = store.manifest_path(pending_day_iso)
+        manifest_stat = _regular_file_stat_key(manifest_path)
+        live_manifest, live_untrusted = _load_trusted_pending_manifest(store, pending_day_iso)
+        if live_untrusted is not None:
+            pending_recheck["skipped_untrusted_manifest_days"][pending_day_iso] = live_untrusted
+            continue
+        if live_manifest is None:
+            skipped_state_changed += len(pending_day_targets)
+            continue
+        day_results: list[Any] = []
+        for idx, target in enumerate(pending_day_targets):
+            cur_manifest_stat = _regular_file_stat_key(manifest_path)
+            if cur_manifest_stat != manifest_stat:
+                live_manifest, live_untrusted = _load_trusted_pending_manifest(store, pending_day_iso)
+                manifest_stat = cur_manifest_stat
+                if live_untrusted is not None:
+                    pending_recheck["skipped_untrusted_manifest_days"][pending_day_iso] = live_untrusted
+                    break
+                if live_manifest is None:
+                    skipped_state_changed += len(pending_day_targets) - idx
+                    break
+            if not _is_same_pending_target(store, pending_day_iso, live_manifest, target):
+                skipped_state_changed += 1
+                continue
+            symbol_now = active_clock()
+            write_recheck = not _is_official_pending_before_shard_read(
+                official, target.symbol, pending_day_iso, cfg, symbol_now
+            )
+            sym_proj: dict[str, Any] = {}
+            sym_results = reconcile_day(
+                store,
+                official,
+                pending_day_iso,
+                cfg,
+                symbols=[target.symbol],
+                clock=lambda _now=symbol_now: _now,
+                write=write_recheck,
+                snapshot_store=snapshot_store if write_recheck else None,
+                projection_report=sym_proj,
+            )
+            day_results.extend(sym_results)
+            if write_recheck:
+                pr_proj["projected_symbol_days"] += int(sym_proj.get("projected_symbol_days") or 0)
+                pr_proj["updated_snapshot_count"] += int(sym_proj.get("updated_snapshot_count") or 0)
+                pr_proj["withheld_count"] += len(sym_proj.get("withheld") or ())
+                pr_proj["withdrawn_count"] += len(sym_proj.get("withdrawn") or ())
+                for outcome_key, outcome_count in (sym_proj.get("skipped_outcome_counts") or {}).items():
+                    pr_skipped[outcome_key] = pr_skipped.get(outcome_key, 0) + int(outcome_count)
+            elif snapshot_store is not None:
+                for r in sym_results:
+                    if r.outcome != OUTCOME_PASS:
+                        pr_skipped[r.outcome] = pr_skipped.get(r.outcome, 0) + 1
+        if not day_results:
+            continue
         pending_recheck["rechecked_days"].append(pending_day_iso)
         pending_recheck["rechecked_symbol_days"] += len(day_results)
         pending_recheck["outcomes_by_date"][pending_day_iso] = {r.symbol: r.outcome for r in day_results}
@@ -1310,15 +1495,10 @@ def run_post_close_session(
         }
         for r in day_results:
             pr_counts[r.outcome] = pr_counts.get(r.outcome, 0) + 1
-        pr_proj["projected_symbol_days"] += int(day_proj.get("projected_symbol_days") or 0)
-        pr_proj["updated_snapshot_count"] += int(day_proj.get("updated_snapshot_count") or 0)
-        pr_proj["withheld_count"] += len(day_proj.get("withheld") or ())
-        pr_proj["withdrawn_count"] += len(day_proj.get("withdrawn") or ())
-        for outcome_key, outcome_count in (day_proj.get("skipped_outcome_counts") or {}).items():
-            pr_skipped[outcome_key] = pr_skipped.get(outcome_key, 0) + int(outcome_count)
+    pending_recheck["skipped_state_changed_symbol_days"] = skipped_state_changed
     pending_recheck["outcome_counts"] = dict(sorted(pr_counts.items()))
     pr_proj["skipped_outcome_counts"] = dict(sorted(pr_skipped.items()))
-    deferred_symbol_days = max(0, total_pending_candidates - pending_recheck["rechecked_symbol_days"])
+    deferred_symbol_days = max(0, total_pending_candidates - selected_symbol_days)
     pending_recheck["deferred_symbol_days"] = deferred_symbol_days
     pending_recheck["cap_reached"] = deferred_symbol_days > 0
 
