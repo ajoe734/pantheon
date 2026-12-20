@@ -14,6 +14,7 @@ the generic post-ingest path never writes minute data.  ``pending_*``, quarantin
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
 
@@ -23,6 +24,7 @@ from .intraday_reconcile import (
     ReconciliationResult,
     _bare,
     _normalize_market,
+    _parse_ts,
     _venue_market,
     read_reconciled_rows,
     read_record,
@@ -72,13 +74,14 @@ def _record(row: Mapping[str, Any], *, symbol: str, content_ref: str) -> Any:
 
 
 @dataclass(frozen=True)
-class _PassCandidate:
+class _VerifiedCandidate:
     res: ReconciliationResult
     source_symbol: str
     bare: str
-    projected_symbol: str | None
-    sha: str | None
-    rec_matched: bool
+    projected_symbol: str
+    sha: str
+    rec: Mapping[str, Any]
+    rows: list[dict[str, Any]]
 
 
 def _result_minute_identity(res: ReconciliationResult) -> tuple[str | None, bool]:
@@ -200,6 +203,52 @@ def _snapshot_owned_by_other_active_shard(
     return _has_active_reconciled_rows(intraday_store, owner, session_date)
 
 
+def _record_version(rec: Mapping[str, Any]) -> tuple[datetime, datetime] | None:
+    reconciled_at = _parse_ts(rec.get("reconciled_at"))
+    bar_availability_ts = _parse_ts(rec.get("bar_availability_ts"))
+    if reconciled_at is None or bar_availability_ts is None:
+        return None
+    return (reconciled_at, bar_availability_ts)
+
+
+def _published_session_sources(
+    store: LatestMarketSnapshotStore,
+    bare: str,
+    session_date: str,
+) -> list[tuple[str, set[str | None]]]:
+    sources: list[tuple[str, set[str | None]]] = []
+    for sym in store.live_symbols(MINUTE_SNAPSHOT_DATASET):
+        if _bare(sym) != bare:
+            continue
+        owners = _snapshot_session_owners(store, sym, session_date)
+        if owners:
+            sources.append((sym, owners))
+    return sources
+
+
+def _is_superseded_by_published_session(
+    store: LatestMarketSnapshotStore,
+    intraday_store: IntradayStore,
+    candidate: _VerifiedCandidate,
+) -> bool:
+    c_ver = _record_version(candidate.rec)
+    day = candidate.res.session_date
+    for _sym, owners in _published_session_sources(store, candidate.bare, day):
+        for owner in owners:
+            if owner is None or owner == candidate.source_symbol:
+                continue
+            owner_rec = read_record(intraday_store, owner, day)
+            if not _is_active_pass_record(owner_rec):
+                continue
+            assert owner_rec is not None
+            if not _has_active_reconciled_rows(intraday_store, owner, day):
+                continue
+            owner_ver = _record_version(owner_rec)
+            if c_ver is None or owner_ver is None or c_ver <= owner_ver:
+                return True
+    return False
+
+
 def _withdraw_result(
     store: LatestMarketSnapshotStore,
     intraday_store: IntradayStore,
@@ -269,68 +318,75 @@ def project_reconciled_minute_snapshots(
             non_passed.append(res)
     raw_passed.sort(key=lambda r: (r.session_date, _safe_symbol(r.symbol), str(r.official_market or "")))
 
-    # 1. Freshness pass: stale pass results never withdraw, conflict with, or overwrite current records.
-    grouped_by_bare_day: dict[tuple[str, str], list[_PassCandidate]] = {}
+    # 1. Verification pass: exclude stale, invalid, unknown-market, and unreadable-row results
+    #    before grouping so they never fabricate conflicts or ambiguities with active sources.
+    deferred_withdrawals: list[tuple[ReconciliationResult, str]] = []
+    grouped_by_bare_day: dict[tuple[str, str], list[_VerifiedCandidate]] = {}
     for res in raw_passed:
         source_symbol = _safe_symbol(res.symbol)
         bare = _bare(res.symbol)
-        rec = read_record(intraday_store, source_symbol, res.session_date)
+        day = res.session_date
+        rec = read_record(intraday_store, source_symbol, day)
+        projected_symbol = _projected_symbol(res)
         if _is_active_pass_record(rec):
             assert rec is not None
             if not _result_matches_record(res, rec, source_symbol):
                 withheld.append(
                     {
                         "symbol": source_symbol,
-                        "session_date": res.session_date,
+                        "session_date": day,
                         "reason": "stale_reconciliation_result",
                     }
                 )
                 continue
-            rec_matched = True
-            sha: str | None = str(rec["shard_sha256"])
-        else:
-            rec_matched = False
-            sha, _ = _result_minute_identity(res)
-        grouped_by_bare_day.setdefault((bare, res.session_date), []).append(
-            _PassCandidate(
-                res=res,
-                source_symbol=source_symbol,
-                bare=bare,
-                projected_symbol=_projected_symbol(res),
-                sha=sha,
-                rec_matched=rec_matched,
+            if projected_symbol is None:
+                withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
+                deferred_withdrawals.append((res, "unknown_official_market"))
+                continue
+            rows = read_reconciled_rows(intraday_store, source_symbol, day)
+            if not rows or any(str(r.get("symbol") or "").strip().upper() != source_symbol for r in rows):
+                withheld.append({"symbol": source_symbol, "session_date": day})
+                deferred_withdrawals.append((res, "withheld"))
+                continue
+            grouped_by_bare_day.setdefault((bare, day), []).append(
+                _VerifiedCandidate(
+                    res=res,
+                    source_symbol=source_symbol,
+                    bare=bare,
+                    projected_symbol=projected_symbol,
+                    sha=str(rec["shard_sha256"]),
+                    rec=rec,
+                    rows=rows,
+                )
             )
-        )
+        else:
+            if projected_symbol is None:
+                withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
+                deferred_withdrawals.append((res, "unknown_official_market"))
+            else:
+                withheld.append({"symbol": source_symbol, "session_date": day})
+                deferred_withdrawals.append((res, "withheld"))
 
     # 2. Resolution pass: pick at most one verified source per (target key, session date).
-    deferred_withdrawals: list[_PassCandidate] = []
-    planned_writes: list[tuple[_PassCandidate, list[dict[str, Any]]]] = []
+    planned_writes: list[_VerifiedCandidate] = []
     planned_targets_set: set[tuple[str, str]] = set()
     for bare, day in sorted(grouped_by_bare_day):
         group = grouped_by_bare_day[(bare, day)]
-        projected_symbols = {c.projected_symbol for c in group if c.projected_symbol is not None}
+        projected_symbols = {c.projected_symbol for c in group}
         if len(projected_symbols) > 1:
             for c in group:
                 withheld.append({"symbol": bare, "session_date": day, "reason": "conflicting_official_market"})
             if store.withdraw_sessions(bare, MINUTE_SNAPSHOT_DATASET, [day]):
                 withdrawn.append({"symbol": bare, "session_date": day, "outcome": "conflicting_official_market"})
             continue
-        unknown_group = [c for c in group if c.projected_symbol is None]
-        known_group = [c for c in group if c.projected_symbol is not None]
-        for c in unknown_group:
-            withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
-            deferred_withdrawals.append(c)
-        if not known_group:
-            continue
-        seen_keys: set[tuple[str, str | None, str | None, str | None, bool]] = set()
-        deduped: list[_PassCandidate] = []
-        for c in known_group:
-            dedupe_key = (c.source_symbol, c.sha, c.res.reconciled_at, c.res.bar_availability_ts, c.rec_matched)
+        seen_keys: set[tuple[str, str, str | None, str | None]] = set()
+        deduped: list[_VerifiedCandidate] = []
+        for c in group:
+            dedupe_key = (c.source_symbol, c.sha, c.res.reconciled_at, c.res.bar_availability_ts)
             if dedupe_key not in seen_keys:
                 seen_keys.add(dedupe_key)
                 deduped.append(c)
         projected_symbol = deduped[0].projected_symbol
-        assert projected_symbol is not None
         if len(deduped) > 1:
             for c in deduped:
                 withheld.append({"symbol": c.source_symbol, "session_date": day, "reason": "ambiguous_minute_sources"})
@@ -340,12 +396,16 @@ def project_reconciled_minute_snapshots(
                 )
             continue
         c = deduped[0]
-        rows = read_reconciled_rows(intraday_store, c.source_symbol, day) if c.rec_matched else []
-        if not rows or any(str(r.get("symbol") or "").strip().upper() != c.source_symbol for r in rows):
-            withheld.append({"symbol": c.source_symbol, "session_date": day})
-            deferred_withdrawals.append(c)
+        if _is_superseded_by_published_session(store, intraday_store, c):
+            withheld.append(
+                {
+                    "symbol": c.source_symbol,
+                    "session_date": day,
+                    "reason": "superseded_by_newer_source",
+                }
+            )
             continue
-        planned_writes.append((c, rows))
+        planned_writes.append(c)
         planned_targets_set.add((projected_symbol, day))
 
     planned_targets = frozenset(planned_targets_set)
@@ -355,15 +415,21 @@ def project_reconciled_minute_snapshots(
         if _has_active_reconciled_rows(intraday_store, _safe_symbol(res.symbol), res.session_date):
             continue
         _withdraw_result(store, intraday_store, res, withdrawn, planned_targets=planned_targets)
-    for c in deferred_withdrawals:
-        _withdraw_result(store, intraday_store, c.res, withdrawn, planned_targets=planned_targets)
+    for res, withdraw_outcome in deferred_withdrawals:
+        _withdraw_result(
+            store,
+            intraday_store,
+            res,
+            withdrawn,
+            planned_targets=planned_targets,
+            outcome=withdraw_outcome,
+        )
 
     # 4. Write pass: atomically replace each winning (projected_symbol, session_date).
     projected = 0
     updated = 0
-    for c, rows in planned_writes:
+    for c in planned_writes:
         projected_symbol = c.projected_symbol
-        assert projected_symbol is not None
         day = c.res.session_date
         if store.withdraw_sessions(
             c.bare,
@@ -378,10 +444,10 @@ def project_reconciled_minute_snapshots(
                     "outcome": "superseded_market",
                 }
             )
-        content_ref = f"intraday-store://{DATASET}/{day}/{c.source_symbol}?sha256={c.sha or 'unknown'}"
-        observed_at = max(str(r["bar_availability_ts"]) for r in rows)
+        content_ref = f"intraday-store://{DATASET}/{day}/{c.source_symbol}?sha256={c.sha}"
+        observed_at = max(str(r["bar_availability_ts"]) for r in c.rows)
         batch = store.append_normalized_records(
-            [_record(r, symbol=projected_symbol, content_ref=content_ref) for r in rows],
+            [_record(r, symbol=projected_symbol, content_ref=content_ref) for r in c.rows],
             ingest_run_id=ingest_run_id or f"intraday-reconcile-{day}",
             observed_at=observed_at,
             dataset=MINUTE_SNAPSHOT_DATASET,
