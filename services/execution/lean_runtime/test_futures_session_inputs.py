@@ -1112,6 +1112,13 @@ class ProducerRuntimeFuturesWiringIntegrationTests(unittest.TestCase):
             root = Path(tmpdir) / "market_data_store"
             self._write_opening_partition(root)
             service, emitter = self._open_srf_via_production_path(root, tmpdir)
+            # Publish the persisted holdings before the valuation supplies their marks.
+            emitter.emit_payload(emitter.build_event(
+                "runtime_state_snapshot",
+                {"state_snapshot": 1},
+                metadata={"account_facts": service._account_facts()},
+                event_id="srf-opening-book",
+            ))
             _write_ssf_partition(root, "2026-11-10", [_srf_row("2026-11-09", 97.1)])
             self._value_at(service, "2026-11-10T07:13:29Z", root)
 
@@ -1146,9 +1153,11 @@ class ProducerRuntimeFuturesWiringIntegrationTests(unittest.TestCase):
             self.assertNotIn("_valuation_failure", summary)
             self.assertAlmostEqual(summary["pnl"], -19.884, places=3)
             self.assertIn("drawdown", summary)
+            self.assertEqual(summary["positions_source"], "ledger_book")
             [row] = [
                 r for r in summary["positions"] if r.get("instrument_id") == "ssf:SRF:202611"
             ]
+            self.assertEqual(row["quantity"], 2.0)
             self.assertEqual(row["mark_price"], 97.1)
             self.assertEqual(row["mark_as_of"][:10], "2026-11-09")
             self.assertIn("taifex_ssf_contracts", row["mark_source_ref"])
