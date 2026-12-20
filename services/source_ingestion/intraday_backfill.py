@@ -23,6 +23,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import stat
 from typing import Any, Callable, Mapping, Sequence
 import zlib
 
@@ -57,9 +58,12 @@ from .intraday_reconcile import (
     record_path,
 )
 from .intraday_store import (
+    COMPLETE_STATUSES,
+    DATASET as _STORE_DATASET,
     DiskBudgetExhausted,
     IntradayStore,
     IntradayStoreError,
+    MANIFEST_SCHEMA as _STORE_MANIFEST_SCHEMA,
     STATUS_ACCEPTED,
     STATUS_NON_TRADING_DAY,
     STATUS_PROVIDER_EMPTY,
@@ -80,6 +84,7 @@ DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_PENDING_RECHECK_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_CONSECUTIVE_FETCH_ERRORS = 5
 _HEX_SHA256_CHARS = frozenset("0123456789abcdef")
+_MAX_PENDING_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB
 _MAX_PENDING_SHARD_COMPRESSED_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_PENDING_SHARD_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB
 _TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
@@ -576,6 +581,83 @@ def _is_valid_sha256_hex(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_SHA256_CHARS for ch in value)
 
 
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _load_trusted_pending_manifest(
+    store: IntradayStore,
+    day_iso: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Load and validate a prior-day manifest for identity, shape, integrity, and safe writability.
+
+    Returns ``(manifest, None)`` for a trusted manifest, ``(None, None)`` when no manifest
+    file exists for ``day_iso``, or ``(None, reason)`` when the manifest cannot be trusted.
+    Checking every sibling entry ensures a later ``IntradayStore.quarantine_symbol_day``
+    call cannot write a quarantine file and then crash while recomputing the day manifest.
+    """
+    manifest_path = store.manifest_path(day_iso)
+    try:
+        st = manifest_path.lstat()
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "unreadable_manifest"
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_PENDING_MANIFEST_BYTES:
+        return None, "unreadable_manifest"
+    try:
+        manifest = store.read_manifest(day_iso)
+    except IntradayStoreError:
+        return None, "unreadable_manifest"
+    if not isinstance(manifest, dict):
+        return None, "invalid_manifest_type"
+    if (
+        manifest.get("schema_version") != _STORE_MANIFEST_SCHEMA
+        or manifest.get("dataset") != _STORE_DATASET
+        or manifest.get("session_date") != day_iso
+    ):
+        return None, "invalid_manifest_identity"
+    symbols_map = manifest.get("symbols")
+    if not isinstance(symbols_map, dict):
+        return None, "invalid_manifest_symbols"
+    if not all(isinstance(k, str) and k for k in symbols_map):
+        return None, "invalid_manifest_entry"
+    total_rows = 0
+    hash_payload: dict[str, list[Any]] = {}
+    for sym_key, entry in sorted(symbols_map.items()):
+        try:
+            if _store_safe_symbol(sym_key) != sym_key:
+                return None, "invalid_manifest_entry"
+        except IntradayStoreError:
+            return None, "invalid_manifest_entry"
+        if not isinstance(entry, dict):
+            return None, "invalid_manifest_entry"
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in COMPLETE_STATUSES:
+            return None, "invalid_manifest_entry"
+        row_count = entry.get("row_count")
+        if not _is_non_negative_int(row_count):
+            return None, "invalid_manifest_entry"
+        entry_ch = entry.get("content_hash")
+        if entry_ch is not None and not _is_valid_sha256_hex(entry_ch):
+            return None, "invalid_manifest_entry"
+        total_rows += row_count
+        hash_payload[sym_key] = [status, entry_ch]
+    symbol_count = manifest.get("symbol_count")
+    manifest_row_count = manifest.get("row_count")
+    manifest_hash = manifest.get("content_hash")
+    if (
+        not _is_non_negative_int(symbol_count)
+        or symbol_count != len(symbols_map)
+        or not _is_non_negative_int(manifest_row_count)
+        or manifest_row_count != total_rows
+        or not _is_valid_sha256_hex(manifest_hash)
+        or manifest_hash != _store_sha256(_store_canonical(hash_payload))
+    ):
+        return None, "invalid_manifest_integrity"
+    return manifest, None
+
+
 def _classify_pending_manifest_entry(
     store: IntradayStore,
     symbol: str,
@@ -592,9 +674,15 @@ def _classify_pending_manifest_entry(
         shard_path = store.shard_path(safe_sym, day_iso)
     except IntradayStoreError:
         return "inconsistent"
-    if store.quarantine_path(safe_sym, day_iso).exists():
+    q_path = store.quarantine_path(safe_sym, day_iso)
+    if q_path.is_symlink():
+        return "inconsistent"
+    if q_path.exists():
         return "not_pending"
-    if record_path(store, safe_sym, day_iso).exists():
+    r_path = record_path(store, safe_sym, day_iso)
+    if r_path.is_symlink():
+        return "inconsistent"
+    if r_path.exists():
         return "not_pending"
     raw_rc = entry.get("row_count")
     if not isinstance(raw_rc, int) or isinstance(raw_rc, bool) or raw_rc <= 0:
@@ -605,7 +693,7 @@ def _classify_pending_manifest_entry(
         return "inconsistent"
     if not _is_valid_sha256_hex(entry.get("content_hash")):
         return "inconsistent"
-    if not shard_path.is_file():
+    if shard_path.is_symlink() or not shard_path.is_file():
         return "inconsistent"
     try:
         st = shard_path.stat()
@@ -681,21 +769,23 @@ def _collect_pending_recheck_targets(
     prior_days: Sequence[date],
     *,
     max_symbol_days: int,
-) -> tuple[list[tuple[str, list[str]]], int, int]:
+) -> tuple[list[tuple[str, list[str]]], int, int, dict[str, str]]:
     """Select oldest-first consistent pending symbol-days within ``max_symbol_days``."""
     budget_limit = max(0, int(max_symbol_days))
     verifications_used = 0
     selected: list[tuple[str, list[str]]] = []
     total_candidates = 0
     skipped_inconsistent = 0
+    skipped_untrusted_manifests: dict[str, str] = {}
     for day in prior_days:
         day_iso = day.isoformat()
-        manifest = store.read_manifest(day_iso)
-        if not manifest:
+        manifest, untrusted_reason = _load_trusted_pending_manifest(store, day_iso)
+        if untrusted_reason is not None:
+            skipped_untrusted_manifests[day_iso] = untrusted_reason
             continue
-        symbols_map = manifest.get("symbols")
-        if not isinstance(symbols_map, Mapping):
+        if manifest is None:
             continue
+        symbols_map = manifest["symbols"]
         day_selected: list[str] = []
         for sym in sorted(symbols_map):
             entry = symbols_map[sym]
@@ -716,7 +806,7 @@ def _collect_pending_recheck_targets(
                 total_candidates += 1
         if day_selected:
             selected.append((day_iso, day_selected))
-    return selected, total_candidates, skipped_inconsistent
+    return selected, total_candidates, skipped_inconsistent, skipped_untrusted_manifests
 
 
 class _DailyBarsWithoutComponents(OfficialDaily):
@@ -792,6 +882,7 @@ def _empty_pending_recheck(
         "max_symbol_days": int(max_symbol_days),
         "scanned_days": list(scanned_days),
         "rechecked_days": [],
+        "skipped_untrusted_manifest_days": {},
         "candidate_symbol_days": 0,
         "rechecked_symbol_days": 0,
         "skipped_inconsistent_symbol_days": 0,
@@ -860,7 +951,9 @@ class PostCloseIntradayResult:
                 "lookback_trading_days": int(pr.get("lookback_trading_days") or 0),
                 "max_symbol_days": int(pr.get("max_symbol_days") or 0),
                 "rechecked_days": list(pr.get("rechecked_days") or ()),
+                "skipped_untrusted_manifest_days": dict(pr.get("skipped_untrusted_manifest_days") or {}),
                 "rechecked_symbol_days": int(pr.get("rechecked_symbol_days") or 0),
+                "skipped_inconsistent_symbol_days": int(pr.get("skipped_inconsistent_symbol_days") or 0),
                 "deferred_symbol_days": int(pr.get("deferred_symbol_days") or 0),
                 "cap_reached": bool(pr.get("cap_reached", False)),
                 "outcome_counts": dict(pr.get("outcome_counts") or {}),
@@ -1126,10 +1219,12 @@ def run_post_close_session(
         lookback_trading_days=effective_pending_lookback_days,
         gate=gate,
     )
-    pending_targets, total_pending_candidates, skipped_inconsistent = _collect_pending_recheck_targets(
-        store,
-        prior_days,
-        max_symbol_days=effective_pending_max_symbol_days,
+    pending_targets, total_pending_candidates, skipped_inconsistent, skipped_untrusted_manifests = (
+        _collect_pending_recheck_targets(
+            store,
+            prior_days,
+            max_symbol_days=effective_pending_max_symbol_days,
+        )
     )
 
     cfg = load_reconcile_config(reconcile_config_path)
@@ -1177,6 +1272,7 @@ def run_post_close_session(
         max_symbol_days=effective_pending_max_symbol_days,
         scanned_days=[d.isoformat() for d in prior_days],
     )
+    pending_recheck["skipped_untrusted_manifest_days"] = dict(skipped_untrusted_manifests)
     pending_recheck["candidate_symbol_days"] = total_pending_candidates
     pending_recheck["skipped_inconsistent_symbol_days"] = skipped_inconsistent
     pr_counts: dict[str, int] = {}
