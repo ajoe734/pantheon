@@ -1,0 +1,127 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-6",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "previous_delivery": "INTRADAY-DAILY-RECONCILE-20261111-DEV-5",
+  "downstream_sync_target": "DEV-FIX-69A8F96939B2BDAD",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "base_commit": "2c2073d3df925804d8220c5101937a3c7f093dc1",
+  "tested_source_commit": "12a79a46c5b89edc137ecdae1d2f0d0bdc591a5e",
+  "hosted_evidence": false,
+  "result_contract": {
+    "field_name": "official_market",
+    "type": "str | None",
+    "allowed_values": ["TWSE", "TPEX", null],
+    "default": null,
+    "source": "services.source_ingestion.intraday_reconcile._resolve_official_row(...).row.market",
+    "serialization": "ReconciliationResult.to_dict() includes 'official_market' via dataclasses.asdict(self)",
+    "persistent_schema_changed": false,
+    "res_official_changed": false,
+    "covered_entry_points": [
+      "services.source_ingestion.intraday_reconcile.reconcile_symbol_day (normal pass, unchanged=True early return for reconciled and readmitted kinds, fail, and resolved pending_official; write=True and write=False)",
+      "services.source_ingestion.intraday_reconcile.reconcile_day",
+      "services.source_ingestion.intraday_reconcile.readmit_after_refetch (pass and resolved non-pass)",
+      "services.source_ingestion.intraday_reconcile.ReconciliationResult.to_dict",
+      "scripts.report_intraday_reconciliation.build_report (non_pass entries via r.to_dict())"
+    ],
+    "null_when": [
+      "resolved official market is unknown or coarse (e.g., bare code, .TW, market='TW', market='UNKNOWN', OfficialRow.market=None)",
+      "cross-market or OHLCV conflict (outcome='official_row_conflict')",
+      "no official row (outcome='no_official_row')",
+      "absent official partition (outcome='pending_official')",
+      "already quarantined without re-resolving (outcome='already_quarantined')",
+      "missing minute shard (outcome='minute_missing')",
+      "not applicable (outcome='not_applicable')",
+      "refetch not after quarantine (outcome='fail', reason='refetch_not_after_quarantine')"
+    ]
+  },
+  "integration": {
+    "entry": [
+      "services/source_ingestion/intraday_reconcile.py ReconciliationResult.official_market",
+      "services/source_ingestion/intraday_reconcile.py reconcile_symbol_day -> reconcile_day",
+      "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
+      "scripts/report_intraday_reconciliation.py build_report (write=False)"
+    ],
+    "base": "Branched directly from origin/dev 2c2073d3df925804d8220c5101937a3c7f093dc1 (Merge pull request #9025 from ajoe734/task/INTRADAY-DAILY-RECONCILE-20261111-DEV-5).",
+    "caller_check": "Searched services/, scripts/, and acceptance/ for ReconciliationResult, reconcile_symbol_day, reconcile_day, readmit_after_refetch, and to_dict. Callers checked: services/source_ingestion/intraday_snapshot_projection.py (unchanged; verified end-to-end via reconcile_day(..., snapshot_store=..., projection_report=...)), services/source_ingestion/intraday_backfill.py (unchanged; returns outcomes dict), scripts/report_intraday_reconciliation.py (unchanged; non_pass entries now expose nullable official_market via to_dict()), and acceptance/intraday_hosted.py (#9009 unchanged; res.official and on-disk sidecar/quarantine schemas remain exact).",
+    "handoff": "Parent task INTRADAY-DAILY-RECONCILE-20261111 retains its original delivery and hosted acceptance obligations. Downstream snapshot task DEV-FIX-69A8F96939B2BDAD should consume ReconciliationResult.official_market (nullable 'TWSE' | 'TPEX' | None) from the merged dev commit after independent review by Codex and CI completion. Offline results are never counted as hosted acceptance."
+  },
+  "before_after": {
+    "fixture": "Synthetic IntradayStore with 271 minute bars from test_intraday_reconcile._bars(sym, '2026-11-10') and synthetic official snapshots from _line(_quote(...)) (run_files) and DailyBarsStore.write_records / write_day (daily_bars).",
+    "base_2c2073d3df": {
+      "twse_2330": {"official_row_market": "TWSE", "outcome": "pass", "has_official_market": false, "has_market": false},
+      "tpex_6488": {"official_row_market": "TPEX", "outcome": "pass", "has_official_market": false, "has_market": false},
+      "unknown_2317": {"official_row_market": null, "outcome": "pass", "has_official_market": false, "has_market": false}
+    },
+    "candidate_12a79a46c5": {
+      "twse_2330": {"official_row_market": "TWSE", "outcome": "pass", "official_market": "TWSE", "to_dict_official_market": "TWSE", "readable_bars": 271, "sidecar_bytes": 1628, "has_official_market_on_disk": false},
+      "tpex_6488": {"official_row_market": "TPEX", "outcome": "pass", "official_market": "TPEX", "to_dict_official_market": "TPEX", "readable_bars": 271, "sidecar_bytes": 1628, "has_official_market_on_disk": false},
+      "unknown_2317": {"official_row_market": null, "outcome": "pass", "official_market": null, "to_dict_official_market": null, "readable_bars": 271, "sidecar_bytes": 1628, "has_official_market_on_disk": false},
+      "conflict_2330_twse_tpex": {"official_row_markets": ["TWSE", "TPEX"], "outcome": "official_row_conflict", "reason": "conflicting_official_markets", "official_market": null, "to_dict_official_market": null, "readable_bars": 0, "quarantine_bytes": 1087, "has_official_market_in_detail": false},
+      "covered_paths": [
+        "Formal reconcile_day with 271 bars for TWSE (2330.TWSE, 2330.TwSe, market='TSE') and TPEX (6488.TPEX, 6488.TWO, 6488.TPEx, market='OTC'/'GTSM'/'GRETAI') across run_files (full & scoped) and daily_bars (symbol suffixes, full & scoped) in both write=True and write=False modes.",
+        "Identical rerun (unchanged=True early return) for both reconciled and readmitted records preserves official_market with zero writes and unchanged timestamps.",
+        "Swapping official row order for same-market alias pairs (2330.TWSE/2330 and 6488.TWO/6488.TPEX) across run_files and daily_bars yields identical official_market on initial pass, unchanged rerun, readmit_after_refetch, and post-readmit rerun.",
+        "readmit_after_refetch recovery (271 fresh bars) propagates official_market ('TWSE', 'TPEX', or None) and preserves it on subsequent unchanged reconcile_day reruns.",
+        "Unknown/coarse markets (bare code, .TW, market='TW', market='UNKNOWN', Explicit OfficialRow market=None, daily_bars bare coarse TW) remain None without defaulting.",
+        "Cross-market conflicts ([2330.TWSE, 2330.TPEX] in both orders, run_files and daily_bars) stay quarantined as official_row_conflict / conflicting_official_markets with official_market=None and 0 readable bars across initial reconcile_day, readmit_after_refetch, and zero-write report.build_report.",
+        "Non-pass outcomes (not_applicable, minute_missing, pending_official with absent partition, no_official_row, already_quarantined, refetch_not_after_quarantine) keep official_market=None; resolved fail and resolved unavailable pending_official expose official_market while preserving exact res.official and quarantine detail.official keys (#9009)."
+      ]
+    }
+  },
+  "verification": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow 26.0.1.",
+    "focused": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_reconciliation_market_result.py --tb=short",
+      "passed": 40,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 13.41,
+      "exit": 0
+    },
+    "official_market_identity": {
+      "command": "python -m pytest -q --tb=short (812 node IDs from services/source_ingestion/tests/test_intraday_official_market_identity.py split with split -n r/6 and xargs -P 6: 136+136+135+135+135+135)",
+      "passed": 812,
+      "skipped": 0,
+      "failed": 0,
+      "exit": 0
+    },
+    "regression": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_readmission_timestamps.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short",
+      "passed": 177,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 121.82,
+      "exit": 0,
+      "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
+    },
+    "acceptance_compat": {
+      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
+      "passed": 348,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 57.34,
+      "exit": 0
+    },
+    "ci_guards": {
+      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python -m pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py --tb=short",
+      "passed": 44,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 13.08,
+      "exit": 0
+    },
+    "total_tests_passed": 1421,
+    "diff_check": {"command": "git diff origin/dev...HEAD --check", "exit": 0},
+    "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0}
+  },
+  "runtime_budget": {
+    "existing_writer": "Zero new recurring jobs, emitters, or persistent writers; reuses the existing K3 reconciliation writer in docs/operations/storage-manifest.json (normalized/tw_price_1m_reconciled/<session_date>/<SYMBOL>.json and normalized/tw_price_1m_quarantine/<session_date>/<SYMBOL>.json). official_market exists only on the in-memory ReconciliationResult dataclass and its to_dict() return value; _write_record and _quarantine on-disk JSON are unchanged.",
+    "cadence": "At most once per governed TW trading session after 15:50 Asia/Taipei via intraday_backfill.run_post_close_session -> reconcile_day, plus operator/recovery readmit_after_refetch; 0 B written on unchanged reruns and read-only build_report(write=False).",
+    "size_and_count_at_hosted_scale": "<=200 symbols/session (DEFAULT_UNIVERSE_SIZE=200, INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION=200). Measured single-row byte sizes match DEV-5 baseline exactly: run_files short-ref reconciled JSON = 1,628 B (0 B delta; has_official_market_on_disk=False) for twse_pass, tpex_pass, and unknown_pass; conflict quarantine JSON = 1,087 B (0 B delta; has_official_market_in_detail=False).",
+    "growth_per_day": "0 B/day delta across both reconciled and quarantine writers at hosted scale (<=200 symbols/session).",
+    "cap": "Unchanged from DEV-5 / docs/operations/storage-manifest.json: MAX_OFFICIAL_ROW_REFS = 8 distinct retained refs per record, <=200 symbols/session, atomic in-place overwrite per (symbol, session_date), existing DISK_FLOOR_BYTES = 20 GiB.",
+    "cleanup": "Unchanged from DEV-5 / docs/operations/storage-manifest.json: atomic in-place overwrite per symbol-day, unlinked on _pending/_quarantine, 90-day resolved quarantine expiry via IntradayStore.prune() (QUARANTINE_RESOLVED_EXPIRY_DAYS = 90); normalized/tw_price_1m_reconciled/ retention remains the existing RC3 follow-up."
+  },
+  "residual_findings": []
+}

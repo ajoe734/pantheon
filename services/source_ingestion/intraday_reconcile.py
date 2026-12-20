@@ -3427,6 +3427,7 @@ class ReconciliationResult:
     unchanged: bool = False
     source_refs: dict[str, Any] = field(default_factory=dict)
     tolerances: dict[str, Any] = field(default_factory=dict)
+    official_market: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -3883,6 +3884,7 @@ def reconcile_symbol_day(
 
     row = resolved.row
     res.official_available_at = None if row.available_at is None else _iso(row.available_at)
+    res.official_market = row.market
     res.official = {k: str(getattr(row, k)) for k in (*PRICE_FIELDS, "volume")}
     if row.available_at is None or row.available_at > now:
         return _pending(store, res, write, "official_row_not_yet_available", drop_record=True)
@@ -4076,6 +4078,7 @@ def readmit_after_refetch(
         return res
     off = resolved.row
     res.official_available_at = None if off.available_at is None else _iso(off.available_at)
+    res.official_market = off.market
     if off.available_at is None or off.available_at > now:
         res.outcome, res.reason = OUTCOME_PENDING, "official_row_not_yet_available"
         return res
