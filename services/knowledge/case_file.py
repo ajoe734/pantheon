@@ -326,7 +326,7 @@ class _Group:
     def __init__(self, name: str):
         self.name, self.items, self.unavailable, self.truncated = name, [], [], False
         self.search = None  # the bounded Search request actually sent (question-driven queries only)
-        self.reason = ""  # set on an empty group that was deliberately not queried (evidence: no_question)
+        self.reason = ""  # fixed reason for an empty group, including no_question
         self.question: Optional[dict] = None  # evidence only: the typed question the request was built from
         self.known_underlyings: list = []  # facts only: codes read from registry entries
         self.known_mechanisms: list = []  # facts only: strategy logic kinds read from registry entries
@@ -2415,6 +2415,14 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         )
         g.truncated = True
         g.missing("search_gateway", f"search_incomplete:{reason_code}")
+    elif not g.items and resp.get("results_incomplete") is False and isinstance(resp.get("results"), list):
+        # Record only what the completed Search response proves, before any case budget trimming.
+        # A rejection need not be an access denial (e.g. test origins or missing citations).
+        rejected = resp.get("rejected_items_count")
+        if resp["results"]:
+            g.reason = "search_no_usable_excerpt"
+        elif type(rejected) is int and rejected >= 0:
+            g.reason = "search_candidates_rejected" if rejected else "search_no_results"
 
 
 def _page_ref(matched: Mapping[str, Any], result: Mapping[str, Any]) -> str:

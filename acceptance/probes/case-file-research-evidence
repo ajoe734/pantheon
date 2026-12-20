@@ -48,6 +48,7 @@ MAX_EXAMPLES = 40
 DETAIL_LIMIT = 2000  # scripts/dev_acceptance_stage.py
 VERDICTS = ("relevant", "no_question", "not_relevant", "failed")
 SHORTFALLS = {"excerpts": MIN_EXCERPTS, "distinct_pages": MIN_PAGES, "term_matches": MIN_TERM_MATCHES}
+EMPTY_REASONS = ("search_no_results", "search_candidates_rejected", "search_no_usable_excerpt")
 
 
 def _rows(body):
@@ -197,6 +198,31 @@ def _judge(case_file):
             "distinct_pages": len(counted), "term_matches": matches, "counted": counted[:8]}
 
 
+def _gateway_failure(evidence):
+    """Only classify the composer's Search failures. Never emit owner messages or HTTP details."""
+    failures = evidence.get("unavailable")
+    if failures:
+        if not isinstance(failures, list) or len(failures) != 1 or not isinstance(failures[0], dict):
+            return "unknown"
+        if failures[0].get("owner") != "search_gateway":
+            return "unknown"
+        reason = failures[0].get("reason")
+    else:
+        # Some readbacks retain only the group-level owner:reason.
+        owner, _, reason = str(evidence.get("reason") or "").partition(":")
+        if owner != "search_gateway":
+            return "unknown"
+    code = str(reason or "").partition(":")[0]
+    if code in ("http_401", "http_403"):
+        return "search_access_denied"
+    if re.fullmatch(r"http_4[0-9]{2}", code):
+        return "search_http_4xx"
+    if re.fullmatch(r"http_5[0-9]{2}", code):
+        return "search_http_5xx"
+    return {"owner_unconfigured": "search_unconfigured", "owner_unreachable": "search_unreachable",
+            "search_incomplete": "search_incomplete"}.get(code, "unknown")
+
+
 def _failure_reason(evidence, row):
     """One reason per rejection. Keep overlapping threshold misses separately."""
     if row["verdict"] == "failed":
@@ -207,13 +233,19 @@ def _failure_reason(evidence, row):
     if not isinstance(items, list):
         return "missing_evidence"
     if not items:
-        # Empty readback does not prove the upstream index had no matches.
-        if (evidence.get("status") == "empty" and not evidence.get("unavailable")
-                and not evidence.get("truncated") and evidence.get("result_count") in (None, 0)
+        # A positive stored count with no visible items can also be privacy filtering.
+        if evidence.get("result_count") not in (None, 0):
+            return "missing_evidence"
+        if evidence.get("status") in ("unavailable", "partial") or evidence.get("unavailable"):
+            return _gateway_failure(evidence)
+        # A legacy empty readback alone says nothing about the upstream result set.
+        if (evidence.get("status") == "empty" and not evidence.get("truncated")
                 and (evidence.get("search_query") or evidence["question"].get("search_query"))):
-            return "empty_search_readback"
-        if (evidence.get("status") in ("unavailable", "partial", "empty")
-                or evidence.get("truncated") or evidence.get("unavailable")):
+            reason = evidence.get("reason")
+            if reason in EMPTY_REASONS:
+                return reason
+            return "unknown" if reason else "empty_search_readback"
+        if evidence.get("status") == "empty" or evidence.get("truncated"):
             return "unknown"
         return "missing_evidence"
     if not any(isinstance(i, dict) and i.get("kind") == "search_excerpt" for i in items):
@@ -233,12 +265,15 @@ def run(fetch):
     sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token"),
                ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token"))
     by_source = {kind: dict.fromkeys(VERDICTS, 0) for kind, *_ in sources}
+    # One pair of counts per reason keeps the complete breakdown inside the stage tail.
+    empty_items = {}
+    partial_by_source = dict.fromkeys(by_source, 0)
     reasons = dict.fromkeys(("missing_evidence", "empty_search_readback", "search_timeout",
                              "internal_id_in_query", "unknown", *("insufficient_" + k for k in SHORTFALLS)), 0)
     misses = dict.fromkeys(SHORTFALLS, 0)
     truncation = {"yes": 0, "no": 0, "unknown": 0}
     excluded = set()
-    for kind, listing, detail_path, token_param in sources:
+    for index, (kind, listing, detail_path, token_param) in enumerate(sources):
         for row in _pages(fetch, listing, token_param):
             row_id = str(row.get("meeting_id") or row.get("packet_id") or row.get("id") or "").strip()
             if not row_id:
@@ -260,7 +295,11 @@ def run(fetch):
                 reason = _failure_reason(evidence, result)
                 if reason:
                     result["why"] = reason
-                    reasons[reason] += 1
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                    if evidence.get("items") == []:
+                        empty_items.setdefault(reason, [0] * len(sources))[index] += 1
+                if evidence.get("status") == "partial":
+                    partial_by_source[kind] += 1
                 if result["verdict"] == "not_relevant":
                     for field, minimum in SHORTFALLS.items():
                         misses[field] += result[field] < minimum
@@ -269,6 +308,8 @@ def run(fetch):
         "by_source": by_source, "composer_release": {"unknown": len(judged)},
         "excluded_missing_or_other_question_version": len(excluded - seen),
         "primary_reasons": reasons, "not_relevant_shortfalls": misses,
+        "empty_items": {"sources": list(by_source), "by_reason": empty_items},
+        "partial_by_source": partial_by_source,
         "evidence_truncated": truncation, "examples_omitted": max(0, len(judged) - MAX_EXAMPLES),
         "sample_sha256": _fingerprint(judged),
         "rejected_sample_sha256": _fingerprint(j for j in judged if j["verdict"] in ("not_relevant", "failed")),
