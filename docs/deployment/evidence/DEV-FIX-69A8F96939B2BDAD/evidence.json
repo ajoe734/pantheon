@@ -4,8 +4,8 @@
   "common_issue": "intraday-snapshot-symbol-identity",
   "status": "ready_for_independent_review",
   "hosted_evidence": false,
-  "base_commit": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
-  "previous_base": "99a0c513ce81f4f8ced6bca9b2ace355fd3259ee",
+  "base_commit": "6cc999ade7e817b1886be635de875150edf5ea70",
+  "previous_base": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
   "dev5_merge_commit": "2c2073d3df925804d8220c5101937a3c7f093dc1",
   "dev6_merge_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
   "dev9_merge_commit": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
@@ -16,9 +16,10 @@
     "4c7c3f1ffc6897362b002673f564ad2d91a09180",
     "bae467d6588c08fef8987e85ca2fd178c437dbae",
     "66038b22be9ef26e76bea32e05ec1140e04a3103",
-    "6ff971ef7de39387873f9a6fbc5bb209f693915d"
+    "6ff971ef7de39387873f9a6fbc5bb209f693915d",
+    "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9"
   ],
-  "merge_commit": "69be01eb68f1fb4864260466b08ce77b562a38a1",
+  "merge_commit": "267d2b670f7c50aea6767e63081d9ed641b9402e",
   "review_remediation": {
     "reopened_pr": 9080,
     "reopened_heads": [
@@ -165,7 +166,7 @@
   "verification": {
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
     "batch_1_intraday_and_grading": {
-      "verified_at_state": "PR #9080 remediation working tree over 6ff971ef7d",
+      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
       "passed": 284,
       "failed": 0,
@@ -176,7 +177,7 @@
       "note": "Includes 15 new remediation regression tests across journal/sqlite/dual modes with v1/v2 roundtrips, reload, and API checks (269 -> 284 passed); zero diff vs origin/dev on test_intraday_reconcile.py and test_intraday_paper_grading.py."
     },
     "batch_2_snapshot_isolation_and_state": {
-      "verified_at_state": "PR #9080 remediation working tree over 6ff971ef7d",
+      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py --tb=short",
       "passed": 79,
       "failed": 0,
@@ -249,13 +250,13 @@
       "exit_code": 0
     },
     "batch_4_repo_guards": {
-      "verified_at_state": "PR #9080 remediation working tree over 6ff971ef7d",
+      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
       "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && git diff origin/dev...HEAD --check && git diff --check",
       "duration_seconds": 33,
       "exit_code": 0
     },
     "protocol_witness_probe": {
-      "verified_at_state": "PR #9080 remediation working tree over 6ff971ef7d",
+      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
       "command": "market_snapshot_writer_samples()",
       "keys": ["close_reconciliation", "collector_close", "official_daily", "tw_price_15m", "tw_price_15m_withdrawal", "tw_price_1m", "tw_price_1m_withdrawal", "tw_price_30m", "tw_price_30m_withdrawal", "tw_price_5m", "tw_price_5m_withdrawal", "tw_price_60m", "tw_price_60m_withdrawal"],
       "exit_code": 0
