@@ -509,6 +509,19 @@ def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None, *, ver
 _PLUGIN_PIN_KEYS = ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")
 
 
+def approved_plugin_release(desc: dict, version: str) -> Optional[dict]:
+    """Select one release for both admission and runtime, preferring the top-level pin."""
+    if desc.get("plugin_version") == version:
+        return desc
+    approved = desc.get("approved_versions")
+    if not isinstance(approved, list):
+        return None
+    return next(
+        (release for release in approved if isinstance(release, dict) and release.get("plugin_version") == version),
+        None,
+    )
+
+
 def plugin_pin_errors(plugin: Any, desc: Any) -> List[dict]:
     """Errors unless ``plugin`` is exactly one approved release of the registry descriptor.
 
@@ -521,8 +534,7 @@ def plugin_pin_errors(plugin: Any, desc: Any) -> List[dict]:
     extra = set(plugin) - set(_PLUGIN_PIN_KEYS) - {"config"}
     if extra:
         return [_err("SCHEMA_ADDITIONAL_PROPERTY", "plugin", f"unsupported plugin fields {sorted(extra)}")]
-    releases = [desc, *(desc.get("approved_versions") or [])]
-    release = next((r for r in releases if r.get("plugin_version") == plugin.get("plugin_version")), None)
+    release = approved_plugin_release(desc, plugin.get("plugin_version"))
     errors: List[dict] = []
     if plugin.get("plugin_id") != desc.get("plugin_id"):
         errors.append(_err("PLUGIN_PIN_MISMATCH", "plugin.plugin_id", "plugin_id differs from registry release"))

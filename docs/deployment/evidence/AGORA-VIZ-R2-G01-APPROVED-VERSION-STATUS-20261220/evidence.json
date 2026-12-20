@@ -1,0 +1,38 @@
+{
+  "task_id": "AGORA-VIZ-R2-G01-APPROVED-VERSION-STATUS-20261220",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "RC4 G01, local source verification",
+  "change": "Admission and runtime use approved_plugin_release to look up the requested version. The top-level pin wins for its version. For an older version the digest and host API must both match that version's entry. The plugin ID remains bound to the descriptor.",
+  "record_authority": "Memory and PostgreSQL in widget_runtime_records.py already read by (plugin_id, plugin_version). No changes to storage, registry release bytes, lifecycle checks or writers.",
+  "verification": {
+    "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py. PostgreSQL batches used scripts.disposable_container.postgres_container with postgres:16-alpine and a temporary TEST_DATABASE_URL.",
+    "regression": {
+      "command": "python -m pytest -q services/control-plane/bff/agora/test_widget_runtime_status.py -k registry_approved_versions --tb=short --disable-warnings",
+      "before": "1 failed, 3 passed. The approved older version returned blocked_incompatible / REGISTRY_MISMATCH.",
+      "after": "4 passed. Each request contains active 1.0.0 and 1.1.0 records with matching dependency pins. Only the Registry approval varies. Current stays allowed. Older is allowed only with the approved version, digest and host API."
+    },
+    "published_registry": {
+      "release": "widget_registry.v4",
+      "checksum": "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
+      "check": "Local read of candidate_funnel with check_registry_drift() == []. For 1.0.0 and 1.1.0, plugin_pin_errors accepted the published pins. With empty release_states, _evaluate_one_widget returned ARTIFACT_UNAVAILABLE for each correct pin and REGISTRY_MISMATCH for each swapped digest."
+    },
+    "focused": {
+      "command": "python -m pytest -q --tb=short --disable-warnings -rs services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/agora/performance/test_agora_projections_performance_widgets.py tests/contracts/test_agora_registry_v3_bundle.py",
+      "result": "95 passed, 3 warnings, exit 0"
+    },
+    "checks": [
+      "python scripts/ci_test_inventory.py check",
+      "python scripts/check_test_wall_clock.py check",
+      "git diff --check origin/dev...HEAD"
+    ],
+    "broader": {
+      "command": "python -m pytest -q --tb=short --disable-warnings -rs services/control-plane/bff/agora services/control-plane/bff/tests/test_agora*.py services/control-plane/tests/agora tests/contracts/test_agora_registry_v3_bundle.py -k 'widget or plugin or registry or library_entitlement' --ignore=services/control-plane/tests/agora/test_cross_user_isolation.py",
+      "result": "226 passed, 1447 deselected, 3 warnings, exit 0"
+    }
+  },
+  "residual_findings": [
+    "The initial broader pytest selection stopped at collection (exit 2). services/control-plane/tests/agora/test_cross_user_isolation.py:51 imports agora.dashboard, removed in 0cfb1e2af1. Excluded only this unrelated file on rerun. No test source outside G01 changed."
+  ],
+  "boundaries": "No hosted action. Successor Registry and artifact identity alignment remain with the existing RC4 F01 item."
+}
