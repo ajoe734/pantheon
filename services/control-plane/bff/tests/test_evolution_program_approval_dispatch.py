@@ -20,6 +20,7 @@ What is faked, and only this:
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -73,6 +74,11 @@ from services.evolution.dispatch_outbox import (  # noqa: E402
 from services.evolution.dispatch_receipts import build_adapter_registry  # noqa: E402
 from services.evolution.program_store import JsonProgramStore  # noqa: E402
 from services.governance import main as gov_main  # noqa: E402
+from services.registry.models import RegistryEntry  # noqa: E402
+from services.registry.strategy_artifact import (  # noqa: E402
+    build_strategy_artifact_registry_payload,
+    mutate_strategy_artifact,
+)
 from services.research import main as research_main  # noqa: E402
 from services.runtime_auth_inbound import encode_jwt_hs256  # noqa: E402
 
@@ -187,6 +193,10 @@ def _training_owner(method: str, path: str, body) -> dict:
     return {}
 
 
+def _retrain_child_id(decision_id: str) -> str:
+    return "art-e2e-v1-retrain-" + hashlib.sha256(decision_id.encode()).hexdigest()[:10]
+
+
 @pytest.fixture(scope="module")
 def training_authority(tmp_path_factory):
     return simulation._training_authority(
@@ -286,8 +296,15 @@ def stack(monkeypatch, tmp_path, training_authority):
                 payload = {"entry": {"registry_id": parent["artifact_id"], "owner_tenant": TENANT,
                                      "metadata": {"persona_id": "persona-e2e", "strategy_artifact": parent}}}
             elif method == "POST" and path == "/api/registry/strategy-artifacts/art-e2e-v1/mutate":
-                assert json.loads(body)["parameter_updates"] == {"lookback_bars": 2}
-                payload = {"entry": {"registry_id": "art-e2e-v1-retrain-child", "artifact_state": "candidate"}}
+                mutation = json.loads(body)
+                assert headers["X-tenant-id"] == TENANT
+                assert mutation["parameter_updates"] == {"lookback_bars": 2}
+                assert mutation["source_run_ids"][1:] == ["ts-e2e-1", "proof-cand"]
+                child = mutate_strategy_artifact(parent, parent_registry_id=parent["artifact_id"], **mutation)
+                registry_id, entry = build_strategy_artifact_registry_payload({
+                    "strategy_artifact": child, "producer_run_id": mutation["source_run_ids"][-1],
+                })
+                payload = {"entry": RegistryEntry(registry_id=registry_id, owner_tenant=TENANT, **vars(entry)).to_dict()}
             else:
                 raise AssertionError(f"unexpected Registry call {method} {path}")
             return _Resp(200, json.dumps(payload).encode())
@@ -457,7 +474,8 @@ def test_human_approved_program_runs_a_real_retrain_through_the_existing_chain(s
     assert ("registry", "POST", "/api/registry/strategy-artifacts/art-e2e-v1/mutate") in stack.boundary
     # The Teaching commit path is never part of an approved retrain.
     assert not [b for b in stack.boundary if b[2].endswith(("/complete", "/commit", "/discard"))]
-    assert run["outcome"] == "candidate_created" and run["candidate_artifact_id"] == "art-e2e-v1-retrain-child"
+    child_id = _retrain_child_id(decision_id)
+    assert run["outcome"] == "candidate_created" and run["candidate_artifact_id"] == child_id, run
 
     # 5. Only the terminal receipt the worker reads back from the orchestrator
     #    converges the decision.  The retrain executor runs in a thread, so the
@@ -477,7 +495,7 @@ def test_human_approved_program_runs_a_real_retrain_through_the_existing_chain(s
         (run_id, "success", "orchestrator_readback")]
     # The retrain outcome recorded on the run is carried in the readback detail, here and through the BFF.
     detail = runs["items"][0]["detail"]
-    assert "retrain outcome=candidate_created" in detail and "candidate_artifact_id=art-e2e-v1-retrain-child" in detail
+    assert "retrain outcome=candidate_created" in detail and f"candidate_artifact_id={child_id}" in detail
     bff_runs = stack.client.get(f"/bff/evolution-programs/{program_id}/runs", headers={"Authorization": f"Bearer {HUMAN}"})
     assert bff_runs.status_code == 200, bff_runs.text
     assert "retrain outcome=candidate_created" in bff_runs.json()["items"][0]["detail"]
@@ -613,7 +631,7 @@ def _approve_and_run(stack: Stack, key: str) -> tuple:
     stack.result(stack.command(HUMAN, "approve_program", program_id, f"k-approve-{key}"))
     first = _tick(stack)
     run_id = first["items"][0]["downstream_ref_id"]
-    return program_id, run_id, _wait_for_run(run_id)
+    return decision_id, program_id, run_id, _wait_for_run(run_id)
 
 
 _BFF_RUN_FIELDS = (
@@ -622,19 +640,19 @@ _BFF_RUN_FIELDS = (
 
 
 @pytest.mark.parametrize(
-    ("scenario", "candidate_sharpe", "controls", "outcome", "reason", "child"),
+    ("scenario", "candidate_sharpe", "controls", "outcome", "reason"),
     [
         ("candidate_created", 1.5, {"status": "accepted"},
-         "candidate_created", "candidate_passed_gate_and_beat_baseline", "art-e2e-v1-retrain-child"),
-        ("no_candidate", 0.1, {"status": "accepted"}, "no_candidate", "not_better_than_baseline", None),
+         "candidate_created", "candidate_passed_gate_and_beat_baseline"),
+        ("no_candidate", 0.1, {"status": "accepted"}, "no_candidate", "not_better_than_baseline"),
         ("evaluation_rejected", 1.5,
          {"status": "rejected", "field_errors": [{"parameter_key": "lookback_bars", "error": "out_of_range"}]},
          "evaluation_rejected",
-         'control change rejected by Training: [{"error": "out_of_range", "parameter_key": "lookback_bars"}]', None),
+         'control change rejected by Training: [{"error": "out_of_range", "parameter_key": "lookback_bars"}]'),
     ],
 )
 def test_bff_runs_carry_the_structured_outcome_fields_the_research_run_recorded(
-    stack, scenario, candidate_sharpe, controls, outcome, reason, child
+    stack, scenario, candidate_sharpe, controls, outcome, reason
 ):
     """research run -> Evolution runs route -> BFF runs route, real auth at every hop.
 
@@ -642,7 +660,9 @@ def test_bff_runs_carry_the_structured_outcome_fields_the_research_run_recorded(
     """
     _TRAINING_SCENARIO["candidate_sharpe"] = candidate_sharpe
     _TRAINING_SCENARIO["controls"] = controls
-    program_id, run_id, run = _approve_and_run(stack, scenario)
+    decision_id, program_id, run_id, run = _approve_and_run(stack, scenario)
+    child = _retrain_child_id(decision_id) if outcome == "candidate_created" else None
+    assert run.get("candidate_artifact_id") == child
     assert run["status"] == "completed" and run["outcome"] == outcome, run
     assert ("training", "POST", "/api/training/sessions/ts-e2e-1/controls") in stack.boundary
     mutations = [path for _, method, path in stack.boundary if method == "POST" and path.endswith("/mutate")]
