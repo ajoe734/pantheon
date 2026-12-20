@@ -1,5 +1,5 @@
 """Cross-demand reuse, process memory projections, and receipt consumers."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +26,47 @@ def pair(tmp_path):
 
 def result(row):
     return row["discovery"]["template_search"]
+
+
+def test_weekend_reentry_respects_dataset_identity_and_exhausted_family(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    now = datetime(2026, 12, 18, 10, 16, 44, tzinfo=timezone.utc)
+    search, store, first, context = setup_search(tmp_path, now=lambda: now, run_budget=1, family_budget=2)
+    evaluate = Mock(wraps=admission.evaluate_template_candidate)
+    monkeypatch.setattr(admission, "evaluate_template_candidate", evaluate)
+
+    def another(persona):
+        return store.open("tenant-a", {**BODY, "persona_id": persona})
+
+    source = result(search.run(first))
+    (aid, fresh), = source["attempts"].items()
+    family = fresh["family_id"]
+    same = another("same")
+    reused = result(search.run(same))
+    copy, = reused["attempts"].values()
+    assert copy["reused_from"] == {"demand_id": first["demand_id"], "attempt_id": aid,
+                                    "gate_run_id": fresh["gate"]["gate_run_id"]}
+    assert reused["templates_attempted"] == 0 and evaluate.call_count == 1
+
+    context["dataset"]["dataset_id"] += "-revision"
+    # A revised snapshot cannot reopen an already evaluated or reused template.
+    for demand, prior in ((first, source), (same, reused)):
+        repeat = result(search.run(demand))
+        assert repeat["attempts"] == prior["attempts"] and repeat["templates_attempted"] == 0
+    revised = result(search.run(another("revised")))
+    receipt, = revised["attempts"].values()
+    assert "reused_from" not in receipt and receipt["dataset_id"] != fresh["dataset_id"]
+    assert revised["templates_attempted"] == 1 and evaluate.call_count == 2
+
+    now += timedelta(days=3)
+    exhausted = another("exhausted")
+    for _ in range(2):
+        row = search.run(exhausted)
+        assert row["tried_families"] == [family]
+        assert result(row)["excluded_by_reason"] == {"family_tried": 1}
+        assert result(row)["attempts"] == {} and result(row)["templates_attempted"] == 0
+    assert search.gate.get_family_total_trial_count(family) == evaluate.call_count == 2
 
 
 def test_real_gate_reused_once_before_compile_and_compaction(pair, monkeypatch):
