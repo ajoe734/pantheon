@@ -119,6 +119,42 @@
       "After integrating dev b561beb637 at 25851cb948, python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/control-plane/bff/tests/test_case_file_views.py acceptance/test_case_file_research_evidence.py -k 'search_outcome_through or withheld_excerpts or case_file_research_evidence' (exit 0, 44 passed, 16 deselected)."
     ]
   },
+  "research_ci_return": {
+    "returned_head": "690d6405f53360b3261369e09bc75915b6c831f3",
+    "research_job": "https://github.com/ajoe734/pantheon/actions/runs/50652974202/job/156298978727",
+    "aggregate_job": "https://github.com/ajoe734/pantheon/actions/runs/50652974202/job/156309123520",
+    "failure": "Research failed 3 assertions in test_retrieval_influence_case_file.py at lines 324 and 344. Search recorded http_401 in place of http_401:credential_missing. The Service suites aggregate had seven successful legs and only Research failed.",
+    "reproduction": "At the returned head, python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/research/tests/test_retrieval_influence_case_file.py -k 'issued_principals_compose or each_missing_owner_credential' reproduced 3 failures and 1 pass (exit 1).",
+    "change": "After merging dev 3441152deb, anchor 044f7fb68f preserves exact http_401:credential_missing and http_403:authz_denied. Both daily and meeting fixtures prove that an extra suffix removes the detail, and the probe counts both 401 shapes as search_access_denied. Research expectations, permissions, historical records and verdict gates remain unchanged.",
+    "latest_probe": {
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/50656230605",
+      "attempt": 1,
+      "backend_and_probe_revision": "161b693b065ed9dd2e04114235eb14be74a482bd",
+      "comparison": "Same frontend, identical 2000-character detail digest and both membership fingerprints as before_change. The composer, projections and probe match 6db7a371a0. All 12 causes remain unknown. This report predates the PR changes."
+    },
+    "batches": [
+      {
+        "command": "python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand_case_citations.py services/research/alpha_replication/test_evolution_executor_case_file.py",
+        "result": "61 passed",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py services/knowledge/test_case_file_question.py services/consultation/tests/test_panel_case_file.py services/search/tests/test_case_file_collector_grant.py",
+        "result": "134 passed, 225 subtests passed, 1 optional Hindsight integration skipped for missing external configuration",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_meetings_views.py acceptance/test_case_file_research_evidence.py scripts/test_dev_acceptance_stage.py -k 'case_file or casefile or meetings_views'",
+        "result": "126 passed, 434 deselected",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/persona/test_persona_cycle_controller.py -k 'case_file or search_preview'",
+        "result": "18 passed, 148 deselected",
+        "exit_code": 0
+      }
+    ]
+  },
   "runtime_budget": {
     "cadence": "Existing composition and read-only probe calls only. No additional requests, jobs, records, stores or writers.",
     "growth": "At most one fixed reason per new affected empty group, 38 bytes maximum per compact JSON copy (38 times the number of affected copies per day). At the observed 22-case sample size, at most 836 bytes for one copy each. This is a sample, not a daily volume. Existing cases are untouched.",
