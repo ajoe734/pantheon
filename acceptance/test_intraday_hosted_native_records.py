@@ -5631,7 +5631,7 @@ class _DailyBarsOfficialFixture:
             _dec,
             _parse_ts,
             _sha256,
-            _venue_market,
+            _collect_market_claims,
         )
         from services.source_ingestion.security_listing import bare_symbol
 
@@ -5650,6 +5650,7 @@ class _DailyBarsOfficialFixture:
                 continue
             vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
             ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
+            claims = _collect_market_claims(symbols=(bar["symbol"],), markets=(bar.get("market"),))
             out_rows.append(
                 OfficialRow(
                     bare_symbol(bar["symbol"]).upper(),
@@ -5664,7 +5665,8 @@ class _DailyBarsOfficialFixture:
                         "content_digest": digest,
                         "source_id": None,
                     },
-                    _venue_market(bar["symbol"]),
+                    claims[0] if len(claims) == 1 else None,
+                    market_claims=claims,
                 )
             )
         selection = _OfficialSelection(frozenset([day]), wanted)
