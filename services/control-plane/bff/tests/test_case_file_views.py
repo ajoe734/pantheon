@@ -905,6 +905,8 @@ def test_probe_judges_the_real_meeting_shape_and_no_question_reason():
     ("empty", "empty", 0, "search_no_results"),
     ("filtered", "empty", 0, "search_candidates_rejected"),
     ("blank", "empty", 0, "search_no_usable_excerpt"),
+    ("missing", "unavailable", 0, "search_access_denied"),
+    ("extra_detail", "unavailable", 0, "search_access_denied"),
     ("denied", "unavailable", 0, "search_access_denied"),
     ("offline", "unavailable", 0, "search_unreachable"),
     ("incomplete", "unavailable", 0, "search_incomplete"),
@@ -925,7 +927,8 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
         if path != "/api/search/v2/query":
             raise cf.OwnerUnavailable("owner_unconfigured")
         calls.append(kwargs["body"]["source_event_id"])
-        errors = {"denied": "http_403:private-detail", "offline": "owner_unreachable:OSError",
+        errors = {"missing": "http_401:credential_missing", "extra_detail": "http_401:credential_missing:private",
+                  "denied": "http_403:private-detail", "offline": "owner_unreachable:OSError",
                   "timeout": "owner_timeout:8s"}
         if outcome in errors:
             raise cf.OwnerUnavailable(errors[outcome])
@@ -965,9 +968,10 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
         for field in ("item_id", "page_ref", "excerpt"):
             assert visible[field] == original[field]
     assert stored["unavailable"] == evidence["unavailable"]
-    if outcome == "denied":
-        assert stored["unavailable"] == [{"owner": "search_gateway", "reason": "http_403"}]
-        assert stored["reason"] == evidence["reason"] == "search_gateway:http_403"
+    refusals = {"missing": "http_401:credential_missing", "extra_detail": "http_401", "denied": "http_403"}
+    if outcome in refusals:
+        assert stored["unavailable"] == [{"owner": "search_gateway", "reason": refusals[outcome]}]
+        assert stored["reason"] == evidence["reason"] == f"search_gateway:{refusals[outcome]}"
     assert stored["truncated"] is evidence["truncated"] is incomplete
     if status == "empty":
         assert stored.get("reason") == evidence.get("reason") == reason

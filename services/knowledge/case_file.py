@@ -2346,11 +2346,13 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}
     except OwnerUnavailable as exc:
-        # HTTP detail can contain arbitrary owner text. Keep the status, the fixed denial
-        # code, and the timeout signal the read-only probe already rejects.
+        # Keep only exact refusal codes and the timeout signal the probe already rejects.
+        # Other HTTP detail can contain arbitrary owner text.
         reason = exc.reason
         code, _, detail = reason.partition(":")
-        if re.fullmatch(r"http_[0-9]{3}", code) and detail and detail != "authz_denied":
+        if re.fullmatch(r"http_[0-9]{3}", code) and reason not in (
+            "http_401:credential_missing", "http_403:authz_denied",
+        ):
             timed_out = "timeout" in detail.lower() or "timed out" in detail.lower()
             reason = f"{code}:timeout" if timed_out else code
         g.missing("search_gateway", reason)
