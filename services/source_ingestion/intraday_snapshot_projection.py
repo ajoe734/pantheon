@@ -288,6 +288,8 @@ def _withdraw_result(
         if (target, day) in planned_targets:
             return
         if _snapshot_owned_by_other_active_shard(store, intraday_store, target, day, source_symbol):
+            if hasattr(store, "note_shadow_target"):
+                store.note_shadow_target(target)
             return
         if store.withdraw_sessions(target, MINUTE_SNAPSHOT_DATASET, [day]):
             out.append({"symbol": target, "session_date": day, "outcome": report_outcome})

@@ -1661,6 +1661,10 @@ class LatestMarketSnapshotStore:
         # (inode, size, mtime_ns) of the journal exactly as this store last
         # read or wrote it; None forces a full re-parse under the next lock.
         self._journal_signature: tuple[int, int, int] | None = None
+        self._published_journal_state: (
+            tuple[dict[tuple[str, str], LatestMarketSnapshot], tuple[int, int, int] | None] | None
+        ) = None
+        self._shadow_dirty_minute_bares: set[str] = set()
         # Incremental read position: inode, consumed byte offset (always just past a
         # newline), consumed line count, and the bytes right before the offset.  The
         # tail proves the prefix is unchanged, because in-place compaction keeps the inode.
@@ -1700,6 +1704,7 @@ class LatestMarketSnapshotStore:
 
     def _invalidate(self) -> None:
         self._journal_signature = None
+        self._published_journal_state = None
         self._consumed = None
         self._line_bytes = None
 
@@ -1828,8 +1833,8 @@ class LatestMarketSnapshotStore:
         fd = handle.fileno()
         os.fsync(fd)
         previous = self._consumed
-        self._publish(current)
         self._journal_signature = self._signature(fd)
+        self._publish(current)
         # _current_locked synced to EOF under this lock, so our appended lines are the
         # only new bytes and each ends with a newline.
         if previous is not None:
@@ -1858,6 +1863,7 @@ class LatestMarketSnapshotStore:
             return
         self._line_bytes = kept
         self._journal_signature = self._signature(fd)
+        self._published_journal_state = (self._latest_by_symbol, self._journal_signature)
         if os.fstat(fd).st_size != size:
             self._mark_consumed(fd, os.fstat(fd).st_size, len(kept))
         self._last_compaction_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -2304,6 +2310,7 @@ class LatestMarketSnapshotStore:
                     if journal.get(key) != stored_after.get(key)
                 )
                 self._shadow_error = None
+                self._shadow_dirty_minute_bares.clear()
             except MarketSnapshotStateError as exc:
                 self._shadow_error = str(exc)
                 self._mismatch_count = max(self._mismatch_count, 1)
@@ -2331,6 +2338,7 @@ class LatestMarketSnapshotStore:
                 if not stored:
                     self._mismatch_count = 0
                     self._shadow_error = None
+                    self._shadow_dirty_minute_bares.clear()
                     return {}
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -2374,6 +2382,16 @@ class LatestMarketSnapshotStore:
                 raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
         return {sym: digest for sym, digest in rows}
 
+    def _dual_journal_is_current(self, signature: tuple[int, int, int] | None) -> bool:
+        """True when this store's published journal map still matches the journal file on disk."""
+        if signature is None:
+            return False
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return False
+        return (st.st_ino, st.st_size, st.st_mtime_ns) == signature
+
     def _shadow_reconcile_targets(
         self,
         current: Mapping[tuple[str, str], LatestMarketSnapshot],
@@ -2387,27 +2405,42 @@ class LatestMarketSnapshotStore:
         if self.store_mode != "dual":
             return
         extra_delete_list = list(extra_deletes)
-        if not target_specs and not extra_upserts and not extra_delete_list:
+        is_minute = dataset == MINUTE_SNAPSHOT_DATASET
+        dirty_bares = frozenset(self._shadow_dirty_minute_bares) if is_minute else frozenset()
+        if not target_specs and not extra_upserts and not extra_delete_list and not dirty_bares:
             return
+        target_bares: set[str] = set()
+        if is_minute:
+            target_bares.update(dirty_bares)
+            for requested, _excluded in target_specs:
+                target_bares.add(_minute_symbol_parts(requested)[0])
+            for sym, ds in (extra_upserts or ()):
+                if ds == dataset:
+                    target_bares.add(_minute_symbol_parts(sym)[0])
+            for sym, ds in extra_delete_list:
+                if ds == dataset:
+                    target_bares.add(_minute_symbol_parts(sym)[0])
         try:
             sqlite_digests = self._sqlite_dataset_digests(dataset)
         except MarketSnapshotStateError as exc:
             self._shadow_error = str(exc)
-            self._mismatch_count += max(len(extra_upserts or ()) + len(extra_delete_list), len(target_specs), 1)
-            return
-        all_live: list[str] = []
-        if dataset == MINUTE_SNAPSHOT_DATASET and target_specs:
-            all_live = sorted({*(sym for sym, ds in current if ds == dataset), *sqlite_digests})
-        target_symbols: set[str] = set()
-        for requested, excluded in target_specs:
-            expanded = (
-                _expand_minute_target_symbols(all_live, requested)
-                if dataset == MINUTE_SNAPSHOT_DATASET
-                else [_market_snapshot_lookup_symbol(requested)]
+            self._mismatch_count += max(
+                len(extra_upserts or ()) + len(extra_delete_list), len(target_specs), len(target_bares), 1
             )
-            for sym in expanded:
-                if _market_snapshot_lookup_symbol(sym) not in excluded:
+            if is_minute:
+                self._shadow_dirty_minute_bares.update(target_bares)
+            return
+        target_symbols: set[str] = set()
+        if is_minute:
+            all_live = sorted({*(sym for sym, ds in current if ds == dataset), *sqlite_digests})
+            for sym in all_live:
+                if _minute_symbol_parts(sym)[0] in target_bares:
                     target_symbols.add(sym)
+        else:
+            for requested, excluded in target_specs:
+                for sym in [_market_snapshot_lookup_symbol(requested)]:
+                    if _market_snapshot_lookup_symbol(sym) not in excluded:
+                        target_symbols.add(sym)
         for sym, ds in (extra_upserts or ()):
             if ds == dataset:
                 target_symbols.add(sym)
@@ -2425,6 +2458,11 @@ class LatestMarketSnapshotStore:
                     shadow_deletes.append(key)
             elif stored_digest != _window_digest(expected.to_compact_dict()):
                 shadow_upserts[key] = expected
+        if is_minute:
+            changed_bares = {
+                _minute_symbol_parts(sym)[0] for sym, _ds in (*shadow_upserts, *shadow_deletes)
+            }
+            self._shadow_dirty_minute_bares.difference_update(target_bares - changed_bares)
         if shadow_upserts or shadow_deletes:
             self._shadow_apply(shadow_upserts, shadow_deletes)
 
@@ -2434,11 +2472,21 @@ class LatestMarketSnapshotStore:
         """``dual``: the journal commit already succeeded; mirror it into SQLite (a failure is counted, not raised)."""
         if self.store_mode != "dual" or not (upserts or deletes):
             return
+        minute_bares = {
+            _minute_symbol_parts(sym)[0]
+            for sym, ds in (*upserts, *deletes)
+            if ds == MINUTE_SNAPSHOT_DATASET
+        }
         try:
             self._push_snapshots(upserts, list(deletes))
         except MarketSnapshotStateError as exc:
             self._shadow_error = str(exc)
             self._mismatch_count += len(upserts) + len(deletes)
+            if minute_bares:
+                self._shadow_dirty_minute_bares.update(minute_bares)
+        else:
+            if minute_bares:
+                self._shadow_dirty_minute_bares.difference_update(minute_bares)
 
     def delete_symbols(self, symbols: Iterable[str], *, reason: str, observed_at: str | None = None) -> list[str]:
         """Delete every dataset's record of symbols the caller marked ``delisted`` or ``expired``.
@@ -2601,6 +2649,7 @@ class LatestMarketSnapshotStore:
             {ds: tuple(sorted(v)) for ds, v in by_dataset.items()},
             {bare: tuple(sorted(v)) for bare, v in minute_by_bare.items()},
         )
+        self._published_journal_state = (current, self._journal_signature)
         self._latest_by_symbol = current
 
     def _resolve_minute_key_journal(
@@ -2637,7 +2686,11 @@ class LatestMarketSnapshotStore:
             if self.store_mode == "sqlite":
                 return self._sqlite_get_bare_minute(lookup)
             if self.store_mode == "dual":
-                published = self._latest_by_symbol
+                published_state = self._published_journal_state
+                published = (
+                    published_state[0] if published_state is not None else self._latest_by_symbol
+                )
+                published_sig = published_state[1] if published_state is not None else None
                 j_key = self._resolve_minute_key_journal(published, lookup)
                 journal_view = None if j_key is None else published.get((j_key, key_dataset))
                 current = self._sqlite_get_bare_minute(lookup)
@@ -2645,6 +2698,8 @@ class LatestMarketSnapshotStore:
                     current is not None and current.to_dict() != journal_view.to_dict()
                 ):
                     self._mismatch_count += 1
+                    if self._dual_journal_is_current(published_sig):
+                        return journal_view
                 return current
             published = self._latest_by_symbol
             j_key = self._resolve_minute_key_journal(published, lookup)
@@ -2653,6 +2708,21 @@ class LatestMarketSnapshotStore:
         if self.store_mode == "sqlite":
             return self._sqlite_get(key)
         if self.store_mode == "dual":
+            if key_dataset == MINUTE_SNAPSHOT_DATASET:
+                published_state = self._published_journal_state
+                published = (
+                    published_state[0] if published_state is not None else self._latest_by_symbol
+                )
+                published_sig = published_state[1] if published_state is not None else None
+                journal_view = published.get(key)
+                current = self._sqlite_get(key)
+                if (current is None) != (journal_view is None) or (
+                    current is not None and current.to_dict() != journal_view.to_dict()
+                ):
+                    self._mismatch_count += 1
+                    if self._dual_journal_is_current(published_sig):
+                        return journal_view
+                return current
             # Reads SQLite and compares with the journal; a difference is counted and reported.
             journal_view = self._latest_by_symbol.get(key)  # lock-free, see the journal branch below
             current = self._sqlite_get(key)
@@ -2916,27 +2986,12 @@ class LatestMarketSnapshotStore:
                             self._commit_locked(handle, current)
                         if self.store_mode == "dual":
                             if dataset == MINUTE_SNAPSHOT_DATASET:
-                                try:
-                                    with _sqlite_errors("read"):
-                                        sqlite_live = [
-                                            sym for sym, _ds in self._backend.keys(dataset)
-                                        ]
-                                except MarketSnapshotStateError as exc:
-                                    self._shadow_error = str(exc)
-                                    self._mismatch_count += max(len(removed), len(wanted))
-                                else:
-                                    sqlite_live_set = set(sqlite_live)
-                                    residual = [
-                                        target
-                                        for lookup in wanted
-                                        for target in _expand_minute_target_symbols(sqlite_live, lookup)
-                                        if target in sqlite_live_set
-                                        and (target, dataset) not in current
-                                    ]
-                                    self._shadow_apply(
-                                        {},
-                                        [(sym, dataset) for sym in sorted({*removed, *residual})],
-                                    )
+                                self._shadow_reconcile_targets(
+                                    current,
+                                    dataset=dataset,
+                                    target_specs=[(lookup, frozenset()) for lookup in wanted],
+                                    extra_deletes=[(sym, dataset) for sym in removed],
+                                )
                             else:
                                 self._shadow_apply({}, [(lookup, dataset) for lookup in wanted])
                     finally:

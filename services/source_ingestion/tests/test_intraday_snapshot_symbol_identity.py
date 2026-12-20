@@ -4928,16 +4928,25 @@ def test_dual_withdraw_symbols_retry_cleans_sqlite_residual_after_real_busy(
     for alias in ("2330", "2330.TWSE", "2330.TW"):
         assert _get(client_a, alias).json()["snapshot_id"] == old_id_a
 
-    removed_a, lines_a = _hold_and_withdraw(snap_a, ["2330"])
-    assert removed_a == ["2330.TWSE"]
-    # Before retry, verify wrong-exchange withdrawal never touches residual 2330.TWSE.
+    # Before busy withdrawal, verify wrong-exchange withdrawal never touches valid live 2330.TWSE.
+    lines_a_before = _journal_line_count(snap_a)
+    changes_a_before = snap_a._backend.total_changes()
     for wrong in ("2330.TPEX", "2330.TWO"):
         assert snap_a.withdraw_symbols([wrong], dataset=MINUTE_SNAPSHOT_DATASET) == []
-        assert _journal_line_count(snap_a) == lines_a
+        assert _journal_line_count(snap_a) == lines_a_before
+        assert snap_a._backend.total_changes() == changes_a_before
         assert _get(client_a, "2330.TWSE").json()["snapshot_id"] == old_id_a
+
+    removed_a, lines_a = _hold_and_withdraw(snap_a, ["2330"])
+    assert removed_a == ["2330.TWSE"]
+    # SQLite still holds the stale residual, while HTTP GET refuses to serve the known-invalid row.
+    assert snap_a._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_a, alias).status_code == 404, alias
 
     assert snap_a.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET) == []
     assert _journal_line_count(snap_a) == lines_a
+    assert snap_a._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
     assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["6488.TPEX"]
     for alias in ("2330", "2330.TWSE", "2330.TW"):
         assert _get(client_a, alias).status_code == 404, alias
@@ -5002,10 +5011,14 @@ def test_dual_withdraw_symbols_retry_cleans_sqlite_residual_after_real_busy(
 
     removed_c, lines_c = _hold_and_withdraw(snap_c, ["2330.TWSE"])
     assert removed_c == ["2330.TWSE"]
-    assert _get(client_c, "2330.TWSE").status_code == 200
-    assert _get(client_c, "2330").status_code == 404
+    # SQLite still holds stale 2330.TWSE, while HTTP GET reflects the committed journal.
+    assert snap_c._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    assert _get(client_c, "2330.TWSE").status_code == 404
+    resp_c_bare = _get(client_c, "2330")
+    assert resp_c_bare.status_code == 200 and resp_c_bare.json()["snapshot_id"] == tpex_id
     assert snap_c.withdraw_symbols(["2330.TW"], dataset=MINUTE_SNAPSHOT_DATASET) == []
     assert _journal_line_count(snap_c) == lines_c
+    assert snap_c._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
     assert snap_c.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
     for alias in ("2330.TWSE", "2330.TW"):
         assert _get(client_c, alias).status_code == 404, alias
@@ -5098,13 +5111,15 @@ def test_dual_busy_retry_reconcile_quarantine_switch_and_first_pass(
     assert [r.outcome for r in res_1_busy] == ["fail"]
     lines_1 = _journal_line_count(snap_1)
     assert ("2330.TWSE", MINUTE_SNAPSHOT_DATASET) not in snap_1._latest_by_symbol
+    assert snap_1._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
     for alias in ("2330", "2330.TWSE", "2330.TW"):
-        assert _get(client_1, alias).status_code == 200, alias
+        assert _get(client_1, alias).status_code == 404, alias
     res_1_retry = reconcile_day(
         istore_1, off_1_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_1
     )
     assert [r.outcome for r in res_1_retry] == ["already_quarantined"]
     assert _journal_line_count(snap_1) == lines_1
+    assert snap_1._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
     for alias in ("2330", "2330.TWSE", "2330.TW"):
         assert _get(client_1, alias).status_code == 404, alias
     assert _get(client_1, "6488.TPEX").status_code == 200
@@ -5137,12 +5152,16 @@ def test_dual_busy_retry_reconcile_quarantine_switch_and_first_pass(
     )
     assert [r.outcome for r in res_1m_busy] == ["fail"]
     lines_1m = _journal_line_count(snap_1m)
-    assert _get(client_1m, "2330.TWSE").json()["event_time"] == f"{DAY}T05:31:00Z"
+    sqlite_1m_stale = snap_1m._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_1m_stale is not None and sqlite_1m_stale.points[-1].event_time == f"{DAY}T05:31:00Z"
+    assert _get(client_1m, "2330.TWSE").json()["event_time"] == f"{day_prev}T05:31:00Z"
     res_1m_retry = reconcile_day(
         istore_1m, off_1m_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_1m
     )
     assert [r.outcome for r in res_1m_retry] == ["already_quarantined"]
     assert _journal_line_count(snap_1m) == lines_1m
+    sqlite_1m_after = snap_1m._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_1m_after is not None and sqlite_1m_after.points[-1].event_time == f"{day_prev}T05:31:00Z"
     for alias in ("2330", "2330.TWSE", "2330.TW"):
         resp = _get(client_1m, alias)
         assert resp.status_code == 200 and resp.json()["event_time"] == f"{day_prev}T05:31:00Z", alias
@@ -5171,13 +5190,17 @@ def test_dual_busy_retry_reconcile_quarantine_switch_and_first_pass(
     lines_2 = _journal_line_count(snap_2)
     assert ("2330.TPEX", MINUTE_SNAPSHOT_DATASET) in snap_2._latest_by_symbol
     assert ("2330.TWSE", MINUTE_SNAPSHOT_DATASET) not in snap_2._latest_by_symbol
-    assert _get(client_2, "2330.TWSE").status_code == 200
-    assert _get(client_2, "2330.TPEX").status_code == 404
+    assert snap_2._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    assert snap_2._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    assert _get(client_2, "2330.TWSE").status_code == 404
+    assert _get(client_2, "2330.TPEX").status_code == 200
     res_2_retry = reconcile_day(
         istore_2, off_2_tpex, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_2
     )
     assert [r.outcome for r in res_2_retry] == ["pass"] and res_2_retry[0].official_market == "TPEX"
     assert _journal_line_count(snap_2) == lines_2
+    assert snap_2._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    assert snap_2._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is not None
     tpex_id_2 = _get(client_2, "2330.TPEX").json()["snapshot_id"]
     for alias in ("2330", "2330.TPEX", "2330.TWO"):
         resp = _get(client_2, alias)
@@ -5211,11 +5234,20 @@ def test_dual_busy_retry_reconcile_quarantine_switch_and_first_pass(
     )
     assert [r.outcome for r in res_2m_busy] == ["pass"] and res_2m_busy[0].official_market == "TPEX"
     lines_2m = _journal_line_count(snap_2m)
+    sqlite_2m_twse_stale = snap_2m._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_2m_twse_stale is not None and sqlite_2m_twse_stale.points[-1].event_time == f"{DAY}T05:31:00Z"
+    assert snap_2m._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    assert _get(client_2m, "2330.TWSE").json()["event_time"] == f"{day_prev}T05:31:00Z"
+    assert _get(client_2m, "2330.TPEX").json()["event_time"] == f"{DAY}T05:31:00Z"
+    assert _get(client_2m, "2330").status_code == 404
     res_2m_retry = reconcile_day(
         istore_2m, off_2m_tpex, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_2m
     )
     assert [r.outcome for r in res_2m_retry] == ["pass"]
     assert _journal_line_count(snap_2m) == lines_2m
+    sqlite_2m_twse_after = snap_2m._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_2m_twse_after is not None and sqlite_2m_twse_after.points[-1].event_time == f"{day_prev}T05:31:00Z"
+    assert snap_2m._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is not None
     assert _get(client_2m, "2330.TWSE").json()["event_time"] == f"{day_prev}T05:31:00Z"
     assert _get(client_2m, "2330.TPEX").json()["event_time"] == f"{DAY}T05:31:00Z"
     assert _get(client_2m, "2330").status_code == 404  # dual-venue across two distinct dates
@@ -5240,13 +5272,15 @@ def test_dual_busy_retry_reconcile_quarantine_switch_and_first_pass(
     assert [r.outcome for r in res_3_busy] == ["pass"]
     lines_3 = _journal_line_count(snap_3)
     assert ("2330.TWSE", MINUTE_SNAPSHOT_DATASET) in snap_3._latest_by_symbol
+    assert snap_3._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
     for alias in ("2330", "2330.TWSE", "2330.TW"):
-        assert _get(client_3, alias).status_code == 404, alias
+        assert _get(client_3, alias).status_code == 200, alias
     res_3_retry = reconcile_day(
         istore_3, off_3_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=5), snapshot_store=snap_3
     )
     assert [r.outcome for r in res_3_retry] == ["pass"]
     assert _journal_line_count(snap_3) == lines_3
+    assert snap_3._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
     twse_id_3 = _get(client_3, "2330.TWSE").json()["snapshot_id"]
     for alias in ("2330", "2330.TWSE", "2330.TW"):
         resp = _get(client_3, alias)
@@ -5327,17 +5361,24 @@ def test_dual_busy_retry_withdraw_sessions_and_ambiguous_sources(
     )
     snap_4a.append_normalized_records([daily_rec], ingest_run_id="daily-c4a", dataset=DAILY_SNAPSHOT_DATASET)
     old_id_4a = _get(client_4a, "2330.TWSE").json()["snapshot_id"]
+    lines_4a_before = _journal_line_count(snap_4a)
+    changes_4a_before = snap_4a._backend.total_changes()
+    for wrong in ("2330.TPEX", "2330.TWO"):
+        assert snap_4a.withdraw_sessions(wrong, MINUTE_SNAPSHOT_DATASET, [DAY]) is False
+        assert _journal_line_count(snap_4a) == lines_4a_before
+        assert snap_4a._backend.total_changes() == changes_4a_before
+        assert _get(client_4a, "2330.TWSE").json()["snapshot_id"] == old_id_4a
     withdrawn_4a = _run_under_busy(
         snap_4a, lambda: snap_4a.withdraw_sessions("2330", MINUTE_SNAPSHOT_DATASET, [DAY])
     )
     assert withdrawn_4a is True
     lines_4a = _journal_line_count(snap_4a)
-    for wrong in ("2330.TPEX", "2330.TWO"):
-        assert snap_4a.withdraw_sessions(wrong, MINUTE_SNAPSHOT_DATASET, [DAY]) is False
-        assert _journal_line_count(snap_4a) == lines_4a
-        assert _get(client_4a, "2330.TWSE").json()["snapshot_id"] == old_id_4a
+    assert snap_4a._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_4a, alias).status_code == 404, alias
     assert snap_4a.withdraw_sessions("2330", MINUTE_SNAPSHOT_DATASET, [DAY]) is False
     assert _journal_line_count(snap_4a) == lines_4a
+    assert snap_4a._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
     for alias in ("2330", "2330.TWSE", "2330.TW"):
         assert _get(client_4a, alias).status_code == 404, alias
     assert _get(client_4a, "6488.TPEX").status_code == 200
@@ -5368,9 +5409,13 @@ def test_dual_busy_retry_withdraw_sessions_and_ambiguous_sources(
     )
     assert withdrawn_4b is True
     lines_4b = _journal_line_count(snap_4b)
-    assert _get(client_4b, "2330.TWSE").json()["event_time"] == f"{DAY}T05:31:00Z"
+    sqlite_4b_stale = snap_4b._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_4b_stale is not None and sqlite_4b_stale.points[-1].event_time == f"{DAY}T05:31:00Z"
+    assert _get(client_4b, "2330.TWSE").json()["event_time"] == f"{day_prev}T05:31:00Z"
     assert snap_4b.withdraw_sessions("2330.TW", MINUTE_SNAPSHOT_DATASET, [DAY]) is False
     assert _journal_line_count(snap_4b) == lines_4b
+    sqlite_4b_after = snap_4b._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_4b_after is not None and sqlite_4b_after.points[-1].event_time == f"{day_prev}T05:31:00Z"
     assert _get(client_4b, "2330.TWSE").json()["event_time"] == f"{day_prev}T05:31:00Z"
     assert _get(client_4b, "2330.TPEX").json()["snapshot_id"] == tpex_id_4b
     changes_4b = snap_4b._backend.total_changes()
@@ -5404,7 +5449,8 @@ def test_dual_busy_retry_withdraw_sessions_and_ambiguous_sources(
     )
     assert rep_5_busy["withdrawn"] == [{"symbol": "2330.TWSE", "session_date": DAY, "outcome": "ambiguous_minute_sources"}]
     lines_5 = _journal_line_count(snap_5)
-    assert _get(client_5, "2330.TWSE").status_code == 200
+    assert snap_5._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    assert _get(client_5, "2330.TWSE").status_code == 404
     rep_5_retry: dict[str, Any] = {}
     reconcile_day(
         istore_5,
@@ -5418,6 +5464,7 @@ def test_dual_busy_retry_withdraw_sessions_and_ambiguous_sources(
     )
     assert rep_5_retry["withdrawn"] == []
     assert _journal_line_count(snap_5) == lines_5
+    assert snap_5._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
     for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
         assert _get(client_5, alias).status_code == 404, alias
     changes_5 = snap_5._backend.total_changes()
@@ -5753,3 +5800,468 @@ def test_minute_observed_at_preserves_subsecond_precision_and_pit_admission(
         dataset="tw_price_5m",
     )
     assert snap_5m.observed_at == whole_ts
+
+
+def test_dual_busy_switch_then_new_market_fail_and_bare_quarantine_no_stale_read(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+    day_prev = "2026-11-09"
+
+    def _setup(name: str, *, max_closes: int | None = None):
+        mod = _load_source_main(monkeypatch, tmp_path / name)
+        snap = mod.runtime.latest_market_snapshot_store
+        if max_closes is not None:
+            snap.max_closes = max_closes
+        return TestClient(mod.app), snap, _store(tmp_path / f"{name}_intraday")
+
+    def _official(name: str, symbol: str, *, day: str = DAY, close: float = 104.0) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=day, close=close, high=max(110.0, close), low=95.0, open=100.0))],
+                day=day,
+            ),
+            reader="run_files",
+        )
+
+    def _run_under_busy(snap: LatestMarketSnapshotStore, action: Any) -> Any:
+        snap._shadow_error = None
+        assert snap._backend.busy_timeout_ms == 2000
+        assert int(snap._backend._connect().execute("PRAGMA busy_timeout").fetchone()[0]) == 2000
+        blocker = sqlite3.connect(snap.sqlite_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            result = action()
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+        assert "2000 ms" in (snap._shadow_error or ""), snap._shadow_error
+        return result
+
+    # Subcase 1: TWSE -> TPEX switch hits real 2000ms busy, then new market fails (no reload).
+    client_1, snap_1, istore_1 = _setup("switch_twse_tpex_fail")
+    for sym in ("2330", "2330.TWO", "2317"):
+        istore_1.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+    off_1_twse = _official("s1_twse", "2330.TWSE", close=104.0)
+    off_1_tpex = _official("s1_tpex", "2330.TWO", close=104.0)
+    off_1_tpex_fail = _official("s1_tpex_fail", "2330.TWO", close=150.0)
+    off_1_2317 = _official("s1_2317", "2317.TWSE", close=104.0)
+
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_1, off_1_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_1
+        )
+    ] == ["pass"]
+    rep_1_switch: dict[str, Any] = {}
+    res_1_switch = _run_under_busy(
+        snap_1,
+        lambda: reconcile_day(
+            istore_1,
+            off_1_tpex,
+            DAY,
+            CFG,
+            symbols=["2330.TWO"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=snap_1,
+            projection_report=rep_1_switch,
+        ),
+    )
+    assert [r.outcome for r in res_1_switch] == ["pass"] and res_1_switch[0].official_market == "TPEX"
+    assert rep_1_switch["withdrawn"] == [{"symbol": "2330", "session_date": DAY, "outcome": "superseded_market"}]
+    # Immediately after unlock (no retry, no reload): SQLite is stale, HTTP matches committed journal.
+    assert snap_1._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    assert snap_1._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    for stale in ("2330.TWSE", "2330.TW"):
+        assert _get(client_1, stale).status_code == 404, stale
+    tpex_id_1 = _get(client_1, "2330.TPEX").json()["snapshot_id"]
+    for alias in ("2330", "2330.TPEX", "2330.TWO"):
+        resp = _get(client_1, alias)
+        assert resp.status_code == 200 and resp.json()["snapshot_id"] == tpex_id_1, alias
+
+    res_1_fail = reconcile_day(
+        istore_1,
+        off_1_tpex_fail,
+        DAY,
+        CFG,
+        symbols=["2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=10),
+        snapshot_store=snap_1,
+    )
+    assert [r.outcome for r in res_1_fail] == ["fail"]
+    assert snap_1._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    assert snap_1._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    assert not any(sym.startswith("2330") for sym, ds in snap_1._latest_by_symbol if ds == MINUTE_SNAPSHOT_DATASET)
+    for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+        assert _get(client_1, alias).status_code == 404, alias
+
+    lines_1 = _journal_line_count(snap_1)
+    changes_1 = snap_1._backend.total_changes()
+    res_1_retry = reconcile_day(
+        istore_1,
+        off_1_tpex_fail,
+        DAY,
+        CFG,
+        symbols=["2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=15),
+        snapshot_store=snap_1,
+    )
+    assert [r.outcome for r in res_1_retry] == ["already_quarantined"]
+    assert _journal_line_count(snap_1) == lines_1
+    assert snap_1._backend.total_changes() == changes_1
+    for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+        assert _get(client_1, alias).status_code == 404, alias
+
+    res_1_2317 = reconcile_day(
+        istore_1,
+        off_1_2317,
+        DAY,
+        CFG,
+        symbols=["2317"],
+        clock=lambda: NOW + timedelta(minutes=20),
+        snapshot_store=snap_1,
+    )
+    assert [r.outcome for r in res_1_2317] == ["pass"]
+    for alias in ("2317", "2317.TWSE", "2317.TW"):
+        assert _get(client_1, alias).status_code == 200, alias
+    for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+        assert _get(client_1, alias).status_code == 404, alias
+    lines_1_2317 = _journal_line_count(snap_1)
+    changes_1_2317 = snap_1._backend.total_changes()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_1,
+            off_1_2317,
+            DAY,
+            CFG,
+            symbols=["2317"],
+            clock=lambda: NOW + timedelta(minutes=25),
+            snapshot_store=snap_1,
+        )
+    ] == ["pass"]
+    assert _journal_line_count(snap_1) == lines_1_2317
+    assert snap_1._backend.total_changes() == changes_1_2317
+    snap_1.reload()
+    assert snap_1.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_1._shadow_error is None
+
+    # Subcase 2: Reverse TPEX -> TWSE switch hits real 2000ms busy, then TWSE fails (no reload).
+    client_2, snap_2, istore_2 = _setup("switch_tpex_twse_fail")
+    for sym in ("2330", "2330.TWSE", "2317"):
+        istore_2.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+    off_2_tpex = _official("s2_tpex", "2330.TWO", close=104.0)
+    off_2_twse = _official("s2_twse", "2330.TWSE", close=104.0)
+    off_2_twse_fail = _official("s2_twse_fail", "2330.TWSE", close=150.0)
+    off_2_2317 = _official("s2_2317", "2317.TWSE", close=104.0)
+
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_2, off_2_tpex, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_2
+        )
+    ] == ["pass"]
+    rep_2_switch: dict[str, Any] = {}
+    res_2_switch = _run_under_busy(
+        snap_2,
+        lambda: reconcile_day(
+            istore_2,
+            off_2_twse,
+            DAY,
+            CFG,
+            symbols=["2330.TWSE"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=snap_2,
+            projection_report=rep_2_switch,
+        ),
+    )
+    assert [r.outcome for r in res_2_switch] == ["pass"] and res_2_switch[0].official_market == "TWSE"
+    assert rep_2_switch["withdrawn"] == [{"symbol": "2330", "session_date": DAY, "outcome": "superseded_market"}]
+    assert snap_2._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is not None
+    assert snap_2._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    for stale in ("2330.TPEX", "2330.TWO"):
+        assert _get(client_2, stale).status_code == 404, stale
+    twse_id_2 = _get(client_2, "2330.TWSE").json()["snapshot_id"]
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        resp = _get(client_2, alias)
+        assert resp.status_code == 200 and resp.json()["snapshot_id"] == twse_id_2, alias
+
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_2,
+            off_2_twse_fail,
+            DAY,
+            CFG,
+            symbols=["2330.TWSE"],
+            clock=lambda: NOW + timedelta(minutes=10),
+            snapshot_store=snap_2,
+        )
+    ] == ["fail"]
+    assert snap_2._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    assert snap_2._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+        assert _get(client_2, alias).status_code == 404, alias
+    lines_2 = _journal_line_count(snap_2)
+    changes_2 = snap_2._backend.total_changes()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_2,
+            off_2_twse_fail,
+            DAY,
+            CFG,
+            symbols=["2330.TWSE"],
+            clock=lambda: NOW + timedelta(minutes=15),
+            snapshot_store=snap_2,
+        )
+    ] == ["already_quarantined"]
+    assert _journal_line_count(snap_2) == lines_2
+    assert snap_2._backend.total_changes() == changes_2
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_2,
+            off_2_2317,
+            DAY,
+            CFG,
+            symbols=["2317"],
+            clock=lambda: NOW + timedelta(minutes=20),
+            snapshot_store=snap_2,
+        )
+    ] == ["pass"]
+    lines_2_2317 = _journal_line_count(snap_2)
+    changes_2_2317 = snap_2._backend.total_changes()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_2,
+            off_2_2317,
+            DAY,
+            CFG,
+            symbols=["2317"],
+            clock=lambda: NOW + timedelta(minutes=25),
+            snapshot_store=snap_2,
+        )
+    ] == ["pass"]
+    assert _journal_line_count(snap_2) == lines_2_2317
+    assert snap_2._backend.total_changes() == changes_2_2317
+    snap_2.reload()
+    assert snap_2.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_2._shadow_error is None
+
+    # Subcase 3: Multi-day + valid sibling + daily protection, plus explicit wrong-market fail isolation.
+    client_3, snap_3, istore_3 = _setup("switch_multiday_protect", max_closes=600)
+    istore_3.put_symbol_day("2330.TWSE", day_prev, _bars("2330.TWSE", day_prev, close=102.0))
+    istore_3.put_symbol_day("2330.TWSE", DAY, _bars("2330.TWSE", DAY, close=104.0))
+    istore_3.put_symbol_day("2330.TWO", DAY, _bars("2330.TWO", DAY, close=104.0))
+    istore_3.put_symbol_day("6488.TWO", DAY, _bars("6488.TWO", DAY, close=104.0))
+    off_3_prev = _official("s3_prev", "2330.TWSE", day=day_prev, close=102.0)
+    off_3_twse = _official("s3_twse", "2330.TWSE", day=DAY, close=104.0)
+    off_3_tpex = _official("s3_tpex", "2330.TWO", day=DAY, close=104.0)
+    off_3_tpex_fail = _official("s3_tpex_fail", "2330.TWO", day=DAY, close=150.0)
+    off_3_6488 = _official("s3_6488", "6488.TWO", day=DAY, close=104.0)
+    daily_rec_3 = SimpleNamespace(
+        source_id="daily-fixture",
+        connector_id="tw-daily",
+        content_ref="fixture://daily/2330",
+        is_rejected=False,
+        created_at="2026-11-10T06:30:00Z",
+        metadata={
+            "normalized_row": {
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "market": "TWSE",
+                "close": 104.0,
+                "event_time": "2026-11-10T05:30:00Z",
+            }
+        },
+    )
+    snap_3.append_normalized_records([daily_rec_3], ingest_run_id="daily-s3", dataset=DAILY_SNAPSHOT_DATASET)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3, off_3_6488, DAY, CFG, symbols=["6488.TWO"], clock=lambda: NOW, snapshot_store=snap_3
+        )
+    ] == ["pass"]
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3, off_3_prev, day_prev, CFG, symbols=["2330.TWSE"], clock=lambda: NOW - timedelta(days=1), snapshot_store=snap_3
+        )
+    ] == ["pass"]
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3, off_3_twse, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: NOW, snapshot_store=snap_3
+        )
+    ] == ["pass"]
+
+    # Explicit 2330.TWO failure on DAY while 2330.TWSE is valid must leave 2330.TWSE untouched.
+    twse_3_before = _get(client_3, "2330.TWSE").json()["snapshot_id"]
+    lines_3_pre = _journal_line_count(snap_3)
+    changes_3_pre = snap_3._backend.total_changes()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3, off_3_tpex_fail, DAY, CFG, symbols=["2330.TWO"], clock=lambda: NOW + timedelta(minutes=2), snapshot_store=snap_3
+        )
+    ] == ["fail"]
+    assert _journal_line_count(snap_3) == lines_3_pre
+    assert snap_3._backend.total_changes() == changes_3_pre
+    assert _get(client_3, "2330.TWSE").json()["snapshot_id"] == twse_3_before
+
+    # Busy switch DAY to TPEX on a fresh store (avoid quarantine on 2330.TWO).
+    client_3b, snap_3b, istore_3b = _setup("switch_multiday_busy", max_closes=600)
+    istore_3b.put_symbol_day("2330.TWSE", day_prev, _bars("2330.TWSE", day_prev, close=102.0))
+    istore_3b.put_symbol_day("2330.TWSE", DAY, _bars("2330.TWSE", DAY, close=104.0))
+    istore_3b.put_symbol_day("2330.TWO", DAY, _bars("2330.TWO", DAY, close=104.0))
+    istore_3b.put_symbol_day("6488.TWO", DAY, _bars("6488.TWO", DAY, close=104.0))
+    snap_3b.append_normalized_records([daily_rec_3], ingest_run_id="daily-s3b", dataset=DAILY_SNAPSHOT_DATASET)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3b, off_3_6488, DAY, CFG, symbols=["6488.TWO"], clock=lambda: NOW, snapshot_store=snap_3b
+        )
+    ] == ["pass"]
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3b, off_3_prev, day_prev, CFG, symbols=["2330.TWSE"], clock=lambda: NOW - timedelta(days=1), snapshot_store=snap_3b
+        )
+    ] == ["pass"]
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3b, off_3_twse, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: NOW, snapshot_store=snap_3b
+        )
+    ] == ["pass"]
+    _run_under_busy(
+        snap_3b,
+        lambda: reconcile_day(
+            istore_3b, off_3_tpex, DAY, CFG, symbols=["2330.TWO"], clock=lambda: NOW + timedelta(minutes=5), snapshot_store=snap_3b
+        ),
+    )
+    assert _get(client_3b, "2330.TWSE").json()["event_time"] == f"{day_prev}T05:31:00Z"
+    assert _get(client_3b, "2330.TPEX").json()["event_time"] == f"{DAY}T05:31:00Z"
+    assert _get(client_3b, "2330").status_code == 404
+
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3b, off_3_tpex_fail, DAY, CFG, symbols=["2330.TWO"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_3b
+        )
+    ] == ["fail"]
+    sqlite_3b_twse = snap_3b._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET))
+    assert sqlite_3b_twse is not None and sqlite_3b_twse.points[-1].event_time == f"{day_prev}T05:31:00Z"
+    assert snap_3b._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        resp = _get(client_3b, alias)
+        assert resp.status_code == 200 and resp.json()["event_time"] == f"{day_prev}T05:31:00Z", alias
+    for alias in ("2330.TPEX", "2330.TWO"):
+        assert _get(client_3b, alias).status_code == 404, alias
+    assert _get(client_3b, "6488.TPEX").status_code == 200
+    assert _get(client_3b, "2330.TWSE", frequency="1d").status_code == 200
+    lines_3b = _journal_line_count(snap_3b)
+    changes_3b = snap_3b._backend.total_changes()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_3b, off_3_tpex_fail, DAY, CFG, symbols=["2330.TWO"], clock=lambda: NOW + timedelta(minutes=15), snapshot_store=snap_3b
+        )
+    ] == ["already_quarantined"]
+    assert _journal_line_count(snap_3b) == lines_3b
+    assert snap_3b._backend.total_changes() == changes_3b
+    snap_3b.reload()
+    assert snap_3b.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_3b._shadow_error is None
+
+    # Subcase 4a: Standalone bare quarantine under busy -> immediate 404 -> healed by unrelated 2317 pass.
+    client_4a, snap_4a, istore_4a = _setup("bare_quarantine_heal_by_2317")
+    for sym in ("2330", "2317"):
+        istore_4a.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+    off_4a_ok = _official("s4a_ok", "2330.TWSE", close=104.0)
+    off_4a_fail = _official("s4a_fail", "2330.TWSE", close=150.0)
+    off_4a_2317 = _official("s4a_2317", "2317.TWSE", close=104.0)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_4a, off_4a_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_4a
+        )
+    ] == ["pass"]
+    res_4a_fail = _run_under_busy(
+        snap_4a,
+        lambda: reconcile_day(
+            istore_4a, off_4a_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=5), snapshot_store=snap_4a
+        ),
+    )
+    assert [r.outcome for r in res_4a_fail] == ["fail"]
+    assert snap_4a._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_4a, alias).status_code == 404, alias
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_4a, off_4a_2317, DAY, CFG, symbols=["2317"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_4a
+        )
+    ] == ["pass"]
+    assert snap_4a._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    assert _get(client_4a, "2317").status_code == 200
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_4a, alias).status_code == 404, alias
+    lines_4a = _journal_line_count(snap_4a)
+    changes_4a = snap_4a._backend.total_changes()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_4a, off_4a_2317, DAY, CFG, symbols=["2317"], clock=lambda: NOW + timedelta(minutes=15), snapshot_store=snap_4a
+        )
+    ] == ["pass"]
+    assert _journal_line_count(snap_4a) == lines_4a
+    assert snap_4a._backend.total_changes() == changes_4a
+    snap_4a.reload()
+    assert snap_4a.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_4a._shadow_error is None
+
+    # Subcase 4b: Cross-instance same-bare repair when second instance has empty _shadow_dirty_minute_bares.
+    client_4b, snap_4b, istore_4b = _setup("cross_instance_same_bare")
+    for sym in ("2330", "2330.TWO"):
+        istore_4b.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+    off_4b_twse = _official("s4b_twse", "2330.TWSE", close=104.0)
+    off_4b_tpex = _official("s4b_tpex", "2330.TWO", close=104.0)
+    off_4b_tpex_fail = _official("s4b_tpex_fail", "2330.TWO", close=150.0)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_4b, off_4b_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_4b
+        )
+    ] == ["pass"]
+    snap_4b_other = LatestMarketSnapshotStore(snap_4b.path, store_mode="dual")
+    assert snap_4b_other._shadow_dirty_minute_bares == set()
+    _run_under_busy(
+        snap_4b,
+        lambda: reconcile_day(
+            istore_4b, off_4b_tpex, DAY, CFG, symbols=["2330.TWO"], clock=lambda: NOW + timedelta(minutes=5), snapshot_store=snap_4b
+        ),
+    )
+    assert snap_4b._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is not None
+    assert snap_4b_other._shadow_dirty_minute_bares == set()
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_4b, off_4b_tpex_fail, DAY, CFG, symbols=["2330.TWO"], clock=lambda: NOW + timedelta(minutes=10), snapshot_store=snap_4b_other
+        )
+    ] == ["fail"]
+    assert snap_4b_other._sqlite_get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    assert snap_4b_other._sqlite_get(("2330.TPEX", MINUTE_SNAPSHOT_DATASET)) is None
+    for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+        assert _get(client_4b, alias).status_code == 404, alias
+    snap_4b.reload()
+    snap_4b_other.reload()
+    assert snap_4b.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_4b_other.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_4b._shadow_error is None
+    assert snap_4b_other._shadow_error is None
