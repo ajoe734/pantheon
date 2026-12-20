@@ -1226,6 +1226,7 @@ def _load_daily_bars_single_day(
     daily_bars_error_cls: type[Exception],
     validate_manifest: bool = False,
     isolate_numeric_errors: bool = False,
+    isolate_decode_errors: bool = False,
 ) -> tuple[list[_ReconcileOfficialRow], bool, int]:
     """Load one day from an already-initialized ``DailyBarsReader`` with ``_from_daily_bars`` semantics."""
     safe_day = _store_safe_date(day_iso)
@@ -1265,9 +1266,15 @@ def _load_daily_bars_single_day(
         else:
             names = sorted(canonical_forms)
         for i in range(0, len(names), max_symbols):
-            for _sym, bars in _reconcile_read_daily_bars_range(
-                reader_store, names[i:i + max_symbols], safe_day, safe_day
-            ).items():
+            try:
+                batch_bars = _reconcile_read_daily_bars_range(
+                    reader_store, names[i:i + max_symbols], safe_day, safe_day
+                )
+            except OverflowError as exc:
+                if isolate_decode_errors:
+                    raise ReconcileError(f"daily bars row decoding overflow for {safe_day}: {exc}") from exc
+                raise
+            for _sym, bars in batch_bars.items():
                 for bar in bars:
                     day = bar["trade_date"]
                     vals = [_reconcile_dec(bar.get(k)) for k in (*_RECONCILE_PRICE_FIELDS, "volume")]
@@ -1415,6 +1422,7 @@ def _load_official_daily_batch(
                         daily_bars_error_cls=DailyBarsError,
                         validate_manifest=True,
                         isolate_numeric_errors=True,
+                        isolate_decode_errors=True,
                     )
                 except OfficialDailyUnavailableError:
                     skipped_official_error_days[req_day] = "official_daily_unavailable"

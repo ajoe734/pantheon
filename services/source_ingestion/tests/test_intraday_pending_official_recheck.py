@@ -4901,3 +4901,250 @@ def test_prior_daily_bars_present_columns_with_null_values_and_current_day_prese
         outcomes[lookback] = (r_b.status, r_b.reconciliation_outcomes, rec_b["official_available_at"])
     assert outcomes[0] == ("reconciled", {"2330": "pass"}, f"{DAY2}T06:30:00Z")
     assert outcomes[5] == outcomes[0]
+
+
+def _replace_parquet_available_time_raw(pa, pq, part_path: Path, raw_values: list[int]) -> int:
+    """Rewrite a daily_bars Parquet partition with raw integer timestamp values for ``available_time``."""
+    table = pq.ParquetFile(part_path).read()
+    idx = table.schema.get_field_index("available_time")
+    assert idx >= 0, "available_time column missing from daily_bars partition"
+    orig_type = table.schema.field(idx).type
+    updated = table.set_column(idx, "available_time", pa.array(raw_values, type=orig_type))
+    pq.write_table(updated, part_path, compression="zstd", row_group_size=1000)
+    return part_path.stat().st_size
+
+
+@pytest.mark.parametrize("raw_ts", [253402300800000000, -62135596800000001])
+def test_scheduled_owner_path_isolates_prior_daily_bars_timestamp_overflow_and_replays(
+    tmp_path, monkeypatch, raw_ts
+):
+    """PR #9066 round-10: scheduled owner path isolates prior-day available_time decode OverflowError."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    from services.source_ingestion import intraday_backfill as ib
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    store = IntradayStore(intraday_root)
+    now_state = {"dt": datetime(2026, 11, 9, 8, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(ib, "_utc_now", lambda: now_state["dt"])
+
+    prices = {("2330", d): {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0} for d in (MON, DAY1, DAY2)}
+    live_fetcher = _CloseFetcher(prices=prices)
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        return live_fetcher.fetch_kbar(symbol, day)
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch)
+    members = [{"symbol": "2330", "tier": "core_universe"}]
+
+    for day, dt in (
+        (MON, datetime(2026, 11, 9, 8, 0, tzinfo=timezone.utc)),
+        (DAY1, datetime(2026, 11, 10, 8, 0, tzinfo=timezone.utc)),
+    ):
+        now_state["dt"] = dt
+        client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json={"run_date": day, "members": members, "enqueue": True},
+        )
+        run = client.post("/api/source-ingest/run-scheduled", json={})
+        assert run.status_code == 200 and run.json()["failed"] == []
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+
+    for d in (MON, DAY1, DAY2):
+        _write_official_rows(
+            market_root, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars"
+        )
+    day1_manifest_path = market_root / "daily_bars" / "_manifest" / f"date={DAY1}.json"
+    orig_day1_manifest = day1_manifest_path.read_bytes()
+    doc1 = json.loads(orig_day1_manifest.decode("utf-8"))
+    part1 = market_root / "daily_bars" / doc1["files"][0]["path"]
+    orig_part1_bytes = part1.read_bytes()
+    new_size = _replace_parquet_available_time_raw(pa, pq, part1, [raw_ts])
+    if new_size != doc1["files"][0]["bytes"]:
+        doc1["files"][0]["bytes"] = new_size
+        doc1["bytes"] = new_size
+        day1_manifest_path.write_text(json.dumps(doc1), encoding="utf-8")
+    day1_intraday_manifest_before = store.manifest_path(DAY1).read_bytes()
+
+    now_state["dt"] = datetime(2026, 11, 11, 8, 0, tzinfo=timezone.utc)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY2, "members": members, "enqueue": True},
+    )
+    run3 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run3.status_code == 200 and run3.json()["failed"] == []
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    outcome3 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome3["status"] == "reconciled"
+    assert outcome3["pending_recheck"]["rechecked_days"] == [MON]
+    assert outcome3["pending_recheck"]["skipped_official_error_days"] == {
+        DAY1: "official_daily_read_error"
+    }
+    assert len(read_reconciled_rows(store, "2330", MON)) == 271
+    assert len(read_reconciled_rows(store, "2330", DAY2)) == 271
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert store.symbol_day_status("2330", DAY1) == STATUS_ACCEPTED
+    assert store.manifest_path(DAY1).read_bytes() == day1_intraday_manifest_before
+
+    # Restore DAY1 official parquet & manifest, replay DAY2: 0 extra provider requests, all 3 days at 271 rows.
+    part1.write_bytes(orig_part1_bytes)
+    day1_manifest_path.write_bytes(orig_day1_manifest)
+    calls_before = list(calls)
+    now_state["dt"] = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY2, "members": members, "enqueue": True},
+    )
+    run4 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run4.status_code == 200 and run4.json()["failed"] == []
+    assert calls == calls_before
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    outcome4 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome4["pending_recheck"]["skipped_official_error_days"] == {}
+    assert outcome4["pending_recheck"]["rechecked_days"] == [DAY1]
+    assert len(read_reconciled_rows(store, "2330", MON)) == 271
+    assert len(read_reconciled_rows(store, "2330", DAY1)) == 271
+    assert len(read_reconciled_rows(store, "2330", DAY2)) == 271
+
+
+@pytest.mark.parametrize("raw_ts", [253402300800000000, -62135596800000001])
+def test_direct_entry_prior_daily_bars_timestamp_overflow_isolated_and_replays(
+    tmp_path, monkeypatch, raw_ts
+):
+    """PR #9066 round-10: direct run_post_close_session isolates prior-day available_time decode OverflowError."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher({("2330", d): {"close": 100.0} for d in (MON, DAY1, DAY2)})
+
+    for day in (MON, DAY1):
+        res = run_post_close_session(
+            store=store,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=day,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{day}T08:00:00Z"),
+        )
+        assert res.status == "pending_official"
+
+    for d in (MON, DAY1, DAY2):
+        _write_official_rows(off_root, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars")
+    day1_manifest_path = off_root / "daily_bars" / "_manifest" / f"date={DAY1}.json"
+    orig_day1_manifest = day1_manifest_path.read_bytes()
+    doc1 = json.loads(orig_day1_manifest.decode("utf-8"))
+    part1 = off_root / "daily_bars" / doc1["files"][0]["path"]
+    orig_part1_bytes = part1.read_bytes()
+    new_size = _replace_parquet_available_time_raw(pa, pq, part1, [raw_ts])
+    if new_size != doc1["files"][0]["bytes"]:
+        doc1["files"][0]["bytes"] = new_size
+        doc1["bytes"] = new_size
+        day1_manifest_path.write_text(json.dumps(doc1), encoding="utf-8")
+    day1_intraday_manifest_before = store.manifest_path(DAY1).read_bytes()
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {"2330": "pass"}
+    assert r2.pending_recheck["rechecked_days"] == [MON]
+    assert r2.pending_recheck["outcomes_by_date"] == {MON: {"2330": "pass"}}
+    assert r2.pending_recheck["skipped_official_error_days"] == {
+        DAY1: "official_daily_read_error"
+    }
+    assert len(read_reconciled_rows(store, "2330", MON)) == 271
+    assert len(read_reconciled_rows(store, "2330", DAY2)) == 271
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert store.symbol_day_status("2330", DAY1) == STATUS_ACCEPTED
+    assert store.manifest_path(DAY1).read_bytes() == day1_intraday_manifest_before
+
+    # Restore DAY1 official parquet & manifest, replay DAY2: 0 extra provider calls, DAY1 passes.
+    part1.write_bytes(orig_part1_bytes)
+    day1_manifest_path.write_bytes(orig_day1_manifest)
+    calls_before = list(fetcher.calls)
+    r2_replay = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T09:00:00Z"),
+    )
+    assert fetcher.calls == calls_before
+    assert r2_replay.pending_recheck["skipped_official_error_days"] == {}
+    assert r2_replay.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2_replay.pending_recheck["outcomes_by_date"] == {DAY1: {"2330": "pass"}}
+    assert len(read_reconciled_rows(store, "2330", DAY1)) == 271
+
+
+@pytest.mark.parametrize("raw_ts", [253402300800000000, -62135596800000001])
+@pytest.mark.parametrize("lookback", [0, 5])
+def test_current_day_daily_bars_timestamp_overflow_preserves_overflow_error(
+    tmp_path, monkeypatch, raw_ts, lookback
+):
+    """PR #9066 round-10: current-day available_time decode OverflowError is never swallowed."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher({("2330", d): {"close": 100.0} for d in (DAY1, DAY2)})
+
+    assert (
+        run_post_close_session(
+            store=store,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY1,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{DAY1}T08:00:00Z"),
+        ).status
+        == "pending_official"
+    )
+    _write_official_rows(off_root, DAY1, [_std_official("2330.TWSE", DAY1, market="TWSE")], mode="daily_bars")
+    _write_official_rows(off_root, DAY2, [_std_official("2330.TWSE", DAY2, market="TWSE")], mode="daily_bars")
+    day2_manifest_path = off_root / "daily_bars" / "_manifest" / f"date={DAY2}.json"
+    doc2 = json.loads(day2_manifest_path.read_text(encoding="utf-8"))
+    part2 = off_root / "daily_bars" / doc2["files"][0]["path"]
+    new_size = _replace_parquet_available_time_raw(pa, pq, part2, [raw_ts])
+    if new_size != doc2["files"][0]["bytes"]:
+        doc2["files"][0]["bytes"] = new_size
+        doc2["bytes"] = new_size
+        day2_manifest_path.write_text(json.dumps(doc2), encoding="utf-8")
+
+    with pytest.raises(OverflowError):
+        run_post_close_session(
+            store=store,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY2,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{DAY2}T08:00:00Z"),
+            pending_recheck_trading_days=lookback,
+        )
+    assert not record_path(store, "2330", DAY1).exists()
+    assert not store.quarantine_path("2330", DAY1).exists()
+    assert not record_path(store, "2330", DAY2).exists()
+    assert not store.quarantine_path("2330", DAY2).exists()
