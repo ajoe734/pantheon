@@ -300,6 +300,14 @@ def _withdraw_result(
         ):
             out.append({"symbol": bare, "session_date": day, "outcome": report_outcome})
         return
+    excluded = {
+        sym
+        for sym in live_for_bare
+        if (sym, day) in planned_targets
+        or _snapshot_owned_by_other_active_shard(store, intraday_store, sym, day, source_symbol)
+    }
+    if hasattr(store, "note_shadow_target"):
+        store.note_shadow_target(bare, exclude_symbols=excluded or None)
     for sym in live_for_bare:
         if (sym, day) in planned_targets:
             continue
@@ -461,6 +469,8 @@ def project_reconciled_minute_snapshots(
                 if txn.withdraw_sessions(bare, MINUTE_SNAPSHOT_DATASET, [day]):
                     withdrawn.append({"symbol": bare, "session_date": day, "outcome": "conflicting_official_market"})
             for bare, day in ambiguous_withdrawals:
+                if hasattr(txn, "note_shadow_target"):
+                    txn.note_shadow_target(bare)
                 live_for_bare = [
                     sym
                     for sym in txn.live_symbols(MINUTE_SNAPSHOT_DATASET)

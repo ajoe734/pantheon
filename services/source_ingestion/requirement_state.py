@@ -1396,6 +1396,17 @@ class _MinuteProjectionTxn:
         self.pending_lines: list[tuple[tuple[str, str], str | None, str]] = []
         self.upserts: dict[tuple[str, str], LatestMarketSnapshot] = {}
         self.deletes: set[tuple[str, str]] = set()
+        self.shadow_targets: list[tuple[str, frozenset[str]]] = []
+
+    def note_shadow_target(
+        self, symbol: str, *, exclude_symbols: Iterable[str] | None = None
+    ) -> None:
+        excluded = (
+            frozenset(_market_snapshot_lookup_symbol(sym) for sym in exclude_symbols)
+            if exclude_symbols
+            else frozenset()
+        )
+        self.shadow_targets.append((symbol, excluded))
 
     def live_symbols(self, dataset: str = MINUTE_SNAPSHOT_DATASET) -> list[str]:
         key_dataset = _snapshot_dataset(dataset)
@@ -1433,6 +1444,8 @@ class _MinuteProjectionTxn:
             if exclude_symbols
             else set()
         )
+        if days:
+            self.shadow_targets.append((symbol, frozenset(excluded)))
         observed = _market_snapshot_timestamp(
             observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             field_name="observed_at",
@@ -1542,6 +1555,8 @@ class _MinuteProjectionTxn:
             return self._store._batch_result(run_id, 0, (), skipped_non_member)
         if self._tx is None and not self._allow_writes:
             raise MarketSnapshotStateError("cannot write minute snapshot without an open journal")
+        for symbol in sorted(grouped):
+            self.shadow_targets.append((symbol, frozenset()))
         project_kwargs = {"replace_sessions": replace_days} if replace_days else {}
         updated: list[LatestMarketSnapshot] = []
         for symbol in sorted(grouped):
@@ -2325,6 +2340,71 @@ class LatestMarketSnapshotStore:
                     f"market snapshot log is unreadable: {self.path}"
                 ) from exc
 
+    def _sqlite_dataset_digests(self, dataset: str) -> dict[str, str]:
+        with _sqlite_errors("read"):
+            try:
+                rows = self._backend._rconn().execute(
+                    "SELECT symbol, digest FROM snapshot_current WHERE dataset=?",
+                    (dataset,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
+        return {sym: digest for sym, digest in rows}
+
+    def _shadow_reconcile_targets(
+        self,
+        current: Mapping[tuple[str, str], LatestMarketSnapshot],
+        *,
+        dataset: str,
+        target_specs: Sequence[tuple[str, frozenset[str]]],
+        extra_upserts: Mapping[tuple[str, str], LatestMarketSnapshot] | None = None,
+        extra_deletes: Iterable[tuple[str, str]] = (),
+    ) -> None:
+        """``dual``: reconcile target keys in SQLite against the committed journal view."""
+        if self.store_mode != "dual":
+            return
+        extra_delete_list = list(extra_deletes)
+        if not target_specs and not extra_upserts and not extra_delete_list:
+            return
+        try:
+            sqlite_digests = self._sqlite_dataset_digests(dataset)
+        except MarketSnapshotStateError as exc:
+            self._shadow_error = str(exc)
+            self._mismatch_count += max(len(extra_upserts or ()) + len(extra_delete_list), len(target_specs), 1)
+            return
+        all_live: list[str] = []
+        if dataset == MINUTE_SNAPSHOT_DATASET and target_specs:
+            all_live = sorted({*(sym for sym, ds in current if ds == dataset), *sqlite_digests})
+        target_symbols: set[str] = set()
+        for requested, excluded in target_specs:
+            expanded = (
+                _expand_minute_target_symbols(all_live, requested)
+                if dataset == MINUTE_SNAPSHOT_DATASET
+                else [_market_snapshot_lookup_symbol(requested)]
+            )
+            for sym in expanded:
+                if _market_snapshot_lookup_symbol(sym) not in excluded:
+                    target_symbols.add(sym)
+        for sym, ds in (extra_upserts or ()):
+            if ds == dataset:
+                target_symbols.add(sym)
+        for sym, ds in extra_delete_list:
+            if ds == dataset:
+                target_symbols.add(sym)
+        shadow_upserts: dict[tuple[str, str], LatestMarketSnapshot] = {}
+        shadow_deletes: list[tuple[str, str]] = []
+        for sym in sorted(target_symbols):
+            key = (sym, dataset)
+            expected = current.get(key)
+            stored_digest = sqlite_digests.get(sym)
+            if expected is None:
+                if stored_digest is not None:
+                    shadow_deletes.append(key)
+            elif stored_digest != _window_digest(expected.to_compact_dict()):
+                shadow_upserts[key] = expected
+        if shadow_upserts or shadow_deletes:
+            self._shadow_apply(shadow_upserts, shadow_deletes)
+
     def _shadow_apply(
         self, upserts: Mapping[tuple[str, str], LatestMarketSnapshot], deletes: Sequence[tuple[str, str]]
     ) -> None:
@@ -2695,9 +2775,22 @@ class LatestMarketSnapshotStore:
                             self._note_line(key, None if state.get("withdrawn") else line)
                         if not upserts and not deletes:
                             self._publish(current)
+                            if days and self.store_mode == "dual":
+                                self._shadow_reconcile_targets(
+                                    current,
+                                    dataset=dataset,
+                                    target_specs=[(symbol, frozenset(excluded))],
+                                )
                             return False
                         self._commit_locked(handle, current)
-                        self._shadow_apply(upserts, deletes)
+                        if self.store_mode == "dual":
+                            self._shadow_reconcile_targets(
+                                current,
+                                dataset=dataset,
+                                target_specs=[(symbol, frozenset(excluded))],
+                                extra_upserts=upserts,
+                                extra_deletes=deletes,
+                            )
                         return True
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -3234,7 +3327,14 @@ class LatestMarketSnapshotStore:
                                     os.fsync(directory_fd)
                                 finally:
                                     os.close(directory_fd)
-                            self._shadow_apply(txn.upserts, sorted(txn.deletes))
+                        if self.store_mode == "dual":
+                            self._shadow_reconcile_targets(
+                                current,
+                                dataset=MINUTE_SNAPSHOT_DATASET,
+                                target_specs=txn.shadow_targets,
+                                extra_upserts=txn.upserts,
+                                extra_deletes=txn.deletes,
+                            )
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
                 return result
@@ -3350,14 +3450,33 @@ class LatestMarketSnapshotStore:
                             current[(symbol, dataset)] = candidate
                             self._note_line((symbol, dataset), line)
                             updated.append(candidate)
-                        self._commit_locked(handle, current)
-                        if not file_preexisted:
-                            directory_fd = os.open(self.path.parent, os.O_RDONLY)
-                            try:
-                                os.fsync(directory_fd)
-                            finally:
-                                os.close(directory_fd)
-                        self._shadow_apply({(snap.symbol, snap.dataset): snap for snap in updated}, ())
+                        if dataset == MINUTE_SNAPSHOT_DATASET:
+                            if updated:
+                                self._commit_locked(handle, current)
+                                if not file_preexisted:
+                                    directory_fd = os.open(self.path.parent, os.O_RDONLY)
+                                    try:
+                                        os.fsync(directory_fd)
+                                    finally:
+                                        os.close(directory_fd)
+                            else:
+                                self._publish(current)
+                            if self.store_mode == "dual":
+                                self._shadow_reconcile_targets(
+                                    current,
+                                    dataset=dataset,
+                                    target_specs=[(sym, frozenset()) for sym in sorted(grouped)],
+                                    extra_upserts={(snap.symbol, snap.dataset): snap for snap in updated},
+                                )
+                        else:
+                            self._commit_locked(handle, current)
+                            if not file_preexisted:
+                                directory_fd = os.open(self.path.parent, os.O_RDONLY)
+                                try:
+                                    os.fsync(directory_fd)
+                                finally:
+                                    os.close(directory_fd)
+                            self._shadow_apply({(snap.symbol, snap.dataset): snap for snap in updated}, ())
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except MarketSnapshotStateError:
