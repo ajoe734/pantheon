@@ -50,7 +50,7 @@ from .trading_room.routes.common import (
     _revision_proposal_etag,
     _workspace_etag,
 )
-from .widget_registry import RegistryPinError, resolve_registry_pin
+from .widget_registry import RegistryPinError, approved_plugin_release, resolve_registry_pin
 from .widget_runtime_records import (
     CURRENT_PLUGIN_HOST_API_VERSION,
     PluginRuntimeRecordStore,
@@ -1177,14 +1177,15 @@ class WidgetRuntimeStatusService:
         widget_type = str(widget.get("widget_type") or widget.get("widgetType") or "").strip()
         reg_entry = reg_entries.get(widget_type) if isinstance(reg_entries, dict) else None
         reg_plugin = reg_entry.get("plugin") if isinstance(reg_entry, dict) else None
+        reg_release = approved_plugin_release(reg_plugin, pver) if isinstance(reg_plugin, dict) else None
         if (
             not isinstance(reg_entry, dict)
             or reg_entry.get("renderer") != "plugin"
             or not isinstance(reg_plugin, dict)
             or reg_plugin.get("plugin_id") != pid
-            or reg_plugin.get("plugin_version") != pver
-            or reg_plugin.get("artifact_digest") != digest
-            or reg_plugin.get("host_api_version") != host_api
+            or reg_release is None
+            or reg_release.get("artifact_digest") != digest
+            or reg_release.get("host_api_version") != host_api
         ):
             return _make_out(
                 plugin_id=pid,
