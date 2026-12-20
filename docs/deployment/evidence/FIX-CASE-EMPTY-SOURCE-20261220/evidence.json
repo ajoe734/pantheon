@@ -155,6 +155,14 @@
       }
     ]
   },
+  "postgres_image_ci_return": {
+    "returned_head": "9a2af41cd8fc5c32bd9682e6c047442a51832a30",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50657111351/job/156312811583",
+    "failure": "Initialize containers failed after all three pulls of public.ecr.aws/docker/library/postgres:16-alpine returned toomanyrequests: Data limit exceeded. Checkout, Python setup, dependency installation and database creation were skipped. The !cancelled() step still invoked all four suites, each exiting before collection with No module named pytest. No Postgres test passed or failed an assertion in this job.",
+    "scope": "Merged dev #9096 at fa96986e0abdbdad75f0859f09bdb23f7b0349cb. The task files match the returned head and all incoming paths match b6f50fa84b. Only this evidence changes on resubmission. No shared workflow or product change for a registry failure.",
+    "probe_recheck": "Rechecked artifact 17378541068 from run 50656230605. The served pair and probe revision match research_ci_return.latest_probe. Both membership fingerprints and the SHA-256 of the 2000-character detail match before_change. The probe failed with exit 1 and 12 unknown causes. It did not evaluate the PR.",
+    "validation": "At fa96986e0a repeated research_ci_return.batches in order in a fresh temporary environment. All four exited 0 with 61, 134, 126 and 18 passes respectively, plus 225 passing subtests and one optional Hindsight skip for absent external configuration. These checks do not replace the Postgres CI job."
+  },
   "runtime_budget": {
     "cadence": "Existing composition and read-only probe calls only. No additional requests, jobs, records, stores or writers.",
     "growth": "At most one fixed reason per new affected empty group, 38 bytes maximum per compact JSON copy (38 times the number of affected copies per day). At the observed 22-case sample size, at most 836 bytes for one copy each. This is a sample, not a daily volume. Existing cases are untouched.",
@@ -162,6 +170,7 @@
   },
   "remaining_evidence": "For the twelve, use an authorized read-only verdict on the same membership with the new fixed reason counts by source and both fingerprints. If the original group lacks a reason, only an existing matched Search outcome (completion, HTTP class, result and rejection counts) plus stored and visible counts and truncation can disambiguate. No raw text or identifiers needed. No wait for a new event or assumption that old rows will change.",
   "residual_findings": [
+    "Shared CI owner, branch-ci-postgres-image-pull (DEV-FIX-D855C1DF71D28867): ECR Public data limit exhausted all three attempts in job 156312811583. The downstream missing pytest errors resulted from skipped setup. Keep the required checks in place.",
     "RC4 Search owner: PR #8950 records a 2026-12-14 daily query cancellation at Search's read limit. No link to these twelve is established by the verdict. Search performance and historical repair are outside this change.",
     "RC6 WP6.3 Trade Journey owner: job 156288511647 failed services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_repair_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds at line 300. The concurrent create exhausted 8.0 of 8.0 seconds after the test held a snapshot for 6.5 seconds. TEST-WALL-CLOCK-SWEEP-SERVICES-20261209/evidence.json documents the same timing-sensitive failure under load. Track separately without relaxing the budget or bypassing the check."
   ]
