@@ -961,6 +961,9 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
     assert stored["status"] == evidence["status"] == status
     assert len(stored["items"]) == len(evidence["items"]) == count
     assert stored["unavailable"] == evidence["unavailable"]
+    if outcome == "denied":
+        assert stored["unavailable"] == [{"owner": "search_gateway", "reason": "http_403"}]
+        assert stored["reason"] == evidence["reason"] == "search_gateway:http_403"
     assert stored["truncated"] is evidence["truncated"] is incomplete
     if status == "empty":
         assert stored.get("reason") == evidence.get("reason") == reason

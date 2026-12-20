@@ -2346,8 +2346,14 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}
     except OwnerUnavailable as exc:
-        # Recorded by name on the evidence group; facts/history/lessons are unaffected.
-        g.missing("search_gateway", exc.reason)
+        # HTTP detail can contain arbitrary owner text. Keep the status, the fixed denial
+        # code, and the timeout signal the read-only probe already rejects.
+        reason = exc.reason
+        code, _, detail = reason.partition(":")
+        if re.fullmatch(r"http_[0-9]{3}", code) and detail and detail != "authz_denied":
+            timed_out = "timeout" in detail.lower() or "timed out" in detail.lower()
+            reason = f"{code}:timeout" if timed_out else code
+        g.missing("search_gateway", reason)
         return
     mode = str(resp.get("retrieval_mode") or "unreported")
     terms = [str(t) for t in [*question["keyword_terms"], *question["mechanism_terms"]] if t]
