@@ -10,7 +10,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "base_commit": "9f2c56897152b43a6b3fd2cbd2c52df7460eddf5",
-  "tested_source_commit": "d8861267f96860118793f4b909ecb784a6e05377",
+  "tested_source_commit": "c06cb57175fe9c9014833d6ba806bfa2b7ad593a",
   "hosted_evidence": false,
   "reproduction_and_fix": {
     "base_defect_reproduced": {
@@ -45,7 +45,8 @@
       "Stage 2 fetch timestamp UTC conversion guard (PR #9066 round-5 review findings on acceptance 2 and 4): _verify_pending_shard_consistency checks every row's fetched_at via intraday_reconcile._parse_ts and only evaluates manifest entry stored_at when no row yielded a parsed fetched_at (matching intraday_reconcile._fetched_at fallback semantics verbatim), returning False on OverflowError (e.g., 0001-01-01T00:00:00+08:00, 9999-12-31T23:59:59-01:00, naive 0001-01-01T00:00:00) so overflowing prior symbol-days are skipped in skipped_inconsistent_symbol_days with 0 record, quarantine, manifest, or snapshot writes. Valid precision, unused overflowing stored_at when rows have valid fetched_at, and fetched_at_unknown pending behavior are preserved. Verified via unit boundary test and scheduled active-universe/schedule + run-scheduled + replay regressions across both run_files and daily_bars readers (valid sibling 2454 reconciles, DAY2 watermark advances to 2026-11-11).",
       "Stage 0 whole-day prior manifest trust and writability guard (PR #9066 round-2 findings 1-2): _load_trusted_pending_manifest checks each prior manifest before loading official data or reconciling, rejecting unreadable/truncated/non-regular/oversized (>4 MiB) files, non-dict JSON, wrong schema_version/dataset/session_date identity, non-dict symbols, any corrupt or null sibling entry (non-canonical symbol, invalid status, non-bool int row_count < 0, malformed content_hash), and mismatched symbol_count/row_count/content_hash aggregates. Untrusted prior days are skipped entirely with 0 writes (preventing partial quarantine writes on sibling failure), recorded in pending_recheck.skipped_untrusted_manifest_days and compact_outcome().pending_recheck.skipped_untrusted_manifest_days, and never affect session_date or other valid prior days. Stage 1 also rejects symlinks on quarantine, record, and shard paths.",
       "Reconciled prior days record real reconciled_at and bar_availability_ts (not backdated), and expose DEV-6 official_market ('TWSE' for 2330.TWSE, 'TPEX' for 6488.TPEX, null for coarse/unknown 2317.TW or conflicts/missing rows) on both reconciliation_official_markets and pending_recheck.official_markets_by_date.",
-      "status, reconciliation_summary, reconciliation_outcomes, and projection stay strictly scoped to session_date so configured.py watermark advancement remains truthful. session_date is reconciled before prior pending days so older catch-up writes 0 snapshot bytes when max_closes=60 and a newer session already projected."
+      "status, reconciliation_summary, reconciliation_outcomes, and projection stay strictly scoped to session_date so configured.py watermark advancement remains truthful. session_date is reconciled before prior pending days so older catch-up writes 0 snapshot bytes when max_closes=60 and a newer session already projected.",
+      "Cleanup run-file scanner allowlist (PR #9066 CI run 50572087236 Test sweep (shard 1) fix): registered services/source_ingestion/intraday_backfill.py in SCAN_FALSE_POSITIVES in scripts/cleanup_market_run_files.py to resolve scripts/test_cleanup_market_run_files.py::test_every_run_file_reader_in_the_code_is_listed; intraday_backfill.py only opens tw_price_1m shards directly and delegates all tw_price_daily reads to OfficialDaily in intraday_reconcile.py (already listed in KNOWN_RUN_FILE_READERS with switched=True)."
     ],
     "dev6_market_field_verification": "Verified against merged PR #9065 (104fe995cf): both run_files and daily_bars modes return official_market='TWSE' (2330.TWSE), 'TPEX' (6488.TPEX), null (2317.TW, conflicts, no_official_row), and 'TWSE' on resolved tolerance fail (2412.TWSE)."
   },
@@ -77,12 +78,20 @@
   },
   "verification": {
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow from $PANTHEON_DEPENDENCY_PYTHON.",
+    "cleanup_reader_scan": {
+      "command": "python -m pytest -q scripts/test_cleanup_market_run_files.py --tb=short",
+      "passed": 60,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 7.86,
+      "exit": 0
+    },
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_pending_official_recheck.py --tb=short",
       "passed": 65,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 36.43,
+      "duration_seconds": 32.11,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
@@ -91,7 +100,7 @@
       "passed": 202,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 85.88,
+      "duration_seconds": 72.45,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
@@ -100,7 +109,7 @@
       "passed": 348,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 54.43,
+      "duration_seconds": 46.08,
       "exit": 0
     },
     "ci_guards": {
@@ -108,10 +117,10 @@
       "passed": 44,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 2.35,
+      "duration_seconds": 2.13,
       "exit": 0
     },
-    "total_tests_passed": 659,
+    "total_tests_passed": 719,
     "diff_check": {"command": "git diff origin/dev...HEAD --check", "exit": 0},
     "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0}
   },
