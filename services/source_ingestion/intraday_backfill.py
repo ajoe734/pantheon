@@ -101,6 +101,20 @@ _MAX_PENDING_SHARD_COMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTE
 _MAX_PENDING_SHARD_DECOMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES
 _MAX_PRIOR_DAILY_BARS_FILES = 256
 _MAX_PRIOR_DAILY_BARS_ROW_GROUPS = 2048
+_PRIOR_DAILY_BARS_V1_RECONCILE_COLUMNS = (
+    "market",
+    "symbol",
+    "trade_date",
+    *_RECONCILE_PRICE_FIELDS,
+    "volume",
+    "content_hash",
+)
+_PRIOR_DAILY_BARS_V2_RECONCILE_COLUMNS = (
+    *_PRIOR_DAILY_BARS_V1_RECONCILE_COLUMNS,
+    "available_time",
+)
+_PRIOR_DAILY_BARS_STRING_COLUMNS = frozenset({"market", "symbol", "trade_date", "content_hash"})
+_PRIOR_DAILY_BARS_NUMERIC_COLUMNS = frozenset({*_RECONCILE_PRICE_FIELDS, "volume"})
 _TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
 POST_CLOSE_OUTCOME_SCHEMA = "tw_price_1m_post_close_outcome.v1"
 
@@ -945,14 +959,25 @@ def _validate_prior_daily_bars_manifest(
     reader_store: Any, safe_day: str, manifest: Any
 ) -> dict[Path, tuple[int, int, int, int, int]]:
     """Validate identity, aggregate stats, listed files, and Parquet metadata for a prior ``daily_bars`` manifest."""
-    from .daily_bars_store import DAILY_BARS, DAILY_BARS_SCHEMA_VERSIONS, STATUS_ONLY_KIND, _require_pyarrow
+    from .daily_bars_store import (
+        DAILY_BARS,
+        DAILY_BARS_SCHEMA_VERSION,
+        DAILY_BARS_SCHEMA_VERSIONS,
+        STATUS_ONLY_KIND,
+        _require_pyarrow,
+    )
 
-    _, pq = _require_pyarrow()
+    pa, pq = _require_pyarrow()
     if not isinstance(manifest, Mapping):
         raise ReconcileError(f"daily bars manifest for {safe_day} is not a mapping")
     schema_version = manifest.get("schema_version")
     if not isinstance(schema_version, str) or schema_version not in DAILY_BARS_SCHEMA_VERSIONS:
         raise ReconcileError(f"daily bars manifest for {safe_day} has invalid schema_version: {schema_version!r}")
+    required_reconcile_cols = (
+        _PRIOR_DAILY_BARS_V2_RECONCILE_COLUMNS
+        if schema_version == DAILY_BARS_SCHEMA_VERSION
+        else _PRIOR_DAILY_BARS_V1_RECONCILE_COLUMNS
+    )
     if manifest.get("dataset") != DAILY_BARS.dataset:
         raise ReconcileError(f"daily bars manifest for {safe_day} has invalid dataset: {manifest.get('dataset')!r}")
     if manifest.get("trade_date") != safe_day:
@@ -978,14 +1003,20 @@ def _validate_prior_daily_bars_manifest(
     ):
         raise ReconcileError(f"daily bars manifest for {safe_day} has invalid aggregate counts")
     columns = manifest.get("columns")
+    declared_columns: frozenset[str] | None = None
+    if schema_version == DAILY_BARS_SCHEMA_VERSION and columns is None:
+        raise ReconcileError(f"daily bars manifest for {safe_day} is missing required v2 columns declaration")
     if columns is not None:
         if (
             not isinstance(columns, list)
-            or not all(isinstance(col, str) and bool(col) for col in columns)
-            or "symbol" not in columns
-            or "trade_date" not in columns
+            or not columns
+            or not all(isinstance(col, str) and bool(col) and col == col.strip() for col in columns)
+            or len(set(columns)) != len(columns)
         ):
             raise ReconcileError(f"daily bars manifest for {safe_day} has invalid columns")
+        declared_columns = frozenset(columns)
+        if any(col not in declared_columns for col in required_reconcile_cols):
+            raise ReconcileError(f"daily bars manifest for {safe_day} is missing required reconciliation columns")
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ReconcileError(f"daily bars manifest for {safe_day} has empty or invalid files list")
@@ -1073,9 +1104,34 @@ def _validate_prior_daily_bars_manifest(
                 f"({total_row_groups} > {_MAX_PRIOR_DAILY_BARS_ROW_GROUPS})"
             )
         schema_names = list(metadata.schema.names)
-        required_cols = ("market", "symbol", "trade_date", "close")
-        if any(col not in schema_names for col in required_cols):
+        schema_names_set = frozenset(schema_names)
+        if len(schema_names_set) != len(schema_names):
+            raise ReconcileError(f"daily bars Parquet has duplicate column names for {safe_day}: {rel_path}")
+        if any(col not in schema_names_set for col in required_reconcile_cols):
             raise ReconcileError(f"daily bars Parquet missing required columns for {safe_day}: {rel_path}")
+        if declared_columns is not None and schema_names_set != declared_columns:
+            raise ReconcileError(f"daily bars Parquet columns disagree with manifest for {safe_day}: {rel_path}")
+        arrow_schema = pf.schema_arrow
+        if list(arrow_schema.names) != schema_names:
+            raise ReconcileError(f"daily bars Parquet schema structure mismatch for {safe_day}: {rel_path}")
+        for col in _PRIOR_DAILY_BARS_STRING_COLUMNS:
+            col_type = arrow_schema.field(col).type
+            if not (pa.types.is_string(col_type) or pa.types.is_large_string(col_type)):
+                raise ReconcileError(f"daily bars Parquet column {col!r} has invalid type for {safe_day}: {rel_path}")
+        for col in _PRIOR_DAILY_BARS_NUMERIC_COLUMNS:
+            col_type = arrow_schema.field(col).type
+            if not (pa.types.is_floating(col_type) or pa.types.is_integer(col_type) or pa.types.is_decimal(col_type)):
+                raise ReconcileError(f"daily bars Parquet column {col!r} has invalid type for {safe_day}: {rel_path}")
+        if "available_time" in schema_names_set:
+            avail_type = arrow_schema.field("available_time").type
+            if not (
+                pa.types.is_timestamp(avail_type)
+                or pa.types.is_string(avail_type)
+                or pa.types.is_large_string(avail_type)
+            ):
+                raise ReconcileError(
+                    f"daily bars Parquet column 'available_time' has invalid type for {safe_day}: {rel_path}"
+                )
         market_idx = schema_names.index("market")
         symbol_idx = schema_names.index("symbol")
         trade_date_idx = schema_names.index("trade_date")
