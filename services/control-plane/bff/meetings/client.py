@@ -1202,9 +1202,8 @@ def shape_failed_chair_review_ref(
 def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """Bounded public Search outcome the meeting's case file recorded for its own question.
 
-    Read from the existing stored evidence group; carries no items, so an empty or
-    unavailable result keeps the query actually sent and its request ref without
-    adding hit rows or exposing the raw case file."""
+    Only question-aware groups include public items. The result count is the
+    stored group size, not the number of candidates Search considered."""
     case_file = raw.get("case_file")
     groups = case_file.get("groups") if isinstance(case_file, Mapping) else None
     group = groups.get("evidence") if isinstance(groups, Mapping) else None
@@ -1227,6 +1226,8 @@ def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         # The question the composer recorded and the public excerpts it found, so a reader can judge relevance
         # without the raw case file; private memory never enters the evidence group.
         shaped["reason"] = _bounded_text(group.get("reason"), 64)
+        if isinstance(group.get("truncated"), bool):
+            shaped["truncated"] = group["truncated"]
         shaped["question"] = dict(question)
         shaped["items"] = [
             {"item_id": _bounded_text(i.get("item_id"), 160), "kind": _bounded_text(i.get("kind"), 32),
