@@ -4561,3 +4561,459 @@ def test_sqlite_multibatch_first_seed_cross_instance_and_busy_recovery(
     with pytest.raises(MarketSnapshotStateError, match="incomplete and journal is missing"):
         LatestMarketSnapshotStore(journal_missing, store_mode="sqlite")
     assert _read_init_meta(sqlite_missing) == "seeding"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_ambiguous_minute_sources_withdraw_old_market_session_bidirectional_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    day_prev = "2026-11-09"
+
+    def _run_case(name: str):
+        mod = _load_source_main(monkeypatch, tmp_path / name)
+        return mod, TestClient(mod.app), mod.runtime.latest_market_snapshot_store, _store(tmp_path / f"{name}_intraday")
+
+    def _off(name: str, symbol: str, day: str = DAY, close: float = 104.0) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=day, close=close, high=110.0, low=95.0, open=100.0))],
+                day=day,
+            ),
+            reader="run_files",
+        )
+
+    def _assert_all_404(client: TestClient, snap: LatestMarketSnapshotStore, stage: str) -> None:
+        fresh = LatestMarketSnapshotStore(snap.path, store_mode=mode)
+        for label, s in (("snap", snap), ("fresh", fresh)):
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], (mode, stage, label)
+            if mode == "dual":
+                assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, stage, label)
+        for alias in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+            assert _get(client, alias).status_code == 404, (mode, stage, alias)
+
+    # Subcase A: Forward TWSE -> TPEX with ambiguous ["2330", "2330.TWO"].
+    _, client_f, snap_f, istore_f = _run_case("fwd")
+    off_twse = _off("off_fwd_twse", "2330.TWSE")
+    off_tpex = _off("off_fwd_tpex", "2330.TWO")
+    istore_f.put_symbol_day("2330", DAY, _bars_with_penultimate_close("2330", DAY, penultimate=101.0))
+    res_f0 = reconcile_day(
+        istore_f, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_f
+    )
+    assert [r.outcome for r in res_f0] == ["pass"] and res_f0[0].official_market == "TWSE"
+    old_id_f = _get(client_f, "2330").json()["snapshot_id"]
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        resp = _get(client_f, alias)
+        assert resp.status_code == 200 and resp.json()["snapshot_id"] == old_id_f, (mode, alias)
+
+    istore_f.put_symbol_day("2330.TWO", DAY, _bars_with_penultimate_close("2330.TWO", DAY, penultimate=102.0))
+    rep_f1: dict[str, Any] = {}
+    res_f1 = reconcile_day(
+        istore_f,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap_f,
+        projection_report=rep_f1,
+    )
+    assert [r.outcome for r in res_f1] == ["pass", "pass"]
+    assert all(r.official_market == "TPEX" for r in res_f1)
+    assert rep_f1["projected_symbol_days"] == 0
+    assert rep_f1["updated_snapshot_count"] == 0
+    assert rep_f1["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+        {"symbol": "2330.TWO", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+    ]
+    assert rep_f1["withdrawn"] == [
+        {"symbol": "2330.TWSE", "session_date": DAY, "outcome": "ambiguous_minute_sources"}
+    ]
+    _assert_all_404(client_f, snap_f, "fwd_before_reload")
+    snap_f.reload()
+    _assert_all_404(client_f, snap_f, "fwd_after_reload")
+
+    if mode == "sqlite":
+        _wait_for_compat_export(snap_f)
+    lines_f = _journal_line_count(snap_f) if mode != "sqlite" else None
+    changes_f = snap_f._backend.total_changes() if mode != "journal" else None
+    rep_f2: dict[str, Any] = {}
+    res_f2 = reconcile_day(
+        istore_f,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=6),
+        snapshot_store=snap_f,
+        projection_report=rep_f2,
+    )
+    assert all(r.outcome == "pass" and r.unchanged for r in res_f2)
+    assert rep_f2["projected_symbol_days"] == 0
+    assert rep_f2["updated_snapshot_count"] == 0
+    assert rep_f2["withdrawn"] == []
+    assert rep_f2["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+        {"symbol": "2330.TWO", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(snap_f) == lines_f
+    if mode != "journal":
+        assert snap_f._backend.total_changes() == changes_f
+    _assert_all_404(client_f, snap_f, "fwd_rerun_before_reload")
+    snap_f.reload()
+    _assert_all_404(client_f, snap_f, "fwd_rerun_after_reload")
+
+    # Subcase B: Other-date protection (DAY_PREV preserved while DAY is withdrawn).
+    _, client_d, snap_d, istore_d = _run_case("other_date")
+    snap_d.max_closes = 600
+    off_prev_twse = _off("off_prev_twse", "2330.TWSE", day=day_prev, close=102.0)
+    istore_d.put_symbol_day("2330", day_prev, _bars("2330", day_prev, close=102.0))
+    istore_d.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    istore_d.put_symbol_day("2330.TWO", DAY, _bars("2330.TWO", DAY, close=104.0))
+    res_d_prev = reconcile_day(
+        istore_d, off_prev_twse, day_prev, CFG, symbols=["2330"], clock=lambda: NOW - timedelta(days=1), snapshot_store=snap_d
+    )
+    res_d_cur = reconcile_day(
+        istore_d, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_d
+    )
+    assert [r.outcome for r in res_d_prev] == ["pass"] and [r.outcome for r in res_d_cur] == ["pass"]
+    rep_d_amb: dict[str, Any] = {}
+    reconcile_day(
+        istore_d,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap_d,
+        projection_report=rep_d_amb,
+    )
+    assert rep_d_amb["withdrawn"] == [
+        {"symbol": "2330.TWSE", "session_date": DAY, "outcome": "ambiguous_minute_sources"}
+    ]
+
+    def _assert_only_prev_day(stage: str) -> None:
+        fresh = LatestMarketSnapshotStore(snap_d.path, store_mode=mode, max_closes=600)
+        for label, s in (("snap_d", snap_d), ("fresh", fresh)):
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"], (mode, stage, label)
+            stored = s.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET)
+            assert stored is not None
+            assert {taipei_date(pt.event_time) for pt in stored.points} == {day_prev}, (mode, stage, label)
+        for alias in ("2330", "2330.TWSE", "2330.TW"):
+            resp = _get(client_d, alias)
+            assert resp.status_code == 200 and resp.json()["event_time"] == f"{day_prev}T05:31:00Z", (mode, stage, alias)
+            assert resp.json()["closes"][-1] == 102.0
+        for wrong in ("2330.TPEX", "2330.TWO"):
+            assert _get(client_d, wrong).status_code == 404
+
+    _assert_only_prev_day("before_reload")
+    snap_d.reload()
+    _assert_only_prev_day("after_reload")
+    if mode == "sqlite":
+        _wait_for_compat_export(snap_d)
+    lines_d = _journal_line_count(snap_d) if mode != "sqlite" else None
+    changes_d = snap_d._backend.total_changes() if mode != "journal" else None
+    rep_d_rerun: dict[str, Any] = {}
+    reconcile_day(
+        istore_d,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=6),
+        snapshot_store=snap_d,
+        projection_report=rep_d_rerun,
+    )
+    assert rep_d_rerun["withdrawn"] == []
+    assert rep_d_rerun["projected_symbol_days"] == 0
+    assert rep_d_rerun["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(snap_d) == lines_d
+    if mode != "journal":
+        assert snap_d._backend.total_changes() == changes_d
+
+    # Subcase C: Reverse TPEX -> TWSE with ambiguous ["2330", "2330.TWSE"].
+    _, client_r, snap_r, istore_r = _run_case("rev")
+    istore_r.put_symbol_day("2330", DAY, _bars_with_penultimate_close("2330", DAY, penultimate=101.5))
+    res_r0 = reconcile_day(
+        istore_r, off_tpex, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_r
+    )
+    assert [r.outcome for r in res_r0] == ["pass"] and res_r0[0].official_market == "TPEX"
+    old_id_r = _get(client_r, "2330").json()["snapshot_id"]
+    for alias in ("2330", "2330.TPEX", "2330.TWO"):
+        resp = _get(client_r, alias)
+        assert resp.status_code == 200 and resp.json()["snapshot_id"] == old_id_r, (mode, alias)
+
+    istore_r.put_symbol_day("2330.TWSE", DAY, _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=102.5))
+    rep_r1: dict[str, Any] = {}
+    res_r1 = reconcile_day(
+        istore_r,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap_r,
+        projection_report=rep_r1,
+    )
+    assert [r.outcome for r in res_r1] == ["pass", "pass"]
+    assert all(r.official_market == "TWSE" for r in res_r1)
+    assert rep_r1["projected_symbol_days"] == 0
+    assert rep_r1["updated_snapshot_count"] == 0
+    assert rep_r1["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+        {"symbol": "2330.TWSE", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+    ]
+    assert rep_r1["withdrawn"] == [
+        {"symbol": "2330.TPEX", "session_date": DAY, "outcome": "ambiguous_minute_sources"}
+    ]
+    _assert_all_404(client_r, snap_r, "rev_before_reload")
+    snap_r.reload()
+    _assert_all_404(client_r, snap_r, "rev_after_reload")
+
+    if mode == "sqlite":
+        _wait_for_compat_export(snap_r)
+    lines_r = _journal_line_count(snap_r) if mode != "sqlite" else None
+    changes_r = snap_r._backend.total_changes() if mode != "journal" else None
+    rep_r2: dict[str, Any] = {}
+    res_r2 = reconcile_day(
+        istore_r,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=6),
+        snapshot_store=snap_r,
+        projection_report=rep_r2,
+    )
+    assert all(r.outcome == "pass" and r.unchanged for r in res_r2)
+    assert rep_r2["withdrawn"] == []
+    assert rep_r2["projected_symbol_days"] == 0
+    assert rep_r2["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(snap_r) == lines_r
+    if mode != "journal":
+        assert snap_r._backend.total_changes() == changes_r
+
+    # Subcase D: Out-of-batch newer source on old market is protected from older ambiguous batch.
+    _, client_n, snap_n, istore_n = _run_case("newer_oob")
+    istore_n.put_symbol_day("2330", DAY, _bars_with_penultimate_close("2330", DAY, penultimate=101.0))
+    istore_n.put_symbol_day("2330.TWO", DAY, _bars_with_penultimate_close("2330.TWO", DAY, penultimate=102.0))
+    istore_n.put_symbol_day("2330.TWSE", DAY, _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=103.0))
+    reconcile_day(
+        istore_n,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap_n,
+    )
+    res_n_owner = reconcile_day(
+        istore_n,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=10),
+        snapshot_store=snap_n,
+    )
+    assert [r.outcome for r in res_n_owner] == ["pass"] and res_n_owner[0].official_market == "TWSE"
+    owner_sha = res_n_owner[0].source_refs["minute"]["shard_sha256"]
+    expected_ref = f"intraday-store://{MINUTE_SNAPSHOT_DATASET}/{DAY}/2330.TWSE?sha256={owner_sha}"
+    if mode == "sqlite":
+        _wait_for_compat_export(snap_n)
+    lines_n = _journal_line_count(snap_n) if mode != "sqlite" else None
+    changes_n = snap_n._backend.total_changes() if mode != "journal" else None
+    rep_n_old: dict[str, Any] = {}
+    res_n_old = reconcile_day(
+        istore_n,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWO"],
+        clock=lambda: NOW + timedelta(minutes=11),
+        snapshot_store=snap_n,
+        projection_report=rep_n_old,
+    )
+    assert all(r.outcome == "pass" and r.unchanged for r in res_n_old)
+    assert rep_n_old["projected_symbol_days"] == 0
+    assert rep_n_old["updated_snapshot_count"] == 0
+    assert rep_n_old["withdrawn"] == []
+    assert rep_n_old["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "superseded_by_newer_source"},
+        {"symbol": "2330.TWO", "session_date": DAY, "reason": "superseded_by_newer_source"},
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(snap_n) == lines_n
+    if mode != "journal":
+        assert snap_n._backend.total_changes() == changes_n
+    for stage in ("before_reload", "after_reload"):
+        if stage == "after_reload":
+            snap_n.reload()
+        assert snap_n.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"], (mode, stage)
+        for alias in ("2330", "2330.TWSE", "2330.TW"):
+            resp = _get(client_n, alias)
+            assert resp.status_code == 200
+            assert resp.json()["closes"][-2] == 103.0
+            assert resp.json()["lineage"]["content_refs"] == [expected_ref]
+        for wrong in ("2330.TPEX", "2330.TWO"):
+            assert _get(client_n, wrong).status_code == 404
+
+
+def test_dual_withdraw_symbols_retry_cleans_sqlite_residual_after_real_busy(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+    day_prev = "2026-11-09"
+
+    def _setup(name: str):
+        mod = _load_source_main(monkeypatch, tmp_path / name)
+        return TestClient(mod.app), mod.runtime.latest_market_snapshot_store, _store(tmp_path / f"{name}_intraday")
+
+    def _project_twse(istore: Any, snap: LatestMarketSnapshotStore, name: str, symbol: str = "2330.TWSE") -> None:
+        off = OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+                day=DAY,
+            ),
+            reader="run_files",
+        )
+        istore.put_symbol_day(symbol, DAY, _bars(symbol, DAY, close=104.0))
+        res = reconcile_day(istore, off, DAY, CFG, symbols=[symbol], clock=lambda: NOW, snapshot_store=snap)
+        assert [r.outcome for r in res] == ["pass"]
+
+    def _hold_and_withdraw(
+        snap: LatestMarketSnapshotStore, symbols: list[str]
+    ) -> tuple[list[str], int]:
+        assert snap._backend.busy_timeout_ms == 2000
+        assert int(snap._backend._connect().execute("PRAGMA busy_timeout").fetchone()[0]) == 2000
+        blocker = sqlite3.connect(snap.sqlite_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            removed = snap.withdraw_symbols(symbols, dataset=MINUTE_SNAPSHOT_DATASET)
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+        assert "2000 ms" in (snap._shadow_error or ""), snap._shadow_error
+        return removed, _journal_line_count(snap)
+
+    # Subcase A: Bare retry "2330" cleans SQLite residual without touching 6488.TPEX or daily 2330.TWSE.
+    client_a, snap_a, istore_a = _setup("bare_retry")
+    _project_twse(istore_a, snap_a, "off_a_2330", "2330.TWSE")
+    _project_twse(istore_a, snap_a, "off_a_6488", "6488.TWO")
+    daily_rec = SimpleNamespace(
+        source_id="daily-fixture",
+        connector_id="tw-daily",
+        content_ref="fixture://daily/2330",
+        is_rejected=False,
+        created_at="2026-11-10T06:30:00Z",
+        metadata={
+            "normalized_row": {
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "market": "TWSE",
+                "close": 104.0,
+                "event_time": "2026-11-10T05:30:00Z",
+            }
+        },
+    )
+    snap_a.append_normalized_records([daily_rec], ingest_run_id="daily-run-1", dataset=DAILY_SNAPSHOT_DATASET)
+    old_id_a = _get(client_a, "2330").json()["snapshot_id"]
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_a, alias).json()["snapshot_id"] == old_id_a
+
+    removed_a, lines_a = _hold_and_withdraw(snap_a, ["2330"])
+    assert removed_a == ["2330.TWSE"]
+    # Before retry, verify wrong-exchange withdrawal never touches residual 2330.TWSE.
+    for wrong in ("2330.TPEX", "2330.TWO"):
+        assert snap_a.withdraw_symbols([wrong], dataset=MINUTE_SNAPSHOT_DATASET) == []
+        assert _journal_line_count(snap_a) == lines_a
+        assert _get(client_a, "2330.TWSE").json()["snapshot_id"] == old_id_a
+
+    assert snap_a.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET) == []
+    assert _journal_line_count(snap_a) == lines_a
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["6488.TPEX"]
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_a, alias).status_code == 404, alias
+    assert _get(client_a, "6488.TPEX").status_code == 200
+    assert _get(client_a, "2330.TWSE", frequency="1d").status_code == 200
+
+    # Idempotent third call writes neither journal lines nor SQLite changes.
+    changes_a = snap_a._backend.total_changes()
+    assert snap_a.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET) == []
+    assert _journal_line_count(snap_a) == lines_a
+    assert snap_a._backend.total_changes() == changes_a
+
+    snap_a.reload()
+    assert snap_a.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_a._shadow_error is None
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["6488.TPEX"]
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_a, alias).status_code == 404
+    assert _get(client_a, "6488.TPEX").status_code == 200
+    assert _get(client_a, "2330.TWSE", frequency="1d").status_code == 200
+
+    # Subcase B: Explicit "2330.TWSE" retry clears residual without reload or duplicate tombstone.
+    client_b, snap_b, istore_b = _setup("explicit_retry")
+    _project_twse(istore_b, snap_b, "off_b_2330", "2330.TWSE")
+    old_id_b = _get(client_b, "2330.TWSE").json()["snapshot_id"]
+    removed_b, lines_b = _hold_and_withdraw(snap_b, ["2330.TWSE"])
+    assert removed_b == ["2330.TWSE"]
+    assert snap_b.withdraw_symbols(["2330.TWSE"], dataset=MINUTE_SNAPSHOT_DATASET) == []
+    assert _journal_line_count(snap_b) == lines_b
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_b, alias).status_code == 404, alias
+    snap_b.reload()
+    assert snap_b.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_b._shadow_error is None
+    for alias in ("2330", "2330.TWSE", "2330.TW"):
+        assert _get(client_b, alias).status_code == 404, alias
+
+    # Subcase C: Explicit alias "2330.TW" retry removes only 2330.TWSE while preserving sibling 2330.TPEX.
+    client_c, snap_c, istore_c = _setup("alias_retry_sibling")
+    off_c_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_c_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_c_tpex = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_c_tpex",
+            [_line(_quote("2330.TWO", day=day_prev, close=102.0, high=110.0, low=95.0, open=100.0))],
+            day=day_prev,
+        ),
+        reader="run_files",
+    )
+    istore_c.put_symbol_day("2330.TWSE", DAY, _bars("2330.TWSE", DAY, close=104.0))
+    istore_c.put_symbol_day("2330.TWO", day_prev, _bars("2330.TWO", day_prev, close=102.0))
+    assert [r.outcome for r in reconcile_day(istore_c, off_c_twse, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: NOW, snapshot_store=snap_c)] == ["pass"]
+    assert [r.outcome for r in reconcile_day(istore_c, off_c_tpex, day_prev, CFG, symbols=["2330.TWO"], clock=lambda: NOW - timedelta(days=1), snapshot_store=snap_c)] == ["pass"]
+    tpex_id = _get(client_c, "2330.TPEX").json()["snapshot_id"]
+    assert _get(client_c, "2330").status_code == 404  # dual-venue ambiguous before withdrawal
+
+    removed_c, lines_c = _hold_and_withdraw(snap_c, ["2330.TWSE"])
+    assert removed_c == ["2330.TWSE"]
+    assert _get(client_c, "2330.TWSE").status_code == 200
+    assert _get(client_c, "2330").status_code == 404
+    assert snap_c.withdraw_symbols(["2330.TW"], dataset=MINUTE_SNAPSHOT_DATASET) == []
+    assert _journal_line_count(snap_c) == lines_c
+    assert snap_c.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    for alias in ("2330.TWSE", "2330.TW"):
+        assert _get(client_c, alias).status_code == 404, alias
+    for alias in ("2330", "2330.TPEX", "2330.TWO"):
+        resp = _get(client_c, alias)
+        assert resp.status_code == 200 and resp.json()["snapshot_id"] == tpex_id, alias
+    snap_c.reload()
+    assert snap_c.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_c._shadow_error is None
+    assert snap_c.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    assert _get(client_c, "2330.TPEX").json()["snapshot_id"] == tpex_id

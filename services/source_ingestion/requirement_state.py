@@ -2802,13 +2802,33 @@ class LatestMarketSnapshotStore:
                             current.pop((lookup, dataset), None)
                             self._note_line((lookup, dataset), None)
                             removed.append(prior.symbol)
-                        self._commit_locked(handle, current)
-                        shadow_deletes = (
-                            [(sym, dataset) for sym in removed]
-                            if dataset == MINUTE_SNAPSHOT_DATASET
-                            else [(lookup, dataset) for lookup in wanted]
-                        )
-                        self._shadow_apply({}, shadow_deletes)
+                        if removed:
+                            self._commit_locked(handle, current)
+                        if self.store_mode == "dual":
+                            if dataset == MINUTE_SNAPSHOT_DATASET:
+                                try:
+                                    with _sqlite_errors("read"):
+                                        sqlite_live = [
+                                            sym for sym, _ds in self._backend.keys(dataset)
+                                        ]
+                                except MarketSnapshotStateError as exc:
+                                    self._shadow_error = str(exc)
+                                    self._mismatch_count += max(len(removed), len(wanted))
+                                else:
+                                    sqlite_live_set = set(sqlite_live)
+                                    residual = [
+                                        target
+                                        for lookup in wanted
+                                        for target in _expand_minute_target_symbols(sqlite_live, lookup)
+                                        if target in sqlite_live_set
+                                        and (target, dataset) not in current
+                                    ]
+                                    self._shadow_apply(
+                                        {},
+                                        [(sym, dataset) for sym in sorted({*removed, *residual})],
+                                    )
+                            else:
+                                self._shadow_apply({}, [(lookup, dataset) for lookup in wanted])
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except MarketSnapshotStateError:

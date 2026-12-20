@@ -447,11 +447,10 @@ def project_reconciled_minute_snapshots(
                         withheld.append({"symbol": bare, "session_date": day, "reason": "conflicting_official_market"})
                     conflicting_withdrawals.append((bare, day))
                     continue
-                projected_symbol = deduped_all[0].projected_symbol
                 if len(deduped_all) > 1:
                     for c in deduped_all:
                         withheld.append({"symbol": c.source_symbol, "session_date": day, "reason": "ambiguous_minute_sources"})
-                    ambiguous_withdrawals.append((projected_symbol, day))
+                    ambiguous_withdrawals.append((bare, day))
                     continue
                 single_candidates.append(deduped_all[0])
 
@@ -461,11 +460,19 @@ def project_reconciled_minute_snapshots(
             for bare, day in conflicting_withdrawals:
                 if txn.withdraw_sessions(bare, MINUTE_SNAPSHOT_DATASET, [day]):
                     withdrawn.append({"symbol": bare, "session_date": day, "outcome": "conflicting_official_market"})
-            for projected_symbol, day in ambiguous_withdrawals:
-                if txn.withdraw_sessions(projected_symbol, MINUTE_SNAPSHOT_DATASET, [day]):
-                    withdrawn.append(
-                        {"symbol": projected_symbol, "session_date": day, "outcome": "ambiguous_minute_sources"}
-                    )
+            for bare, day in ambiguous_withdrawals:
+                live_for_bare = [
+                    sym
+                    for sym in txn.live_symbols(MINUTE_SNAPSHOT_DATASET)
+                    if _bare(sym) == bare
+                ]
+                # Withdraw venue-qualified keys first so a legacy bare key cannot
+                # implicitly expand and swallow their per-symbol withdrawal reports.
+                for sym in sorted(live_for_bare, key=lambda s: ("." not in s, s)):
+                    if txn.withdraw_sessions(sym, MINUTE_SNAPSHOT_DATASET, [day]):
+                        withdrawn.append(
+                            {"symbol": sym, "session_date": day, "outcome": "ambiguous_minute_sources"}
+                        )
             planned_writes: list[_VerifiedCandidate] = []
             planned_targets_set: set[tuple[str, str]] = set()
             for c in single_candidates:
