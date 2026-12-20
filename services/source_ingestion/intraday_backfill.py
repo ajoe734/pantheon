@@ -704,13 +704,31 @@ def _classify_pending_manifest_entry(
     return "candidate"
 
 
+def _parse_taipei_session_minute(value: Any, day_iso: str) -> datetime | None:
+    """Parse a timezone-aware ISO-8601 timestamp on an exact Taipei minute of ``day_iso``."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    taipei_dt = dt.astimezone(TAIPEI_TZ)
+    if taipei_dt.date().isoformat() != day_iso:
+        return None
+    if taipei_dt.second != 0 or taipei_dt.microsecond != 0:
+        return None
+    return taipei_dt
+
+
 def _verify_pending_shard_consistency(
     store: IntradayStore,
     symbol: str,
     day_iso: str,
     entry: Mapping[str, Any],
 ) -> bool:
-    """Verify shard bytes, gzip/JSONL integrity, row count, ordering, and hashes against manifest."""
+    """Verify shard bytes, gzip/JSONL integrity, row count, bar timestamps, ordering, and hashes against manifest."""
     try:
         safe_sym = _store_safe_symbol(symbol)
         shard_path = store.shard_path(safe_sym, day_iso)
@@ -740,20 +758,33 @@ def _verify_pending_shard_consistency(
     if not rows or len(rows) != int(entry["row_count"]):
         return False
     prev_bar_start: str | None = None
+    prev_start_utc: datetime | None = None
     content_items: list[list[Any]] = []
     for row in rows:
         if not isinstance(row, Mapping):
             return False
-        if str(row.get("symbol", "")).upper() != safe_sym:
+        raw_sym = row.get("symbol")
+        if not isinstance(raw_sym, str) or raw_sym.upper() != safe_sym:
             return False
         if row.get("session_date") != day_iso:
             return False
         bar_start = row.get("bar_start")
-        if not isinstance(bar_start, str) or not bar_start:
+        start_taipei = _parse_taipei_session_minute(bar_start, day_iso)
+        if start_taipei is None:
+            return False
+        bar_end = row.get("bar_end")
+        end_taipei = _parse_taipei_session_minute(bar_end, day_iso)
+        if end_taipei is None:
+            return False
+        start_utc = start_taipei.astimezone(timezone.utc)
+        if end_taipei.astimezone(timezone.utc) - start_utc != timedelta(minutes=1):
             return False
         if prev_bar_start is not None and bar_start <= prev_bar_start:
             return False
+        if prev_start_utc is not None and start_utc <= prev_start_utc:
+            return False
         prev_bar_start = bar_start
+        prev_start_utc = start_utc
         content_items.append([bar_start, *_store_content_of(row)])
     if "first_bar_start" in entry and rows[0]["bar_start"] != entry["first_bar_start"]:
         return False
