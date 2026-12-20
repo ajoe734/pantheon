@@ -181,11 +181,78 @@ def configure_retrain(research, monkeypatch, updates=None):
     monkeypatch.setattr(research, "_retrain_evaluate", evaluate)
 
 
+def configure_pool_proof(research, monkeypatch):
+    """Keep the controlled gate verdict, but exercise Research's producer and owner stores."""
+    from services.registry.models import RegistryEntry
+    from services.registry.strategy_artifact import build_strategy_artifact_registry_payload, strategy_artifact_checksum
+    from services.research.alpha_replication import shared_stores
+    from services.research.replication.gate import BacktestRunStore
+
+    evaluations = []
+
+    def request_factory(*, decision_id, family_id, record_backtest, dataset, **_):
+        def request(child):
+            evaluation = {
+                "backtest_run_id": f"bt-{decision_id}-{child['artifact_id']}"[:120],
+                "status": "completed", "dataset_id": dataset["dataset_id"],
+                "strategy_artifact": {"checksum": strategy_artifact_checksum(child)},
+            }
+            evaluations.append(record_backtest(evaluation))
+            return {"family": family_id, "backtest_run_id": evaluation["backtest_run_id"]}
+        return request
+
+    class ProofGate(shared_stores.SharedReplicationGate):
+        def evaluate_candidate(self, request):
+            response = super().evaluate_candidate(request)
+            result = response.results[0]
+            result.details.update(backtest_run_id=request["backtest_run_id"], family_id=request["family"],
+                                  out_of_sample_max_drawdown=.02, out_of_sample_round_trips=30,
+                                  trial_count=self.get_family_trial_count(request["family"]), mandate_max_drawdown=.1)
+            response.to_dict = lambda: {
+                "admission_status": "admitted",
+                "results": [{"criterion_id": result.criterion_id, "passed": response.passed, "details": result.details}],
+            }
+            return response
+
+    original_call = research._retrain_call
+    entries = {}
+
+    def call(**kw):
+        view = original_call(**kw)
+        if kw["service"] != "registry":
+            return view
+        if kw["method"] == "POST":
+            posted = kw["body"]
+            registry_id, entry = build_strategy_artifact_registry_payload(posted)
+            # Model Registry's readback only after matching the persisted producer to this POST.
+            owner = research._owned_backtest_binding(entry.producer_run_id, kw["tenant_id"])
+            assert owner["artifact_checksum"] == entry.checksum
+            assert owner["decision_id"] == entry.evaluation_summary["decision_id"]
+            assert owner["evaluation_digest"] == BacktestRunStore.evaluation_digest(posted["backtest_evaluation"])
+            assert owner["gate_verdict"]["admission_status"] == "admitted"
+            assert posted["replication_proof"]["backtest_run_id"] == entry.producer_run_id
+            entry.replication_success = True
+            entry.replication_proof = {**posted["replication_proof"], "owner_verified_binding": {
+                **owner, "producer_verified": True,
+            }}
+            entries[registry_id] = RegistryEntry(registry_id=registry_id, owner_tenant=kw["tenant_id"],
+                                                 **vars(entry)).to_dict()
+        if isinstance(view, dict) and (child_id := view["entry"]["registry_id"]) in entries:
+            return {"entry": copy.deepcopy(entries[child_id])}
+        return view
+
+    monkeypatch.setattr(executor, "build_gate_request_factory", request_factory)
+    monkeypatch.setattr(shared_stores, "SharedReplicationGate", ProofGate)
+    monkeypatch.setattr(research, "_retrain_call", call)
+    return evaluations
+
+
 def test_retrain_child_keeps_context_in_registry_and_across_retry(research, world, owners, monkeypatch):
     from services.registry.strategy_artifact import mutate_strategy_artifact
 
     configure_retrain(research, monkeypatch)
-    run, _ = dispatch(research, world, monkeypatch, {"lesson_ids": [LESSON]}, action="retrain")
+    evaluations = configure_pool_proof(research, monkeypatch)
+    run, admitted = dispatch(research, world, monkeypatch, {"lesson_ids": [LESSON]}, action="retrain")
     assert run["status"] == "completed" and run["outcome"] == "candidate_created", run
     assert len(world.registered) == 1
     posted = next(iter(world.registered.values()))
@@ -200,17 +267,22 @@ def test_retrain_child_keeps_context_in_registry_and_across_retry(research, worl
     )
     assert posted["strategy_artifact"] == expected
     assert posted["artifact_state"] == "candidate"
-    assert posted["producer_run_id"] == run["run_id"]  # this fixture has no real backtest proof
+    assert posted["producer_run_id"] == run["out_of_sample_gate"]["backtest_run_id"]
+    assert admitted == [posted["registry_id"]]
     assert posted["evaluation_summary"]["out_of_sample_gate"] == run["out_of_sample_gate"]
     assert posted["metadata"]["persona_id"] == "persona-1"
     assert posted["metadata"]["case_file_id"] == run["evolution_case_file"]["case_file_id"]
     assert posted["metadata"]["addresses_lessons"] == {"lesson_ids": [LESSON]}
     assert run["evolution_children"][posted["registry_id"]] == run["evolution_child_context"]
     assert "addresses_lessons" not in posted["strategy_artifact"]
-    retry, _ = dispatch(research, world, monkeypatch, {"lesson_ids": [LESSON]}, action="retrain", attempt="retry")
+    retry, readmitted = dispatch(research, world, monkeypatch, {"lesson_ids": [LESSON]}, action="retrain", attempt="retry")
     assert retry["outcome"] == "candidate_created", retry
     assert retry["evolution_case_file"] == run["evolution_case_file"]
     assert retry["evolution_children"] == run["evolution_children"]
+    assert retry["candidate_artifact_id"] == posted["registry_id"]
+    assert readmitted == admitted
+    assert evaluations == [posted["producer_run_id"]]
+    assert sum(method == "POST" for method, _ in world.calls) == 1
     assert len(world.registered) == 1
 
 
