@@ -1,7 +1,7 @@
 {
   "task_id": "RESEARCH-STORE-CONTENT-DIGESTS-20261217",
   "owner": "Codex",
-  "assigned_reviewer": "Claude",
+  "assigned_reviewer": "Antigravity",
   "register_class": "RC3",
   "baseline_sha": "ebd0ee381f40fe1959f3e78b8c76897be74e4a22",
   "tested_head_sha": "6d7cbe69b29359ac51d3ebc4f3b88af9b2f2e237",
@@ -34,22 +34,8 @@
       "exit_code": 124,
       "collected": 4440,
       "completed_shard_reports": [
-        {
-          "shard": "junit-1",
-          "count": 980,
-          "passed": 979,
-          "skipped": 1,
-          "failures": [],
-          "slowest_seconds": 179.114
-        },
-        {
-          "shard": "junit-2",
-          "count": 926,
-          "passed": 924,
-          "skipped": 2,
-          "failures": [],
-          "slowest_seconds": 155.889
-        }
+        {"shard": "junit-1", "count": 980, "passed": 979, "skipped": 1, "failures": [], "slowest_seconds": 179.114},
+        {"shard": "junit-2", "count": 926, "passed": 924, "skipped": 2, "failures": [], "slowest_seconds": 155.889}
       ],
       "missing_shards": [
         0,
@@ -141,30 +127,10 @@
       "exit_code": 0,
       "summary": "5411 passed, 10 skipped of 5421 collected, 2657.1 s for the shards. No case exceeded 300 s.",
       "shards": [
-        {
-          "shard": 0,
-          "passed": 819,
-          "skipped": 2,
-          "slowest_seconds": 82.736
-        },
-        {
-          "shard": 1,
-          "passed": 2081,
-          "skipped": 2,
-          "slowest_seconds": 134.772
-        },
-        {
-          "shard": 2,
-          "passed": 1087,
-          "skipped": 2,
-          "slowest_seconds": 269.113
-        },
-        {
-          "shard": 3,
-          "passed": 1424,
-          "skipped": 4,
-          "slowest_seconds": 161.945
-        }
+        {"shard": 0, "passed": 819, "skipped": 2, "slowest_seconds": 82.736},
+        {"shard": 1, "passed": 2081, "skipped": 2, "slowest_seconds": 134.772},
+        {"shard": 2, "passed": 1087, "skipped": 2, "slowest_seconds": 269.113},
+        {"shard": 3, "passed": 1424, "skipped": 4, "slowest_seconds": 161.945}
       ]
     },
     {
@@ -205,46 +171,10 @@
     ],
     "method": "Fresh Python 3.12 process per phase, same local store in place. Before uses daily_bars_store.py from git show at baseline_sha. Upgrade, first and after use measurement_sha. Wall time by perf_counter, peak RSS by getrusage(RUSAGE_SELF). 21 consecutive loads per steady-state median. Upgrade includes publication and fsync. First is a single load immediately after upgrade. After all service tests exited, repeat the original sequence in the baseline tree from the interleaved comparison. The probe verified 1500 v1 summaries before and 1500 v2 summaries after.",
     "measurements": [
-      {
-        "mode": "before",
-        "median_ms": 163.851,
-        "first_ms": 175.769,
-        "peak_rss_KiB": 45744,
-        "samples": 21,
-        "min_ms": 151.691,
-        "max_ms": 191.538,
-        "samples_sha256": "f955a5783252eb2f5a207ff8c2beb927b041e722257c12eecb71a74d5104d593"
-      },
-      {
-        "mode": "upgrade",
-        "median_ms": 12965.671,
-        "first_ms": 12965.671,
-        "peak_rss_KiB": 45664,
-        "samples": 1,
-        "min_ms": 12965.671,
-        "max_ms": 12965.671,
-        "samples_sha256": "6485586f253b4bd08e52101ce66e9992c7d63c77cea2289bde713c9dfaa6c6c6"
-      },
-      {
-        "mode": "first",
-        "median_ms": 324.658,
-        "first_ms": 324.658,
-        "peak_rss_KiB": 45716,
-        "samples": 1,
-        "min_ms": 324.658,
-        "max_ms": 324.658,
-        "samples_sha256": "3812cfaf7da0bf8e2dcc53cf7f3a7c500a07ffbb8bef1199af69ba13c62395e0"
-      },
-      {
-        "mode": "after",
-        "median_ms": 174.424,
-        "first_ms": 192.401,
-        "peak_rss_KiB": 45672,
-        "samples": 21,
-        "min_ms": 158.784,
-        "max_ms": 193.692,
-        "samples_sha256": "19107782a9111d31ceee61a65278b07c104d0f8afa0f22773f0d506d267e1af7"
-      }
+      {"mode": "before", "median_ms": 163.851, "first_ms": 175.769, "peak_rss_KiB": 45744, "samples": 21, "min_ms": 151.691, "max_ms": 191.538, "samples_sha256": "f955a5783252eb2f5a207ff8c2beb927b041e722257c12eecb71a74d5104d593"},
+      {"mode": "upgrade", "median_ms": 12965.671, "first_ms": 12965.671, "peak_rss_KiB": 45664, "samples": 1, "min_ms": 12965.671, "max_ms": 12965.671, "samples_sha256": "6485586f253b4bd08e52101ce66e9992c7d63c77cea2289bde713c9dfaa6c6c6"},
+      {"mode": "first", "median_ms": 324.658, "first_ms": 324.658, "peak_rss_KiB": 45716, "samples": 1, "min_ms": 324.658, "max_ms": 324.658, "samples_sha256": "3812cfaf7da0bf8e2dcc53cf7f3a7c500a07ffbb8bef1199af69ba13c62395e0"},
+      {"mode": "after", "median_ms": 174.424, "first_ms": 192.401, "peak_rss_KiB": 45672, "samples": 21, "min_ms": 158.784, "max_ms": 193.692, "samples_sha256": "19107782a9111d31ceee61a65278b07c104d0f8afa0f22773f0d506d267e1af7"}
     ],
     "median_overhead_percent": 6.453,
     "limit_percent": 10,
@@ -264,26 +194,8 @@
     },
     "interleaved": {
       "measurements": [
-        {
-          "mode": "before",
-          "median_ms": 358.95,
-          "median_cpu_ms": 276.722,
-          "peak_rss_KiB": 44176,
-          "samples": 48,
-          "min_ms": 269.151,
-          "max_ms": 710.471,
-          "samples_sha256": "8bd275661d542ea8843840200b7a36a50fa9310c0612b7403a070f39dd89cccb"
-        },
-        {
-          "mode": "after",
-          "median_ms": 334.188,
-          "median_cpu_ms": 268.11249999999995,
-          "peak_rss_KiB": 43276,
-          "samples": 48,
-          "min_ms": 243.659,
-          "max_ms": 712.234,
-          "samples_sha256": "fea30ec246091e7a4a7e5f858d973b902786708df052533b96417fa18854eb91"
-        }
+        {"mode": "before", "median_ms": 358.95, "median_cpu_ms": 276.722, "peak_rss_KiB": 44176, "samples": 48, "min_ms": 269.151, "max_ms": 710.471, "samples_sha256": "8bd275661d542ea8843840200b7a36a50fa9310c0612b7403a070f39dd89cccb"},
+        {"mode": "after", "median_ms": 334.188, "median_cpu_ms": 268.11249999999995, "peak_rss_KiB": 43276, "samples": 48, "min_ms": 243.659, "max_ms": 712.234, "samples_sha256": "fea30ec246091e7a4a7e5f858d973b902786708df052533b96417fa18854eb91"}
       ],
       "median_overhead_percent": -6.898,
       "exit_code": 0,
@@ -293,46 +205,10 @@
     "baseline_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
     "concurrent_run": {
       "measurements": [
-        {
-          "mode": "before",
-          "median_ms": 447.616,
-          "first_ms": 355.557,
-          "peak_rss_KiB": 45604,
-          "samples": 21,
-          "min_ms": 349.4,
-          "max_ms": 699.056,
-          "samples_sha256": "9dbe1e31ad2b245adb0fa48898bcae9abde4391442101057a62d8534470b9a83"
-        },
-        {
-          "mode": "upgrade",
-          "median_ms": 28578.13,
-          "first_ms": 28578.13,
-          "peak_rss_KiB": 45316,
-          "samples": 1,
-          "min_ms": 28578.13,
-          "max_ms": 28578.13,
-          "samples_sha256": "584e461aca9ef5bf251a0049f33b217f861ce88957e36ed8fa4cf2ab21c76fd8"
-        },
-        {
-          "mode": "first",
-          "median_ms": 1218.89,
-          "first_ms": 1218.89,
-          "peak_rss_KiB": 45272,
-          "samples": 1,
-          "min_ms": 1218.89,
-          "max_ms": 1218.89,
-          "samples_sha256": "ef93846ede5f5d55ceb5160cad86935a32466df04892f566f32fbf2ec61bafcd"
-        },
-        {
-          "mode": "after",
-          "median_ms": 525.443,
-          "first_ms": 416.348,
-          "peak_rss_KiB": 45436,
-          "samples": 21,
-          "min_ms": 416.348,
-          "max_ms": 1022.525,
-          "samples_sha256": "22ab620abb47d47af9eab03af51acdf41b37484d3796719ddd32bc2c89846b64"
-        }
+        {"mode": "before", "median_ms": 447.616, "first_ms": 355.557, "peak_rss_KiB": 45604, "samples": 21, "min_ms": 349.4, "max_ms": 699.056, "samples_sha256": "9dbe1e31ad2b245adb0fa48898bcae9abde4391442101057a62d8534470b9a83"},
+        {"mode": "upgrade", "median_ms": 28578.13, "first_ms": 28578.13, "peak_rss_KiB": 45316, "samples": 1, "min_ms": 28578.13, "max_ms": 28578.13, "samples_sha256": "584e461aca9ef5bf251a0049f33b217f861ce88957e36ed8fa4cf2ab21c76fd8"},
+        {"mode": "first", "median_ms": 1218.89, "first_ms": 1218.89, "peak_rss_KiB": 45272, "samples": 1, "min_ms": 1218.89, "max_ms": 1218.89, "samples_sha256": "ef93846ede5f5d55ceb5160cad86935a32466df04892f566f32fbf2ec61bafcd"},
+        {"mode": "after", "median_ms": 525.443, "first_ms": 416.348, "peak_rss_KiB": 45436, "samples": 21, "min_ms": 416.348, "max_ms": 1022.525, "samples_sha256": "22ab620abb47d47af9eab03af51acdf41b37484d3796719ddd32bc2c89846b64"}
       ],
       "median_overhead_percent": 17.387,
       "sequential_exit_code": 1,
