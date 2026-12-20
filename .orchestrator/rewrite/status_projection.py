@@ -23,14 +23,11 @@ have finished their own top-level initialization.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shutil
-import stat
 from copy import deepcopy
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -1111,7 +1108,6 @@ def detect_truth_mismatches(
 
     for approval in (approval_state.get("pending") or []):
         task_id = str(approval.get("task_id") or "").strip()
-        worker_run_id = str(approval.get("worker_run_id") or "").strip()
         if not task_id or task_id in task_map or resolver.source(task_id) == "archive":
             continue
         push(
