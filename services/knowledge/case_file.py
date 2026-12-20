@@ -488,6 +488,50 @@ def _is_probable_year(code: str) -> bool:
     return len(code) == 4 and code.isdigit() and 1900 <= int(code) <= 2099
 
 
+_PRECEDE_CURRENCY_RE = re.compile(
+    r"(?:(?:NT|US|HK|CA|AU|SG)\s*\$|[$¥€£₩]"
+    r"|(?<![A-Za-z0-9])(?:USD|TWD|NTD|HKD|CNY|RMB|JPY|EUR|GBP|KRW|AUD|CAD|CHF|SGD)"
+    r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元))"
+    r"(?:\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[-~—至到])?\s*$",
+    re.I,
+)
+_SCALE_BOUNDARY_RE = (
+    r"(?:元|塊|股|張|口|手|片|顆|支|部|座|家|人|名|位|筆|件|次|噸|公噸|桶|點|倍"
+    r"|美[元金]|[新]?[台臺]幣|港幣|日[圓元]|歐元|人民幣|$|[\s,。、;!?)\]]|[以上下內外左右附近約餘的嗎呢了吧])"
+)
+_FOLLOW_UNIT_RE = re.compile(
+    r"^(?:\s*[-~—至到]\s*\d+(?:,\d{3})*(?:\.\d+)?)?\s*(?:"
+    r"[餘多]?(?:"
+    r"元(?!大|太|富|月|旦|素|件|年|宇)"
+    r"|塊(?!狀)"
+    r"|股(?![價票東利息市本權號性數王后災神評債])"
+    r"|張(?![忠榮國建淑明文])"
+    r"|點(?![評火名睛燈])"
+    r"|(?:萬|億|兆|千|百)" + _SCALE_BOUNDARY_RE +
+    r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元|韓圜|澳幣|加幣|瑞郎)"
+    r"|(?:個?百分點|大點|基點|口(?![碑徑])|手(?![機續段法腕])|倍|片|顆|支(?![撐出付援配])"
+    r"|部(?![位門署分])|座(?![談])|家(?![族])|件|筆|檔(?![期案])|公噸|噸|桶|公斤|公克|公里|公尺|坪|平方公尺|小時|分鐘|個月|天(?![線價]))"
+    r")"
+    r"|%|/(?:股|張|口|片|顆|噸|桶|元|年|月|季|日)"
+    r"|(?:usd|twd|ntd|hkd|cny|rmb|jpy|eur|gbp|krw|aud|cad|chf|sgd|nt\$|us\$|hk\$"
+    r"|dollars?|cents?|yuan|yen|shares?|lots?|contracts?|units?|pts?|points?|bps?|percent|pct"
+    r"|million|billion|trillion|mn|bn|nm|mm|cm|km|kg|mw|gw|kw|gb|tb|mb|mhz|ghz|tons?|tonnes?|barrels?|bbl|wafers?|pcs|pieces?)(?![A-Za-z0-9])"
+    r")",
+    re.I,
+)
+_COMMA_GROUP_FOLLOW_RE = re.compile(r"^,\d{3}(?!\d)")
+
+
+def _has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
+    before = text[:start]
+    after = text[end:]
+    if _COMMA_GROUP_FOLLOW_RE.match(after):
+        return True
+    if _PRECEDE_CURRENCY_RE.search(before):
+        return True
+    return bool(_FOLLOW_UNIT_RE.match(after))
+
+
 _AMBIGUOUS_SECURITY_NAMES = frozenset({"統一"})
 _AMBIGUOUS_NAME_BLOCKED_FOLLOW = {"統一": ("超", "證", "投信", "期貨", "實", "發票", "編號", "7-", "星巴克", "獅")}
 _AMBIGUOUS_NAME_COMPANY_FOLLOW = ("企業", "集團", "公司", "食品", "飲料", "麵食", "乳品")
@@ -528,7 +572,90 @@ def _is_valid_security_name_mention(
     return False
 
 
-def _extract_question_underlyings(typed: str) -> list[str]:
+_NAME_FOLLOW_PAREN_CODE_RE = re.compile(
+    r"^(?P<tail>[^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']*)"
+    r"[」』】》〉\"']?\s*\(\s*"
+    r"(?:(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?"
+    r"(?P<code>[0-9]{4,6}[A-Z]?)"
+    r"(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\)",
+    re.I,
+)
+_NAME_FOLLOW_EXPLICIT_CODE_RE = re.compile(
+    r"^(?P<tail>[^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']+)"
+    r"(?:"
+    r"\s*(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)"
+    r"|\s*(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))"
+    r"|\s+(?P<code3>[0-9]{4,6}[A-Z]?)"
+    r")(?![A-Za-z0-9.])",
+    re.I,
+)
+_NON_COMPANY_SUFFIX_CHARS = frozenset(
+    "與和及跟或比較對勝優遜從至到的之在於被由把將為向給讓是有無不非未已也都均皆又再而但卻若如以等"
+)
+_NON_COMPANY_SUFFIX_WORDS = (
+    "vs", "v.s", "and", "or", "versus",
+    "轉投資", "子公司", "母公司", "旗下", "供應", "客戶", "對手", "競爭", "合作", "夥伴",
+    "併購", "收購", "入股", "持股", "投資", "代工", "委外", "法說", "財報", "營收",
+    "股價", "目標價", "毛利", "獲利", "盈餘", "配息", "股利", "股息", "殖利率", "本益比",
+    "市值", "展望", "表現", "走勢", "評等", "評價", "上調", "下調", "調升", "調降",
+    "看好", "看壞", "買進", "賣出", "加碼", "減碼", "提到", "宣布", "發表", "公布",
+    "今年", "去年", "明年", "近期", "最新",
+)
+
+
+def _is_company_name_suffix(tail: str, codes_by_name: Mapping[str, str]) -> bool:
+    if not tail:
+        return True
+    if len(tail) > 8:
+        return False
+    if any(ch in _NON_COMPANY_SUFFIX_CHARS for ch in tail):
+        return False
+    tail_low = tail.lower()
+    if any(word in tail_low for word in _NON_COMPANY_SUFFIX_WORDS):
+        return False
+    return not any(other_name in tail for other_name in codes_by_name)
+
+
+def _explicit_different_code_after_name(
+    orig_zh: str,
+    name: str,
+    code: str,
+    idx: int,
+    codes_by_name: Mapping[str, str],
+    explicit_codes: frozenset[str],
+) -> Optional[str]:
+    after_start = idx + len(name)
+    after = orig_zh[after_start:]
+    m = _NAME_FOLLOW_PAREN_CODE_RE.match(after)
+    if m:
+        tail = m.group("tail")
+        other_code = m.group("code").upper()
+        has_exchange = bool(m.group("exch") or m.group("sfx"))
+        if (
+            other_code != code
+            and (not _is_probable_year(other_code) or has_exchange or other_code in explicit_codes)
+            and _is_company_name_suffix(tail, codes_by_name)
+        ):
+            return (name + tail) if tail else ""
+    m = _NAME_FOLLOW_EXPLICIT_CODE_RE.match(after)
+    if m:
+        tail = m.group("tail")
+        code_group = "code1" if m.group("code1") else ("code2" if m.group("code2") else "code3")
+        other_code = m.group(code_group).upper()
+        has_exchange = bool(m.group("exch") or m.group("sfx"))
+        c_start = after_start + m.start(code_group)
+        c_end = after_start + m.end(code_group)
+        if (
+            other_code != code
+            and not (code_group == "code3" and _has_monetary_or_quantity_unit(orig_zh, c_start, c_end))
+            and (not _is_probable_year(other_code) or has_exchange or other_code in explicit_codes)
+            and _is_company_name_suffix(tail, codes_by_name)
+        ):
+            return name + tail
+    return None
+
+
+def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] = ()) -> list[str]:
     """Extract security codes mentioned by name or code in a typed question (collision- and year-safe)."""
     text = unicodedata.normalize("NFKC", str(typed or ""))
     if not text:
@@ -553,6 +680,8 @@ def _extract_question_underlyings(typed: str) -> list[str]:
             masked_zh,
             flags=re.I,
         )
+    orig_zh = masked_zh
+    explicit_code_set = frozenset(str(c).strip().upper() for c in explicit_codes if str(c).strip())
     hits: list[tuple[int, str]] = []
     known_codes = set(_security_names_by_code())
     codes_by_name = _security_codes_by_name()
@@ -563,6 +692,20 @@ def _extract_question_underlyings(typed: str) -> list[str]:
             idx = masked_zh.find(name, start)
             if idx < 0:
                 break
+            suppressed_full = _explicit_different_code_after_name(
+                orig_zh, name, code, idx, codes_by_name, explicit_code_set
+            )
+            if suppressed_full is not None:
+                if suppressed_full:
+                    masked_zh = re.sub(
+                        re.escape(suppressed_full),
+                        lambda m: " " * (m.end() - m.start()),
+                        masked_zh,
+                    )
+                else:
+                    masked_zh = _mask_span(masked_zh, idx, idx + len(name))
+                start = idx + len(name)
+                continue
             if _is_valid_security_name_mention(masked_zh, name, idx, hits):
                 hits.append((idx, code))
                 masked_zh = _mask_span(masked_zh, idx, idx + len(name))
@@ -577,7 +720,10 @@ def _extract_question_underlyings(typed: str) -> list[str]:
             hits.append((m.start(1), code))
     for m in _QUESTION_BARE_CODE_RE.finditer(masked):
         code = m.group(1).upper()
-        if code.startswith("00") or (code in known_codes and not _is_probable_year(code)):
+        if (
+            (code.startswith("00") or (code in known_codes and not _is_probable_year(code)))
+            and not _has_monetary_or_quantity_unit(masked, m.start(1), m.end(1))
+        ):
             hits.append((m.start(1), code))
     out: list[str] = []
     for _pos, code in sorted(hits, key=lambda pair: pair[0]):
@@ -606,7 +752,8 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
         if subject.question
         else ""
     )
-    question_codes = _extract_question_underlyings(raw_typed) if raw_typed else []
+    subject_codes = [c for c in (normalize_underlying(v) for v in subject.underlyings) if c]
+    question_codes = _extract_question_underlyings(raw_typed, explicit_codes=subject_codes) if raw_typed else []
     typed = raw_typed if (len(raw_typed.replace(" ", "")) >= 4 or question_codes) else ""
     codes: list = []
     source = ""

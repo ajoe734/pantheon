@@ -2524,3 +2524,143 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
         self.assertEqual(v_frag["verdict"], "relevant")
         self.assertEqual(v_frag["distinct_pages"], 3)
         self.assertEqual(v_frag["term_matches"], 2)
+
+    def test_bare_amount_and_quantity_units_do_not_fabricate_peer_keywords(self):
+        probe = _load_case_file_relevance_probe()
+        results = [
+            {
+                "result_id": "mtk-1",
+                "relevance_score": 0.9,
+                "citations": ["doc:mtk-1"],
+                "answer_context": "聯發科發表新手機晶片",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "mtk-1",
+                        "content_ref": "https://news.example/mtk-1",
+                        "citation_label": "doc:mtk-1",
+                    }
+                ],
+            },
+            {
+                "result_id": "mtk-2",
+                "relevance_score": 0.8,
+                "citations": ["doc:mtk-2"],
+                "answer_context": "聯發科法說會摘要",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "mtk-2",
+                        "content_ref": "https://news.example/mtk-2",
+                        "citation_label": "doc:mtk-2",
+                    }
+                ],
+            },
+            {
+                "result_id": "mtk-3",
+                "relevance_score": 0.7,
+                "citations": ["doc:mtk-3"],
+                "answer_context": "手機市場展望",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "mtk-3",
+                        "content_ref": "https://news.example/mtk-3",
+                        "citation_label": "doc:mtk-3",
+                    }
+                ],
+            },
+        ]
+        out_amt, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=("2330",), question="台積電目標價上調至 2454 元，合理嗎？"),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        self.assertEqual(out_amt["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+        self.assertEqual(out_amt["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330"])
+        v_amt = probe._judge(out_amt)
+        self.assertEqual(v_amt["verdict"], "not_relevant")
+        self.assertEqual(v_amt["distinct_pages"], 3)
+        self.assertEqual(v_amt["term_matches"], 0)
+
+        out_qty, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=("2330",), question="台積電外資買超 2454 張，後續怎麼看？"),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        self.assertEqual(out_qty["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+        self.assertEqual(out_qty["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330"])
+        v_qty = probe._judge(out_qty)
+        self.assertEqual(v_qty["verdict"], "not_relevant")
+        self.assertEqual(v_qty["term_matches"], 0)
+
+        out_pos, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=("2330",), question="比較台積電與聯發科（2454）"),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        self.assertEqual(out_pos["groups"]["evidence"]["question"]["underlyings"], ["2330", "2454"])
+        self.assertEqual(out_pos["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330", "聯發科", "2454"])
+        v_pos = probe._judge(out_pos)
+        self.assertEqual(v_pos["verdict"], "relevant")
+        self.assertEqual(v_pos["distinct_pages"], 3)
+        self.assertEqual(v_pos["term_matches"], 2)
+
+    def test_company_name_prefix_with_different_explicit_code_does_not_expand_parent_code(self):
+        probe = _load_case_file_relevance_probe()
+        results = [
+            {
+                "result_id": "ship-1",
+                "relevance_score": 0.9,
+                "citations": ["doc:ship-1"],
+                "answer_context": "2603 貨櫃運價下滑",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ship-1",
+                        "content_ref": "https://news.example/ship-1",
+                        "citation_label": "doc:ship-1",
+                    }
+                ],
+            },
+            {
+                "result_id": "ship-2",
+                "relevance_score": 0.8,
+                "citations": ["doc:ship-2"],
+                "answer_context": "2603 海運航線調整",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ship-2",
+                        "content_ref": "https://news.example/ship-2",
+                        "citation_label": "doc:ship-2",
+                    }
+                ],
+            },
+            {
+                "result_id": "ship-3",
+                "relevance_score": 0.7,
+                "citations": ["doc:ship-3"],
+                "answer_context": "貨櫃船供給增加",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ship-3",
+                        "content_ref": "https://news.example/ship-3",
+                        "citation_label": "doc:ship-3",
+                    }
+                ],
+            },
+        ]
+        out_neg, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=("2618",), question="長榮航（2618）客運量與票價展望"),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        self.assertEqual(out_neg["groups"]["evidence"]["question"]["underlyings"], ["2618"])
+        self.assertEqual(out_neg["groups"]["evidence"]["question"]["keyword_terms"], ["2618"])
+        v_neg = probe._judge(out_neg)
+        self.assertEqual(v_neg["verdict"], "not_relevant")
+        self.assertEqual(v_neg["distinct_pages"], 3)
+        self.assertEqual(v_neg["term_matches"], 0)
+
+        out_pos, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=("2618",), question="比較長榮與長榮航（2618）"),
+            {"retrieval_mode": "hybrid", "results": results},
+        )
+        self.assertEqual(out_pos["groups"]["evidence"]["question"]["underlyings"], ["2618", "2603"])
+        self.assertEqual(out_pos["groups"]["evidence"]["question"]["keyword_terms"], ["2618", "長榮", "2603"])
+        v_pos = probe._judge(out_pos)
+        self.assertEqual(v_pos["verdict"], "relevant")
+        self.assertEqual(v_pos["distinct_pages"], 3)
+        self.assertEqual(v_pos["term_matches"], 2)

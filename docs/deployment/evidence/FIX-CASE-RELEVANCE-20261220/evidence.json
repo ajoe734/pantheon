@@ -55,7 +55,7 @@
     {
       "area": "typed_question_underlying_extraction",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞), masking name_collisions case-insensitively with span-preserving length (e.g., 東南亞, 兩岸統一, 統一7-ELEVEN/統一7-eleven), gating ambiguous common-word security name 統一 (1216) via _is_valid_security_name_mention() so verb/adverb uses (e.g., 請統一整理台積電法說摘要) and non-1216 subsidiaries/terms (統一超, 統一證, 統一投信, 統一期貨, 統一實, 統一發票, 統一編號) do not expand to 1216 while explicit company mentions (統一, 統一企業法說摘要, 統一營收與毛利率, 統一（1216）法說, 比較台積電與統一) are preserved, explicit ticker syntax using ASCII lookarounds instead of Unicode \\b so suffixes immediately followed by Traditional Chinese (e.g., 2330.TW法說重點, 6488.TWO營收) are preserved, exchange-colon prefix matching, valid Taiwan-suffix parenthetical tickers while rejecting probable years without company names/prefixes/suffixes (e.g., 經濟史（2002）回顧 no longer adds 中鋼), and Taiwan ETF/known non-year codes. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
+      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞), masking name_collisions case-insensitively with span-preserving length (e.g., 東南亞, 兩岸統一, 統一7-ELEVEN/統一7-eleven), gating ambiguous common-word security name 統一 (1216) via _is_valid_security_name_mention() so verb/adverb uses (e.g., 請統一整理台積電法說摘要) and non-1216 subsidiaries/terms (統一超, 統一證, 統一投信, 統一期貨, 統一實, 統一發票, 統一編號) do not expand to 1216 while explicit company mentions (統一, 統一企業法說摘要, 統一營收與毛利率, 統一（1216）法說, 比較台積電與統一) are preserved, excluding bare numeric tokens accompanied by explicit currency/scale/quantity/measurement units via _has_monetary_or_quantity_unit() (e.g., 2454 元, NT$ 2454, 2454 張, 2454 股, 2454 億元, ranges 2317-2454 元) while preserving genuine stock codes and comparisons (e.g., 比較台積電與聯發科（2454）, 2454 股價, 2454 部位, 2454 手機晶片, 2454 元大), suppressing short vocabulary name prefixes inside longer company names bound to an explicit different security code via _explicit_different_code_after_name() and _is_company_name_suffix() (e.g., 長榮航（2618）, 長榮航太（2645）, 長榮鋼（2211）, 台塑化（6505）, 中鋼構（2013）, 富邦金乙特（2881B）, 統一台灣高息動能（00939）) without expanding to the short name's code (2603, 1301, 2002, 2881, 1216) while preserving same-code references, year parentheses, and true multi-company comparisons (e.g., 比較長榮與長榮航（2618）), explicit ticker syntax using ASCII lookarounds instead of Unicode \\b so suffixes immediately followed by Traditional Chinese (e.g., 2330.TW法說重點, 6488.TWO營收) are preserved, exchange-colon prefix matching, valid Taiwan-suffix parenthetical tickers while rejecting probable years without company names/prefixes/suffixes (e.g., 經濟史（2002）回顧 no longer adds 中鋼), and Taiwan ETF/known non-year codes. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
     },
     {
       "area": "distinct_page_deduplication_and_term_aware_selection",
@@ -99,25 +99,25 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/knowledge/test_case_file_question.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py",
         "exit_code": 0,
-        "result": "65 passed, 1 skipped, 1 warning, 55 subtests passed in 20.54s"
+        "result": "69 passed, 1 skipped, 1 warning, 94 subtests passed in 22.16s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k case_file_research_probe",
         "exit_code": 0,
-        "result": "9 passed, 420 deselected in 2.06s"
+        "result": "9 passed, 420 deselected in 2.08s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_retrieval_query_log.py -k case_file",
         "exit_code": 0,
-        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.55s"
+        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.47s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_executor_case_file.py services/persona/test_case_file_outcomes.py services/research/test_research_demand_case_file_search.py",
         "exit_code": 0,
-        "result": "44 passed, 245 warnings in 31.15s"
+        "result": "44 passed, 245 warnings in 31.23s"
       }
     ],
-    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output using gateway matched_items[].content_ref + answer_context shapes for positive (duplicates ahead of distinct relevant pages, cross-duplicate bipartite A/Y-A/X-B/X-C/Z and 2-step chain, fragment preservation, CJK-adjacent .TW/.TWO/.TWSE/.TPEX suffixes, zh/code mapping, explicit 統一企業法說摘要, stocktwits hex hash containing e2e via pipeline.stable_ref with _is_test=False, long answer_context windowing, non-empty partial with 3 distinct pages/2 matches) and negative (unrelated, <3 distinct pages, <3 excerpts, empty vs root URL path collapse, pre-clip leading/trailing fixture markers, fixture://source/protocol, urn:pantheon:l12-e2e:run-1, token-bounded src-l12-e2e-1, blank/empty answer_context, verb 請統一整理台積電法說摘要, lowercase 統一7-eleven collision, parenthetical year 經濟史（2002）回顧, empty results, owner_timeout:8s with truncated=false, empty results_incomplete with truncated=true, and non-empty partial with 2 pages) cases."
+    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output using gateway matched_items[].content_ref + answer_context shapes for positive (duplicates ahead of distinct relevant pages, cross-duplicate bipartite A/Y-A/X-B/X-C/Z and 2-step chain, fragment preservation, CJK-adjacent .TW/.TWO/.TWSE/.TPEX suffixes, zh/code mapping, explicit 統一企業法說摘要, 比較台積電與聯發科（2454）, 比較長榮與長榮航（2618）, stocktwits hex hash containing e2e via pipeline.stable_ref with _is_test=False, long answer_context windowing, non-empty partial with 3 distinct pages/2 matches) and negative (unrelated, <3 distinct pages, <3 excerpts, empty vs root URL path collapse, pre-clip leading/trailing fixture markers, fixture://source/protocol, urn:pantheon:l12-e2e:run-1, token-bounded src-l12-e2e-1, blank/empty answer_context, verb 請統一整理台積電法說摘要, lowercase 統一7-eleven collision, bare monetary/quantity units 台積電目標價上調至 2454 元，合理嗎？ and 台積電外資買超 2454 張，後續怎麼看？, short prefix with different explicit code 長榮航（2618）客運量與票價展望, parenthetical year 經濟史（2002）回顧, empty results, owner_timeout:8s with truncated=false, empty results_incomplete with truncated=true, and non-empty partial with 2 pages) cases."
   },
   "residual_findings": [
     "Actions artifact acceptance-state-verdict-50587336489-1 truncates probe detail to its tail, preventing offline enumeration of the 12 individual not_relevant hosted case-file rows; hosted viewer readback or non-truncated probe summary is needed to classify each hosted row across Search empty, Search timeout, and composer selection.",
