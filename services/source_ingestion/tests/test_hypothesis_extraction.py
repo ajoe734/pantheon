@@ -169,6 +169,22 @@ def test_no_card_means_no_draft_and_market_stays_skipped(tmp_path):
     assert store.list_all() == [] or all(s.source_ids != ["src-1"] for s in store.list_all())
 
 
+@pytest.mark.parametrize("abstained", [False, True])
+def test_inconsistent_card_answer_is_not_a_reusable_abstention(tmp_path, abstained):
+    transport = _Transport({"is_abstained": abstained, "hypothesis_card": _card() if abstained else None})
+    worker, queue, store, ledger = _worker(tmp_path, transport)
+    first, = _process_each(worker, queue, _refetch(1))
+    assert first.skip_reason.startswith("hypothesis_extraction_failed: invalid_schema:")
+    assert [e["outcome"] for e in ledger.events("src-1")] == ["failed"]
+    digest = hypothesis_card.extraction_input_digest(BODY, source_record_id="src-1", origin="news")
+    assert ledger.input_answer("src-1", digest) is None
+    assert not store.list_all()
+
+    transport.structured = None  # valid answer on the next version of the same input
+    second, = _process_each(worker, queue, _refetch(2))
+    assert second.status == "done" and len(transport.calls) == ledger.calls_today() == 2
+
+
 def test_social_single_post_is_not_extracted(tmp_path):
     t = _Transport()
     worker, queue, _, _ = _worker(tmp_path, t)
@@ -1785,6 +1801,63 @@ def _compiler_queue_worker(
     return worker, queue, store, ledger, compiler, clock
 
 
+def test_adapter_invalid_card_retry_produces_one_traceable_draft(tmp_path, monkeypatch):
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "openclaw-gateway-adapter"))
+    from assistant_openclaw_provider import OpenClawProviderError, _validate_extraction_arguments
+
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: "2027-01-15")
+    answers = iter([
+        {"is_abstained": False, "hypothesis_card": None},
+        {"is_abstained": False, "hypothesis_card": _card(testability="testable")},
+        _proposal(),
+    ])
+
+    def transport(payload):
+        answer = next(answers)
+        try:
+            _validate_extraction_arguments(answer, payload["extraction_schema"])
+        except OpenClawProviderError as exc:
+            raise SemanticExtractionClientError(
+                f"{exc.error_code}: {exc}", ExtractionFailureCode.INVALID_SCHEMA, exc.status_code,
+            ) from exc
+        return {"output": {"structured_data": answer}}
+
+    worker, queue, store, ledger, compiler, clock = _compiler_queue_worker(tmp_path, transport)
+    source = _source(tenant_id="tenant-test")
+    worker.enqueue_from_source_record(source)
+    assert worker.run_pending().skipped == 1
+    assert "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH" in queue.get(source.source_id).skip_reason
+    assert not store.list_all()
+    retry = worker.run_pending()
+    assert retry.model_answer_shape_retried == retry.created == 1
+    job = queue.get(source.source_id)
+    assert job.status == "done"
+    card = ledger.get_card(source.source_id, job.source_digest)
+    span, = card["cited_spans"]
+    original = queue.source_for_job(job)
+    assert span["source_record_id"] == original.source_id == source.source_id
+    assert original.metadata["body"][span["start"]:span["end"]] == span["exact_text"] == CLAIM_SPAN
+
+    worker.enqueue_from_source_record(source)
+    assert worker.run_pending().processed == 0
+    assert ledger.calls_today() == 3 and ledger.summary()["compile_calls"] == 1
+    assert len(compiler.store.drafts()) == 1
+    seed, = store.list_all()
+    assert seed.seed_id == job.seed_id
+    assert seed.metadata["hypothesis_card"]["factor_rule_v1"]["rule_fingerprint"]
+    summary = read_discovery_summary(
+        queue_path=queue.path, ledger_path=tmp_path / "l.sqlite", tenant_id="tenant-test", now=clock[0],
+    )
+    newest, = summary["hypothesis_cards"]["newest"]
+    assert newest["source_digest"] == job.source_digest
+    assert newest["claim_status"] == "ok" and newest["claim"] == card["claim"]
+
+
 def test_cap_exhausted_proposer_defers_without_repaying_cached_card(tmp_path, monkeypatch):
     """Acceptance 2: when the daily cap is reached after the card call, the proposer is
     deferred as budget_exhausted without materializing an uncompiled seed; on the next UTC
@@ -2309,12 +2382,12 @@ def test_reanchor_all_card_layers_persist_offsets_and_ledger_count(tmp_path, par
     assert len(t.calls) == 1 and len(ledger.events()) == 1  # cache replay adds no repairs/calls
 
 
-def test_verification_change_preserves_extraction_digest_and_schemas():
+def test_abstention_consistency_updates_input_digest_but_preserves_card_contract():
     import hashlib
     assert hypothesis_card.extraction_input_digest(BODY, source_record_id="src-1", origin="news_article") == (
-        "sha256:8b970f569505890bd989c9e624aa86bab3c111c2435cda274871d730868e6bcc")
+        "sha256:735382766ae04b55a29df828b52a430e09e37a9e62e1b9fecd6cad9ef2cf1edc")
     for schema, expected in [
-        (hypothesis_card.hypothesis_card_model_schema(), "a5dc90bf290de276bbfa32d03ea8d2d03da7fbad37069e81609c1c406e4d5c44"),
+        (hypothesis_card.hypothesis_card_model_schema(), "af4fdf28f200541753faac5bc1112215bde093b0e64402eab695d84181bcaeae"),
         (hypothesis_card_contract_schema(), "f0f7e4418a9bbcaa54d422fae49d9ccd0d69d064c75ca29494c975d933060963"),
     ]:
         assert hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest() == expected
