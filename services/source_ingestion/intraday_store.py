@@ -21,6 +21,8 @@ Contract
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import gzip
 import hashlib
 import io
@@ -30,11 +32,13 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 DATASET = "tw_price_1m"
 NORMALIZED_DIR = Path("normalized") / DATASET
@@ -213,6 +217,18 @@ class PutResult:
 
 
 @dataclass
+class _DayLockEntry:
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    refs: int = 0
+    depth: int = 0
+    fd: int | None = None
+
+
+_DAY_LOCKS_GUARD = threading.Lock()
+_DAY_LOCKS: dict[tuple[str, str], _DayLockEntry] = {}
+
+
+@dataclass
 class IntradayStore:
     root: Path
     retention_days: int = RETENTION_DAYS
@@ -246,6 +262,63 @@ class IntradayStore:
 
     def manifest_path(self, session_date: str) -> Path:
         return self.day_dir(session_date) / MANIFEST_NAME
+
+    @contextmanager
+    def day_reconcile_lock(self, session_date: str) -> Iterator[None]:
+        """Serialize reconciliation checks and writes for one ``session_date`` with zero extra files.
+
+        Pairs an in-process ref-counted ``RLock`` with a non-creating ``fcntl.flock`` on the
+        existing ``day_dir`` directory descriptor so competing threads and processes sharing the
+        same store root are mutually excluded without writing any lock file to disk.
+        """
+        day = _safe_date(session_date)
+        day_dir = self.day_dir(day)
+        key = (os.path.realpath(str(self.root)), day)
+        with _DAY_LOCKS_GUARD:
+            entry = _DAY_LOCKS.get(key)
+            if entry is None:
+                entry = _DayLockEntry()
+                _DAY_LOCKS[key] = entry
+            entry.refs += 1
+        try:
+            with entry.lock:
+                if entry.depth == 0:
+                    fd: int | None = None
+                    open_flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    try:
+                        fd = os.open(day_dir, open_flags)
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                            raise
+                        fd = None
+                    if fd is not None:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX)
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        entry.fd = fd
+                entry.depth += 1
+                try:
+                    yield
+                finally:
+                    entry.depth -= 1
+                    if entry.depth == 0 and entry.fd is not None:
+                        fd = entry.fd
+                        entry.fd = None
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        finally:
+                            os.close(fd)
+        finally:
+            with _DAY_LOCKS_GUARD:
+                entry.refs -= 1
+                if entry.refs == 0 and _DAY_LOCKS.get(key) is entry:
+                    _DAY_LOCKS.pop(key, None)
 
     # ---- disk guard ----
     def check_disk_budget(self, remaining_symbol_days: int) -> dict[str, Any]:

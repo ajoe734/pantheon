@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import re
 import stat
@@ -43,13 +44,20 @@ from .intraday_reconcile import (
     OUTCOME_MINUTE_MISSING,
     OUTCOME_PASS,
     OUTCOME_PENDING,
+    PRICE_FIELDS as _RECONCILE_PRICE_FIELDS,
     QUARANTINE_OUTCOMES,
     OfficialDaily,
     OfficialDailyUnavailableError,
+    OfficialRow as _ReconcileOfficialRow,
     ReconcileError,
     _OfficialSelection,
     _bare as _reconcile_bare_symbol,
+    _collect_market_claims as _reconcile_collect_market_claims,
+    _dec as _reconcile_dec,
+    _discover_daily_bars_case_variants as _reconcile_discover_daily_bars_case_variants,
+    _parse_official_ts as _reconcile_parse_official_ts,
     _parse_ts as _reconcile_parse_ts,
+    _read_daily_bars_range as _reconcile_read_daily_bars_range,
     _resolve_official_row as _reconcile_resolve_official_row,
     load_config as load_reconcile_config,
     pass_rate_summary,
@@ -57,6 +65,7 @@ from .intraday_reconcile import (
     record_path,
     volume_basis as _reconcile_volume_basis,
 )
+from .security_listing import bare_symbol as _listing_bare_symbol
 from .intraday_store import (
     COMPLETE_STATUSES,
     DATASET as _STORE_DATASET,
@@ -598,6 +607,8 @@ def _load_trusted_pending_manifest(
     Checking every sibling entry ensures a later ``IntradayStore.quarantine_symbol_day``
     call cannot write a quarantine file and then crash while recomputing the day manifest.
     """
+    if store.day_dir(day_iso).is_symlink():
+        return None, "unreadable_manifest"
     manifest_path = store.manifest_path(day_iso)
     try:
         st = manifest_path.lstat()
@@ -923,6 +934,83 @@ def _collect_pending_recheck_targets(
     return selected, total_candidates, skipped_inconsistent, skipped_untrusted_manifests
 
 
+def _load_daily_bars_single_day(
+    reader_store: Any,
+    day_iso: str,
+    req_symbols: Sequence[str],
+    available_dates: frozenset[str],
+    *,
+    symbol_forms_fn: Callable[[str], list[str]],
+    max_symbols: int,
+    daily_bars_error_cls: type[Exception],
+) -> tuple[list[_ReconcileOfficialRow], bool, int]:
+    """Load one day from an already-initialized ``DailyBarsReader`` with ``_from_daily_bars`` semantics."""
+    safe_day = _store_safe_date(day_iso)
+    if safe_day not in available_dates:
+        return [], False, 0
+    canonical_forms = {form for sym in req_symbols for form in symbol_forms_fn(sym)}
+    bare_targets = frozenset(_reconcile_bare_symbol(s) for s in req_symbols)
+    rows: list[_ReconcileOfficialRow] = []
+    skipped = 0
+    try:
+        manifest = reader_store._manifest(safe_day)
+        manifests = {safe_day: manifest}
+        digest = manifest.get("content_digest")
+        if canonical_forms:
+            extra_variants = _reconcile_discover_daily_bars_case_variants(
+                reader_store, [safe_day], manifests, bare_targets, canonical_forms
+            )
+            names = sorted(canonical_forms | extra_variants)
+        else:
+            names = sorted(canonical_forms)
+        for i in range(0, len(names), max_symbols):
+            for _sym, bars in _reconcile_read_daily_bars_range(
+                reader_store, names[i:i + max_symbols], safe_day, safe_day
+            ).items():
+                for bar in bars:
+                    day = bar["trade_date"]
+                    vals = [_reconcile_dec(bar.get(k)) for k in (*_RECONCILE_PRICE_FIELDS, "volume")]
+                    if any(v is None for v in vals):
+                        skipped += 1
+                        continue
+                    vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
+                    if day not in manifests:
+                        raise ReconcileError(f"unexpected daily bars date during reconciliation: {day}")
+                    ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
+                    claims = _reconcile_collect_market_claims(
+                        symbols=(bar["symbol"],), markets=(bar.get("market"),)
+                    )
+                    raw_avail = bar.get("available_time")
+                    avail = (
+                        _reconcile_parse_official_ts(day)
+                        if raw_avail is None
+                        else _reconcile_parse_official_ts(raw_avail)
+                    )
+                    rows.append(
+                        _ReconcileOfficialRow(
+                            _listing_bare_symbol(bar["symbol"]).upper(),
+                            day,
+                            *vals,
+                            avail,
+                            {
+                                "reader": "daily_bars",
+                                "path": f"daily_bars/_manifest/date={day}.json",
+                                "line": None,
+                                "line_sha256": _store_sha256(ident),
+                                "content_digest": digest,
+                                "source_id": None,
+                            },
+                            claims[0] if len(claims) == 1 else None,
+                            market_claims=claims,
+                        )
+                    )
+        if reader_store._manifest(safe_day) != manifest:
+            raise ReconcileError(f"daily bars changed during reconciliation for {safe_day}")
+    except daily_bars_error_cls as exc:
+        raise ReconcileError(f"daily bars read refused: {exc}") from exc
+    return rows, True, skipped
+
+
 def _load_official_daily_batch(
     official_daily_root: str | Path,
     *,
@@ -959,50 +1047,73 @@ def _load_official_daily_batch(
             {},
         )
     if reader == "daily_bars":
-        resolved_roots: list[Path] = []
+        from .daily_bars_reader import MAX_SYMBOLS, DailyBarsReader, symbol_forms
+        from .daily_bars_store import DailyBarsError
 
-        class _DailyBarsCapturingRoot(OfficialDaily):
-            @staticmethod
-            def _load_components(root: Path, selection: Any = None) -> list[Any]:
-                resolved_roots.append(root)
-                return []
-
-        current_part = _DailyBarsCapturingRoot.from_snapshot(
-            official_daily_root,
-            reader="daily_bars",
-            session_date=session_date,
-            symbols=session_symbols,
-        )
-        parts = [current_part]
-        valid_days = {_store_safe_date(session_date)}
-        valid_symbols = {_reconcile_bare_symbol(s) for s in session_symbols}
-        skipped_official_error_days: dict[str, str] = {}
-        for req_day, req_syms in pending_requests:
+        base = Path(official_daily_root)
+        snapshot_root = base
+        if (base / "normalized" / "tw_price_daily").is_dir():
+            pass
+        elif base.name == "tw_price_daily" and base.parent.name == "normalized":
+            snapshot_root = base = base.parent.parent
+        if not (base / "daily_bars").is_dir():
+            raise OfficialDailyUnavailableError(f"governed daily bars directory missing: {base / 'daily_bars'}")
+        reader_store = DailyBarsReader(base)
+        try:
             try:
-                part = _DailyBarsCapturingRoot.from_snapshot(
-                    official_daily_root,
-                    reader="daily_bars",
-                    session_date=req_day,
-                    symbols=req_syms,
-                )
-            except OfficialDailyUnavailableError:
-                skipped_official_error_days[req_day] = "official_daily_unavailable"
-                continue
-            except Exception as exc:
-                if _is_isolated_prior_daily_bars_error(exc):
-                    skipped_official_error_days[req_day] = "official_daily_read_error"
+                all_dates = frozenset(reader_store.trade_dates())
+            except DailyBarsError as exc:
+                raise ReconcileError(f"daily bars read refused: {exc}") from exc
+            if not all_dates:
+                raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {base}")
+            cur_rows, cur_present, cur_skipped = _load_daily_bars_single_day(
+                reader_store,
+                session_date,
+                session_symbols,
+                all_dates,
+                symbol_forms_fn=symbol_forms,
+                max_symbols=MAX_SYMBOLS,
+                daily_bars_error_cls=DailyBarsError,
+            )
+            merged_rows: list[_ReconcileOfficialRow] = list(cur_rows)
+            merged_dates: set[str] = {_store_safe_date(session_date)} if cur_present else set()
+            total_skipped = cur_skipped
+            valid_days = {_store_safe_date(session_date)}
+            valid_symbols = {_reconcile_bare_symbol(s) for s in session_symbols}
+            skipped_official_error_days: dict[str, str] = {}
+            for req_day, req_syms in pending_requests:
+                try:
+                    p_rows, p_present, p_skipped = _load_daily_bars_single_day(
+                        reader_store,
+                        req_day,
+                        req_syms,
+                        all_dates,
+                        symbol_forms_fn=symbol_forms,
+                        max_symbols=MAX_SYMBOLS,
+                        daily_bars_error_cls=DailyBarsError,
+                    )
+                except OfficialDailyUnavailableError:
+                    skipped_official_error_days[req_day] = "official_daily_unavailable"
                     continue
-                raise
-            parts.append(part)
-            valid_days.add(_store_safe_date(req_day))
-            valid_symbols.update(_reconcile_bare_symbol(s) for s in req_syms)
+                except Exception as exc:
+                    if _is_isolated_prior_daily_bars_error(exc):
+                        skipped_official_error_days[req_day] = "official_daily_read_error"
+                        continue
+                    raise
+                merged_rows.extend(p_rows)
+                if p_present:
+                    merged_dates.add(_store_safe_date(req_day))
+                total_skipped += p_skipped
+                valid_days.add(_store_safe_date(req_day))
+                valid_symbols.update(_reconcile_bare_symbol(s) for s in req_syms)
+        finally:
+            pool = getattr(reader_store, "_pool", None)
+            if pool is not None:
+                pool.shutdown(wait=True)
         valid_selection = _OfficialSelection(frozenset(valid_days), frozenset(valid_symbols))
-        snapshot_root = resolved_roots[0] if resolved_roots else Path(official_daily_root)
         components = OfficialDaily._load_components(snapshot_root, valid_selection)
-        merged_rows = [row for part in parts for bucket in part._rows.values() for row in bucket]
-        merged_dates = {d for part in parts for d in part.dates_present}
         official = OfficialDaily(merged_rows, merged_dates, components)
-        official.skipped_without_volume = sum(part.skipped_without_volume for part in parts)
+        official.skipped_without_volume = total_skipped
         return official, skipped_official_error_days
     return (
         OfficialDaily.from_snapshot(
@@ -1392,17 +1503,18 @@ def run_post_close_session(
         official_daily_reason = str(exc)
 
     projection_report: dict[str, Any] = {}
-    results = reconcile_day(
-        store,
-        official,
-        day_iso,
-        cfg,
-        symbols=syms,
-        clock=active_clock,
-        write=True,
-        snapshot_store=snapshot_store,
-        projection_report=projection_report,
-    )
+    with store.day_reconcile_lock(day_iso):
+        results = reconcile_day(
+            store,
+            official,
+            day_iso,
+            cfg,
+            symbols=syms,
+            clock=active_clock,
+            write=True,
+            snapshot_store=snapshot_store,
+            projection_report=projection_report,
+        )
     summary = pass_rate_summary(results, cfg)
     counts = summary["outcome_counts"]
     if counts.get(OUTCOME_PASS, 0) > 0:
@@ -1434,45 +1546,40 @@ def run_post_close_session(
         if pending_day_iso in skipped_official_error_days:
             continue
         manifest_path = store.manifest_path(pending_day_iso)
-        manifest_stat = _regular_file_stat_key(manifest_path)
-        live_manifest, live_untrusted = _load_trusted_pending_manifest(store, pending_day_iso)
-        if live_untrusted is not None:
-            pending_recheck["skipped_untrusted_manifest_days"][pending_day_iso] = live_untrusted
-            continue
-        if live_manifest is None:
-            skipped_state_changed += len(pending_day_targets)
-            continue
+        manifest_stat: tuple[int, int, int, int, int] | None = None
+        live_manifest: dict[str, Any] | None = None
         day_results: list[Any] = []
         for idx, target in enumerate(pending_day_targets):
-            cur_manifest_stat = _regular_file_stat_key(manifest_path)
-            if cur_manifest_stat != manifest_stat:
-                live_manifest, live_untrusted = _load_trusted_pending_manifest(store, pending_day_iso)
-                manifest_stat = cur_manifest_stat
-                if live_untrusted is not None:
-                    pending_recheck["skipped_untrusted_manifest_days"][pending_day_iso] = live_untrusted
-                    break
-                if live_manifest is None:
-                    skipped_state_changed += len(pending_day_targets) - idx
-                    break
-            if not _is_same_pending_target(store, pending_day_iso, live_manifest, target):
-                skipped_state_changed += 1
-                continue
             symbol_now = active_clock()
             write_recheck = not _is_official_pending_before_shard_read(
                 official, target.symbol, pending_day_iso, cfg, symbol_now
             )
             sym_proj: dict[str, Any] = {}
-            sym_results = reconcile_day(
-                store,
-                official,
-                pending_day_iso,
-                cfg,
-                symbols=[target.symbol],
-                clock=lambda _now=symbol_now: _now,
-                write=write_recheck,
-                snapshot_store=snapshot_store if write_recheck else None,
-                projection_report=sym_proj,
-            )
+            with store.day_reconcile_lock(pending_day_iso):
+                cur_manifest_stat = _regular_file_stat_key(manifest_path)
+                if live_manifest is None or cur_manifest_stat != manifest_stat:
+                    live_manifest, live_untrusted = _load_trusted_pending_manifest(store, pending_day_iso)
+                    manifest_stat = cur_manifest_stat
+                    if live_untrusted is not None:
+                        pending_recheck["skipped_untrusted_manifest_days"][pending_day_iso] = live_untrusted
+                        break
+                    if live_manifest is None:
+                        skipped_state_changed += len(pending_day_targets) - idx
+                        break
+                if not _is_same_pending_target(store, pending_day_iso, live_manifest, target):
+                    skipped_state_changed += 1
+                    continue
+                sym_results = reconcile_day(
+                    store,
+                    official,
+                    pending_day_iso,
+                    cfg,
+                    symbols=[target.symbol],
+                    clock=lambda _now=symbol_now: _now,
+                    write=write_recheck,
+                    snapshot_store=snapshot_store if write_recheck else None,
+                    projection_report=sym_proj,
+                )
             day_results.extend(sym_results)
             if write_recheck:
                 pr_proj["projected_symbol_days"] += int(sym_proj.get("projected_symbol_days") or 0)

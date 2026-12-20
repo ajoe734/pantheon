@@ -5,6 +5,9 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import subprocess
+import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -2781,3 +2784,485 @@ def test_scheduled_owner_path_isolates_corrupt_prior_daily_bars_and_advances_wat
     assert record_path(store, "2330", MON).read_bytes() == rec_mon_before
     assert record_path(store, "2330", DAY2).read_bytes() == rec_day2_before
     assert rt.latest_market_snapshot_store.get("2330", "tw_price_1m") == snap
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+def test_concurrent_threads_independent_stores_clock_interleaving_both_readers(
+    tmp_path, monkeypatch, mode
+):
+    """Exact Codex2 round-6 repro: two threads with independent IntradayStore instances."""
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    intraday_root = tmp_path / "intraday"
+    off_root = tmp_path / "official"
+    snap = LatestMarketSnapshotStore(tmp_path / "snapshots" / "latest.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher(
+        {
+            ("2330", DAY1): {"close": 100.0},
+            ("2454", DAY2): {"close": 101.0},
+        }
+    )
+
+    store_init = _store(intraday_root)
+    assert (
+        run_post_close_session(
+            store=store_init,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY1,
+            official_daily_root=off_root,
+            snapshot_store=snap,
+            budget=budget,
+            clock=_clock(f"{DAY1}T08:00:00Z"),
+            pending_recheck_trading_days=0,
+        ).status
+        == "pending_official"
+    )
+    _write_official_rows(
+        off_root,
+        DAY1,
+        [_std_official("2454.TWSE", DAY1, market="TWSE", close=101.0)],
+        mode=mode,
+    )
+    _write_official_rows(
+        off_root,
+        DAY2,
+        [_std_official("2454.TWSE", DAY2, market="TWSE", close=101.0)],
+        mode=mode,
+    )
+    assert (
+        run_post_close_session(
+            store=store_init,
+            fetcher=fetcher,
+            symbols=["2454"],
+            session_date=DAY2,
+            official_daily_root=off_root,
+            snapshot_store=snap,
+            budget=budget,
+            clock=_clock(f"{DAY2}T08:00:00Z"),
+            pending_recheck_trading_days=0,
+        ).status
+        == "reconciled"
+    )
+    calls_before = list(fetcher.calls)
+
+    store_outer = _store(intraday_root)
+    store_inner = _store(intraday_root)
+    at_third_clock = threading.Event()
+    release_outer = threading.Event()
+    outer_clock_calls = 0
+    outer_holder: dict[str, Any] = {}
+    inner_holder: dict[str, Any] = {}
+
+    def outer_clock() -> datetime:
+        nonlocal outer_clock_calls
+        outer_clock_calls += 1
+        if outer_clock_calls == 3:
+            at_third_clock.set()
+            assert release_outer.wait(timeout=10)
+        return datetime(2026, 11, 11, 8, 0, tzinfo=timezone.utc)
+
+    def run_outer() -> None:
+        try:
+            outer_holder["result"] = run_post_close_session(
+                store=store_outer,
+                fetcher=fetcher,
+                symbols=["2454"],
+                session_date=DAY2,
+                official_daily_root=off_root,
+                snapshot_store=snap,
+                budget=budget,
+                clock=outer_clock,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            outer_holder["exc"] = exc
+
+    def run_inner() -> None:
+        try:
+            inner_holder["result"] = run_post_close_session(
+                store=store_inner,
+                fetcher=fetcher,
+                symbols=["2454"],
+                session_date=DAY2,
+                official_daily_root=off_root,
+                snapshot_store=snap,
+                budget=budget,
+                clock=_clock(f"{DAY2}T08:05:00Z"),
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            inner_holder["exc"] = exc
+
+    t_outer = threading.Thread(target=run_outer, name="outer-stale-recheck")
+    t_outer.start()
+    try:
+        assert at_third_clock.wait(timeout=10), "outer thread did not pause at 3rd clock() call"
+        _write_official_rows(
+            off_root,
+            DAY1,
+            [
+                _std_official("2454.TWSE", DAY1, market="TWSE", close=101.0),
+                _std_official("2330.TWSE", DAY1, market="TWSE", close=100.0),
+            ],
+            mode=mode,
+        )
+        t_inner = threading.Thread(target=run_inner, name="inner-fresh-recheck")
+        t_inner.start()
+        t_inner.join(timeout=15)
+        assert not t_inner.is_alive()
+        assert "exc" not in inner_holder, repr(inner_holder.get("exc"))
+        inner_res = inner_holder["result"]
+        assert inner_res.pending_recheck["outcomes_by_date"] == {DAY1: {"2330": "pass"}}
+        assert len(read_reconciled_rows(store_inner, "2330", DAY1)) == 271
+        record_after_inner = record_path(store_inner, "2330", DAY1).read_bytes()
+        snap_after_inner = snap.get("2330", "tw_price_1m")
+        assert snap_after_inner is not None
+    finally:
+        release_outer.set()
+        t_outer.join(timeout=15)
+
+    assert not t_outer.is_alive()
+    assert "exc" not in outer_holder, repr(outer_holder.get("exc"))
+    outer_res = outer_holder["result"]
+    assert outer_res.pending_recheck["skipped_state_changed_symbol_days"] == 1
+    assert outer_res.pending_recheck["projection"]["withdrawn_count"] == 0
+    assert outer_res.pending_recheck["outcomes_by_date"] == {}
+    assert record_path(store_init, "2330", DAY1).read_bytes() == record_after_inner
+    assert len(read_reconciled_rows(store_init, "2330", DAY1)) == 271
+    assert not store_init.quarantine_path("2330", DAY1).exists()
+    assert snap.get("2330", "tw_price_1m") == snap_after_inner
+    assert fetcher.calls == calls_before
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+def test_concurrent_threads_mutual_exclusion_after_last_pending_check_both_readers(
+    tmp_path, monkeypatch, mode
+):
+    """Thread B must block before _is_same_pending_target while Thread A holds day_reconcile_lock."""
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    intraday_root = tmp_path / "intraday"
+    off_fresh = tmp_path / "official_fresh"
+    off_stale = tmp_path / "official_stale"
+    snap = LatestMarketSnapshotStore(tmp_path / "snapshots" / "latest.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher(
+        {
+            ("2330", DAY1): {"close": 100.0},
+            ("2454", DAY2): {"close": 101.0},
+        }
+    )
+
+    store_init = _store(intraday_root)
+    run_post_close_session(
+        store=store_init,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY1,
+        official_daily_root=off_stale,
+        snapshot_store=snap,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+        pending_recheck_trading_days=0,
+    )
+    for root, d1_rows in (
+        (
+            off_stale,
+            [_std_official("2454.TWSE", DAY1, market="TWSE", close=101.0)],
+        ),
+        (
+            off_fresh,
+            [
+                _std_official("2454.TWSE", DAY1, market="TWSE", close=101.0),
+                _std_official("2330.TWSE", DAY1, market="TWSE", close=100.0),
+            ],
+        ),
+    ):
+        _write_official_rows(root, DAY1, d1_rows, mode=mode)
+        _write_official_rows(
+            root,
+            DAY2,
+            [_std_official("2454.TWSE", DAY2, market="TWSE", close=101.0)],
+            mode=mode,
+        )
+    run_post_close_session(
+        store=store_init,
+        fetcher=fetcher,
+        symbols=["2454"],
+        session_date=DAY2,
+        official_daily_root=off_fresh,
+        snapshot_store=snap,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+        pending_recheck_trading_days=0,
+    )
+    calls_before = list(fetcher.calls)
+
+    store_a = _store(intraday_root)
+    store_b = _store(intraday_root)
+    a_in_reconcile = threading.Event()
+    release_a = threading.Event()
+    b_at_third_clock = threading.Event()
+    b_entered_check = threading.Event()
+    b_clock_calls = 0
+
+    orig_reconcile_day = intraday_backfill.reconcile_day
+    orig_is_same = intraday_backfill._is_same_pending_target
+
+    def guarded_reconcile_day(*args: Any, **kwargs: Any):
+        if args[0] is store_a and args[2] == DAY1:
+            a_in_reconcile.set()
+            assert release_a.wait(timeout=10)
+        return orig_reconcile_day(*args, **kwargs)
+
+    def guarded_is_same(st: IntradayStore, day_iso: str, live_manifest: Mapping[str, Any], target: Any) -> bool:
+        if st is store_b and day_iso == DAY1:
+            b_entered_check.set()
+        return orig_is_same(st, day_iso, live_manifest, target)
+
+    def clock_b() -> datetime:
+        nonlocal b_clock_calls
+        b_clock_calls += 1
+        if b_clock_calls == 3:
+            b_at_third_clock.set()
+        return datetime(2026, 11, 11, 8, 2, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(intraday_backfill, "reconcile_day", guarded_reconcile_day)
+    monkeypatch.setattr(intraday_backfill, "_is_same_pending_target", guarded_is_same)
+
+    holder_a: dict[str, Any] = {}
+    holder_b: dict[str, Any] = {}
+
+    def run_a() -> None:
+        try:
+            holder_a["result"] = run_post_close_session(
+                store=store_a,
+                fetcher=fetcher,
+                symbols=["2454"],
+                session_date=DAY2,
+                official_daily_root=off_fresh,
+                snapshot_store=snap,
+                budget=budget,
+                clock=_clock(f"{DAY2}T08:05:00Z"),
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            holder_a["exc"] = exc
+
+    def run_b() -> None:
+        try:
+            holder_b["result"] = run_post_close_session(
+                store=store_b,
+                fetcher=fetcher,
+                symbols=["2454"],
+                session_date=DAY2,
+                official_daily_root=off_stale,
+                snapshot_store=snap,
+                budget=budget,
+                clock=clock_b,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            holder_b["exc"] = exc
+
+    t_a = threading.Thread(target=run_a, name="thread-a-writer")
+    t_b = threading.Thread(target=run_b, name="thread-b-stale")
+    t_a.start()
+    try:
+        assert a_in_reconcile.wait(timeout=10), "Thread A did not reach DAY1 reconcile_day"
+        t_b.start()
+        assert b_at_third_clock.wait(timeout=10), "Thread B did not reach DAY1 clock()"
+        assert not b_entered_check.wait(timeout=0.2), (
+            "Thread B entered _is_same_pending_target while Thread A held day_reconcile_lock"
+        )
+    finally:
+        release_a.set()
+        t_a.join(timeout=15)
+        t_b.join(timeout=15)
+
+    assert not t_a.is_alive() and not t_b.is_alive()
+    assert "exc" not in holder_a, repr(holder_a.get("exc"))
+    assert "exc" not in holder_b, repr(holder_b.get("exc"))
+    assert b_entered_check.is_set()
+    res_a = holder_a["result"]
+    res_b = holder_b["result"]
+    assert res_a.pending_recheck["outcomes_by_date"] == {DAY1: {"2330": "pass"}}
+    assert res_b.pending_recheck["skipped_state_changed_symbol_days"] == 1
+    assert res_b.pending_recheck["projection"]["withdrawn_count"] == 0
+    assert res_b.pending_recheck["outcomes_by_date"] == {}
+    assert len(read_reconciled_rows(store_init, "2330", DAY1)) == 271
+    assert not store_init.quarantine_path("2330", DAY1).exists()
+    assert snap.get("2330", "tw_price_1m") is not None
+    assert fetcher.calls == calls_before
+
+
+def test_day_reconcile_lock_cross_process_and_zero_extra_files(tmp_path):
+    """day_reconcile_lock excludes another process via flock on day_dir with zero lock files created."""
+    store = _store(tmp_path / "intraday")
+    day_dir = store.day_dir(DAY1)
+    day_dir.mkdir(parents=True)
+    (day_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    before = sorted(p.relative_to(store.root).as_posix() for p in store.root.rglob("*"))
+
+    probe_code = (
+        "import fcntl, os, sys\n"
+        f"fd = os.open({str(day_dir)!r}, os.O_RDONLY | os.O_DIRECTORY)\n"
+        "try:\n"
+        "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "    sys.exit(0)\n"
+        "except BlockingIOError:\n"
+        "    sys.exit(42)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+    )
+    with store.day_reconcile_lock(DAY1):
+        locked = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, timeout=10)
+        assert locked.returncode == 42, (locked.returncode, locked.stdout, locked.stderr)
+    unlocked = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, timeout=10)
+    assert unlocked.returncode == 0, (unlocked.returncode, unlocked.stdout, unlocked.stderr)
+    after = sorted(p.relative_to(store.root).as_posix() for p in store.root.rglob("*"))
+    assert after == before
+
+
+def test_daily_bars_recheck_single_reader_and_single_manifest_dir_listing(tmp_path, monkeypatch):
+    """Finding 2: pending recheck shares one DailyBarsReader and lists daily_bars/_manifest once."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    unrelated_day = "2020-01-02"
+    off_root = tmp_path / "official"
+    manifest_dir = (off_root / "daily_bars" / "_manifest").resolve()
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher({("2330", d): {"close": 100.0} for d in (DAY1, DAY2, DAY3)})
+
+    store_base = _store(tmp_path / "intraday_base")
+    store_recheck = _store(tmp_path / "intraday_recheck")
+    store_gap = _store(tmp_path / "intraday_gap")
+    for st in (store_base, store_recheck):
+        for d in (DAY1, DAY2):
+            assert (
+                run_post_close_session(
+                    store=st,
+                    fetcher=fetcher,
+                    symbols=["2330"],
+                    session_date=d,
+                    official_daily_root=tmp_path / "absent_official",
+                    budget=budget,
+                    clock=_clock(f"{d}T08:00:00Z"),
+                    pending_recheck_trading_days=0,
+                ).status
+                == "pending_official"
+            )
+    assert (
+        run_post_close_session(
+            store=store_gap,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY1,
+            official_daily_root=tmp_path / "absent_official",
+            budget=budget,
+            clock=_clock(f"{DAY1}T08:00:00Z"),
+            pending_recheck_trading_days=0,
+        ).status
+        == "pending_official"
+    )
+    for d in (unrelated_day, DAY1, DAY2, DAY3):
+        _write_official_rows(
+            off_root, d, [_std_official("2330.TWSE", d, market="TWSE")], mode="daily_bars"
+        )
+    assert (
+        run_post_close_session(
+            store=store_gap,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY2,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{DAY2}T08:00:00Z"),
+            pending_recheck_trading_days=0,
+        ).status
+        == "reconciled"
+    )
+
+    reader_inits = 0
+    manifest_listings = 0
+    parquet_reads: list[str] = []
+    orig_iterdir = Path.iterdir
+
+    class CountingReader(daily_bars_reader.DailyBarsReader):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal reader_inits
+            reader_inits += 1
+            super().__init__(*args, **kwargs)
+
+        def _read_one_date(self, trade_date: str, symbols: list[str], columns: Any = None):
+            parquet_reads.append(trade_date)
+            return super()._read_one_date(trade_date, symbols, columns)
+
+    def counting_iterdir(self: Path):
+        nonlocal manifest_listings
+        if self.resolve() == manifest_dir:
+            manifest_listings += 1
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(daily_bars_reader, "DailyBarsReader", CountingReader)
+    monkeypatch.setattr(Path, "iterdir", counting_iterdir)
+
+    # 1) Baseline (lookback=0)
+    r_base = run_post_close_session(
+        store=store_base,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY3,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY3}T08:00:00Z"),
+        pending_recheck_trading_days=0,
+    )
+    assert r_base.status == "reconciled"
+    assert reader_inits == 1
+    assert manifest_listings == 1
+    assert parquet_reads == [DAY3]
+
+    # 2) Two prior pending days (DAY1, DAY2) + current DAY3 -> still 1 reader, 1 _manifest listing
+    reader_inits = 0
+    manifest_listings = 0
+    parquet_reads.clear()
+    r_recheck = run_post_close_session(
+        store=store_recheck,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY3,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY3}T08:00:00Z"),
+        pending_recheck_trading_days=5,
+    )
+    assert r_recheck.status == "reconciled"
+    assert r_recheck.pending_recheck["rechecked_days"] == [DAY1, DAY2]
+    assert len(read_reconciled_rows(store_recheck, "2330", DAY1)) == 271
+    assert len(read_reconciled_rows(store_recheck, "2330", DAY2)) == 271
+    assert reader_inits == 1
+    assert manifest_listings == 1
+    assert parquet_reads == [DAY3, DAY1, DAY2]
+
+    # 3) Non-contiguous (DAY1 pending, DAY2 already passed, DAY3 current)
+    reader_inits = 0
+    manifest_listings = 0
+    parquet_reads.clear()
+    r_gap = run_post_close_session(
+        store=store_gap,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY3,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY3}T08:00:00Z"),
+        pending_recheck_trading_days=5,
+    )
+    assert r_gap.status == "reconciled"
+    assert r_gap.pending_recheck["rechecked_days"] == [DAY1]
+    assert len(read_reconciled_rows(store_gap, "2330", DAY1)) == 271
+    assert reader_inits == 1
+    assert manifest_listings == 1
+    assert parquet_reads == [DAY3, DAY1]
