@@ -17,14 +17,16 @@
     "bae467d6588c08fef8987e85ca2fd178c437dbae",
     "66038b22be9ef26e76bea32e05ec1140e04a3103",
     "6ff971ef7de39387873f9a6fbc5bb209f693915d",
-    "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9"
+    "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9",
+    "d9dd9692e3df958f53d1eeab6145bba9f62b4f98"
   ],
   "merge_commit": "267d2b670f7c50aea6767e63081d9ed641b9402e",
   "review_remediation": {
     "reopened_pr": 9080,
     "reopened_heads": [
       "66038b22be9ef26e76bea32e05ec1140e04a3103",
-      "6ff971ef7de39387873f9a6fbc5bb209f693915d"
+      "6ff971ef7de39387873f9a6fbc5bb209f693915d",
+      "d9dd9692e3df958f53d1eeab6145bba9f62b4f98"
     ],
     "reviewer": "Codex",
     "findings": [
@@ -47,6 +49,16 @@
         "id": "snapshot-post-init-point-market-and-mixed-params",
         "reopened_head": "6ff971ef7de39387873f9a6fbc5bb209f693915d",
         "fix": "In LatestMarketSnapshot.__post_init__ for tw_price_1m, validate explicit exchange in both self.market and every point.market against symbol venue and each other before coarsening via canonical_market_context (blocks direct construction, v1/v2 roundtrip, journal/dual reload, and SQLite reads). Added extra_markets to _point_from_record and passed all supplied record_context/default_market/connector.metadata.market values in append_normalized_records without silent dropping/override, keeping whitespace-only strings failing closed."
+      },
+      {
+        "id": "same-key-same-day-session-replacement",
+        "reopened_head": "d9dd9692e3df958f53d1eeab6145bba9f62b4f98",
+        "fix": "Added keyword-only replace_sessions to LatestMarketSnapshotStore._project_symbol and append_normalized_records (rejecting DAILY_SNAPSHOT_DATASET) dropping prior points matching taipei_date(point.event_time) in replace_sessions before merging incoming points. project_reconciled_minute_snapshots now passes replace_sessions=(res.session_date,) so same-key same-day re-projection atomically replaces all minute points of that trading day in a single write while preserving other dates, idempotency, and PIT observed_at protection."
+      },
+      {
+        "id": "daily-market-precedence-and-whitespace-invariance",
+        "reopened_head": "d9dd9692e3df958f53d1eeab6145bba9f62b4f98",
+        "fix": "Scoped the multi-market extra_markets and whitespace-fail-closed extraction strictly to dataset == MINUTE_SNAPSHOT_DATASET in _point_from_record and append_normalized_records, restoring exact base 6cc999ade7 precedence (record_context > default_market > connector.metadata.market) and whitespace stripping for daily and all other datasets."
       }
     ]
   },
@@ -119,11 +131,11 @@
     }
   },
   "implementation": {
-    "services/source_ingestion/intraday_snapshot_projection.py": "Added _projected_symbol(res) consuming ReconciliationResult.official_market through _normalize_market and checking _venue_market(res.symbol) consistency. Reads reconciled rows by exact source_symbol = _safe_symbol(res.symbol) with exact row symbol match (no bare fallback), writes a single venue-qualified key (e.g. 2330.TWSE, 6488.TPEX), withholds and withdraws by bare code when official_market is unknown/coarse/contradictory (or same-batch conflict), and supersedes stale venue/bare session data via withdraw_sessions(..., exclude_symbols=(projected_symbol,)). Extracts sha from minute_ref or source_refs['readmitted_rows_sha256'] and emits content_ref=intraday-store://tw_price_1m/<date>/<source_symbol>?sha256=<sha> so data, observed_at, path, and SHA are same-source.",
-    "services/source_ingestion/requirement_state.py": "Enforced proven .TWSE/.TPEX, symbol-field consistency, and explicit exchange contradiction rejection across row/metadata/default_market/extra_markets (connector, record_context) before coarse canonical_market_context in _point_from_record and append_normalized_records (preserving fail-closed whitespace handling, no bare/coarse writes, no dual-write, no TWSE default). In LatestMarketSnapshot.__post_init__ for tw_price_1m, validated explicit exchange tokens in both self.market and every point.market against symbol venue and each other before coarsening (covering direct construction, v1/v2 roundtrips, journal/dual reload, and SQLite reads). Added exclude_symbols to withdraw_sessions, 3-tuple _live_symbols_cache with lock-free minute bare->proven index, unified get/to_public_dict/withdraw_sessions/withdraw_symbols/delete_symbols, and preserved historical bare-key reload without guessing and daily/v1/v2 schema invariance.",
+    "services/source_ingestion/intraday_snapshot_projection.py": "Added _projected_symbol(res) consuming ReconciliationResult.official_market through _normalize_market and checking _venue_market(res.symbol) consistency. Reads reconciled rows by exact source_symbol = _safe_symbol(res.symbol) with exact row symbol match (no bare fallback), writes a single venue-qualified key (e.g. 2330.TWSE, 6488.TPEX) with replace_sessions=(res.session_date,) for atomic single-write same-day replacement, withholds and withdraws by bare code when official_market is unknown/coarse/contradictory (or same-batch conflict), and supersedes stale venue/bare session data via withdraw_sessions(..., exclude_symbols=(projected_symbol,)). Extracts sha from minute_ref or source_refs['readmitted_rows_sha256'] and emits content_ref=intraday-store://tw_price_1m/<date>/<source_symbol>?sha256=<sha> so data, observed_at, path, and SHA are same-source.",
+    "services/source_ingestion/requirement_state.py": "Enforced proven .TWSE/.TPEX, symbol-field consistency, and explicit exchange contradiction rejection across row/metadata/default_market/extra_markets (connector, record_context) before coarse canonical_market_context strictly for tw_price_1m in _point_from_record and append_normalized_records (preserving base 6cc999ade7 precedence and whitespace stripping for daily and other datasets). Added keyword-only replace_sessions to _project_symbol and append_normalized_records (rejected on tw_price_daily) for atomic same-day minute session replacement preserving other dates, idempotency, and PIT observed_at protection. In LatestMarketSnapshot.__post_init__ for tw_price_1m, validated explicit exchange tokens in both self.market and every point.market against symbol venue and each other before coarsening. Added exclude_symbols to withdraw_sessions, 3-tuple _live_symbols_cache with lock-free minute bare->proven index, unified get/to_public_dict/withdraw_sessions/withdraw_symbols/delete_symbols, and preserved historical bare-key reload without guessing and daily/v1/v2 schema invariance.",
     "services/source_ingestion/routers/ingest_operations.py": "Moved snapshot.to_public_dict(requested_symbol=symbol) inside the existing try/except (MarketSnapshotStateError, RequirementStateError) block so any mismatched snapshot fails cleanly with 503 instead of 500. Route isolation for 1d, 1m, derived (5m/15m/30m/60m -> 404 not_stored_derive_on_read), and unsupported (2m -> 422) is unchanged.",
     "services/source_ingestion/tests/test_intraday_snapshot_projection.py": "Updated local fixture helper to _official_twse (OfficialRow with explicit .TWSE and market='TWSE') and added bare/valid alias equivalence and wrong-market 404 assertions.",
-    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "End-to-end tests across run_files/daily_bars and journal/sqlite/dual covering TWSE/TPEx unification, unknown/coarse/conflicting withholding, direct write rejections, quarantine withdrawal & readmit_after_refetch recovery, withdraw/delete_symbols & ambiguous dual-venue fail-closed reads, legacy bare reload, to_public_dict, daily/frequency invariance, market_snapshot_writer_samples(), PR #9080 66038b22be exchange-correction & explicit-exchange regressions, plus PR #9080 6ff971ef7d regressions for suffixed shard exact read (no bare fallback), coexisting bare shard no cross-contamination & tamper withhold/withdraw, crafted valid-checksum v1/v2 contradictory point.market roundtrip & journal/dual/sqlite reload rejection, and mixed default_market/connector/record_context conflict/compatible semantics.",
+    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "End-to-end tests across run_files/daily_bars and journal/sqlite/dual (54 cases) covering TWSE/TPEx unification, unknown/coarse/conflicting withholding, direct write rejections, quarantine withdrawal & readmit_after_refetch recovery, withdraw/delete_symbols & ambiguous dual-venue fail-closed reads, legacy bare reload, to_public_dict, daily/frequency invariance, market_snapshot_writer_samples(), PR #9080 66038b22be and 6ff971ef7d regressions, plus d9dd9692e3 regressions: same-key same-day atomic session replacement (single write, idempotency, multi-day retention, PIT observed_at, daily replace_sessions rejection) and daily/non-minute market precedence and whitespace-only connector handling with tw_price_1m contrast. Added autouse _close_sqlite_snapshot_backends fixture to close SQLite backends opened per test and avoid EMFILE under ulimit -n 1024.",
     "services/source_ingestion/tests/test_intraday_reconcile.py": "Adopted origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) cleanly with zero diff vs origin/dev: preserves the shared _official() default and keeps DEV-9's explicit venue='TWSE' fixtures on positive official rows while leaving failed/quarantined rows' null markets intact.",
     "services/source_ingestion/tests/test_intraday_backfill.py": "Fixture-only update: added explicit symbol_canonical/market='TWSE' to positive official rows in test_post_close_session_runs_single_session_only_and_normalizes_symbols and test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal.",
     "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py": "Fixture-only update: updated tw_price_1m SourceRecord metadata in test_compaction_keeps_tombstones_in_force to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions('2330', ...), get('2330', ...), compaction line-count, and reload assertions intact.",
@@ -165,25 +177,36 @@
   },
   "verification": {
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
-    "batch_1_intraday_and_grading": {
-      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
-      "passed": 284,
+    "batch_1a_symbol_identity": {
+      "verified_at_state": "d9dd9692e3 + working tree fix (replaces batch_1 symbol identity slice)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py --tb=short",
+      "passed": 54,
       "failed": 0,
       "skipped": 0,
       "warnings": 1,
-      "duration_seconds": 107.78,
+      "duration_seconds": 50.46,
       "exit_code": 0,
-      "note": "Includes 15 new remediation regression tests across journal/sqlite/dual modes with v1/v2 roundtrips, reload, and API checks (269 -> 284 passed); zero diff vs origin/dev on test_intraday_reconcile.py and test_intraday_paper_grading.py."
+      "note": "Includes 6 new three-mode regression cases for same-key same-day atomic replacement and daily/non-minute market precedence and whitespace handling; _close_sqlite_snapshot_backends fixture prevents EMFILE under ulimit -n 1024."
+    },
+    "batch_1b_intraday_and_grading": {
+      "verified_at_state": "d9dd9692e3 + working tree fix",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
+      "passed": 236,
+      "failed": 0,
+      "skipped": 0,
+      "warnings": 1,
+      "duration_seconds": 104.06,
+      "exit_code": 0,
+      "note": "Zero diff vs origin/dev on test_intraday_reconcile.py and test_intraday_paper_grading.py."
     },
     "batch_2_snapshot_isolation_and_state": {
-      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
+      "verified_at_state": "d9dd9692e3 + working tree fix",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py --tb=short",
       "passed": 79,
       "failed": 0,
       "skipped": 1,
       "warnings": 1,
-      "duration_seconds": 40.75,
+      "duration_seconds": 53.78,
       "exit_code": 0
     },
     "batch_2_callers_and_acceptance": {
@@ -250,13 +273,13 @@
       "exit_code": 0
     },
     "batch_4_repo_guards": {
-      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
-      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && git diff origin/dev...HEAD --check && git diff --check",
-      "duration_seconds": 33,
+      "verified_at_state": "d9dd9692e3 + working tree fix (diff_budget re-verified post-commit)",
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && git diff origin/dev...HEAD --check && git diff --check",
+      "duration_seconds": 54,
       "exit_code": 0
     },
     "protocol_witness_probe": {
-      "verified_at_state": "a2f771c052 (identical product/test tree after disjoint merge 6cc999ade7)",
+      "verified_at_state": "d9dd9692e3 + working tree fix",
       "command": "market_snapshot_writer_samples()",
       "keys": ["close_reconciliation", "collector_close", "official_daily", "tw_price_15m", "tw_price_15m_withdrawal", "tw_price_1m", "tw_price_1m_withdrawal", "tw_price_30m", "tw_price_30m_withdrawal", "tw_price_5m", "tw_price_5m_withdrawal", "tw_price_60m", "tw_price_60m_withdrawal"],
       "exit_code": 0
@@ -302,8 +325,8 @@
   "out_of_scope_legacy_test_fixtures": [],
   "requested_artifact_contract_additions": [],
   "residual_findings": [
-    "Remediated Codex reopen findings from PR #9080 head 6ff971ef7d (and preserved 66038b22be fixes): (1) project_reconciled_minute_snapshots reads reconciled rows by exact source_symbol = _safe_symbol(res.symbol) with exact row symbol match, emits content_ref using source_symbol and minute_ref/source_refs readmitted SHA with zero fallback to bare/other shards; (2) LatestMarketSnapshot.__post_init__ checks explicit exchange on self.market and every point.market before canonical_market_context coarsening; (3) append_normalized_records passes all supplied record_context/default_market/connector.metadata.market values via extra_markets without silent dropping/override while preserving fail-closed whitespace handling.",
-    "No product code changes outside declared task artifacts are required. Fresh offline verification: Batch 1 284 passed/0 failed (1 warning, 107.78s), Batch 2 79 passed/0 failed/1 skipped (1 warning, 40.75s), repo guards & diff checks exit 0, protocol witness ok. Dual-mode reload note: after a failed reload() on an appended corrupt journal line, journal view is cleared ({}) and SQLite retains only prior valid data (never resynced with the rejected line) while mismatch_count increments and reopening fails closed.",
+    "Remediated Codex reopen findings from PR #9080 head d9dd9692e3 (preserving 66038b22be and 6ff971ef7d fixes): (1) added replace_sessions on LatestMarketSnapshotStore._project_symbol / append_normalized_records (rejected on tw_price_daily) and passed replace_sessions=(res.session_date,) in project_reconciled_minute_snapshots for atomic single-write same-day replacement preserving other dates, idempotency, and PIT observed_at; (2) scoped multi-market extra_markets and whitespace-fail-closed extraction strictly to tw_price_1m, restoring exact base 6cc999ade7 precedence and whitespace stripping for daily and other datasets.",
+    "Added test-only autouse _close_sqlite_snapshot_backends fixture in test_intraday_snapshot_symbol_identity.py after the 54-case suite hit EMFILE under ulimit -n 1024 because LatestMarketSnapshotStore does not close SqliteSnapshotBackend until GC; out-of-scope snapshot_current_store.py was not modified. Fresh offline verification: batch_1a 54 passed (50.46s), batch_1b 236 passed (104.06s), batch_2 79 passed/1 skipped (53.78s), repo guards & protocol witness exit 0.",
     "Offline verification only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance and reconnection point."
   ]
 }

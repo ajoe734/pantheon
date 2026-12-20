@@ -56,10 +56,28 @@ from services.source_ingestion.tests.test_intraday_reconcile import (
     _quote,
     _store,
 )
+from services.source_ingestion.snapshot_current_store import SqliteSnapshotBackend
 from services.source_ingestion.tests.test_latest_market_snapshot import _ingest_prices, _load_source_main
+from services.source_ingestion.tw_close_reconcile import taipei_date
 
 CFG = load_config()
 MODES = ("journal", "sqlite", "dual")
+
+
+@pytest.fixture(autouse=True)
+def _close_sqlite_snapshot_backends(monkeypatch: pytest.MonkeyPatch):
+    """Close SQLite snapshot backends created during each test to avoid EMFILE under ulimit -n 1024."""
+    opened: list[SqliteSnapshotBackend] = []
+    orig_init = SqliteSnapshotBackend.__init__
+
+    def _tracking_init(self: SqliteSnapshotBackend, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        opened.append(self)
+
+    monkeypatch.setattr(SqliteSnapshotBackend, "__init__", _tracking_init)
+    yield
+    for backend in opened:
+        backend.close()
 
 
 def _get(client: TestClient, symbol: str, frequency: str | None = "1m"):
@@ -1292,3 +1310,344 @@ def test_mixed_market_parameters_reject_conflicts_and_accept_compatible_across_m
     _assert_accepted()
     snap.reload()
     _assert_accepted()
+
+
+def _daily_record(
+    symbol: str,
+    *,
+    day: str = DAY,
+    close: float = 104.0,
+    extra: dict[str, Any] | None = None,
+) -> Any:
+    norm: dict[str, Any] = {
+        "symbol": symbol,
+        "symbol_canonical": symbol,
+        "close": close,
+        "event_time": f"{day}T06:30:00Z",
+    }
+    if extra:
+        norm.update(extra)
+    return SimpleNamespace(
+        source_id="twse:official",
+        connector_id="tw-twse-tpex-official-market",
+        content_ref=f"tw-official://tw_price_daily/TWSE/2330/{day}",
+        is_rejected=False,
+        created_at=f"{day}T06:30:00Z",
+        metadata={"normalized_row": norm},
+    )
+
+
+def _journal_line_count(store: LatestMarketSnapshotStore) -> int:
+    return len(store.path.read_text(encoding="utf-8").splitlines()) if store.path.exists() else 0
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_same_key_same_day_reprojection_replaces_session_atomically_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    off = OfficialDaily([_official_with_market("2330.TWSE", market="TWSE")], [DAY])
+    bars1 = _bars("2330", DAY, close=104.0)
+    bars1[-2]["close"] = 103.25
+    istore.put_symbol_day("2330", DAY, bars1)
+
+    rep1: dict[str, Any] = {}
+    res1 = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW,
+        snapshot_store=snap,
+        projection_report=rep1,
+    )
+    assert [r.outcome for r in res1] == ["pass"]
+    assert rep1["projected_symbol_days"] == 1
+    assert rep1["updated_snapshot_count"] == 1
+    assert rep1["withdrawn"] == []
+    sha1 = res1[0].source_refs["minute"]["shard_sha256"]
+    ref1 = f"intraday-store://tw_price_1m/{DAY}/2330?sha256={sha1}"
+    body1 = _get(client, "2330").json()
+    assert body1["closes"][-2:] == [103.25, 104.0]
+    assert body1["lineage"]["content_refs"] == [ref1]
+
+    # Idempotent rerun of pass 1 produces zero writes and zero withdrawals.
+    lines_before_idem1 = _journal_line_count(snap) if mode != "sqlite" else None
+    rep1_idem: dict[str, Any] = {}
+    res1_idem = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=1),
+        snapshot_store=snap,
+        projection_report=rep1_idem,
+    )
+    assert [r.outcome for r in res1_idem] == ["pass"]
+    assert rep1_idem["updated_snapshot_count"] == 0
+    assert rep1_idem["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_idem1
+
+    # Pass 2: same venue (2330.TWSE) and same day with a missing bar (idx 269) and +100 volume on [-3].
+    bars2 = _bars("2330.TWSE", DAY, skip=(269,), close=104.0)
+    bars2[-3]["volume"] += 100
+    assert len(bars2) == 270
+    istore.put_symbol_day("2330.TWSE", DAY, bars2)
+    lines_before_pass2 = _journal_line_count(snap) if mode != "sqlite" else None
+
+    rep2: dict[str, Any] = {}
+    res2 = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=snap,
+        projection_report=rep2,
+    )
+    assert [r.outcome for r in res2] == ["pass"]
+    new_rows = read_reconciled_rows(istore, "2330.TWSE", DAY)
+    assert len(new_rows) == 270
+    assert [r["close"] for r in new_rows][-2:] == [100.5, 104.0]
+    assert rep2["projected_symbol_days"] == 1
+    assert rep2["updated_snapshot_count"] == 1
+    assert rep2["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_pass2 + 1
+
+    sha2 = res2[0].source_refs["minute"]["shard_sha256"]
+    assert sha2 != sha1
+    expected_ref2 = f"intraday-store://tw_price_1m/{DAY}/2330.TWSE?sha256={sha2}"
+    expected_closes = [r["close"] for r in new_rows][-60:]
+
+    def _assert_replaced() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+        base_resp = _get(client, "2330")
+        assert base_resp.status_code == 200, (mode, base_resp.text)
+        base_body = base_resp.json()
+        assert base_body["closes"] == expected_closes
+        assert base_body["closes"][-2:] == [100.5, 104.0]
+        assert 103.25 not in base_body["closes"]
+        assert base_body["lineage"]["content_refs"] == [expected_ref2]
+        assert base_body["observed_at"] == res2[0].bar_availability_ts
+        for alias in ("2330.TW", "2330.TWSE"):
+            alias_resp = _get(client, alias)
+            assert alias_resp.status_code == 200, (mode, alias, alias_resp.text)
+            alias_body = alias_resp.json()
+            assert alias_body["symbol"] == alias
+            assert _body_without_symbol(alias_body) == _body_without_symbol(base_body)
+        for bad in ("2330.TPEX", "2330.TWO"):
+            assert _get(client, bad).status_code == 404, (mode, bad)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_replaced()
+    snap.reload()
+    _assert_replaced()
+
+    # Idempotent rerun of pass 2 produces zero writes and zero withdrawals.
+    lines_before_idem2 = _journal_line_count(snap) if mode != "sqlite" else None
+    rep2_idem: dict[str, Any] = {}
+    res2_idem = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=10),
+        snapshot_store=snap,
+        projection_report=rep2_idem,
+    )
+    assert [r.outcome for r in res2_idem] == ["pass"]
+    assert rep2_idem["updated_snapshot_count"] == 0
+    assert rep2_idem["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_idem2
+
+    # Multi-session store: replacing day1 keeps day2 intact, writes once, and never backdates observed_at.
+    day2 = "2026-11-11"
+    multi_path = tmp_path / f"multi-{mode}.jsonl"
+    multi = LatestMarketSnapshotStore(multi_path, max_closes=600, store_mode=mode)
+    istore_multi = _store(tmp_path / "intraday-multi")
+    d1_old = _bars("2330", DAY, close=104.0)
+    d1_old[-2]["close"] = 103.25
+    d2_bars = _bars("2330", day2, close=110.0)
+    istore_multi.put_symbol_day("2330", DAY, d1_old)
+    istore_multi.put_symbol_day("2330", day2, d2_bars)
+    off_multi = OfficialDaily(
+        [
+            _official_with_market("2330.TWSE", market="TWSE", day=DAY, c=104.0),
+            _official_with_market(
+                "2330.TWSE", market="TWSE", day=day2, c=110.0, avail=f"{day2}T06:30:00Z"
+            ),
+        ],
+        [DAY, day2],
+    )
+    res_d1 = reconcile_day(
+        istore_multi, off_multi, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=multi
+    )
+    res_d2 = reconcile_day(
+        istore_multi,
+        off_multi,
+        day2,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(days=1),
+        snapshot_store=multi,
+    )
+    assert [r.outcome for r in res_d1] == ["pass"] and [r.outcome for r in res_d2] == ["pass"]
+    d1_old_sha = res_d1[0].source_refs["minute"]["shard_sha256"]
+    d2_sha = res_d2[0].source_refs["minute"]["shard_sha256"]
+    d2_ref = f"intraday-store://tw_price_1m/{day2}/2330?sha256={d2_sha}"
+
+    d1_new = _bars("2330.TWSE", DAY, skip=(269,), close=104.0)
+    d1_new[-3]["volume"] += 100
+    istore_multi.put_symbol_day("2330.TWSE", DAY, d1_new)
+    lines_before_multi_replace = _journal_line_count(multi) if mode != "sqlite" else None
+    rep_multi: dict[str, Any] = {}
+    res_d1_new = reconcile_day(
+        istore_multi,
+        off_multi,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=multi,
+        projection_report=rep_multi,
+    )
+    assert [r.outcome for r in res_d1_new] == ["pass"]
+    assert rep_multi["updated_snapshot_count"] == 1
+    assert rep_multi["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(multi) == lines_before_multi_replace + 1
+    d1_new_sha = res_d1_new[0].source_refs["minute"]["shard_sha256"]
+    d1_new_ref = f"intraday-store://tw_price_1m/{DAY}/2330.TWSE?sha256={d1_new_sha}"
+
+    def _assert_multi() -> None:
+        s = multi.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET)
+        assert s is not None
+        assert len(s.points) == 541
+        d1_pts = [p for p in s.points if taipei_date(p.event_time) == DAY]
+        d2_pts = [p for p in s.points if taipei_date(p.event_time) == day2]
+        assert len(d1_pts) == 270
+        assert len(d2_pts) == 271
+        assert [p.close for p in d1_pts][-2:] == [100.5, 104.0]
+        assert {p.content_ref for p in d1_pts} == {d1_new_ref}
+        assert all(d1_old_sha not in p.content_ref for p in d1_pts)
+        assert {p.content_ref for p in d2_pts} == {d2_ref}
+        assert s.observed_at == res_d2[0].bar_availability_ts
+        if mode == "dual":
+            assert multi.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_multi()
+    multi.reload()
+    _assert_multi()
+
+    lines_before_multi_idem = _journal_line_count(multi) if mode != "sqlite" else None
+    rep_multi_idem: dict[str, Any] = {}
+    reconcile_day(
+        istore_multi,
+        off_multi,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=8),
+        snapshot_store=multi,
+        projection_report=rep_multi_idem,
+    )
+    assert rep_multi_idem["updated_snapshot_count"] == 0
+    assert rep_multi_idem["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(multi) == lines_before_multi_idem
+
+    with pytest.raises(MarketSnapshotStateError, match="daily snapshots are not replaced by session"):
+        multi.append_normalized_records(
+            [_daily_record("2330.TWSE")],
+            ingest_run_id="daily-replace-reject",
+            dataset=DAILY_SNAPSHOT_DATASET,
+            replace_sessions=(DAY,),
+        )
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_daily_and_other_datasets_preserve_market_precedence_and_whitespace_across_modes(
+    tmp_path: Path, mode: str
+) -> None:
+    store = LatestMarketSnapshotStore(tmp_path / f"daily-{mode}.jsonl", store_mode=mode)
+
+    # 1. Daily with whitespace-only connector.metadata.market strips to empty and succeeds with market=None.
+    b1 = store.append_normalized_records(
+        [_daily_record("2330.TWSE", day="2026-11-10", close=104.0)],
+        ingest_run_id="daily-ws",
+        connector=SimpleNamespace(metadata={"market": "  "}),
+        dataset=DAILY_SNAPSHOT_DATASET,
+    )
+    assert b1["accepted_record_count"] == 1
+    assert b1["updated_snapshot_count"] == 1
+
+    # 2. Daily with record_context=("rc-tw", "TW") takes precedence over default_market="US" and connector="US".
+    b2 = store.append_normalized_records(
+        [_daily_record("2330.TWSE", day="2026-11-11", close=105.0)],
+        ingest_run_id="daily-rc-fallback",
+        record_context=[("rc-tw", "TW")],
+        default_market="US",
+        connector=SimpleNamespace(metadata={"market": "US"}),
+        dataset=DAILY_SNAPSHOT_DATASET,
+    )
+    assert b2["accepted_record_count"] == 1
+    assert b2["updated_snapshot_count"] == 1
+
+    # 3. Daily with default_market="TW" takes precedence over connector.metadata.market="US".
+    b3 = store.append_normalized_records(
+        [_daily_record("2330.TWSE", day="2026-11-12", close=106.0)],
+        ingest_run_id="daily-def-over-conn",
+        default_market="TW",
+        connector=SimpleNamespace(metadata={"market": "US"}),
+        dataset=DAILY_SNAPSHOT_DATASET,
+    )
+    assert b3["accepted_record_count"] == 1
+    assert b3["updated_snapshot_count"] == 1
+
+    def _assert_daily() -> None:
+        snap = store.get("2330.TWSE", DAILY_SNAPSHOT_DATASET)
+        assert snap is not None
+        assert len(snap.points) == 3
+        by_run = {p.ingest_run_id: p for p in snap.points}
+        assert by_run["daily-ws"].market is None
+        assert by_run["rc-tw"].market == "TW"
+        assert by_run["daily-def-over-conn"].market == "TW"
+        if mode == "dual":
+            assert store.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_daily()
+    store.reload()
+    _assert_daily()
+
+    # Contrast: tw_price_1m still rejects whitespace-only connector market and conflicting mixed contexts.
+    m1 = store.append_normalized_records(
+        [_minute_record("2330.TWSE")],
+        ingest_run_id="min-ws",
+        connector=SimpleNamespace(metadata={"market": "  "}),
+        dataset=MINUTE_SNAPSHOT_DATASET,
+    )
+    m2 = store.append_normalized_records(
+        [_minute_record("2330.TWSE")],
+        ingest_run_id="min-mix",
+        record_context=[("rc-tw", "TW")],
+        default_market="US",
+        dataset=MINUTE_SNAPSHOT_DATASET,
+    )
+    assert m1["accepted_record_count"] == 0
+    assert m2["accepted_record_count"] == 0
+    assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+    store.reload()
+    assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None

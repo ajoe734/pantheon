@@ -146,6 +146,7 @@ def project_reconciled_minute_snapshots(
             ingest_run_id=ingest_run_id or f"intraday-reconcile-{res.session_date}",
             observed_at=observed_at,
             dataset=MINUTE_SNAPSHOT_DATASET,
+            replace_sessions=(res.session_date,),
         )
         projected += 1
         updated += int(batch["updated_snapshot_count"])
