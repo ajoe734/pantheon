@@ -333,3 +333,32 @@ def test_state_step_does_not_synthesize_missing_pair_shas(tmp_path, inputs, expe
     assert recorded["env"] == {"ACCEPTANCE_EXPECTED_PERSONA_IDS": "iso-only", **expected_shas}
     assert "::add-mask::iso-only" in stdout.splitlines()
     assert all("iso-only" not in line for line in (stdout + "\n" + stderr).splitlines() if not line.startswith("::add-mask::"))
+
+
+def test_state_step_masks_multiline_persona_tokens_safely(tmp_path):
+    recorded, stdout, stderr = _run_state_step(
+        tmp_path,
+        event_name="workflow_dispatch",
+        ref="refs/heads/dev",
+        event_payload={
+            "inputs": {
+                "isolated_persona_ids": "iso-line1\niso-line2, iso-line3",
+                "expected_bff_sha": "a" * 40,
+                "expected_fe_sha": "b" * 40,
+            }
+        },
+    )
+    assert recorded["env"] == {
+        "ACCEPTANCE_EXPECTED_PERSONA_IDS": "iso-line1\niso-line2, iso-line3",
+        "ACCEPTANCE_BACKEND_SHA": "a" * 40,
+        "ACCEPTANCE_FRONTEND_SHA": "b" * 40,
+    }
+    non_empty = [line for line in stdout.splitlines() if line]
+    assert non_empty and all(line.startswith("::add-mask::") for line in non_empty)
+    assert "::add-mask::iso-line1" in non_empty
+    assert "::add-mask::iso-line2, iso-line3" in non_empty
+    assert "::add-mask::iso-line2" in non_empty
+    assert "::add-mask::iso-line3" in non_empty
+    unmasked = [line for line in (stdout + "\n" + stderr).splitlines() if not line.startswith("::add-mask::")]
+    for token in ("iso-line1", "iso-line2", "iso-line3"):
+        assert all(token not in line for line in unmasked)

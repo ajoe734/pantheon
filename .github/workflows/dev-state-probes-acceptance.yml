@@ -120,8 +120,12 @@ jobs:
               inputs = {}
           personas = inputs.get("isolated_persona_ids")
           if isinstance(personas, str) and personas.strip() and "\0" not in personas:
-              tokens = {line.strip() for line in personas.splitlines() if line.strip()}
-              tokens.update(part.strip() for part in personas.split(",") if part.strip())
+              tokens = set()
+              for line in personas.splitlines():
+                  stripped = line.strip()
+                  if stripped:
+                      tokens.add(stripped)
+                      tokens.update(part.strip() for part in stripped.split(",") if part.strip())
               with os.fdopen(3, "w", encoding="utf-8", closefd=False) as mask_out:
                   for token in sorted(tokens, key=len, reverse=True):
                       mask_out.write(f"::add-mask::{token}\n")
