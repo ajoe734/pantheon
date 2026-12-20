@@ -1993,6 +1993,12 @@ def _is_test_excerpt(item: Mapping[str, Any]) -> bool:
     return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
 
 
+def _has_visible_test_id(item: Mapping[str, Any]) -> bool:
+    """True when both case-file and cited-evidence probes detect the test marker on the item's id."""
+    blob = " ".join(str(item.get(k) or "") for k in ("item_id", "source_id")).lower()
+    return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
+
+
 def _is_explicit_test_ref(value: Any) -> bool:
     low = str(value or "").strip().lower()
     if not low:
@@ -2129,6 +2135,16 @@ def _evidence_page_key(item: Mapping[str, Any]) -> str:
     return "item:" + str(item.get("item_id") or "")
 
 
+def _raw_evidence_page_key(item: Mapping[str, Any]) -> str:
+    """Exact probe-parity page key (without URL normalization) for inflation safety checks."""
+    citations = item.get("citations")
+    first_citation = citations[0] if isinstance(citations, list) and citations else None
+    for value in (item.get("page_ref"), first_citation, item.get("source_id")):
+        if value:
+            return "ref:" + str(value)
+    return "item:" + str(item.get("item_id") or "")
+
+
 def _evidence_text_key(item: Mapping[str, Any]) -> str:
     return " ".join(str(item.get("excerpt") or "").lower().split())
 
@@ -2253,7 +2269,38 @@ def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> 
         text_to_edge.values(),
         key=lambda e: (0 if text_matched[_evidence_text_key(e[3])] else 1, -e[1], e[2]),
     )
-    return [edge[3] for edge in selected_edges]
+    selected = [edge[3] for edge in selected_edges]
+    selected_item_ids = {str(item.get("item_id") or "") for item in selected}
+    selected_texts = {_evidence_text_key(item) for item in selected}
+    selected_raw_pages = {_raw_evidence_page_key(item) for item in selected}
+
+    fallback_tail: list[tuple[int, float, int, dict]] = []
+    for idx, item in enumerate(candidates):
+        if _is_test_excerpt(item):
+            continue
+        if str(item.get("page_ref") or "").strip():
+            continue
+        item_id = str(item.get("item_id") or "")
+        if item_id in selected_item_ids:
+            continue
+        text_key = _evidence_text_key(item)
+        if not text_key or text_key in selected_texts:
+            continue
+        if _raw_evidence_page_key(item) not in selected_raw_pages:
+            continue
+        is_match = _matched_evidence_term(str(item.get("excerpt") or ""), terms) is not None
+        fallback_tail.append((0 if is_match else 1, -_candidate_score(item), idx, item))
+
+    fallback_tail.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    for _match_rank, _neg_score, _idx, item in fallback_tail:
+        item_id = str(item.get("item_id") or "")
+        text_key = _evidence_text_key(item)
+        if item_id in selected_item_ids or text_key in selected_texts:
+            continue
+        selected.append(item)
+        selected_item_ids.add(item_id)
+        selected_texts.add(text_key)
+    return selected
 
 
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
@@ -2305,6 +2352,7 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
     mode = str(resp.get("retrieval_mode") or "unreported")
     terms = [str(t) for t in [*question["keyword_terms"], *question["mechanism_terms"]] if t]
     candidates: list[dict] = []
+    visible_test_candidates: list[dict] = []
     for res in resp.get("results") or []:
         matched_list = list(res.get("matched_items") or [])
         if (
@@ -2326,8 +2374,7 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             raw_excerpt = _first_non_empty_text(
                 m.get("excerpt"), m.get("text"), m.get("summary"), res.get("answer_context")
             )
-            if _is_raw_test_source(sid, m, res, raw_excerpt):
-                continue
+            is_raw_test = _is_raw_test_source(sid, m, res, raw_excerpt)
             excerpt = _select_evidence_excerpt(raw_excerpt, budgets.max_excerpt_chars, terms)
             if not excerpt.strip():
                 continue
@@ -2337,13 +2384,28 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                 if isinstance(raw_citations, (list, tuple)) and raw_citations
                 else ([m["citation_label"]] if m.get("citation_label") else [])
             )
-            candidates.append(_item("evidence", "search_excerpt", "search", sid, excerpt,
-                                    score=res.get("relevance_score"), mode=mode, budgets=budgets,
-                                    citations=citations,
-                                    evidence_bundle_id=res.get("evidence_bundle_id"),
-                                    subject_fields={"search_query": query},
-                                    page_ref=_page_ref(m, res)))
-    g.items.extend(_select_evidence_items(candidates, terms))
+            built = _item("evidence", "search_excerpt", "search", sid, excerpt,
+                          score=res.get("relevance_score"), mode=mode, budgets=budgets,
+                          citations=citations,
+                          evidence_bundle_id=res.get("evidence_bundle_id"),
+                          subject_fields={"search_query": query},
+                          page_ref=_page_ref(m, res))
+            if is_raw_test:
+                if _has_visible_test_id(built):
+                    visible_test_candidates.append(built)
+                continue
+            candidates.append(built)
+    selected = _select_evidence_items(candidates, terms)
+    if selected:
+        g.items.extend(selected)
+    elif visible_test_candidates:
+        seen_test_ids: set[str] = set()
+        for item in visible_test_candidates:
+            item_id = str(item.get("item_id") or "")
+            if item_id in seen_test_ids:
+                continue
+            seen_test_ids.add(item_id)
+            g.items.append(item)
     if resp.get("results_incomplete") is True:
         raw_reason = str(resp.get("incomplete_reason") or "").strip()
         reason_code = (

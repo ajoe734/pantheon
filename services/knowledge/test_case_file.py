@@ -2986,3 +2986,272 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
                 self.assertEqual(v_zh["verdict"], expected_verdict)
                 self.assertEqual(v_zh["distinct_pages"], 3)
                 self.assertEqual(v_zh["term_matches"], expected_matches)
+
+    def test_shared_fallback_citation_preserves_distinct_excerpts_without_inflating_probe(self):
+        probe = _load_case_file_relevance_probe()
+        # 1. Three distinct excerpts with empty page_ref and identical fallback citation stay present
+        #    while the unmodified probe still counts them as 1 page (not_relevant).
+        shared_three = [
+            {
+                "result_id": f"shared-{i}",
+                "relevance_score": 0.9 - i * 0.01,
+                "citations": ["Shared hypothesis title"],
+                "matched_items": [
+                    {
+                        "object_id": f"ko-shared-{i}",
+                        "excerpt": f"2330 research observation number {i}",
+                    }
+                ],
+            }
+            for i in range(1, 4)
+        ]
+        out_shared, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": shared_three},
+        )
+        shared_items = out_shared["groups"]["evidence"]["items"]
+        self.assertEqual(
+            {i["source_id"] for i in shared_items},
+            {"ko-shared-1", "ko-shared-2", "ko-shared-3"},
+        )
+        v_shared = probe._judge(out_shared)
+        self.assertEqual(v_shared["verdict"], "not_relevant")
+        self.assertEqual(v_shared["excerpts"], 3)
+        self.assertEqual(v_shared["distinct_pages"], 1)
+
+        # 2. High-scored shared-citation fallback items never crowd out lower-scored distinct pages.
+        crowded = [
+            {
+                "result_id": f"hi-{i}",
+                "relevance_score": 0.99 - i * 0.01,
+                "citations": ["Shared hypothesis title"],
+                "matched_items": [
+                    {
+                        "object_id": f"ko-hi-{i}",
+                        "excerpt": f"2330 shared citation excerpt {i}",
+                    }
+                ],
+            }
+            for i in range(6)
+        ] + [
+            {
+                "result_id": f"lo-{i}",
+                "relevance_score": 0.50 - i * 0.01,
+                "citations": [f"doc:lo-{i}"],
+                "matched_items": [
+                    {
+                        "object_id": f"ko-lo-{i}",
+                        "source_dedupe_key": f"https://news.example/p-{i}",
+                        "excerpt": (
+                            f"2330 distinct page commentary {i}"
+                            if i < 3
+                            else "Global shipping update"
+                        ),
+                    }
+                ],
+            }
+            for i in range(1, 4)
+        ]
+        out_crowded, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": crowded},
+        )
+        crowded_items = out_crowded["groups"]["evidence"]["items"]
+        self.assertEqual(len(crowded_items), 8)
+        primary_sources = {i["source_id"] for i in crowded_items[:4]}
+        self.assertTrue({"ko-lo-1", "ko-lo-2", "ko-lo-3"}.issubset(primary_sources))
+        self.assertTrue(primary_sources & {f"ko-hi-{i}" for i in range(6)})
+        v_crowded = probe._judge(out_crowded)
+        self.assertEqual(v_crowded["verdict"], "relevant")
+        self.assertEqual(v_crowded["distinct_pages"], 4)
+        self.assertGreaterEqual(v_crowded["term_matches"], 2)
+
+        # 3. Negative guards: duplicate excerpt text collapses to 1, and citation-only URL variants
+        #    with different raw strings still collapse so probe distinct_pages is never inflated.
+        dup_text = [
+            {
+                "result_id": f"dt-{i}",
+                "relevance_score": 0.9 - i * 0.01,
+                "citations": ["Shared hypothesis title"],
+                "matched_items": [
+                    {
+                        "object_id": f"ko-dt-{i}",
+                        "excerpt": "2330 identical repeated observation",
+                    }
+                ],
+            }
+            for i in range(3)
+        ]
+        out_dup_text, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": dup_text},
+        )
+        self.assertEqual(len(out_dup_text["groups"]["evidence"]["items"]), 1)
+
+        url_variants = [
+            {
+                "result_id": "uv-1",
+                "relevance_score": 0.9,
+                "citations": ["https://news.example"],
+                "matched_items": [
+                    {
+                        "object_id": "ko-uv-1",
+                        "excerpt": "2330 earnings summary variant one",
+                    }
+                ],
+            },
+            {
+                "result_id": "uv-2",
+                "relevance_score": 0.8,
+                "citations": ["https://news.example/"],
+                "matched_items": [
+                    {
+                        "object_id": "ko-uv-2",
+                        "excerpt": "2330 capex update variant two",
+                    }
+                ],
+            },
+            {
+                "result_id": "uv-3",
+                "relevance_score": 0.7,
+                "citations": ["https://news.example/other"],
+                "matched_items": [
+                    {
+                        "object_id": "ko-uv-3",
+                        "excerpt": "Foreign exchange daily note",
+                    }
+                ],
+            },
+        ]
+        out_uv, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": url_variants},
+        )
+        uv_items = out_uv["groups"]["evidence"]["items"]
+        self.assertEqual(len(uv_items), 2)
+        v_uv = probe._judge(out_uv)
+        self.assertEqual(v_uv["verdict"], "not_relevant")
+        self.assertEqual(v_uv["distinct_pages"], 2)
+
+    def test_lone_visible_test_id_retained_for_audit_while_hidden_and_mixed_stay_excluded(self):
+        probe = _load_case_file_relevance_probe()
+        # 1. Sole ID-marked test result stays visible in groups.evidence.items for audit/probe rejection.
+        lone_id_marked = [
+            {
+                "result_id": "ko-l12-e2e-1",
+                "relevance_score": 0.85,
+                "citations": ["news-2330"],
+                "answer_context": "台積電 (2330) 月營收",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "ko-l12-e2e-1",
+                        "content_ref": "urn:news:2330",
+                        "citation_label": "news-2330",
+                    }
+                ],
+            }
+        ]
+        out_lone, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": lone_id_marked},
+        )
+        lone_items = out_lone["groups"]["evidence"]["items"]
+        self.assertEqual([i["source_id"] for i in lone_items], ["ko-l12-e2e-1"])
+        v_lone = probe._judge(out_lone)
+        self.assertEqual(v_lone["verdict"], "not_relevant")
+        self.assertEqual(v_lone["excerpts"], 0)
+        self.assertEqual(v_lone["distinct_pages"], 0)
+
+        # 2. Hidden test sources (markers absent from item_id/source_id) are still dropped unconditionally.
+        for label, hidden_res in (
+            (
+                "fixture_content_ref",
+                {
+                    "result_id": "ko-clean-1",
+                    "relevance_score": 0.85,
+                    "citations": ["doc:clean-1"],
+                    "answer_context": "2330 quarterly earnings",
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-clean-1",
+                            "content_ref": "fixture://source/protocol",
+                        }
+                    ],
+                },
+            ),
+            (
+                "metadata_is_test",
+                {
+                    "result_id": "ko-clean-2",
+                    "relevance_score": 0.85,
+                    "citations": ["doc:clean-2"],
+                    "answer_context": "2330 quarterly earnings",
+                    "metadata": {"is_test": True},
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-clean-2",
+                            "content_ref": "https://news.example/clean-2",
+                        }
+                    ],
+                },
+            ),
+            (
+                "excerpt_only_marker",
+                {
+                    "result_id": "ko-clean-3",
+                    "relevance_score": 0.85,
+                    "citations": ["doc:clean-3"],
+                    "answer_context": "fixture 2330 quarterly earnings",
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-clean-3",
+                            "content_ref": "https://news.example/clean-3",
+                        }
+                    ],
+                },
+            ),
+        ):
+            with self.subTest(hidden=label):
+                out_hidden, _ = self._compose_with_search(
+                    subject(underlyings=("2330",)),
+                    {"retrieval_mode": "hybrid", "results": [hidden_res]},
+                )
+                self.assertEqual(out_hidden["groups"]["evidence"]["items"], [])
+                self.assertEqual(probe._judge(out_hidden)["verdict"], "not_relevant")
+
+        # 3. ID-marked test result paired with real non-test results stays excluded.
+        real_two = [
+            {
+                "result_id": "real-1",
+                "relevance_score": 0.7,
+                "citations": ["doc:real-1"],
+                "answer_context": "2330 foundry utilization",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "real-1",
+                        "content_ref": "https://news.example/real-1",
+                    }
+                ],
+            },
+            {
+                "result_id": "real-2",
+                "relevance_score": 0.6,
+                "citations": ["doc:real-2"],
+                "answer_context": "台積電資本支出展望",
+                "matched_items": [
+                    {
+                        "knowledge_object_id": "real-2",
+                        "content_ref": "https://news.example/real-2",
+                    }
+                ],
+            },
+        ]
+        out_mixed, _ = self._compose_with_search(
+            subject(underlyings=("2330",)),
+            {"retrieval_mode": "hybrid", "results": [*lone_id_marked, *real_two]},
+        )
+        self.assertEqual(
+            [i["source_id"] for i in out_mixed["groups"]["evidence"]["items"]],
+            ["real-1", "real-2"],
+        )
+        self.assertEqual(probe._judge(out_mixed)["verdict"], "not_relevant")
