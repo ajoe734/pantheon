@@ -501,3 +501,64 @@ def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_
     with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
         resolve({**binding, "binding": "governed_reference"})
     assert exc.value.code == "pinned_price_adjustment_unavailable"
+
+
+def _write_marker(root: Path, version: str) -> None:
+    (root / ".research_store_version.json").write_text(json.dumps({"store_version_id": version}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("version", ["v-one", "v-two", None])
+def test_resolved_dataset_records_carry_the_store_version_actually_read(tmp_path, version):
+    """RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV: same data under different version markers keeps the gmd id
+    and the values; the version field is the one read from the configured store root."""
+    import socket
+
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+
+    root = tmp_path / "market_data_store"
+    build_store(root, days=70)
+    if version:
+        _write_marker(root, version)
+    expected = version or "working:" + socket.gethostname()
+    resolve = build_dataset_resolver(_env(tmp_path), now=lambda: NOW)
+    plain = resolve({"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW", "2317.TW"]})
+    pinned = resolve({"dataset_id": plain["snapshot_id"], "symbols": ["2330.TW", "2317.TW"]})
+    whole = resolve({"dataset_id": plain["snapshot_id"], "symbols": ["2317.TW", "2330.TW"], "scope": wiring.WHOLE_MARKET_SCOPE})
+    for resolved in (plain, pinned, whole):
+        assert resolved["store_version_id"] == expected
+        assert resolved["snapshot_id"] == plain["snapshot_id"]
+    assert plain["records"] == pinned["records"]
+
+
+def test_gate_dataset_keeps_the_store_version_next_to_compiled_dataset_ref(tmp_path, monkeypatch):
+    from services.research import template_demand_search as consumer
+    from services.research.tests.test_template_demand_search import _owner_window, _settled_market
+
+    seen = {}
+    for name in ("one", "two"):
+        base = tmp_path / name
+        base.mkdir()
+        days = _settled_market(base / "market_data_store", "2026-12-09")
+        _write_marker(base / "market_data_store", "v-" + name)
+        monkeypatch.setattr(consumer, "attest_daily_bars_window",
+                            lambda root, sessions, *, symbols=None: _owner_window(list(sessions), flag=True))
+        as_of = datetime.fromisoformat(days[-1] + "T06:00:00+00:00") + timedelta(days=1)
+        seen[name] = wiring.build_gate_dataset_resolver(_env(base), now=lambda: as_of)(
+            {"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "scope": wiring.WHOLE_MARKET_SCOPE})
+    for name, resolved in seen.items():
+        assert resolved["store_version_id"] == "v-" + name
+        assert resolved["compiled_dataset_ref"] == wiring.GOVERNED_MARKET_DATASET_ID
+    assert seen["one"]["dataset_id"] == seen["two"]["dataset_id"]
+    assert seen["one"]["records"] == seen["two"]["records"]
+
+
+def test_unreadable_marker_stops_the_card_resolvers(tmp_path):
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+
+    root = tmp_path / "market_data_store"
+    build_store(root, days=70)
+    (root / ".research_store_version.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        build_dataset_resolver(_env(tmp_path), now=lambda: NOW)(
+            {"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW"]})

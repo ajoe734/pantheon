@@ -1,0 +1,342 @@
+{
+  "task_id": "DEV-FIX-9A3336D32F423D60",
+  "shared_issue": "postgres-disposable-fixture-image",
+  "origin_card": {
+    "task_id": "DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2",
+    "pr": 9024,
+    "head_sha": "913824b0232404610397a91bd6ae7d4949e2961c"
+  },
+  "origin_card_reentry": "This task does not modify DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2, PR #9024, or any W4 file. After this PR (#9026) merges to dev, DISCOVERY-W4-HOSTED-ACCEPTANCE-20261110-DEV-2 syncs/updates its branch from dev and re-verifies in CI.",
+  "base_verification": {
+    "requested_dev_ref": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+    "actual_origin_dev_sha": "54aed7b7dae116c5fd209d2063553b1349ddfb8d",
+    "dev_relationship": "fdbf31585b30bd4de9925adf23948daaab0606fd is an ancestor of origin/dev (54aed7b7dae116c5fd209d2063553b1349ddfb8d).",
+    "pr_9023_reference": "PR #9023 (DEV-FIX-D855C1DF71D28867, state=OPEN at head dec38de0820e047bd6342d1dc9df2fdb0ed3389b) verified public.ecr.aws/docker/library/postgres:16-alpine and mirror.gcr.io/library/postgres:16-alpine as digest-identical copies of Docker Official Image postgres:16-alpine; this card does not modify PR #9023 or .github/workflows/branch-ci.yml.",
+    "resynced_origin_dev_sha": "1280d650dd9d9ce6bf6519dc5f37945621f7543b",
+    "resync_merge_commit": "3465871289783dff1e3294420f73d819724390e7",
+    "pr_9027_merge_commit": "11e40b0922565f545438180e84e9aa2fcfe2d454",
+    "pr_9027_status": "MERGED at 2026-12-16T23:41:00Z; verified ancestor of origin/dev (1280d650dd9d9ce6bf6519dc5f37945621f7543b).",
+    "pr_9023_merge_commit": "582a677dd31f7605f5d07a36059440d186381770",
+    "pr_9023_status": "MERGED at 2026-12-17T09:15:16Z; verified ancestor of origin/dev (1280d650dd9d9ce6bf6519dc5f37945621f7543b).",
+    "latest_synced_origin_dev_sha": "b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c",
+    "latest_resync_merge_commit": "7e877e5a79db79b8375121d52ff16c607410209c",
+    "post_9055_synced_origin_dev_sha": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
+    "post_9055_resync_merge_commit": "3d376b0e78977578aae3754217f2d0a2784af5b1",
+    "pr_9055_merge_commit": "3565db14a68c8d7e63f4f937addaefb0d05bffa8",
+    "pr_9055_status": "MERGED; DEV-FIX-3389937FFDF6D04E pinned observation clock in scripts/test_verify_evolution_owner_recount.py; verified ancestor of origin/dev.",
+    "post_9056_synced_origin_dev_sha": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
+    "post_9056_resync_merge_commit": "99dc24848151c99f0a4d456d89b6eff292197057",
+    "pr_9056_merge_commit": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
+    "pr_9056_status": "MERGED at 2026-12-18T06:00:16Z; DEV-FIX-21F9DCB5A972B024 fixed market run file reader inventory and dual-write cleanup; verified ancestor of origin/dev without cross-task edits."
+  },
+  "prior_review_and_return_history": {
+    "prior_head_sha": "bd7f12d022c9c76187d9eacfb00ce1981a60c29f",
+    "prior_codex_approval": {
+      "review_id": "PRR_kwDOR5tTNs8AAAABfGL__Q",
+      "submitted_at": "2026-12-16T22:50:04Z",
+      "reviewer": "Codex"
+    },
+    "prior_ci_run_49922583511": {
+      "run_id": 49922583511,
+      "head_sha": "bd7f12d022c9c76187d9eacfb00ce1981a60c29f",
+      "failing_job": "Test sweep (shard 0) (153865533114): 499 passed, 1 failed — scripts/test_migrate_ingest_receipts.py::test_retention_runs_on_the_write_path_once_a_day (fixed historical ingest-000003 timestamp exceeded 30-day retention after 2026-12-16T21:36:01Z), causing aggregator Service suites (153880267720) to fail.",
+      "passing_jobs": [
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Classify docs-only change",
+        "Python packaging provision",
+        "Test inventory guard",
+        "Service suites (misc)",
+        "Service suites (postgres)",
+        "Service suites (runtime)",
+        "Service suites (heavy installs)",
+        "Test sweep (shard 1)",
+        "Research suite",
+        "Smoke acceptance"
+      ]
+    },
+    "auto_integrator_return": {
+      "reopened_at": "2026-12-16T22:56:25Z",
+      "requeued_at": "2026-12-16T22:59:27Z",
+      "intent_id": "review-requeue-56a3318b9e001eeb5f101d4b5529e3479524f2e7c943a31df0ed2d5bcb20fc1a",
+      "reason": "Auto-integrator source-owned return (ci-red) due to Test sweep (shard 0) failure."
+    },
+    "upstream_resolution": "PR #9027 (DEV-FIX-449ECB9ED73EB315, merge commit 11e40b0922565f545438180e84e9aa2fcfe2d454) fixed the retention test clock and landed on dev before this resync; task code and test files from bd7f12d022 remain byte-identical.",
+    "reopen_6ee6abea53": {
+      "head_sha": "6ee6abea533c1c40632e654a647f5f651f305f02",
+      "reviewer": "Codex",
+      "review_id": "PRR_kwDOR5tTNs8AAAABfbw5IA",
+      "recorded_at": "2026-12-18T03:54:30Z",
+      "ci_run_id": 50216373816,
+      "failing_job": "Test sweep (shard 1) (154873362713): 467 passed, 1 failed — scripts/test_verify_evolution_owner_recount.py::test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps line 5001 (hardcoded 2026-12-18T03:00:00Z expired), causing aggregator Service suites (154881918111) to fail; all other jobs including Service suites (misc), Service suites (postgres), Test sweep (shard 0), and Smoke acceptance passed.",
+      "upstream_resolution": "PR #9055 (DEV-FIX-3389937FFDF6D04E, merge commit 3565db14a68c8d7e63f4f937addaefb0d05bffa8) pinned the observation clock in recount test and landed on dev; task code and test files remain byte-identical to bd7f12d022 and 6ee6abea53."
+    }
+  },
+  "failure_analysis": {
+    "run_49902233613": {
+      "pr": 9024,
+      "head_sha": "913824b0232404610397a91bd6ae7d4949e2961c",
+      "misc_job_153794568094": {
+        "fixture": "services/trade_journey/test_hosted_lifecycle_probe.py::signal_pg_dsn (imported by services/execution/lean_runtime/test_retirement_release_history.py)",
+        "first_error": "ERROR at setup of test_cli_reads_release_signals_across_the_first_telemetry_batch[None-0-failures0] — subprocess.CalledProcessError on docker run --rm -d ... postgres:16-alpine returned exit status 125",
+        "counts": "2021 passed, 31 skipped, 5 errors, 180 subtests passed",
+        "unconfirmable_cause_note": "Exact Docker daemon stderr for job 153794568094 is unconfirmable from that job's log alone because subprocess.run(..., check=True, capture_output=True) hid stderr inside CalledProcessError; in the same run, Service suites (postgres) (153794568090) and Smoke acceptance (153794568490) failed Initialize containers on Docker Hub pulls with 'toomanyrequests: too many failed login attempts for username or IP address'."
+      },
+      "unrelated_test_sweep_shard_1_153794568271": {
+        "test": "scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only",
+        "error": "exit 125 on docker run ... redis:7-alpine: Head \"https://registry-1.docker.io/v2/library/redis/manifests/7-alpine\": unauthorized: incorrect username or password",
+        "classification": "unrelated_out_of_scope"
+      }
+    },
+    "run_49904323313": {
+      "pr": 9023,
+      "head_sha": "629b628aa52244563d941cb2a0f43de91d7ae554",
+      "misc_job_153803134184": {
+        "fixture": "services/trade_journey/test_hosted_lifecycle_probe.py::signal_pg_dsn (imported by services/execution/lean_runtime/test_retirement_release_history.py)",
+        "first_error": "ERROR at setup of test_cli_reads_release_signals_across_the_first_telemetry_batch[None-0-failures0] — subprocess.CalledProcessError on docker run --rm -d ... postgres:16-alpine returned exit status 125",
+        "counts": "2021 passed, 31 skipped, 5 errors, 180 subtests passed",
+        "unconfirmable_cause_note": "Exact Docker daemon stderr for job 153803134184 is likewise unconfirmable from CalledProcessError alone."
+      },
+      "unrelated_test_sweep_shard_1_153803134388": {
+        "test": "scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only",
+        "error": "exit 125 on docker run ... redis:7-alpine: Head \"https://registry-1.docker.io/v2/library/redis/manifests/7-alpine\": unauthorized: incorrect username or password",
+        "classification": "unrelated_out_of_scope"
+      }
+    }
+  },
+  "image_equivalence": {
+    "checked_at": "2026-12-16",
+    "primary_image": "public.ecr.aws/docker/library/postgres:16-alpine",
+    "rate_limit_fallback_image": "mirror.gcr.io/library/postgres:16-alpine",
+    "index_digest": "sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585",
+    "linux_amd64_digest": "sha256:a21b89cba8b1d2fde2c32d6bf5b50d540ab370ac05e93dfc63ad36a8893341ae",
+    "sources_with_identical_index_and_amd64_digests": [
+      "registry-1.docker.io/library/postgres:16-alpine",
+      "public.ecr.aws/docker/library/postgres:16-alpine",
+      "mirror.gcr.io/library/postgres:16-alpine"
+    ],
+    "docker_hub_direct_pull_removed": true,
+    "resync_anonymous_pull_recheck": {
+      "checked_at": "2026-12-18",
+      "repo_digest": "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
+      "identical_sources": [
+        "public.ecr.aws/docker/library/postgres:16-alpine",
+        "mirror.gcr.io/library/postgres:16-alpine"
+      ]
+    },
+    "post_9055_anonymous_pull_recheck": {
+      "checked_at": "2026-12-18",
+      "repo_digest": "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
+      "identical_sources": [
+        "public.ecr.aws/docker/library/postgres:16-alpine",
+        "mirror.gcr.io/library/postgres:16-alpine"
+      ]
+    }
+  },
+  "changes": {
+    "services/trade_journey/test_hosted_lifecycle_probe.py": "Defined SIGNAL_PG_FIXTURE_IMAGE = 'public.ecr.aws/docker/library/postgres:16-alpine' and SIGNAL_PG_FIXTURE_IMAGES = ('public.ecr.aws/docker/library/postgres:16-alpine', 'mirror.gcr.io/library/postgres:16-alpine'), extracted _signal_pg_dsn() keeping the signal_pg_dsn pytest fixture intact, added bounded backoff retry (3.0s) for transient registry rate-limit errors with fallback to mirror.gcr.io, and surfaced captured stderr/stdout in RuntimeError on non-zero docker run failure while preserving _validate_owned_loopback_pg_dsn, disposable labels, readiness polling, and docker rm -f -v cleanup.",
+    "services/trade_journey/test_signal_pg_fixture_image.py": "Added 12 unit/contract tests covering verified registry sources (no Docker Hub), explicit DSN validation and unsafe DSN rejection without Docker, disposable container lifecycle/labels/readiness/cleanup, timeout cleanup, rate-limit retry with mirror.gcr.io fallback, fast-fail on non-rate-limit errors, exhausted-retry error reporting, and shared fixture identity across test_retirement_release_history.py and test_signal_snapshot_query_plan.py."
+  },
+  "verification": {
+    "local": {
+      "anonymous_docker_pulls_empty_config": [
+        "public.ecr.aws/docker/library/postgres:16-alpine -> sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585 (exit 0)",
+        "mirror.gcr.io/library/postgres:16-alpine -> sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585 (exit 0)"
+      ],
+      "unit_contract_tests": "pytest -v services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history": "49 passed, 0 failed, 0 skipped (all 5 test_cli_reads_release_signals_across_the_first_telemetry_batch cases passed)",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn')",
+        "test_hosted_lifecycle_probe_full": "142 passed, 1 skipped (test_asyncpg_case_source_live_postgres_queries intentionally skips when PROBE_TEST_POSTGRES_DSN is unset), 0 failed",
+        "leaked_signal_qa_containers": 0
+      },
+      "explicit_dsn_loopback_path": {
+        "env": "PROBE_TEST_POSTGRES_DSN=postgresql://postgres:postgres@127.0.0.1:<ephemeral-port>/postgres",
+        "test_retirement_release_history_batch": "5 passed, 44 deselected, 0 failed, 0 skipped",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_signal_snapshot": "8 passed, 135 deselected, 0 failed, 0 skipped"
+      },
+      "guardrails": {
+        "test_every_detached_container_in_a_test_file_is_labelled": "1 passed, 36 deselected",
+        "ci_test_inventory": "ok",
+        "check_test_wall_clock": "ok"
+      }
+    },
+    "ci_run_initial_code_head": {
+      "run_id": 49916613295,
+      "head_sha": "19debd4eff201318debf6fbd55e888a8f4ea2075",
+      "service_suites_postgres_153845942678": "success (services/trade_journey: 703 passed, 33 skipped)",
+      "service_suites_misc_153845941422": "failure — services/execution hit 5 setup errors in signal_pg_dsn because single unretried pull of public.ecr.aws/docker/library/postgres:16-alpine returned 'docker: toomanyrequests: Rate exceeded' (2021 passed, 31 skipped, 5 errors), confirming the need for bounded rate-limit retry and mirror.gcr.io fallback"
+    },
+    "ci_run_final_code_head": {
+      "run_id": 49919858712,
+      "head_sha": "05d5603526d796399e06e3fbd53af5ada160c141",
+      "note": "Final evidence commit only adds this evidence file and preserves identical code and test bytes; full Branch CI Gate runs on the final PR head.",
+      "jobs_completed_at_evidence_capture": {
+        "Classify docs-only change (153855576867)": "success",
+        "Commit trailers (153855577422)": "success",
+        "Runtime mirror guard (153855577627)": "success",
+        "Python packaging provision (153859008705)": "success",
+        "Test inventory guard (153859008885)": "success",
+        "Service suites (misc) (153859655908)": "success — services/execution: 2026 passed, 31 skipped, 180 subtests passed, 0 errors (all 5 test_retirement_release_history.py cases passed); services/persona: 934 passed, 23 skipped; services/registry: 723 passed, 65 skipped; services/evolution: 730 passed, 3 skipped; services/policy-learning: 145 passed, 5 skipped",
+        "Service suites (postgres) (153859656016)": "success — services/trade_journey: 705 passed, 33 skipped, 0 errors; services/deployment: 313 passed; services/consultation: 635 passed; services/governance: 733 passed, 3 skipped",
+        "Service suites (runtime) (153859655919)": "success"
+      },
+      "jobs_in_progress_at_evidence_capture": [
+        "Smoke acceptance (153859655910)",
+        "Test sweep (shard 0) (153859655945)",
+        "Test sweep (shard 1) (153859656017)",
+        "Research suite (153859656035)",
+        "Service suites (heavy installs) (153859656215)"
+      ]
+    },
+    "resync_local": {
+      "checked_at": "2026-12-18",
+      "head_sha": "3465871289783dff1e3294420f73d819724390e7",
+      "code_and_test_bytes_unchanged_from_bd7f12d022": true,
+      "retention_regression": "pytest -v scripts/test_migrate_ingest_receipts.py -> 17 passed, 0 failed, 0 skipped (test_retention_runs_on_the_write_path_once_a_day passed)",
+      "unit_contract_tests": "pytest -v services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history": "49 passed, 0 failed, 0 skipped (all 5 test_cli_reads_release_signals_across_the_first_telemetry_batch cases passed)",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn')",
+        "test_hosted_lifecycle_probe_full": "142 passed, 1 skipped (test_asyncpg_case_source_live_postgres_queries intentionally skips when PROBE_TEST_POSTGRES_DSN is unset), 0 failed",
+        "leaked_signal_qa_containers": 0
+      },
+      "explicit_dsn_loopback_path": {
+        "env": "PROBE_TEST_POSTGRES_DSN=postgresql://postgres:postgres@127.0.0.1:<ephemeral-port>/postgres",
+        "test_retirement_release_history_batch": "5 passed, 44 deselected, 0 failed, 0 skipped",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_signal_snapshot": "8 passed, 135 deselected, 0 failed, 0 skipped",
+        "leaked_explicit_containers": 0
+      },
+      "guardrails": {
+        "test_every_detached_container_in_a_test_file_is_labelled": "1 passed, 36 deselected",
+        "ci_test_inventory": "test inventory ok",
+        "check_test_wall_clock": "test wall-clock check: ok",
+        "check_commit_trailers": "passed across origin/dev..HEAD",
+        "diff_budget": "production +0/-0, test +373/-8 (+365 net), docs/evidence +125/-0 (+125 net)"
+      }
+    },
+    "resync_ci_run": {
+      "run_id": 50211314102,
+      "head_sha": "3465871289783dff1e3294420f73d819724390e7",
+      "note": "Final evidence commit updates only this evidence.json preserving identical code and test bytes; full Branch CI Gate including Smoke acceptance and Service suites runs on the final PR head before review handoff.",
+      "jobs_completed": {
+        "Runtime mirror guard (154856277919)": "success",
+        "Commit trailers (154856278230)": "success",
+        "Classify docs-only change (154856278437)": "success",
+        "Python packaging provision (154857430324)": "success",
+        "Test inventory guard (154857430426)": "success",
+        "Service suites (misc) (154857430376)": "success — services/execution: 2026 passed, 31 skipped, 180 subtests passed, 0 errors (all 5 test_retirement_release_history.py cases passed); services/persona: 934 passed, 23 skipped; services/registry: 723 passed, 65 skipped, 7 subtests passed; services/evolution: 730 passed, 3 skipped, 18 subtests passed; services/policy-learning: 145 passed, 5 skipped",
+        "Service suites (postgres) (154857430459)": "success — services/trade_journey: 706 passed, 32 skipped, 0 errors; services/deployment: 313 passed; services/consultation: 635 passed; services/governance: 733 passed, 3 skipped",
+        "Service suites (runtime) (154857430383)": "success",
+        "Service suites (heavy installs) (154857430440)": "success",
+        "Research suite (154857430403)": "success",
+        "Test sweep (shard 0) (154857430449)": "success — 503 passed, 0 failed across 109 batches (including scripts/test_migrate_ingest_receipts.py: 17 passed)",
+        "Test sweep (shard 1) (154857430544)": "success — 468 passed, 0 failed across 100 batches (including scripts/test_disposable_container.py: 37 passed)",
+        "Service suites (154865410247)": "success"
+      },
+      "jobs_in_progress_at_evidence_capture": [
+        "Smoke acceptance (154857334084)"
+      ]
+    },
+    "pre_resync_ci_run_50214362384": {
+      "run_id": 50214362384,
+      "head_sha": "22f62315afa5b6f00dd9d9f286ea199ce34cd3e5",
+      "note": "Superseded by latest origin/dev resync (b3a0b62d230dfdcea1f7904fe2bdb00ff001c65c); 9/13 Branch CI Gate jobs completed green with 0 failures before resyncing.",
+      "jobs_completed_success": [
+        "Runtime mirror guard",
+        "Commit trailers",
+        "Classify docs-only change",
+        "Python packaging provision",
+        "Test inventory guard",
+        "Service suites (runtime)",
+        "Service suites (heavy installs)",
+        "Service suites (misc)",
+        "Service suites (postgres)"
+      ]
+    },
+    "resync_local_post_9055": {
+      "checked_at": "2026-12-18",
+      "head_sha": "3d376b0e78977578aae3754217f2d0a2784af5b1",
+      "code_and_test_bytes_unchanged_from_bd7f12d022_and_6ee6abea53": true,
+      "recount_line_5001_counterexample": "pytest -v scripts/test_verify_evolution_owner_recount.py -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps -> 1 passed, 85 deselected, 0 failed, 0 skipped",
+      "recount_full_suite": "pytest -q scripts/test_verify_evolution_owner_recount.py -> 86 passed, 0 failed, 0 skipped",
+      "unit_contract_tests": "pytest -v services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history": "49 passed, 0 failed, 0 skipped (all 5 test_cli_reads_release_signals_across_the_first_telemetry_batch cases passed)",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn')",
+        "test_hosted_lifecycle_probe_full": "142 passed, 1 skipped (test_asyncpg_case_source_live_postgres_queries intentionally skips when PROBE_TEST_POSTGRES_DSN is unset), 0 failed",
+        "leaked_signal_qa_containers": 0
+      },
+      "explicit_dsn_loopback_path": {
+        "env": "PROBE_TEST_POSTGRES_DSN=postgresql://postgres:postgres@127.0.0.1:45621/postgres",
+        "test_retirement_release_history_batch": "5 passed, 44 deselected, 0 failed, 0 skipped",
+        "test_signal_snapshot_query_plan": "11 passed, 0 failed, 0 skipped",
+        "test_hosted_lifecycle_probe_signal_snapshot": "8 passed, 135 deselected, 0 failed, 0 skipped",
+        "leaked_explicit_containers": 0
+      },
+      "guardrails": {
+        "test_every_detached_container_in_a_test_file_is_labelled": "1 passed, 36 deselected",
+        "ci_test_inventory": "test inventory ok",
+        "check_test_wall_clock": "test wall-clock check: ok",
+        "diff_budget": "production +0/-0, test +373/-8 (+365 net), docs/evidence +243/-0 (+243 net before this evidence update)"
+      },
+      "ci_note": "Full Branch CI Gate (run 50232919797) completed 14/14 green on 8b60968bb2b4cf8b7a5f391129391f2bdd6a96e4; recorded in ci_run_50232919797_full_green below."
+    },
+    "ci_run_50232919797_full_green": {
+      "run_id": 50232919797,
+      "head_sha": "8b60968bb2b4cf8b7a5f391129391f2bdd6a96e4",
+      "status": "completed",
+      "conclusion": "success",
+      "jobs_passed": 14,
+      "jobs_total": 14,
+      "completed_at": "2026-12-18T06:17:07Z",
+      "jobs_completed_success": {
+        "Runtime mirror guard (154926989888)": "success",
+        "Commit trailers (154926990215)": "success",
+        "Classify docs-only change (154926990352)": "success",
+        "Python packaging provision (154927108105)": "success",
+        "Test inventory guard (154927108163)": "success",
+        "Research suite (154927233131)": "success — 1773 passed, 117 skipped, 10 subtests passed",
+        "Service suites (misc) (154927233142)": "success — services/execution: 2026 passed, 31 skipped, 180 subtests passed, 0 errors (all 5 test_retirement_release_history.py cases passed); services/persona: 934 passed, 23 skipped; services/registry: 723 passed, 65 skipped, 7 subtests passed; services/evolution: 730 passed, 3 skipped, 18 subtests passed; services/policy-learning: 145 passed, 5 skipped",
+        "Smoke acceptance (154927233190)": "success — completed 2026-12-18T06:17:07Z (44m44s)",
+        "Service suites (heavy installs) (154927233197)": "success — 139 + 67 + 36 + 14 + 9 passed",
+        "Service suites (postgres) (154927233223)": "success — services/trade_journey: 706 passed, 32 skipped, 0 errors; services/deployment: 313 passed; services/consultation: 635 passed; services/governance: 733 passed, 3 skipped",
+        "Test sweep (shard 1) (154927233234)": "success — 468 passed, 0 failed across 100 batches (scripts/test_verify_evolution_owner_recount.py: 86 passed; scripts/test_disposable_container.py: 37 passed; scripts/test_cleanup_market_run_files.py: 1 skipped)",
+        "Test sweep (shard 0) (154927233281)": "success — 503 passed, 0 failed across 109 batches (scripts/test_migrate_ingest_receipts.py: 17 passed)",
+        "Service suites (runtime) (154927233437)": "success — 877 + 877 + 508 passed",
+        "Service suites (154937462347)": "success"
+      }
+    },
+    "resync_local_post_9056": {
+      "checked_at": "2026-12-18",
+      "merge_head_sha": "99dc24848151c99f0a4d456d89b6eff292197057",
+      "code_and_test_bytes_unchanged_from_bd7f12d022_6ee6abea53_8b60968bb2": true,
+      "cleanup_market_run_files_post_9056": "pytest -q scripts/test_cleanup_market_run_files.py -> 60 passed, 0 failed, 0 skipped (10.46s)",
+      "recount_line_5001_counterexample": "pytest -v scripts/test_verify_evolution_owner_recount.py -k test_round12_finding1_fresh_evidence_incident_and_journal_latest_at_timestamps -> 1 passed, 85 deselected, 0 failed, 0 skipped (5.62s)",
+      "unit_contract_tests": "pytest -q services/trade_journey/test_signal_pg_fixture_image.py -> 12 passed, 0 failed, 0 skipped (2.65s)",
+      "no_dsn_anonymous_disposable_container": {
+        "env": "unset PROBE_TEST_POSTGRES_DSN and PANTHEON_TEST_POSTGRES_DSN; empty DOCKER_CONFIG",
+        "test_retirement_release_history_and_signal_snapshot_query_plan": "60 passed, 0 failed, 0 skipped (49 in test_retirement_release_history.py including all 5 batch cases + 11 in test_signal_snapshot_query_plan.py; 17.18s)",
+        "test_hosted_lifecycle_probe_targeted": "10 passed, 133 deselected, 0 failed, 0 skipped (-k 'signal_snapshot or owned_loopback_dsn'; 8.57s)",
+        "leaked_signal_qa_containers": 0
+      },
+      "guardrails": {
+        "ci_test_inventory": "test inventory ok",
+        "check_test_wall_clock": "test wall-clock check: ok"
+      }
+    }
+  },
+  "residual_findings": [
+    "Unrelated container test failure (observed in runs 49902233613 and 49904323313, Test sweep shard 1): scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only pulls redis:7-alpine from Docker Hub and fails with 'unauthorized: incorrect username or password'. Not touched (out of scope).",
+    "Other out-of-scope postgres:16-alpine references remain in .github/workflows/persona-owner-contract.yml, scripts/disposable_container.py, scripts/run_loop_product_recovery_matrix.py, scripts/test_journal_compose_contract.py, services/telemetry/test_main_routes.py, and services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py.",
+    "Unrelated market run-file cleanup reader inventory and scan regression (DEV-FIX-21F9DCB5A972B024, PR #9056) merged into dev at 833d145b4e886d20a1b01c2c2d1881e3c1e1f075; verified scripts/test_cleanup_market_run_files.py passed 60/60 locally after sync without cross-task edits."
+  ]
+}

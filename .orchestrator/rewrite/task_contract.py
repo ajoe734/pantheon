@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 
 def acceptance_identity_mentions(
@@ -123,7 +123,6 @@ def validate_reassignment_against_acceptance(
 
 import json
 import os
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,7 +132,6 @@ from multi_repo_registry import (
     artifact_repository_id,
     repository_relative_artifact_path,
     repository_slug,
-    repository_local_path,
     validate_task_repository_scope,
 )
 from rewrite import task_machine

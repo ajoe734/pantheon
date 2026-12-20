@@ -1,0 +1,89 @@
+{
+  "task_id": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-3",
+  "development_for": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "hosted_evidence": false,
+  "previous_delivery": {
+    "task_id": "INTRADAY-HOSTED-ACCEPTANCE-20261111-DEV-2",
+    "pr": 9009,
+    "merge_commit": "8354f30df616a080fbc89483569f83f862443b5c",
+    "base_branch": "dev"
+  },
+  "base_commit": "9f2c56897152b43a6b3fd2cbd2c52df7460eddf5",
+  "tested_source_commit": "81113b1a9550ee322bec3fe6c74a25537058bd88",
+  "source_blobs": {
+    "acceptance/intraday_hosted.py": "2d6c62a5e874cc0417ac44facb0b8e228c5e5e1e",
+    "acceptance/test_intraday_hosted.py": "af25f074bd6ba3754434ef129a033209908e3e47",
+    "acceptance/test_intraday_hosted_market_identity.py": "6de88f1afd7dbc70f1129123fd59d29a6542f72d",
+    "acceptance/test_intraday_hosted_native_records.py": "6a6389479cadf2f38e2ae7a4047fa430349900e5"
+  },
+  "reproduction": {
+    "fixture": "acceptance.test_intraday_hosted.build with c1 decision, pending, settlement and both decision_out symbols set to 2330.TWSE. Keep tenant-A, bind-1 and the native bare store fixed. Change observation.symbol only, with no envelope symbol.",
+    "base_entry": "acceptance.intraday_hosted.evaluate(root, now=NOW_TS, expected_host=HOST, expected_store_path=STORE_PATH)",
+    "test_commit": "96b5984c416536079c2607248147b4294be98e92",
+    "before_command": "python -m pytest -q acceptance/test_intraday_hosted_market_identity.py --tb=line",
+    "before_result": "24 failed, 8 passed, 0 skipped, exit 1",
+    "candidate_entry": "python -m acceptance.intraday_hosted <fixture> --host <fixture-host> --store-path <fixture-store-path>",
+    "results": [
+      {
+        "symbol": "2330.TWSE",
+        "chain": "passed",
+        "before_exit": 0,
+        "after_exit": 0,
+        "after_live": "passed",
+        "unchanged_receipt_files_sha256": 95
+      },
+      {
+        "symbol": "2330.TPEX",
+        "chain": "passed",
+        "before_exit": 0,
+        "after_exit": 1,
+        "after_live": "live_observation_not_traceable",
+        "unchanged_receipt_files_sha256": 95
+      },
+      {
+        "symbol": "2317.TWSE",
+        "chain": "passed",
+        "before_exit": 1,
+        "after_exit": 1,
+        "after_live": "live_observation_not_traceable",
+        "unchanged_receipt_files_sha256": 95
+      }
+    ]
+  },
+  "identity_contract": [
+    "Use the native FinMind code for the existing single store lookup. Require the exact native key on disk. Keep the original decision symbol and carry its exchange separately.",
+    "Check the producer symbols, raw_symbol, pending and settlement, embedded pending, fill, grade, every K4 content reference, and verified volume components on all referenced dates and D+1. Require identical copies of decision_out and lineage as before.",
+    "Use the intraday reconciliation exchange vocabulary. Bare codes and country-level TW alone do not prove a venue. ReconciliationResult.official_market is not a persisted sidecar field. Optional annotations can contradict proof but cannot select an exchange.",
+    "Only passed chains participate. A qualified observation requires matching proven exchange evidence. A bare observation requires a unique market identity under its tenant, binding and code. An all-native match stays unqualified. Existing persona and capital binding checks still apply."
+  ],
+  "regression_repair": "First combined run had 480 passed and 1 failure. The offline daily_bars fixture omitted OfficialRow.market_claims. Reused the native _collect_market_claims inputs and unique-market rule. Original parity assertions passed with pyarrow installed.",
+  "verification": {
+    "environment": "Python 3.12.3, pytest 9.2.0, pyarrow 26.0.1, checkout-scoped scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
+    "command": "timeout 600 python -m pytest -q -ra --tb=short acceptance/test_intraday_hosted_market_identity.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_native_records.py",
+    "counts": {
+      "test_intraday_hosted_market_identity.py": 42,
+      "test_intraday_hosted.py": 348,
+      "test_intraday_hosted_native_records.py": 101
+    },
+    "guards": [
+      "git diff --check origin/dev...HEAD",
+      "python3 scripts/ci_test_inventory.py check",
+      "python3 scripts/check_test_wall_clock.py check"
+    ],
+    "guard_exit_codes": [
+      0,
+      0,
+      0
+    ],
+    "passed": 491,
+    "failed": 0,
+    "skipped": 0,
+    "seconds": 146.09,
+    "exit": 0
+  },
+  "reconnect": "After independent review, required checks and supervisor merge, the parent uses python -m acceptance.intraday_hosted <receipt-dir> --host <host> --store-path <store-path> [--backend-sha SHA --frontend-sha SHA] against real hosted originals. The parent retains its candidate and all hosted acceptance obligations. These fixtures establish offline behavior only.",
+  "scope": "Read-only offline probe and tests only. No change to runtime, backfill DEV-7, snapshot projection, production, persistent writers or recurring jobs.",
+  "residual_findings": []
+}

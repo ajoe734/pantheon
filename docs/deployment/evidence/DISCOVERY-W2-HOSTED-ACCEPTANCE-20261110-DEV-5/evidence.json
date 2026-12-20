@@ -1,0 +1,69 @@
+{
+  "task_id": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110-DEV-5",
+  "development_for": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "evidence_kind": "local_synthetic_regression",
+  "hosted_evidence": false,
+  "base_commit": "f598de223f25af2ac8ce55ec62e90e446b2daf3d",
+  "previous_delivery_merge": "3f662d130f93857eee0afca01867a69d305a0967",
+  "tested_source_commit": "f9c3b680081dff005079423fabc7786a03fe4109",
+  "tested_git_blobs": {
+    "acceptance/discovery_pipeline_day.py": "1fec64a3928572e2bdf1fba1a52fbaf47f392169",
+    "acceptance/test_discovery_pipeline_day.py": "40c4de7d32d7370a3e6421245540c912081f1179",
+    "acceptance/test_discovery_evaluation_asof.py": "d9c2bf4e059234d9450b61cd8e8ab4183d026562"
+  },
+  "contract": [
+    "services/source_ingestion/daily_bars_store.py defines YYYY-MM-DD manifests and DAILY_BARS_PROVENANCE_CONTRACT.trade_date_timezone = Asia/Taipei. available_time uses UTC.",
+    "services/source_ingestion/daily_bars_reader.py trade_dates() supplies sorted manifest days to services/research/governed_market_dataset.py _window_manifests(). build_market_boundary() takes the last day as window_end and the window length as trade_days.",
+    "services/research/alpha_templates/schedule.py _start_cycle() and _run_batch() copy window_end and history_depth into the evaluation context. services/research/alpha_templates/evaluator.py run_alpha_template_evaluation() preserves that context.",
+    "Use only canonical trade dates. Compare the newest day with the observation date in Taipei (UTC+08). Fail both stages on a future day even alongside valid older data. Keep the day for diagnostics, omit depth and samples, and never backfill. Preserve the existing UTC-midnight elapsed-time limits of 10 and 14 days."
+  ],
+  "reproduction_before": {
+    "test_commit": "a55e83af355e3efcc2e640257acdebd87aa071de",
+    "setup": "In acceptance.test_discovery_pipeline_day.good_board() update the sole evaluation_context with window_end='2026-11-29' and history_depth=999. Call acceptance.discovery_pipeline_day.judge(board, good_health(), NOW) at 2026-11-28T12:00:00Z.",
+    "verdict": "passed",
+    "failed_stages": [],
+    "stage_reasons": ["governed_snapshot_available", "templates_evaluated"],
+    "history_depth_status": "observed",
+    "history_depth": 999,
+    "command": "timeout 60 $PANTHEON_PY -m pytest -q acceptance/test_discovery_evaluation_asof.py --tb=short",
+    "failed": 5,
+    "passed": 4,
+    "exit": 1,
+    "future_cli_exit": 0
+  },
+  "offline": {
+    "environment": "PANTHEON_PY=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)/venv\" --print-python)",
+    "command": "timeout 120 $PANTHEON_PY -m pytest -q -ra acceptance/test_discovery_pipeline_day.py acceptance/test_discovery_evaluation_asof.py",
+    "passed": 117,
+    "exit": 0,
+    "warnings": "Two existing jsonschema.RefResolver deprecation warnings from services/research/strategy_spec/normalizer.py.",
+    "fixed_clock_replay": {
+      "verdict": "failed",
+      "failed_stages": ["governed_market_dataset", "templates_evaluated"],
+      "stage_reasons": ["governed_snapshot_future", "evaluation_future"],
+      "history_depth_status": "unavailable",
+      "history_depth": null,
+      "history_depth_samples": 0
+    },
+    "coverage": "Current, prior, future, mixed in both orders, timestamp in place of a date, Taipei midnight and one microsecond before it from three offsets, exact stale thresholds and one microsecond later. Existing missing and ambiguous evidence cases retained.",
+    "cli": {
+      "command": "$PANTHEON_PY acceptance/probes/discovery-pipeline",
+      "replay": "acceptance/test_discovery_evaluation_asof.py::test_release_probe_future_window_exit_and_report uses exec_probe with fresh_world and the loopback server. Only the end date and depth change on the second call.",
+      "judged_at": "2026-12-18T01:49:51Z",
+      "positive": {"window_end": "2026-12-18", "exit": 0, "verdict": "passed", "history_depth": 300},
+      "negative": {"window_end": "2026-12-20", "exit": 1, "verdict": "failed", "failed_stages": ["governed_market_dataset", "templates_evaluated"], "history_depth": null},
+      "requests_per_call": ["POST /bff/auth/dev-login", "GET /bff/alpha-factory?page_size=1", "GET /bff/v5/loop-health/strategy_distillation"]
+    }
+  },
+  "runtime_budget": "Existing read-only release probe with unchanged request count and cadence. No new scheduled job or persistent writer, zero additional stored items or bytes per day. Tests use a disposable environment and loopback fixtures.",
+  "hosted": {
+    "status": "not_run",
+    "owner_task": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+    "reentry": "Return the merged version and this manifest to W2. Preserve the W1 prerequisite and original candidate. Run acceptance/probes/discovery-pipeline against the identified hosted release for the daily stage, cap and observed history requirements. Retain separate natural citation and other W2 criteria."
+  },
+  "residual_findings": [
+    "Source inspection only. services/research/governed_market_dataset.py build_market_boundary() checks excessive age but does not explicitly reject a future newest manifest day. The scheduler calls it with no end_date for a new cycle. No future stored day was verified on hosted. Refer this upstream question to the RC2 market-data owner."
+  ]
+}

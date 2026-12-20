@@ -13,7 +13,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 # Runtime validation must not create the bytecode it is about to inspect.
 # The supervisor also exports PYTHONDONTWRITEBYTECODE, but this executable is a
@@ -703,19 +703,6 @@ def bind_worker_sandbox(
         *command,
     ])
     return bwrap_cmd
-
-
-def bind_command_runtime_readonly(
-    command: list[str],
-    command_root: Path,
-    *,
-    sandbox_binary: str | None = None,
-) -> list[str]:
-    return bind_worker_sandbox(
-        command,
-        command_root=command_root,
-        sandbox_binary=sandbox_binary,
-    )
 
 
 def bind_relative_command_to_runtime(command: list[str], command_root: Path) -> list[str]:
