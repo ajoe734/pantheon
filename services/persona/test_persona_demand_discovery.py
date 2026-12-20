@@ -7,6 +7,7 @@ Faked: only the owner HTTP transport, which dispatches to those real owners, and
 from __future__ import annotations
 
 import importlib
+from urllib.error import HTTPError
 
 import pytest
 
@@ -72,7 +73,7 @@ class World:
         if service == "research" and path.startswith("/api/research/tickets/"):
             found = self.tickets.get_research_ticket(path.rsplit("/", 1)[1])
             if found is None:
-                raise LookupError("404")
+                raise HTTPError(path, 404, "ticket not found", {}, None)
             return found
         if service == "registry" and path == "/api/registry/entries/existing":
             return {"entry": {"metadata": {"data_sources": ["return labels"]}}}
@@ -121,10 +122,15 @@ def test_cycle_demand_to_discovery_match_to_research_ticket(tmp_path):
     assert demand["discovery"]["last_run"]["reason"] is None
 
 
-def test_research_ticket_created_through_the_research_owner_and_recorded_with_receipt(tmp_path):
+def ticket_world(tmp_path):
     weak = seed("seed-weak", family="carry", required=("ohlcv",), market_scope=["NYSE"], holding_period="intraday")
-    world = World(tmp_path, [weak])
-    out = world.run()
+    return World(tmp_path, [weak])
+
+
+@pytest.mark.parametrize("status", ["open", "in_progress", "closed", "rejected"])
+def test_ticket_lifecycle_never_registers_a_candidate_or_repeats_the_request(tmp_path, status):
+    world = ticket_world(tmp_path)
+    world.run()
     demand = only_demand(world)
     tickets = [a for a in demand["discovery"]["actions"] if a["action"] == "create_research_ticket"]
     assert tickets, demand["discovery"]
@@ -132,12 +138,91 @@ def test_research_ticket_created_through_the_research_owner_and_recorded_with_re
     assert receipt["owner"] == "research:tickets" and receipt["status"] == "created"
     stored = world.tickets.get_research_ticket(receipt["ticket_id"])
     assert stored["owner"] == "p-mom" and demand["demand_id"] in stored["title"]
-    # next day: the demand stays open, the ticket is not created twice, the receipt is unchanged
-    again = world.run("pk2")
-    assert again["decide"]["kind"] != "open_demand"
-    assert len(world.tickets.list_research_tickets()) == 1
+    if status != "open":
+        stored = world.tickets.patch_research_ticket(
+            receipt["ticket_id"], patch={"status": status, "linked_artifacts": ["unverified"]}, actor_id="fixture")
+    did = demand["demand_id"]
+    world.demands.record_template_search(TENANT, did, {"attempts": {"art-1": {"status": "rejected"}}})
+    for packet in ("pk2", "pk3"):
+        again = world.run(packet)
+        assert again["decide"]["kind"] == "no_action"
+        assert again["orient"]["candidate_count"] == 0
+        assert again["orient"]["registration_trace"]["demands"] == {did: []}
+        assert again["act"]["discovery"][0]["actions"] == []
+    assert world.tickets.get_research_ticket(receipt["ticket_id"]) == stored
+    assert world.http.count(("POST", "research", "/api/research/tickets")) == 1
+    assert world.http.count(("GET", "research", "/api/research/tickets/" + receipt["ticket_id"])) == 1
+    assert only_demand(world)["status"] == "open"
     assert only_demand(world)["discovery"]["actions"] == demand["discovery"]["actions"]
-    assert only_demand(world)["discovery"]["run_count"] == 2
+    assert only_demand(world)["discovery"]["run_count"] == 3
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_missing_create_receipt_rechecks_before_resubmitting(tmp_path, committed):
+    world = ticket_world(tmp_path)
+
+    def ambiguous(method, service, path, tenant, body=None):
+        if path == "/api/research/tickets":
+            if committed:
+                world.transport(method, service, path, tenant, body)
+            return {}
+        return world.transport(method, service, path, tenant, body)
+
+    world.ports.transport = ambiguous
+    world.run()
+    first, = only_demand(world)["discovery"]["actions"]
+    assert first["status"] == "failed" and "ticket_id" not in first
+    world.ports.transport = world.transport
+    world.run("pk2")
+    world.run("pk3")
+    action, = only_demand(world)["discovery"]["actions"]
+    assert [a["status"] for a in action["attempts"]] == ["failed", "already_exists" if committed else "created"]
+    assert world.http.count(("POST", "research", "/api/research/tickets")) == 1
+    assert world.tickets.get_research_ticket(action["ticket_id"])["status"] == "open"
+
+
+@pytest.mark.parametrize("bad", [None, {}, {"ticket_id": "other"}, {"owner": "other"}, {"tenant_id": "other"},
+                                 {"status": ""}, KeyError("missing")])
+def test_unconfirmed_read_cannot_replace_or_deduplicate_closed_work(tmp_path, bad):
+    world = ticket_world(tmp_path)
+
+    def interrupted(method, service, path, tenant, body=None):
+        result = world.transport(method, service, path, tenant, body)
+        if path.startswith("/api/research/tickets/"):
+            if isinstance(bad, Exception):
+                raise bad
+            return {**result, **bad} if bad else bad
+        if path == "/api/research/tickets":
+            raise TimeoutError()
+        return result
+
+    world.ports.transport = interrupted
+    world.run()
+    ticket, = world.tickets.list_research_tickets()
+    closed = world.tickets.patch_research_ticket(ticket["ticket_id"], patch={"status": "closed"}, actor_id="fixture")
+    world.run("pk2")
+    assert world.tickets.get_research_ticket(ticket["ticket_id"]) == closed
+    world.ports.transport = world.transport
+    world.run("pk3")
+    action, = only_demand(world)["discovery"]["actions"]
+    assert [a["status"] for a in action["attempts"]] == ["failed", "failed", "already_exists"]
+    assert world.http.count(("POST", "research", "/api/research/tickets")) == 1
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "persona_id"])
+def test_foreign_reconcile_row_never_drives_a_ticket(tmp_path, field):
+    world = ticket_world(tmp_path)
+
+    def mismatched(method, service, path, tenant, body=None):
+        if path.endswith("/reconcile"):
+            return {"demands": [{"persona_id": "p-mom", "tenant_id": TENANT, "status": "open",
+                                 "short_measure": "no_live_members", "demand_id": "rd-other", field: "other"}]}
+        return world.transport(method, service, path, tenant, body)
+
+    world.ports.transport = mismatched
+    result = world.run()
+    assert result["status"] == "failed" and "research_demand_scope_mismatch" in result["reason"]
+    assert not world.tickets.list_research_tickets()
 
 
 def test_tried_families_and_negative_memory_are_excluded(tmp_path):

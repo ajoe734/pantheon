@@ -800,7 +800,9 @@ def test_storage_manifest_registers_plugin_records_bounded_with_exact_migration_
 
 # ── 3. HTTP POST & GET /bff/agora/widget-runtime/status tests ───────────────
 
-def _setup_http_harness(monkeypatch, *, tr_store=None, record_store=None, rate_limiter=None, deadline=5.0):
+def _setup_http_harness(
+    monkeypatch, *, tr_store=None, record_store=None, rate_limiter=None, deadline=5.0, registry_pin_resolver=None,
+):
     monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
     monkeypatch.setenv("PANTHEON_BFF_TENANT_ID", "pantheon-dev")
@@ -812,7 +814,7 @@ def _setup_http_harness(monkeypatch, *, tr_store=None, record_store=None, rate_l
     digest = compute_artifact_digest(mf)
     widget = _make_plugin_widget(manifest=mf, artifact_digest=digest)
     ws, ws_etag = _seed_workspace(tr, widgets=[widget])
-    resolver = _make_registry_pin_resolver(manifest=mf, artifact_digest=digest)
+    resolver = registry_pin_resolver or _make_registry_pin_resolver(manifest=mf, artifact_digest=digest)
     app = _build_http_app(
         trading_room_store=tr,
         plugin_record_store=rec,
@@ -897,6 +899,55 @@ def test_http_post_and_get_authorized_allow_unchanged_and_120s_lease(monkeypatch
 
     # Status polling is strictly read-only: zero new audit records created
     assert len(rec.list_audit_events()) == 3  # submitted + reviewed + activated from setup only
+
+
+@pytest.mark.parametrize(
+    "approval_override",
+    [
+        pytest.param({}, id="approved-older"),
+        pytest.param({"plugin_version": "1.0.1"}, id="unapproved-version"),
+        pytest.param({"artifact_digest": _sha("different-artifact")}, id="wrong-digest"),
+        pytest.param({"host_api_version": "1.1.0"}, id="wrong-host-api"),
+    ],
+)
+def test_http_registry_approved_versions(monkeypatch, approval_override):
+    current = _sample_manifest(plugin_version="1.1.0")
+    digest = compute_artifact_digest(current)
+    resolver = _make_registry_pin_resolver(manifest=current, artifact_digest=digest)
+    entries, _ = resolver(_TEST_REG_VERSION, _TEST_REG_CHECKSUM)
+    desc = entries["candidate_funnel"]["plugin"]
+    current_widget = _make_plugin_widget(widget_id="w-current", manifest=current, artifact_digest=digest)
+    client, clock, tr, rec, _, _, older_widget, *_ = _setup_http_harness(monkeypatch, registry_pin_resolver=resolver)
+    desc["approved_versions"] = [
+        {key: widget["plugin"][key] for key in ("plugin_version", "artifact_digest", "host_api_version")}
+        for widget in (current_widget, older_widget)
+    ]
+    # Change only the Registry. Both widgets still match their dependency pins and active records.
+    desc["approved_versions"][1].update(approval_override)
+    assert not wr.plugin_pin_errors(current_widget["plugin"], desc)
+    assert bool(wr.plugin_pin_errors(older_widget["plugin"], desc)) == bool(approval_override)
+
+    _seed_approved_release(rec, manifest=current, proposal_id="prop-current", now=clock.now())
+    ws, etag = _seed_workspace(tr, widgets=[older_widget, current_widget])
+    response = client.post(
+        "/bff/agora/widget-runtime/status",
+        headers={"Authorization": "Bearer trader-alice:operator"},
+        json={
+            "request_version": "1.0",
+            "context": {"kind": "workspace", "id": ws["id"], "revision": etag},
+            "widget_ids": [older_widget["widget_id"], current_widget["widget_id"]],
+        },
+    )
+    assert response.status_code == 200, response.text
+    items = {item["widget_id"]: item for item in response.json()["data"]["items"]}
+    for widget in (current_widget, older_widget):
+        item = items[widget["widget_id"]]
+        assert item["plugin_version"] == widget["plugin"]["plugin_version"]
+        assert item["artifact_digest"] == widget["plugin"]["artifact_digest"]
+        blocked = widget is older_widget and bool(approval_override)
+        assert (item["decision"], item["reason_code"]) == (
+            ("blocked_incompatible", "REGISTRY_MISMATCH") if blocked else ("allow", None)
+        )
 
 
 def test_http_auth_context_masking_revision_conflict_validation_and_oversize(monkeypatch):

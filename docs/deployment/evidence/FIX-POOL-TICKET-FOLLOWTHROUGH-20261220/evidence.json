@@ -1,0 +1,104 @@
+{
+  "task": "FIX-POOL-TICKET-FOLLOWTHROUGH-20261220",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC2 persona-loop, empty pool demand and strategy discovery. Source review and offline tests only. No hosted writes, approvals, trading or deployment.",
+  "probe": "acceptance/probes/persona-pool-refill",
+  "incident": {
+    "reports": [
+      {
+        "run": "https://github.com/ajoe734/pantheon/actions/runs/50645718166/attempts/1",
+        "generated_at": "2026-12-20T15:55:26Z",
+        "artifact": "acceptance-state-verdict-50645718166-1/acceptance-state-verdict.json",
+        "file_sha256": "0f87072f70c8ee80228e90e1c7b320d0b0297c24911cdab3c903361e6a8b7be3",
+        "refill_seconds": 14.26
+      },
+      {
+        "run": "https://github.com/ajoe734/pantheon/actions/runs/50646719829/attempts/1",
+        "generated_at": "2026-12-20T16:01:31Z",
+        "artifact": "acceptance-state-verdict-50646719829-1/acceptance-state-verdict.json",
+        "file_sha256": "f46ab47bf1797286421d12da7b208770cda604194807f2040ba50eb146e9db77",
+        "refill_seconds": 12.16
+      }
+    ],
+    "backend_and_probe_revision": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+    "frontend_revision": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "workflow_and_investigation_base": "161b693b065ed9dd2e04114235eb14be74a482bd",
+    "comparison": "Both reports contain #9083 (9d0ff0f09b). No diff from the served backend to the investigation base in services/persona, services/research, services/control-plane/bff/ports/persona_pool.py or acceptance/persona_pool_refill_day.py.",
+    "refill": {
+      "status": "failed",
+      "exit": 1,
+      "failed_personas": [
+        "persona-6507750312870d03a241"
+      ],
+      "stage": "registered",
+      "reason": "stalled:search_only",
+      "packet": "ooda-persona-e46310580023dad19c4343b64db4a2b3c3f369bee5e8175aaae62334b94a4be7",
+      "demand": "rd-796e24e24bf2055d3c42",
+      "last_reported_action": "create_research_ticket",
+      "match": "psm-843f4e2a1fea8d3c",
+      "other_personas": "persona-ee7112a829d38b9135ac pending search_only with candidate_count_0. Details for persona-2448c7053e33ea48da47 are clipped. The verdict names only the failed persona above."
+    },
+    "member_book": {
+      "status": "skipped",
+      "exit": 77,
+      "reason": "no_member_books_to_check",
+      "books_checked": 0,
+      "books_expected": 0,
+      "no_active_members": [
+        "persona-2448c7053e33ea48da47",
+        "persona-6507750312870d03a241",
+        "persona-ee7112a829d38b9135ac"
+      ]
+    },
+    "discovery": "Both discovery-pipeline reports show 0 passes from 5 working results over 7 days and no verified hypothesis card in 24 hours. The latest template run reported 73 attempts, one template attempted and run_budget_exhausted on rd-274954370399a74a80d6. That is a different demand. These aggregates cannot identify the failed demand's gate outcome.",
+    "limits": "The clipped STALLED line carries no ticket id, owner disposition, attempt history or registration proof. It can describe an older nonempty action group, including legacy packets without registration_trace. Neither receipt failure below is established on hosted. No admissible candidate for this demand is proven by these reports."
+  },
+  "contract": [
+    "PoolAutonomyCycle reads reconciled demands and candidates before Act. After Act, _discover reconciles again and skips executed (match_id, action) pairs. ResearchDemandStore preserves the first executed receipt and replaces only failed requests with their retry history. The scorer keeps its top-three limit.",
+    "ResearchWriteOwner ordinary tickets have an editable owner, lifecycle and linked_artifacts. Closure, a rejection label or a linked artifact supplies no approved registration. Ordinary tickets lack the meeting-action decision contract. The persona does not poll existing tickets. The ticket key derives from demand id, match id and action. Research derives the demand id from tenant, persona, shortage and opening time.",
+    "Research reconcile invokes _search_demand_templates for open demands independently of discovery actions. A reconcile snapshot can precede asynchronous results. TemplateDemandSearch checks previous admitted but unregistered attempts before new trials. Research merges receipts by artifact id. Only verified registration, completed replication and an approved Registry baseline can substantiate visibility for that demand. Neither a ticket id nor a global count serves as a template attempt.",
+    "An executed action cannot suppress a later template read. The existing refill probe checks the tenant, persona, demand, artifact and approval trace. A candidate still needs consultation and pool acceptance. No admission, operator policy, registration, rejection threshold, search budget or probe verdict changed."
+  ],
+  "reproduction": {
+    "before": "Using ticket_world and the real demand and ticket owners with offline transport faults, a POST returning {} without a write recorded created and permanently suppressed the next request. A lost POST response followed by GET returning null, {} or raising KeyError overwrote a closed ticket. A foreign response was recorded as already_exists. The new focused cases initially produced 7 failures and 4 passes.",
+    "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider --disable-warnings --tb=short -q services/persona/test_persona_demand_discovery.py -k 'ticket_lifecycle or missing_create_receipt or unconfirmed_read'",
+    "exit_before": 1,
+    "repair": "Reject mismatched tenant or persona rows from reconciliation. Only an explicit ticket 404 permits POST. Validate the deterministic id, persona owner, status and tenant when present on GET and POST. Require the create result to be open. Invalid replies use existing failed-action handling. Next ordinary cycle looks up the same key for a recurring match before any retry. No historical receipt is rewritten.",
+    "after": "Open, in_progress, closed and rejected labels keep the original single ticket. Rejected template and zero-candidate cases retain an open demand. An additional offline replay fed ticket_world cycles into the refill judge on Dec 2 and Dec 8, with a match on the first day and no repeated action on the second. Open, closed and rejected cases all failed registered with stalled:search_only, 4 weekdays against budget 3 and no attempts.",
+    "integration": "Four scheduled fixture cycles hold the match fixed, close one ordinary ticket, read the separately registered template by artifact id, verify the same approval and open consultation. The two-symbol fixture then fails the unchanged pool rule with insufficient_or_constant_returns. The demand stays open and no member is added. Companion tests cover an admitted trial, transient registration retry without another family trial and identity mismatches. Fixtures are isolated from hosted data."
+  },
+  "validation": [
+    {
+      "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider --disable-warnings --tb=short -q services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/control-plane/bff/tests/test_persona_pool_views.py services/research/tests/test_candidate_registration.py services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_research_demand.py services/research/tests/test_research_single_owner_routes.py",
+      "passed": 257,
+      "warnings": 275,
+      "exit": 0
+    },
+    {
+      "command": "timeout 480 \"$py\" -m pytest -p no:cacheprovider --disable-warnings --tb=short -q services/research/tests/test_persona_cycle_demand_integration.py",
+      "passed": 6,
+      "warnings": 329,
+      "exit": 0
+    },
+    {
+      "command": "timeout 180 \"$py\" -m pytest -p no:cacheprovider --disable-warnings --tb=short -q acceptance/test_persona_pool_refill_day.py acceptance/test_discovery_pipeline_day.py acceptance/test_persona_member_book_admission.py scripts/test_dev_acceptance_stage.py -k 'not test_dev_acceptance_stage or official_open_probe'",
+      "passed": 220,
+      "warnings": 3,
+      "exit": 0
+    }
+  ],
+  "environment": "Checkout-scoped Python provisioned by scripts/dev/provision_python_distribution.py --venv-dir under mktemp in worker TMPDIR. The probe selection includes the official_open_probe tests in scripts/test_dev_acceptance_stage.py. 415 unrelated stage tests deselected.",
+  "runtime_budget": {
+    "cadence": "No new schedule, writer, payload fields, queue or polling. Existing daily cycle, 3 trading personas. Up to 3 matches per open demand per run or a single demand-level backfill. One GET per unconfirmed recurring action and at most one POST after 404. Zero calls for an executed action.",
+    "growth": "Normal successful receipts unchanged. In ticket_world, repeated invalid POST replies grew the indented research_demands.json fixture from 3046 to 3229 to 3412 bytes. At 183 bytes per additional failed attempt, three matching actions on one demand each for three personas add about 1647 bytes/day under persistent faults, scaling with open demands and actual cycles.",
+    "cleanup": "Existing ResearchDemandStore history, no extra files. Demand TTL 30 days, so at daily cadence at most 30 days of attempts per demand. The existing storage manifest covers research_demands.json. Closed action history is retained, with no total file cap. Template body compaction after expiry plus 60 days does not delete action history."
+  },
+  "minimum_input": "To diagnose the historical stall, obtain a scoped read-only owner snapshot for the named packet tenant, persona and demand, including the match receipt and ticket disposition, template_search reason and attempt statuses. For an admitted artifact compare its registration, checksum, approval and baseline with completed replication and the approved Registry bundle. Absent that proof, preserve the failure. No request to manufacture an approval or event.",
+  "hosted_recheck": "After separate deployment, check exact served revisions and steady services. Compare the read-only persona-pool-refill and persona-member-book-official-open probes on that version. Historical packets may still fail. Future natural events are monitoring only.",
+  "residual_findings": [
+    "Research ordinary RW-01 tickets do not independently project tenant id, and create_research_ticket uses get/put with overwrite semantics. The scoped deterministic id and confirmed lookup protect sequential retries. Simultaneous first creates would require owner-side atomic idempotency. No concurrent incident established.",
+    "RC3 Research retention remains unbounded for closed demand action histories. This is the existing research_demands.json retention gap.",
+    "Existing #9083 mismatch handling fails the registration trace on conflicting replication and Registry approval ids, while candidates() can still return the Registry-approved bundle for a decision. The trace is diagnostic. Any change to pool eligibility requires separate owner review."
+  ]
+}

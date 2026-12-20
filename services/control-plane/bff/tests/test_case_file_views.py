@@ -897,3 +897,106 @@ def test_probe_judges_the_real_meeting_shape_and_no_question_reason():
                           "underlyings": [], "missing": ["underlying", "mechanism"]}}
     found = probe._case_files({"data": shaped(empty)})
     assert probe._judge(found[0])["verdict"] == "no_question"
+
+
+@pytest.mark.parametrize("source", ["daily_cycle", "meeting"])
+@pytest.mark.parametrize("outcome,status,count,reason", [
+    ("hits", "ok", 3, None),
+    ("empty", "empty", 0, "search_no_results"),
+    ("filtered", "empty", 0, "search_candidates_rejected"),
+    ("blank", "empty", 0, "search_no_usable_excerpt"),
+    ("missing", "unavailable", 0, "search_access_denied"),
+    ("extra_detail", "unavailable", 0, "search_access_denied"),
+    ("denied", "unavailable", 0, "search_access_denied"),
+    ("offline", "unavailable", 0, "search_unreachable"),
+    ("incomplete", "unavailable", 0, "search_incomplete"),
+    ("partial", "partial", 1, "insufficient_excerpts"),
+    ("partial_hits", "partial", 3, None),
+    ("timeout", "unavailable", 0, "search_timeout"),
+])
+def test_search_outcome_through_case_and_public_readback(monkeypatch, source, outcome, status, count, reason):
+    from services.consultation.meetings import compose_meeting_case_file
+    from services.control_plane.bff.agora.committee.owner import project_packet
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+    from services.persona.persona_cycle_controller import CycleOwners
+
+    calls = []
+    incomplete = outcome in ("incomplete", "partial", "partial_hits")
+
+    def owner(endpoint, path, **kwargs):
+        if path != "/api/search/v2/query":
+            raise cf.OwnerUnavailable("owner_unconfigured")
+        calls.append(kwargs["body"]["source_event_id"])
+        errors = {"missing": "http_401:credential_missing", "extra_detail": "http_401:credential_missing:private",
+                  "denied": "http_403:private-detail", "offline": "owner_unreachable:OSError",
+                  "timeout": "owner_timeout:8s"}
+        if outcome in errors:
+            raise cf.OwnerUnavailable(errors[outcome])
+        results = [{"result_id": f"ko-{n}", "answer_context": f"2330 news {n}",
+                    "matched_items": [{"knowledge_object_id": f"ko-{n}", "content_ref": f"doc:{n}"}]}
+                   for n in range(count)]
+        if outcome == "blank":
+            results = [{"result_id": "blank", "answer_context": " "}]
+        return {"results": results, "rejected_items_count": 2 if outcome == "filtered" else 0,
+                "results_incomplete": incomplete, "incomplete_reason": "refill_round_limit_reached" if incomplete else None}
+
+    monkeypatch.setattr(cf, "http_json", owner)
+    if source == "daily_cycle":
+        case = CycleOwners(None, None, env={}).case_file(
+            {"persona_id": "persona-a", "tenant_id": TENANT},
+            {"cycle_subject": {"families": ["momentum"], "underlyings": ["2330"]}},
+            "cycle-1", "research_demand", [])
+        detail = {"case_file_view": project_packet(packet_with(case))}
+        assert calls == ["cycle-1"]
+    else:
+        monkeypatch.setattr("services.consultation.workflow_executor.memory_read_identity", lambda: ("", "", ()))
+        case, _, _ = compose_meeting_case_file(
+            meeting_id="mtg-1", meeting_code="MT-1", topic="Recent outlook for 2330.TWSE",
+            subject_ref=None, evidence_refs=[], attribution_record_id=None, attribution_record=None,
+            supplied_case_file=None, tenant_id=TENANT, owners=cf.Owners())
+        detail = shape_meeting_detail({"meeting_id": "mtg-1", "case_file": case},
+                                      is_operator=True, caller_user_id="op", snapshot_at="2026-12-11T00:00:00Z")
+        assert calls == ["mtg-1"]
+
+    stored = case["groups"]["evidence"]
+    probe = _load_probe()
+    projected, = probe._case_files({"data": detail})
+    evidence, _ = probe._question(projected)
+    assert stored["status"] == evidence["status"] == status
+    assert len(stored["items"]) == len(evidence["items"]) == count
+    for original, visible in zip(stored["items"], evidence["items"]):
+        for field in ("item_id", "page_ref", "excerpt"):
+            assert visible[field] == original[field]
+    assert stored["unavailable"] == evidence["unavailable"]
+    refusals = {"missing": "http_401:credential_missing", "extra_detail": "http_401", "denied": "http_403"}
+    if outcome in refusals:
+        assert stored["unavailable"] == [{"owner": "search_gateway", "reason": refusals[outcome]}]
+        assert stored["reason"] == evidence["reason"] == f"search_gateway:{refusals[outcome]}"
+    assert stored["truncated"] is evidence["truncated"] is incomplete
+    if status == "empty":
+        assert stored.get("reason") == evidence.get("reason") == reason
+    judgment = probe._judge(projected)
+    assert judgment["verdict"] == ("failed" if outcome == "timeout" else "relevant" if count == 3 else "not_relevant")
+    assert probe._failure_reason(evidence, judgment) == reason
+
+
+def test_withheld_excerpts_do_not_imply_an_empty_search():
+    from services.control_plane.bff.agora.committee.owner import project_packet
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+
+    case = _question_case_file()
+    for item in case["groups"]["evidence"]["items"]:
+        item["scope"] = "persona_private"
+    packet = project_packet(packet_with(case, persona_ids=("persona-b",)))
+    meeting = shape_meeting_detail({"meeting_id": "mtg-1", "case_file": case},
+                                   is_operator=True, caller_user_id="op", snapshot_at="2026-12-11T00:00:00Z")
+    assert packet["case_files"][0]["private_items_withheld"] == 3
+    assert meeting["evidence_search"]["result_count"] == 3
+    probe = _load_probe()
+    for detail in ({"case_file_view": packet}, meeting):
+        projected, = probe._case_files({"data": detail})
+        evidence, _ = probe._question(projected)
+        assert evidence["items"] == []
+        judgment = probe._judge(projected)
+        assert judgment["verdict"] == "not_relevant"
+        assert probe._failure_reason(evidence, judgment) == "missing_evidence"
