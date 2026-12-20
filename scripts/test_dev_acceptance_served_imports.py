@@ -122,8 +122,11 @@ VIEWER = {"ACCEPTANCE_VIEWER_CLIENT_ID": "fixture", "ACCEPTANCE_VIEWER_CLIENT_SE
 
 
 def test_empty_reads_reach_real_verdicts(repo, tmp_path):
-    outcome = run(repo, commit_pair(repo), tmp_path, runner=offline, env=VIEWER)
+    served = commit_pair(repo)
+    outcome = run(repo, served, tmp_path, runner=offline,
+                  env={**VIEWER, "ACCEPTANCE_BACKEND_SHA": served, "ACCEPTANCE_FRONTEND_SHA": "a" * 40})
     assert outcome["status"] == "failed"
+    assert VIEWER["ACCEPTANCE_EXPECTED_PERSONA_IDS"] not in json.dumps(outcome)
     findings = {
         "probe:discovery-pipeline": "VERDICT failed",
         "probe:persona-pool-refill": "unreadable:surface_missing:ooda_packets",

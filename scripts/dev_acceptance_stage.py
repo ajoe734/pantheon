@@ -211,14 +211,22 @@ def _now() -> str:
 
 REDACTED = "[redacted]"
 SECRET_NAME_SUFFIXES = ("_SECRET", "_TOKEN", "_PASSWORD")
+OWNER_PROBE = "probe:evolution-research-owner-readback"
+PROFILE_PROBE = "probe:persona-risk-profile-change"
+PERSONA_IDS = "ACCEPTANCE_EXPECTED_PERSONA_IDS"
+OWNER_INPUTS = ("RESEARCH_ALPHA_OWNER_EXPORT", "EVOLUTION_RECOUNT_OWNER_URL",
+                "EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
+                "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN")
+PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS}
 
 
 def redact(text: str, env: dict) -> str:
     """Replace every non-empty secret-like environment value (and the viewer secret) with [redacted]."""
-    names = {"ACCEPTANCE_VIEWER_CLIENT_SECRET"}
+    names = {"ACCEPTANCE_VIEWER_CLIENT_SECRET", *PRIVATE_INPUTS}
     names.update(name for name in env if name.endswith(SECRET_NAME_SUFFIXES))
-    values = sorted({env[name] for name in names if env.get(name)}, key=len, reverse=True)
-    for value in values:
+    values = {env[name] for name in names if env.get(name)}
+    values.update(pid.strip() for pid in env.get(PERSONA_IDS, "").split(",") if pid.strip())
+    for value in sorted(values, key=len, reverse=True):
         text = (text or "").replace(value, REDACTED)
     return text or ""
 
@@ -564,12 +572,37 @@ def _result(item: dict, status: str, *, exit_code: int | None = None, detail: st
             "status": status, "exit_code": exit_code, "detail": _clip(detail), "seconds": round(seconds, 2)}
 
 
-def run_stage(*, probes: list[dict], identity: dict, base_env: dict,
+def _state_inputs(probe, env, identity, revision):
+    """Only pass operator-supplied inputs for the pair named *before* stage discovery."""
+    if probe["id"] == OWNER_PROBE:
+        keys, owner, directory = OWNER_INPUTS, "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104", "scripts/acceptance"
+    elif probe["id"] == PROFILE_PROBE:
+        keys, owner, directory = (PERSONA_IDS,), "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123", "acceptance/probes"
+    else:
+        return {}, ""
+    inputs = {key: env[key] for key in keys if env.get(key, "").strip()}
+    if not inputs:
+        return {}, ""
+    if (revision != identity["backend_sha"] or probe["owner"] != owner
+            or not Path(probe["path"]).match(f'{directory}/{probe["id"][6:]}')):
+        return {}, "input_source_unverified"
+    if not (env.get("ACCEPTANCE_BACKEND_SHA") and env.get("ACCEPTANCE_FRONTEND_SHA")):
+        return {}, "input_pair_missing"
+    if (env["ACCEPTANCE_BACKEND_SHA"] != revision or env["ACCEPTANCE_FRONTEND_SHA"] != identity["frontend_sha"]):
+        return {}, "input_pair_mismatch"
+    if PERSONA_IDS in inputs:
+        ids = [v.strip() for v in inputs[PERSONA_IDS].split(",")]
+        if not all(ids) or len(set(ids)) != len(ids) or len(ids) > 3:
+            return {}, "invalid_isolated_personas"
+    return inputs, ""
+
+
+def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revision=None,
               runner=_run, container_transport=_ssh_exec,
               identity_fn=identity_check, clock=time.monotonic) -> dict:
     """Returns the ``checks`` list. Never raises."""
     results = []
-    probe_env = {**base_env,
+    probe_env = {**{k: v for k, v in base_env.items() if k not in PRIVATE_INPUTS},
                  "ACCEPTANCE_BACKEND_SHA": identity["backend_sha"],
                  "ACCEPTANCE_FRONTEND_SHA": identity["frontend_sha"],
                  "ACCEPTANCE_FE_URL": identity["fe_url"], "ACCEPTANCE_BFF_URL": identity["bff_url"]}
@@ -611,10 +644,14 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict,
             # These stdlib-only entry points insert their extracted root themselves. Ignore
             # PYTHONPATH and site (including editable installs of a different checkout).
             argv = [sys.executable, "-I", "-S", "-B", *argv]
-        code, output = runner(argv, probe_env, DEFAULT_TIMEOUT)
-        output = _clip(redact(output, probe_env))
+        inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
+        code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
+        output = redact(output, base_env)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
-        results.append(_result(probe, status, exit_code=code, detail=output, seconds=clock() - started))
+        entry = _result(probe, status, exit_code=code, detail=output, seconds=clock() - started)
+        if reason:
+            entry["reason"] = reason
+        results.append(entry)
     return results
 
 
@@ -1097,6 +1134,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                     "detail": f"served revision probe source unavailable: {redact(str(exc), base_env)}",
                     "results": []}
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
+                        state_revision=pinned.get("probeRevision"),
                         runner=runner, container_transport=container_transport,
                         identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
                         clock=clock)
