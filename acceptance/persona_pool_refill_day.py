@@ -6,14 +6,16 @@ Run by the release probe ``acceptance/probes/persona-pool-refill``.
 Read-only, through the BFF with the viewer credential the acceptance stage already passes
 (same login and transport as ``acceptance/discovery_pipeline_day.py``). Reads:
 
-* ``GET /bff/ooda/packets?page_size=200`` once: the personas' daily pool-cycle packets
+* ``GET /bff/ooda/packets?page_size=20`` up to ten times within one request budget:
+  the first 200 packets in BFF order, including the personas' daily pool-cycle packets
   (``pool_autonomy``: orient short measures, open demands, candidate_count; decide; act discovery
   and publication);
 * ``GET /bff/personas/{id}/strategy-pool/publish-history`` per short persona;
 * ``GET /api/v1/runtime-bindings`` once;
 * ``GET /api/v1/evolution-decisions/{decision_id}`` once per queued operator decision.
 
-That is at most 5 reads per short persona, including both admission and publication decisions. Global search health is judged by the
+Besides the shared reads, at most 3 reads per short persona cover publication history
+and both admission and publication decisions. Global search health is judged by the
 ``discovery-pipeline`` probe and is not judged again here.
 
 Per short persona (latest pool-cycle packet has short_measures or no live member) one verdict per
@@ -33,15 +35,21 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from time import monotonic
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from acceptance.discovery_pipeline_day import ReadFailed, _request, _dict, _iso, _list, _parse_time
+from acceptance.discovery_pipeline_day import (
+    MAX_RESPONSE_BYTES, REQUEST_TIMEOUT_SECONDS, ReadFailed, _request, _dict, _iso, _list, _parse_time,
+)
 
 OWNER = "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209"
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
-PACKETS = "/bff/ooda/packets?page_size=200"
+PACKET_WINDOW = 200
+PACKET_PAGE_SIZE = 20
+PACKETS = f"/bff/ooda/packets?page_size={PACKET_PAGE_SIZE}"
 BINDINGS = "/api/v1/runtime-bindings"
 PUBLISH_HISTORY = "/bff/personas/{persona_id}/strategy-pool/publish-history"
 DECISION = "/api/v1/evolution-decisions/{decision_id}"
@@ -571,18 +579,77 @@ def judge(packets: Any, fetch_history: Callable[[str], Any], bindings: Any, now:
             "global_search_health": "judged by probe discovery-pipeline; not judged here"}
 
 
-def check(fetch: Callable[[str], Any], now: Optional[datetime] = None) -> Dict[str, Any]:
+def _packet_page(request: urllib.request.Request, timeout: float) -> Any:
+    """Same limits and redacted errors as _request, with only the remaining time for this page."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise ReadFailed(f"http_{exc.code}") from None
+    except Exception as exc:
+        raise ReadFailed(f"request_failed:{type(exc).__name__}") from None
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ReadFailed("response_too_large")
+    try:
+        return json.loads(raw.decode())
+    except ValueError:
+        raise ReadFailed("response_not_json") from None
+
+
+def _read_packets(fetch_page: Callable[[str, float], Any]) -> Dict[str, Any]:
+    """Reconstruct the old first page. ControlLoopsService._page uses decimal offsets."""
+    deadline = monotonic() + REQUEST_TIMEOUT_SECONDS
+    path = PACKETS
+    total = None
+    seen = set()
+    packets = []
+    for offset in range(0, PACKET_WINDOW, PACKET_PAGE_SIZE):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ReadFailed("packet_deadline_exceeded")
+        page = fetch_page(path, remaining)
+        if monotonic() >= deadline:
+            raise ReadFailed("packet_deadline_exceeded")
+        if not isinstance(page, dict):
+            raise ReadFailed("invalid_page")
+        if _surface_problem(page, "ooda_packets"):
+            return page  # judge reports the exact surface failure, discarding all earlier pages
+        info = _dict(page.get("page_info"))
+        count = info.get("total")
+        if (type(count) is not int or count < 0 or (total is not None and count != total)
+                or page["meta"].get("total", count) != count):
+            raise ReadFailed("invalid_or_changed_total")
+        total = count
+        rows = page.get("items", page.get("data"))
+        end = min(offset + PACKET_PAGE_SIZE, total)
+        if not isinstance(rows, list) or len(rows) != end - offset or page.get("data", rows) != rows:
+            raise ReadFailed("incomplete_page")
+        token = info.get("next_page_token")
+        if "next_page_token" not in info or token != (str(end) if end < total else None):
+            raise ReadFailed("invalid_next_page_token")
+        for row in rows:
+            row = _dict(row)
+            packet_id = str(row.get("packet_id") or row.get("id") or "").strip()
+            if not packet_id or packet_id in seen:
+                raise ReadFailed("missing_or_duplicate_packet_id")
+            seen.add(packet_id)
+            # Do not accumulate case files or the duplicate data array across pages.
+            if isinstance(row.get("pool_autonomy"), dict):
+                packets.append({
+                    "packet_id": packet_id, "persona_ids": row.get("persona_ids"),
+                    "producer": row.get("producer"), "pool_autonomy": row["pool_autonomy"],
+                    "updated_at": row.get("updated_at"), "created_at": row.get("created_at"),
+                })
+        if token is None or end == PACKET_WINDOW:
+            break
+        path = f"{PACKETS}&page_token={token}"
+    return {"items": packets, "meta": page["meta"]}
+
+
+def check(fetch: Callable[[str], Any], now: Optional[datetime] = None, *,
+          fetch_page: Optional[Callable[[str, float], Any]] = None) -> Dict[str, Any]:
     from urllib.parse import quote
     moment = now or datetime.now(timezone.utc)
-
-    def read(path: str) -> Any:
-        try:
-            return fetch(path)
-        except ReadFailed as exc:
-            return exc
-
-    packets = read(PACKETS)
-    bindings = read(BINDINGS)
 
     def history(persona_id: str) -> Any:
         return fetch(PUBLISH_HISTORY.format(persona_id=quote(persona_id, safe="")))
@@ -590,6 +657,16 @@ def check(fetch: Callable[[str], Any], now: Optional[datetime] = None) -> Dict[s
     def decision(decision_id: str) -> Any:
         return fetch(DECISION.format(decision_id=quote(decision_id, safe="")))
 
+    try:
+        packets = _read_packets(fetch_page or (lambda path, timeout: fetch(path)))
+    except ReadFailed as exc:
+        return judge(exc, history, None, moment, decision)
+    if _surface_problem(packets, "ooda_packets"):
+        return judge(packets, history, None, moment, decision)
+    try:
+        bindings = fetch(BINDINGS)
+    except ReadFailed as exc:
+        bindings = exc
     return judge(packets, history, bindings, moment, decision)
 
 
@@ -629,8 +706,12 @@ def main(argv: Optional[List[str]] = None, now: Optional[datetime] = None) -> in
     except ReadFailed as exc:
         print(f"failed: auth_failed:{exc}")
         return 1
-    report = check(lambda path: _request(urllib.request.Request(
-        base + path, method="GET", headers={"Authorization": "Bearer " + token})), now)
+
+    def request(path: str) -> urllib.request.Request:
+        return urllib.request.Request(base + path, method="GET", headers={"Authorization": "Bearer " + token})
+
+    report = check(lambda path: _request(request(path)), now,
+                   fetch_page=lambda path, timeout: _packet_page(request(path), timeout))
     print(json.dumps(report, sort_keys=True, ensure_ascii=False, default=str))
     print(render(report))
     return 1 if report["failed_personas"] else 0
