@@ -76,6 +76,7 @@ STAGES = (
 RECORDS_WINDOW = timedelta(hours=24)  # owner summary window
 CARDS_WINDOW = timedelta(hours=24)
 SEARCH_STALE_AFTER = timedelta(hours=48)  # template search runs once a day per open demand
+FALLBACK_WINDOW = timedelta(hours=24)
 DEMAND_GRACE = timedelta(hours=24)  # a demand opened less than a day ago may not be searched yet
 SNAPSHOT_STALE_AFTER = timedelta(days=10)  # weekly evaluation cycle over the newest trade day
 EVALUATION_STALE_AFTER = timedelta(days=14)
@@ -166,6 +167,18 @@ def _within(moment: Optional[datetime], now: datetime, window: timedelta) -> boo
     return moment is not None and now - window <= moment <= now + timedelta(minutes=5)
 
 
+def _weekday_window(now: datetime, window: timedelta) -> timedelta:
+    """Convert a 24 or 48 weekday-hour budget to elapsed wall time in UTC."""
+    end = now.astimezone(timezone.utc)
+    monday = (end - timedelta(days=end.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Freeze at Saturday midnight. Either budget can span at most one weekend.
+    cutoff = min(end, monday + timedelta(days=5)) - window
+    if cutoff <= monday:
+        # At Monday 00:00 the preceding weekend is also on the inclusive boundary.
+        cutoff -= timedelta(days=2)
+    return end - cutoff
+
+
 # --------------------------------------------------------------------------- stages
 
 
@@ -181,10 +194,10 @@ def stage_external_records(board: Dict[str, Any], now: datetime) -> Dict[str, An
     return _stage(name, "passed", "external_records_last_24h", last_24h=value, by_source_family=by_family)
 
 
-def _newest_cards(board: Dict[str, Any], now: datetime) -> List[Dict[str, Any]]:
+def _newest_cards(board: Dict[str, Any], now: datetime, window: timedelta) -> List[Dict[str, Any]]:
     data = _dict(board.get("data"))
     cards = [c for c in _list(data.get("discovered")) if isinstance(c, dict) and c.get("kind") == "hypothesis_card"]
-    return [c for c in cards if _within(_parse_time(c.get("since")), now, CARDS_WINDOW)]
+    return [c for c in cards if _within(_parse_time(c.get("since")), now, window)]
 
 
 def _closed_reasons(board: Dict[str, Any]) -> Dict[str, Any]:
@@ -473,7 +486,7 @@ def stage_hypothesis_cards(
     if checked_per_source is not None and checked_per_source > MAX_CALLS_PER_SOURCE:
         return _failed(name, "llm_calls_per_source_over_limit", calls_today=calls, unsent_calls_today=unsent, cap=cap,
                        distinct_sources=sources, calls_per_source=per_source, limit=MAX_CALLS_PER_SOURCE, **split_values)
-    recent = _newest_cards(board, now)
+    recent = _newest_cards(board, now, _weekday_window(now, CARDS_WINDOW))
     verified = [c for c in recent if c.get("claim_status") == "ok"]
     today, _ = _count(board, "hypothesis_cards_today")
     ritual_events, ritual_reason, switch_iso = _ritual_events_since_switch(
@@ -513,7 +526,7 @@ def stage_no_fallback_drafts(board: Dict[str, Any], now: datetime) -> Dict[str, 
     reason = _surface(board, "alpha_factory_hypothesis_cards")
     if reason:
         return _failed(name, reason)
-    recent = _newest_cards(board, now)
+    recent = _newest_cards(board, now, FALLBACK_WINDOW)
     fallback = [c for c in recent
                 if str(c.get("title") or "").strip().lower().startswith(FALLBACK_PREFIX)
                 or str(c.get("claim") or "").strip().lower().startswith(FALLBACK_PREFIX)
@@ -683,7 +696,7 @@ def stage_template_search(board: Dict[str, Any], now: datetime) -> Dict[str, Any
     if _search_unavailable(latest):
         return _failed(name, "last_search_unavailable:" + str(latest.get("reason_code") or "reason_not_recorded"),
                        **values)
-    if at is None or now - at > SEARCH_STALE_AFTER:
+    if at is None or now - at > _weekday_window(now, SEARCH_STALE_AFTER):
         return _failed(name, "last_search_stale", **values)
     return _stage(name, "passed", "last_search_answered", **values)
 

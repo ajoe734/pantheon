@@ -1,0 +1,53 @@
+{
+  "task_id": "FIX-DISCOVERY-WEEKEND-WINDOW-20261220",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "class": "RC2",
+  "probe": "acceptance/probes/discovery-pipeline",
+  "scope": "Source verification and offline replay only. No hosted retest or deployment.",
+  "base_dev_sha": "6cc999ade7e817b1886be635de875150edf5ea70",
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50618630794/attempts/1",
+    "artifact_id": 17363247812,
+    "verdict_file": "acceptance-state-verdict.json",
+    "sha256": "2be67d456a9faa27b1a3e10f9c1d0bfa2679eabfe1c8b6f6271130c90c2da518",
+    "generated_at": "2026-12-20T11:28:36Z",
+    "probe_revision": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+    "reason_codes": [
+      "hypothesis_cards:no_verified_hypothesis_card_last_24h",
+      "template_search:last_search_stale"
+    ],
+    "latest_search_at": "2026-12-18T10:16:44Z",
+    "limitation": "The truncated detail reports zero drafts and zero verified cards in the prior 24 wall hours. It cannot establish whether a verified Friday card existed."
+  },
+  "rule": "Count Monday through Friday in UTC, with inclusive 24-hour card and 48-hour search limits. Keep the original wall time for fallback drafts, demand grace and owner counters.",
+  "replay": {
+    "method": "At the verdict generation time, populate the synthetic good_board search from the recorded template_search values (attempts as attempt_count, owner_reason as reason). Give a synthetic verified card the same timestamp. Compare stages against the base and then remove the card.",
+    "base": [
+      "last_search_stale",
+      "no_verified_hypothesis_card_last_24h"
+    ],
+    "patched": [
+      "last_search_answered",
+      "verified_cards_within_cap"
+    ],
+    "without_card": "no_verified_hypothesis_card_last_24h"
+  },
+  "validation": [
+    {
+      "command": "python3 -m pytest -q acceptance/test_discovery_pipeline_day.py --tb=short acceptance/test_discovery_evaluation_asof.py acceptance/test_persona_pool_refill_day.py",
+      "passed": 161,
+      "warnings": 2,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q services/control-plane/bff/tests/test_bff_alpha_factory_contract.py::test_alpha_factory_summary_and_previous_release_full_rows services/control-plane/bff/tests/test_bff_alpha_factory_contract.py::test_alpha_factory_board_projects_canceled_template_search_and_legacy_event_only_record services/control-plane/bff/tests/test_bff_alpha_factory_contract.py::test_alpha_factory_board_and_probe_keep_cancel_reason_after_stale_worker_write services/source_ingestion/tests/test_hypothesis_extraction.py::test_hosted_5_testable_cards_failed_under_old_15s_deadline_compile_after_deploy --tb=short",
+      "passed": 6,
+      "warnings": 39,
+      "exit_code": 0
+    }
+  ],
+  "boundary_check": "For each UTC hour of the week beginning 2026-12-14, compare both windows for ages 0 through 120 hours against an hour-by-hour weekday count. All 40,656 comparisons agreed.",
+  "runtime": "Unchanged read-only probe cadence, one login and two GETs per invocation, 30 s and 8 MiB limits per request. No added calls, jobs or persistent writers, 0 bytes/day added. No new cleanup.",
+  "residual_findings": []
+}
