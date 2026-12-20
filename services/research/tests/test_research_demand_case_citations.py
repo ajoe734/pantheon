@@ -123,10 +123,13 @@ def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_deman
 
     visible, (row,) = probe("operator")
     assert row["ref_kind"] == "knowledge_object" and row["cited_as"] == [ref]
+    assert row["cited_by"][0]["search_excerpt_status"] == "verified"
+    assert item["excerpt"] not in str(row)
     assert visible["passed"] and visible["cited"] == [
         {"demand_id": demand["demand_id"], "excerpt_ref_ids": [ref], "excerpt_count": 1}]
     withheld, (row,) = probe("viewer")
     assert row["ref_id"] == ref and row["redacted"] and row["required_capability"] == "artifact.read"
+    assert "search_excerpt_status" not in str(row) and item["excerpt"] not in str(row)
     assert not withheld["passed"] and withheld["research_demands_citing_non_test_excerpt"] == 0
 
 
@@ -150,6 +153,7 @@ def test_marked_excerpt_cannot_pass_even_when_visible(open_demand, probe):
     open_demand(lambda request_id: _news(request_id, "ko-l12-e2e-1"))
     report, (row,) = probe("operator")
     assert not row["redacted"]
+    assert row["cited_by"][0]["search_excerpt_status"] == "test"
     assert not report["passed"] and report["cited"] == []
 
 
