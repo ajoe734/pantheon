@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 from typing import Any, Callable, Mapping, Sequence
@@ -596,6 +596,10 @@ def _is_non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _load_trusted_pending_manifest(
     store: IntradayStore,
     day_iso: str,
@@ -934,6 +938,122 @@ def _collect_pending_recheck_targets(
     return selected, total_candidates, skipped_inconsistent, skipped_untrusted_manifests
 
 
+def _validate_prior_daily_bars_manifest(reader_store: Any, safe_day: str, manifest: Any) -> None:
+    """Validate identity, aggregate stats, and listed files for a prior ``daily_bars`` manifest."""
+    from .daily_bars_store import DAILY_BARS, DAILY_BARS_SCHEMA_VERSIONS, STATUS_ONLY_KIND
+
+    if not isinstance(manifest, Mapping):
+        raise ReconcileError(f"daily bars manifest for {safe_day} is not a mapping")
+    schema_version = manifest.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version not in DAILY_BARS_SCHEMA_VERSIONS:
+        raise ReconcileError(f"daily bars manifest for {safe_day} has invalid schema_version: {schema_version!r}")
+    if manifest.get("dataset") != DAILY_BARS.dataset:
+        raise ReconcileError(f"daily bars manifest for {safe_day} has invalid dataset: {manifest.get('dataset')!r}")
+    if manifest.get("trade_date") != safe_day:
+        raise ReconcileError(
+            f"daily bars manifest for {safe_day} has mismatched trade_date: {manifest.get('trade_date')!r}"
+        )
+    if manifest.get("key_fields") != list(DAILY_BARS.key_fields):
+        raise ReconcileError(
+            f"daily bars manifest for {safe_day} has invalid key_fields: {manifest.get('key_fields')!r}"
+        )
+    if not _is_positive_int(manifest.get("generation")):
+        raise ReconcileError(f"daily bars manifest for {safe_day} has invalid generation")
+    if not _is_valid_sha256_hex(manifest.get("content_digest")):
+        raise ReconcileError(f"daily bars manifest for {safe_day} has invalid content_digest")
+    row_count = manifest.get("row_count")
+    symbol_count = manifest.get("symbol_count")
+    total_bytes = manifest.get("bytes")
+    if (
+        not _is_positive_int(row_count)
+        or not _is_positive_int(symbol_count)
+        or not _is_positive_int(total_bytes)
+        or symbol_count > row_count
+    ):
+        raise ReconcileError(f"daily bars manifest for {safe_day} has invalid aggregate counts")
+    columns = manifest.get("columns")
+    if columns is not None:
+        if (
+            not isinstance(columns, list)
+            or not all(isinstance(col, str) and bool(col) for col in columns)
+            or "symbol" not in columns
+            or "trade_date" not in columns
+        ):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has invalid columns")
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ReconcileError(f"daily bars manifest for {safe_day} has empty or invalid files list")
+    seen_paths: set[str] = set()
+    file_rows_sum = 0
+    file_bytes_sum = 0
+    max_distinct_symbols = 0
+    for entry in files:
+        if not isinstance(entry, Mapping):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has non-mapping file entry")
+        market = entry.get("market")
+        if (
+            not isinstance(market, str)
+            or not market
+            or market != market.strip()
+            or "/" in market
+            or "\\" in market
+            or market in (".", "..")
+        ):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has invalid file market")
+        rel_path = entry.get("path")
+        if (
+            not isinstance(rel_path, str)
+            or not rel_path
+            or "\\" in rel_path
+            or rel_path.startswith("/")
+            or rel_path in seen_paths
+        ):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has invalid or duplicate file path")
+        seen_paths.add(rel_path)
+        rel = PurePosixPath(rel_path)
+        if (
+            len(rel.parts) != 3
+            or rel.parts[0] != f"market={market}"
+            or rel.parts[1] != f"date={safe_day}"
+            or rel.parts[2] in ("", ".", "..")
+            or not rel.parts[2].endswith(".parquet")
+        ):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has out-of-partition file path: {rel_path!r}")
+        entry_rows = entry.get("rows")
+        entry_bytes = entry.get("bytes")
+        if not _is_positive_int(entry_rows) or not _is_positive_int(entry_bytes):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has invalid file row/byte counts")
+        min_sym = entry.get("min_symbol")
+        max_sym = entry.get("max_symbol")
+        if (
+            not isinstance(min_sym, str)
+            or not min_sym
+            or not isinstance(max_sym, str)
+            or not max_sym
+            or min_sym > max_sym
+        ):
+            raise ReconcileError(f"daily bars manifest for {safe_day} has invalid symbol bounds")
+        kind = entry.get("kind")
+        if kind is not None and kind != STATUS_ONLY_KIND:
+            raise ReconcileError(f"daily bars manifest for {safe_day} has invalid file kind: {kind!r}")
+        market_dir = reader_store.bars_dir / rel.parts[0]
+        date_dir = market_dir / rel.parts[1]
+        entry_path = date_dir / rel.parts[2]
+        if market_dir.is_symlink() or date_dir.is_symlink() or entry_path.is_symlink():
+            raise ReconcileError(f"daily bars manifest for {safe_day} references symlinked path")
+        try:
+            st = entry_path.lstat()
+        except OSError as exc:
+            raise ReconcileError(f"daily bars file missing or unreadable for {safe_day}: {rel_path}") from exc
+        if not stat.S_ISREG(st.st_mode) or st.st_size != entry_bytes:
+            raise ReconcileError(f"daily bars file size mismatch for {safe_day}: {rel_path}")
+        file_rows_sum += entry_rows
+        file_bytes_sum += entry_bytes
+        max_distinct_symbols += 1 if min_sym == max_sym else entry_rows
+    if file_rows_sum != row_count or file_bytes_sum != total_bytes or symbol_count > max_distinct_symbols:
+        raise ReconcileError(f"daily bars manifest for {safe_day} disagrees with file aggregates")
+
+
 def _load_daily_bars_single_day(
     reader_store: Any,
     day_iso: str,
@@ -943,6 +1063,7 @@ def _load_daily_bars_single_day(
     symbol_forms_fn: Callable[[str], list[str]],
     max_symbols: int,
     daily_bars_error_cls: type[Exception],
+    validate_manifest: bool = False,
 ) -> tuple[list[_ReconcileOfficialRow], bool, int]:
     """Load one day from an already-initialized ``DailyBarsReader`` with ``_from_daily_bars`` semantics."""
     safe_day = _store_safe_date(day_iso)
@@ -953,7 +1074,21 @@ def _load_daily_bars_single_day(
     rows: list[_ReconcileOfficialRow] = []
     skipped = 0
     try:
+        if validate_manifest:
+            m_path = reader_store.manifest_dir / f"date={safe_day}.json"
+            try:
+                m_stat = m_path.lstat()
+            except OSError as exc:
+                raise ReconcileError(f"daily bars manifest unreadable for {safe_day}") from exc
+            if (
+                not stat.S_ISREG(m_stat.st_mode)
+                or m_stat.st_size <= 0
+                or m_stat.st_size > _MAX_PENDING_MANIFEST_BYTES
+            ):
+                raise ReconcileError(f"daily bars manifest invalid file or size for {safe_day}")
         manifest = reader_store._manifest(safe_day)
+        if validate_manifest:
+            _validate_prior_daily_bars_manifest(reader_store, safe_day, manifest)
         manifests = {safe_day: manifest}
         digest = manifest.get("content_digest")
         if canonical_forms:
@@ -994,7 +1129,7 @@ def _load_daily_bars_single_day(
                             avail,
                             {
                                 "reader": "daily_bars",
-                                "path": f"daily_bars/_manifest/date={day}.json",
+                                "path": f"{reader_store.bars_dir.name}/{reader_store.manifest_dir.name}/date={day}.json",
                                 "line": None,
                                 "line_sha256": _store_sha256(ident),
                                 "content_digest": digest,
@@ -1009,6 +1144,24 @@ def _load_daily_bars_single_day(
     except daily_bars_error_cls as exc:
         raise ReconcileError(f"daily bars read refused: {exc}") from exc
     return rows, True, skipped
+
+
+def _open_daily_bars_reader(official_daily_root: str | Path) -> tuple[Path, Any]:
+    from .daily_bars_reader import DailyBarsReader
+    from .daily_bars_store import DAILY_BARS
+
+    base = Path(official_daily_root)
+    if (
+        base.name == "tw_price_daily"
+        and base.parent.name == "normalized"
+        and not (base / DAILY_BARS.dataset).is_dir()
+    ):
+        base = base.parent.parent
+    if not (base / DAILY_BARS.dataset).is_dir():
+        raise OfficialDailyUnavailableError(
+            f"governed daily bars directory missing: {base / DAILY_BARS.dataset}"
+        )
+    return base, DailyBarsReader(base)
 
 
 def _load_official_daily_batch(
@@ -1047,25 +1200,17 @@ def _load_official_daily_batch(
             {},
         )
     if reader == "daily_bars":
-        from .daily_bars_reader import MAX_SYMBOLS, DailyBarsReader, symbol_forms
+        from .daily_bars_reader import MAX_SYMBOLS, symbol_forms
         from .daily_bars_store import DailyBarsError
 
-        base = Path(official_daily_root)
-        snapshot_root = base
-        if (base / "normalized" / "tw_price_daily").is_dir():
-            pass
-        elif base.name == "tw_price_daily" and base.parent.name == "normalized":
-            snapshot_root = base = base.parent.parent
-        if not (base / "daily_bars").is_dir():
-            raise OfficialDailyUnavailableError(f"governed daily bars directory missing: {base / 'daily_bars'}")
-        reader_store = DailyBarsReader(base)
+        snapshot_root, reader_store = _open_daily_bars_reader(official_daily_root)
         try:
             try:
                 all_dates = frozenset(reader_store.trade_dates())
             except DailyBarsError as exc:
                 raise ReconcileError(f"daily bars read refused: {exc}") from exc
             if not all_dates:
-                raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {base}")
+                raise OfficialDailyUnavailableError(f"daily bars hold no trading day under {snapshot_root}")
             cur_rows, cur_present, cur_skipped = _load_daily_bars_single_day(
                 reader_store,
                 session_date,
@@ -1091,6 +1236,7 @@ def _load_official_daily_batch(
                         symbol_forms_fn=symbol_forms,
                         max_symbols=MAX_SYMBOLS,
                         daily_bars_error_cls=DailyBarsError,
+                        validate_manifest=True,
                     )
                 except OfficialDailyUnavailableError:
                     skipped_official_error_days[req_day] = "official_daily_unavailable"

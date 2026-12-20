@@ -3266,3 +3266,387 @@ def test_daily_bars_recheck_single_reader_and_single_manifest_dir_listing(tmp_pa
     assert reader_inits == 1
     assert manifest_listings == 1
     assert parquet_reads == [DAY3, DAY1]
+
+
+def test_prior_daily_bars_contradictory_empty_files_skipped_then_passes_on_repair_replay(tmp_path, monkeypatch):
+    """PR #9066 round-7 P1 repro: empty files list with nonzero stats must stay pending, not quarantine."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    syms = ["2330", "2454"]
+    fetcher = _CloseFetcher({(s, d): {"close": 100.0} for s in syms for d in (DAY1, DAY2)})
+
+    r1 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY1,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official"
+    assert fetcher.calls == [(s, DAY1) for s in syms]
+
+    for d in (DAY1, DAY2):
+        _write_official_rows(
+            off_root,
+            d,
+            [_std_official(f"{s}.TWSE", d, market="TWSE") for s in syms],
+            mode="daily_bars",
+        )
+
+    day1_off_manifest = off_root / "daily_bars" / "_manifest" / f"date={DAY1}.json"
+    orig_off_manifest_bytes = day1_off_manifest.read_bytes()
+    corrupted = json.loads(orig_off_manifest_bytes.decode("utf-8"))
+    corrupted["files"] = []
+    assert corrupted["row_count"] == 2
+    assert corrupted["symbol_count"] == 2
+    assert corrupted["bytes"] > 0
+    day1_off_manifest.write_text(json.dumps(corrupted), encoding="utf-8")
+
+    day1_store_manifest_before = store.manifest_path(DAY1).read_bytes()
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {"2330": "pass", "2454": "pass"}
+    assert r2.pending_recheck["skipped_official_error_days"] == {DAY1: "official_daily_read_error"}
+    assert r2.compact_outcome()["pending_recheck"]["skipped_official_error_days"] == {
+        DAY1: "official_daily_read_error"
+    }
+    assert r2.pending_recheck["rechecked_days"] == []
+    assert r2.pending_recheck["rechecked_symbol_days"] == 0
+    assert store.manifest_path(DAY1).read_bytes() == day1_store_manifest_before
+    for s in syms:
+        assert store.symbol_day_status(s, DAY1) == STATUS_ACCEPTED
+        assert not store.quarantine_path(s, DAY1).exists()
+        assert not record_path(store, s, DAY1).exists()
+        assert read_reconciled_rows(store, s, DAY1) == []
+
+    # Restore valid DAY1 manifest and replay -> 0 extra provider calls, both pass.
+    day1_off_manifest.write_bytes(orig_off_manifest_bytes)
+    calls_before_replay = list(fetcher.calls)
+    r2_replay = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert fetcher.calls == calls_before_replay
+    assert r2_replay.status == "reconciled"
+    assert r2_replay.pending_recheck["skipped_official_error_days"] == {}
+    assert r2_replay.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2_replay.pending_recheck["rechecked_symbol_days"] == 2
+    assert r2_replay.pending_recheck["outcomes_by_date"][DAY1] == {"2330": "pass", "2454": "pass"}
+    for s in syms:
+        assert len(read_reconciled_rows(store, s, DAY1)) == 271
+        assert store.symbol_day_status(s, DAY1) == STATUS_ACCEPTED
+        assert not store.quarantine_path(s, DAY1).exists()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "wrong_trade_date",
+        "wrong_dataset",
+        "wrong_schema_version",
+        "wrong_key_fields",
+        "zero_generation",
+        "bad_content_digest",
+        "empty_files_zero_stats",
+        "row_count_mismatch",
+        "bytes_mismatch",
+        "symbol_count_gt_row_count",
+        "file_path_other_day",
+        "min_gt_max_symbol",
+        "duplicate_file_path",
+        "missing_file_outside_range",
+    ],
+)
+def test_prior_daily_bars_manifest_identity_and_stats_contradictions_isolated(tmp_path, monkeypatch, mutation):
+    """PR #9066 round-7: contradictory prior daily_bars manifests isolate only that day and recover on replay."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    syms = ["2330", "2454"]
+    fetcher = _CloseFetcher({(s, d): {"close": 100.0} for s in syms for d in (MON, DAY1, DAY2)})
+
+    for d in (MON, DAY1):
+        res = run_post_close_session(
+            store=store,
+            fetcher=fetcher,
+            symbols=syms,
+            session_date=d,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{d}T08:00:00Z"),
+        )
+        assert res.status == "pending_official"
+
+    for d in (MON, DAY1, DAY2):
+        _write_official_rows(
+            off_root,
+            d,
+            [_std_official(f"{s}.TWSE", d, market="TWSE") for s in syms],
+            mode="daily_bars",
+        )
+
+    day1_off_manifest = off_root / "daily_bars" / "_manifest" / f"date={DAY1}.json"
+    day2_off_manifest = off_root / "daily_bars" / "_manifest" / f"date={DAY2}.json"
+    orig_bytes = day1_off_manifest.read_bytes()
+    doc = json.loads(orig_bytes.decode("utf-8"))
+    day2_doc = json.loads(day2_off_manifest.read_text(encoding="utf-8"))
+
+    if mutation == "wrong_trade_date":
+        doc["trade_date"] = DAY2
+    elif mutation == "wrong_dataset":
+        doc["dataset"] = "tw_price_weekly"
+    elif mutation == "wrong_schema_version":
+        doc["schema_version"] = "daily_bars_manifest.v99"
+    elif mutation == "wrong_key_fields":
+        doc["key_fields"] = ["symbol", "trade_date"]
+    elif mutation == "zero_generation":
+        doc["generation"] = 0
+    elif mutation == "bad_content_digest":
+        doc["content_digest"] = "bad-digest"
+    elif mutation == "empty_files_zero_stats":
+        doc["files"] = []
+        doc["row_count"] = 0
+        doc["symbol_count"] = 0
+        doc["bytes"] = 0
+    elif mutation == "row_count_mismatch":
+        doc["row_count"] = int(doc["row_count"]) + 1
+    elif mutation == "bytes_mismatch":
+        doc["bytes"] = int(doc["bytes"]) + 1
+    elif mutation == "symbol_count_gt_row_count":
+        doc["symbol_count"] = int(doc["row_count"]) + 1
+    elif mutation == "file_path_other_day":
+        doc["files"][0]["path"] = day2_doc["files"][0]["path"]
+    elif mutation == "min_gt_max_symbol":
+        doc["files"][0]["min_symbol"] = "9999.TWSE"
+        doc["files"][0]["max_symbol"] = "0001.TWSE"
+    elif mutation == "duplicate_file_path":
+        dup = dict(doc["files"][0])
+        doc["files"] = [doc["files"][0], dup]
+        doc["row_count"] = int(doc["row_count"]) * 2
+        doc["bytes"] = int(doc["bytes"]) * 2
+    elif mutation == "missing_file_outside_range":
+        extra = {
+            "path": f"market=TW/date={DAY1}/part-g1-99.parquet",
+            "market": "TW",
+            "rows": 1,
+            "bytes": 123,
+            "min_symbol": "9999.TWSE",
+            "max_symbol": "9999.TWSE",
+        }
+        doc["files"] = [*doc["files"], extra]
+        doc["row_count"] = int(doc["row_count"]) + 1
+        doc["bytes"] = int(doc["bytes"]) + 123
+    else:  # pragma: no cover
+        raise AssertionError(mutation)
+
+    day1_off_manifest.write_text(json.dumps(doc), encoding="utf-8")
+    day1_store_manifest_before = store.manifest_path(DAY1).read_bytes()
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {"2330": "pass", "2454": "pass"}
+    assert r2.pending_recheck["skipped_official_error_days"] == {DAY1: "official_daily_read_error"}
+    assert r2.pending_recheck["rechecked_days"] == [MON]
+    assert r2.pending_recheck["outcomes_by_date"][MON] == {"2330": "pass", "2454": "pass"}
+    assert store.manifest_path(DAY1).read_bytes() == day1_store_manifest_before
+    for s in syms:
+        assert len(read_reconciled_rows(store, s, MON)) == 271
+        assert store.symbol_day_status(s, DAY1) == STATUS_ACCEPTED
+        assert not store.quarantine_path(s, DAY1).exists()
+        assert not record_path(store, s, DAY1).exists()
+        assert read_reconciled_rows(store, s, DAY1) == []
+
+    # Restore valid DAY1 manifest and replay -> DAY1 passes with 0 extra provider calls.
+    day1_off_manifest.write_bytes(orig_bytes)
+    calls_before = list(fetcher.calls)
+    r2_replay = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert fetcher.calls == calls_before
+    assert r2_replay.pending_recheck["skipped_official_error_days"] == {}
+    assert r2_replay.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2_replay.pending_recheck["outcomes_by_date"][DAY1] == {"2330": "pass", "2454": "pass"}
+    for s in syms:
+        assert len(read_reconciled_rows(store, s, DAY1)) == 271
+
+
+def test_prior_daily_bars_valid_partition_missing_symbol_still_quarantines_no_official_row(tmp_path, monkeypatch):
+    """A valid prior daily_bars partition that genuinely lacks a symbol still quarantines it as no_official_row."""
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    syms = ["2330", "2454"]
+    fetcher = _CloseFetcher({(s, d): {"close": 100.0} for s in syms for d in (DAY1, DAY2)})
+
+    assert (
+        run_post_close_session(
+            store=store,
+            fetcher=fetcher,
+            symbols=syms,
+            session_date=DAY1,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{DAY1}T08:00:00Z"),
+        ).status
+        == "pending_official"
+    )
+    _write_official_rows(
+        off_root,
+        DAY1,
+        [_std_official("2454.TWSE", DAY1, market="TWSE")],
+        mode="daily_bars",
+    )
+    _write_official_rows(
+        off_root,
+        DAY2,
+        [_std_official(f"{s}.TWSE", DAY2, market="TWSE") for s in syms],
+        mode="daily_bars",
+    )
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {"2330": "pass", "2454": "pass"}
+    assert r2.pending_recheck["skipped_official_error_days"] == {}
+    assert r2.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2.pending_recheck["outcomes_by_date"][DAY1] == {"2330": "no_official_row", "2454": "pass"}
+    assert len(read_reconciled_rows(store, "2454", DAY1)) == 271
+    assert store.symbol_day_status("2330", DAY1) == STATUS_QUARANTINED
+    assert store.quarantine_path("2330", DAY1).exists()
+    assert read_reconciled_rows(store, "2330", DAY1) == []
+
+
+def test_prior_daily_bars_v1_manifest_still_passes_recheck(tmp_path, monkeypatch):
+    """Legacy daily_bars_manifest.v1 partitions (without columns/lineage_refs/available_time) remain accepted."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher({("2330", d): {"close": 100.0} for d in (DAY1, DAY2)})
+
+    assert (
+        run_post_close_session(
+            store=store,
+            fetcher=fetcher,
+            symbols=["2330"],
+            session_date=DAY1,
+            official_daily_root=off_root,
+            budget=budget,
+            clock=_clock(f"{DAY1}T08:00:00Z"),
+        ).status
+        == "pending_official"
+    )
+
+    v1_schema = pa.schema([
+        ("market", pa.string()), ("symbol", pa.string()), ("trade_date", pa.string()),
+        ("open", pa.float64()), ("high", pa.float64()), ("low", pa.float64()), ("close", pa.float64()),
+        ("volume", pa.float64()), ("adjusted", pa.bool_()), ("source_id", pa.string()),
+        ("ingest_run_id", pa.string()), ("lineage_ref", pa.string()), ("content_hash", pa.string()),
+    ])
+    v1_rows = [{
+        "market": "TW",
+        "symbol": "2330.TWSE",
+        "trade_date": DAY1,
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.0,
+        "volume": float(STD_VOLUME),
+        "adjusted": False,
+        "source_id": "s",
+        "ingest_run_id": "old",
+        "lineage_ref": "old",
+        "content_hash": hashlib.sha256(f"v1-{DAY1}".encode("utf-8")).hexdigest(),
+    }]
+    part = off_root / "daily_bars" / "market=TW" / f"date={DAY1}" / "part-g1-0.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(v1_rows, schema=v1_schema), part, compression="zstd")
+    v1_manifest = {
+        "schema_version": "daily_bars_manifest.v1",
+        "dataset": "daily_bars",
+        "key_fields": ["market", "symbol", "trade_date"],
+        "trade_date": DAY1,
+        "generation": 1,
+        "row_count": 1,
+        "symbol_count": 1,
+        "bytes": part.stat().st_size,
+        "content_digest": DailyBarsStore.day_digest(v1_rows),
+        "files": [{
+            "path": part.relative_to(off_root / "daily_bars").as_posix(),
+            "market": "TW",
+            "rows": 1,
+            "bytes": part.stat().st_size,
+            "min_symbol": "2330.TWSE",
+            "max_symbol": "2330.TWSE",
+        }],
+    }
+    manifest_dir = off_root / "daily_bars" / "_manifest"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    (manifest_dir / f"date={DAY1}.json").write_text(json.dumps(v1_manifest), encoding="utf-8")
+
+    _write_official_rows(
+        off_root,
+        DAY2,
+        [_std_official("2330.TWSE", DAY2, market="TWSE")],
+        mode="daily_bars",
+    )
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.pending_recheck["skipped_official_error_days"] == {}
+    assert r2.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2.pending_recheck["outcomes_by_date"][DAY1] == {"2330": "pass"}
+    assert len(read_reconciled_rows(store, "2330", DAY1)) == 271
