@@ -22,7 +22,7 @@ SEARCH = "/api/search/v2/query"
 PROBE = Path(__file__).resolve().parents[3] / "acceptance/probes/case-file-research-demand-evidence"
 
 
-def _news(request_id, object_id):
+def _news(request_id, object_id=KO):
     # Gateway uses result_id and answer_context, with no object_id or excerpt on the match.
     result = RetrievalResult(
         result_id=object_id, request_id=request_id, evidence_bundle_id="bundle-news",
@@ -71,7 +71,8 @@ def open_demand(demand_route, monkeypatch):
         monkeypatch.setattr(module, "research_demand_store", reloaded)
         saved, = reloaded.list(TENANT)
         assert saved["retrieval_influence"] == demand["retrieval_influence"]
-        assert reloaded.influence_store.get_record(saved["retrieval_influence_id"]).to_dict() == saved["retrieval_influence"]
+        indexed = reloaded.influence_store.get_record(saved["retrieval_influence_id"])
+        assert indexed.to_dict() == saved["retrieval_influence"]
         return saved
 
     return run
@@ -109,7 +110,7 @@ def probe(demand_route, monkeypatch):
 
 
 def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_demand, probe):
-    demand = open_demand(lambda request_id: _news(request_id, KO))
+    demand = open_demand(_news)
     item, = demand["case_file"]["groups"]["evidence"]["items"]
     ref = f"evidence:search_excerpt:{KO}"
     assert (item["item_id"], item["source_owner"], item["source_id"]) == (ref, "search", KO)
@@ -129,7 +130,23 @@ def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_deman
     assert not withheld["passed"] and withheld["research_demands_citing_non_test_excerpt"] == 0
 
 
-def test_test_marker_cannot_pass_even_when_visible(open_demand, probe):
+def test_missing_cited_id_is_not_reconstructed_from_case_or_index(open_demand, probe, monkeypatch):
+    demand = open_demand(_news)
+    assert demand["retrieval_influence"]["selected_evidence_refs"] == [KO]
+    read = owner_reads.read_records
+
+    def omit_search_id(*args):
+        # Simulate a missing ID only in the deserialized owner response.
+        row, = read(*args)
+        row["retrieval_influence"]["metadata"]["cited_item_ids"].remove(f"evidence:search_excerpt:{KO}")
+        return [row]
+
+    monkeypatch.setattr(owner_reads, "read_records", omit_search_id)
+    report, rows = probe("operator")
+    assert not rows and not report["passed"]
+
+
+def test_marked_excerpt_cannot_pass_even_when_visible(open_demand, probe):
     open_demand(lambda request_id: _news(request_id, "ko-l12-e2e-1"))
     report, (row,) = probe("operator")
     assert not row["redacted"]
