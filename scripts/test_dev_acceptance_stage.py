@@ -2382,7 +2382,7 @@ def _rd_probe():
     return module
 
 
-def _rd_row(ref_id, kind, demands, redacted=False):
+def _rd_row(ref_id, kind, demands, redacted=False, *, verified=False):
     """Row in the real cited_evidence shape (_parse_string_ref): search excerpts are knowledge_object/evidence_item."""
     source_id = ref_id.split(":", 2)[2] if ref_id.count(":") >= 2 else ref_id
     if kind == "search_excerpt":
@@ -2391,17 +2391,18 @@ def _rd_row(ref_id, kind, demands, redacted=False):
         kind, owner = kind, "memory"
     return {"id": ref_id, "ref_id": ref_id, "ref_kind": kind, "source_owner": owner, "cited_as": [ref_id],
             "redacted": redacted,
-            "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t} for d, t in demands]}
+            "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t, "source": "research_demands",
+                          **({"search_excerpt_status": "verified"} if verified else {})} for d, t in demands]}
 
 
 def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no_search():
     module = _rd_probe()
     after = module._instant("2026-12-08T13:00:00Z")
     seen = []
-    rows = [_rd_row("evidence:search_excerpt:ko-news-1", "search_excerpt", [("rd-new", "2026-12-09T01:00:00Z")]),
-            _rd_row("evidence:search_excerpt:ko-old", "search_excerpt", [("rd-old", "2026-12-07T01:00:00Z")]),
+    rows = [_rd_row("evidence:search_excerpt:ko-news-1", "search_excerpt", [("rd-new", "2026-12-09T01:00:00Z")], verified=True),
+            _rd_row("evidence:search_excerpt:ko-old", "search_excerpt", [("rd-old", "2026-12-07T01:00:00Z")], verified=True),
             _rd_row("evidence:search_excerpt:urn:pantheon:l12-e2e:h", "search_excerpt",
-                    [("rd-e2e", "2026-12-09T02:00:00Z")]),
+                    [("rd-e2e", "2026-12-09T02:00:00Z")], verified=True),
             _rd_row("memory:memory_lesson:m1", "memory_lesson", [("rd-new", "2026-12-09T01:00:00Z")])]
 
     def fetch(path):
@@ -2428,6 +2429,11 @@ def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
     items = out["items"] if "items" in out else out["data"]["items"]
     assert {r["ref_kind"] for r in items} == {"knowledge_object", "evidence_item"}
     report = module.run(lambda path: {"data": {"items": items, "summary": {}}, "page_info": {}}, after)
+    assert not report["passed"] and report["citation_counts"]["unresolved"] == 2
+    for citation in cits:
+        citation.search_excerpt_status = "verified"
+    verified = ce.compose_cited_evidence(ctx, readers={"research_demands": lambda c: ce.SourceResult(citations=cits)})
+    report = module.run(lambda path: verified, after)
     assert report["passed"] and not report["skipped"] and report["cited"][0]["excerpt_count"] == 2
 
 
@@ -2448,7 +2454,7 @@ def test_rd_case_file_probe_paginates_and_fails_closed_when_demand_source_not_ok
     after = module._instant("2026-12-08T13:00:00Z")
     pages = {None: {"data": {"items": []}, "page_info": {"next_page_token": "t2"}},
              "t2": {"data": {"items": [_rd_row("evidence:search_excerpt:k", "search_excerpt",
-                                               [("rd-new", "2026-12-09T01:00:00Z")])]}, "page_info": {}}}
+                                               [("rd-new", "2026-12-09T01:00:00Z")], verified=True)]}, "page_info": {}}}
     report = module.run(lambda path: pages[path.split("page_token=")[1] if "page_token=" in path else None], after)
     assert report["passed"]
     bad = {"data": {"items": [], "summary": {"incomplete": True, "sources_not_ok": ["research_demands"]}}}

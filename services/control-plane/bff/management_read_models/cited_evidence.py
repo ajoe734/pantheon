@@ -128,6 +128,7 @@ class Citation:
     time: Optional[str]
     item: Optional[Mapping[str, Any]] = None
     parts: Dict[str, Any] = field(default_factory=dict)
+    search_excerpt_status: Optional[str] = None
 
 
 @dataclass
@@ -629,6 +630,53 @@ def read_evolution_proposals(ctx: CitedReadContext) -> SourceResult:
     return out
 
 
+def _demand_excerpts(demand: Mapping[str, Any], meta: Mapping[str, Any]) -> Dict[str, str]:
+    """Verify the saved snapshot once. Never infer a citation from its contents."""
+    from services.knowledge import case_file
+
+    case = demand.get("case_file")
+    if not isinstance(case, Mapping) or case.get("schema_version") != case_file.SCHEMA_VERSION:
+        return {}
+    subject, groups = case.get("subject"), case.get("groups")
+    if not isinstance(subject, Mapping) or not isinstance(groups, Mapping):
+        return {}
+    evidence = groups.get("evidence")
+    if not isinstance(evidence, Mapping) or evidence.get("status") not in ("ok", "partial"):
+        return {}
+    if (not demand.get("persona_id") or subject.get("persona_id") != demand["persona_id"]
+            or subject.get("decision_type") != "research_demand"
+            or meta.get("decision_type") != "research_demand"
+            or meta.get("demand_id") != demand["demand_id"]
+            or meta.get("tenant_id") != demand["tenant_id"]
+            or subject.get("tenant_id") != demand["tenant_id"]):
+        return {}
+    digest = case_file._digest({k: v for k, v in case.items() if k not in ("case_file_id", "digest")})
+    case_id = f"casefile-{digest[:24]}"
+    if (case.get("digest") != digest or case.get("case_file_id") != case_id
+            or any(r.get("case_file_digest") != digest or r.get("case_file_id") != case_id
+                   for r in (demand, meta))):
+        return {}
+    items = evidence.get("items")
+    if not isinstance(items, list):
+        return {}
+    result = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        sid, excerpt = item.get("source_id"), item.get("excerpt")
+        if (item.get("group") != "evidence" or item.get("kind") != "search_excerpt"
+                or item.get("source_owner") != "search" or _other_tenant(item, demand["tenant_id"])
+                or _item_is_private(item) or _item_is_trader(item)
+                or not isinstance(sid, str) or not sid.strip() or item.get("item_id") != f"evidence:search_excerpt:{sid}"
+                or not isinstance(excerpt, str) or not excerpt.strip()):
+            continue
+        if item["item_id"] in result:
+            return {}
+        is_test = case_file._is_raw_test_source(sid, item, item, excerpt)
+        result[item["item_id"]] = "test" if is_test else "verified"
+    return result
+
+
 def read_research_demands(ctx: CitedReadContext) -> SourceResult:
     from services.control_plane.bff.core.owner_reads import read_records
     from services.control_plane.bff.research.client import resolve_orchestrator_base_url
@@ -642,18 +690,27 @@ def read_research_demands(ctx: CitedReadContext) -> SourceResult:
         _raise_mapped(exc)
     out = SourceResult(read_count=len(rows), response_bytes=_bytes_of(rows))
     for d in rows:
-        if _other_tenant(d, ctx.tenant_id):
-            out.withheld_count += 1
-            continue
         influence = d.get("retrieval_influence") if isinstance(d.get("retrieval_influence"), Mapping) else {}
         meta = influence.get("metadata") if isinstance(influence.get("metadata"), Mapping) else {}
+        case = d.get("case_file")
+        subject = case.get("subject") if isinstance(case, Mapping) else None
+        if (not ctx.tenant_id or d.get("tenant_id") != ctx.tenant_id or _other_tenant(meta, ctx.tenant_id)
+                or (isinstance(subject, Mapping) and _other_tenant(subject, ctx.tenant_id))
+                or not isinstance(d.get("demand_id"), str) or not d["demand_id"].strip()):
+            out.withheld_count += 1
+            continue
         cited = meta.get("cited_item_ids") if isinstance(meta.get("cited_item_ids"), list) else []
+        excerpts = _demand_excerpts(d, meta) if cited else {}
         did = str(d.get("demand_id") or "").strip()
         persona = str(d.get("persona_id") or "").strip()
         measure = str(d.get("short_measure") or "").strip()
         for cit in cited:
+            if not isinstance(cit, str):
+                out.withheld_count += 1
+                continue
             out.citations.append(Citation(
                 ref=cit, entity_type="research_demand", entity_ref=did, label=measure or None,
+                search_excerpt_status=excerpts.get(cit),
                 route_href=_persona_href(persona),
                 time=str(d.get("created_at") or "") or None,
                 parts={"persona_id": persona or None, "short_measure": measure or None},
@@ -1022,6 +1079,8 @@ def compose_cited_evidence(
             if ckey in row["_keys"]:
                 continue
             row["_keys"].add(ckey)
+            if key == "research_demands" and cit.search_excerpt_status:
+                row.setdefault("_excerpts", {})[cit.entity_ref] = cit.search_excerpt_status
             row["cited_by"].append({
                 "entity_type": cit.entity_type, "entity_ref": cit.entity_ref, "label": cit.label,
                 "parts": dict(cit.parts), "route_href": cit.route_href, "time": cit.time, "source": key,
@@ -1152,6 +1211,12 @@ def compose_cited_evidence(
                 "cited_by": list(r["cited_by"]), "citation_count": len(r["cited_by"]),
             })
             continue
+        # A shared reference can have different snapshots per demand. Publish
+        # only that demand's classification, never on the redacted branch.
+        if "_excerpts" in r:
+            for by in r["cited_by"]:
+                if by["source"] == "research_demands" and by["entity_ref"] in r["_excerpts"]:
+                    by["search_excerpt_status"] = r["_excerpts"][by["entity_ref"]]
         ev = resolved_items.get(p.ref_id)
         if p.ref_kind in _ARTIFACT_KINDS:
             recorded_strategy = artifact_strategies.get(p.source_id)
