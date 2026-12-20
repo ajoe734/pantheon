@@ -493,9 +493,62 @@ def _is_probable_year(code: str) -> bool:
 
 _RANGE_NUMBER_PAT = r"(?:\(\s*)?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*\))?"
 _RANGE_DELIM_PAT = r"(?:[-‐‑‒–—―−~〜至到/、]|\bto\b)"
-_RANGE_TRANSITION_VERB_PAT = (
+_STRICT_RANGE_DELIM_PAT = r"(?:[-‐‑‒–—―−~〜至到]|\bto\b)"
+_DIRECTIONAL_TRANSITION_VERB_PAT = (
     r"(?:(?:調升|調降|上調|下調|上修|下修|調高|調低|調整|修正|提高|降低|拉升|拉高|拉回|回落|反彈"
-    r"|升|降|漲|跌|增|減|擴大|縮減|改|變|變更)[至到為成]|與|和|及|或|\band\b|\bor\b)"
+    r"|上漲|下跌|大漲|大跌|飆漲|暴漲|暴跌|走揚|走高|走低|走跌|攀升|回升|回跌|下滑|滑落|下探|跳升|跳增"
+    r"|增加|減少|擴增|擴大|縮減|升|降|漲|跌|增|減|改|變|變更)[至到為成]"
+    r"|(?:上看|下看|站上|跌破|突破|升破|下探|喊[至到]))"
+)
+_NUMERIC_ONLY_TRANSITION_VERB_PAT = (
+    r"(?:(?:調升|調降|上調|下調|上修|下修|調高|調低|提高|降低|拉升|拉高|拉回|回落|反彈"
+    r"|上漲|下跌|大漲|大跌|飆漲|暴漲|暴跌|走揚|走高|走低|走跌|攀升|回升|回跌|下滑|滑落|下探|跳升|跳增"
+    r"|增加|減少|擴增|擴大|縮減|升|降|漲|跌|增|減)[至到]"
+    r"|(?:上看|下看|站上|跌破|突破|升破|喊[至到]))"
+)
+_RANGE_TRANSITION_VERB_PAT = (
+    r"(?:" + _DIRECTIONAL_TRANSITION_VERB_PAT + r"|與|和|及|或|\band\b|\bor\b)"
+)
+_DIRECT_VALUE_CUE_PAT = (
+    r"(?:目標價|合理價|公允價|股價|收盤價|開盤價|盤中價|現價|市價|均價|成本價|成交價"
+    r"|參考價|承銷價|發行價|認購價|轉換價|履約價|報價|價格|價位|支撐價|壓力價|停損價|停利價"
+    r"|目標區間|價格區間|區間|員工人數|員工數|人數|名額|數量|張數|股數)"
+)
+_METRIC_CUE_PAT = (
+    r"(?:金額|估值|成本|預算|資本支出|營收|獲利|毛利|淨利|盈餘|配息|股利|股息|成交量|出貨量|產能)"
+)
+_HEADCOUNT_CUE_PAT = r"(?:徵才|招募|聘用|聘請|招聘|擴編|裁員|解僱|資遣)"
+_VALUE_LINK_PAT = (
+    r"(?:區間|落在|介於|[由從自]|為|是|在|約|近|逾|達|破|超過|來到|挑戰|回測"
+    r"|估[計為]?|預估[為]?|設[定]?為|定為|訂為|維持[在]?|[:：=]|"
+    + _DIRECTIONAL_TRANSITION_VERB_PAT
+    + r")"
+)
+_VALUE_RANGE_CHAIN_PAT = (
+    r"(?:\s*" + _RANGE_NUMBER_PAT + r"\s*(?:" + _STRICT_RANGE_DELIM_PAT + r"|" + _DIRECTIONAL_TRANSITION_VERB_PAT + r")){0,2}"
+)
+_PRECEDE_VALUE_CONTEXT_RE = re.compile(
+    r"(?:"
+    + _DIRECT_VALUE_CUE_PAT
+    + r"(?:\s*" + _VALUE_LINK_PAT + r"){0,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r"|"
+    + _METRIC_CUE_PAT
+    + r"(?:\s*" + _VALUE_LINK_PAT + r"){1,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r"|"
+    + _HEADCOUNT_CUE_PAT
+    + r"(?:\s*(?:人數|名額|員工|工程師|人員|" + _VALUE_LINK_PAT + r")){0,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r"|(?:(?:" + _DIRECT_VALUE_CUE_PAT + r"|" + _METRIC_CUE_PAT + r"|" + _HEADCOUNT_CUE_PAT + r")"
+    + r"\s*介於\s*" + _RANGE_NUMBER_PAT + r"\s*(?:與|和|及|到|至))"
+    + r"|"
+    + _NUMERIC_ONLY_TRANSITION_VERB_PAT
+    + r"|(?<![A-Za-z])(?:target\s+price|price\s+target|fair\s+value|share\s+price|stock\s+price)"
+    + r"(?:\s*(?:is|at|of|to|from|raised\s+to|cut\s+to|lowered\s+to|hiked\s+to|[:=])){0,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r")\s*$",
+    re.I,
 )
 _CURRENCY_PREFIX_PAT = (
     r"(?:(?:NT|US|HK|CA|AU|SG)\s*\$|[$¥€£₩]"
@@ -508,7 +561,7 @@ _PRECEDE_CURRENCY_RE = re.compile(
     re.I,
 )
 _PRECEDE_RANGE_CUE_RE = re.compile(
-    r"(?:[由從自]|(?<![A-Za-z])from|介於|落在|目標價|區間|價格|價位|報價|股價|收盤價|均價|成本|估值|金額|營收|獲利|毛利|淨利|配息|股利|股息|資本支出|買超|賣超|成交量|張數|股數|數量|預估|估)\s*$",
+    r"(?:[由從自]|(?<![A-Za-z])from|介於|落在|目標價|區間|價格|價位|報價|股價|收盤價|均價|成本|估值|金額|營收|獲利|毛利|淨利|配息|股利|股息|資本支出|買超|賣超|成交量|張數|股數|數量|人數|名額|徵才|招募|聘用|擴編|裁員|新增|預估|估)\s*$",
     re.I,
 )
 _SCALE_BOUNDARY_RE = (
@@ -528,6 +581,10 @@ _UNIT_CORE_PAT = (
     r"|股(?![價票東利息市本權號性數王后災神評債])"
     r"|張(?![忠榮國建淑明文])"
     r"|點(?![評火名睛燈])"
+    r"|人(?!工|形|事|力|壽|氣|脈|文|機|品|生|類|性|為|造|體|物)"
+    r"|名(?!列|單|稱|次|義|牌|譽|聲|氣|目|字|片)"
+    r"|位(?!階|於|置|元|移|居|數|次|列|址)"
+    r"|戶(?!外|籍|口|頭)"
     r"|(?:萬|億|兆|千|百)" + _SCALE_BOUNDARY_RE +
     r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元|韓圜|澳幣|加幣|瑞郎)"
     r"|(?:個?百分點|大點|大關|基點|口(?![碑徑])|手(?![機續段法腕])|倍|片|顆|支(?![撐出付援配])"
@@ -536,6 +593,7 @@ _UNIT_CORE_PAT = (
     r"|%|/(?:股|張|口|片|顆|噸|桶|元|年|月|季|日)"
     r"|(?:usd|twd|ntd|hkd|cny|rmb|jpy|eur|gbp|krw|aud|cad|chf|sgd|nt\$|us\$|hk\$"
     r"|dollars?|cents?|yuan|yen|shares?|lots?|contracts?|units?|pts?|points?|bps?|percent|pct"
+    r"|people|persons?|employees?|staff|engineers?|workers?|hires?|headcounts?|jobs?"
     r"|million|billion|trillion|mn|bn|nm|mm|cm|km|kg|mw|gw|kw|gb|tb|mb|mhz|ghz|tons?|tonnes?|barrels?|bbl|wafers?|pcs|pieces?)(?![A-Za-z0-9])"
     r")"
 )
@@ -559,6 +617,8 @@ def _span_has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool
         return True
     if _PRECEDE_CURRENCY_RE.search(before):
         return True
+    if _PRECEDE_VALUE_CONTEXT_RE.search(before):
+        return True
     if _FOLLOW_UNIT_DIRECT_RE.match(after):
         return True
     if _FOLLOW_PURE_RANGE_UNIT_RE.match(after):
@@ -581,7 +641,10 @@ def _has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
             close_end = end + (len(text[end:]) - len(after_l)) + 1
             if _span_has_monetary_or_quantity_unit(text, open_idx, close_end):
                 return True
-    if before_r.endswith("(") and _PRECEDE_CURRENCY_RE.search(before_r[:-1]):
+    if before_r.endswith("(") and (
+        _PRECEDE_CURRENCY_RE.search(before_r[:-1])
+        or _PRECEDE_VALUE_CONTEXT_RE.search(before_r[:-1])
+    ):
         return True
     return False
 
@@ -681,6 +744,9 @@ _NON_COMPANY_SUFFIX_WORDS = (
     "市值", "展望", "表現", "走勢", "評等", "評價", "上調", "下調", "調升", "調降",
     "看好", "看壞", "買進", "賣出", "加碼", "減碼", "提到", "宣布", "發表", "公布",
     "今年", "去年", "明年", "近期", "最新",
+    "擴廠", "擴產", "徵才", "招募", "聘用", "擴編", "裁員", "新增", "增加", "減少",
+    "建廠", "設廠", "投產", "量產", "調漲", "漲價", "降價", "買超", "賣超",
+    "挑戰", "突破", "跌破", "站上", "上看", "下看",
     "年報", "季報", "半年報", "月報", "簡報", "報告", "摘要", "新聞", "公告", "重訊",
     "股東會", "研究", "分析", "重點", "回顧", "議題", "策略", "風險", "營運", "業績",
     "訂單", "出貨", "行情", "盤勢",
@@ -851,11 +917,28 @@ def _explicit_different_code_before_name(
     return c_start, other_code, (name + ext_suffix) if ext_suffix else ""
 
 
-def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] = ()) -> list[str]:
-    """Extract security codes mentioned by name or code in a typed question (collision- and year-safe)."""
+def _surface_underlying_name(value: Any, code: str) -> str:
+    """Return a non-canonical surface name (e.g. 臺積電) when an explicit underlying carries one."""
+    canonical = _security_names_by_code().get(code)
+    if not canonical:
+        return ""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not raw:
+        return ""
+    stripped = _EXCHANGE_PREFIX_RE.sub("", raw).strip()
+    candidate = re.sub(r"\s*\([^)]*\)\s*$", "", stripped).strip()
+    if candidate and candidate != canonical and candidate.replace("臺", "台") == canonical:
+        return candidate
+    return ""
+
+
+def _extract_question_underlyings_with_surface(
+    typed: str, *, explicit_codes: Iterable[str] = ()
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Extract security codes and any non-canonical surface names (e.g. 臺積電) from a typed question."""
     text = unicodedata.normalize("NFKC", str(typed or ""))
     if not text:
-        return []
+        return [], {}
     collisions = _security_name_collisions_for(str(_SECURITY_VOCABULARY))
     masked = text
     masked_zh = text.replace("臺", "台")
@@ -879,6 +962,7 @@ def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] =
     orig_zh = masked_zh
     explicit_code_set = frozenset(str(c).strip().upper() for c in explicit_codes if str(c).strip())
     hits: list[tuple[int, str]] = []
+    surface_by_code: dict[str, list[str]] = {}
     known_codes = set(_security_names_by_code())
     codes_by_name = _security_codes_by_name()
     for name in sorted(codes_by_name, key=len, reverse=True):
@@ -912,6 +996,11 @@ def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] =
                 start = idx + len(name) + len(blocked_suffix)
                 continue
             if _is_valid_security_name_mention(masked_zh, name, idx, hits):
+                surface = text[idx:idx + len(name)]
+                if surface != name:
+                    variants = surface_by_code.setdefault(code, [])
+                    if surface not in variants:
+                        variants.append(surface)
                 hits.append((idx, code))
                 masked_zh = _mask_span(masked_zh, idx, idx + len(name))
             start = idx + len(name)
@@ -938,7 +1027,13 @@ def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] =
     for _pos, code in sorted(hits, key=lambda pair: pair[0]):
         if code not in out:
             out.append(code)
-    return out
+    return out, surface_by_code
+
+
+def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] = ()) -> list[str]:
+    """Extract security codes mentioned by name or code in a typed question (collision- and year-safe)."""
+    codes, _surfaces = _extract_question_underlyings_with_surface(typed, explicit_codes=explicit_codes)
+    return codes
 
 
 def _mechanism_terms(kind: str) -> list:
@@ -962,7 +1057,11 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
         else ""
     )
     subject_codes = [c for c in (normalize_underlying(v) for v in subject.underlyings) if c]
-    question_codes = _extract_question_underlyings(raw_typed, explicit_codes=subject_codes) if raw_typed else []
+    question_codes, question_surfaces = (
+        _extract_question_underlyings_with_surface(raw_typed, explicit_codes=subject_codes)
+        if raw_typed
+        else ([], {})
+    )
     typed = raw_typed if (len(raw_typed.replace(" ", "")) >= 4 or question_codes) else ""
     codes: list = []
     source = ""
@@ -980,6 +1079,20 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
                 codes.append(c)
                 source = "persona_record"
     codes = codes[:_MAX_QUESTION_UNDERLYINGS]
+    surface_by_code: dict[str, list[str]] = {}
+    for v in subject.underlyings:
+        c = normalize_underlying(v)
+        if c and c in codes:
+            surface = _surface_underlying_name(v, c)
+            if surface:
+                variants = surface_by_code.setdefault(c, [])
+                if surface not in variants:
+                    variants.append(surface)
+    for c in codes:
+        for surface in question_surfaces.get(c, ()):
+            variants = surface_by_code.setdefault(c, [])
+            if surface not in variants:
+                variants.append(surface)
     kinds = list(dict.fromkeys(str(k).strip() for k in registry_mechanisms if str(k).strip()))[:2]
     mechanism_words = list(dict.fromkeys(w for k in kinds for w in _mechanism_terms(k)))
     phrases = [" ".join(str(k).lower().replace("-", "_").split("_")) for k in kinds]
@@ -992,9 +1105,16 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
     labels = [f"{names[c]} ({c})" if c in names else c for c in codes]
     keyword_terms: list = []
     for c in codes:
-        for term in ((names[c],) if c in names else ()) + (c,):
+        primary_name = surface_by_code[c][0] if surface_by_code.get(c) else names.get(c)
+        for term in ((primary_name,) if primary_name else ()) + (c,):
             if term not in keyword_terms:
                 keyword_terms.append(term)
+    for c in codes:
+        if c in names and names[c] not in keyword_terms:
+            keyword_terms.append(names[c])
+        for surface in surface_by_code.get(c, ()):
+            if surface not in keyword_terms:
+                keyword_terms.append(surface)
     mechanism = " and ".join(phrases)
     if labels:
         sentence = "Recent news, filings and research about " + ", ".join(labels)

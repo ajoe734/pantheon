@@ -214,7 +214,7 @@ class EvidenceQuestionTests(unittest.TestCase):
     def test_typed_question_extracts_zh_names_variants_etf_and_preserves_cjk_next_to_id(self):
         cases = (
             ("台積電法說會毛利率與資本支出", ["2330"], ["台積電", "2330"]),
-            ("臺積電擴產", ["2330"], ["台積電", "2330"]),
+            ("臺積電擴產", ["2330"], ["臺積電", "2330", "台積電"]),
             ("台積電", ["2330"], ["台積電", "2330"]),
             ("鴻海", ["2317"], ["鴻海", "2317"]),
             ("0050 成分股調整", ["0050"], ["0050"]),
@@ -510,6 +510,79 @@ class EvidenceQuestionTests(unittest.TestCase):
                 self.assertEqual(len(run.search), 1)
                 self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
                 self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+
+    def test_headcount_price_context_and_zh_surface_variants(self):
+        # Headcount and price-context negatives: must only keep the subject company (台積電/2330).
+        for text in (
+            "台積電擴廠徵才 2454 人",
+            "台積電徵才 8000 人",
+            "台積電今年新增 2454 名員工",
+            "台積電招募 2454 位工程師",
+            "台積電徵才（2454）人",
+            "台積電徵才 2317–2454 人",
+            "台積電員工人數 2454",
+            "台積電目標價由 2317 上漲至 2454 元",
+            "台積電目標價由 2317 上漲至 2454",
+            "台積電目標價為 2454",
+            "台積電目標價 2454",
+            "台積電目標價（2454）",
+            "台積電目標價區間 2317–2454",
+            "台積電股價跌破 2317",
+            "台積電目標價上看 2454",
+            "台積電營收為 2454",
+        ):
+            with self.subTest(neg_tsmc_only=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], ["2330"])
+                self.assertEqual(run.search[0]["keyword_terms"], ["台積電", "2330"])
+
+        # Positives and non-collisions: genuine codes and comparisons stay intact.
+        for text, expected_codes, expected_terms in (
+            ("2454 徵才 8000 人", ["2454"], ["聯發科", "2454"]),
+            ("2454 人工智慧晶片展望", ["2454"], ["聯發科", "2454"]),
+            ("2454 名列買超前十", ["2454"], ["聯發科", "2454"]),
+            ("2454 位階偏低", ["2454"], ["聯發科", "2454"]),
+            ("台積電徵才 2454 人與鴻海比較", ["2330", "2317"], ["台積電", "2330", "鴻海", "2317"]),
+            ("2317 目標價由 180 上漲至 2454 元", ["2317"], ["鴻海", "2317"]),
+            ("2317 目標價為 2454", ["2317"], ["鴻海", "2317"]),
+            ("2330 目標價 1500、2454 目標價 1800", ["2330", "2454"], ["台積電", "2330", "聯發科", "2454"]),
+            ("比較台積電股價與 2454 股價", ["2330", "2454"], ["台積電", "2330", "聯發科", "2454"]),
+            ("比較台積電與聯發科（2454）", ["2330", "2454"], ["台積電", "2330", "聯發科", "2454"]),
+            ("標的改為 2454", ["2454"], ["聯發科", "2454"]),
+            ("法說與營收 2454", ["2454"], ["聯發科", "2454"]),
+        ):
+            with self.subTest(pos=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
+                self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+
+        # Traditional Chinese surface spelling (臺 vs 台) preserved only when actually present, within cap 8.
+        for text, subj_underlyings, expected_codes, expected_terms in (
+            ("臺積電展望", (), ["2330"], ["臺積電", "2330", "台積電"]),
+            ("臺達電法說", (), ["2308"], ["臺達電", "2308", "台達電"]),
+            ("", ("臺積電",), ["2330"], ["臺積電", "2330", "台積電"]),
+            (
+                "比較臺積電、臺達電、臺塑與臺化",
+                (),
+                ["2330", "2308", "1301", "1326"],
+                ["臺積電", "2330", "臺達電", "2308", "臺塑", "1301", "臺化", "1326"],
+            ),
+            ("臺積電擴廠徵才 2454 人", (), ["2330"], ["臺積電", "2330", "台積電"]),
+            ("臺塑化（6505）煉油利差", (), ["6505"], ["6505"]),
+            ("台積電展望", (), ["2330"], ["台積電", "2330"]),
+        ):
+            with self.subTest(zh_surface=text, subj_underlyings=subj_underlyings):
+                run = Run(
+                    subj("consult", "MT-2", underlyings=subj_underlyings, question=text),
+                    pool_members=(),
+                    instruments=(),
+                )
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
+                self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+                self.assertLessEqual(len(run.search[0]["keyword_terms"]), 8)
 
 
 if __name__ == "__main__":

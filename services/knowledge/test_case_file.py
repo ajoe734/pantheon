@@ -2899,3 +2899,90 @@ class CaseFileEvidenceRelevanceRegressionTests(unittest.TestCase):
                 self.assertEqual(v_pos["verdict"], "relevant")
                 self.assertEqual(v_pos["distinct_pages"], 3)
                 self.assertEqual(v_pos["term_matches"], 2)
+
+    def test_headcount_price_context_priority_and_zh_variant_regressions(self):
+        probe = _load_case_file_relevance_probe()
+        tsmc_results = self._three_page_topic_results("台積電", prefix="tsmc-hp")
+        tsmc_tai_results = self._three_page_topic_results("臺積電", prefix="tsmc-tai")
+        mtk_results = self._three_page_topic_results("聯發科", prefix="mtk-hp")
+        honhai_results = self._three_page_topic_results("鴻海", prefix="hh-hp")
+        n8000_results = self._three_page_topic_results("8000", prefix="n8000-hp")
+
+        # Findings 1 & 2: headcount and price-context numbers must not override or add peer codes.
+        for q_text, bad_cases in (
+            ("台積電擴廠徵才 2454 人", (("聯發科", mtk_results),)),
+            ("台積電徵才 8000 人", (("8000", n8000_results),)),
+            ("台積電今年新增 2454 名員工", (("聯發科", mtk_results),)),
+            ("台積電目標價由 2317 上漲至 2454 元", (("鴻海", honhai_results), ("聯發科", mtk_results))),
+            ("台積電目標價為 2454", (("聯發科", mtk_results),)),
+        ):
+            for bad_topic, bad_results in bad_cases:
+                with self.subTest(neg=q_text, bad_topic=bad_topic):
+                    out_neg, _ = self._compose_with_search(
+                        subject(decision_type="consult", underlyings=(), question=q_text),
+                        {"retrieval_mode": "hybrid", "results": bad_results},
+                        instruments=(),
+                    )
+                    self.assertEqual(out_neg["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+                    self.assertEqual(out_neg["groups"]["evidence"]["question"]["keyword_terms"], ["台積電", "2330"])
+                    v_neg = probe._judge(out_neg)
+                    self.assertEqual(v_neg["verdict"], "not_relevant")
+                    self.assertEqual(v_neg["distinct_pages"], 3)
+                    self.assertEqual(v_neg["term_matches"], 0)
+            with self.subTest(pos=q_text):
+                out_pos, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=(), question=q_text),
+                    {"retrieval_mode": "hybrid", "results": tsmc_results},
+                    instruments=(),
+                )
+                v_pos = probe._judge(out_pos)
+                self.assertEqual(v_pos["verdict"], "relevant")
+                self.assertEqual(v_pos["distinct_pages"], 3)
+                self.assertEqual(v_pos["term_matches"], 2)
+
+        # Preserved real codes and comparison sentences.
+        out_hh, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="2317 目標價為 2454"),
+            {"retrieval_mode": "hybrid", "results": honhai_results},
+            instruments=(),
+        )
+        self.assertEqual(out_hh["groups"]["evidence"]["question"]["underlyings"], ["2317"])
+        self.assertEqual(probe._judge(out_hh)["verdict"], "relevant")
+
+        out_hh_neg, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="2317 目標價為 2454"),
+            {"retrieval_mode": "hybrid", "results": mtk_results},
+            instruments=(),
+        )
+        self.assertEqual(probe._judge(out_hh_neg)["verdict"], "not_relevant")
+        self.assertEqual(probe._judge(out_hh_neg)["term_matches"], 0)
+
+        out_cmp, _ = self._compose_with_search(
+            subject(decision_type="consult", underlyings=(), question="比較台積電股價與 2454 股價"),
+            {"retrieval_mode": "hybrid", "results": mtk_results},
+            instruments=(),
+        )
+        self.assertEqual(out_cmp["groups"]["evidence"]["question"]["underlyings"], ["2330", "2454"])
+        self.assertEqual(probe._judge(out_cmp)["verdict"], "relevant")
+
+        # Finding 3: actual Traditional Chinese spelling (臺積電) preserved in keyword_terms for matching.
+        for topic_name, topic_results, expected_verdict, expected_matches in (
+            ("臺積電", tsmc_tai_results, "relevant", 2),
+            ("台積電", tsmc_results, "relevant", 2),
+            ("聯發科", mtk_results, "not_relevant", 0),
+        ):
+            with self.subTest(zh_variant_topic=topic_name):
+                out_zh, _ = self._compose_with_search(
+                    subject(decision_type="consult", underlyings=(), question="臺積電展望"),
+                    {"retrieval_mode": "hybrid", "results": topic_results},
+                    instruments=(),
+                )
+                self.assertEqual(out_zh["groups"]["evidence"]["question"]["underlyings"], ["2330"])
+                self.assertEqual(
+                    out_zh["groups"]["evidence"]["question"]["keyword_terms"],
+                    ["臺積電", "2330", "台積電"],
+                )
+                v_zh = probe._judge(out_zh)
+                self.assertEqual(v_zh["verdict"], expected_verdict)
+                self.assertEqual(v_zh["distinct_pages"], 3)
+                self.assertEqual(v_zh["term_matches"], expected_matches)
