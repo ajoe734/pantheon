@@ -92,12 +92,21 @@ def project_reconciled_minute_snapshots(
             skipped[res.outcome] = skipped.get(res.outcome, 0) + 1
             _withdraw(store, res, withdrawn)  # a day that no longer passes is un-published
     passed.sort(key=lambda r: (r.session_date, r.symbol))
+    batch_projected: dict[tuple[str, str], set[str]] = {}
+    for res in passed:
+        proj = _projected_symbol(res)
+        if proj is not None:
+            batch_projected.setdefault((_bare(res.symbol), res.session_date), set()).add(proj)
 
     projected = 0
     withheld: list[dict[str, str]] = []
     updated = 0
     for res in passed:
         bare = _bare(res.symbol)
+        if len(batch_projected.get((bare, res.session_date), set())) > 1:
+            withheld.append({"symbol": bare, "session_date": res.session_date, "reason": "conflicting_official_market"})
+            _withdraw(store, res, withdrawn)
+            continue
         projected_symbol = _projected_symbol(res)
         if projected_symbol is None:
             withheld.append({"symbol": bare, "session_date": res.session_date, "reason": "unknown_official_market"})
@@ -108,6 +117,19 @@ def project_reconciled_minute_snapshots(
             withheld.append({"symbol": bare, "session_date": res.session_date})
             _withdraw(store, res, withdrawn)
             continue
+        if store.withdraw_sessions(
+            bare,
+            MINUTE_SNAPSHOT_DATASET,
+            [res.session_date],
+            exclude_symbols=(projected_symbol,),
+        ):
+            withdrawn.append(
+                {
+                    "symbol": bare,
+                    "session_date": res.session_date,
+                    "outcome": "superseded_market",
+                }
+            )
         minute_ref = (res.source_refs or {}).get("minute") or {}
         sha = minute_ref.get("shard_sha256") or minute_ref.get("readmitted_rows_sha256") or "unknown"
         content_ref = f"intraday-store://{DATASET}/{res.session_date}/{bare}?sha256={sha}"

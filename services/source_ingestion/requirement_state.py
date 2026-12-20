@@ -486,6 +486,24 @@ def _market_snapshot_lookup_symbol(value: Any) -> str:
 
 
 _MINUTE_PROVEN_TW_VENUES = frozenset({"TWSE", "TPEX"})
+_MINUTE_TW_EXCHANGE_TOKENS: Mapping[str, str] = {
+    "TWSE": "TWSE",
+    "TSE": "TWSE",
+    "TPEX": "TPEX",
+    "TWO": "TPEX",
+    "OTC": "TPEX",
+    "GRETAI": "TPEX",
+    "GTSM": "TPEX",
+    "TAIFEX": "TAIFEX",
+}
+
+
+def _minute_explicit_exchange(value: Any) -> str | None:
+    """Return an explicit TW exchange token (TWSE/TPEX/TAIFEX), or None for coarse/non-TW tokens."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip().lstrip(".").upper()
+    return _MINUTE_TW_EXCHANGE_TOKENS.get(raw)
 
 
 def _minute_symbol_parts(symbol: Any) -> tuple[str, str | None]:
@@ -739,6 +757,16 @@ class LatestMarketSnapshot:
         derived_market = next(iter(point_markets)) if point_markets else None
 
         target_market: str | None = None
+        if (
+            self.dataset == MINUTE_SNAPSHOT_DATASET
+            and self.market is not None
+            and _is_proven_tw_minute_symbol(self.symbol)
+        ):
+            explicit_exchange = _minute_explicit_exchange(self.market)
+            if explicit_exchange is not None and explicit_exchange != _minute_symbol_parts(self.symbol)[1]:
+                raise MarketSnapshotStateError(
+                    f"explicit snapshot market {self.market!r} contradicts symbol venue {self.symbol!r}"
+                )
         if self.market is not None:
             try:
                 target_market = canonical_market_context(self.market, symbols=[self.symbol])
@@ -1982,6 +2010,7 @@ class LatestMarketSnapshotStore:
         session_dates: Iterable[str],
         *,
         observed_at: str | None = None,
+        exclude_symbols: Iterable[str] | None = None,
     ) -> bool:
         """Durably remove published points of the given Asia/Taipei sessions (intraday only).
 
@@ -1993,6 +2022,11 @@ class LatestMarketSnapshotStore:
         if dataset == DAILY_SNAPSHOT_DATASET:
             raise MarketSnapshotStateError("daily snapshots are not withdrawn by session")
         days = {str(day) for day in session_dates}
+        excluded = (
+            {_market_snapshot_lookup_symbol(sym) for sym in exclude_symbols}
+            if exclude_symbols
+            else set()
+        )
         observed = _market_snapshot_timestamp(
             observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             field_name="observed_at",
@@ -2026,6 +2060,12 @@ class LatestMarketSnapshotStore:
                         targets = _expand_minute_target_symbols(live, symbol)
                     else:
                         targets = [lookup]
+                    if excluded:
+                        targets = [
+                            target
+                            for target in targets
+                            if _market_snapshot_lookup_symbol(target) not in excluded
+                        ]
                     for target in targets:
                         key = (target, dataset)
                         row = tx.get(key)
@@ -2056,6 +2096,12 @@ class LatestMarketSnapshotStore:
                             targets = _expand_minute_target_symbols(live, symbol)
                         else:
                             targets = [lookup]
+                        if excluded:
+                            targets = [
+                                target
+                                for target in targets
+                                if _market_snapshot_lookup_symbol(target) not in excluded
+                            ]
                         upserts: dict[tuple[str, str], LatestMarketSnapshot] = {}
                         deletes: list[tuple[str, str]] = []
                         handle.seek(0, os.SEEK_END)
@@ -2262,6 +2308,7 @@ class LatestMarketSnapshotStore:
             )
 
             normalized_symbol = _market_snapshot_symbol(symbol)
+            norm_venue: str | None = None
             if dataset == MINUTE_SNAPSHOT_DATASET:
                 if not _is_proven_tw_minute_symbol(normalized_symbol):
                     return None
@@ -2288,6 +2335,12 @@ class LatestMarketSnapshotStore:
                 candidate_markets.append(str(metadata["market"]).strip())
             if default_market:
                 candidate_markets.append(str(default_market).strip())
+
+            if dataset == MINUTE_SNAPSHOT_DATASET:
+                for m in candidate_markets:
+                    explicit_exchange = _minute_explicit_exchange(m)
+                    if explicit_exchange is not None and explicit_exchange != norm_venue:
+                        return None
 
             canonical_candidates = set()
             for m in candidate_markets:
