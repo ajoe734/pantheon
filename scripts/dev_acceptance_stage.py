@@ -211,14 +211,22 @@ def _now() -> str:
 
 REDACTED = "[redacted]"
 SECRET_NAME_SUFFIXES = ("_SECRET", "_TOKEN", "_PASSWORD")
+OWNER_PROBE = "probe:evolution-research-owner-readback"
+PROFILE_PROBE = "probe:persona-risk-profile-change"
+PERSONA_IDS = "ACCEPTANCE_EXPECTED_PERSONA_IDS"
+OWNER_INPUTS = ("RESEARCH_ALPHA_OWNER_EXPORT", "EVOLUTION_RECOUNT_OWNER_URL",
+                "EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
+                "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN")
+PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS}
 
 
 def redact(text: str, env: dict) -> str:
     """Replace every non-empty secret-like environment value (and the viewer secret) with [redacted]."""
-    names = {"ACCEPTANCE_VIEWER_CLIENT_SECRET"}
+    names = {"ACCEPTANCE_VIEWER_CLIENT_SECRET", *PRIVATE_INPUTS}
     names.update(name for name in env if name.endswith(SECRET_NAME_SUFFIXES))
-    values = sorted({env[name] for name in names if env.get(name)}, key=len, reverse=True)
-    for value in values:
+    values = {env[name] for name in names if env.get(name)}
+    values.update(pid.strip() for pid in env.get(PERSONA_IDS, "").split(",") if pid.strip())
+    for value in sorted(values, key=len, reverse=True):
         text = (text or "").replace(value, REDACTED)
     return text or ""
 
@@ -353,14 +361,20 @@ def identity_check(*, fe_url: str, bff_url: str, backend_sha: str, frontend_sha:
     return {"status": "failed" if problems else "passed", "detail": "; ".join(problems)}
 
 
-def _run(argv: list[str], env: dict, timeout: int) -> tuple[int, str]:
+def _run_probe(argv: list[str], env: dict, timeout: int) -> tuple[int, str]:
     try:
         done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout}s"
     except OSError as exc:
         return 126, f"could not execute: {exc}"
-    return done.returncode, _clip(redact((done.stdout or "") + (done.stderr or ""), env))
+    # The first line can carry the only structured findings. The caller sanitizes before clipping.
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def _run(argv: list[str], env: dict, timeout: int) -> tuple[int, str]:
+    code, output = _run_probe(argv, env, timeout)
+    return code, _clip(redact(output, env))
 
 
 def _acceptance_imports(source: str) -> list[str]:
@@ -564,12 +578,137 @@ def _result(item: dict, status: str, *, exit_code: int | None = None, detail: st
             "status": status, "exit_code": exit_code, "detail": _clip(detail), "seconds": round(seconds, 2)}
 
 
-def run_stage(*, probes: list[dict], identity: dict, base_env: dict,
-              runner=_run, container_transport=_ssh_exec,
+# Only probe-owned labels can enter the summary. Suffixes often contain record IDs,
+# exception messages or arbitrary owner text. Even an identifier-shaped string can be private.
+DISCOVERY_STAGES = frozenset("""
+    external_records hypothesis_cards no_fallback_drafts governed_market_dataset template_search
+    templates_evaluated gate_attempts distillation_dead_letters
+""".split())
+DISCOVERY_CODES = frozenset("""
+    unreadable surface_missing count_missing alpha_factory_payload_invalid no_external_records_last_24h
+    llm_call_cap_missing llm_calls_over_cap llm_calls_per_source_over_limit ritual_marked_events_since_switch
+    no_verified_hypothesis_card_last_24h external_text_drafts_without_verified_card drafts_not_verifiable
+    no_governed_snapshot_recorded snapshot_not_governed_market governed_snapshot_future governed_snapshot_stale
+    open_demands_never_searched last_search_attempted_nothing last_search_unavailable last_search_stale
+    no_template_evaluated evaluation_without_governed_context evaluation_future evaluation_stale
+    no_gate_result_in_window gate_attempts_without_result loop_health_payload_invalid
+    distillation_state_unobserved distillation_state_stale dead_letter_count_not_reported unresolved_dead_letters
+""".split())
+DISCOVERY_DETAILS = frozenset("""
+    alpha_factory loop_health ritual_events_since_switch collected_text_records llm_calls_today
+    alpha_factory_llm_calls alpha_factory_hypothesis_cards alpha_factory_templates alpha_factory_demands
+    alpha_factory_runs templates_evaluated passes observation_truncated observation_missing
+    observation_missing_for_switch_override ledger_event_timestamp_invalid release_switch_time_missing
+    release_switch_time_invalid count_invalid mandate_universe_missing dataset_unavailable
+    survivorship_limited below_threshold no_passing_gate_result reason_not_recorded
+""".split())
+RISK_CODES = frozenset("""
+    no_fresh_governed_decision no_fresh_pre_broker_rejection_with_amounts
+    no_fresh_broker_position_cash_reconciled_fill served_pair_mismatch deployment_cutoff_in_future
+    historical_identity_mismatch historical_rejection_evidence_missing historical_unavailable_misclassified
+    unexpected_persona_or_probe_row journey_active_binding_mismatch stage_active_binding_mismatch
+    source_read_failed source_identity_or_freshness_invalid served_identity_changed_during_probe
+    journey_page_invalid timestamp_timezone_missing persona_identity_missing expected_persona_not_trading
+    binding_pool_missing binding_paused active_tenant_binding_missing active_tenant_binding_ambiguous
+    pool_owner_identity_or_status_invalid policy_owner_resolution_invalid policy_tenant_mismatch
+    policy_stale_or_revoked policy_expired referenced_policy_identity_mismatch required_profile_mapping_unresolved
+    no_expected_personas_checked no_effective_policy malformed_policy policy_identity_or_version_missing
+    policy_not_active policy_gross_limit_missing policy_limit_invalid policy_not_paper draft_provenance_missing
+    draft_single_name_cap_missing_or_not_below_1 draft_cash_reserve_missing_or_not_positive draft_outside_bound
+    persona_scope_invalid risk_change_contract_unavailable scoped_pool_identity_missing persisted_pool_scope_invalid
+    latest_intent_not_persisted referenced_policy_owner_readback_unavailable referenced_policy_identity_invalid
+    effective_tier_or_approval_not_verified effective_null_not_truthful effective_status_without_requested_binding
+    pending_request_does_not_hold_risk_increase risk_change_unavailable_or_failed reload_not_authoritative_or_concurrent_edit
+    dev_owner_read_failed dev_owner_transport_failed probe_budget_exceeded request_failed response_size_exceeded
+    access_token_missing
+""".split())
+MAX_REASON_CODES = 12
+MAX_REPORT_CHARS = 8 * 1024 * 1024
+
+
+def _reason_codes(probe_id, output):
+    """Read the first JSON line of the existing reports, never the rendered text or values."""
+    end = output.find("\n", 0, MAX_REPORT_CHARS + 1)
+    if end < 0 and len(output) > MAX_REPORT_CHARS:
+        return ["report_too_large"]
+    try:
+        report = json.loads(output if end < 0 else output[:end])
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(report, dict):
+        return []
+    codes = []
+
+    def add(code):
+        if len(codes) < MAX_REASON_CODES and code not in codes:
+            codes.append(code)
+
+    def rows(obj, key):
+        return obj[key] if isinstance(obj, dict) and isinstance(obj.get(key), list) else []
+
+    if probe_id == "probe:discovery-pipeline":
+        for row in rows(report, "stages"):
+            if not isinstance(row, dict) or row.get("status") not in ("failed", "skipped", "pending"):
+                continue
+            stage, reason = row.get("stage"), row.get("reason")
+            if isinstance(stage, str) and stage in DISCOVERY_STAGES and isinstance(reason, str):
+                code, *details = reason.split(":", 3)
+                parts = [stage, code if code in DISCOVERY_CODES else "other"]
+                for part in details[:2]:
+                    if part not in DISCOVERY_DETAILS:
+                        break
+                    parts.append(part)
+                add(":".join(parts))
+    else:
+        # Policy binding prefixes a finding with a Persona ID. Profile change instead
+        # lists IDs at the top level and the actual findings inside each Persona.
+        personas = report.get("personas")
+        groups = personas.values() if probe_id == PROFILE_PROBE and isinstance(personas, dict) else (report,)
+        for group in groups:
+            for finding in rows(group, "failed") + rows(group, "pending"):
+                if isinstance(finding, str):
+                    for part in finding.split(":", 2)[:2]:
+                        if part in RISK_CODES or re.fullmatch(r"http_[1-5][0-9]{2}", part):
+                            add(part)
+                            break
+    return codes
+
+
+def _state_inputs(probe, env, identity, revision):
+    """Only pass operator-supplied inputs for the pair named *before* stage discovery."""
+    if probe["id"] == OWNER_PROBE:
+        keys, owner, directory = OWNER_INPUTS, "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104", "scripts/acceptance"
+    elif probe["id"] == PROFILE_PROBE:
+        keys, owner, directory = (PERSONA_IDS,), "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123", "acceptance/probes"
+    else:
+        return {}, ""
+    inputs = {key: env[key] for key in keys if env.get(key, "").strip()}
+    if not inputs:
+        return {}, ""
+    name = probe["id"].removeprefix("probe:")
+    if (revision != identity["backend_sha"] or probe["owner"] != owner
+            or not Path(probe["path"]).match(f"{directory}/{name}")):
+        return {}, "input_source_unverified"
+    if not (env.get("ACCEPTANCE_BACKEND_SHA") and env.get("ACCEPTANCE_FRONTEND_SHA")):
+        return {}, "input_pair_missing"
+    if (env["ACCEPTANCE_BACKEND_SHA"] != revision or env["ACCEPTANCE_FRONTEND_SHA"] != identity["frontend_sha"]):
+        return {}, "input_pair_mismatch"
+    if PERSONA_IDS in inputs:
+        ids = [v.strip() for v in inputs[PERSONA_IDS].split(",")]
+        if not all(ids) or len(set(ids)) != len(ids) or len(ids) > 3:
+            return {}, "invalid_isolated_personas"
+    for prefix in ("EVOLUTION_RECOUNT_OWNER", "EVOLUTION_RECOUNT_POSTMORTEMS"):
+        if not inputs.get(prefix + "_URL", "").rstrip("/"):
+            inputs.pop(prefix + "_TOKEN", None)
+    return inputs, ""
+
+
+def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revision=None,
+              runner=_run_probe, container_transport=_ssh_exec,
               identity_fn=identity_check, clock=time.monotonic) -> dict:
     """Returns the ``checks`` list. Never raises."""
     results = []
-    probe_env = {**base_env,
+    probe_env = {**{k: v for k, v in base_env.items() if k not in PRIVATE_INPUTS},
                  "ACCEPTANCE_BACKEND_SHA": identity["backend_sha"],
                  "ACCEPTANCE_FRONTEND_SHA": identity["frontend_sha"],
                  "ACCEPTANCE_FE_URL": identity["fe_url"], "ACCEPTANCE_BFF_URL": identity["bff_url"]}
@@ -607,14 +746,27 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict,
             continue
         started = clock()
         argv = [str(probe["path"])]
-        if probe.get("isolated_python"):
+        inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
+        if probe.get("isolated_python") or inputs:
             # These stdlib-only entry points insert their extracted root themselves. Ignore
             # PYTHONPATH and site (including editable installs of a different checkout).
             argv = [sys.executable, "-I", "-S", "-B", *argv]
-        code, output = runner(argv, probe_env, DEFAULT_TIMEOUT)
-        output = _clip(redact(output, probe_env))
+        code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
-        results.append(_result(probe, status, exit_code=code, detail=output, seconds=clock() - started))
+        codes = []
+        if code and probe["id"] in ("probe:paper-risk-journey", "probe:discovery-pipeline", PROFILE_PROBE):
+            codes = [c for c in _reason_codes(probe["id"], output) if redact(c, base_env) == c]
+        if PERSONA_IDS in inputs:
+            # The raw profile report contains pool, approval and Persona IDs, including on success.
+            # Project before redaction so distinct Persona keys never collapse to one JSON key.
+            output = json.dumps({"status": status, "codes": codes})
+        output = redact(output, base_env)
+        entry = _result(probe, status, exit_code=code, detail=output, seconds=clock() - started)
+        if codes:
+            entry["reasonCodes"] = codes
+        if reason:
+            entry["reason"] = reason
+        results.append(entry)
     return results
 
 
@@ -1065,7 +1217,7 @@ def load_served_probes(sha: str, *, repo: Path, dest: Path, runner=_run) -> tupl
     return probes, state, {"probeRevision": sha, "probeSource": source["source"]}
 
 
-def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: dict, runner=_run,
+def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: dict, runner=_run_probe,
               container_transport=_ssh_exec, fetch=_fetch_json, clock=time.monotonic,
               resolve_probes=None) -> dict:
     """State mode: only the listed probes against the served pair. Returns the state verdict document.
@@ -1097,6 +1249,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                     "detail": f"served revision probe source unavailable: {redact(str(exc), base_env)}",
                     "results": []}
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
+                        state_revision=pinned.get("probeRevision"),
                         runner=runner, container_transport=container_transport,
                         identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
                         clock=clock)
@@ -1116,6 +1269,7 @@ def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> 
     state = outcome.get("state", state)
     rows = [{"id": item["id"], "owner": item["owner"], "status": item["status"],
              "exit_code": item["exit_code"], "detail": item["detail"], "seconds": item["seconds"],
+             **({"reasonCodes": item["reasonCodes"]} if item.get("reasonCodes") else {}),
              **({"reason": item["reason"]} if item.get("reason") else {})}
             for item in outcome["results"] if item["id"] != "check:deployed-pair-identity"]
     return {
