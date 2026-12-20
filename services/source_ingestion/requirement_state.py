@@ -2935,6 +2935,76 @@ class LatestMarketSnapshotStore:
             return list(cached[1].get(dataset, ()))  # built by the writer at publish: O(n) copy, no walk
         return sorted(sym for (sym, ds) in published if ds == dataset)  # error-path {} / unprimed map
 
+    def _journal_minute_published(self) -> Mapping[tuple[str, str], LatestMarketSnapshot]:
+        """Return an up-to-date ``journal``-mode snapshot map for ``tw_price_1m`` without blocking readers."""
+        published_state = self._published_journal_state
+        published = published_state[0] if published_state is not None else self._latest_by_symbol
+        published_sig = published_state[1] if published_state is not None else None
+        disk_sig = self._disk_journal_signature()
+        if disk_sig is None:
+            if published_sig is None and not published:
+                return published
+            acquired = self._lock.acquire(blocking=False)
+            try:
+                if acquired and not self.path.exists():
+                    self._latest_by_symbol = {}
+                    self._invalidate()
+            finally:
+                if acquired:
+                    self._lock.release()
+            return {}
+        if published_sig is not None and disk_sig == published_sig:
+            return published
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            if (
+                acquired
+                and self._journal_signature is not None
+                and self._disk_journal_signature() == self._journal_signature
+            ):
+                return self._latest_by_symbol
+            for _attempt in range(3):
+                try:
+                    with self.path.open("rb") as handle:
+                        fd = handle.fileno()
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return published
+                        try:
+                            try:
+                                path_stat = os.stat(self.path)
+                            except FileNotFoundError:
+                                if acquired:
+                                    self._latest_by_symbol = {}
+                                    self._invalidate()
+                                return {}
+                            fd_stat = os.fstat(fd)
+                            if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
+                                continue
+                            if acquired:
+                                if (
+                                    self._journal_signature is not None
+                                    and self._signature(fd) == self._journal_signature
+                                ):
+                                    return self._latest_by_symbol
+                                return self._sync_locked(fd)
+                            return _market_snapshots_from_lines(
+                                (text for _end, text in _complete_journal_lines(fd, 0, fd_stat.st_size)),
+                                path=self.path,
+                            )
+                        finally:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                except (FileNotFoundError, MarketSnapshotStateError, OSError, UnicodeError):
+                    if acquired:
+                        self._latest_by_symbol = {}
+                        self._invalidate()
+                    return {}
+            return published
+        finally:
+            if acquired:
+                self._lock.release()
+
     def _dual_minute_read_sqlite(self, lookup: str, *, is_bare: bool) -> LatestMarketSnapshot | None:
         return (
             self._sqlite_get_bare_minute(lookup)
@@ -3039,20 +3109,18 @@ class LatestMarketSnapshotStore:
         """
         key_dataset = _snapshot_dataset(dataset)
         lookup = _market_snapshot_lookup_symbol(symbol)
-        if key_dataset == MINUTE_SNAPSHOT_DATASET and "." not in lookup:
+        if key_dataset == MINUTE_SNAPSHOT_DATASET:
+            is_bare = "." not in lookup
             if self.store_mode == "sqlite":
-                return self._sqlite_get_bare_minute(lookup)
+                return self._sqlite_get_bare_minute(lookup) if is_bare else self._sqlite_get((lookup, key_dataset))
             if self.store_mode == "dual":
-                return self._dual_get_minute(lookup, is_bare=True)
-            published = self._latest_by_symbol
-            j_key = self._resolve_minute_key_journal(published, lookup)
-            return None if j_key is None else published.get((j_key, key_dataset))
+                return self._dual_get_minute(lookup, is_bare=is_bare)
+            published = self._journal_minute_published()
+            return self._journal_minute_view(published, lookup, is_bare=is_bare)
         key = (lookup, key_dataset)
         if self.store_mode == "sqlite":
             return self._sqlite_get(key)
         if self.store_mode == "dual":
-            if key_dataset == MINUTE_SNAPSHOT_DATASET:
-                return self._dual_get_minute(lookup, is_bare=False)
             # Reads SQLite and compares with the journal; a difference is counted and reported.
             journal_view = self._latest_by_symbol.get(key)  # lock-free, see the journal branch below
             current = self._sqlite_get(key)
@@ -3235,7 +3303,11 @@ class LatestMarketSnapshotStore:
         if self.store_mode != "journal":
             with _sqlite_errors("read"):
                 return [symbol for symbol, _ds in self._backend.keys(key_dataset)]
-        published = self._latest_by_symbol  # lock-free: published maps are never mutated in place
+        published = (
+            self._journal_minute_published()
+            if key_dataset == MINUTE_SNAPSHOT_DATASET
+            else self._latest_by_symbol  # lock-free: published maps are never mutated in place
+        )
         return self._journal_live_symbols(published, key_dataset)
 
     def withdraw_symbols(

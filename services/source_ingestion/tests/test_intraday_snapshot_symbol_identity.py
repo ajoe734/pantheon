@@ -7076,3 +7076,294 @@ def test_dual_mid_read_signature_change_never_leaks_stale_sqlite_or_false_mismat
     for wrong in ("2330.TPEX", "2330.TWO"):
         assert snap_h_b.get(wrong, MINUTE_SNAPSHOT_DATASET) is None, ("healthy_preopened_wrong", wrong)
         assert snap_h_b.snapshot_current_stats()["mismatch_count"] == 0, ("healthy_preopened_wrong_mismatch", wrong)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_cross_instance_read_without_reload_market_correction_quarantine_and_readmission(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    """PR #9080 reopen (head 205144cd9c): cross-instance reads without manual reload or write
+    stay consistent across market correction, quarantine withdrawal, and readmission recovery
+    in journal, sqlite, and dual modes while keeping daily snapshots unchanged."""
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    mod_a = _load_source_main(monkeypatch, tmp_path / f"cross_a_{mode}")
+    client_a = TestClient(mod_a.app)
+    snap_a = mod_a.runtime.latest_market_snapshot_store
+    snap_pre = LatestMarketSnapshotStore(snap_a.path, store_mode=mode)
+    istore = _store(tmp_path / f"cross_intraday_{mode}")
+
+    # Seed a daily snapshot to verify daily API invariance throughout.
+    daily_rec = SimpleNamespace(
+        source_id="daily-fixture-cross",
+        connector_id="tw-daily",
+        content_ref="fixture://daily/2330.TWSE",
+        is_rejected=False,
+        created_at=f"{DAY}T06:30:00Z",
+        metadata={
+            "normalized_row": {
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "market": "TWSE",
+                "close": 104.0,
+                "event_time": f"{DAY}T05:30:00Z",
+            }
+        },
+    )
+    snap_a.append_normalized_records([daily_rec], ingest_run_id="daily-cross", dataset=DAILY_SNAPSHOT_DATASET)
+
+    def _official_run_files(name: str, symbol: str, *, close: float) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / f"{name}_{mode}",
+                [_line(_quote(symbol, day=DAY, close=close, high=max(110.0, close), low=95.0, open=100.0))],
+                day=DAY,
+            ),
+            reader="run_files",
+        )
+
+    def _assert_daily_intact() -> None:
+        resp = _get(client_a, "2330.TWSE", "1d")
+        assert resp.status_code == 200, (mode, "daily", resp.text)
+        assert resp.json()["closes"][-1] == 104.0, (mode, "daily_close")
+
+    istore.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    off_twse = _official_run_files("off_cross_twse", "2330.TWSE", close=104.0)
+    off_tpex = _official_run_files("off_cross_tpex", "2330.TPEX", close=104.0)
+    off_tpex_fail = _official_run_files("off_cross_tpex_fail", "2330.TPEX", close=150.0)
+    aliases = ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO")
+
+    # Step 1: A publishes 2330.TWSE at 09:00Z; open B sharing A.path.
+    t_0900 = NOW
+    res1 = reconcile_day(istore, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: t_0900, snapshot_store=snap_a)
+    assert [r.outcome for r in res1] == ["pass"] and res1[0].official_market == "TWSE"
+    snap_b = LatestMarketSnapshotStore(snap_a.path, store_mode=mode)
+
+    resps_1 = [_get(client_a, sym) for sym in aliases]
+    assert [r.status_code for r in resps_1] == [200, 200, 200, 404, 404], (mode, "step1_statuses")
+    assert resps_1[0].json()["observed_at"] == res1[0].bar_availability_ts
+    assert _body_without_symbol(resps_1[0].json()) == _body_without_symbol(resps_1[1].json())
+    assert _body_without_symbol(resps_1[0].json()) == _body_without_symbol(resps_1[2].json())
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    # Pre-write instance (published_sig is None) also sees A's first write without reload().
+    assert snap_pre.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    assert snap_pre.get("2330", MINUTE_SNAPSHOT_DATASET) is not None
+    assert snap_pre.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is not None
+    assert snap_pre.get("2330.TPEX", MINUTE_SNAPSHOT_DATASET) is None
+    _assert_daily_intact()
+
+    # Step 2: B corrects market to 2330.TPEX at 09:05Z (superseded_market); A is NOT reloaded or written.
+    t_0905 = NOW + timedelta(minutes=5)
+    rep_switch: dict[str, Any] = {}
+    res2 = reconcile_day(
+        istore,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0905,
+        snapshot_store=snap_b,
+        projection_report=rep_switch,
+    )
+    assert [r.outcome for r in res2] == ["pass"] and res2[0].official_market == "TPEX"
+    assert any(item.get("outcome") == "superseded_market" for item in rep_switch["withdrawn"]), rep_switch
+
+    resps_2 = [_get(client_a, sym) for sym in aliases]
+    assert [r.status_code for r in resps_2] == [200, 404, 404, 200, 200], (mode, "step2_statuses")
+    assert resps_2[0].json()["observed_at"] == res2[0].bar_availability_ts
+    assert _body_without_symbol(resps_2[0].json()) == _body_without_symbol(resps_2[3].json())
+    assert _body_without_symbol(resps_2[0].json()) == _body_without_symbol(resps_2[4].json())
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    _assert_daily_intact()
+
+    # Separate pre-aligned readers so each entry point is tested as the FIRST read after Step 3.
+    snap_live_first = LatestMarketSnapshotStore(snap_a.path, store_mode=mode)
+    snap_alias_first = LatestMarketSnapshotStore(snap_a.path, store_mode=mode)
+
+    # Step 3: B triggers TPEX close=150 quarantine fail at 09:10Z; NO reload or write on A or readers.
+    t_0910 = NOW + timedelta(minutes=10)
+    res3 = reconcile_day(
+        istore, off_tpex_fail, DAY, CFG, symbols=["2330"], clock=lambda: t_0910, snapshot_store=snap_b
+    )
+    assert [r.outcome for r in res3] == ["fail"]
+    assert read_reconciled_rows(istore, "2330", DAY) == []
+    assert snap_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+
+    assert [_get(client_a, sym).status_code for sym in aliases] == [404, 404, 404, 404, 404], (mode, "step3")
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    assert snap_live_first.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    assert snap_alias_first.get("2330.TPEX", MINUTE_SNAPSHOT_DATASET) is None
+    assert snap_alias_first.get("2330.TWO", MINUTE_SNAPSHOT_DATASET) is None
+    _assert_daily_intact()
+
+    # Step 4: B recovers via readmit_after_refetch + projection at 09:15Z; A reads without reload.
+    t_0915 = NOW + timedelta(minutes=15)
+    refetched = _bars("2330", DAY, close=104.0, fetched=f"{DAY}T09:14:00Z")
+    r_res = readmit_after_refetch(istore, off_tpex, "2330", DAY, refetched, CFG, clock=lambda: t_0915)
+    assert r_res.outcome == "pass" and r_res.official_market == "TPEX"
+    rep_recover = project_reconciled_minute_snapshots(snap_b, [r_res], intraday_store=istore)
+    assert rep_recover["projected_symbol_days"] == 1
+    expected_readmit_ref = (
+        f"intraday-store://tw_price_1m/{DAY}/2330?sha256={r_res.source_refs['readmitted_rows_sha256']}"
+    )
+
+    resps_4 = [_get(client_a, sym) for sym in aliases]
+    assert [r.status_code for r in resps_4] == [200, 404, 404, 200, 200], (mode, "step4_statuses")
+    assert resps_4[0].json()["observed_at"] == r_res.bar_availability_ts
+    assert resps_4[0].json()["closes"][-1] == 104.0
+    assert expected_readmit_ref in resps_4[0].json()["lineage"]["content_refs"]
+    assert _body_without_symbol(resps_4[0].json()) == _body_without_symbol(resps_4[3].json())
+    assert _body_without_symbol(resps_4[0].json()) == _body_without_symbol(resps_4[4].json())
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    _assert_daily_intact()
+
+    if mode == "dual":
+        for label, st in (
+            ("a", snap_a),
+            ("b", snap_b),
+            ("pre", snap_pre),
+            ("live_first", snap_live_first),
+            ("alias_first", snap_alias_first),
+        ):
+            assert st.snapshot_current_stats()["mismatch_count"] == 0, (mode, label)
+
+
+def test_journal_minute_read_preserves_lock_free_daily_and_corrupt_fail_closed(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Journal-mode _journal_minute_published stays lock-free under _lock and LOCK_EX,
+    never runs on daily reads, and fails closed on corrupt journals."""
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "journal")
+    mod_a = _load_source_main(monkeypatch, tmp_path / "j_lf_a")
+    snap_a = mod_a.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "j_lf_intraday")
+
+    daily_rec = SimpleNamespace(
+        source_id="daily-fixture-lf",
+        connector_id="tw-daily",
+        content_ref="fixture://daily/2330.TWSE",
+        is_rejected=False,
+        created_at=f"{DAY}T06:30:00Z",
+        metadata={
+            "normalized_row": {
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "market": "TWSE",
+                "close": 104.0,
+                "event_time": f"{DAY}T05:30:00Z",
+            }
+        },
+    )
+    snap_a.append_normalized_records([daily_rec], ingest_run_id="daily-lf", dataset=DAILY_SNAPSHOT_DATASET)
+    istore.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "j_lf_off_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_tpex = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "j_lf_off_tpex",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    assert [
+        r.outcome
+        for r in reconcile_day(istore, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_a)
+    ] == ["pass"]
+    snap_b = LatestMarketSnapshotStore(snap_a.path, store_mode="journal")
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore,
+            off_tpex,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=snap_b,
+        )
+    ] == ["pass"]
+
+    # 1. Lock-free under store._lock (no LOCK_EX held): sees B's 2330.TPEX update without blocking.
+    out_lock: dict[str, Any] = {}
+    err_lock: list[BaseException] = []
+
+    def _read_under_store_lock() -> None:
+        try:
+            out_lock["bare"] = snap_a.get("2330", MINUTE_SNAPSHOT_DATASET)
+            out_lock["twse"] = snap_a.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET)
+            out_lock["tpex"] = snap_a.get("2330.TPEX", MINUTE_SNAPSHOT_DATASET)
+            out_lock["live"] = snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            err_lock.append(exc)
+
+    with snap_a._lock:
+        t_lock = threading.Thread(target=_read_under_store_lock, name="journal-lock-free-store-lock")
+        t_lock.start()
+        t_lock.join(timeout=2.0)
+        assert not t_lock.is_alive(), "journal minute read blocked on store._lock"
+    assert not err_lock, err_lock
+    assert out_lock["bare"] is not None and out_lock["bare"].symbol == "2330.TPEX"
+    assert out_lock["twse"] is None
+    assert out_lock["tpex"] is not None and out_lock["tpex"].symbol == "2330.TPEX"
+    assert out_lock["live"] == ["2330.TPEX"]
+
+    # Align snap_a to B's 2330.TPEX state before holding LOCK_EX.
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+
+    # 2. Lock-free under LOCK_EX (in-flight write / compaction): returns pre-write snapshot promptly.
+    out_flock: dict[str, Any] = {}
+    err_flock: list[BaseException] = []
+    with snap_a.path.open("r+b") as lock_handle:
+        orig_size = os.fstat(lock_handle.fileno()).st_size
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            lock_handle.seek(0, os.SEEK_END)
+            lock_handle.write(b"{in-flight-partial")
+            lock_handle.flush()
+
+            def _read_under_flock() -> None:
+                try:
+                    out_flock["bare"] = snap_a.get("2330", MINUTE_SNAPSHOT_DATASET)
+                    out_flock["tpex"] = snap_a.get("2330.TPEX", MINUTE_SNAPSHOT_DATASET)
+                    out_flock["live"] = snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET)
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    err_flock.append(exc)
+
+            t_flock = threading.Thread(target=_read_under_flock, name="journal-lock-free-flock")
+            t_flock.start()
+            t_flock.join(timeout=2.0)
+            assert not t_flock.is_alive(), "journal minute read blocked on LOCK_EX"
+        finally:
+            lock_handle.truncate(orig_size)
+            lock_handle.flush()
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    assert not err_flock, err_flock
+    assert out_flock["bare"] is not None and out_flock["bare"].symbol == "2330.TPEX"
+    assert out_flock["tpex"] is not None and out_flock["tpex"].symbol == "2330.TPEX"
+    assert out_flock["live"] == ["2330.TPEX"]
+
+    # 3. Daily read invariance: daily get() and live_symbols() never invoke _journal_minute_published.
+    orig_helper = snap_a._journal_minute_published
+    monkeypatch.setattr(
+        snap_a,
+        "_journal_minute_published",
+        lambda: pytest.fail("daily reads must not invoke _journal_minute_published"),
+    )
+    assert snap_a.get("2330.TWSE", DAILY_SNAPSHOT_DATASET) is not None
+    assert snap_a.live_symbols(DAILY_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    monkeypatch.setattr(snap_a, "_journal_minute_published", orig_helper)
+
+    # 4. External corrupt journal fails closed for minute reads and reload() still raises.
+    with snap_a.path.open("a", encoding="utf-8") as handle:
+        handle.write("{corrupt-json\n")
+    assert snap_a.get("2330", MINUTE_SNAPSHOT_DATASET) is None
+    assert snap_a.get("2330.TPEX", MINUTE_SNAPSHOT_DATASET) is None
+    assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    with pytest.raises(MarketSnapshotStateError):
+        snap_a.reload()
