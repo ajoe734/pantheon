@@ -14,17 +14,17 @@
     "The existing protected dev state step alone reads the new settings on refs/heads/dev. Supply EVOLUTION_RECOUNT_OWNER_URL and EVOLUTION_RECOUNT_POSTMORTEMS_URL as trusted owner GET bases in variables. Supply their matching _TOKEN values as secrets only if required. No token is forwarded without its own base. No viewer fallback.",
     "Configure RESEARCH_ALPHA_OWNER_CAPTURE as the canonical absolute path of the approved .json capture on the pinned VM, a regular file owned by the SSH user with mode 0400 or 0600. RESEARCH_ALPHA_OWNER_TENANT_ID independently names the authorized target. These protected settings identify a pre-authorized input. The job never creates or refreshes that capture.",
     "The JSON object has exactly backend_sha, frontend_sha, tenant_id and reads. The first three identify the captured release and tenant. reads is the original DEV-5 input from EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-5/evidence.json, including independent totals and capture times. Missing provenance cannot be reconstructed from bare arrays. The existing offline stdin contract is unchanged.",
-    "The stage obtains both exact SHAs from deployment.json and /bff/version before pinning, checks the served revision, owner and entry point, and rechecks the pair before the read. A final pair change remains pending. GITHUB_SHA is only the workflow checkout. An inherited export cannot acquire the new binding.",
+    "The stage obtains both exact SHAs from deployment.json and /bff/version before pinning, checks the served revision, owner and entry point, and rechecks the pair before the read and after the login/SSH step. A final pair change remains pending. GITHUB_SHA is only the workflow checkout. An inherited export cannot acquire the new binding.",
     "The viewer login supplies only the comparison tenant. The SSH helper receives no viewer credential or owner token. The served operator-bff image runs its own builder with --served-pair and verifies GIT_SHA and the envelope. Raw rows stay on the VM. Only a tenant-checked minimal export goes to the owner probe. The probe independently checks the viewer tenant, counts and common 300-second observation window.",
     "The workflow secret guard in scripts/test_acceptance_workflows_truthful.py was updated to enumerate the two optional owner tokens. No permission, job trigger, release gate, artifact path or retention change."
   ],
   "deterministic_results": {
     "loopback": "The real remote shell, builder CLI and formal probe ran against a docker shim and synthetic data. A matching capture passed AC1, AC2, AC3, AC4 and AC6. Missing file, different authorized tenant, denied entries and stale frontend each left AC1 and AC2 missing while the three independent Evolution items passed. A mismatched latest run and inconsistent journal total failed AC1 and AC3. All nonmatching cases failed the state verdict.",
-    "isolation": "Wrong owner, path, source revision, supplied pair or changed/unreadable pair withheld private inputs. Missing or slash-only URLs withheld tokens. Transport failures and malformed output produced fixed reasons. The other probe saw no private inputs. The temporary export was 0600 and absent before the next probe. Verdict assertions check synthetic tokens, URLs, paths, tenant and private data."
+    "isolation": "Wrong owner, path, source revision, supplied pair or changed/unreadable pair withheld private inputs. Missing or slash-only URLs withheld tokens. Transport failures and malformed output produced fixed reasons. The other probe saw no private inputs. The temporary export was 0600 and absent before the next probe. Verdict assertions check synthetic tokens, URLs, paths, tenant and private data. Even with a zero exit code, the stage failed the row for missing inputs, rejected captures, partial bindings and a transient pair change during export. In the transient case both URLs, tokens and the export were withheld even when the final read returned the original pair."
   },
   "runtime_budget": {
     "cadence": "Existing successful dev dispatch follow-ups, 11:30 UTC weekdays and manual runs. No new recurring job or hosted writer.",
-    "reads_per_run": "Up to one extra identity pair (two GETs), one viewer login for tenant comparison and one pinned SSH execution with a 45 s container timeout. The served builder reads at most 64 MiB plus one overflow byte. The existing readback probe retains its 240 s deadline, 1000 GET limit and 8 MiB per body.",
+    "reads_per_run": "Up to two extra identity checks (four GETs), one viewer login for tenant comparison and one pinned SSH execution with a 45 s container timeout. The served builder reads at most 64 MiB plus one overflow byte. The existing readback probe retains its 240 s deadline, 1000 GET limit and 8 MiB per body.",
     "storage": "At most one 0600 runner file up to 8 MiB per run, removed on leaving the probe context including exceptions, under RUNNER_TEMP in Actions. For N runs per day at most 8 MiB times N transient writes and zero retained export bytes/day. No VM writes. Existing single verdict artifact expires after 30 days. One owner row of at most 2000 detail characters plus fixed reason, repeated in failed when applicable. No capture, export or credential is uploaded."
   },
   "residual_findings": [
@@ -33,34 +33,40 @@
       "finding": "No real settings or protected captures were inspected. The parent needs an authorized fresh DEV-5 capture with independent totals, an image carrying the served builder, reachable configured owner bases and any required grants. Missing or invalid sources remain unverified. Hosted item verdicts and human approval stay with the parent."
     }
   ],
-  "base_sha": "6cc999ade7e817b1886be635de875150edf5ea70",
-  "tested_source_sha": "20250fbf3c75dcab42f745adcce15088ec3d5f8f",
+  "base_sha": "9d81cc77df1cf0dd3ad66bf8981d05012892353c",
+  "tested_source_sha": "d41cfe7923c7e5d47096fe0f9c53ed9738a25b16",
   "source_blobs": {
     ".github/workflows/dev-state-probes-acceptance.yml": "5052b2383d3f195c3ff5ac449b1986b000f5215b",
     "scripts/build_research_alpha_owner_export.py": "6d82548f9976d3bb2e549ea33a937496dced26d2",
-    "scripts/dev_acceptance_stage.py": "3b609a4317923facc0965e7ae82b00f64e305561",
+    "scripts/dev_acceptance_stage.py": "2559e9ff2cf661f493ebe5b6b3f23b203f3559bb",
     "scripts/test_acceptance_workflows_truthful.py": "05815a27ce0ce9d291a187c1e8b82a863cab9302",
     "scripts/test_build_research_alpha_owner_export.py": "d388d7df48532b29994031295f3168f79c76364d",
-    "scripts/test_dev_acceptance_stage.py": "65bde11b8db45acd9c61e7dbbdff47bb93905111"
+    "scripts/test_dev_acceptance_stage.py": "2f298ed7523eef2825444236e6ae8b9f47097585"
   },
-  "validation_context": "py is the provisioned interpreter from scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. Final batches used the source blobs above. No skipped cases. Counts exclude earlier and repeated runs.",
+  "validation_context": "py is the checkout interpreter provisioned with scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. PYTHONDONTWRITEBYTECODE=1. The main totals count each test once at tested_source_sha. Composition and refresh runs are separate.",
   "validations": [
     {
-      "command": "timeout -k 10s 400s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_dev_acceptance_stage.py scripts/test_build_research_alpha_owner_export.py scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py -k \"not paper_ledger_replacement_continuity\"",
-      "passed": 285,
+      "command": "timeout -k 10s 500s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_dev_acceptance_stage.py scripts/test_build_research_alpha_owner_export.py scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py -k \"not paper_ledger_replacement_continuity\"",
+      "passed": 288,
       "exit": 0,
       "deselected": 294,
       "warnings": 3
     },
     {
-      "command": "Collect IDs with \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings --collect-only scripts/test_dev_acceptance_stage.py -k paper_ledger_replacement_continuity. Assert 294 unique IDs. For i in 0,1,2 run timeout -k 10s 830s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings followed by ids[i::3] as individual arguments.",
+      "command": "Collect scripts/test_dev_acceptance_stage.py -k paper_ledger_replacement_continuity with the same pytest flags and --collect-only (40 s timeout). Verify 294 unique node IDs. For i in range(6), run timeout -k 10s 760s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings with ids[i::6] as individual arguments. Outer batch timeout 850 s.",
       "passed": 294,
       "per_batch_passed": [
-        98,
-        98,
-        98
+        49,
+        49,
+        49,
+        49,
+        49,
+        49
       ],
       "per_batch_exit": [
+        0,
+        0,
+        0,
         0,
         0,
         0
@@ -68,7 +74,7 @@
       "exit": 0
     },
     {
-      "command": "timeout -k 10s 320s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
+      "command": "timeout -k 10s 400s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
       "passed": 252,
       "exit": 0,
       "warnings": 3
@@ -79,14 +85,32 @@
     }
   ],
   "validation_summary": {
-    "test_dev_acceptance_stage": 447,
+    "test_dev_acceptance_stage": 450,
     "test_build_research_alpha_owner_export": 94,
     "other_regressions": 290,
-    "distinct_passed": 831,
+    "distinct_passed": 834,
     "failed": 0
   },
   "earlier_runs": [
     "The initial builder fixture checked a generic substring present in legitimate sample content. Switched the assertion to the actual excluded task ID. All 8 focused cases passed.",
-    "A full scripts/test_dev_acceptance_stage.py process started before the dev-ref guard change loaded the previous workflow assertion, then read the updated YAML. Exit 1, 446 passed, 1 failed (test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step). Excluded from totals. The final source ran all 447 cases in the first two batches above. An additional post-failure repeat of the 13 workflow_owner_inputs / state_workflow_prepares cases on 20250fbf3c passed with exit 0."
-  ]
+    "A full scripts/test_dev_acceptance_stage.py process started before the dev-ref guard change loaded the previous workflow assertion, then read the updated YAML. Exit 1, 446 passed, 1 failed (test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step). Excluded from totals. The earlier 20250fbf3c source subsequently passed all 447 then-current stage cases. An additional post-failure repeat of the 13 workflow_owner_inputs / state_workflow_prepares cases on 20250fbf3c passed with exit 0.",
+    "Against ac85ed784a the new workflow_owner_inputs tests reproduced 14 incorrectly passing probe rows with a zero-exit stub (exit 1, 1 passed). After the fix, 22 focused stage and capture cases passed (exit 0), also included in the main batches."
+  ],
+  "composition_check": {
+    "pr": 9082,
+    "head": "5a61744d294103b24d732a10aa3059e2000a2bc6",
+    "merged_tree": "aa56e4ebb60e08ff9de116b09ec652214a1a3adb",
+    "method": "git merge-tree --write-tree on tested_source_sha and PR head. Extract scripts, acceptance, services, .github/workflows and pyproject.toml using git archive to a new temporary directory. Verify the cited_evidence module is loaded from that directory.",
+    "command": "timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_dev_acceptance_stage.py scripts/test_build_research_alpha_owner_export.py scripts/test_acceptance_workflows_truthful.py -k \"rd_case_file_probe or workflow_owner_inputs or state_workflow_prepares or pinned_state_reads_capture or test_acceptance_workflows_truthful\"",
+    "passed": 37,
+    "deselected": 516,
+    "exit": 0
+  },
+  "base_refresh": {
+    "head": "a575241ea838a045d527911336c3d75388d07d76",
+    "verification": "#9081 merged from origin/dev. All six source and test blobs match tested_source_sha. Repeated the composition_check pytest command on the task branch.",
+    "passed": 37,
+    "deselected": 516,
+    "exit": 0
+  }
 }
