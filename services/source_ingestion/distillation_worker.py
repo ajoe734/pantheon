@@ -1231,16 +1231,25 @@ class DistillationJobQueue:
                 closed.append(str(row["job_id"]))
         return closed
 
-    def delivered_version(self, source_id: str, *, exclude_job_id: str) -> str | None:
-        """Job id of another version of ``source_id`` that is ``done`` (its card was delivered)."""
+    def delivered_card_version(
+        self, job: DistillationJob, card: Mapping[str, Any], ledger: ExtractionLedger,
+    ) -> str | None:
+        """Find a delivery of this exact extracted card, even after payload pruning."""
         with self._connect() as connection:
-            row = connection.execute(
-                """SELECT job_id FROM distillation_outbox
+            rows = connection.execute(
+                """SELECT job_id, source_digest FROM distillation_outbox
+                    INDEXED BY distillation_outbox_source_version_idx
                     WHERE source_id = ? AND job_id <> ? AND status = 'done'
-                    ORDER BY enqueued_at DESC, rowid DESC LIMIT 1""",
-                (source_id, exclude_job_id),
-            ).fetchone()
-        return str(row["job_id"]) if row is not None else None
+                      AND tenant_id = (SELECT tenant_id FROM distillation_outbox WHERE job_id = ?)
+                    ORDER BY enqueued_at DESC, rowid DESC""",
+                (job.source_id, job.job_id, job.job_id),
+            )
+            # A newer card can be cached before compilation is deferred. A
+            # refetch superseding that job still owes the new card a compile.
+            for row in rows:
+                if ledger.get_card(job.source_id, row["source_digest"]) == card:
+                    return str(row["job_id"])
+        return None
 
     def _insert_source_version_and_job(
         self,
@@ -4493,7 +4502,7 @@ class DistillationWorker:
                 extra = outcome.extra or {}
                 if "reused_event_id" in extra:
                     reused_event_id = extra["reused_event_id"]
-                    delivered_by = self._queue.delivered_version(source.source_id, exclude_job_id=job.job_id)
+                    delivered_by = self._queue.delivered_card_version(job, card, self._hypothesis_extractor.ledger)
                     if delivered_by is not None:
                         # Same source, same extraction input, card already
                         # delivered by an earlier version: no second draft.
