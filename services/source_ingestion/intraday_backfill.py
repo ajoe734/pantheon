@@ -18,8 +18,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+import gzip
+import hashlib
+import io
+import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+import zlib
 
 from .connectors.base import SourceEvidenceError
 from .connectors.finmind_taiwan import (
@@ -44,6 +49,8 @@ from .intraday_reconcile import (
     QUARANTINE_OUTCOMES,
     OfficialDaily,
     OfficialDailyUnavailableError,
+    _OfficialSelection,
+    _bare as _reconcile_bare_symbol,
     load_config as load_reconcile_config,
     pass_rate_summary,
     reconcile_day,
@@ -52,11 +59,18 @@ from .intraday_reconcile import (
 from .intraday_store import (
     DiskBudgetExhausted,
     IntradayStore,
+    IntradayStoreError,
     STATUS_ACCEPTED,
     STATUS_NON_TRADING_DAY,
     STATUS_PROVIDER_EMPTY,
     STATUS_QUARANTINED,
+    _canonical as _store_canonical,
+    _content_of as _store_content_of,
+    _safe_date as _store_safe_date,
+    _safe_symbol as _store_safe_symbol,
+    _sha256 as _store_sha256,
 )
+from .market_data_storage import daily_price_reader_mode
 
 DEFAULT_UNIVERSE_SIZE = 200
 DEFAULT_HISTORY_DAYS = 730  # two years, rolling
@@ -65,6 +79,9 @@ MAX_PENDING_RECHECK_TRADING_DAYS = 10
 DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_PENDING_RECHECK_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_CONSECUTIVE_FETCH_ERRORS = 5
+_HEX_SHA256_CHARS = frozenset("0123456789abcdef")
+_MAX_PENDING_SHARD_COMPRESSED_BYTES = 1 * 1024 * 1024  # 1 MiB
+_MAX_PENDING_SHARD_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB
 _TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
 POST_CLOSE_OUTCOME_SCHEMA = "tw_price_1m_post_close_outcome.v1"
 
@@ -555,28 +572,106 @@ def _prior_governed_trading_days(
     return found
 
 
-def _is_provably_pending_symbol_day(
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_SHA256_CHARS for ch in value)
+
+
+def _classify_pending_manifest_entry(
     store: IntradayStore,
     symbol: str,
     day_iso: str,
     entry: Any,
-) -> bool:
-    """True only for an accepted, populated, unquarantined, unrecorded minute symbol-day."""
+) -> str:
+    """Classify a manifest entry as ``not_pending``, ``inconsistent``, or ``candidate``."""
     if not isinstance(entry, Mapping):
-        return False
+        return "not_pending"
     if entry.get("status") != STATUS_ACCEPTED:
+        return "not_pending"
+    try:
+        safe_sym = _store_safe_symbol(symbol)
+        shard_path = store.shard_path(safe_sym, day_iso)
+    except IntradayStoreError:
+        return "inconsistent"
+    if store.quarantine_path(safe_sym, day_iso).exists():
+        return "not_pending"
+    if record_path(store, safe_sym, day_iso).exists():
+        return "not_pending"
+    raw_rc = entry.get("row_count")
+    if not isinstance(raw_rc, int) or isinstance(raw_rc, bool) or raw_rc <= 0:
+        return "inconsistent"
+    if entry.get("shard") != shard_path.name:
+        return "inconsistent"
+    if not _is_valid_sha256_hex(entry.get("shard_sha256")):
+        return "inconsistent"
+    if not _is_valid_sha256_hex(entry.get("content_hash")):
+        return "inconsistent"
+    if not shard_path.is_file():
+        return "inconsistent"
+    try:
+        st = shard_path.stat()
+    except OSError:
+        return "inconsistent"
+    if st.st_size <= 0 or st.st_size > _MAX_PENDING_SHARD_COMPRESSED_BYTES:
+        return "inconsistent"
+    return "candidate"
+
+
+def _verify_pending_shard_consistency(
+    store: IntradayStore,
+    symbol: str,
+    day_iso: str,
+    entry: Mapping[str, Any],
+) -> bool:
+    """Verify shard bytes, gzip/JSONL integrity, row count, ordering, and hashes against manifest."""
+    try:
+        safe_sym = _store_safe_symbol(symbol)
+        shard_path = store.shard_path(safe_sym, day_iso)
+    except IntradayStoreError:
         return False
     try:
-        row_count = int(entry.get("row_count") or 0)
-    except (TypeError, ValueError):
+        with shard_path.open("rb") as handle:
+            raw_bytes = handle.read(_MAX_PENDING_SHARD_COMPRESSED_BYTES + 1)
+    except OSError:
         return False
-    if row_count <= 0:
+    if not raw_bytes or len(raw_bytes) > _MAX_PENDING_SHARD_COMPRESSED_BYTES:
         return False
-    if not store.shard_path(symbol, day_iso).exists():
+    if hashlib.sha256(raw_bytes).hexdigest() != entry["shard_sha256"]:
         return False
-    if store.quarantine_path(symbol, day_iso).exists():
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as handle:
+            decompressed = handle.read(_MAX_PENDING_SHARD_DECOMPRESSED_BYTES + 1)
+    except (OSError, EOFError, zlib.error):
         return False
-    if record_path(store, symbol, day_iso).exists():
+    if not decompressed or len(decompressed) > _MAX_PENDING_SHARD_DECOMPRESSED_BYTES:
+        return False
+    try:
+        text = decompressed.decode("utf-8")
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not rows or len(rows) != int(entry["row_count"]):
+        return False
+    prev_bar_start: str | None = None
+    content_items: list[list[Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return False
+        if str(row.get("symbol", "")).upper() != safe_sym:
+            return False
+        if row.get("session_date") != day_iso:
+            return False
+        bar_start = row.get("bar_start")
+        if not isinstance(bar_start, str) or not bar_start:
+            return False
+        if prev_bar_start is not None and bar_start <= prev_bar_start:
+            return False
+        prev_bar_start = bar_start
+        content_items.append([bar_start, *_store_content_of(row)])
+    if "first_bar_start" in entry and rows[0]["bar_start"] != entry["first_bar_start"]:
+        return False
+    if "last_bar_start" in entry and rows[-1]["bar_start"] != entry["last_bar_start"]:
+        return False
+    if _store_sha256(_store_canonical(content_items)) != entry["content_hash"]:
         return False
     return True
 
@@ -586,11 +681,13 @@ def _collect_pending_recheck_targets(
     prior_days: Sequence[date],
     *,
     max_symbol_days: int,
-) -> tuple[list[tuple[str, list[str]]], int]:
-    """Select oldest-first provably pending symbol-days within ``max_symbol_days``."""
-    remaining_budget = max(0, int(max_symbol_days))
+) -> tuple[list[tuple[str, list[str]]], int, int]:
+    """Select oldest-first consistent pending symbol-days within ``max_symbol_days``."""
+    budget_limit = max(0, int(max_symbol_days))
+    verifications_used = 0
     selected: list[tuple[str, list[str]]] = []
     total_candidates = 0
+    skipped_inconsistent = 0
     for day in prior_days:
         day_iso = day.isoformat()
         manifest = store.read_manifest(day_iso)
@@ -599,19 +696,89 @@ def _collect_pending_recheck_targets(
         symbols_map = manifest.get("symbols")
         if not isinstance(symbols_map, Mapping):
             continue
-        day_pending = [
-            sym
-            for sym in sorted(symbols_map)
-            if _is_provably_pending_symbol_day(store, sym, day_iso, symbols_map[sym])
+        day_selected: list[str] = []
+        for sym in sorted(symbols_map):
+            entry = symbols_map[sym]
+            kind = _classify_pending_manifest_entry(store, sym, day_iso, entry)
+            if kind == "not_pending":
+                continue
+            if kind == "inconsistent":
+                skipped_inconsistent += 1
+                continue
+            if verifications_used < budget_limit:
+                verifications_used += 1
+                if not _verify_pending_shard_consistency(store, sym, day_iso, entry):
+                    skipped_inconsistent += 1
+                    continue
+                total_candidates += 1
+                day_selected.append(sym)
+            else:
+                total_candidates += 1
+        if day_selected:
+            selected.append((day_iso, day_selected))
+    return selected, total_candidates, skipped_inconsistent
+
+
+class _DailyBarsWithoutComponents(OfficialDaily):
+    @staticmethod
+    def _load_components(root: Path, selection: Any = None) -> list[Any]:
+        return []
+
+
+def _load_official_daily_batch(
+    official_daily_root: str | Path,
+    *,
+    session_date: str,
+    session_symbols: Sequence[str],
+    pending_targets: Sequence[tuple[str, Sequence[str]]],
+) -> OfficialDaily:
+    """Load official rows for ``session_date`` and ``pending_targets`` without repeating full scans."""
+    if not pending_targets:
+        return OfficialDaily.from_snapshot(
+            official_daily_root,
+            session_date=session_date,
+            symbols=session_symbols,
+        )
+    reader = daily_price_reader_mode()
+    day_requests: list[tuple[str, Sequence[str]]] = [(session_date, session_symbols), *pending_targets]
+    union_selection = _OfficialSelection(
+        frozenset(_store_safe_date(d) for d, _ in day_requests),
+        frozenset(_reconcile_bare_symbol(s) for _, batch in day_requests for s in batch),
+    )
+    if reader == "run_files":
+        return OfficialDaily._read_snapshot(
+            official_daily_root,
+            reader="run_files",
+            selection=union_selection,
+        )
+    if reader == "daily_bars":
+        parts = [
+            _DailyBarsWithoutComponents.from_snapshot(
+                official_daily_root,
+                reader="daily_bars",
+                session_date=req_day,
+                symbols=req_syms,
+            )
+            for req_day, req_syms in day_requests
         ]
-        if not day_pending:
-            continue
-        total_candidates += len(day_pending)
-        if remaining_budget > 0:
-            batch = day_pending[:remaining_budget]
-            selected.append((day_iso, batch))
-            remaining_budget -= len(batch)
-    return selected, total_candidates
+        base = Path(official_daily_root)
+        snapshot_root = (
+            base.parent.parent
+            if (base.name == "tw_price_daily" and base.parent.name == "normalized")
+            else base
+        )
+        components = OfficialDaily._load_components(snapshot_root, union_selection)
+        merged_rows = [row for part in parts for bucket in part._rows.values() for row in bucket]
+        merged_dates = {d for part in parts for d in part.dates_present}
+        official = OfficialDaily(merged_rows, merged_dates, components)
+        official.skipped_without_volume = sum(part.skipped_without_volume for part in parts)
+        return official
+    return OfficialDaily.from_snapshot(
+        official_daily_root,
+        reader=reader,
+        session_date=session_date,
+        symbols=session_symbols,
+    )
 
 
 def _empty_pending_recheck(
@@ -627,6 +794,7 @@ def _empty_pending_recheck(
         "rechecked_days": [],
         "candidate_symbol_days": 0,
         "rechecked_symbol_days": 0,
+        "skipped_inconsistent_symbol_days": 0,
         "deferred_symbol_days": 0,
         "cap_reached": False,
         "outcome_counts": {},
@@ -953,11 +1121,27 @@ def run_post_close_session(
             report=report,
         )
 
+    prior_days = _prior_governed_trading_days(
+        session_day,
+        lookback_trading_days=effective_pending_lookback_days,
+        gate=gate,
+    )
+    pending_targets, total_pending_candidates, skipped_inconsistent = _collect_pending_recheck_targets(
+        store,
+        prior_days,
+        max_symbol_days=effective_pending_max_symbol_days,
+    )
+
     cfg = load_reconcile_config(reconcile_config_path)
     official_daily_status = "available"
     official_daily_reason: str | None = None
     try:
-        official = OfficialDaily.from_snapshot(official_daily_root, session_date=day_iso, symbols=syms)
+        official = _load_official_daily_batch(
+            official_daily_root,
+            session_date=day_iso,
+            session_symbols=syms,
+            pending_targets=pending_targets,
+        )
     except OfficialDailyUnavailableError as exc:
         official = OfficialDaily(rows=(), dates_present=())
         official_daily_status = "unavailable"
@@ -988,41 +1172,21 @@ def run_post_close_session(
     else:
         status = "no_reconciled_pass"
 
-    prior_days = _prior_governed_trading_days(
-        session_day,
-        lookback_trading_days=effective_pending_lookback_days,
-        gate=gate,
-    )
-    pending_targets, total_pending_candidates = _collect_pending_recheck_targets(
-        store,
-        prior_days,
-        max_symbol_days=effective_pending_max_symbol_days,
-    )
     pending_recheck = _empty_pending_recheck(
         lookback_trading_days=effective_pending_lookback_days,
         max_symbol_days=effective_pending_max_symbol_days,
         scanned_days=[d.isoformat() for d in prior_days],
     )
     pending_recheck["candidate_symbol_days"] = total_pending_candidates
+    pending_recheck["skipped_inconsistent_symbol_days"] = skipped_inconsistent
     pr_counts: dict[str, int] = {}
     pr_skipped: dict[str, int] = {}
     pr_proj = pending_recheck["projection"]
     for pending_day_iso, pending_syms in pending_targets:
-        if official_daily_status == "unavailable":
-            pending_official = OfficialDaily(rows=(), dates_present=())
-        else:
-            try:
-                pending_official = OfficialDaily.from_snapshot(
-                    official_daily_root,
-                    session_date=pending_day_iso,
-                    symbols=pending_syms,
-                )
-            except OfficialDailyUnavailableError:
-                pending_official = OfficialDaily(rows=(), dates_present=())
         day_proj: dict[str, Any] = {}
         day_results = reconcile_day(
             store,
-            pending_official,
+            official,
             pending_day_iso,
             cfg,
             symbols=pending_syms,
