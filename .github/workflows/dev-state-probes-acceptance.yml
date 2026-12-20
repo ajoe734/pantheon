@@ -9,6 +9,22 @@ on:
   schedule:
     - cron: "30 11 * * 1-5"  # Judge daily state after the persona cycle.
   workflow_dispatch:
+    inputs:
+      isolated_persona_ids:
+        description: "Optional comma-separated 1-3 approved isolated dev paper acceptance Persona IDs (requires exact expected_bff_sha and expected_fe_sha)"
+        required: false
+        default: ""
+        type: string
+      expected_bff_sha:
+        description: "Optional exact 40-hex deployed Pantheon BFF commit SHA paired with isolated_persona_ids"
+        required: false
+        default: ""
+        type: string
+      expected_fe_sha:
+        description: "Optional exact 40-hex deployed execute-plans FE commit SHA paired with isolated_persona_ids"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -81,6 +97,56 @@ jobs:
           credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export DEV_DEPLOY_SSH_KEY_FILE="${credentials_dir}/deploy_key"
           export DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${credentials_dir}/known_hosts"
+          unset ACCEPTANCE_EXPECTED_PERSONA_IDS ACCEPTANCE_BACKEND_SHA ACCEPTANCE_FRONTEND_SHA
+          # Read manual dispatch inputs from the event payload rather than step env
+          # so approved isolated Persona IDs are masked before any log output.
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" && "${GITHUB_REF:-}" == "refs/heads/dev" && -f "${GITHUB_EVENT_PATH:-}" ]]; then
+            exec 3>&1
+            while IFS= read -r -d '' _key && IFS= read -r -d '' _val; do
+              case "${_key}" in
+                ACCEPTANCE_EXPECTED_PERSONA_IDS|ACCEPTANCE_BACKEND_SHA|ACCEPTANCE_FRONTEND_SHA)
+                  export "${_key}=${_val}"
+                  ;;
+              esac
+            done < <(python3 -I -B - "${GITHUB_EVENT_PATH}" <<'PY'
+          import json, os, sys
+          try:
+              with open(sys.argv[1], encoding="utf-8") as handle:
+                  payload = json.load(handle)
+              inputs = payload.get("inputs") if isinstance(payload, dict) else {}
+          except Exception:
+              inputs = {}
+          if not isinstance(inputs, dict):
+              inputs = {}
+          personas = inputs.get("isolated_persona_ids")
+          if isinstance(personas, str) and personas.strip() and "\0" not in personas:
+              tokens = set()
+              for line in personas.splitlines():
+                  stripped = line.strip()
+                  if stripped:
+                      tokens.add(stripped)
+                      tokens.update(part.strip() for part in stripped.split(",") if part.strip())
+              with os.fdopen(3, "w", encoding="utf-8", closefd=False) as mask_out:
+                  for token in sorted(tokens, key=len, reverse=True):
+                      mask_out.write(f"::add-mask::{token}\n")
+                  mask_out.flush()
+              sys.stdout.write(f"ACCEPTANCE_EXPECTED_PERSONA_IDS\0{personas}\0")
+          for input_name, env_name in (
+              ("expected_bff_sha", "ACCEPTANCE_BACKEND_SHA"),
+              ("expected_fe_sha", "ACCEPTANCE_FRONTEND_SHA"),
+          ):
+              value = inputs.get(input_name)
+              if isinstance(value, str) and value.strip() and "\0" not in value:
+                  sys.stdout.write(f"{env_name}\0{value.strip()}\0")
+          sys.stdout.flush()
+          PY
+            )
+            exec 3>&-
+            unset _key _val
+          fi
+          # Clear the raw event payload path unconditionally so neither the stage
+          # nor any probe can read unapproved dispatch inputs via GITHUB_EVENT_PATH.
+          unset GITHUB_EVENT_PATH
           # The stage binds ACCEPTANCE_BACKEND_SHA / ACCEPTANCE_FRONTEND_SHA to
           # the served pair and creates RESEARCH_ALPHA_OWNER_EXPORT only for its probe.
           # Advisory: the stage exits 0 on every outcome; the verdict file carries the result.
